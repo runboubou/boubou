@@ -849,6 +849,15 @@ class Handler(BaseHTTPRequestHandler):
                         event["response"].update(status="incomplete",
                                                  incomplete_details={"reason": "max_output_tokens"})
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+            elif record.name == "remembered":
+                # Name the words that this reply answers.
+                text = "reply" + str(items[-1]["content"]).partition("words")[2].partition("'")[0]
+                item = {"type": "message", "id": f"m{len(items)}", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": text, "annotations": []}]}
+                for event in ({"type": "response.output_text.delta", "delta": text},
+                              {"type": "response.output_item.done", "output_index": 0, "item": item},
+                              {"type": "response.completed", "response": {"status": "completed", "output": [item]}}):
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             else:
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
                                  b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
@@ -1163,15 +1172,12 @@ class Context(Fixture):
         prompts, generated, sentences = Queue(), Queue(), Queue()
         self.service = RealtimeService(text_prompt_queue=prompts, default_instructions=instructions,
                                        speculative_turns=tracker)
-        self.session = self.service.register()
-        self.state = self.service._state(self.session)
         scope = CancelScope()
         self.enterContext(cuda.local_model(self.record))
         self.model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
             base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker,
             compact_history=True, request_timeout_s=limit))
         self.addCleanup(self.model.cleanup)
-        self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
         self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
         self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
         self.unit = SimpleNamespace(index=0, service=self.service, text_prompt_queue=prompts, cancel_scope=scope,
@@ -1179,6 +1185,9 @@ class Context(Fixture):
                                     output_queue=Queue(), text_output_queue=Queue(), response_playing=Event(),
                                     should_listen=Event())
         cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
+        self.session = self.service.register()
+        self.state = self.service._state(self.session)
+        self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
         self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock())
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None,
                                             pending_output_item=None, pending_text_output_items=[])
@@ -1566,11 +1575,55 @@ class Context(Fixture):
 
     STATE, EVENT = cuda.voice.CONTEXT_MARK, cuda.voice.EVENT_MARK
 
+    def test_link_keeps_every_turn_that_fits(self):
+        self.connect("remembered", link=True)
+        count, requests = self.model.client.count_tokens, len(self.posts("/v1/responses"))
+        turns = cuts = first = 0
+        with patch.object(self.model.client, "count_tokens", side_effect=lambda **body: count(**body) * 2 // 5):
+            while cuts < 2:
+                self.link_items(f"{self.STATE} state<{turns}>", f"words<{turns}>")
+                sent = self.link_reply()
+                kept = range(int(re.search(r"state<(\d+)>", sent)[1]), turns + 1)
+                for name, there in ("state", kept), ("words", kept), ("reply", kept[:-1]):
+                    self.assertEqual([int(n) for n in re.findall(name + r"<(\d+)>", sent)], list(there))
+                turns += 1
+                if kept[0] != first:
+                    # A cut makes room for a quarter of the context, however short the turns are.
+                    self.assertGreater(kept[0] - first, (turns - first) // 5)
+                    self.assertGreater(turns, 41)
+                    cuts, first = cuts + 1, kept[0]
+        # One count for each turn, one more for each cut and no request for a summary.
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), turns + cuts)
+        self.assertEqual(len(self.posts("/v1/responses")), requests + turns)
+        self.assertIsNone(self.state.runtime_config.chat._compact_thread)
+
+    def test_only_link_with_a_countable_model_ignores_the_number_of_messages(self):
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock
+        import httpx
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.LLM.chat import make_user_message
+
+        for link, countable, kept in ((True, True, 61), (True, False, 60), (False, True, 60)):
+            with self.subTest(link=link, countable=countable):
+                queues = [Queue() for _ in range(3)]
+                service = RealtimeService(text_prompt_queue=queues[0], chat_size=30)
+                model, processor, voice = (
+                    Mock(queue_in=q, queue_out=out, stream=countable, checks_call_stream=True, stop_event=Event(),
+                         request_timeout=httpx.Timeout(1)) for q, out in zip(queues, (*queues[1:], Queue())))
+                cuda.voice.order_replies(
+                    SimpleNamespace(handlers=[model, processor, voice], service=service, cancel_scope=Mock(),
+                                    text_prompt_queue=queues[0]), Mock() if link else None)
+                chat = service._state(service.register()).runtime_config.chat
+                for i in range(61):
+                    chat.add_item(make_user_message(str(i)))
+                self.assertEqual(len(chat.buffer), kept)
+
     def test_link_drops_the_oldest_whole_turns_when_a_request_does_not_fit(self):
         for spoken in (False, True):  # Reviewed speech puts the words before the state.
             with self.subTest(spoken=spoken):
                 self.connect(link=True, instructions="Guide the user.")
-                self.state.runtime_config.chat.size = 30  # The runner's own default.
                 cuts = first = 0
                 for i in range(40):
                     turn = (f"{self.STATE} state<{i}> " + "x" * 600, f"words<{i}>")
@@ -1776,7 +1829,8 @@ class Context(Fixture):
         from speech_to_speech.LLM.chat import CompactionResult
 
         self.connect(link=True)
-        for i in range(31):  # The runner summarizes after 30 user messages.
+        self.state.runtime_config.chat.size = 10  # Link itself sets no limit.
+        for i in range(31):
             last = self.link_items(f"{self.EVENT} bell<{i}> " + "b" * 100)
             self.link_reply()
         chat = self.state.runtime_config.chat
@@ -1791,9 +1845,8 @@ class Context(Fixture):
         self.assertNotIn("bell<", sent)
         self.assertEqual([item.id for item in chat.buffer if item.id in ids], ids)
 
-        # The estimate and then every halving can fail. 60 user messages are the most the runner keeps.
+        # The estimate and then every halving can fail.
         self.connect(link=True)
-        self.state.runtime_config.chat.size = 30
         for i in range(59):
             self.link_items(f"{self.EVENT} bell<{i}>")
         ids = self.link_items(f"{self.EVENT} last")
@@ -1809,6 +1862,7 @@ class Context(Fixture):
 
         self.connect(link=True)
         chat, release = self.state.runtime_config.chat, Event()
+        chat.size = 10
         work = chat._compact_worker
 
         def late(*args):

@@ -231,20 +231,20 @@ class ResponsesTest(unittest.TestCase):
     def test_link_drops_old_turns_and_forgets_only_a_turn_that_cannot_fit(self):
         import voice
         from speech_to_speech.LLM.chat import make_user_message
-        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
         from speech_to_speech.pipeline.cancel_scope import CancelScope
         from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
         self.http.mode = "length"
         self.http.resume.set()
-        config = RuntimeConfig()
-        config.chat.size = 30  # The runner's own default.
         prompts, generated, scope = Queue(), Queue(), CancelScope()
+        service = RealtimeService(text_prompt_queue=prompts, chat_size=30)  # The runner's own default.
         with boubou_responses.handler(self.server, Event(), prompts, generated, cancel_scope=scope) as model:
             speaker = Mock(queue_in=Queue(), process=lambda item: iter((item,)))
             unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
-                        text_prompt_queue=prompts, cancel_scope=scope)
+                        text_prompt_queue=prompts, cancel_scope=scope, service=service)
             voice.order_replies(unit, Mock(get=lambda: None))
+            config = service._state(service.register()).runtime_config
             for requested, room in ((None, 256), ("inf", 256), (16, 16), (2000, 2000)):
                 self.assertEqual(unit.service.context_limits(config, Mock(max_output_tokens=requested)),
                                  (8192, 8192, room))
@@ -259,13 +259,26 @@ class ResponsesTest(unittest.TestCase):
                     "output_modalities": ["audio"], "tools": [], "tool_choice": "none", **response}))
                 *_, end = model.process(prompts.get_nowait())
                 list(speaker.process(end))
+                if end.history is not None:  # As the service does once the reply ends.
+                    end.history.write(end.response_key)
+                    end.history.clean_up(end.response_key)
+                    config.chat.finalize_provisional_generation(end.response_key)
                 counts = [body for path, _, body in self.http.requests if path.endswith("/input_tokens")]
                 bodies = [body for path, _, body in self.http.requests if path.endswith("/responses")]
                 if bodies:
                     self.assertEqual(bodies[0]["input"], counts[-1]["input"])
-                    self.assertLessEqual(len(json.dumps(counts[-1])) + 128, 8192)
+                    if self.http.mode == "length":
+                        self.assertLessEqual(len(json.dumps(counts[-1])) + 128, 8192)
                 return end, len(counts), json.dumps(bodies[0]) if bodies else None
 
+            for i in range(41):  # Every turn stays while the server counts few tokens.
+                self.http.mode = deltas(f"reply<{i}>"), terminal(output=[message(f"reply<{i}>")])
+                end, counts, sent = reply(f"{voice.CONTEXT_MARK} state<{i}>", f"words<{i}>")
+                self.assertEqual((end.error, counts), (None, 1))
+                for name, count in ("state", i + 1), ("words", i + 1), ("reply", i):
+                    self.assertEqual([int(n) for n in re.findall(name + r"<(\d+)>", sent)], list(range(count)))
+            config.chat.reset()
+            self.http.mode = "length"
             for i in range(25):
                 end, counts, sent = reply(f"{voice.CONTEXT_MARK} state<{i}> " + "x" * 500, f"words<{i}>")
                 self.assertIsNone(end.error)

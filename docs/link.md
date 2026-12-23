@@ -364,7 +364,7 @@ The transport must be able to carry the message. The selected runner must also f
 
 Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the rest of the [context budget](#choose-the-context-budget), which must hold at least 256 tokens. Windows uses its configured reply limits. The macOS runner counts the prompt itself and keeps 1,024 tokens for an ordinary reply. All of them use the app's own [limit](#limit-the-length-of-replies) instead if there is one.
 
-When a turn does not fit, BouBou removes enough of the oldest whole turns from the conversation history to make room. One turn is an event, or the state and the user's words, plus the replies, calls and results that followed. The instructions and the current turn always stay. A turn with an action result that may still need a reply goes last. Put lasting facts in `instructions` or repeat them in `state`.
+BouBou keeps every turn of the epoch word for word while it fits, however many there are. It never summarizes them. When a turn does not fit, BouBou removes enough of the oldest whole turns from the conversation history to make room. One turn is an event, or the state and the user's words, plus the replies, calls and results that followed. The instructions and the current turn always stay. A turn with an action result that may still need a reply goes last. Put lasting facts in `instructions` or repeat them in `state`. An app that wants a summary can request one with [`ask`](#isolated-text), giving it the text to summarize, and put the answer in `state` or `instructions`.
 
 If the current turn does not fit even alone, its reply fails without proposing an action. BouBou forgets that turn only, so a smaller one can work next. Reduce the state, the input or the offers.
 
@@ -396,7 +396,7 @@ BouBou uses the number exactly or refuses it. It refuses a value that is not an 
 
 Only heartbeats follow in that epoch. Start a new epoch with another value.
 
-The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a larger budget can still hit the 30-second reply limit. On a 16 GB M1 Pro, the first text took about 26 seconds with a prompt of 7,168 tokens, and a prompt of about 10,000 tokens timed out.
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a larger budget can still hit the 30-second reply limit. On a 16 GB M1 Pro, the first text took about 26 seconds with a prompt of 7,168 tokens, and a prompt of about 10,000 tokens timed out. A long conversation fills the budget, so choose a smaller one if replies become too slow.
 
 ### Limit the length of replies
 

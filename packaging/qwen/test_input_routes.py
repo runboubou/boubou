@@ -1799,12 +1799,8 @@ class MLXLink:
         self.voice, self.lookup, self.written, self.added = voice, lookup, "Hello.", 0
         self.counted, self.generated, self.during_count, self.decision = [], [], None, None
         self.prompts, replies, sentences, self.scope = Queue(), Queue(), Queue(), CancelScope()
-        self.service = RealtimeService(text_prompt_queue=self.prompts)
-        self.session = self.service.register()
-        self.state = self.service._state(self.session)
-        self.config, self.wire = self.state.runtime_config, AsyncMock()
-        self.config.session.instructions = "Guide the user."
-        self.config.chat.size = 30  # The runner's own default.
+        self.service = RealtimeService(text_prompt_queue=self.prompts, chat_size=30)  # The runner's own default.
+        self.wire = AsyncMock()
         with self.patched():
             self.model = handler(Event(), self.prompts, replies, setup_kwargs=dict(
                 device="cpu", backend="mlx", cancel_scope=self.scope))
@@ -1818,12 +1814,14 @@ class MLXLink:
                 index=0, handlers=[self.model, self.processor, self.speaker], service=self.service,
                 text_prompt_queue=self.prompts, cancel_scope=self.scope, response_playing=Event(),
                 output_queue=Queue(), text_output_queue=Queue(),
-                session=SimpleNamespace(session_id=self.session, released_at=None, transport=self.wire))
+                session=SimpleNamespace(released_at=None, transport=self.wire))
             voice["order_replies"](self.unit, SimpleNamespace(get=lambda: None) if self.LINK else None)
             self.generate = self.language_model.mlx_stream_generate
         self.route = voice["actions"].negotiate(websocket_router._dispatch_client_event, Mock(), link=self.LINK)
         if not self.LINK:
             self.route = voice["keep_startup_voice"](voice["fit_context"](self.route))
+        self.connected()
+        self.config.session.instructions = "Guide the user."
 
     @classmethod
     async def connect(cls, *args):
@@ -1897,6 +1895,9 @@ class MLXLink:
     def reconnect(self):
         """The next app's session on the same runner."""
         self.service.unregister(self.session)
+        self.connected()
+
+    def connected(self):
         self.session = self.unit.session.session_id = self.service.register()
         self.state = self.service._state(self.session)
         self.config = self.state.runtime_config
@@ -1962,6 +1963,17 @@ class MLXLink:
         return [item.id for item in self.config.chat.copy().buffer]
 
 
+async def link_keeps_every_turn_that_fits(link):
+    link.model.model.args.max_position_embeddings = 100_000
+    for i in range(80):
+        await link.add(f"{link.STATE} state<{i}>", f"words<{i}>")
+        link.written = f"reply<{i}>."
+        prompt = await link.reply(counts=2)
+        for name, count in ("state", i + 1), ("words", i + 1), ("reply", i):
+            assert re.findall(name + r"<(\d+)>", prompt) == [str(n) for n in range(count)], (name, i)
+    assert link.config.chat._compact_thread is None
+
+
 async def link_drops_the_oldest_whole_turns(link):
     cuts = first = 0
     for i in range(40):
@@ -1976,6 +1988,18 @@ async def link_drops_the_oldest_whole_turns(link):
         cuts, first = cuts + cut, words[0]
         assert sum(getattr(item, "role", None) == "user" for item in link.config.chat.buffer) == 2 * len(words)
     assert 1 < cuts < 20, cuts
+    # A cut leaves about three quarters of the room, however short the turns are.
+    link = await link.another()
+    room = link.model.model.args.max_position_embeddings - link.REPLY
+    cuts = first = 0
+    for i in range(150):
+        await link.add(f"{link.STATE} state<{i}>", f"words<{i}>")
+        prompt = await link.reply()
+        kept = int(re.search(r"state<(\d+)>", prompt)[1])
+        if kept != first:
+            assert len(link.counted) == 3 and 0.65 < len(prompt) / room < 0.8, (i, len(prompt) / room)
+            cuts, first = cuts + 1, kept
+    assert cuts > 1, cuts
 
 
 async def link_forgets_only_a_turn_that_cannot_fit(link):
@@ -2086,7 +2110,8 @@ async def link_ask_never_changes_the_history(link):
 
 async def link_keeps_a_history_summary_longest(link):
     chat = link.config.chat
-    for i in range(31):  # The runner summarizes after 30 user messages.
+    chat.size = 30  # Link itself sets no limit.
+    for i in range(31):
         await link.add(f"{link.EVENT} bell<{i}>")
         await link.reply()
     chat._compact_thread.join(5)
@@ -2095,14 +2120,13 @@ async def link_keeps_a_history_summary_longest(link):
     prompt = await link.reply()
     assert "<user>asked<assistant>said" in prompt and "bell<" not in prompt
     assert [item.id for item in chat.buffer if item.id in ids] == ids
-    # 60 user messages are the most the runner keeps. A turn that cannot fit beside any of them needs few counts.
+    # A turn that cannot fit beside any of the others needs few counts.
     link = await link.another()
     for i in range(65):
         await link.add(f"{link.EVENT} bell<{i}>")
-    assert len(link.history()) == 60
     last = await link.add(f"{link.EVENT} " + "y" * 5000)
     await link.reply("input_too_long")
-    assert len(link.counted) <= 8 and len(link.history()) == 59 and last[0] not in link.history()
+    assert len(link.counted) <= 8 and len(link.history()) == 65 and last[0] not in link.history()
 
 
 async def link_keeps_room_for_the_limit_that_was_asked_for(link):
@@ -2380,7 +2404,8 @@ async def check_mlx_link(case, *args):
     await case(await MLXLink.connect(*args))
 
 
-LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_cannot_fit,
+LINK_CASES = (link_keeps_every_turn_that_fits, link_drops_the_oldest_whole_turns,
+              link_forgets_only_a_turn_that_cannot_fit,
               link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
               link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
