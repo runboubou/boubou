@@ -44,6 +44,15 @@ fn welcomed(epoch: &str) -> impl Fn(&Value) -> bool {
     move |m| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
 }
 
+/// Waits until no write is on its way, so that a folder can be removed.
+fn written(group: &mut DesktopGroup) {
+    for game in &mut group.games {
+        game.writer
+            .wait_delivered(Instant::now() + Duration::from_secs(5));
+        assert!(!game.writer.pending());
+    }
+}
+
 /// Lists the shared folder again now, not only a second after the last time.
 fn list(game: &mut Game, host: &mut Scripted) {
     game.mailboxes.expire();
@@ -792,6 +801,7 @@ fn a_moved_desktop_game_yields_to_the_one_in_its_place() {
     desktop_pass(&mut group, &mut host);
     assert!(group.games.iter().all(|game| game.reserved().is_some()));
 
+    written(&mut group);
     fs::remove_dir_all(&first.0).unwrap();
     link(&second.0, &first.0);
     desktop_pass(&mut group, &mut host);
@@ -811,11 +821,7 @@ fn a_desktop_game_with_a_write_on_its_way_keeps_its_folder() {
     let greeting = hello_as("com.example.old", "k3h9x0qa");
     desktop_link(&mut group, &mut host, &old, 1, greeting);
     // Nothing can replace a folder of this name.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while group.games[0].writer.pending() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    written(&mut group);
     let blocked = old.0.join("to_game.json");
     fs::remove_file(&blocked).unwrap();
     fs::create_dir(&blocked).unwrap();
