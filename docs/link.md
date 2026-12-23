@@ -223,7 +223,7 @@ Set `turn.tool_choice` for typing or, with `app_reply` confirmed too, `status.re
 {"v":2,"e":"k3h9x0qa","s":2,"t":"turn","id":"g1","gen":1,"input":"Get a ticket for the next ferry.","state":{},"offered":["buy_ticket","look_up"],"tool_choice":{"type":"function","name":"buy_ticket"}}
 ```
 
-The name must be in `hello.tools` and the original offers. A function offered with [fewer values](#turns-and-actions) keeps that limit. Speech uses the offers at the start of the hold, even if the reviewing status has different ones. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
+The name must be in `hello.tools` and the original offers. A function offered with [fewer values](#turns-and-actions) keeps that limit. Speech uses the offers at the start of the hold, even if the reviewing status has different ones. If the review has its own `offered`, the name must be in that list too. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
 
 ### Report the talk key
 
