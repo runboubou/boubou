@@ -702,7 +702,7 @@ fn run() -> Result<()> {
                     "Another BouBou is already answering games for this user. This one won't link a game."
                 );
             }
-            let mailboxes = writer.as_ref().map(|_| link::folders(game_folder));
+            let mailboxes = writer.as_ref().map(|_| link::Mailboxes::new(game_folder));
             let command = format!(
                 "{program} run {}{}{}{}",
                 model.id(),
@@ -758,7 +758,7 @@ fn run() -> Result<()> {
                         &route,
                         model.voice_chat_language,
                         mailboxes
-                            .map(|folders| link::Game::new(folders, link::Ready::liquid()))
+                            .map(|mailboxes| link::Game::new(mailboxes, link::Ready::liquid()))
                             .transpose()?
                             .as_mut(),
                     )
