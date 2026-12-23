@@ -3051,9 +3051,11 @@ while mode == "w" and not os.path.exists(folder + "/go"):
     time.sleep(0.01)
 listener.listen()
 
-def send(peer, kind, **session):
-    event = json.dumps({"type": kind, "session": {"id": str(os.getpid()), **session}}).encode()
+def send_event(peer, event):
     peer.sendall(b"\x81\x7e" + struct.pack(">H", len(event)) + event)
+
+def send(peer, kind, **session):
+    send_event(peer, json.dumps({"type": kind, "session": {"id": str(os.getpid()), **session}}).encode())
 
 def converse(peer, nonce):
     accept = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
@@ -3075,6 +3077,11 @@ def converse(peer, nonce):
             peer.shutdown(socket.SHUT_RDWR)
             time.sleep(0.5)
             os._exit(1)
+        if os.path.exists(folder + "/events"):
+            with open(folder + "/events", "rb") as events:
+                for event in events.read().splitlines():
+                    send_event(peer, event)
+            os.remove(folder + "/events")
         try:
             if not peer.recv(4096):
                 return
@@ -3224,6 +3231,14 @@ while True:
                 .set_read_timeout(Some(std::time::Duration::from_secs(20)))
                 .unwrap();
             page
+        }
+
+        /// Makes the runner send these Realtime events in its conversation.
+        fn send(&self, events: &[serde_json::Value]) {
+            let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+            let partial = self.folder.join("events-partial");
+            fs::write(&partial, lines).unwrap();
+            fs::rename(partial, self.folder.join("events")).unwrap();
         }
 
         fn kill_runner(&self) {
@@ -3447,6 +3462,71 @@ while True:
                     });
                     drop(fake.call());
                     fake.until("idle", || fake.state() == "idle");
+                    eprintln!("\nCalled again.");
+                },
+            );
+            assert_eq!(launches, 2);
+            // The runner still works, so the closed terminal ends the service.
+            result
+        });
+    }
+
+    #[test]
+    fn a_failed_reply_ends_only_its_own_phone_call() {
+        use serde_json::json;
+        let test = "modular::tests::a_failed_reply_ends_only_its_own_phone_call";
+        // Each failure is printed, in this order.
+        let printed: [(&str, &[u8]); 3] = [
+            (
+                "The conversation ended: Modular runtime: \"No voice.\"",
+                b"",
+            ),
+            ("could not answer (status: failed)", b""),
+            ("Called again.", b""),
+        ];
+        crate::tests::hang_up_with_input(test, b"", &printed, || {
+            let (launches, result) = with_fake_service(
+                Offer::Phone,
+                "rr",
+                |server, _| server.stop(),
+                |fake| {
+                    let idle = || fake.until("idle", || fake.state() == "idle");
+                    let created = |id| json!({"type":"response.created","response":{"id":id}});
+                    let audio = |id, pcm| json!({"type":"response.output_audio.delta","response_id":id,"delta":pcm});
+                    let done = |id, status| json!({"type":"response.done","response":{"id":id,"status":status}});
+                    idle();
+                    let mut first = fake.call();
+                    let error = json!({"type":"error","error":{"type":"response_failed","message":"No voice."}});
+                    fake.send(&[created("r1"), audio("r1", "AQA="), error]);
+                    while first.read().is_ok() {}
+                    idle();
+
+                    // The next visitor hears its own reply only, from the same runner.
+                    let mut second = fake.call();
+                    fake.send(&[created("r2"), audio("r2", "AgA="), done("r2", "completed")]);
+                    let heard = loop {
+                        if let tungstenite::Message::Binary(pcm) = second.read().unwrap() {
+                            break pcm;
+                        }
+                    };
+                    assert_eq!(heard[..], [2, 0]);
+                    fake.send(&[created("r3"), done("r3", "failed")]);
+                    while second.read().is_ok() {}
+                    idle();
+                    drop(fake.call());
+                    idle();
+                    assert_eq!(fake.starts().len(), 1);
+
+                    // A runner that exits after a failure is still replaced.
+                    let mut last = fake.call();
+                    fake.send(&[done("r4", "failed")]);
+                    while last.read().is_ok() {}
+                    fake.kill_runner();
+                    fake.until("replaced", || {
+                        fake.starts().len() == 2 && fake.state() == "idle"
+                    });
+                    drop(fake.call());
+                    idle();
                     eprintln!("\nCalled again.");
                 },
             );
