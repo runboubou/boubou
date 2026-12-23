@@ -185,13 +185,14 @@ impl Device for Audio {
     }
 
     /// The device plays out at most its current buffer and the fade.
-    fn clear(&mut self) -> Result<()> {
+    fn clear(&mut self) -> Result<usize> {
         let mut playback = self.playback.lock().expect("audio playback lock");
+        let unplayed = playback.samples.len() - playback.fading;
         playback.clear();
         if playback.fading > 0 {
             self.tail.begin();
         }
-        Ok(())
+        Ok(unplayed)
     }
 
     fn pending_samples(&self) -> usize {

@@ -13,6 +13,8 @@ use anyhow::{Context, bail, ensure};
 use anyhow::{Result, anyhow};
 #[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::mpsc::Receiver;
 #[cfg(target_os = "macos")]
 use std::{
     fs,
@@ -22,7 +24,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::AtomicBool,
-        mpsc::{self, Receiver, TrySendError},
+        mpsc::{self, TrySendError},
     },
     thread::{self, JoinHandle},
 };
@@ -102,8 +104,8 @@ pub trait Device {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<()>;
     /// The reply that was scheduled last has no more audio. Changes nothing that plays.
     fn finish(&mut self) -> Result<()>;
-    /// Discards scheduled audio that has not played yet.
-    fn clear(&mut self) -> Result<()>;
+    /// Discards scheduled audio that has not played yet. Returns how many samples that was.
+    fn clear(&mut self) -> Result<usize>;
     fn pending_samples(&self) -> usize;
     /// What the replies' playback was like, one thing at a time.
     fn take_stats(&mut self) -> Option<Stats>;
@@ -188,6 +190,8 @@ pub struct Audio {
     input: ChildStdin,
     reader: Option<JoinHandle<()>>,
     playback: Arc<Mutex<Playback>>,
+    /// The epoch of each applied clear, and the samples it dropped.
+    cleared: Receiver<(u64, u64)>,
     error: Arc<Mutex<Option<String>>>,
 }
 
@@ -293,6 +297,22 @@ fn playback_event(payload: &[u8]) -> Result<(u64, u64)> {
     })
 }
 
+/// The samples that a clear dropped, as the device itself counted them. `queued` includes all of a
+/// buffer that is playing, so it is only the answer if the device's own does not come at once.
+#[cfg(any(target_os = "macos", test))]
+fn unplayed(cleared: &Receiver<(u64, u64)>, epoch: u64, queued: usize) -> usize {
+    let until = Instant::now() + Duration::from_millis(50);
+    while queued > 0
+        && let Ok((applied, samples)) =
+            cleared.recv_timeout(until.saturating_duration_since(Instant::now()))
+    {
+        if applied == epoch {
+            return samples as usize;
+        }
+    }
+    queued
+}
+
 /// Silence inside a reply can last longer than the queue.
 #[cfg(any(target_os = "macos", test))]
 fn gap_event(payload: &[u8]) -> Result<(u64, u64)> {
@@ -372,6 +392,7 @@ impl Audio {
         let error = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::sync_channel(CAPTURE_QUEUE);
         let (ready_sender, ready) = mpsc::sync_channel(1);
+        let (clears, cleared) = mpsc::channel();
         let progress = Arc::clone(&playback);
         let failure = Arc::clone(&error);
         let mut audio = Self {
@@ -379,6 +400,7 @@ impl Audio {
             input,
             reader: None,
             playback,
+            cleared,
             error,
         };
         audio.reader = Some(thread::spawn(move || {
@@ -422,10 +444,12 @@ impl Audio {
                         }
                         4 => bail!("{}", String::from_utf8_lossy(&payload)),
                         5 => {
-                            ensure!(payload.len() == 8, "Invalid playback clear acknowledgment");
-                            let epoch =
-                                u64::from_le_bytes(payload.try_into().expect("eight bytes"));
-                            crate::trace("playback.clear.applied", format_args!("epoch={epoch}"));
+                            let (epoch, samples) = playback_event(&payload)?;
+                            crate::trace(
+                                "playback.clear.applied",
+                                format_args!("epoch={epoch} unplayed={samples}"),
+                            );
+                            let _ = clears.send((epoch, samples));
                         }
                         8 => {
                             let (epoch, samples) = gap_event(&payload)?;
@@ -507,15 +531,16 @@ impl Device for Audio {
     }
 
     /// Also stops the currently playing native buffer.
-    fn clear(&mut self) -> Result<()> {
+    fn clear(&mut self) -> Result<usize> {
         let mut state = self.playback.lock().expect("audio playback lock");
+        let queued = state.pending;
         let epoch = state.clear();
         drop(state);
         crate::trace("playback.clear.send", format_args!("epoch={epoch}"));
         self.command(2, &epoch.to_le_bytes())
             .context("Could not interrupt audio playback")?;
         crate::trace("playback.clear.sent", format_args!("epoch={epoch}"));
-        Ok(())
+        Ok(unplayed(&self.cleared, epoch, queued))
     }
 
     fn pending_samples(&self) -> usize {
@@ -809,6 +834,28 @@ mod tests {
         assert_eq!(playback.pending, 160);
         playback.acknowledge(epoch, 320);
         assert_eq!(playback.pending, 0);
+    }
+
+    #[test]
+    fn a_stop_counts_what_the_device_dropped_or_else_what_was_queued() {
+        let (applied, cleared) = std::sync::mpsc::channel();
+        // An answer that came too late for the stop before this one.
+        applied.send((1, 9)).unwrap();
+        applied.send((2, 700)).unwrap();
+        assert_eq!(unplayed(&cleared, 2, 2_400), 700);
+
+        for (queued, ms) in [(2_400, 50), (0, 0)] {
+            let began = Instant::now();
+            assert_eq!(unplayed(&cleared, 3, queued), queued);
+            assert!(began.elapsed() >= Duration::from_millis(ms));
+            assert!(queued > 0 || began.elapsed() < Duration::from_millis(50));
+        }
+
+        // A helper that is gone does not hold up the stop.
+        drop(applied);
+        let began = Instant::now();
+        assert_eq!(unplayed(&cleared, 4, 2_400), 2_400);
+        assert!(began.elapsed() < Duration::from_millis(50));
     }
 
     #[test]

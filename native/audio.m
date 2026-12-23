@@ -13,7 +13,7 @@
 // Private pipe protocol: byte kind, UInt32 LE payload length, then payload.
 // Commands: 1 playback (UInt64 epoch + PCM16/24k), 2 clear (epoch), 3 quit, 4 end of a reply (epoch).
 // Events: 1 ready, 2 capture (UInt64 host ticks + flags + PCM16/16k),
-// 3 played (epoch + count), 4 error, 5 clear applied (epoch),
+// 3 played (epoch + count), 4 error, 5 clear applied (epoch + samples that had not played),
 // 6 route discontinuity (epoch + discarded playback count), 7 device inventory (JSON, --devices only),
 // 8 silence inside a reply (epoch + missing samples), before the buffer that came too late is played.
 enum { SPEECH_PRESENT = 1, SPEECH_UNAVAILABLE = 2, PLAYBACK_QUEUED = 4 };
@@ -609,6 +609,9 @@ static NSError *audioError(NSString *description) {
 - (BOOL)clear:(NSData *)payload error:(NSError **)error {
     if (payload.length != 8) { *error = audioError(@"Malformed clear packet"); return NO; }
     self.epoch = readU64(payload, 0);
+    // Read it now, because stop resets the player time. Without a valid time, count the whole queue.
+    AVAudioFramePosition left = MAX(0, _scheduledEnd - [self playerTime]);
+    uint64_t cleared[] = {CFSwapInt64HostToLittle(self.epoch), CFSwapInt64HostToLittle(MIN((uint64_t)left, (uint64_t)self.queuedSamples))};
     // stop discards scheduled audio and the currently rendered buffer.
     [self.player stop];
     _scheduledEnd = 0;
@@ -616,7 +619,7 @@ static NSError *audioError(NSString *description) {
     self.queuedSamples = 0;
     atomic_store_explicit(&_playbackQueued, NO, memory_order_relaxed);
     if (self.engine.isRunning) [self.player play];
-    [self emit:5 payload:payload];
+    [self emit:5 payload:[NSData dataWithBytes:cleared length:sizeof cleared]];
     return YES;
 }
 

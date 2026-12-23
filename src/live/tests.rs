@@ -26,10 +26,9 @@ impl Device for DeviceQueue {
         self.1.take()
     }
 
-    fn clear(&mut self) -> Result<()> {
-        self.0.clear();
+    fn clear(&mut self) -> Result<usize> {
         self.1.clear();
-        Ok(())
+        Ok(self.0.drain(..).count())
     }
 
     fn pending_samples(&self) -> usize {
@@ -431,10 +430,9 @@ impl Device for Speakers {
     fn take_stats(&mut self) -> Option<Stats> {
         self.meter.take()
     }
-    fn clear(&mut self) -> Result<()> {
-        self.queued.clear();
+    fn clear(&mut self) -> Result<usize> {
         self.meter.clear();
-        Ok(())
+        Ok(self.queued.drain(..).count())
     }
     fn pending_samples(&self) -> usize {
         self.queued.len()
@@ -800,7 +798,7 @@ fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() 
         fn take_stats(&mut self) -> Option<Stats> {
             self.0.borrow_mut().take_stats()
         }
-        fn clear(&mut self) -> Result<()> {
+        fn clear(&mut self) -> Result<usize> {
             self.0.borrow_mut().clear()
         }
         fn pending_samples(&self) -> usize {
