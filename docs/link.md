@@ -2,7 +2,7 @@
 
 A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping). The Windows [developer command](../packaging/qwen/windows/README.md#talk-to-the-installed-runner) and [desktop app](../packaging/qwen/windows/README.md#answer-games-from-the-desktop-app) link a game the same way.
 
-Use one of the mailbox folders that [mailboxes.json](../src/link/mailboxes.json) lists, or any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently. Give only trusted apps access to the folder. Both files can contain private text.
+Use one of the mailbox folders that [mailboxes.json](../src/link/mailboxes.json) lists, or any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently, until [an app holds the conversation](#when-two-apps-are-running). Give only trusted apps access to the folder. Both files can contain private text.
 
 ## Start a conversation
 
@@ -85,6 +85,12 @@ Every message is an object with `v` (version), `e` (epoch), `s` (sequence number
 - BouBou opens a fresh session on a new `hello`. At startup it answers the last valid hello in a recently written file and counts the existing lines for that epoch as handled. If the file already shows activity beyond `s:1` in that epoch, BouBou advertises its boot without opening a session. It ignores that epoch’s acknowledgements and work, waits for a new epoch, and expires the advertisement after five seconds. It opens nothing from a file older than five seconds until the app writes to it again, and then applies the same rules to the whole file. After five seconds without app status following a normal welcome, BouBou closes the session, stops playback and writes `[]`. The Windows desktop app needs only two seconds if it saw the game's program run and that has ended. An app that missed the welcome can retry its hello.
 - Each side numbers its own messages from 1. `hello` always has `s:1`. In file order handle only messages for this epoch with `s` above the highest handled number. Accept gaps. Drop malformed messages and count them as handled when `e` and `s` can be read.
 - Each `status` includes `ack`, the highest `s` handled from the other side, initially 0. Discard sent messages through that number. Keep only the latest unacknowledged status on each side.
+
+### When two apps are running
+
+BouBou talks to one app at a time. In `boubou run` and the Windows developer command, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because until then a write in another mailbox can still take the conversation. A pause does not release it, but an error other than `not_ready` does.
+
+A second app gets no answer meanwhile. It keeps repeating its `hello` and links after the first has sent no `status` for five seconds. The desktop apps answer it with `not_ready` and the fix "BouBou is in use." instead.
 
 ### Files and encoding
 
