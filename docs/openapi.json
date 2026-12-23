@@ -3639,7 +3639,7 @@
               "string",
               "null"
             ],
-            "description": "Must be `auto`, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "description": "Must be null, `auto`, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
             "pattern": "^(auto|\\s*)$"
           },
           "lang_code": {
@@ -3647,7 +3647,7 @@
               "string",
               "null"
             ],
-            "description": "Must be `auto`, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "description": "Must be null, `auto`, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
             "pattern": "^(auto|\\s*)$"
           },
           "emotion": {
@@ -3655,7 +3655,7 @@
               "string",
               "null"
             ],
-            "description": "Must be empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "description": "Must be null, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
             "pattern": "^\\s*$"
           },
           "style": {
@@ -3663,7 +3663,7 @@
               "string",
               "null"
             ],
-            "description": "Must be empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "description": "Must be null, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
             "pattern": "^\\s*$"
           },
           "sample_rate": {
