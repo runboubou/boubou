@@ -391,6 +391,8 @@ struct Runner {
     inputs: Vec<String>,
     /// The out-of-band requests, as sent.
     asides: Vec<Value>,
+    /// The token limit of each requested reply.
+    limits: Vec<Option<u64>>,
     /// The requests that name a function, as sent.
     chosen: Vec<Value>,
     /// Direct readings and what the link actually passed to playback.
@@ -545,6 +547,15 @@ impl Runner {
         let aside = event["response"]["conversation"] == "none";
         assert!(self.active.is_none(), "a response while another is active");
         assert!(self.pending.is_empty(), "a response while a call waits");
+        let limit = event["response"].get("max_output_tokens");
+        let limit = limit.map(|limit| limit.as_u64().unwrap());
+        self.limits.push(limit);
+        if limit.is_some_and(|limit| limit >= 8192) {
+            self.events.push_back(json!({"type": "error", "error": {
+                "code": "invalid_value", "event_id": event["event_id"],
+                "param": "response.max_output_tokens", "minimum": 1, "maximum": 8191}}));
+            return;
+        }
         let reply = self.replies.pop_front().expect("a scripted reply");
         if event["type"] == "response.create" {
             let response = &event["response"];
@@ -706,6 +717,15 @@ fn script(name: &str) -> Script {
             &[],
             &["Tell me about the ferry.", "Which gate?"],
         ),
+        "message_max_output_tokens_v2.json" => (
+            vec![
+                reply(&[], "Room 41 is in the west wing.", &[]),
+                reply(&[], "Gate A.", &[]),
+                reply(&[], "Platform 2.", &[]),
+            ],
+            &[],
+            &["Which gate?", "Tell me everything.", "Which platform?"],
+        ),
         "empty_reply_falls_back.json" => (vec![reply(ALL, "", &[])], &[], &["Are you there?"]),
         "non_ascii_round_trip.json" => (
             vec![reply(ALL, "Ça va. Café? 你好 😀", &[])],
@@ -776,7 +796,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 21);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -935,6 +955,12 @@ fn replay(name: &str, scenario: &Value) {
         "{name}: a scripted reply was never asked for"
     );
     assert!(runner.pending.is_empty(), "{name}: a call got no output");
+    if name == "message_max_output_tokens_v2.json" {
+        let limits = [Some(1500), None, Some(100_000), Some(100_000), Some(200)];
+        assert_eq!(runner.limits, limits);
+    } else {
+        assert!(runner.limits.iter().all(Option::is_none), "{name}");
+    }
     let outputs: Vec<(&str, &str)> = runner.outputs.iter().map(|(c, o)| (&**c, &**o)).collect();
     assert_eq!(outputs, script.outputs, "{name}");
     let marked = |input: &&String| input.starts_with(STATE_MARK) || input.starts_with(EVENT_MARK);
@@ -3095,6 +3121,10 @@ fn other_runner_errors_stay_private() {
 fn limited(replies: Vec<Reply>, confirmed: bool) -> Game {
     let mut hello = vectors("valid.json")[0].clone();
     hello["v"] = json!(2);
+    limited_with(replies, confirmed, hello)
+}
+
+fn limited_with(replies: Vec<Reply>, confirmed: bool, mut hello: Value) -> Game {
     hello["max_output_tokens"] = json!(60);
     let mut game = Game {
         link: Link::new("m2p7r4tz".into(), talk()),
@@ -3240,6 +3270,139 @@ fn only_a_confirmed_token_limit_explains_an_unfinished_answer() {
                 assert_eq!(game.answers(), [answer]);
             }
         }
+    }
+}
+
+/// The game sends one message of this kind with its own token limit. A held turn sends it in
+/// the review.
+fn send_limited(game: &mut Game, kind: &str, r#gen: u64, offered: Value, limit: u64) {
+    let mut message = match kind {
+        "typed" => json!({"t":"turn","id":"g1","gen":r#gen + 1,"input":"Follow me.","state":{}}),
+        "event" => json!({"t":"event","id":"g1","gen":r#gen,"kind":"arrival","facts":{}}),
+        "ask" => ask("a"),
+        _ => {
+            game.speak(Some("Follow me."));
+            let mut decision = review(game);
+            decision["review"]["max_output_tokens"] = json!(limit);
+            return game.send(decision);
+        }
+    };
+    if kind != "ask" && !(kind == "event" && offered == json!([])) {
+        message["offered"] = offered;
+    }
+    message["max_output_tokens"] = json!(limit);
+    game.send(message);
+}
+
+#[test]
+fn a_message_limit_covers_its_correction_and_follow_up_and_no_other_reply() {
+    for kind in ["typed", "event", "held"] {
+        let mut hello = decision_hello();
+        hello["app_reply"] = json!(true);
+        let again = Reply {
+            calls: &[("c2", "follow", "{}")],
+            ..FOLLOW_CALL
+        };
+        let replies = vec![
+            FOLLOW_CALL,
+            again,
+            text_reply("Here we are."),
+            text_reply("Hello."),
+        ];
+        let mut game = limited_with(replies, true, hello);
+        send_limited(&mut game, kind, 0, json!(ALL), 1500);
+        game.step(0);
+        game.send(json!({"t":"result","call":"c1","status":"refused","reason":"Too far."}));
+        game.step(0);
+        game.send(json!({"t":"result","call":"c2","status":"done"}));
+        game.step(0);
+        game.step(0);
+        assert_eq!(game.says(), ["Here we are."], "{kind}");
+        game.send(json!({"t":"turn","id":"g2","gen":2,"input":"Hello.","state":{},"offered":[]}));
+        game.step(0);
+        assert_eq!(game.says().last().unwrap(), "Hello.", "{kind}");
+        let own = Some(1500);
+        assert_eq!(game.runner.limits, [own, own, own, None], "{kind}");
+    }
+}
+
+#[test]
+fn a_message_keeps_its_limit_while_it_waits() {
+    // An event behind an ask, and a turn behind the result of an earlier action.
+    let mut game = limited(
+        vec![
+            text_reply("41"),
+            text_reply("Welcome."),
+            FOLLOW_CALL,
+            text_reply("Hello."),
+        ],
+        true,
+    );
+    game.ask("a");
+    game.runner.withheld = true;
+    send_limited(&mut game, "event", 0, json!([]), 90);
+    assert_eq!(game.runner.limits, [None], "the event waits");
+    game.runner.withheld = false;
+    game.step(0);
+    game.step(0);
+    game.turn("g2", 1, "Follow me.");
+    game.step(0);
+    send_limited(&mut game, "typed", 1, json!([]), 200);
+    assert_eq!(game.runner.limits, [None, Some(90), None], "the turn waits");
+    game.send(json!({"t":"result","call":"c1","status":"cancelled","reason":"A new order."}));
+    game.step(0);
+    assert_eq!(game.runner.limits, [None, Some(90), None, Some(200)]);
+    assert_eq!(game.says().last().unwrap(), "Hello.");
+}
+
+#[test]
+fn an_impossible_message_limit_fails_only_that_message() {
+    for kind in ["typed", "event", "held", "ask"] {
+        let mut hello = vectors("valid.json")[0].clone();
+        hello["v"] = json!(2);
+        hello["app_reply"] = json!(true);
+        let hi = Reply {
+            tools: ALL,
+            ..text_reply("Hello.")
+        };
+        let mut game = limited_with(vec![hi], true, hello);
+        send_limited(&mut game, kind, 0, json!([]), 100_000);
+        game.step(0);
+        game.step(0);
+        if kind == "ask" {
+            let answer = json!({"id":"a","status":"failed","reason":"too_long"});
+            assert_eq!(game.answers(), [answer]);
+        } else {
+            let line = if kind == "event" {
+                ""
+            } else {
+                "Say that again?"
+            };
+            assert_eq!(game.says(), [line], "{kind}");
+        }
+        game.turn("g2", 2, "Hello.");
+        game.step(0);
+        assert_eq!(game.says().last().unwrap(), "Hello.", "{kind}");
+        assert_eq!(game.runner.limits, [Some(100_000), None], "{kind}");
+        assert!(game.link.session().is_some());
+    }
+}
+
+#[test]
+fn a_message_limit_without_a_confirmation_starts_no_reply() {
+    for kind in ["typed", "event", "held", "ask"] {
+        let mut hello = vectors("valid.json")[0].clone();
+        hello["v"] = json!(2);
+        hello["app_reply"] = json!(true);
+        let mut game = limited_with(vec![text_reply("41")], false, hello);
+        send_limited(&mut game, kind, 0, json!([]), 1500);
+        game.step(0);
+        assert!(game.runner.limits.is_empty(), "{kind}");
+        assert!(game.says().is_empty() && game.answers().is_empty());
+        // Messages without the field still work.
+        game.ask("b");
+        game.step(0);
+        assert_eq!(game.answers()[0]["text"], "41", "{kind}");
     }
 }
 

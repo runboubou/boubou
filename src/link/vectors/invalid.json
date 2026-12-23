@@ -277,5 +277,8 @@
   {"why": "a v1 ask cannot set its timeout", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000}},
   {"why": "a v1 answer has no invalid reason", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "invalid", "field": "timeout_ms", "minimum": 1, "maximum": 2147483647}},
   {"why": "v1 has no incomplete say", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g1", "gen": 1, "text": "The ferry leaves", "final": true, "incomplete": true}},
-  {"why": "v1 has no answer cut by its limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "max_output_tokens"}}
+  {"why": "v1 has no answer cut by its limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "max_output_tokens"}},
+  {"why": "a v1 turn has no reply limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hello.", "state": {}, "offered": [], "max_output_tokens": 1500}},
+  {"why": "a v1 event has no reply limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "max_output_tokens": 1500}},
+  {"why": "a v1 ask has no reply limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": 1500}}
 ]

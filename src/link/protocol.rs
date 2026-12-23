@@ -332,6 +332,9 @@ pub struct Turn {
     pub reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// The most tokens of each reply to this turn, in place of the epoch's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// A decision about one held utterance. Omit the line to let the model answer.
@@ -345,6 +348,9 @@ pub struct Review {
     pub reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// The most tokens of each reply to this turn, in place of the epoch's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Link accepts a subset of Realtime choices. Omission keeps normal selection.
@@ -470,6 +476,9 @@ pub struct Event {
     pub call: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    /// The most tokens of each reply to this event, in place of the epoch's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -485,6 +494,9 @@ pub struct Ask {
         skip_serializing_if = "Option::is_none"
     )]
     pub timeout_ms: Option<Value>,
+    /// The most tokens of the answer, in place of the epoch's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -654,6 +666,7 @@ impl Message {
                     || value.get("offered").is_some_and(Value::is_null)
                     || value.get("reply").is_some_and(Value::is_null)
                     || value.get("tool_choice").is_some_and(Value::is_null)
+                    || value.get("max_output_tokens").is_some_and(Value::is_null)
             })
         {
             return Err("review must be an object without null fields".into());
@@ -795,6 +808,20 @@ impl Message {
         rule(
             any_version || self.v == version,
             "message version must match the reader version",
+        )?;
+        let (limit, line) = match &self.body {
+            Body::Turn(turn) => (turn.max_output_tokens, &turn.reply),
+            Body::Event(event) => (event.max_output_tokens, &event.reply),
+            Body::Ask(ask) => (ask.max_output_tokens, &None),
+            Body::Status(Status {
+                review: Some(review),
+                ..
+            }) => (review.max_output_tokens, &review.reply),
+            _ => (None, &None),
+        };
+        rule(
+            limit.is_none_or(|limit| self.v == 2 && limit > 0 && line.is_none()),
+            "only a v2 message without an app reply can set max_output_tokens, from 1",
         )?;
         match &self.body {
             Body::Hello(hello) => {
