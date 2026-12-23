@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -543,6 +544,118 @@ class SpeechFields(unittest.TestCase):
                 with self.subTest(field=field, value=value):
                     self.assertEqual(self.post(field, value).status_code, 200)
                     self.assertEqual(self.read.pop(), "Hello.")
+
+
+class KokoroText(unittest.TestCase):
+    """The pinned Kokoro handler in the full service, up to the call into the model. The runner has no
+    Chinese or Japanese voice, and an English one says "Chinese letter" for each character."""
+
+    def setUp(self):
+        from queue import Queue
+        import numpy as np
+        from speech_to_speech.api.openai_realtime import server
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+        from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+        from starlette.testclient import TestClient
+
+        self.spoken, read, prompts, stop = [], Queue(), Queue(), threading.Event()
+
+        def pipeline(text, voice, speed):
+            self.spoken.append((voice, text))
+            yield "", "", np.full(2400, 0.5, dtype=np.float32)
+
+        class Kokoro(KokoroTTSHandler):
+            def setup(self):
+                self.backend, self.device, self.blocksize, self.speed = "kokoro", "cpu", 512, 1.0
+                self.voice = self._initial_voice = "af_heart"
+                self.lang_code = self._initial_lang_code = "a"
+                self.pipeline = pipeline
+
+        self.voice = Kokoro(stop, read, Queue())
+        self.line = Queue()
+        model = SimpleNamespace(stop_event=stop, queue_in=prompts, queue_out=Queue(), process=None, _generate=None)
+        self.unit = SimpleNamespace(
+            handlers=[BaseSTTHandler(stop, Queue(), Queue()), model,
+                      SimpleNamespace(queue_in=model.queue_out, queue_out=read), self.voice],
+            text_prompt_queue=prompts, output_queue=self.voice.queue_out, session=None, cancel_scope=CancelScope())
+        # The Qwen3-TTS handler imports PyTorch, which CI does not install.
+        if not find_spec("torch"):
+            sys.modules["torch"] = SimpleNamespace(Tensor=type("Tensor", (), {}))
+            self.addCleanup(sys.modules.pop, "torch")
+        with patch.object(server, "create_app", server.create_app):
+            cuda.voice.order_replies(self.unit, self.line)
+            cuda.voice.read_aloud()
+            self.client = TestClient(server.create_app(pool=[self.unit], stop_event=stop))
+
+    def say(self, text, language=None, key="reply", **fields):
+        from speech_to_speech.pipeline.messages import TTSInput
+
+        self.spoken.clear()
+        item = TTSInput(text=text, tts_language_code=language, response_key=key, **fields)
+        audio = list(self.voice.process(item))
+        self.assertEqual(item.text, text)
+        return audio, [text for _, text in self.spoken]
+
+    def test_a_conversation_leaves_out_what_the_voice_cannot_read(self):
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
+
+        with self.assertLogs(cuda.voice.__name__, "WARNING") as logs:
+            # A detected reply language must not load a voice that the runner lacks.
+            for number, language in enumerate((None, "en", "zh", "ja")):
+                key = f"reply-{number}"
+                self.assertEqual(self.say("你好，请开门。", language, key), ([], []))
+                self.assertEqual(self.say("こんにちは、カタカナ。", language, key), ([], []))
+                audio, spoken = self.say("Sure. 你好，请开门。", language, key)
+                self.assertTrue(audio)
+                self.assertEqual([re.findall(r"\w+", text) for text in spoken], [["Sure"]])
+                self.assertEqual(list(self.voice.process(EndOfResponse(response_key=key))), [AUDIO_RESPONSE_DONE])
+                self.assertEqual(self.say("Hello again.", None, "next")[1], ["Hello again."])
+        self.assertEqual(len(logs.output), 4)
+        self.assertFalse(re.search(r"[\u3000-\u9fff]|Sure", str(logs.output)))
+        # Other scripts are not reduced to such a phrase.
+        for text in ("¿Qué tal? 12 €, αβγ.", "안녕하세요.", "Привет."):
+            self.assertEqual(self.say(text)[1], [text])
+
+    def test_an_exact_line_fails(self):
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.pipeline.events import ResponseFailedEvent
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, GenerateResponseRequest
+
+        service = RealtimeService(text_prompt_queue=self.unit.text_prompt_queue)
+        config = service._state(service.register()).runtime_config
+        for number, line in enumerate(("你好，请开门。", "Open the door, 小明, and come in.")):
+            self.line.put(line)
+            self.unit.text_prompt_queue.put(
+                GenerateResponseRequest(runtime_config=config, response=None, response_key=f"line-{number}"))
+            with self.assertLogs(cuda.voice.__name__, "WARNING"):
+                self.assertFalse(list(self.unit.handlers[1].process(self.unit.text_prompt_queue.get_nowait())))
+                said = []
+                while self.voice.queue_in.qsize():
+                    said += self.voice.process(self.voice.queue_in.get_nowait())
+            self.assertIsInstance(said[0], ResponseFailedEvent)
+            self.assertEqual(said[1:], [AUDIO_RESPONSE_DONE])
+        self.assertFalse(self.spoken)
+
+    def test_an_http_reading_is_refused_only_without_anything_to_read(self):
+        worker = threading.Thread(target=self.voice.run)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(self.voice.stop_event.set)
+
+        def post(text):
+            self.spoken.clear()
+            return self.client.post("/v1/audio/speech", json={"input": text, "response_format": "pcm"})
+
+        for text in ("你好，请开门。", "こんにちは！"):
+            reply = post(text)
+            self.assertEqual((reply.status_code, reply.json()["error"]["code"], reply.json()["error"]["param"]),
+                             (400, "invalid_input", "input"))
+            self.assertFalse(self.spoken)
+            # Nothing says what a reading leaves out, so one with a few such words is read as it is.
+            for text in ("Say 你好 to greet a friend.", "Hello again."):
+                self.assertEqual(post(text).status_code, 200)
+                self.assertEqual(self.spoken, [("af_heart", text)])
 
 
 class Options(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import re
 import runpy
 import subprocess
@@ -855,7 +856,14 @@ async def check_prompts(voice):
              "--qwen3_tts_language", "french", "--qwen3-tts-language=german"]
     assert reply("supertonic:3", options, extra) == "Always reply in German."
     kokoro = reply("kokoro:82m-whisper", ["--tts", "kokoro"], ["--kokoro_lang_code", "e"])
-    assert kokoro == "Reply in the language of the user's latest message."
+    assert kokoro.endswith(" Otherwise reply in English."), kokoro
+    from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+    from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES
+    assert set(voice["KOKORO_LANGUAGES"].values()) == KOKORO_NATIVE_LANGUAGES
+    for language, name in WHISPER_LANGUAGE_TO_LLM_LANGUAGE.items():
+        assert (name.capitalize() in kokoro) == (language in KOKORO_NATIVE_LANGUAGES), name
+    assert reply("kokoro:82m", ["--tts", "kokoro"]) == "Always reply in English."
+    assert reply("chattts:whisper", ["--tts", "chatTTS"]) == "Reply in the language of the user's latest message."
     voice["set_reply_language"](rule)
     from speech_to_speech.LLM.text_prompt import build_text_system_prompt
     from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
@@ -1307,6 +1315,117 @@ def check_kokoro_pause(voice):
         assert np.array_equal(lines, np.concatenate((one, np.zeros(pause, one.dtype), one))), (backend, len(lines))
         end = list(speaker.process(EndOfResponse(response_key="b")))
         assert end == [AUDIO_RESPONSE_DONE], end
+
+
+def kokoro_unit(voice, backend, start="a"):
+    """The pinned Kokoro handler behind order_replies(), up to the call into the model."""
+    from speech_to_speech.pipeline.messages import GenerateResponseRequest, TTSInput
+    from speech_to_speech.TTS.kokoro_handler import KOKORO_LANG_DEFAULT_VOICES, KokoroTTSHandler
+
+    spoken, read, scope, prompts, line = [], Queue(), CancelScope(), Queue(), Queue()
+    service = RealtimeService(text_prompt_queue=prompts)
+    config = service._state(service.register()).runtime_config
+
+    def pipeline(lang, **options):
+        def speak(text, voice, **options):
+            spoken.append((lang, voice, text))
+            sound = np.full(2400, 0.5, dtype=np.float32)
+            yield SimpleNamespace(audio=sound[None]) if backend == "mlx" else ("", "", sound)
+
+        speak.load_voice = lambda name: None
+        return speak
+
+    class Kokoro(KokoroTTSHandler):
+        def setup(self):
+            self.backend, self.device, self.blocksize, self.speed = backend, "cpu", 512, 1.0
+            self.voice = self._initial_voice = KOKORO_LANG_DEFAULT_VOICES[start]
+            self.lang_code = self._initial_lang_code = start
+            self.model = SimpleNamespace(_get_pipeline=pipeline)
+            self._pipeline = self.pipeline = pipeline(start)
+
+    speaker = Kokoro(Event(), read, Queue())
+    model = SimpleNamespace(queue_in=prompts, queue_out=Queue(), stop_event=Event(), process=None, _generate=None)
+    voice["order_replies"](SimpleNamespace(
+        handlers=[model, SimpleNamespace(queue_in=model.queue_out, queue_out=read), speaker],
+        text_prompt_queue=prompts, cancel_scope=scope), line)
+
+    def say(text, language=None, key="reply", **fields):
+        spoken.clear()
+        item = TTSInput(text=text, tts_language_code=language, response_key=key, **fields)
+        said = list(speaker.process(item))
+        assert item.text == text
+        return said, spoken.copy()
+
+    def exact(text):
+        """Read one of an app's own lines."""
+        line.put(text)
+        prompts.put(GenerateResponseRequest(runtime_config=config, response=None, response_key="exact"))
+        assert not list(model.process(prompts.get_nowait()))
+        spoken.clear()
+        said = []
+        while read.qsize():
+            said += speaker.process(read.get_nowait())
+        return said, spoken.copy()
+
+    return say, exact
+
+
+def check_kokoro_languages(voice):
+    """On a Mac the script of a sentence chooses the voice, because a typed message has no language."""
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE
+
+    english, spanish = ("a", "af_heart"), ("e", "ef_dora")
+    chinese, japanese, hindi = ("z", "zf_xiaobei"), ("j", "jf_alpha"), ("h", "hf_alpha")
+    for start, steps in (
+            ("a", (("你好，请开门。", None, chinese), ("Hello again.", None, english),
+                   ("こんにちは。", None, japanese), ("你好！", None, chinese), ("नमस्ते, आप कैसे हैं?", None, hindi),
+                   ("Hello again.", None, english), ("我喜欢 Python 编程。", None, chinese), ("12.", None, chinese),
+                   # Whisper hears Korean, but Kokoro has no voice for it.
+                   ("Hello again.", "ko", english), ("你好。", "zh", chinese), ("Hello again.", "zh", english),
+                   ("Hola.", "es", spanish), ("Hello again.", "ko", english), ("Hola.", "es", spanish),
+                   ("Otra vez.", None, spanish), ("Hello again.", "en", english))),
+            ("e", (("Hola.", None, spanish), ("你好。", None, chinese), ("Hola otra vez.", None, spanish),
+                   ("Hello again.", "ko", ("b", "bm_fable")))),
+            ("b", (("Hello.", None, ("b", "bm_fable")), ("你好。", None, chinese),
+                   ("Hello.", None, ("b", "bm_fable")))),
+            ("z", (("你好。", None, chinese), ("Hello.", None, ("b", "bm_fable"))))):
+        say, exact = kokoro_unit(voice, "mlx", start)
+        for number, (text, language, chosen) in enumerate(steps):
+            said, spoken = say(text, language, f"reply-{number}")
+            assert said and spoken == [(*chosen, text)], (start, text, spoken)
+        said, spoken = exact("你好，请开门。")
+        assert spoken == [(*chinese, "你好，请开门。")] and said[-1] == AUDIO_RESPONSE_DONE, (start, spoken)
+    # Kanji alone are Japanese only in a reply with kana or to spoken Japanese.
+    say, exact = kokoro_unit(voice, "mlx", "j")
+    for key, text, language, chosen in (
+            ("a", "你好！有什么可以帮您？", None, chinese), ("b", "こんにちは。", None, japanese),
+            ("b", "了解。", None, japanese), ("b", "您好，请问您今天需要什么帮助？", None, chinese),
+            ("c", "了解。", "ja", japanese), ("d", "当然可以。", None, chinese),
+            ("d", "用 VS Code 写 Python。", None, chinese),
+            ("e", "こんにちは。", "zh", japanese), ("e", "你好。", "zh", chinese)):
+        assert say(text, language, key)[1] == [(*chosen, text)], (key, text)
+    # A quoted word does not keep the Chinese or Japanese voice for an English sentence.
+    say, exact = kokoro_unit(voice, "mlx")
+    for before, language, text in (
+            ("你好。", None, "In Mandarin, 你好 means hello and is the usual greeting."),
+            ("你好。", "zh", "The word 苹果 means apple in English."),
+            ("こんにちは。", None, "The word ありがとう means thank you in Japanese.")):
+        say(before, language)
+        assert [said[:2] for said in say(text, language)[1]] == [english], text
+    # A few words of Chinese do not change an English voice, which leaves them out. An exact line fails instead.
+    for backend in ("mlx", "kokoro"):
+        say, exact = kokoro_unit(voice, backend)
+        with patch.object(logging.getLogger(voice["__name__"]), "warning") as warning:
+            assert say("Say 你好 to greet a friend.")[1] == [(*english, "Say   to greet a friend.")]
+            assert say("Say さようなら when you leave your friends at home.")[0] and warning.call_count == 1
+            said, spoken = exact("Come in and wait. Say 你好 to greet a friend. Then sit down.")
+            assert warning.call_count == 2 and "你好" not in str(warning.call_args_list)
+        assert spoken == [(*english, "Come in and wait.")], (backend, spoken)
+        assert isinstance(said[-2], ResponseFailedEvent) and said[-1] == AUDIO_RESPONSE_DONE, (backend, said)
+        assert say("Hello again.", key="next")[1] == [(*english, "Hello again.")]
+    # An HTTP reading keeps the startup voice.
+    say, exact = kokoro_unit(voice, "mlx")
+    assert say("Hello 你好，请开门。", key="speech-0")[1][0][:2] == english
 
 
 async def check_mlx_context(voice, handler, lookup):
@@ -3412,6 +3531,7 @@ if __name__ == "__main__":
     check_marked_items(voice)
     check_pocket_text(voice)
     check_kokoro_pause(voice)
+    check_kokoro_languages(voice)
     asyncio.run(check_prompts(voice))
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))

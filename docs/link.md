@@ -60,7 +60,7 @@ Each final `say` has its own `delivery` receipt. Match `e`, `b`, `turn`, `gen` a
 
 | Status | Evidence |
 | --- | --- |
-| `text_only` | The response was text or the host had no output device. The app controls display. |
+| `text_only` | The response was text, the voice could read none of it or the host had no output device. The app controls display. |
 | `completed` | The host received PCM, the audio stream and response finished successfully, and the playback queue drained. |
 | `interrupted` | Cancellation, new input or a device change cut the line short. |
 | `silent` | The app accepted an explicit silent decision. |
@@ -211,7 +211,7 @@ If the field is missing, the host or runner is older or the voice cannot do it, 
 
 The maximum counts Unicode characters. It has nothing to do with the [token limit](#limit-the-length-of-replies) or the [context budget](#choose-the-context-budget). BouBou never cuts a line. It drops a message with a longer one whole and reads nothing.
 
-BouBou reads the line sentence by sentence, and the final `say` has it unchanged. If the user interrupts it or a sentence fails, BouBou does not read the rest.
+BouBou reads the line sentence by sentence, and the final `say` has it unchanged. If the user interrupts it or a sentence fails, BouBou does not read the rest. A sentence fails if it has characters that the voice cannot read, such as Chinese with Kokoro on Linux.
 
 ### Answer a question from the app
 
