@@ -3,20 +3,35 @@
 //! that game is in front. Anything unclear leaves typing only. The same programs
 //! tell whether a game that went quiet still runs.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use serde::Deserialize;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The name of each known game, and its programs that can take held speech, by
-/// the `game` of its `hello`. List only a program that runs nothing but that
-/// game: `java.exe` runs any Java app.
-const GAMES: &[(&str, &str, &[&str])] = &[(
-    "projectzomboid",
-    "Project Zomboid",
-    &["ProjectZomboid64.exe"],
-)];
+/// An app of a shipped mailbox. `mailboxes.json` lists only programs that run nothing but that
+/// app: `java.exe` runs any Java app.
+#[derive(Deserialize)]
+struct Known {
+    /// The `game` of its `hello`.
+    id: String,
+    /// Its name for people.
+    name: String,
+    /// The file names of its programs that can take held speech.
+    programs: Vec<String>,
+}
+
+static KNOWN: LazyLock<Vec<Known>> = LazyLock::new(|| {
+    #[derive(Deserialize)]
+    struct Folder {
+        #[serde(default)]
+        apps: Vec<Known>,
+    }
+    let shipped = include_str!("../../../../link/mailboxes.json");
+    let folders: Vec<Folder> = serde_json::from_str(shipped).expect("valid mailbox list");
+    folders.into_iter().flat_map(|folder| folder.apps).collect()
+});
 
 /// The programs that count as a game, and until when that matters.
-type Term = (&'static [&'static str], Instant);
+type Term = (&'static [String], Instant);
 
 /// Until when the linked game takes held speech, and the programs that count as
 /// that game. The console keeps it up to date, and the key thread asks it at
@@ -122,16 +137,18 @@ fn term(game: Option<(&str, Instant)>) -> Option<Term> {
     game.and_then(|(game, until)| Some((programs(game)?, until)))
 }
 
+fn find(game: &str) -> Option<&'static Known> {
+    KNOWN.iter().find(|known| known.id == game)
+}
+
 /// The programs that count as `game`, if any are known.
-fn programs(game: &str) -> Option<&'static [&'static str]> {
-    let (_, _, programs) = GAMES.iter().find(|(known, ..)| *known == game)?;
-    Some(programs)
+fn programs(game: &str) -> Option<&'static [String]> {
+    Some(&find(game)?.programs)
 }
 
 /// The name of `game` for people, if it is known.
 pub(in crate::windows) fn name(game: &str) -> Option<&'static str> {
-    let (_, name, _) = GAMES.iter().find(|(known, ..)| *known == game)?;
-    Some(name)
+    Some(&find(game)?.name)
 }
 
 /// Whether the talk key can ever count for `game`.
@@ -141,7 +158,7 @@ pub(in crate::windows) fn known(game: &str) -> bool {
 
 /// Whether the program at `path` is one of `programs`. Windows ignores case in
 /// file names.
-fn runs(programs: &[&str], path: &str) -> bool {
+fn runs(programs: &[String], path: &str) -> bool {
     let name = path.rsplit('\\').next().unwrap_or_default();
     programs
         .iter()

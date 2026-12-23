@@ -139,7 +139,7 @@ mod tests {
         for _ in 0..2 {
             for (id, name) in [(std::process::id(), ours), (other.id(), "cmd.exe")] {
                 let first = path(&mut last, id).unwrap();
-                assert!(runs(&[name], first), "{first}");
+                assert!(runs(&[name.into()], first), "{first}");
                 // The same text, not a second read of it.
                 let first = first.as_ptr();
                 assert_eq!(path(&mut last, id).unwrap().as_ptr(), first);
