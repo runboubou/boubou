@@ -284,8 +284,8 @@ impl Talk for Game {
     }
 
     fn press(&mut self, runner: &mut impl Runner, _sink: &mut impl Sink) -> Result<bool> {
-        // Marks the hold on the runner before any of its audio. `tick_game` silences the reply
-        // after this voice tick.
+        // Marks the hold on the runner before any of its audio. `tick_voice` silences the
+        // reply after this.
         self.speech_with(Instant::now(), |event| runner.send_event(event))?;
         Ok(false)
     }
@@ -363,6 +363,31 @@ impl<S: Sink> Guest<Owner, S> for Game {
     }
 }
 
+/// One pass of the talk key. A reply that its press stops is gone before the console refills
+/// the speaker, which would otherwise play more of it until the next pass.
+fn tick_voice<S: Sink>(
+    game: &mut Game,
+    desk: &mut Desk<'_, S>,
+    voice: &mut impl Voice,
+    desktop: bool,
+) -> Result<()> {
+    if desktop {
+        voice.tick(
+            &mut ObservedGame(game),
+            desk.runner,
+            desk.sink,
+            Instant::now(),
+        )?;
+        if game.take_key_reset() {
+            voice.discard(Instant::now());
+            game.unspoken();
+        }
+    } else {
+        voice.tick(game, desk.runner, desk.sink, Instant::now())?;
+    }
+    game.silence(desk)
+}
+
 fn tick_game<S: Sink>(
     game: &mut Game,
     runner: &mut Owner,
@@ -405,22 +430,7 @@ fn tick_game<S: Sink>(
         // A press from before the link or during its setup must not reach the game.
         let speech = !changed && game.takes_speech();
         if speech {
-            if desktop {
-                voice.tick(
-                    &mut ObservedGame(game),
-                    desk.runner,
-                    desk.sink,
-                    Instant::now(),
-                )?;
-                if game.take_key_reset() {
-                    voice.discard(Instant::now());
-                    game.unspoken();
-                }
-            } else {
-                voice.tick(game, desk.runner, desk.sink, Instant::now())?;
-            }
-            // Before the console refills the speaker with the rest of a stopped reply.
-            game.silence(&mut desk)?;
+            tick_voice(game, &mut desk, voice, desktop)?;
         }
         if desktop {
             game.show_mic(voice.mic(Instant::now()));
@@ -470,7 +480,55 @@ fn tick_game<S: Sink>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::turn::FakeSink;
+    use crate::shared::link::DesktopKeyFixture;
+    use crate::windows::turn::{FakeSink, Holds, Script};
+
+    /// Presses once. Like `Lazy`, it clears the speaker but cannot reach the queue.
+    struct Pressed;
+
+    impl Voice for Pressed {
+        fn busy(&self) -> bool {
+            true
+        }
+
+        fn tick(
+            &mut self,
+            talk: &mut impl Talk,
+            _runner: &mut impl Holds,
+            sink: &mut impl Sink,
+            _now: Instant,
+        ) -> Result<Option<Output>> {
+            talk.press(&mut Script::default(), sink)?;
+            sink.clear().unwrap();
+            Ok(None)
+        }
+
+        fn discard(&mut self, _now: Instant) {}
+    }
+
+    #[test]
+    fn a_refill_after_a_press_plays_nothing_of_the_stopped_reply() {
+        for desktop in [false, true] {
+            let mut fixture = DesktopKeyFixture::new();
+            let mut sink = FakeSink::default();
+            let mut queue = Queue::default();
+            // More than the speaker takes at once.
+            queue.push(vec![1; 10 * 24_000]);
+            queue.refill(&mut sink, Instant::now()).unwrap();
+            let played = sink.played.len();
+            assert!(played > 0 && !queue.idle(&sink).unwrap());
+            let mut desk = Desk {
+                runner: &mut Owner::default(),
+                sink: &mut sink,
+                queue: &mut queue,
+                desktop,
+                shown: Vec::new(),
+            };
+            tick_voice(&mut fixture.game, &mut desk, &mut Pressed, desktop).unwrap();
+            queue.refill(&mut sink, Instant::now()).unwrap();
+            assert_eq!((sink.played.len(), sink.pending), (played, 0));
+        }
+    }
 
     #[test]
     fn each_reply_of_a_linked_game_ends_on_the_speaker() {
