@@ -344,6 +344,29 @@ class ParakeetFolders(unittest.TestCase):
         self.assertIn("RuntimeError: load failed", errors)
         self.assertEqual(self.folders(), set())
 
+    def test_the_full_service_gives_back_loading_memory_once_after_the_load(self):
+        from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
+
+        def from_pretrained(model_name, device):
+            nano.load_nemo_state_dict("nemo")
+            steps.append("load")
+            return "model"
+
+        nano = SimpleNamespace(_loader=SimpleNamespace(tempfile=tempfile), from_pretrained=from_pretrained,
+                               load_nemo_state_dict=lambda path: steps.append("unpack"))
+        for libc, trims in ((SimpleNamespace(malloc_trim=lambda pad: steps.append(("trim", pad))), [("trim", 0)]),
+                            (SimpleNamespace(), [])):
+            steps = []
+            handler = object.__new__(ParakeetTDTSTTHandler)
+            handler.device = "cpu"
+            with self.subTest(trims=trims), patch("ctypes.CDLL", return_value=libc), \
+                    patch.dict(sys.modules, {"nano_parakeet": nano, "torch": SimpleNamespace()}):
+                with cuda.parakeet_in_cache(self.root):
+                    handler._setup_nano_parakeet("nvidia/parakeet-tdt-0.6b-v3")
+                self.assertEqual(handler.model, "model")
+                self.assertEqual(steps, ["unpack", "load", *trims])
+                self.assertIs(nano.from_pretrained, from_pretrained)
+
     def test_folders_without_a_lock_are_removed_after_an_hour(self):
         self.folder("old", age=3700)
         recent = self.folder("recent", age=3500)

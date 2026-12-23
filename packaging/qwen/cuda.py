@@ -421,14 +421,23 @@ def parakeet_folder(root):
         yield work
 
 
+def give_back_load_memory():
+    """Return the more than 2 GiB that a finished Parakeet load freed, but glibc would keep, to the system."""
+    # Lower malloc thresholds do so too, but make recognition on a CPU about 1.5 times as slow.
+    # Other C libraries lack this call.
+    with suppress(AttributeError):
+        ctypes.CDLL(None).malloc_trim(0)
+
+
 @contextmanager
 def parakeet_in_cache(root):
-    """Make the pinned Parakeet loader unpack its weights in a parakeet_folder."""
+    """Make the pinned Parakeet loader unpack its weights in a parakeet_folder and give back the memory it needed."""
     import nano_parakeet
     from nano_parakeet import _loader
     from unittest.mock import patch
 
     load = nano_parakeet.load_nemo_state_dict
+    from_pretrained = nano_parakeet.from_pretrained
 
     def unpack(*args, **kwargs):
         # Other threads may use tempfile during the load, so change it only for the loader's module.
@@ -436,7 +445,15 @@ def parakeet_in_cache(root):
                 patch.object(_loader, "tempfile", SimpleNamespace(mkdtemp=partial(mkdtemp, dir=work))):
             return load(*args, **kwargs)
 
-    with patch.object(nano_parakeet, "load_nemo_state_dict", unpack):
+    def load_model(*args, **kwargs):
+        model = from_pretrained(*args, **kwargs)
+        # The loader holds a copy of the weights in RAM until it returns.
+        give_back_load_memory()
+        return model
+
+    # The pinned handler imports from_pretrained when it loads the model.
+    with patch.object(nano_parakeet, "load_nemo_state_dict", unpack), \
+            patch.object(nano_parakeet, "from_pretrained", load_model):
         yield
 
 
@@ -489,10 +506,7 @@ def serve_transcription(cache, relative):
                     finally:
                         tempfile.tempdir = previous_tempdir
 
-            # The load frees about 2.4 GiB that glibc would keep. Other C libraries lack this call.
-            # Lower malloc thresholds free it too, but make recognition about 1.5 times as slow.
-            with suppress(AttributeError):
-                ctypes.CDLL(None).malloc_trim(0)
+            give_back_load_memory()
 
             def recognize(samples, left):
                 texts = []
