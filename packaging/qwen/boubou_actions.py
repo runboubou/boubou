@@ -8,6 +8,7 @@ import threading
 import weakref
 from decimal import Decimal
 from fractions import Fraction
+from types import SimpleNamespace
 from urllib.parse import unquote
 
 
@@ -77,9 +78,11 @@ def negotiate(dispatch, load, *, link=False):
         if not isinstance(settings, dict) or (field == "session" and settings.get("type") == "transcription"):
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
-        async def reject(param, message, code="invalid_value"):
+        async def reject(param, message, code="invalid_value", **limits):
             event = unit.service.make_error(message, "invalid_request_error")
             event.error.code, event.error.param = code, field + "." + param
+            for name, limit in limits.items():
+                setattr(event.error, name, limit)
             if isinstance(raw.get("event_id"), str):
                 event.error.event_id = raw["event_id"]
             await transport.send_events([event])
@@ -90,10 +93,26 @@ def negotiate(dispatch, load, *, link=False):
             tools, choice = effective(cfg.session, settings)
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
-        for confirmation in ("decision_model_confirmed", "decision_turns_confirmed"):
+        for confirmation in ("decision_model_confirmed", "decision_turns_confirmed", "context_budget_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
-        if "decision_model" not in settings and "decision_turns" not in settings:
+        budget = None
+        if field == "session" and "context_budget" in settings:
+            if not link:
+                return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
+            # A runner that cannot count requests leaves the budget unconfirmed.
+            if context_limits := getattr(unit.service, "context_limits", None):
+                asked = settings["context_budget"]
+                # The first read on Linux asks the model server.
+                default, maximum, room = await asyncio.to_thread(
+                    context_limits, cfg, SimpleNamespace(max_output_tokens=settings.get("max_output_tokens")))
+                total = asked.get("total_tokens", default) if isinstance(asked, dict) else None
+                if type(total) is not int or not room < total <= maximum:
+                    return await reject("context_budget.total_tokens",
+                                        f"Choose a whole number of tokens from {room + 1} to {maximum}.",
+                                        minimum=room + 1, maximum=maximum)
+                budget = {"total_tokens": total, "maximum_tokens": maximum}
+        if "decision_model" not in settings and "decision_turns" not in settings and budget is None:
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -132,6 +151,8 @@ def negotiate(dispatch, load, *, link=False):
                     if event.type != "session.updated":
                         continue
                     # Legacy handlers echo unknown session fields. They cannot emit these outer receipts.
+                    if budget and getattr(event.session, "context_budget", None) == settings["context_budget"]:
+                        event.context_budget_confirmed = budget
                     if "decision_turns" in settings and getattr(event.session, "decision_turns", None) == turns:
                         event.decision_turns_confirmed = True
                     if "decision_model" in settings and getattr(event.session, "decision_model", None) == strategy:
@@ -599,6 +620,11 @@ REPLY_TOKENS = 256
 def requested_tokens(config, response):
     requested = getattr(response, "max_output_tokens", None) or getattr(config.session, "max_output_tokens", None)
     return requested if type(requested) is int and requested > 0 else None
+
+
+def context_budget(config, default):
+    """The tokens that a prompt and its reply share: the Link session's own choice, or the runner's default."""
+    return (getattr(config.session, "context_budget", None) or {}).get("total_tokens", default)
 
 
 def limit(config, response):
@@ -1115,7 +1141,7 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
     ctx.input_tokens = len(model.tokenizer.encode(prompt))
     cap = limit(config, response)
     if check_context is not None:
-        check_context(ctx.input_tokens, cap)
+        check_context(config, ctx.input_tokens, cap)
     pieces, finished = [], False
     with model._generation_lock, lm.MLXLockContext(handler_name="MLX-LLM"):
         iterator = lm.mlx_stream_generate(model.model, model.tokenizer, prompt, max_tokens=cap,

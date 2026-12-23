@@ -219,6 +219,37 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertLess(deadlines[0], 15)
         self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
 
+    async def test_a_link_context_budget_is_checked_then_confirmed(self):
+        limits = self.service.context_limits = Mock(return_value=(8192, 32768, 256))
+        # The public API does not have this setting yet.
+        refused = await self.dispatch(context_budget={"total_tokens": 4000}, instructions="must not stick")
+        self.assertEqual((refused.error.code, refused.error.param), ("unsupported_parameter", "session.context_budget"))
+        limits.assert_not_called()
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        self.assertEqual((await self.dispatch(context_budget_confirmed={})).type, "error")
+        for budget in ({"total_tokens": 0}, {"total_tokens": -1}, {"total_tokens": 1.5}, {"total_tokens": 4000.0},
+                       {"total_tokens": "4000"}, {"total_tokens": None}, {"total_tokens": True}, {"total_tokens": 256},
+                       {"total_tokens": 32769}, None, 4000, []):
+            with self.subTest(budget):
+                error = (await self.dispatch(context_budget=budget, instructions="must not stick")).error
+                self.assertEqual((error.code, error.param, error.event_id),
+                                 ("invalid_value", "session.context_budget.total_tokens", "control"))
+                self.assertEqual((error.model_dump()["minimum"], error.model_dump()["maximum"]), (257, 32768))
+        self.assertNotEqual(self.cfg.session.instructions, "must not stick")
+        self.assertEqual(actions.context_budget(self.cfg, 8192), 8192)
+        for budget, total in (({"total_tokens": 257}, 257), ({"total_tokens": 32768}, 32768), ({}, 8192)):
+            with self.subTest(budget):
+                receipt = await self.dispatch(context_budget=budget, decision_turns=True)
+                self.assertEqual(receipt.model_dump()["context_budget_confirmed"],
+                                 {"total_tokens": total, "maximum_tokens": 32768})
+                self.assertTrue(receipt.decision_turns_confirmed)
+                self.assertEqual(actions.context_budget(self.cfg, 8192), total)
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "context_budget_confirmed"))
+        # A runner that cannot count requests, like an older one, only echoes the setting.
+        del self.service.context_limits
+        self.assertFalse(hasattr(await self.dispatch(context_budget={"total_tokens": 4000}),
+                                 "context_budget_confirmed"))
+
     async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
         from boubou_decision import Decider
 

@@ -1081,7 +1081,7 @@ class Context(Fixture):
         cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
         self.prompts, self.wire = prompts, AsyncMock()
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None)
-        negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock())
+        negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock(), link=link)
         self.route = negotiate if link else cuda.voice._order_preparations(
             cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
 
@@ -1177,6 +1177,41 @@ class Context(Fixture):
                 else:
                     self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], limit or 8192 - tokens)
         self.assertEqual(count.call_count, 5)
+
+    def test_link_uses_exactly_the_budget_that_the_app_chose(self):
+        self.connect(link=True)
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))
+        ask = {"conversation": "none", "output_modalities": ["text"], "input": [self.user("Notes")]}
+        with patch.object(self.model.client, "count_tokens") as count, \
+             patch.object(self.model.client, "context_tokens", return_value=32768):
+            for budget, total in ((None, 32768), ({"total_tokens": 4000}, 4000), ({}, 32768)):
+                if budget is not None:
+                    receipt, = self.send("session.update", session={"type": "realtime", "context_budget": budget})
+                    self.assertEqual(receipt.context_budget_confirmed,
+                                     {"total_tokens": total, "maximum_tokens": 32768})
+                for extra in ({}, ask):
+                    for tokens, expected in ((total - 256, "completed"), (total - 255, "failed"), (900, "completed")):
+                        count.return_value = tokens
+                        self.accept("response.create", "response.created",
+                                    response={"tools": [], "tool_choice": "none", **extra})
+                        self.assertEqual(self.events()[-1].response.status, expected, (budget, tokens))
+                        if expected == "completed":
+                            self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], total - tokens)
+                        elif not extra:  # The turn that did not fit is gone.
+                            self.accept("conversation.item.create", "conversation.item.created",
+                                        item=self.user("Where?"))
+
+    def test_link_computes_the_smallest_budget_from_the_reply_room(self):
+        self.connect(link=True)
+        for limit, total, minimum in ((None, 33002, 257), (None, 256, 257), (100, 100, 101), ("inf", 256, 257)):
+            session = {"type": "realtime", "context_budget": {"total_tokens": total}}
+            if limit is not None:
+                session["max_output_tokens"] = limit
+            event, = self.send("session.update", session=session)
+            self.assertEqual((event.error.minimum, event.error.maximum), (minimum, 8192))
+        self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 100})
+        event, = self.send("session.update", session={"type": "realtime", "context_budget": {"total_tokens": 101}})
+        self.assertEqual(event.context_budget_confirmed, {"total_tokens": 101, "maximum_tokens": 8192})
 
     def link_items(self, *items):
         """Add input under client IDs, as the Rust host does. Return the IDs."""

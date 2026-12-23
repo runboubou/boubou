@@ -1377,6 +1377,18 @@ class MLXLink:
             await self.send("conversation.item.create", "conversation.item.created", item={**item, "id": ids[-1]})
         return ids
 
+    def reconnect(self):
+        """The next app's session on the same runner."""
+        self.service.unregister(self.session)
+        self.session = self.unit.session.session_id = self.service.register()
+        self.state = self.service._state(self.session)
+        self.config = self.state.runtime_config
+
+    async def choose(self, budget, expected="session.updated"):
+        await self.send("session.update", expected, session={"type": "realtime", "context_budget": budget})
+        (event,), = self.wire.send_events.await_args.args
+        return event
+
     async def result(self, call, output):
         return await self.add({"type": "function_call_output", "call_id": call, "output": output})
 
@@ -1575,6 +1587,50 @@ async def link_keeps_a_history_summary_longest(link):
     assert len(link.counted) <= 8 and len(link.history()) == 59 and last[0] not in link.history()
 
 
+class WideLink(MLXLink):
+    """A packaged Qwen model, with the reply room of the Mac runner."""
+    REPLY = 1024
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.model.model.args.max_position_embeddings = 262_144
+
+
+async def link_gives_each_session_exactly_its_own_budget(link):
+    link = WideLink(link.voice, type(link.model), link.lookup)
+
+    async def request(kind, size, expected="completed"):
+        text = f"{link.EVENT} " + "x" * size
+        if kind == "ask":
+            return await link.reply(expected, conversation="none", output_modalities=["text"], input=[
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}])
+        await link.add(text)
+        return await link.reply(expected, **(
+            {"tools": [link.lookup], "tool_choice": "required"} if kind == "forced" else {}))
+
+    for budget, total in ((None, 8192), ({"total_tokens": 33_002}, 33_002), ({}, 8192), ({"total_tokens": 2000}, 2000),
+                          ({"total_tokens": 4000}, 4000), ({"total_tokens": 10_000}, 10_000), (None, 8192)):
+        for kind, room in (("turn", total - 1024), ("forced", total - 256), ("ask", total - 1024)):
+            link.reconnect()
+            size = room - len(await request(kind, 0))
+            link.reconnect()
+            if budget is not None:
+                receipt = await link.choose(budget)
+                assert receipt.context_budget_confirmed == {"total_tokens": total, "maximum_tokens": 262_144}
+            await request(kind, size + 1, "input_too_long")
+            assert len(await request(kind, size)) == room, (budget, kind)
+
+
+async def link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model(link):
+    link = WideLink(link.voice, type(link.model), link.lookup)
+    for total in (1024, 262_145):
+        error = (await link.choose({"total_tokens": total}, "error")).error
+        assert (error.minimum, error.maximum) == (1025, 262_144)
+        assert not hasattr(link.config.session, "context_budget")
+    for total in (1025, 262_144):
+        assert (await link.choose({"total_tokens": total})).context_budget_confirmed["total_tokens"] == total
+
+
 async def check_mlx_link(case, *args):
     await case(await MLXLink.connect(*args))
 
@@ -1582,7 +1638,8 @@ async def check_mlx_link(case, *args):
 LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_cannot_fit,
               link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
-              link_keeps_a_history_summary_longest)
+              link_keeps_a_history_summary_longest, link_gives_each_session_exactly_its_own_budget,
+              link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model)
 
 
 def check_mlx_limits(voice, handler, lookup):

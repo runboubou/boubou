@@ -8,6 +8,7 @@ from types import FunctionType
 
 from boubou_actions import (
     _check_tool, _checked_stream, _decimal, _mark_cut, _speech_deltas, _unique_fields, _validate_parameters,
+    context_budget,
 )
 
 
@@ -339,6 +340,9 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 warm_up(self)
                 self.request_timeout = timeout
 
+            def context_tokens(self):
+                return server.context_tokens
+
             def link_context(self, request, turn, options, choice, reserve):
                 # Count through the same authenticated child connection policy as generation.
                 client = self.client.with_options(timeout=5, max_retries=0)
@@ -347,7 +351,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     raise ValueError("Invalid Windows model token count")
                 if choice not in ("assisted", "required"):
                     reserve = _output_limit(turn, options)
-                return (tokens, server.context_tokens), reserve
+                return (tokens, context_budget(turn.runtime_config, server.context_tokens)), reserve
 
             def _generate(self, active_chat, original_chat, turn, optional_kwargs, **kwargs):
                 # 1.1.0 resolves tools and tool_choice here but drops the token
