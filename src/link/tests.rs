@@ -323,6 +323,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["context_budget"] = json!({"total_tokens": 0});
     hello["ask_timeout"] = json!(false);
     hello["turn_tool_choice"] = json!(false);
+    hello["silent_failure"] = json!(true);
     hello["exact_instructions"] = json!(false);
     hello["app_reply_length"] = json!(false);
     hello["max_output_tokens"] = json!("60");
@@ -340,6 +341,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("tool_choice").is_none());
     assert!(welcome.get("ask_timeout").is_none());
     assert!(welcome.get("turn_tool_choice").is_none());
+    assert!(welcome.get("silent_failure").is_none());
     assert!(welcome.get("exact_instructions").is_none());
     assert!(welcome.get("app_reply_length").is_none());
     assert!(welcome.get("max_output_tokens").is_none());
@@ -356,6 +358,11 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(session.get("exact_instructions").is_none());
     assert!(session.get("app_reply_length").is_none());
     assert!(session.get("max_output_tokens").is_none());
+
+    // Version 1 still needs its lines.
+    let mut bare = hello.clone();
+    bare.as_object_mut().unwrap().remove("fallback");
+    assert!(Message::parse_for(&bare.to_string(), 2).is_err());
 
     hello["v"] = json!(4);
     hello["decision_model"] = json!({"future": true});
@@ -736,6 +743,11 @@ fn script(name: &str) -> Script {
             &["Ça va? 你好 😀"],
         ),
         "rewrite_past_16kb.json" => (vec![reply(ALL, "Staying.", &[])], &[], &["Wait here."]),
+        "silent_failure_v2.json" => (
+            vec![text_reply(""), text_reply("Gate A.")],
+            &[],
+            &["Are you there?", "Which gate?"],
+        ),
         "turn_tool_choice_v2.json" => (
             vec![V2_CALL, reply(&[], "The gate is open.", &[])],
             &[("c1", "started")],
@@ -799,7 +811,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 22);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -5145,6 +5157,161 @@ fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
         (&say["text"], &say["heard"]),
         (&json!("Say that again?"), &json!("Hello?"))
     );
+}
+
+fn silent_hello(lines: bool) -> Value {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["v"] = json!(2);
+    hello["silent_failure"] = json!(true);
+    hello["app_reply"] = json!(true);
+    hello["event_reply"] = json!(true);
+    hello["max_output_tokens"] = json!(60);
+    if !lines {
+        hello.as_object_mut().unwrap().remove("fallback");
+    }
+    hello
+}
+
+#[test]
+fn a_silent_failure_ends_a_player_turn_with_one_empty_line() {
+    const REFUSED: Reply = Reply {
+        calls: &[("c1", "missing", "{}")],
+        ..FOLLOW_CALL
+    };
+    for lines in [true, false] {
+        for case in [
+            "empty",
+            "failed",
+            "too long",
+            "stalled",
+            "refused twice",
+            "impossible limit",
+            "held",
+        ] {
+            let first = |text| Reply {
+                tools: ALL,
+                ..text_reply(text)
+            };
+            let replies = match case {
+                "impossible limit" => vec![],
+                "empty" => vec![first("")],
+                "held" => vec![text_reply("")],
+                "refused twice" => vec![
+                    REFUSED,
+                    Reply {
+                        calls: &[("c2", "missing", "{}")],
+                        ..FOLLOW_CALL
+                    },
+                ],
+                _ => vec![first("Partial.")],
+            };
+            let mut game = Game::with_hello(talk(), replies, silent_hello(lines));
+            assert_eq!(game.mail()[0]["silent_failure"], true);
+            match case {
+                "impossible limit" => send_limited(&mut game, "typed", 0, json!([]), 100_000),
+                "held" => {
+                    game.speak(Some("Hello?"));
+                    let decision = review(&mut game);
+                    game.send(decision);
+                }
+                _ => game.turn("g1", 1, "Hello?"),
+            }
+            match case {
+                "failed" | "too long" => {
+                    let response = &mut game.runner.events.back_mut().unwrap()["response"];
+                    response["status"] = json!("failed");
+                    if case == "too long" {
+                        response["status_details"] = json!({"error":{"type":"input_too_long"}});
+                    }
+                }
+                "stalled" => {
+                    game.runner.events.truncate(1);
+                    for _ in 0..31 {
+                        game.status(1, false);
+                        game.step(1_000);
+                    }
+                    assert_eq!(game.runner.cancels, 1);
+                }
+                _ => {}
+            }
+            for _ in 0..3 {
+                game.step(0);
+            }
+            assert_eq!(game.says(), [""], "{case}, lines: {lines}");
+            let mail = game.mail();
+            assert!(mail.iter().all(|m| m["t"] != "delivery"), "{case}");
+            assert_eq!(mail.last().unwrap()["incomplete"], json!(null), "{case}");
+            assert!(game.runner.readings.is_empty(), "{case}");
+            // The link still answers.
+            game.runner.replies.push_back(first("Hello."));
+            game.turn("g2", 2, "Again?");
+            game.step(0);
+            assert_eq!(game.says().last().unwrap(), "Hello.", "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_silent_failure_keeps_a_refused_proposals_line_and_the_apps_own_lines() {
+    let first = Reply {
+        calls: &[("c1", "missing", "{}")],
+        ..FOLLOW_CALL
+    };
+    let second = Reply {
+        text: "Let me try.",
+        ..FOLLOW_CALL
+    };
+    let replies = vec![first, second, FOLLOW_CALL];
+    let mut game = Game::with_hello(talk(), replies, silent_hello(true));
+    game.turn("g1", 1, "Follow me.");
+    game.step(0);
+    game.send(json!({"t":"result","call":"c1","status":"refused","reason":"Busy."}));
+    game.step(0);
+    assert_eq!(game.says(), ["Let me try."]);
+    assert!(game.runner.readings.is_empty());
+
+    game.send(
+        json!({"t":"turn","id":"g2","gen":2,"input":"Hi.","state":{},"offered":[],
+                     "reply":"Welcome."}),
+    );
+    game.step(0);
+    game.send(
+        json!({"t":"event","id":"g3","gen":2,"kind":"bell","facts":{},
+                     "reply":"All aboard."}),
+    );
+    game.step(0);
+    game.step(0);
+    game.turn("g4", 3, "Follow me.");
+    game.step(0);
+    game.send(json!({"t":"result","call":"c1","status":"done","reply":"Following."}));
+    game.step(0);
+    let own = ["Welcome.", "All aboard.", "Following."];
+    assert_eq!(game.runner.readings, own);
+    assert_eq!(game.says()[1..], own);
+}
+
+#[test]
+fn a_silent_failure_replaces_the_line_of_the_first_refused_proposal() {
+    for calls in [&[("c2", "missing", "{}")][..], &[]] {
+        let first = Reply {
+            text: "Let me try.",
+            calls: &[("c1", "missing", "{}")],
+            ..FOLLOW_CALL
+        };
+        let second = Reply {
+            calls,
+            ..FOLLOW_CALL
+        };
+        let replies = vec![first, second];
+        let mut game = Game::with_hello(talk(), replies, silent_hello(true));
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        assert_eq!(game.says(), ["Let me try."]);
+        game.step(0);
+        assert_eq!(game.says(), [""]);
+        assert_eq!(game.runner.responses, 2);
+        assert!(game.runner.readings.is_empty());
+    }
 }
 
 #[test]

@@ -592,6 +592,7 @@ impl Link {
             error: refusal.clone(),
             decision_model: None,
             decision_turns: None,
+            silent_failure: None,
             app_reply: None,
             review_offers: None,
             event_reply: None,
@@ -1285,6 +1286,7 @@ impl Epoch {
             .hello
             .decision_turns
             .filter(|_| strategy == DecisionStatus::Disabled);
+        self.welcome.silent_failure = self.hello.silent_failure;
         self.welcome.app_reply = self.hello.app_reply;
         self.welcome.review_offers = self.hello.review_offers.and(self.welcome.decision_turns);
         self.welcome.event_reply = self.hello.event_reply;
@@ -2250,7 +2252,8 @@ impl Epoch {
     /// Allow one correction with the same tools.
     fn refused(&mut self, mut reply: ReplyTo) {
         if reply.correction {
-            if !reply.spoke || self.welcome.decision_turns.is_none() {
+            let keeps = self.welcome.decision_turns.or(self.welcome.silent_failure);
+            if !reply.spoke || keeps.is_none() {
                 self.fallback(reply.turn, reply.r#gen, 1);
             }
         } else {
@@ -2260,9 +2263,11 @@ impl Epoch {
     }
 
     /// Pick once from no_answer (0) or refused (1). Keep the subtitle even
-    /// if playback is interrupted or synthesis fails.
+    /// if playback is interrupted or synthesis fails. Without lines, or for an app that wants
+    /// none, the turn ends with an empty final say.
     fn fallback(&mut self, turn: String, r#gen: u64, which: usize) {
-        let Some(fallback) = &self.hello.fallback else {
+        let silent = self.welcome.silent_failure.is_some();
+        let Some(fallback) = self.hello.fallback.as_ref().filter(|_| !silent) else {
             return self.end(turn, r#gen, String::new(), Some(DeliveryStatus::Failed));
         };
         let lines = [&fallback.no_answer, &fallback.refused][which];

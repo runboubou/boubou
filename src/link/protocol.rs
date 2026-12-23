@@ -56,6 +56,9 @@ pub struct Hello {
     pub fallback: Option<Fallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_turns: Option<bool>,
+    /// Request that a failed player turn ends without a spoken line. `fallback` is then optional.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silent_failure: Option<bool>,
     /// Omit this request for native selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_model: Option<DecisionRequest>,
@@ -126,6 +129,7 @@ impl Hello {
             voices: BTreeMap::new(),
             fallback: None,
             decision_turns: None,
+            silent_failure: None,
             decision_model: None,
             app_reply: None,
             review_offers: None,
@@ -222,6 +226,8 @@ pub struct Welcome {
     pub decision_model: Option<DecisionStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_turns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silent_failure: Option<bool>,
     /// Only after the runner has confirmed manual response creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
@@ -692,6 +698,7 @@ impl Message {
         }
         if hello && (reader == 1 || v != 2) {
             object.remove("decision_turns");
+            object.remove("silent_failure");
             object.remove("app_reply");
             object.remove("review_offers");
             object.remove("event_reply");
@@ -716,6 +723,7 @@ impl Message {
         }
         for key in [
             "decision_turns",
+            "silent_failure",
             "app_reply",
             "event_reply",
             "talk_key",
@@ -759,7 +767,12 @@ impl Message {
             return Err("decision_model must be a string".into());
         }
         if hello {
-            if object.contains_key("decision_turns") == object.contains_key("fallback")
+            let (turns, fallback) = (
+                object.contains_key("decision_turns"),
+                object.contains_key("fallback"),
+            );
+            if turns && fallback
+                || !turns && !fallback && !object.contains_key("silent_failure")
                 || object
                     .get("fallback")
                     .is_some_and(|value| !value.is_object())
@@ -769,7 +782,7 @@ impl Message {
                     .is_some_and(|tools| tools.iter().all(Value::is_object))
             {
                 return Err(
-                    "provide decision_turns or a fallback object, and a list of tools".into(),
+                    "provide decision_turns, a fallback object or silent_failure, never the first two together, and a list of tools".into(),
                 );
             }
         } else if object
@@ -900,6 +913,7 @@ impl Message {
                 )?;
                 rule(
                     (welcome.decision_turns.is_none()
+                        && welcome.silent_failure.is_none()
                         && welcome.app_reply.is_none()
                         && welcome.event_reply.is_none()
                         && welcome.talk_key.is_none()
