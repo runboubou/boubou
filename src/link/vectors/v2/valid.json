@@ -65,5 +65,10 @@
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "max_output_tokens": 60},
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "unsupported_setting", "fix": "Ask for 1 to 8191 tokens.", "field": "max_output_tokens", "minimum": 1, "maximum": 8191}},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g1", "gen": 1, "text": "The ferry leaves", "final": true, "incomplete": true},
-  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "max_output_tokens"}
+  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "max_output_tokens"},
+  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hello.", "state": {}, "offered": [], "max_output_tokens": 1500},
+  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "max_output_tokens": 1500},
+  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": 1500},
+  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "timeout_ms": 60000, "max_output_tokens": 1500},
+  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": 1500}}
 ]

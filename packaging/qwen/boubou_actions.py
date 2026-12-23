@@ -125,6 +125,14 @@ def negotiate(dispatch, load, *, link=False):
                     budget = {"total_tokens": total, "maximum_tokens": maximum}
                 if cap is not None and (message := limit_error("session.max_output_tokens", cap, total)):
                     return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
+        asked = settings.get("max_output_tokens")
+        if (link and field == "response" and type(asked) is int
+                and (context_limits := getattr(unit.service, "context_limits", None))):
+            # Refuse it here. Later it would look like a turn that does not fit, which leaves the history.
+            default, *_ = await asyncio.to_thread(context_limits, cfg, None)
+            total = context_budget(cfg, default)
+            if message := limit_error("response.max_output_tokens", asked, total):
+                return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
         flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
         if "decision_model" not in settings and not flags and budget is None and cap is None and not host_deadlines:

@@ -181,5 +181,15 @@
   {"why": "a confirmed reply limit is at least 1", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "max_output_tokens": 0}},
   {"why": "a pending welcome cannot confirm a reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Please wait."}, "max_output_tokens": 60}},
   {"why": "only a final say can be incomplete", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g1", "gen": 1, "text": "The ferry leaves", "final": false, "incomplete": true}},
-  {"why": "a whole say omits incomplete", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g1", "gen": 1, "text": "The ferry leaves", "final": true, "incomplete": false}}
+  {"why": "a whole say omits incomplete", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g1", "gen": 1, "text": "The ferry leaves", "final": true, "incomplete": false}},
+  {"why": "a turn with an app reply has no reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hello.", "state": {}, "offered": [], "reply": "Hello.", "max_output_tokens": 1500}},
+  {"why": "an event with an app reply has no reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "reply": "Hello.", "max_output_tokens": 1500}},
+  {"why": "a review with an app reply has no reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "reply": "Hello.", "max_output_tokens": 1500}}},
+  {"why": "the reply limit of a turn is at least 1", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hello.", "state": {}, "offered": [], "max_output_tokens": 0}},
+  {"why": "the reply limit of an event is at least 1", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "max_output_tokens": 0}},
+  {"why": "the reply limit of an ask is at least 1", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": 0}},
+  {"why": "the reply limit of a review is at least 1", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": 0}}},
+  {"why": "the reply limit of an ask is an integer", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": "1500"}},
+  {"why": "the reply limit of a review is not null", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": null}}},
+  {"why": "a result has no reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "result", "call": "c1", "status": "done", "max_output_tokens": 1500}}
 ]

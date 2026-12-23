@@ -377,6 +377,8 @@ struct ReplyTo {
     pending_input: Option<(String, String)>,
     tools: Vec<Offer>,
     choice: Option<ToolChoice>,
+    /// The token limit that the app's message set, also for a correction and a follow-up.
+    max_output_tokens: Option<u64>,
     correction: bool,
     /// Whether this answers an event the app reported rather than the player.
     event: bool,
@@ -814,6 +816,8 @@ impl Link {
             Body::Event(event)
                 if talking
                     && (event.reply.is_none() || epoch.welcome.event_reply.is_some())
+                    && (event.max_output_tokens.is_none()
+                        || epoch.welcome.max_output_tokens.is_some())
                     && (event.offered.is_none()
                         || epoch.welcome.decision_turns.is_some()
                             && event.r#gen == epoch.r#gen
@@ -834,7 +838,10 @@ impl Link {
                 epoch.result(outcome, out, now);
             }
             Body::Ask(ask)
-                if talking && (ask.timeout_ms.is_none() || epoch.welcome.ask_timeout.is_some()) =>
+                if talking
+                    && (ask.timeout_ms.is_none() || epoch.welcome.ask_timeout.is_some())
+                    && (ask.max_output_tokens.is_none()
+                        || epoch.welcome.max_output_tokens.is_some()) =>
             {
                 epoch.ask(ask, now);
             }
@@ -1856,6 +1863,7 @@ impl Epoch {
         mut tools: Vec<Offer>,
         reply: Option<String>,
         choice: Option<ToolChoice>,
+        max_output_tokens: Option<u64>,
     ) -> Option<Next> {
         if let Some(text) = reply {
             return Some(Next::Reading {
@@ -1863,6 +1871,9 @@ impl Epoch {
                 r#gen,
                 text,
             });
+        }
+        if max_output_tokens.is_some() {
+            self.welcome.max_output_tokens?;
         }
         // Narrow both the model request and the proposals we can forward, including a correction.
         if let Some(selection) = &choice {
@@ -1883,6 +1894,7 @@ impl Epoch {
             pending_input: None,
             tools,
             choice,
+            max_output_tokens,
             correction: false,
             event: false,
             after_action: false,
@@ -1903,6 +1915,7 @@ impl Epoch {
             self.offered(&turn.offered),
             turn.reply,
             turn.tool_choice,
+            turn.max_output_tokens,
         ) else {
             return;
         };
@@ -2081,6 +2094,7 @@ impl Epoch {
                     tools,
                     review.reply,
                     review.tool_choice,
+                    review.max_output_tokens,
                 )
             });
             if !matches!(next, Some(Next::Reply(_))) {
@@ -2366,7 +2380,7 @@ impl Epoch {
                 return;
             }
             let s = self.speaking.take().expect("transcribed speech");
-            if let Some(next) = self.answer(s.turn, s.r#gen, s.tools, None, None) {
+            if let Some(next) = self.answer(s.turn, s.r#gen, s.tools, None, None, None) {
                 self.next.push_front(next);
             }
         }
@@ -2417,6 +2431,7 @@ impl Epoch {
                         pending_input: None,
                         tools: self.offered(&event.offered.unwrap_or_default()),
                         choice: None,
+                        max_output_tokens: event.max_output_tokens,
                         correction: false,
                         event: true,
                         after_action: false,
@@ -2430,7 +2445,7 @@ impl Epoch {
                         self.next.push_front(Next::Reply(reply));
                         return;
                     }
-                    let response = if reply.tools.is_empty() {
+                    let mut response = if reply.tools.is_empty() {
                         // An event or follow-up can disable tools for just this reply.
                         json!({"tools": [], "tool_choice": "none"})
                     } else if let Some(choice) = &reply.choice {
@@ -2443,6 +2458,9 @@ impl Epoch {
                         }
                         json!({})
                     };
+                    if let Some(limit) = reply.max_output_tokens {
+                        response["max_output_tokens"] = json!(limit);
+                    }
                     return self.request(Target::Reply(reply), response, out, now + REPLY_LIMIT);
                 }
                 Next::Event(Event { id: turn, .. }) | Next::Reply(ReplyTo { turn, .. }) => {
@@ -2453,7 +2471,7 @@ impl Epoch {
         if let Some((ask, deadline)) = self.ask.take() {
             // `conversation: "none"` prevents history writes. The other fields prevent
             // history reads, inherited instructions and tool settings, and speech.
-            let response = json!({
+            let mut response = json!({
                 "conversation": "none",
                 "output_modalities": ["text"],
                 "instructions": ask.instructions,
@@ -2461,6 +2479,9 @@ impl Epoch {
                 "tool_choice": "none",
                 "input": [user_message(&ask.input)],
             });
+            if let Some(limit) = ask.max_output_tokens {
+                response["max_output_tokens"] = json!(limit);
+            }
             self.request(Target::Ask(ask.id), response, out, deadline);
         }
     }
@@ -2653,7 +2674,10 @@ impl Epoch {
                 out.note(format!(
                     "The runner rejected response.create for the {purpose}."
                 ));
-                let status = if event["error"]["code"] == "input_too_long" {
+                // No shorter input can make room for a reply limit as large as the context budget.
+                let status = if event["error"]["code"] == "input_too_long"
+                    || event["error"]["param"] == "response.max_output_tokens"
+                {
                     "input_too_long"
                 } else {
                     "failed"

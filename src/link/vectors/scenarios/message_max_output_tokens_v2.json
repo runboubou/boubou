@@ -1,0 +1,202 @@
+{
+  "about": "A v2 game with a confirmed limit of 60 tokens sets another limit on single messages. An ask gets 1,500 and the turn after it 60 again. A turn and an ask with more than the model can hold fail alone, and the conversation goes on.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game asks for replies of at most 60 tokens.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 60}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello, and the runner confirms the limit.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms max_output_tokens. The game can now set it on a message too.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "max_output_tokens": 60}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game reads the confirmation.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome and ask for notes, which can use 1,500 tokens.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Summarize the notes.", "input": "West wing.\nRoom 41.", "max_output_tokens": 1500}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou sends 1,500 with this request only.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 1600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The whole answer.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a1", "status": "done", "text": "Room 41 is in the west wing."}
+      ]
+    },
+    {
+      "ms": 1750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game stores the notes.",
+      "handle": [2]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the answer. The next turn sets no limit.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "turn", "id": "g1", "gen": 1, "input": "Which gate?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "This reply can use the 60 tokens of the epoch again.",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 2600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The final say.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g1", "gen": 1, "text": "Gate A.", "final": true}
+      ]
+    },
+    {
+      "ms": 2750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [3]
+    },
+    {
+      "ms": 3000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the line. A turn asks for 100,000 tokens.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 7, "t": "turn", "id": "g2", "gen": 2, "input": "Tell me everything.", "state": {}, "offered": [], "max_output_tokens": 100000}
+      ]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "The runner holds 8,192 tokens for a request and its reply, so it refuses this one.",
+      "handle": [6, 7]
+    },
+    {
+      "ms": 3600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The turn gets no answer, so BouBou reads a fallback line. The link stays up.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "say", "turn": "g2", "gen": 2, "text": "Say that again?", "final": true}
+      ]
+    },
+    {
+      "ms": 3750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g2.",
+      "handle": [4]
+    },
+    {
+      "ms": 4000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the line. An ask makes the same mistake.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "ack": 4, "gen": 2, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 9, "t": "ask", "id": "a2", "instructions": "Summarize the notes.", "input": "West wing.\nRoom 41.", "max_output_tokens": 100000}
+      ]
+    },
+    {
+      "ms": 4100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "The runner refuses it too.",
+      "handle": [8, 9]
+    },
+    {
+      "ms": 4600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "An ask says that it is too long.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "answer", "id": "a2", "status": "failed", "reason": "too_long"}
+      ]
+    },
+    {
+      "ms": 4750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game keeps its old notes.",
+      "handle": [5]
+    },
+    {
+      "ms": 5000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the answer. The next turn asks for at most 200 tokens.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 10, "t": "status", "ack": 5, "gen": 2, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 11, "t": "turn", "id": "g3", "gen": 3, "input": "Which platform?", "state": {}, "offered": [], "max_output_tokens": 200}
+      ]
+    },
+    {
+      "ms": 5100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou sends 200 with this reply.",
+      "handle": [10, 11]
+    },
+    {
+      "ms": 5600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The conversation goes on.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "say", "turn": "g3", "gen": 3, "text": "Platform 2.", "final": true}
+      ]
+    },
+    {
+      "ms": 5750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g3.",
+      "handle": [6]
+    }
+  ]
+}

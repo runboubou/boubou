@@ -126,8 +126,8 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 
 | Message | Fields and handling |
 | --- | --- |
-| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). |
-| App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event) or [offer tools](#decision-turns). Ordinary events have no tools. |
+| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). Without a typed reply, it can set its own [token limit](#set-another-limit-for-one-message). |
+| App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event) or [offer tools](#decision-turns). Without an exact reply, it can set its own [token limit](#set-another-limit-for-one-message). Ordinary events have no tools. |
 | BouBou → `delivery` | [Decision turns](#decision-turns) only. A receipt for one final `say`. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | App → `key` | `up` and `at`, v2 only, once [confirmed](#report-the-talk-key). |
@@ -398,6 +398,21 @@ After the confirmation, BouBou marks each reply that reached the limit, even one
 
 A limit is not a style. For short lines, also ask for them in `instructions`.
 
+#### Set another limit for one message
+
+After the same confirmation, a `turn`, an `event`, an `ask` or a [`status.review`](#answer-a-question-from-the-app) can carry its own `max_output_tokens`, a whole number from 1. For example, spoken replies can stay at 60 tokens while a request for notes gets 1,500:
+
+```json
+{"v":2,"e":"k3h9x0qa","s":3,"t":"ask","id":"a1","instructions":"Summarize the notes.","input":"West wing.\nRoom 41.","max_output_tokens":1500}
+```
+
+It replaces the limit of the epoch for every reply to that message, including the one permitted correction and the follow-up after its action. The next message uses the limit of the epoch again. To use only such limits, ask for an ordinary number in `hello` first.
+
+- A large limit on a `turn`, an `event` or a review can [remove older turns](#content-limit) from the history to make room. They stay removed for the rest of the epoch. An `ask` never removes any.
+- The number must be below the context budget. Otherwise only that message fails, and no older turn is removed. An `ask` fails with `too_long`. The others end without an answer, as when a turn does not fit, but their words stay in the conversation.
+- Leave the field out next to an exact `reply`, which does not use the model. BouBou drops a message that has both, and one whose number is not a whole number from 1.
+- If the `welcome` has no `max_output_tokens`, leave the field out. BouBou drops a request that has it and sends no answer.
+
 ## Realtime mapping
 
 See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou/boubou/issues/168) for socket semantics and limits. File delivery, epochs, acknowledgements, generations and the request queue are specific to the mailbox.
@@ -409,7 +424,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | v2 `hello.decision_turns` | [`session.decision_turns:true`](../API.md#decision-turns) in the first `session.update`. Wait for server-only top-level `decision_turns_confirmed:true` in `session.updated`. |
 | v2 `hello.exact_instructions` | [`session.exact_instructions:true`](../API.md#exact-instructions) in the first `session.update`. Wait for server-only top-level `exact_instructions_confirmed:true` in `session.updated`. |
 | v2 `hello.context_budget` | Mailbox only. The private link sends it as `session.context_budget` in the first `session.update` and waits for server-only top-level `context_budget_confirmed` in `session.updated`. The public socket refuses it with `unsupported_parameter`. |
-| v2 `hello.max_output_tokens` | `session.max_output_tokens` in the first `session.update`. The private link waits for server-only top-level `max_output_tokens_confirmed:true` in `session.updated`, because older runners echo the value without checking it. `say.incomplete` is a `response.done` with status `incomplete` and reason `max_output_tokens`. |
+| v2 `hello.max_output_tokens` | `session.max_output_tokens` in the first `session.update`. The private link waits for server-only top-level `max_output_tokens_confirmed:true` in `session.updated`, because older runners echo the value without checking it. The field of a single message is `response.max_output_tokens` in each `response.create` for it. `say.incomplete` is a `response.done` with status `incomplete` and reason `max_output_tokens`. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |

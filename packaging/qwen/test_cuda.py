@@ -1384,6 +1384,35 @@ class Context(Fixture):
                     if status == "incomplete":
                         self.assertEqual(done.response.status_details.reason, "max_output_tokens")
 
+    def test_link_refuses_an_impossible_limit_of_one_message(self):
+        self.connect(link=True)
+        self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 60})
+        self.link_items(f"{self.STATE} old " + "x" * 3000, "Old words")
+        self.link_reply()
+        ask = {"conversation": "none", "output_modalities": ["text"], "input": [self.user("Notes")]}
+        for budget, total in ((None, 8192), ({"total_tokens": 7000}, 7000)):
+            if budget:
+                self.accept("session.update", "session.updated", session={"type": "realtime", "context_budget": budget})
+            for fields in ({}, ask):
+                with self.subTest(total=total, fields=fields):
+                    self.link_items("Tell me everything.")
+                    before, counted = self.link_history(), len(self.posts("/v1/responses/input_tokens"))
+                    event, = self.send("response.create", response={
+                        "tools": [], "tool_choice": "none", **fields, "max_output_tokens": total})
+                    self.assertEqual((event.error.code, event.error.param, event.error.maximum, event.error.event_id),
+                                     ("invalid_value", "response.max_output_tokens", total - 1, "client"))
+                    self.assertEqual(self.link_history(), before)
+                    self.assertEqual(len(self.posts("/v1/responses/input_tokens")), counted)
+                    # The next reply works, and only a reply that sets its own limit leaves the session's.
+                    for own, limit in ((1500, 1500), (None, 60)):
+                        sent = self.link_reply(**fields, **({"max_output_tokens": own} if own else {}))
+                        self.assertEqual(self.replies()[-1]["max_output_tokens"], limit)
+                        self.assertEqual("Old words" in sent, fields is not ask)
+        # A large limit that fits only without the older turns keeps its value.
+        self.link_items("Tell me everything.")
+        self.assertNotIn("Old words", self.link_reply(max_output_tokens=6000))
+        self.assertEqual(self.replies()[-1]["max_output_tokens"], 6000)
+
     def test_link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(self):
         from unittest.mock import Mock
 
