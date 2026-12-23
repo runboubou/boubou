@@ -1485,12 +1485,27 @@ impl Door {
     /// Admits no one new and releases the port. Requests already admitted, and robots still
     /// waiting for an answer, are told that Boubou is stopping.
     fn stop_admission(&self) {
-        // Before the questions go, so that a waiting robot is not told it was denied.
-        self.closing.store(true, Ordering::SeqCst);
-        self.asks.0.lock().unwrap().clear();
+        close(&self.closing, &self.asks);
         if let Some(admitting) = self.admitting.take() {
             let _ = admitting.join();
         }
+    }
+
+    /// Runs `work`. If `stopped` is set meanwhile, stops admission at once instead of afterwards.
+    pub(crate) fn close_on_stop<T>(&self, stopped: &AtomicBool, work: impl FnOnce() -> T) -> T {
+        let (closing, asks) = (&self.closing, &self.asks);
+        thread::scope(|scope| {
+            // Dropped when `work` ends, even by a panic, which ends the thread.
+            let (_working, ended) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                while ended.recv_timeout(WAITING) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    if stopped.load(Ordering::SeqCst) {
+                        return close(closing, asks);
+                    }
+                }
+            });
+            work()
+        })
     }
 
     /// Waits for the next browser, calling `idle` meanwhile so the model's session stays alive.
@@ -1659,6 +1674,13 @@ impl Door {
         }
         Ok(())
     }
+}
+
+/// Tells the thread that admits connections to release the port, and drops the open questions.
+fn close(closing: &AtomicBool, asks: &Prompts) {
+    // Before the questions go, so that a waiting robot is not told it was denied.
+    closing.store(true, Ordering::SeqCst);
+    asks.0.lock().unwrap().clear();
 }
 
 fn lock_file(folder: &Path) -> Result<File> {
@@ -7179,6 +7201,21 @@ mod tests {
         assert_eq!(door.approvals.get(WS), None);
         let refused = TcpStream::connect(address(&link)).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn stopping_while_the_runner_is_replaced_discards_pending_approvals() {
+        let cache = cache();
+        let (door, link) = lan(&cache, offers(model_server()), false);
+        let began = Instant::now();
+        let mut robot = TcpStream::connect(address(&link)).unwrap();
+        write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
+        question(&door);
+        let reply = door.close_on_stop(&AtomicBool::new(true), || exchange(robot, ""));
+        api_refusal(&reply, 503, "shutting_down");
+        assert!(began.elapsed() < ASKING, "The question stayed open");
+        assert_eq!(door.approvals.get(WS), None);
         fs::remove_dir_all(cache).unwrap();
     }
 
