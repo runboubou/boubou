@@ -1378,8 +1378,7 @@ def check_kokoro_languages(voice):
     chinese, japanese, hindi = ("z", "zf_xiaobei"), ("j", "jf_alpha"), ("h", "hf_alpha")
     for start, steps in (
             ("a", (("你好，请开门。", None, chinese), ("Hello again.", None, english),
-                   ("こんにちは。", None, japanese), ("了解。", None, japanese),
-                   ("您好，请问您今天需要什么帮助？", None, chinese), ("नमस्ते, आप कैसे हैं?", None, hindi),
+                   ("こんにちは。", None, japanese), ("你好！", None, chinese), ("नमस्ते, आप कैसे हैं?", None, hindi),
                    ("Hello again.", None, english), ("我喜欢 Python 编程。", None, chinese), ("12.", None, chinese),
                    # Whisper hears Korean, but Kokoro has no voice for it.
                    ("Hello again.", "ko", english), ("你好。", "zh", chinese), ("Hello again.", "zh", english),
@@ -1391,11 +1390,28 @@ def check_kokoro_languages(voice):
                    ("Hello.", None, ("b", "bm_fable")))),
             ("z", (("你好。", None, chinese), ("Hello.", None, ("b", "bm_fable"))))):
         say, exact = kokoro_unit(voice, "mlx", start)
-        for text, language, chosen in steps:
-            said, spoken = say(text, language)
+        for number, (text, language, chosen) in enumerate(steps):
+            said, spoken = say(text, language, f"reply-{number}")
             assert said and spoken == [(*chosen, text)], (start, text, spoken)
         said, spoken = exact("你好，请开门。")
         assert spoken == [(*chinese, "你好，请开门。")] and said[-1] == AUDIO_RESPONSE_DONE, (start, spoken)
+    # Kanji alone are Japanese only in a reply with kana or to spoken Japanese.
+    say, exact = kokoro_unit(voice, "mlx", "j")
+    for key, text, language, chosen in (
+            ("a", "你好！有什么可以帮您？", None, chinese), ("b", "こんにちは。", None, japanese),
+            ("b", "了解。", None, japanese), ("b", "您好，请问您今天需要什么帮助？", None, chinese),
+            ("c", "了解。", "ja", japanese), ("d", "当然可以。", None, chinese),
+            ("d", "用 VS Code 写 Python。", None, chinese),
+            ("e", "こんにちは。", "zh", japanese), ("e", "你好。", "zh", chinese)):
+        assert say(text, language, key)[1] == [(*chosen, text)], (key, text)
+    # A quoted word does not keep the Chinese or Japanese voice for an English sentence.
+    say, exact = kokoro_unit(voice, "mlx")
+    for before, language, text in (
+            ("你好。", None, "In Mandarin, 你好 means hello and is the usual greeting."),
+            ("你好。", "zh", "The word 苹果 means apple in English."),
+            ("こんにちは。", None, "The word ありがとう means thank you in Japanese.")):
+        say(before, language)
+        assert [said[:2] for said in say(text, language)[1]] == [english], text
     # A few words of Chinese do not change an English voice, which leaves them out. An exact line fails instead.
     for backend in ("mlx", "kokoro"):
         say, exact = kokoro_unit(voice, backend)

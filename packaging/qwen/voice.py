@@ -786,18 +786,20 @@ def kokoro_text(code, text):
     return re.sub(f"[{unread}]+", " ", text) if unread else text
 
 
-def kokoro_language(voice, text, language):
+def kokoro_language(voice, text, language, japanese=False):
     """Choose the language for one sentence of Kokoro from its script, or keep the recognized `language`.
 
     A typed message has none. The voice then keeps the language it spoke last.
+    `japanese` says that the same reply already had kana.
     """
     code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
     han, kana, hindi, words = (len(re.findall(script, text)) for script in (
         f"[{HAN}]", f"[{KANA}]", "[\u0900-\u097f]", "[A-Za-z\u00c0-\u024f]+"))
-    # One foreign word does not change the voice.
-    if (wide := han + kana) > words or wide and code in "jz":
-        # A Japanese sentence without kana is short.
-        return "ja" if kana or code == "j" and han <= 10 else "zh"
+    # One foreign word does not change the voice. A word has about two Han characters, so a Chinese or
+    # Japanese voice also keeps a sentence with as many foreign words as its own.
+    if han * (2 if code in "jz" else 1) + kana > words:
+        # Without kana, only a short sentence after recognized Japanese or in a reply with kana is Japanese.
+        return "ja" if kana or code == "j" and (language == "ja" or japanese) and han <= 10 else "zh"
     if hindi > words:
         return "hi"
     if words and code in "hjz":
@@ -1454,14 +1456,17 @@ def order_replies(unit, link_line=None):
 
     if kokoro:
         read_sentence, warned = getattr(voice, f"_process_{voice.backend}"), object()
+        japanese = None  # The last reply with kana.
 
         def read_script(text, language=None, *, tts_input, **options):
-            nonlocal warned
+            nonlocal warned, japanese
             key = tts_input.response_key
             # An HTTP reading has no session whose end restores the startup voice, and cannot say what it left out.
             if not (key or "").startswith("speech-"):
                 if voice.backend == "mlx":
-                    language = kokoro_language(voice, text, language)
+                    if re.search(f"[{KANA}]", text):
+                        japanese = key
+                    language = kokoro_language(voice, text, language, key is not None and key == japanese)
                 elif language in ("hi", "ja", "zh"):
                     language = None  # The Linux runner has no voices for these.
                 code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
