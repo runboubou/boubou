@@ -77,7 +77,7 @@ def spell_numbers(text):
 def chattts(work):
     import ChatTTS
 
-    speaker = (VOICES / "chattts.txt").read_text().strip()
+    speaker = (VOICES / "chattts.txt").read_text(encoding="utf-8").strip()
 
     class Chat(ChatTTS.Chat):
         # ChatTTS drops digits unless a text normalizer is registered, and the upstream handler registers none.
@@ -90,11 +90,15 @@ def chattts(work):
         def sample_random_speaker(self):
             return speaker
 
+        # ChatTTS splits a text into a batch, and the handler streams only its first sentence.
+        def infer(self, text, stream=False, *args, **kwargs):
+            kwargs.setdefault("split_text", not stream)
+            return super().infer(text, stream, *args, **kwargs)
+
     ChatTTS.Chat = Chat
     # The upstream handler loads ChatTTS from asset/ in the working directory, linked here by arguments().
     os.chdir(work)
-    # ChatTTS splits a multi-sentence input into a batch, and the handler streams only its first sentence.
-    return ["--tts", "chatTTS", "--chat_tts_device", "cpu", "--stream_batch_sentences", "1"]
+    return ["--tts", "chatTTS", "--chat_tts_device", "cpu"]
 
 
 # Speech options per profile family, given the speech model that profile owns.
@@ -106,7 +110,8 @@ TTS = {
                             "--kokoro_voice", str(Path(path, "voices/af_heart.safetensors"))],
     # 0.1 and 0.2 checkpoints name voices only by ID. On 0.8 this ID is Bruno, the upstream default.
     "kitten-tts": lambda path: ["--tts", "kitten", "--kitten_model_name", path, "--kitten_voice", "expr-voice-3-m"],
-    "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en"],
+    "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en",
+                            "--phonon_tts_max_trailing_silence_ms", "120"],
     "pocket-tts": pocket,
     "supertonic": supertonic,
     "chattts": chattts,
@@ -231,7 +236,7 @@ def arguments(model_id, cache, manifest, work):
         "--mac-optimal-settings",
         "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
         *stt,
-        "--llm_backend", "mlx-lm", "--model_name", snapshots[llm],
+        "--llm_backend", "mlx-lm", "--model_name", snapshots[llm], "--stream_batch_sentences", "1",
         *speech,
     ]
 
@@ -324,6 +329,20 @@ def drop_failure_text():
     if not isinstance(getattr(llm, "PROVIDER_FAILURE_FALLBACK", None), str):
         raise RuntimeError("The runner's failure text changed.")
     llm.PROVIDER_FAILURE_FALLBACK = ""
+
+
+def speak_by_sentence():
+    """Split replies with Boubou's rules, so that a voice gets each sentence as soon as it is complete."""
+    from importlib import import_module
+
+    names = ["base_openai_compatible_language_model"]
+    if sys.platform == "darwin":
+        names.append("language_model")
+    for name in names:
+        llm = import_module(f"speech_to_speech.LLM.{name}")
+        if not callable(getattr(llm, "sent_tokenize_preserving_markdown_code", None)):
+            raise RuntimeError("The runner's sentence splitter changed.")
+        llm.sent_tokenize_preserving_markdown_code = lambda text, tokenizer: actions.speech_pieces(text)
 
 
 # Pocket splits only at the plain marks.
@@ -553,11 +572,15 @@ def name_active_reply(service):
     service.handle_response_create = handle
 
 
+SENTENCE_PAUSE_MS = 160
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
     from types import SimpleNamespace
 
+    import numpy as np
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
@@ -576,6 +599,12 @@ def order_replies(unit, link_line=None):
     # Clear while an MLX voice has a sentence but no sound yet.
     voice_started = threading.Event()
     voice_started.set()
+    kokoro = False
+    if getattr(voice, "backend", None) == "mlx":
+        from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+        kokoro = isinstance(voice, KokoroTTSHandler)
+    # The reply of the last sentence that made a sound.
+    heard = None
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
@@ -1061,6 +1090,7 @@ def order_replies(unit, link_line=None):
             yield item
 
     def synthesize(item):
+        nonlocal heard
         key = item.response_key
         if isinstance(item, EndOfResponse):
             # Even a cancelled reply's end passes through the same FIFO after
@@ -1089,9 +1119,15 @@ def order_replies(unit, link_line=None):
             stop_speech.clear()
         if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
             voice_started.clear()
+        # Kokoro on MLX trims the silence around each sentence. Put a pause between two of one reply.
+        pause = kokoro and key is not None and key == heard
         try:
             for output in speak(item):
                 voice_started.set()
+                if isinstance(output, np.ndarray) and output.size:
+                    if pause:
+                        output = np.concatenate((np.zeros(16 * SENTENCE_PAUSE_MS, output.dtype), output))
+                    pause, heard = False, key
                 yield output
         except Exception:
             start_cleanup(key)
@@ -3121,7 +3157,6 @@ def read_aloud(*, whisper_model=None):
     import soundfile
     import soxr
     from fastapi.responses import JSONResponse, PlainTextResponse
-    from nltk import sent_tokenize
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -3275,6 +3310,10 @@ def read_aloud(*, whisper_model=None):
             voice._process_custom_voice = confirm(voice._process_custom_voice)
             voice._process_voice_design = confirm(voice._process_voice_design)
             voice._process_voice_clone = confirm(voice._process_voice_clone)
+            # Upstream joins the queued sentences of a reply again. A long text would reach the voice's limit.
+            if not callable(getattr(voice, "_coalesce_pending_tts_input", None)):
+                raise RuntimeError("The runner's sentence joining changed.")
+            voice._coalesce_pending_tts_input = lambda item: (item.text.strip(), item.tts_language_code)
 
         def read(item):
             nonlocal started, finished
@@ -3349,8 +3388,8 @@ def read_aloud(*, whisper_model=None):
         voice.queue_out = mouth = Mouth()
 
         async def pcm(text, speaker):
-            # A client can leave while the tokenizer is working, before we give the voice any work.
-            sentences = await asyncio.to_thread(sent_tokenize, text)
+            # A client can leave while the text is split, before we give the voice any work.
+            sentences = await asyncio.to_thread(actions.speech_pieces, text, complete=True)
             scope = unit.cancel_scope
             key, spoken = f"speech-{next(readings)}", queue.Queue(maxsize=32)
             # Keep one filter across blocks, including the samples held back until flush().
@@ -3521,6 +3560,7 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         keep_heard_wide_text()
         disable_tool_prefetch()
         drop_failure_text()
+        speak_by_sentence()
         use_listener(listener)
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
         set_spoken_rules()

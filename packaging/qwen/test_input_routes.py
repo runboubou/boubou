@@ -1253,6 +1253,44 @@ def check_mlx_speech(voice, handler):
         assert reply()[-1] == AUDIO_RESPONSE_DONE and log[-1][0] == "spoken"
 
 
+def check_kokoro_pause(voice):
+    """Kokoro on MLX trims each sentence, so two sentences of one reply get a pause. PyTorch keeps the silence."""
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
+    from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+
+    class Kokoro(KokoroTTSHandler):
+        def setup(self, backend):
+            self.backend, self.blocksize, self.speed = backend, 512, 1.0
+            self.voice = self._initial_voice = "af_heart"
+            self.lang_code = self._initial_lang_code = "a"
+            self._pipeline = lambda text, **options: iter([SimpleNamespace(audio=sound(text)[None])])
+            self.pipeline = lambda text, **options: iter([("", "", sound(text))])
+
+    def sound(text):
+        return np.full(0 if text == "Silent." else 2400, 0.5, dtype=np.float32)
+
+    for backend, pause in (("mlx", 2560), ("kokoro", 0)):
+        scope, prompts, spoken = CancelScope(), Queue(), Queue()
+        speaker = Kokoro(Event(), spoken, Queue(), setup_kwargs=dict(backend=backend))
+        model = SimpleNamespace(queue_in=prompts, queue_out=Queue(), stop_event=Event(), process=None, _generate=None)
+        voice["order_replies"](SimpleNamespace(
+            handlers=[model, SimpleNamespace(queue_in=model.queue_out, queue_out=spoken), speaker],
+            text_prompt_queue=prompts, cancel_scope=scope))
+        alone = list(speaker.process(TTSInput(text="Hello.")))
+        for key, text, quiet in (("a", "Silent.", None), ("a", "One.", 0), ("a", "Two.", pause), ("a", "Silent.", None),
+                                 ("a", "Three.", pause), ("b", "One.", 0), (None, "One.", 0), (None, "Two.", 0)):
+            blocks = [block for block in speaker.process(TTSInput(text=text, response_key=key)) if len(block)]
+            if quiet is None:
+                assert not blocks, (backend, text)
+                continue
+            # The pause comes with the first sound. Alone it would let the model go on too early.
+            first, rest = blocks[0], blocks[1:]
+            assert not first[:quiet].any() and np.array_equal(first[quiet:], alone[0]), (backend, key, text)
+            assert np.array_equal(np.concatenate(rest), np.concatenate(alone[1:])), (backend, key, text)
+        end = list(speaker.process(EndOfResponse(response_key="b")))
+        assert end == [AUDIO_RESPONSE_DONE], end
+
+
 async def check_mlx_context(voice, handler, lookup):
     """An event that does not fit is refused before it changes anything. Every character is one token."""
     from speech_to_speech.LLM import language_model
@@ -2347,7 +2385,7 @@ async def check_interruptions(outcome):
             if name == "follow-up":
                 assert finish_model.wait(5)
                 log.append("model returned")
-            if name in ("follow-up", "broken"):
+            if name in ("follow-up", "broken", "slow"):
                 yield LLMResponseChunk(**fields, text="stale")
 
     class Processor(LMOutputProcessor):
@@ -2426,6 +2464,9 @@ async def check_interruptions(outcome):
 
         def _generate_audio(self, text, voice):
             log.append((text, voice))
+            if text == "slow":
+                assert release_decoder.wait(5)
+                log.append("voice returned")
             if text == "Private failure.":
                 raise ValueError(text)
             return np.full(768, 0.25, dtype=np.float32)
@@ -2454,7 +2495,7 @@ async def check_interruptions(outcome):
     # Keep language detection out of this test on the older runner.
     processor._observe_assistant_language = lambda text: None
     pocket = Pocket()
-    if outcome in ("public", "link"):
+    if outcome in ("public", "link", "busy voice"):
         speaker = Kitten(stop, sentences, output)
     else:
         fake = SimpleNamespace(TTSModel=SimpleNamespace(load_model=lambda **kw: pocket))
@@ -2629,6 +2670,23 @@ async def check_interruptions(outcome):
         message = dict(type="message", role="user", content=[dict(type="input_text", text="Look it up.")])
         if outcome == "public":
             await check_public_voice(message)
+            return
+        if outcome == "busy voice":
+            # The voice cannot stop inside a sentence. The app hears of the cancel at once, and the next reply waits.
+            slow = await create("slow", input=[message], tools=[])
+            while ("slow", "startup") not in log:
+                await asyncio.sleep(0.01)
+            await send("response.cancel")
+            events = await done(slow, "cancelled")
+            assert "voice returned" not in log
+            following = await create("next", input=[message], tools=[])
+            await asyncio.sleep(0.5)
+            assert log == ["model slow", ("slow", "startup")] and wire.empty(), log
+            release_decoder.set()
+            events += await done(following, "completed")
+            assert log[2:] == ["voice returned", "model next", ("next", "startup")], log
+            audio = [event for event in events if event["type"] == "response.output_audio.delta"]
+            assert audio and {event["response_id"] for event in audio} == {following}
             return
         if outcome == "link":
             await check_link(message)
@@ -2816,6 +2874,7 @@ if __name__ == "__main__":
     voice["end_input_on_request"]()
     check_marked_items(voice)
     check_pocket_text(voice)
+    check_kokoro_pause(voice)
     asyncio.run(check_prompts(voice))
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))
@@ -2847,7 +2906,7 @@ if __name__ == "__main__":
           patch.object(websocket_router, "create_app", websocket_router.create_app),
           patch.object(websocket_router, "_dispatch_client_event", websocket_router._dispatch_client_event)):
         voice["wait_for_speech"](b"a" * 64)
-        for outcome in ("public", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
+        for outcome in ("public", "busy voice", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
             asyncio.run(check_interruptions(outcome))
     voice["wait_for_speech"](b"a" * 64, link_key=LINK_KEY)
     asyncio.run(link_holds())

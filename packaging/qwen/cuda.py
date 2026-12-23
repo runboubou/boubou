@@ -34,6 +34,8 @@ TTS = {
     # The PyTorch package loads the model by repository name and the voice from a file.
     "kokoro": lambda path: ["--tts", "kokoro", "--kokoro_device", "cuda", "--kokoro_lang_code", "a",
                             "--kokoro_voice", str(Path(path, "voices/af_heart.pt"))],
+    # This pin cannot shorten the silence after a sentence.
+    "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en"],
     "omnivoice": lambda path: ["--tts", "omnivoice", "--omnivoice_model_name", path,
                                "--omnivoice_device", "cuda", "--omnivoice_language", "en",
                                "--omnivoice_voice_clone_prompt", str(voice.VOICES / "omnivoice.prompt")],
@@ -376,6 +378,7 @@ def arguments(model_id, cache, manifest, work):
         "--stt", "parakeet-tdt", "--parakeet_tdt_device", "cuda",
         "--llm_backend", "responses-api", "--model_name", "qwen",
         "--responses_api_base_url", MODEL_URL, "--responses_api_api_key", "",
+        "--stream_batch_sentences", "1",
         *TTS[family](tts),
     ], local_models(model, cache)
 
