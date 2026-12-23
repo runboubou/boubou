@@ -401,6 +401,20 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         robot["output"]["voice"] = "Aiden"
         self.assert_unsupported(await self.dispatch(audio=robot), "session.audio.output.voice")
 
+    async def test_only_a_null_rate_returns_a_session_to_16_khz(self):
+        for side in ("input", "output"):
+            async def rate(**fields):
+                event = await self.dispatch(audio={side: {"format": {"type": "audio/pcm", **fields}}})
+                return event, getattr(self.cfg.session.audio, side).format.rate
+
+            with self.subTest(side):
+                self.assertEqual((await rate(rate=24000))[1], 24000)
+                event, kept = await rate(rate=16000)
+                self.assertIn("null for 16000", event.error.message)
+                self.assertEqual(kept, 24000)
+                self.assertEqual((await rate())[1], 24000)
+                self.assertIsNone((await rate(rate=None))[1])
+
     async def test_a_refused_response_starts_nothing_and_leaves_a_reply_alone(self):
         prompts = self.unit.text_prompt_queue
         refused = {"format.type": {"format": {"type": "audio/pcmu"}}, "format.rate": {"format": {"rate": 16000}},

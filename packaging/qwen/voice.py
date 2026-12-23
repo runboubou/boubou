@@ -1221,7 +1221,7 @@ def _blank(value):
 # error code. The first match is reported. An absent or null setting always passes.
 SETTING_RULES = (
     ("session.audio.input.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
-    ("session.audio.input.format.rate", _only(24000), "24000, or omitted for 16000", "unsupported_parameter"),
+    ("session.audio.input.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
     ("session.audio.input.transcription.prompt", _blank, "blank or omitted", "unsupported_parameter"),
     ("session.audio.input.transcription.keywords", _only([]), "empty or omitted", "unsupported_parameter"),
     ("session.audio.input.transcription.languages", _only([]), "empty or omitted", "unsupported_parameter"),
@@ -1237,10 +1237,11 @@ SETTING_RULES = (
     ("session.audio.input.turn_detection.prefix_padding_ms", _within(0, 30000, whole=True),
      "a whole number from 0 to 30000", "invalid_value"),
     ("session.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
-    ("session.audio.output.format.rate", _only(24000), "24000, or omitted for 16000", "unsupported_parameter"),
+    ("session.audio.output.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
     ("session.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
     ("response.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
-    ("response.audio.output.format.rate", _only(24000), "24000, or omitted for 16000", "unsupported_parameter"),
+    ("response.audio.output.format.rate", _only(24000), "24000, or omitted for the session's rate",
+     "unsupported_parameter"),
     ("response.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
 )
 # Added for a pin whose service does not read them.

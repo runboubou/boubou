@@ -262,19 +262,21 @@ Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#re
 
 ## Realtime audio settings
 
-Boubou refuses audio settings that it cannot apply. These are accepted, and so is leaving any of them out or sending `null`:
+Boubou refuses audio settings that it cannot apply. These are accepted, and so is leaving any of them out or sending `null`. In `session.update`, a field that you leave out keeps its earlier value:
 
 | Field | Accepts |
 | --- | --- |
-| `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. Without a rate, audio is 16 kHz. G.711 is not supported |
+| `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. Session audio is 16 kHz until you set a rate, and `"rate": null` returns to it. A response without a rate uses the session's. G.711 is not supported |
 | `session.audio.input.turn_detection.type` | `server_vad`, required whenever you send `turn_detection` settings. For [turns you end yourself](#requesting-a-reply-to-committed-speech), send `turn_detection: null` |
 | `session.audio.input.turn_detection.eagerness`, `idle_timeout_ms` | Only `null` |
-| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS applies them. Linux and Windows accept only 0 words and a `null` timeout |
+| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS applies them: a whole number of at least 0 words, and a whole number of milliseconds above 0. Linux and Windows accept only 0 words and a `null` timeout |
 | `session.audio.input.noise_reduction` | Only `null` |
-| `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` that the recognizer can use. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` |
+| `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` |
 | `session.audio.output.speed`, `response.audio.output.speed` | 1 |
 
 Anything else returns an `error` with `unsupported_parameter` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are unsupported, the error names one. Correct it and retry on the same connection.
+
+Some mistakes are refused without `error.code` or `error.param`: an interruption value that macOS does not accept, `turn_detection` settings without a `type`, and text or a number where an object belongs.
 
 Boubou has no semantic turn detection. In place of `semantic_vad` and its `eagerness`, send `"turn_detection": {"type": "server_vad"}`.
 
