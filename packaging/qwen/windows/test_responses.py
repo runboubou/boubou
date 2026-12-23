@@ -83,7 +83,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.server.requests.append((self.path, self.headers, body))
         mode = self.server.mode
         if self.path == "/v1/responses/input_tokens" and isinstance(mode, tuple):
-            mode = b'{"object":"response.input_tokens","input_tokens":42}'
+            mode = b'{"object":"response.input_tokens","input_tokens":%d}' % getattr(self.server, "counted", 42)
         if self.path == "/v1/responses/input_tokens" and mode == "length":  # One token per character.
             mode = json.dumps({"object": "response.input_tokens", "input_tokens": len(json.dumps(body))}).encode()
         if mode in ("drop", "partial", "bad-status", "bad-chunk"):
@@ -211,18 +211,21 @@ class ResponsesTest(unittest.TestCase):
             config = request.runtime_config
             body, reserve = preview(model, config.chat, config, request.response, False, selected=([TOOL], "auto"))
             current = Mock(wants_audio=True, response=request.response, runtime_config=config)
-            self.assertEqual(model.link_context(body, current, body, "auto", reserve), ((8120, 8192), 96))
+            self.assertEqual(model.link_context(body, current, dict(body), "auto", reserve), ((8120, 8192), 96))
             config.session.context_budget = {"total_tokens": 4000}
-            self.assertEqual(model.link_context(body, current, body, "auto", reserve), ((8120, 4000), 96))
+            self.assertEqual(model.link_context(body, current, dict(body), "auto", reserve), ((8120, 4000), 96))
             path, headers, sent = self.http.requests[-1]
             self.assertEqual(path, "/v1/responses/input_tokens")
             self.assertEqual(headers["Authorization"], "Bearer " + self.server.api_key)
             self.assertEqual(sent["input"], body["input"])
             self.assertEqual(sent["tools"][0]["name"], TOOL["name"])
             self.assertNotIn("max_output_tokens", sent)
+            self.http.mode = b'{"object":"response.input_tokens","input_tokens":3000}'
+            request.response.max_output_tokens = "inf"  # The rest of the budget, not of the context.
+            self.assertEqual(model.link_context(body, current, dict(body), "auto", reserve), ((3000, 4000), 1000))
             self.http.mode = b'{"object":"response.input_tokens","input_tokens":-1}'
             with self.assertRaises(ValueError):
-                model.link_context(body, current, body, "auto", reserve)
+                model.link_context(body, current, dict(body), "auto", reserve)
 
     def test_link_drops_old_turns_and_forgets_only_a_turn_that_cannot_fit(self):
         import voice
@@ -241,7 +244,9 @@ class ResponsesTest(unittest.TestCase):
             unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
                         text_prompt_queue=prompts, cancel_scope=scope)
             voice.order_replies(unit, Mock(get=lambda: None))
-            self.assertEqual(unit.service.context_limits(config, None), (8192, 8192, 256))
+            for requested, room in ((None, 256), ("inf", 256), (16, 16), (2000, 2000)):
+                self.assertEqual(unit.service.context_limits(config, Mock(max_output_tokens=requested)),
+                                 (8192, 8192, room))
 
             def reply(*texts, **response):
                 """Return the end of the reply, the number of counts and the generated body, if any."""
@@ -313,6 +318,26 @@ class ResponsesTest(unittest.TestCase):
     def sent(self):
         return [path for path, _, _ in self.http.requests if path == "/v1/responses"]
 
+    def test_link_reserves_the_limit_that_generation_sends(self):
+        with self.speech(link=True) as (_, _, reply):
+            self.http.mode = deltas("OK"), terminal()
+            for fields, default in ((dict(output_modalities=["audio"]), 128), (dict(tools=[TOOL]), 256), (ASK, 1024)):
+                for requested in (None, 16, 2000, "inf"):
+                    with self.subTest(fields=fields, requested=requested):
+                        fields = dict(fields, max_output_tokens=requested)
+                        needed = requested if type(requested) is int else default
+                        self.http.counted = 8193 - needed
+                        self.http.requests.clear()
+                        self.assertEqual(reply(**fields)[-1]._boubou_app_error, ("input_too_long", "response"))
+                        self.assertEqual(self.sent(), [])
+                        for counted in (8192 - needed, 42):
+                            self.http.counted = counted
+                            self.http.requests.clear()
+                            self.assertIsNone(reply(**fields)[-1].error)
+                            _, (_, _, body) = self.http.requests
+                            self.assertEqual(body["max_output_tokens"],
+                                             8192 - counted if requested == "inf" else needed)
+
     def test_only_link_waits_longer_than_the_read_timeout(self):
         with self.speech(link=True) as (_, _, reply):
             for number, fields in enumerate((dict(output_modalities=["audio"]), ASK), 1):
@@ -373,7 +398,7 @@ class ResponsesTest(unittest.TestCase):
                 *_, end = model.process(request)
                 self.assertEqual((end.status, end.error), ("completed", None))
                 (_, _, body), = self.http.requests
-                self.assertEqual(body["max_output_tokens"], limit)
+                self.assertEqual(body.get("max_output_tokens"), limit)
 
             check(GenerateResponseRequest(runtime_config=config), 256)
             check(turn(), 128)
@@ -393,9 +418,15 @@ class ResponsesTest(unittest.TestCase):
             check(turn(config, **ASK), 32)
             check(turn(config, max_output_tokens=16), 16)
             check(turn(config, max_output_tokens=64), 64)
-            check(turn(config, max_output_tokens="inf"), 128)
-            check(turn(config, max_output_tokens=4096, **ASK), 1024)
+            check(turn(config, max_output_tokens="inf"), None)
             check(turn(config), 32)
+            for number in (16, 2000):
+                check(turn(tools=[TOOL], max_output_tokens=number), number)
+                check(turn(max_output_tokens=number, output_modalities=["audio"]), number)
+                check(turn(max_output_tokens=number, **ASK), number)
+            config.session.max_output_tokens = "inf"
+            check(turn(config), None)
+            check(turn(config, max_output_tokens=2000), 2000)
 
     def test_missing_tool_validator_stops_startup(self):
         with patch.dict(sys.modules, {"jsonschema": None}), self.assertRaises(ImportError):
@@ -1004,6 +1035,17 @@ class ResponsesTest(unittest.TestCase):
             self.assertIsNone(end.history)
             self.assertEqual(len(self.http.requests), 2)
             self.assertEqual(self.http.requests[-1][2]["max_output_tokens"], 1024)
+
+    def test_a_reply_that_fills_the_context_is_incomplete(self):
+        with self.handler() as model:
+            for requested, used, status in (("inf", 8191, "completed"), ("inf", 8192, "incomplete"),
+                                            (2000, 8192, "incomplete")):
+                with self.subTest(requested=requested, used=used):
+                    self.http.mode = ITEM + terminal(
+                        output=[CALL], usage={"input_tokens": 7000, "output_tokens": used - 7000})
+                    *calls, _, end = model.process(turn(tools=[TOOL], max_output_tokens=requested))
+                    self.assertEqual((end.status, end.error, len(calls)), (status, None, int(status == "completed")))
+                    self.assertEqual(len(end.history.items), len(calls))
 
     def test_a_reply_cut_inside_a_tag_is_incomplete(self):
         from speech_to_speech.LLM.base_openai_compatible_language_model import PROVIDER_FAILURE_FALLBACK
