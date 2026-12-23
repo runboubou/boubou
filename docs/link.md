@@ -35,7 +35,7 @@ BouBou sends the selected line as the turn's final `say`. The reading waits for 
 
 You can interrupt the reading like any other reply. If the link closes before playback, BouBou drops the reading. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Holds with no recognized words, cancelled replies, event replies, follow-ups after an action's result and failed `ask` requests get no fallback.
 
-`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum`, `too_long` or, only for an app that sent `context_budget`, [`unsupported_setting`](#choose-the-context-budget). Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows developer desktop offers voice after it has seen the app's own program in front and negotiated v2 `talk_key`. It knows that program for the apps that [mailboxes.json](../src/link/mailboxes.json) names. For an app in the [shared folder](#the-shared-folder), the person [approves one program](../packaging/qwen/windows/README.md#let-an-app-in-the-shared-folder-use-voice) for its app ID, in BouBou's menu while the app is connected or when they start BouBou. They can withdraw that in the menu at any time. Nothing that an app writes in the shared folder can name or change its program. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the person withdraws the approval, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
+`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum`, `too_long` or, only for an app that sent [`context_budget`](#choose-the-context-budget) or [`max_output_tokens`](#limit-the-length-of-replies), `unsupported_setting`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows developer desktop offers voice after it has seen the app's own program in front and negotiated v2 `talk_key`. It knows that program for the apps that [mailboxes.json](../src/link/mailboxes.json) names. For an app in the [shared folder](#the-shared-folder), the person [approves one program](../packaging/qwen/windows/README.md#let-an-app-in-the-shared-folder-use-voice) for its app ID, in BouBou's menu while the app is connected or when they start BouBou. They can withdraw that in the menu at any time. Nothing that an app writes in the shared folder can name or change its program. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the person withdraws the approval, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
 
 `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
 
@@ -284,7 +284,7 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 | --- | --- |
 | `done` | `text`, the complete model text, unchanged |
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
-| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure, or an answer cut off by its token limit or a full context). With a [deadline of your own](#set-the-deadline-of-a-request) it can also be `invalid`. |
+| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure, or an answer cut off by its token limit or a full context). With a [deadline of your own](#set-the-deadline-of-a-request) it can also be `invalid`, and with a [token limit of your own](#limit-the-length-of-replies) `max_output_tokens`. |
 
 The deadline is 30 seconds unless you [set another](#set-the-deadline-of-a-request). It starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
 
@@ -324,7 +324,7 @@ The app owns the catalogue and decides which tools to offer. Neither mailbox ver
 
 The transport must be able to carry the message. The selected runner must also fit the actual prompt and reply. This includes instructions, history, the current input and the tools used for generation. An isolated `ask` has its own input and no session tools. Link never silently shortens a list or switches to a different decision model.
 
-Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the rest of the [context budget](#choose-the-context-budget), which must hold at least 256 tokens. Windows uses its configured reply limits. The macOS runner counts the prompt itself and keeps 1,024 tokens for an ordinary reply.
+Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the rest of the [context budget](#choose-the-context-budget), which must hold at least 256 tokens. Windows uses its configured reply limits. The macOS runner counts the prompt itself and keeps 1,024 tokens for an ordinary reply. All of them use the app's own [limit](#limit-the-length-of-replies) instead if there is one.
 
 When a turn does not fit, BouBou removes enough of the oldest whole turns from the conversation history to make room. One turn is an event, or the state and the user's words, plus the replies, calls and results that followed. The instructions and the current turn always stay. A turn with an action result that may still need a reply goes last. Put lasting facts in `instructions` or repeat them in `state`.
 
@@ -334,7 +334,7 @@ An `ask` never changes the history. If it does not fit, it fails with `too_long`
 
 ### Choose the context budget
 
-The context budget is the number of tokens that a prompt and the room for its reply can use together. It applies to every turn, event, follow-up and `ask`. Replies on macOS and Windows keep their own length limits. On Linux, an uncapped reply can use only what the prompt leaves, so a smaller budget can cut it short.
+The context budget is the number of tokens that a prompt and the room for its reply can use together. It applies to every turn, event, follow-up and `ask`. Replies on macOS and Windows keep their own [length limits](#limit-the-length-of-replies). On Linux, an uncapped reply can use only what the prompt leaves, so a smaller budget can cut it short.
 
 | Runner | Default | Largest budget |
 | --- | --- | --- |
@@ -350,7 +350,7 @@ To choose another budget, add `"context_budget":{"total_tokens":33002}` to a v2 
 
 If the field is missing, the host or runner is older and has confirmed nothing. The conversation still works. The budget lasts for the epoch.
 
-BouBou uses the number exactly or refuses it. It refuses a value that is not an integer, is above the maximum or leaves no token for the prompt beside the reply. The smallest budget is 1,025 on macOS and 257 on Linux and Windows. An `ask` on Windows keeps 1,024 tokens for its answer, so it needs a larger one. The refusal is one error `welcome` with the range:
+BouBou uses the number exactly or refuses it. It refuses a value that is not an integer, is above the maximum or leaves no token for the prompt beside the reply. The smallest budget is 1,025 on macOS and 257 on Linux and Windows. An `ask` on Windows keeps 1,024 tokens for its answer, so it needs a larger one. If the same `hello` has `max_output_tokens`, the smallest is 2, and that limit must be below the budget. The refusal is one error `welcome` with the range:
 
 ```json
 "error":{"code":"unsupported_setting","fix":"The game's mod must ask for a context budget of 257 to 32768 tokens.","field":"context_budget.total_tokens","minimum":257,"maximum":32768}
@@ -359,6 +359,41 @@ BouBou uses the number exactly or refuses it. It refuses a value that is not an 
 Only heartbeats follow in that epoch. Start a new epoch with another value.
 
 The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a larger budget can still hit the 30-second reply limit. On a 16 GB M1 Pro, the first text took about 26 seconds with a prompt of 7,168 tokens, and a prompt of about 10,000 tokens timed out.
+
+### Limit the length of replies
+
+| Runner | Longest reply by default, in tokens |
+| --- | --- |
+| macOS | 1,024 |
+| Linux | What the prompt leaves of the context budget |
+| Windows | 128, 256 with offered actions, 1,024 for an `ask` |
+
+An action that the app or the decision model requires can use 256 tokens on every runner.
+
+To choose another limit, add `"max_output_tokens":60` to a v2 `hello`. Any whole number from 1 can be sent. It counts for every reply of the epoch: to typed words, held speech, events and action results, and for each `ask`. A long limit takes room from the prompt, because BouBou keeps that many tokens free for the reply.
+
+The successful `welcome` repeats the limit in effect, `"max_output_tokens":60`. If the field is missing, the host or runner is older and has confirmed nothing. The conversation still works, and a reply that is cut off counts as failed.
+
+The limit must be below the [context budget](#choose-the-context-budget) in effect. Otherwise one error `welcome` names the largest one:
+
+```json
+"error":{"code":"unsupported_setting","fix":"The game's mod must ask for a max_output_tokens of 1 to 8191 tokens.","field":"max_output_tokens","minimum":1,"maximum":8191}
+```
+
+Only heartbeats follow in that epoch. Start a new epoch with another value.
+
+After the confirmation, BouBou tells the app about each reply that reached the limit:
+
+```json
+{"v":2,"e":"k3h9x0qa","s":3,"t":"say","turn":"g1","gen":1,"text":"The ferry leaves at nine from the","final":true,"incomplete":true}
+```
+
+- The final `say` keeps the text so far. BouBou speaks that text and no fallback line. Windows leaves an unfinished last sentence out of a spoken reply, so its text can be empty. A `delivery` then says `failed`, otherwise how the playback ended.
+- BouBou sends no action from that reply. If the limit cuts off an action that the app or the decision model required, the reply fails as usual, without `incomplete`.
+- The model does not remember a cut reply in later turns. Put what matters in `state`.
+- An `ask` fails with `"reason":"max_output_tokens"`. BouBou discards its partial text.
+
+A limit is not a style. For short lines, also ask for them in `instructions`.
 
 ## Realtime mapping
 
@@ -371,6 +406,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | v2 `hello.decision_turns` | [`session.decision_turns:true`](../API.md#decision-turns) in the first `session.update`. Wait for server-only top-level `decision_turns_confirmed:true` in `session.updated`. |
 | v2 `hello.exact_instructions` | [`session.exact_instructions:true`](../API.md#exact-instructions) in the first `session.update`. Wait for server-only top-level `exact_instructions_confirmed:true` in `session.updated`. |
 | v2 `hello.context_budget` | Mailbox only. The private link sends it as `session.context_budget` in the first `session.update` and waits for server-only top-level `context_budget_confirmed` in `session.updated`. The public socket refuses it with `unsupported_parameter`. |
+| v2 `hello.max_output_tokens` | `session.max_output_tokens` in the first `session.update`. The private link waits for server-only top-level `max_output_tokens_confirmed:true` in `session.updated`, because older runners echo the value without checking it. `say.incomplete` is a `response.done` with status `incomplete` and reason `max_output_tokens`. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
@@ -408,4 +444,4 @@ Check individual messages against the [valid v1](../src/link/vectors/valid.json)
 
 The [v2 handshake examples](../src/link/vectors/v2.json) cover version pairs and runner receipts. Replay `hello`, `pending`, `empty`, `ready`, `offer` and `turn`. Then interrupt before a proposal, or follow `proposal` with `loss` and a delayed result. A new boot reading the used epoch returns `restart`.
 
-Each [mailbox scenario](../src/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario. A step marked `"ready":true` is where BouBou finishes getting ready and may add a successful `welcome`. Until then it answers `not_ready`. A BouBou step's `runner` sets what the replay's runner does from then on: `hold` keeps its events back, `release` delivers them, `unconfirmed` delivers them but never confirms the decision model, and `lose` reports that the session lost the model. Like `ready`, it only drives BouBou's side, so apps ignore it.
+Each [mailbox scenario](../src/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario. A step marked `"ready":true` is where BouBou finishes getting ready and may add a successful `welcome`. Until then it answers `not_ready`. A BouBou step's `runner` sets what the replay's runner does from then on: `hold` keeps its events back, `release` delivers them, `unconfirmed` delivers them but never confirms the decision model, `lose` reports that the session lost the model, and `cut` ends the next reply at its token limit. Like `ready`, it only drives BouBou's side, so apps ignore it.
