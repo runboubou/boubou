@@ -1588,6 +1588,8 @@ class Context(Fixture):
                     self.assertEqual([int(n) for n in re.findall(name + r"<(\d+)>", sent)], list(there))
                 turns += 1
                 if kept[0] != first:
+                    # A cut makes room for a quarter of the context, however short the turns are.
+                    self.assertGreater(kept[0] - first, (turns - first) // 5)
                     self.assertGreater(turns, 41)
                     cuts, first = cuts + 1, kept[0]
         # One count for each turn, one more for each cut and no request for a summary.

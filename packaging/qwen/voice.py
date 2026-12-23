@@ -1088,7 +1088,8 @@ def order_replies(unit, link_line=None):
                 excess *= len(json.dumps(body, ensure_ascii=False, default=str))
                 number = 0
                 while number < len(older) and excess > 0:
-                    excess -= sum(len(item.model_dump_json(exclude={"response_item"})) for item in older[number])
+                    excess -= sum(len(item.model_dump_json(exclude={"response_item"}, exclude_none=True))
+                                  for item in older[number])
                     number += 1
             dropped.update(item.id for items in older[:number] for item in items)
             older = older[number:]
