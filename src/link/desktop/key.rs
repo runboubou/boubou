@@ -733,4 +733,276 @@ mod tests {
         assert!(m.claim(p, p, None).is_none());
         assert!(m.take_invalidated());
     }
+
+    /// A small repeatable source of numbers.
+    struct Random(u64);
+
+    impl Random {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        }
+
+        fn within(&mut self, range: std::ops::Range<i64>) -> i64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            range.start + (self.0 >> 1) as i64 % (range.end - range.start)
+        }
+
+        fn one_in(&mut self, n: i64) -> bool {
+            self.within(0..n) == 0
+        }
+    }
+
+    fn due<T>(queue: &mut VecDeque<T>, due: impl Fn(&T) -> bool) -> Option<T> {
+        if queue.front().is_some_and(due) {
+            queue.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Presses in microseconds from down to up, and whether the game sees them.
+    type Presses = Vec<(i64, i64, bool)>;
+
+    /// The game's reports of them: `up`, `at`, when the desktop reads it, and the press.
+    fn game(
+        presses: &Presses,
+        hostile: bool,
+        offset: i64,
+        r: &mut Random,
+    ) -> Vec<(u64, u64, i64, u64)> {
+        // From 500 fps to 30.
+        let frame = r.within(2_000..33_334);
+        let uneven = r.one_in(2);
+        let mut reports: Vec<(u64, u64, i64, u64)> = Vec::new();
+        let (mut now, mut before, mut up, mut down) = (0, None, None, false);
+        while now < presses.last().unwrap().1 + 500_000 {
+            let mut next = frame;
+            if uneven {
+                next = r.within(frame / 2..frame * 2);
+            }
+            if r.one_in(30) && hostile {
+                next = r.within(10_000..400_000);
+            }
+            // The game reads its keys some time before it checks this one. Only the first check
+            // has no earlier one to allow for that.
+            let age = r.within(0..next);
+            let read = now + next - if before.is_some() { age } else { 0 };
+            now += next;
+            let pressed =
+                (presses.iter()).position(|&(from, to, seen)| seen && from <= read && read < to);
+            let wall = ((now + offset) / 1_000) as u64;
+            if let Some(press) = pressed {
+                if !down && let Some(up) = up {
+                    let slow = r.one_in(5) && hostile;
+                    let delay = r.within(0..if slow { 1_500_000 } else { 21_000 });
+                    // The mailbox keeps their order.
+                    let read = (now + delay).max(reports.last().map_or(0, |last| last.2));
+                    reports.push((up, wall, read, press as u64));
+                }
+            } else {
+                up = before.or(Some(wall));
+                before = Some(wall);
+            }
+            down = pressed.is_some();
+        }
+        reports
+    }
+
+    enum Edge {
+        Press {
+            press: usize,
+            lo: Option<i64>,
+            hi: i64,
+            previous: Option<i64>,
+        },
+        /// The key was down at least until then.
+        Through(i64),
+        Release,
+    }
+
+    /// What the desktop reads, by the time it knows. Input wakes it between its scans.
+    fn desktop(presses: &Presses, hostile: bool, r: &mut Random) -> Vec<(i64, Edge)> {
+        let mut input: VecDeque<_> = (presses.iter().enumerate())
+            .flat_map(|(press, &(from, to, _))| [(from, Some(press)), (to, None)])
+            .collect();
+        let mut edges = Vec::new();
+        let (mut before, mut lo, mut last) = (r.within(0..5_000), None, None);
+        // The press that is down, unless the desktop dropped it.
+        let mut down: Option<Option<i64>> = None;
+        while !input.is_empty() {
+            let after = before + r.within(5..250);
+            let mut next = || due(&mut input, |(at, _)| *at <= before);
+            if let Some(through) = down {
+                // A release is read alone.
+                if next().is_some() {
+                    lo = through;
+                    down = None;
+                    edges.push((after, Edge::Release));
+                } else if through.is_some() {
+                    down = Some(Some(before));
+                    edges.push((after, Edge::Through(before)));
+                }
+            } else {
+                let (mut starts, mut held) = (Vec::new(), false);
+                while let Some((_, key)) = next() {
+                    held = key.is_some();
+                    starts.extend(key);
+                }
+                if starts.is_empty() {
+                    lo = Some(before);
+                } else if let ([press], true) = (&starts[..], held) {
+                    let (press, hi, previous) = (*press, after, last.replace(after));
+                    edges.push((
+                        after,
+                        Edge::Press {
+                            press,
+                            lo,
+                            hi,
+                            previous,
+                        },
+                    ));
+                    down = Some(Some(after));
+                } else {
+                    // It skips several presses, or a whole tap, in one scan.
+                    last = Some(after);
+                    lo = None;
+                    down = held.then_some(None);
+                }
+            }
+            if hostile && r.one_in(20) {
+                // Something else keeps the processor.
+                before = after + r.within(5_000..60_000);
+                continue;
+            }
+            before = after + r.within(4_000..5_200);
+            if let Some((at, _)) = input.front() {
+                before = before.min((at + r.within(0..2_800)).max(after));
+            }
+        }
+        edges
+    }
+
+    /// How many presses were taken with their own report, and how many with none or another's.
+    fn taken(presses: &Presses, hostile: bool, r: &mut Random) -> (usize, usize) {
+        let base = Instant::now();
+        let at = |micros: i64| base + Duration::from_micros(micros as u64);
+        let offset = r.within(-1_000..1_001);
+        let wall = 1_700_000_000_000_000 + r.within(0..1_000);
+        let clock = |micros: i64, offset: i64| Sample {
+            before: at(micros),
+            wall: Duration::from_micros((wall + micros + offset) as u64),
+            after: at(micros),
+        };
+        let mut reports = VecDeque::from(game(presses, hostile, wall + offset, r));
+        let mut edges = VecDeque::from(desktop(presses, hostile, r));
+        let mut m = Matcher::new();
+        assert!(m.arm(clock(0, 0)));
+        let (mut now, mut right, mut wrong) = (0, 0, 0);
+        // The press that waits, and the time that its report needs it to be held through.
+        let mut waiting: Option<(usize, i64, Option<Instant>, Option<Instant>)> = None;
+        let mut claimed = None;
+        let (mut through, mut released) = (0, None);
+        while !edges.is_empty() || waiting.is_some() {
+            now += r.within(1_000..12_000);
+            while let Some((up, down, _, press)) = due(&mut reports, |(_, _, read, _)| *read <= now)
+            {
+                m.report(press, up, down, clock(now, offset));
+                if hostile && r.one_in(20) {
+                    m.report(press, up, down, clock(now, offset));
+                }
+            }
+            loop {
+                if let Some((press, hi, Some(lo), previous)) = waiting
+                    && claimed.is_none()
+                {
+                    let end = m.claim(lo, at(hi), previous);
+                    claimed = end.map(|end| (end, m.take_claimed().unwrap() == press as u64));
+                    if end.is_none() && m.armed() {
+                        // The trace says why.
+                        let refusal = m.refusal(Some(lo), at(hi), previous);
+                        assert!(!refusal.to_string().starts_with("why= "), "{refusal}");
+                    }
+                }
+                let Some((_, edge)) = due(&mut edges, |(known, _)| *known <= now) else {
+                    break;
+                };
+                match edge {
+                    Edge::Press {
+                        press,
+                        lo,
+                        hi,
+                        previous,
+                    } => {
+                        waiting = Some((press, hi, lo.map(at), previous.map(at)));
+                        (claimed, through, released) = (None, hi, None);
+                    }
+                    Edge::Through(time) => through = time,
+                    Edge::Release => released = Some(through),
+                }
+            }
+            if let Some((_, hi, ..)) = waiting {
+                let expired =
+                    now >= hi + 1_000_000 || released.is_some_and(|at| now >= at + 100_000);
+                let held = claimed.filter(|&(end, _)| end <= at(through));
+                match held {
+                    Some((_, true)) if !expired => right += 1,
+                    Some((_, false)) if !expired => wrong += 1,
+                    _ => {}
+                }
+                if expired || held.is_some() {
+                    waiting = None;
+                }
+            }
+            if !m.armed() {
+                assert!(m.arm(clock(now, offset)));
+            }
+        }
+        (right, wrong)
+    }
+
+    #[test]
+    fn ordinary_holds_match_at_every_frame_rate_and_scan_phase() {
+        let (mut holds, mut right, mut wrong) = (0, 0, 0);
+        for seed in 1..=4_000 {
+            let mut r = Random::new(seed);
+            let mut presses = Presses::new();
+            let mut now = 200_000;
+            for _ in 0..3 {
+                let from = now + r.within(0..50_000);
+                let to = from + r.within(200_000..600_000);
+                presses.push((from, to, true));
+                now = to + 150_000;
+            }
+            let taken = taken(&presses, false, &mut r);
+            holds += presses.len();
+            right += taken.0;
+            wrong += taken.1;
+        }
+        assert_eq!((right, wrong), (holds, 0));
+    }
+
+    /// Quick presses that the game sees, sees too late or never sees, stalls of both programs,
+    /// and repeated and late reports.
+    #[test]
+    fn no_press_is_taken_with_the_report_of_another() {
+        let (mut right, mut wrong) = (0, 0);
+        for seed in 1..=20_000 {
+            let mut r = Random::new(seed);
+            let mut presses = Presses::new();
+            let mut now = 200_000;
+            for _ in 0..r.within(2..7) {
+                let from = now + r.within(1_000..80_000);
+                let long = if r.one_in(3) { 500_000 } else { 30_000 };
+                now = from + r.within(1_000..long);
+                presses.push((from, now, r.one_in(2)));
+            }
+            let taken = taken(&presses, true, &mut r);
+            right += taken.0;
+            wrong += taken.1;
+        }
+        assert_eq!(wrong, 0);
+        assert!(right > 8_000, "{right}");
+    }
 }
