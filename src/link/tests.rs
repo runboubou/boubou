@@ -764,6 +764,11 @@ fn script(name: &str) -> Script {
             &[],
             &["Ça va? 你好 😀"],
         ),
+        "rejections_v2.json" => (
+            vec![V2_CALL, text_reply(""), text_reply("Gate A.")],
+            &[("c1", "done")],
+            &["Follow me.", "Here is my whole diary.", "Which gate?"],
+        ),
         "rewrite_past_16kb.json" => (vec![reply(ALL, "Staying.", &[])], &[], &["Wait here."]),
         "silent_failure_v2.json" => (
             vec![text_reply(""), text_reply("Gate A.")],
@@ -833,7 +838,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 23);
+    assert_eq!(names.len(), 24);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -940,6 +945,7 @@ fn replay(name: &str, scenario: &Value) {
                         "unconfirmed" => (runner.withheld, runner.unconfirmed) = (false, true),
                         "lose" => runner.lose(),
                         "cut" => runner.cut = true,
+                        "too_long" => runner.too_long = true,
                         _ => panic!("{why}: unknown runner {answer}"),
                     }
                 }

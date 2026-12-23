@@ -1,0 +1,204 @@
+{
+  "about": "A v2 game asks for rejections. BouBou names a result with an invalid reply, and the corrected result works. A turn that does not fit gets the context budget before its usual end.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game asks BouBou to name each message that it drops.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "rejections": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms rejections.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "rejections": true}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game reads the confirmation.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome. The player asks for an action.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Follow me.", "state": {}, "offered": ["follow"]}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a response with gen 1.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 1600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The model calls the function.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "act", "call": "c1", "turn": "g1", "gen": 1, "name": "follow", "args": {}}
+      ]
+    },
+    {
+      "ms": 1750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game starts to follow.",
+      "handle": [2]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The reply has a line break, which is not allowed.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "done", "reply": "I'm right\nbehind you."}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou drops the result. The call still waits for one.",
+      "handle": [4]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The rejection names the message and the field.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "rejected", "message": 5, "field": "reply", "rule": "a reply is one nonblank line without control characters"}
+      ]
+    },
+    {
+      "ms": 2250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game reads which message was dropped.",
+      "handle": [3]
+    },
+    {
+      "ms": 3000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Send a corrected result for the same call with a new s.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 7, "t": "result", "call": "c1", "status": "done", "reply": "I'm right behind you."}
+      ]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou settles the call.",
+      "handle": [6, 7]
+    },
+    {
+      "ms": 3200,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The final say of g1.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "say", "turn": "g1", "gen": 1, "text": "I'm right behind you.", "final": true}
+      ]
+    },
+    {
+      "ms": 3350,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [4]
+    },
+    {
+      "ms": 4000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the line. The next turn is far too long, which the example leaves out.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "ack": 4, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 9, "t": "turn", "id": "g2", "gen": 2, "input": "Here is my whole diary.", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 4100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "runner": "too_long",
+      "why": "The turn does not fit the context budget, even alone.",
+      "handle": [8, 9]
+    },
+    {
+      "ms": 4600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The rejection has the budget. Then the turn ends as usual, here with a fallback line.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "rejected", "message": 9, "field": "context_budget.total_tokens", "rule": "a turn and its reply fit the context budget", "maximum": 8192},
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "say", "turn": "g2", "gen": 2, "text": "Say that again?", "final": true}
+      ]
+    },
+    {
+      "ms": 4750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game knows why g2 got no answer.",
+      "handle": [5, 6]
+    },
+    {
+      "ms": 5000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge both. A smaller turn follows.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 10, "t": "status", "ack": 6, "gen": 2, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 11, "t": "turn", "id": "g3", "gen": 3, "input": "Which gate?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 5100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a response with gen 3.",
+      "handle": [10, 11]
+    },
+    {
+      "ms": 5600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The conversation goes on.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 7, "t": "say", "turn": "g3", "gen": 3, "text": "Gate A.", "final": true}
+      ]
+    },
+    {
+      "ms": 5750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g3.",
+      "handle": [7]
+    }
+  ]
+}
