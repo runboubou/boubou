@@ -3851,7 +3851,11 @@ impl Game {
         }
         // Only a linked game's replies play; a refused one leaves the conversation alone.
         if std::mem::take(&mut link.out.silence) && self.linked.is_some() {
-            link.out.heard(host.silence()?);
+            let heard = host.silence()?;
+            // The epoch may have closed since. The next session does not know these items.
+            if link.session() == self.linked.as_deref() {
+                link.out.heard(heard);
+            }
         }
         link.out.shown.drain(..).for_each(|item| host.show(item));
         if let Some((folder, _)) = mailbox {

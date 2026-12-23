@@ -753,6 +753,30 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     assert_eq!(host.restarts, [true, true]);
     assert!(host.heard.is_empty());
     assert!(host.sent[before..].iter().all(|e| e["type"] != truncate));
+
+    // This session ends while the runner's events are read, and the next one opens on the next tick.
+    host.withheld = true;
+    let mut first = turn(3, 1);
+    first["e"] = json!("m4j0y1rb");
+    mailbox.app(&[status("m4j0y1rb", 2, 1), first]);
+    let before = host.sent.len();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let refused = loop {
+        game.tick_with(&mut host, false).unwrap();
+        if let Some(sent) = (host.sent[before..].iter()).find(|event| event["type"] == input) {
+            break sent["event_id"].clone();
+        }
+        assert!(Instant::now() < deadline);
+    };
+    let before = host.sent.len();
+    host.events = [json!({"type": "error", "error": {"event_id": refused}})].into();
+    (host.withheld, host.heard) = (false, vec![cut("said")]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.link.session().is_none() && host.heard.is_empty());
+    mailbox.app(&[hello("p7w2c5td")]);
+    until(&mut game, &mut host, &mailbox, |m| m["e"] == "p7w2c5td");
+    assert_eq!(host.restarts, [true, true, true]);
+    assert!(host.sent[before..].iter().all(|e| e["type"] != truncate));
 }
 
 #[test]
