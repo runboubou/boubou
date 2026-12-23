@@ -20,12 +20,14 @@ struct Scripted {
     withheld: bool,
     /// Has a decision model to enable.
     decides: bool,
-    /// The largest context budget. Like an older runner, one without it only echoes the setting.
+    /// The largest context budget. Like an older runner, one without it only echoes that and a token limit.
     maximum: Option<u64>,
     /// Leaves the deadlines to the host. An older runner does not.
     patient: bool,
     /// Leaves an app's own instructions alone. An older runner only echoes the setting.
     exact: bool,
+    /// Each reply ends at its token limit.
+    cuts: bool,
     playing: bool,
     no_speaker: bool,
     restarts: Vec<bool>,
@@ -71,6 +73,20 @@ impl Host for Scripted {
                             "minimum": 257, "maximum": maximum}});
                     }
                 }
+                if let (Some(maximum), Some(limit)) =
+                    (self.maximum, session.get("max_output_tokens"))
+                {
+                    let budget = &receipt["context_budget_confirmed"]["total_tokens"];
+                    let total = budget.as_u64().unwrap_or(maximum.min(8192));
+                    if receipt["type"] == "session.updated" && limit.as_u64().unwrap() < total {
+                        receipt["max_output_tokens_confirmed"] = json!(true);
+                    } else if receipt["type"] == "session.updated" {
+                        receipt = json!({"type": "error", "error": {"type": "invalid_request_error",
+                            "code": "invalid_value", "event_id": event["event_id"],
+                            "param": "session.max_output_tokens",
+                            "minimum": 1, "maximum": total - 1}});
+                    }
+                }
                 if self.patient {
                     receipt["host_deadlines_confirmed"] = json!(true);
                 }
@@ -89,7 +105,10 @@ impl Host for Scripted {
                 .events
                 .push_back(json!({"type": "conversation.item.created", "item": event["item"]})),
             "response.create" if !self.hangs => {
-                let response = |status| json!({"id": "reply", "status": status, "metadata": event["response"]["metadata"]});
+                let response = |status| {
+                    json!({"id": "reply", "status": status, "metadata": event["response"]["metadata"],
+                    "status_details": {"reason": "max_output_tokens"}})
+                };
                 let part = |kind, delta| json!({"type": kind, "response_id": "reply", "item_id": "said", "output_index": 0, "content_index": 0, "delta": delta});
                 self.events.extend([
                     json!({"type": "response.created", "response": response("in_progress")}),
@@ -99,7 +118,7 @@ impl Host for Scripted {
                         &STANDARD.encode([1i16, -2].map(i16::to_le_bytes).concat()),
                     ),
                     json!({"type":"response.output_audio.done","response_id":"reply"}),
-                    json!({"type": "response.done", "response": response("completed")}),
+                    json!({"type": "response.done", "response": response(if self.cuts { "incomplete" } else { "completed" })}),
                 ]);
             }
             _ => {}
@@ -543,6 +562,109 @@ fn a_desktop_game_can_ask_again_after_its_context_budget_is_refused() {
     let (welcome, leased) = answer("k3h9x0qb", 8192);
     assert_eq!(welcome["context_budget"]["total_tokens"], 8192);
     assert!(leased);
+}
+
+#[test]
+fn each_epoch_gets_its_own_reply_limit_or_the_range() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted {
+        maximum: Some(32768),
+        ..Scripted::default()
+    };
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    for (epoch, limit, budget, most) in [
+        ("k3h9x0q1", Some(60), None, None),
+        ("k3h9x0q2", Some(8192), None, Some(8191)),
+        ("k3h9x0q3", Some(2000), None, None),
+        ("k3h9x0q4", None, None, None),
+        ("k3h9x0q5", Some(2000), Some(2000), Some(1999)),
+        ("k3h9x0q6", Some(8192), Some(10_000), None),
+    ] {
+        let mut greeting = v2(hello(epoch));
+        if let Some(limit) = limit {
+            greeting["max_output_tokens"] = json!(limit);
+        }
+        if let Some(total) = budget {
+            greeting["context_budget"] = json!({"total_tokens": total});
+        }
+        mailbox.app(&[greeting]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "welcome" && m["e"] == epoch && m["error"]["code"] != "not_ready"
+        });
+        let asked = limit.map(|limit| json!(limit));
+        let settings = &host.sent.last().unwrap()["session"];
+        assert_eq!(settings.get("max_output_tokens"), asked.as_ref());
+        Message::parse_for(&welcome.to_string(), 2).unwrap();
+        if let Some(most) = most {
+            let error = &welcome["error"];
+            assert_eq!(
+                *error,
+                json!({"code": "unsupported_setting", "fix": error["fix"],
+                    "field": "max_output_tokens", "minimum": 1, "maximum": most})
+            );
+            let fix = error["fix"].as_str().unwrap();
+            assert!(fix.contains(&format!("max_output_tokens of 1 to {most} tokens")));
+            assert!(welcome.get("max_output_tokens").is_none());
+        } else {
+            assert_eq!(welcome.get("max_output_tokens"), asked.as_ref());
+        }
+        mailbox.app(&[
+            v2(status(epoch, 2, welcome["s"].as_u64().unwrap())),
+            first_turn(epoch),
+        ]);
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["e"] == epoch
+                && if most.is_some() {
+                    m["t"] == "status" && m["ack"] == 3
+                } else {
+                    m["t"] == "say" && m["final"] == true
+                }
+        });
+        assert_eq!(game.linked(), most.is_none());
+    }
+}
+
+#[test]
+fn a_reply_cut_at_a_confirmed_limit_plays_to_its_end() {
+    for confirmed in [true, false] {
+        let mailbox = Mailbox::new();
+        let mut host = Scripted {
+            maximum: confirmed.then_some(8192),
+            cuts: true,
+            ..Scripted::default()
+        };
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let mut greeting = v2(hello("k3h9x0qa"));
+        greeting.as_object_mut().unwrap().remove("fallback");
+        greeting["decision_turns"] = json!(true);
+        greeting["max_output_tokens"] = json!(60);
+        mailbox.app(&[greeting]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        assert_eq!(welcome.get("max_output_tokens").is_some(), confirmed);
+        let silenced = host.silenced;
+        mailbox.app(&[
+            v2(status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap())),
+            first_turn("k3h9x0qa"),
+        ]);
+        let delivery = until(&mut game, &mut host, &mailbox, |m| m["t"] == "delivery");
+        let mail = mailbox.host();
+        let say = mail.iter().find(|m| m["final"] == true).unwrap();
+        assert_eq!(host.played, [1, -2]);
+        if confirmed {
+            assert_eq!(delivery["status"], "completed");
+            assert_eq!(
+                (&say["text"], &say["incomplete"]),
+                (&json!("Hello."), &json!(true))
+            );
+            // The turn itself silences what played before it.
+            assert_eq!(host.silenced, silenced + 1);
+        } else {
+            assert_eq!(delivery["status"], "failed");
+            assert_eq!(say["text"], "");
+            assert!(say.get("incomplete").is_none());
+            assert_eq!(host.silenced, silenced + 2);
+        }
+    }
 }
 
 fn timeout_hello(epoch: &str) -> Value {

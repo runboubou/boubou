@@ -1,0 +1,170 @@
+{
+  "about": "A v2 game sets max_output_tokens for its epoch. A number that the model cannot hold is refused with the range. A new epoch with 60 is confirmed. A reply and an ask that reach the limit say so, and a reply that ends before it is ordinary.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game asks for replies of at most 100,000 tokens.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 100000}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello. The runner holds 8,192 tokens for a request and its reply.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The refusal names the field and its range. The link stays up.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "unsupported_setting", "fix": "The game's mod must ask for a max_output_tokens of 1 to 8191 tokens.", "field": "max_output_tokens", "minimum": 1, "maximum": 8191}}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game reads the range.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "A new epoch asks for at most 60 tokens.",
+      "rewrite": [
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 60}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the new epoch. The runner confirms the limit.",
+      "handle": [1]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome repeats the limit in effect.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "max_output_tokens": 60}
+      ]
+    },
+    {
+      "ms": 1250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game now expects cut replies to say so.",
+      "handle": [1]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome. The player types.",
+      "append": [
+        {"v": 2, "e": "m4j0y1rb", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "m4j0y1rb", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Tell me about the ferry.", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a reply. The model stops it at 60 tokens.",
+      "runner": "cut",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 2600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The final say keeps the text so far and is marked. BouBou reads no fallback line.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "The ferry leaves at nine from the", "final": true, "incomplete": true}
+      ]
+    },
+    {
+      "ms": 2750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game shows the line and can offer to go on.",
+      "handle": [2]
+    },
+    {
+      "ms": 3000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the line and ask for notes, which have the same limit.",
+      "append": [
+        {"v": 2, "e": "m4j0y1rb", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "m4j0y1rb", "s": 5, "t": "ask", "id": "a1", "instructions": "Summarize the notes.", "input": "West wing.\nRoom 41."}
+      ]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts the request. The model stops it at 60 tokens too.",
+      "runner": "cut",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 3600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The answer names the reason. Its partial text is discarded.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "max_output_tokens"}
+      ]
+    },
+    {
+      "ms": 3750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game keeps its old notes.",
+      "handle": [3]
+    },
+    {
+      "ms": 4000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the answer. The player asks a short question.",
+      "append": [
+        {"v": 2, "e": "m4j0y1rb", "s": 6, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "m4j0y1rb", "s": 7, "t": "turn", "id": "g2", "gen": 2, "input": "Which gate?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 4100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "This reply ends before its limit.",
+      "handle": [6, 7]
+    },
+    {
+      "ms": 4600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "A whole reply has no mark.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 4, "t": "say", "turn": "g2", "gen": 2, "text": "Gate A.", "final": true}
+      ]
+    },
+    {
+      "ms": 4750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g2.",
+      "handle": [4]
+    }
+  ]
+}
