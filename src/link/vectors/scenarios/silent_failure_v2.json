@@ -1,0 +1,103 @@
+{
+  "about": "A v2 game without fallback lines asks for silence when a reply fails. A turn whose reply has no text and no call ends with an empty final say.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game asks for silence when a reply fails. It needs no fallback lines.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "silent_failure": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms silent_failure.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "silent_failure": true}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game reads the confirmation.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome. The player types a question.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Are you there?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a response with gen 1.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 1800,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The response completes with no text and no call. BouBou ends the turn with an empty line and speaks nothing.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "", "final": true}
+      ]
+    },
+    {
+      "ms": 1950,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game shows and saves nothing for g1.",
+      "handle": [2]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the empty line. The player asks again.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "turn", "id": "g2", "gen": 2, "input": "Which gate?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "The conversation goes on.",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 2600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The final say.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g2", "gen": 2, "text": "Gate A.", "final": true}
+      ]
+    },
+    {
+      "ms": 2750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g2.",
+      "handle": [3]
+    }
+  ]
+}
