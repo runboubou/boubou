@@ -441,7 +441,7 @@ def _send_at_24k():
 
 
 def _voice_at_24k(voice):
-    """Make a loaded voice return 24 kHz."""
+    """Make a loaded voice return 24 kHz, and shorten the silence around each piece of Kokoro on PyTorch."""
     import numpy as np
 
     module = sys.modules[type(voice).__module__]
@@ -475,7 +475,16 @@ def _voice_at_24k(voice):
         resample = getattr(owner, "resample_poly", None)
 
         def resample_poly(samples, *args, **options):
-            return samples if not args and options == {"up": 2, "down": 3} else resample(samples, *args, **options)
+            if args or options != {"up": 2, "down": 3}:
+                return resample(samples, *args, **options)
+            if getattr(voice, "backend", None) != "kokoro":
+                return samples
+            # Kokoro on PyTorch leaves about 0.3 s of silence on each side of every piece. Keep 100 ms
+            # before the sound and 150 ms after it, so two sentences are about 300 ms apart.
+            sound = np.flatnonzero(np.abs(samples) > 0.001)
+            if not sound.size:
+                return samples
+            return samples[max(0, sound[0] - SPEECH_RATE // 10):sound[-1] + 1 + SPEECH_RATE * 3 // 20]
 
         _replace(owner, "resample_poly", resample_poly)
     elif name == "chatTTS_handler":

@@ -1,4 +1,4 @@
-"""Check that speech keeps its pitch, length and treble from each voice to the client.
+"""Check that speech keeps its pitch, length and treble from each voice to the client, and Kokoro's pauses.
 The tests of the macOS and Linux runners both run this in its own process, because it changes the whole runner.
 The voices are real handlers without their models."""
 
@@ -45,9 +45,8 @@ class Speech(list):
     sample_rate = RATE
 
 
-def voices():
+def voices(speech):
     """The handler module and class of each voice, the rate of its model, and what its handler needs."""
-    speech = tones(RATE)
     chunks = np.split(speech, range(1000, len(speech), 1000))  # Not a whole number of blocks.
     common = dict(blocksize=512, cancel_scope=None, speculative_turns=None, _failed_responses=set())
     kokoro = dict(common, voice="a", _initial_voice="a", lang_code="a", _initial_lang_code="a", speed=1)
@@ -119,7 +118,7 @@ def check_voices(speak_at_24k):
     s2s_pipeline._build_pipeline_unit = lambda: unit
     # Each voice in two pipelines, as with --num_pipelines 2.
     cases = [(name, native, *(build(name, kind, {"chunks": None, **settings}) for _ in range(2)))
-             for name, kind, native, settings in voices()]
+             for name, kind, native, settings in voices(tones(RATE))]
     # The pins' own 16 kHz, before any handler is changed.
     before = [len(speak(voice)) for _, _, voice, _ in cases]
     speak_at_24k()
@@ -164,6 +163,32 @@ def check_voices(speak_at_24k):
             raise AssertionError(f"{name}: a missing {target} went unnoticed")
         finally:
             setattr(owner, target, value)
+
+
+def check_edges(voice_at_24k):
+    """Only Kokoro on PyTorch gets shorter silence around a piece. MLX trims it in the pin."""
+    def silence(ms):
+        return np.full(RATE * ms // 1000, 0.0005, np.float32)  # Not zero, unlike what fills up the last block.
+
+    word = np.concatenate((np.full(2400, 0.5, np.float32), np.full(1440, 0.003, np.float32)))  # With a quiet end.
+    long = np.concatenate((silence(300), word, silence(400)))
+    short = np.concatenate((silence(90), word, silence(140)))
+    for piece, shortened in ((long, np.concatenate((silence(100), word, silence(150)))),
+                             (short, short), (silence(500), silence(500))):
+        for name, kind, _, settings in voices(piece):
+            if name not in ("kokoro", "kitten_tts"):
+                continue
+            backend = settings.get("backend")
+            expected = shortened if backend == "kokoro" else piece
+            if backend == "mlx" and (loud := np.flatnonzero(piece > 0.01)).size:
+                expected = piece[loud[0] - 120:loud[-1] + 121]
+            voice = build(name, kind, {"chunks": None, **settings})
+            # The replacement in SciPy is global, and the last voice wins.
+            voice_at_24k(voice)
+            speech = speak(voice)
+            count = len(expected)
+            assert np.array_equal(speech[:count], (expected * 32768).astype("<i2")), (name, backend, len(speech), count)
+            assert len(speech) - count < 768 and not speech[count:].any(), (name, backend, len(speech), count)
 
 
 def check_realtime():
@@ -272,5 +297,7 @@ if __name__ == "__main__":
     except ImportError:
         torch = MagicMock(Tensor=type("Tensor", (), {}))
         sys.modules.update(torch=torch, transformers=MagicMock())
-    check_voices(runpy.run_path(sys.argv[1])["speak_at_24k"])
+    runner = runpy.run_path(sys.argv[1])
+    check_voices(runner["speak_at_24k"])
+    check_edges(runner["_voice_at_24k"])
     check_realtime()
