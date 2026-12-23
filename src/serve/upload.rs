@@ -18,7 +18,8 @@ pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 }
 /// that is not streamed sends nothing until the work is done, so only the runner can see progress.
 pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 /// How long a recognition may take, from the last byte of the recording to the start of the
-/// result. The runner shows no progress and cannot stop partway, so only a new one ends it.
+/// result. The runner shows no progress. After this it stops at the next part of the recording, or
+/// at the end if its recognizer takes the whole recording at once.
 pub(super) const RECOGNITION: Duration = RUNNER_IDLE;
 /// How long a runner that stopped taking the request has to answer it. It may already have
 /// refused the request without reading it all.
