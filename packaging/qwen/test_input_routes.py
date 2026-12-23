@@ -225,7 +225,7 @@ async def manual_turns():
     assert [event.type for event in sent] == [
         "session.updated", "error", "error", "input_audio_buffer.cleared", "input_audio_buffer.cleared"], sent
     for error, event_id in zip(sent[1:3], ["empty", "short"]):
-        assert "input_audio_buffer_commit_empty" in (error.error.type, error.error.code), error
+        assert (error.error.type, error.error.code) == ("input_audio_buffer_commit_empty",) * 2, error
         assert error.error.event_id == event_id, error
     (turn,), wire = runner.run()
     np.testing.assert_array_equal(

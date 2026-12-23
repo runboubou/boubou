@@ -2194,6 +2194,7 @@ def end_input_on_request():
             for chunk in chunks:
                 unit.input_queue.put((chunk, config))
             if error is not None:
+                error.error.code = error.error.type
                 if isinstance(raw.get("event_id"), str):
                     error.error.event_id = raw["event_id"]
                 return await transport.send_events([error])
