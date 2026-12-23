@@ -1437,8 +1437,10 @@ def speech_pieces(text, complete=False):
 
 
 # The room of one utterance in Latin letters. A wide character, such as a Chinese one, takes as long
-# to say as about four. It stays below the length where a voice would leave out the rest.
+# to say as about four, and a digit up to a whole word. Qwen3-TTS allows a short text 29 seconds.
 _LINE_ROOM = 400
+# "1，000" and "10：30" stay together, but "100、200" is a list.
+_PAUSE = re.compile(r"[,;:](?=\s)|[、；]|[，：](?!\d)")
 
 
 def line_pieces(text):
@@ -1446,11 +1448,14 @@ def line_pieces(text):
     pieces = []
     for piece in speech_pieces(text, complete=True):
         while True:
-            used = accumulate(4 if char >= "\u2e80" else 1 for char in piece)
-            if (end := sum(room <= _LINE_ROOM for room in used)) == len(piece):
+            used = accumulate(8 if char.isdigit() else 4 if char >= "\u2e80" else 1 for char in piece)
+            end = sum(room <= _LINE_ROOM for room in used)
+            # The closing marks alone would make a voice invent sounds.
+            if _AFTER_SPAN.match(piece, end).end() == len(piece):
                 break
-            pauses = [*re.finditer(r"[,;:](?=\s)|[，、；：]", piece[:end])] or [*re.finditer(r"\s", piece[:end])]
-            end = pauses[-1].end() if pauses else end
+            pauses = [at for mark in _PAUSE.finditer(piece) if (at := mark.end()) <= end]
+            pauses = pauses or [space.end() for space in re.finditer(r"\s", piece[:end])]
+            end = pauses[-1] if pauses else end
             pieces.append(piece[:end].rstrip())
             piece = piece[end:].lstrip()
         pieces.append(piece)

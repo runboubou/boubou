@@ -130,7 +130,7 @@ class Qwen(Qwen3TTSHandler):
 
     def setup(self, language):
         self.speaker = self._initial_speaker = "Ryan"
-        self.language, self.backend = language, "mlx"
+        self.language, self.backend, self.model_name = language, "mlx", "CustomVoice"
         self.ref_text = self.ref_audio = self.instruct = None
         self.gen_kwargs, self.streaming_chunk_size, self.max_new_tokens = {}, 4, 1536
         self.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="custom_voice"),
@@ -705,17 +705,29 @@ async def check(handler, names, folder, language):
             yield SimpleNamespace(token_count=4)
             yield SimpleNamespace(token_count=max_tokens - 4 - unused)
 
+        # The CUDA voice yields audio at 24 kHz, 1920 samples a token.
+        def cuda(max_new_tokens, **options):
+            limits.append(max_new_tokens)
+            for tokens in (4, max_new_tokens - 4 - unused):
+                yield np.zeros(tokens * 1920, dtype=np.float32), 24000, {}
+
         # Mac clones in other languages use models that set their own length.
-        for text, unused, own, cut in (("Word " * 1000, 0, False, True), ("Word " * 1000, 1, False, False),
-                                       ("Hello.", 0, False, False), ("Word " * 1000, -1000, True, False)):
-            limits, key = [], f"{text[:5]}-{unused}"
+        for backend, text, unused, own, cut in (
+                ("mlx", "Word " * 1000, 0, False, True), ("mlx", "Word " * 1000, 1, False, False),
+                ("mlx", "Hello.", 0, False, False), ("mlx", "Word " * 1000, -1000, True, False),
+                ("ggml", "Word " * 1000, 0, False, True), ("ggml", "Word " * 1000, 1, False, False),
+                ("ggml", "Hello.", 0, False, False), ("ggml", "Hello.", 1, False, False)):
+            limits, key = [], f"{backend}-{text[:5]}-{unused}"
             voice.model.ignores_max_tokens = own
-            voice.model.generate_custom_voice = measured
+            voice.model.generate_custom_voice, voice.model.generate_custom_voice_streaming = measured, cuda
+            voice.backend, voice.non_streaming_mode = backend, False
             try:
                 said = list(voice.process(TTSInput(text=text, response_key=key)))
             finally:
-                voice.model.generate_custom_voice = original
-                del voice.model.ignores_max_tokens
+                voice.model.generate_custom_voice, voice.backend = original, "mlx"
+                del voice.model.ignores_max_tokens, voice.model.generate_custom_voice_streaming
+            # An exact line also fails at the lower limit.
+            assert voice._boubou_cut == (unused == 0), (key, voice._boubou_cut)
             assert limits == [360 if text == "Hello." else 1536], limits
             assert len(said) == 2 + cut and isinstance(said[-1], ResponseFailedEvent) == cut, said
             assert list(voice.process(EndOfResponse(response_key=key))) == [AUDIO_RESPONSE_DONE]

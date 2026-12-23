@@ -1373,10 +1373,11 @@ def order_replies(unit, link_line=None):
                         output = np.concatenate((silence, output))
                     pause, heard = False, key
                 yield output
-            # Some voices only log an error. Without this, an exact line would complete with a sentence missing.
-            if (not spoken and key is not None and key == reading and re.search(r"\w", item.text)
-                    and not interrupted(generation)):
-                raise RuntimeError("The voice made no sound.")
+            # Some voices only log an error, or stop at a length. Without this, an exact line would complete
+            # with words missing.
+            if (key is not None and key == reading and not interrupted(generation)
+                    and (getattr(voice, "_boubou_cut", False) or not spoken and re.search(r"\w", item.text))):
+                raise RuntimeError("The voice did not read the whole text.")
         except Exception:
             start_cleanup(key)
             yield failure(item)
@@ -3591,26 +3592,36 @@ def read_aloud(*, whisper_model=None):
                 finished = True
             return blocks
 
-        def complete(generate):
-            def blocks(timer, speech, label, max_tokens, **kwargs):
-                left = max_tokens
+        if qwen:
+            estimate, stream, max_tokens = voice._estimate_max_new_tokens, voice._stream, 0
 
-                def counted(**options):
+            def estimated(text):
+                nonlocal max_tokens
+                max_tokens = estimate(text)
+                return max_tokens
+
+            def complete(parts, *args, **kwargs):
+                left, voice._boubou_cut = max_tokens, False
+
+                def counted():
                     nonlocal left
-                    for part in speech(**options):
-                        left -= getattr(part, "token_count", 0)
+                    for part in parts:
+                        if voice.backend == "mlx":
+                            left -= getattr(part, "token_count", 0)
+                        else:
+                            # CUDA reports no count, only audio, of 12.5 tokens a second.
+                            audio, rate, _ = part
+                            left -= len(audio) * 12.5 / rate
                         yield part
 
-                yield from generate(timer, counted, label=label, max_tokens=max_tokens, **kwargs)
+                yield from stream(counted(), *args, **kwargs)
+                voice._boubou_cut = left < 0.5 and not getattr(voice.model, "ignores_max_tokens", False)
                 # Below the voice's own limit, the handler allows more tokens than the text should need.
-                if (left <= 0 and max_tokens >= voice.max_new_tokens
-                        and not getattr(voice.model, "ignores_max_tokens", False)):
+                # Only an exact line fails there.
+                if voice._boubou_cut and max_tokens >= voice.max_new_tokens:
                     raise RuntimeError("The voice reached its limit before the end of the text.")
-            return blocks
 
-        if qwen and hasattr(voice, "_stream_mlx_generation"):
-            voice._stream_mlx_generation = complete(voice._stream_mlx_generation)
-        if qwen:
+            voice._estimate_max_new_tokens, voice._stream = estimated, complete
             voice._process_custom_voice = confirm(voice._process_custom_voice)
             voice._process_voice_design = confirm(voice._process_voice_design)
             voice._process_voice_clone = confirm(voice._process_voice_clone)

@@ -2776,6 +2776,8 @@ async def check_interruptions(outcome):
 
         def _generate_audio(self, text, voice):
             log.append((text, voice))
+            # Qwen3-TTS sets this when it used every token it had for the text.
+            self._boubou_cut = "cut off" in text
             if text == "slow":
                 assert release_decoder.wait(5)
                 log.append("voice returned")
@@ -2974,10 +2976,10 @@ async def check_interruptions(outcome):
         assert line.strip() not in str(reading) and LINK_KEY not in str(reading)
         assert not any(e["type"].startswith("response.function_call") for e in reading)
         spoken = ["Say that again?", "Ça va. [/red]"]
-        # A sentence that fails or makes no sound ends the line.
-        for problem in ("A private failure.", "A silent error."):
+        # A sentence that fails, makes no sound or is cut off ends the line.
+        for problem, sounds in (("A private failure.", 1), ("A silent error.", 1), ("This was cut off.", 2)):
             failed = await done(await speak("failure", f"Read this first. {problem} Then never this."), "failed")
-            assert pcm(failed) == pcm(normal) and "private failure" not in str(failed)
+            assert pcm(failed) == pcm(normal) * sounds and "private failure" not in str(failed)
             spoken += ["Read this first.", problem]
         # Marks alone make no sound, and that is no failure.
         silent = await done(await speak("marks", "..."), "completed")

@@ -1085,6 +1085,16 @@ class SpeechPieces(unittest.TestCase):
                 self.assertEqual(pieces[0], first.rstrip())
                 self.assertEqual("".join("".join(pieces).split()), "".join(text.split()))
                 self.assertLessEqual(max(map(len, pieces)), 400)
+        # A digit takes as long to say as several letters, and a number keeps its own marks.
+        codes = "The door codes are " + "48213, " * 80
+        self.assertEqual("".join(actions.line_pieces(codes)).replace(" ", ""), codes.replace(" ", ""))
+        self.assertLessEqual(max(sum(map(str.isdigit, piece)) for piece in actions.line_pieces(codes)), 50)
+        lead = "图" * 40 + "，" + "图" * 40
+        for number in ("1，000", "10：30"):
+            self.assertEqual(actions.line_pieces(lead + number + "图" * 40 + "。"),
+                             ["图" * 40 + "，", "图" * 40 + number + "图" * 40 + "。"])
+        # The closing marks stay with the text before them.
+        self.assertEqual(actions.line_pieces("图" * 100 + "。”"), ["图" * 100 + "。”"])
         # A sentence of 256 letters, the longest line without long_reply, stays whole.
         plain = ("over the bridge, " * 16)[:255] + "."
         self.assertEqual(actions.line_pieces(plain), [plain])
