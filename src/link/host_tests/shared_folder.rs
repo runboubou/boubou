@@ -61,12 +61,12 @@ fn link(folder: &Path, at: &Path) {
     std::os::unix::fs::symlink(folder, at).unwrap();
 }
 
-/// A junction needs no special right, unlike a symbolic link.
+/// A junction needs no special right, unlike a symbolic link. `mklink` takes no "/" in a path.
 #[cfg(windows)]
 fn link(folder: &Path, at: &Path) {
     let made = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
-        .args([at, folder])
+        .args([at, folder].map(|path| path.components().collect::<PathBuf>()))
         .status();
     assert!(made.unwrap().success());
 }
