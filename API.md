@@ -494,11 +494,11 @@ On Linux and macOS, and for Link on Windows, Boubou keeps `max_output_tokens` fr
 
 On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`. There is one exception, on macOS with `turn_detection.min_interruption_words` above 0: if such a spoken reply was interrupted and then carried on, its delivered text stays as an assistant message with status `incomplete`.
 
-A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities` or `decision_model`.
+A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities`, `decision_model` or `context_budget`.
 
-If the request and its reply do not fit the model's context, Boubou rejects the entire event. The `error` event carries `input_too_long` in `error.code`, `session`, `item` or `response` in `error.param` and your `event_id` in `error.event_id` if you supplied a string. No settings or conversation items change and no reply or function call starts. Send less, delete earlier items with `conversation.item.delete` or lower `max_output_tokens`, then retry on the same connection. Boubou does not report the ID of a message sent in `response.input`, so give long ones your own `id` to delete them later.
+If the request and its reply do not fit the model's context or the session's [context budget](#choose-the-context-budget), Boubou rejects the entire event. The `error` event carries `input_too_long` in `error.code`, `session`, `item` or `response` in `error.param` and your `event_id` in `error.event_id` if you supplied a string. No settings or conversation items change and no reply or function call starts. Send less, delete earlier items with `conversation.item.delete` or lower `max_output_tokens`, then retry on the same connection. Boubou does not report the ID of a message sent in `response.input`, so give long ones your own `id` to delete them later.
 
-A `max_output_tokens` as large as the whole context leaves no room for any request. Boubou rejects an event that sets one with `invalid_value` in `error.code` and `session.max_output_tokens` or `response.max_output_tokens` in `error.param`. The message contains the context size. The earlier settings stay in effect.
+A `max_output_tokens` as large as the whole context or [context budget](#choose-the-context-budget) leaves no room for any request. Boubou rejects an event that sets one with `invalid_value` in `error.code` and `session.max_output_tokens` or `response.max_output_tokens` in `error.param`. The message contains that size. The earlier settings stay in effect.
 
 Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
 
@@ -506,17 +506,45 @@ With the decision model enabled and `tool_choice: "auto"`, the model chooses bef
 
 This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The Windows runner does not check yet.
 
-On macOS, the same events and automatic replies are checked in the same way, with the same errors. The request and its reply share 8,192 tokens on every Mac. A reply in words takes its room from `max_output_tokens`:
+On macOS, the same events and automatic replies are checked in the same way, with the same errors. The request and its reply share 8,192 tokens on every Mac, unless the session chooses another [context budget](#choose-the-context-budget). A reply in words takes its room from `max_output_tokens`:
 
 | `max_output_tokens` | Kept free for the reply | The reply stops at |
 | --- | --- | --- |
-| Left out of the response and session | 1,024 tokens, which leaves 7,168 for instructions, tools, conversation and new input | 1,024 tokens |
+| Left out of the response and session | 1,024 tokens, which leaves 7,168 of 8,192 for instructions, tools, conversation and new input | 1,024 tokens |
 | A number | That number. Above 1,024, less room is left for the request | That number |
-| `"inf"` | 1,024 tokens | The end of the context, so it can be much longer than 1,024 tokens. Some Realtime clients send `"inf"` by default |
+| `"inf"` | 1,024 tokens | The end of the context or budget, so it can be much longer than 1,024 tokens. Some Realtime clients send `"inf"` by default |
 
 This applies to spoken and text replies, to automatic replies, which follow the session's value, and to replies for which the decision model selected no function. A reply keeps the value it was requested with, even if a later `session.update` changes the session's or a brief noise interrupts it and Boubou starts it again. A [required, named or selected function](#realtime-context-limit) keeps 256 tokens free instead of 1,024 unless the value is a number.
 
 If the words are cut off at their limit, the reply ends as `incomplete` with `max_output_tokens` in `status_details.reason` and starts no function call. Unlike on Linux, a reply that ends by itself on its last token is `completed`. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072.
+
+### Choose the context budget
+
+The context budget is the number of tokens that a request and its reply can use together. Set it for one session on macOS or Linux:
+
+```json
+{"type":"session.update","session":{"type":"realtime","context_budget":{"total_tokens":33002}}}
+```
+
+Wait for the server-only receipt in `session.updated`. Older runners may echo the field without it:
+
+```json
+{"type":"session.updated","context_budget_confirmed":{"total_tokens":33002,"maximum_tokens":262144},"session":{"context_budget":{"total_tokens":33002}}}
+```
+
+| Runner | Default | Largest budget |
+| --- | --- | --- |
+| macOS | 8,192 | The model's own limit, 262,144 for every packaged Qwen model |
+| Linux | 32,768 | 32,768 |
+| Windows | 8,192 | None. The field returns `unsupported_parameter` for `session.context_budget` |
+
+Leave the field out to keep the session's budget. Send `"context_budget":{}` to restore the default. A new connection starts with the default.
+
+Boubou uses the number exactly or refuses it. The smallest budget is one token more than the room kept for a reply: 1,025 on macOS and 257 on Linux without a numeric `max_output_tokens`. If the same update sets a number, the smallest is 2, and that number must be below the budget. Any other value returns `invalid_value` for `session.context_budget.total_tokens`, with the range in the message and in `error.minimum` and `error.maximum`. A budget too small for the conversation and the other settings in the update returns `input_too_long`. In both cases nothing in the update applies. Boubou never drops turns to fit a budget.
+
+The budget applies to every later request. A reply that you already requested keeps the budget it was requested with. On Linux, a session that sets a budget has each request counted again just before generation. If that count fails, the reply fails.
+
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, but it drops old turns to make room.
 
 ## Request errors
 
