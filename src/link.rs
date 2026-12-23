@@ -117,6 +117,14 @@ impl AppVoices {
             _ => Ok(None),
         }
     }
+
+    /// The public ID of the voice that speaks for an app that asked for this one, if any.
+    fn speaking(&self, asked: Option<&String>) -> String {
+        match asked.map(|asked| self.choose(asked)) {
+            Some(Ok(Some(voice))) => voice.to_lowercase(),
+            _ => self.startup.clone(),
+        }
+    }
 }
 
 impl Ready {
@@ -680,6 +688,7 @@ impl Link {
             app_reply_length: None,
             long_reply: None,
             rejections: None,
+            voice_id: None,
         };
         let session = if let (
             Ready::Talk {
@@ -694,6 +703,7 @@ impl Link {
         {
             (welcome.voice, welcome.text) = (Some(*voice), Some(true));
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
+            welcome.voice_id = (hello.voice_id).map(|_| voices.speaking(hello.voices.get(engine)));
             (!inherited).then(|| session_settings(&hello, engine, voices, &mut self.out))
         } else {
             None
@@ -791,6 +801,7 @@ impl Link {
             first.text = None;
             first.model = None;
             first.tier = None;
+            first.voice_id = None;
             first.error = Some(Refusal::new(
                 Code::NotReady,
                 if inherited {
@@ -1283,6 +1294,8 @@ impl Epoch {
         welcome.error = None;
         (welcome.voice, welcome.text) = (Some(*voice), Some(true));
         (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
+        let asked = self.hello.voices.get(engine);
+        welcome.voice_id = self.hello.voice_id.map(|_| voices.speaking(asked));
         self.write(Write::Session, session, out, now);
     }
 

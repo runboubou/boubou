@@ -350,25 +350,39 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     }
     let mut game = home.game(&[], ready);
     // The third app asks for a voice that this run does not offer.
-    for (id, epoch, voice, sent) in [
-        (READER, "k3h9x0qa", "marius", Some("marius")),
-        ("com.example.writer", "m4j0y1rb", "jean", Some("jean")),
-        ("com.example.guide", "p8d2w6mf", "lola", None),
+    for (id, epoch, voice, sent, speaks) in [
+        (READER, "k3h9x0qa", "marius", Some("marius"), "marius"),
+        (
+            "com.example.writer",
+            "m4j0y1rb",
+            "jean",
+            Some("jean"),
+            "jean",
+        ),
+        ("com.example.guide", "p8d2w6mf", "lola", None, "alba"),
     ] {
         let mailbox = home.add(id);
         let mut greeting = hello_as(id, epoch);
         greeting["instructions"] = json!(format!("You are {id}."));
         greeting["voices"] = json!({"pocket-tts": voice});
+        (greeting["v"], greeting["voice_id"]) = (json!(2), json!(true));
         greeting["tools"] = json!([{"name": voice, "description": "Act.",
             "parameters": {"type": "object", "properties": {}}}]);
         host.sent.clear();
         mailbox.app(&[greeting]);
+        host.withheld = true;
+        let pending = until(&mut game, &mut host, &mailbox, |m| {
+            m["e"] == epoch && m["error"]["code"] == "not_ready"
+        });
+        assert!(pending.get("voice_id").is_none());
+        host.withheld = false;
         let welcome = until(&mut game, &mut host, &mailbox, welcomed(epoch));
+        assert_eq!(welcome["voice_id"], speaks);
         let mut words = turn(3);
         words["e"] = json!(epoch);
         words["offered"] = json!([voice]);
         let ack = welcome["s"].as_u64().unwrap();
-        app(&mailbox, 1, [status(epoch, 2, ack), words]);
+        app(&mailbox, 2, [status(epoch, 2, ack), words]);
         until(&mut game, &mut host, &mailbox, |m| {
             m["t"] == "say" && m["final"] == true
         });
@@ -376,6 +390,8 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
         assert_eq!(first["instructions"], format!("You are {id}."));
         let output = sent.map(|voice| json!({"voice": voice}));
         assert_eq!(first["audio"].get("output"), output.as_ref());
+        // Nothing later replaces the session's voice.
+        assert!(!json!(host.sent[1..]).to_string().contains("\"voice\""));
         let tools: Vec<_> = (host.sent.iter())
             .flat_map(|event| [&event["session"]["tools"], &event["response"]["tools"]])
             .filter_map(Value::as_array)

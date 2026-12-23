@@ -81,6 +81,8 @@
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "long_reply": {"maximum_characters": 4096}},
   {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "rejections": true},
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "rejections": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {"kokoro": "bf_emma"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "voice_id": "bf_emma"},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 12, "field": "reply", "rule": "a reply has too many characters", "maximum": 4096},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 3, "rule": "a message has only the fields of its type, with the right types"},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "turn": "b1", "field": "context_budget.total_tokens", "rule": "a turn and its reply fit the context budget", "maximum": 8192},
