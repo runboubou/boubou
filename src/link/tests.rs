@@ -420,6 +420,13 @@ impl Runner {
                         receipt["decision_turns_confirmed"] = json!(true);
                     }
                     receipt["session"]["id"] = json!("live");
+                    // The runner also reports the settings in use that nobody asked for.
+                    if let Some(detection) =
+                        receipt.pointer_mut("/session/audio/input/turn_detection")
+                    {
+                        detection["threshold"] = json!(0.6);
+                        detection["prefix_padding_ms"] = json!(500);
+                    }
                     if let Some(strategy) = event["session"].get("decision_model") {
                         self.decision_model = Some(strategy.clone());
                         if !self.unconfirmed {
