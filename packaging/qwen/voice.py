@@ -522,6 +522,21 @@ def _public_mlx_token_limits(service):
     return snapshot
 
 
+def name_refused_language(service):
+    """Add the code and field that the pinned handler leaves out when it cannot take transcription.language."""
+    update = service.handle_session_update
+
+    def handle(conn_id, event):
+        refused = update(conn_id, event)
+        # Every language message of both pins opens like this, and no other refusal of an update does.
+        if refused is not None and refused.error.message.startswith(("Auto ", "Language ", "The active ")):
+            refused.error.code = "unsupported_parameter"
+            refused.error.param = "session.audio.input.transcription.language"
+        return refused
+
+    service.handle_session_update = handle
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
@@ -1147,6 +1162,8 @@ def order_replies(unit, link_line=None):
     service = getattr(unit, "service", None)
     if service is not None and link_line is not None and local:
         service.context_limits = context_limits
+    if service is not None and link_line is None:
+        name_refused_language(service)
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
@@ -1191,27 +1208,63 @@ def _within(low, high=float("inf"), whole=False):
     return accepts
 
 
-# Settings checked before the runner parses an event: the full path, the test and what it accepts.
-# An absent or null setting always passes.
+def _only(*values):
+    """Accept these JSON values alone. A boolean is not a number."""
+    return lambda value: not isinstance(value, bool) and value in values
+
+
+def _blank(value):
+    return isinstance(value, str) and not value.strip()
+
+
+# Settings checked before the runner parses an event: the full path, the test, what it accepts and the
+# error code. The first match is reported. An absent or null setting always passes.
 SETTING_RULES = (
-    ("session.audio.input.turn_detection.threshold", _within(0, 1), "a number from 0 to 1"),
+    ("session.audio.input.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
+    ("session.audio.input.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
+    ("session.audio.input.transcription.prompt", _blank, "blank or omitted", "unsupported_parameter"),
+    ("session.audio.input.transcription.keywords", _only([]), "empty or omitted", "unsupported_parameter"),
+    ("session.audio.input.transcription.languages", _only([]), "empty or omitted", "unsupported_parameter"),
+    ("session.audio.input.transcription.delay", _only(), "omitted", "unsupported_parameter"),
+    ("session.audio.input.noise_reduction", _only(), "omitted", "unsupported_parameter"),
+    ("session.audio.input.turn_detection.type", _only("server_vad"),
+     '"server_vad", as in "turn_detection": {"type": "server_vad"}', "unsupported_parameter"),
+    ("session.audio.input.turn_detection.eagerness", _only(), "omitted", "unsupported_parameter"),
+    ("session.audio.input.turn_detection.idle_timeout_ms", _only(), "omitted", "unsupported_parameter"),
+    ("session.audio.input.turn_detection.threshold", _within(0, 1), "a number from 0 to 1", "invalid_value"),
     ("session.audio.input.turn_detection.silence_duration_ms", _within(0, whole=True),
-     "a whole number of at least 0"),
+     "a whole number of at least 0", "invalid_value"),
     ("session.audio.input.turn_detection.prefix_padding_ms", _within(0, 30000, whole=True),
-     "a whole number from 0 to 30000"),
+     "a whole number from 0 to 30000", "invalid_value"),
+    ("session.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
+    ("session.audio.output.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
+    ("session.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
+    ("response.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
+    ("response.audio.output.format.rate", _only(24000), "24000, or omitted for the session's rate",
+     "unsupported_parameter"),
+    ("response.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
+)
+# Added for a pin whose service does not read them.
+INTERRUPTION_RULES = (
+    ("session.audio.input.turn_detection.min_interruption_words", _only(0), "0 or omitted", "unsupported_parameter"),
+    ("session.audio.input.turn_detection.false_interruption_timeout_ms", _only(), "omitted", "unsupported_parameter"),
 )
 
 
 def keep_startup_voice(dispatch):
-    """Reject public voice choices and invalid settings before the runner merges settings or queues a reply."""
-    def voice_field(raw):
+    """Reject public voice choices and unusable settings before the runner merges settings or queues a reply."""
+    def requested(raw):
         kind = raw.get("type")
         if kind not in ("session.update", "response.create"):
-            return None
+            return None, {}
         field = "session" if kind == "session.update" else "response"
         settings = raw.get(field)
         if not isinstance(settings, dict) or (field == "session" and settings.get("type") == "transcription"):
-            return None  # Let the runner report invalid_session_type.
+            return field, {}  # Let the runner report malformed settings and invalid_session_type.
+        return field, settings
+
+    def voice_field(raw):
+        field, settings = requested(raw)
         audio = settings.get("audio")
         output = audio.get("output") if isinstance(audio, dict) else None
         if isinstance(output, dict) and output.get("voice") is not None:
@@ -1219,25 +1272,25 @@ def keep_startup_voice(dispatch):
         if settings.get("voice") is not None:
             return field + ".voice"
 
-    def invalid_setting(raw):
-        settings = raw.get("session")
-        if (raw.get("type") != "session.update" or not isinstance(settings, dict)
-                or settings.get("type") == "transcription"):
-            return None
-        for param, accepts, expected in SETTING_RULES:
-            value = raw
-            for key in param.split("."):
+    def refused_setting(raw, service):
+        field, settings = requested(raw)
+        rules = SETTING_RULES
+        if not hasattr(service, "session_min_interruption_words"):
+            rules += INTERRUPTION_RULES
+        for param, accepts, expected, code in rules:
+            root, *keys = param.split(".")
+            value = settings if root == field else None
+            for key in keys:
                 value = value.get(key) if isinstance(value, dict) else None
             if value is not None and not accepts(value):
-                return param, expected
+                return param, code, f"{param} must be {expected}."
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         public = transport_kind == "websocket"
         if public and (param := voice_field(raw)):
             code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
-        elif public and (invalid := invalid_setting(raw)):
-            param, expected = invalid
-            code, message = "invalid_value", f"{param} must be {expected}."
+        elif public and (refused := refused_setting(raw, unit.service)):
+            param, code, message = refused
         else:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         event = unit.service.make_error(message, "invalid_request_error")

@@ -21,6 +21,7 @@ from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boubou_actions as actions
+import voice
 
 mlx_pin = unittest.skipUnless(hasattr(function_call, "find_json_tool_call_end"),
                               "Only the MLX pin parses calls from text")
@@ -306,6 +307,159 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             actions.resolve(self.pending())
         self.assertEqual(actions.resolve(self.pending()), ([], "none"))
         self.model.score.assert_called_once()
+
+
+class PublicSettings(unittest.IsolatedAsyncioTestCase):
+    """What a public Realtime socket does with audio settings, on either pin."""
+
+    setUp, dispatch = Controls.setUp, Controls.dispatch
+
+    async def asyncSetUp(self):
+        self.route = voice.keep_startup_voice(self.route)
+        voice.name_refused_language(self.service)
+        # Only the macOS pin does.
+        self.reads_interruption = hasattr(self.service, "session_min_interruption_words")
+
+    def assert_unsupported(self, event, param):
+        self.assertEqual((event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
+                         ("error", "invalid_request_error", "unsupported_parameter", param, "control"))
+
+    async def test_a_setting_that_does_nothing_refuses_the_whole_update(self):
+        await self.dispatch(decision_model="enabled", instructions="Original.",
+                            audio={"input": {"turn_detection": {"type": "server_vad", "threshold": 0.3}}})
+        await self.dispatch(tools=[TALK])
+        before = self.cfg.session.model_dump()
+        self.assertEqual((before["decision_model"], len(before["tools"])), ("enabled", 1))
+
+        def update():
+            return {"instructions": "must not stick", "tools": [LOOKUP], "audio": {
+                "input": {"turn_detection": {"type": "server_vad", "threshold": 0.7}, "format": {},
+                          "transcription": {}},
+                "output": {"format": {}}}}
+
+        formats = {"format.type": ("audio/pcmu", "audio/pcma", "wav"), "format.rate": (16000, 48000, "24000", True)}
+        speeds = (0.5, 1.5, "1", True, False)
+        inputs = {**formats, "turn_detection.type": ("semantic_vad", "none", ""),
+                  "turn_detection.eagerness": ("low", "auto"), "turn_detection.idle_timeout_ms": (6000, 0),
+                  "noise_reduction": ({"type": "near_field"}, {}), "transcription.prompt": ("Park Street", 1),
+                  "transcription.keywords": (["Park"], "Park"), "transcription.languages": (["en"],),
+                  "transcription.delay": ("low",)}
+        if not self.reads_interruption:
+            inputs.update({"turn_detection.min_interruption_words": (2, True, "0"),
+                           "turn_detection.false_interruption_timeout_ms": (900, 0)})
+        outputs = {**formats, "speed": speeds}
+        for side, fields in (("input", inputs), ("output", outputs)):
+            for field, values in fields.items():
+                for value in values:
+                    with self.subTest(side=side, field=field, value=value):
+                        body = update()
+                        *path, name = field.split(".")
+                        settings = body["audio"][side]
+                        for key in path:
+                            settings = settings[key]
+                        settings[name] = value
+                        event = await self.dispatch(**body)
+                        self.assert_unsupported(event, f"session.audio.{side}.{field}")
+                        self.assertIn(event.error.param + " must be ", event.error.message)
+                        self.assertEqual(self.cfg.session.model_dump(), before)
+        event = await self.dispatch(audio={"input": {"turn_detection": {"type": "semantic_vad", "eagerness": "low"}}})
+        self.assert_unsupported(event, "session.audio.input.turn_detection.type")
+        self.assertIn('{"type": "server_vad"}', event.error.message)
+
+        event = await self.dispatch(**update())
+        self.assertEqual((event.type, event.session.instructions, event.session.audio.input.turn_detection.threshold),
+                         ("session.updated", "must not stick", 0.7))
+
+    async def test_supported_and_empty_audio_settings_are_accepted(self):
+        pcm = {"type": "audio/pcm", "rate": 24000}
+        # The first update of the Reachy Mini conversation app at 2679150, without its voice.
+        robot = {"input": {"format": {"type": "audio/pcm", "rate": None},
+                           "transcription": {"model": "gpt-4o-transcribe", "language": "auto"},
+                           "turn_detection": {"type": "server_vad", "interrupt_response": True}},
+                 "output": {"format": {"type": "audio/pcm", "rate": None}}}
+        words, timeout = (2, 900) if self.reads_interruption else (0, None)
+        for audio in (
+                robot,
+                # The first update of @openai/agents-realtime 0.25.0 with server_vad chosen.
+                {"input": {"format": pcm, "noise_reduction": None, "transcription": {"model": "gpt-live-transcribe"},
+                           "turn_detection": {"type": "server_vad"}}, "output": {"format": pcm, "speed": 1}},
+                {"input": {"format": None, "transcription": {"model": "whisper-1", "prompt": " ", "keywords": [],
+                                                              "languages": [], "delay": None},
+                           "turn_detection": {"type": "server_vad", "idle_timeout_ms": None,
+                                              "min_interruption_words": words,
+                                              "false_interruption_timeout_ms": timeout}},
+                 "output": {"format": None, "speed": 1.0}},
+                {"input": {"format": {"rate": 24000}, "transcription": None, "turn_detection": None},
+                 "output": {"speed": None}}):
+            with self.subTest(audio):
+                self.assertEqual((await self.dispatch(audio=audio)).type, "session.updated")
+        # The parser still reports malformed containers, and unknown fields still mean nothing.
+        for audio in ({"input": {"format": "pcm16"}}, {"input": {"turn_detection": "semantic_vad"}}):
+            event = await self.dispatch(audio=audio)
+            self.assertEqual((event.error.type, event.error.code), ("unknown_or_invalid_event", None))
+        self.assertEqual((await self.dispatch(input_audio_format="g711_ulaw")).type, "session.updated")
+        robot["output"]["voice"] = "Aiden"
+        self.assert_unsupported(await self.dispatch(audio=robot), "session.audio.output.voice")
+
+    async def test_only_a_null_rate_returns_a_session_to_16_khz(self):
+        for side in ("input", "output"):
+            async def rate(**fields):
+                event = await self.dispatch(audio={side: {"format": {"type": "audio/pcm", **fields}}})
+                return event, getattr(self.cfg.session.audio, side).format.rate
+
+            with self.subTest(side):
+                self.assertEqual((await rate(rate=24000))[1], 24000)
+                event, kept = await rate(rate=16000)
+                self.assertIn("null for 16000", event.error.message)
+                self.assertEqual(kept, 24000)
+                self.assertEqual((await rate())[1], 24000)
+                self.assertIsNone((await rate(rate=None))[1])
+
+    async def test_a_refused_response_starts_nothing_and_leaves_a_reply_alone(self):
+        prompts = self.unit.text_prompt_queue
+        refused = {"format.type": {"format": {"type": "audio/pcmu"}}, "format.rate": {"format": {"rate": 16000}},
+                   "speed": {"speed": 1.5}}
+        for active in (False, True):
+            if active:
+                started = await self.dispatch("response.create", audio={"output": {
+                    "format": {"type": "audio/pcm", "rate": 24000}, "speed": 1}})
+                self.assertEqual((started.type, prompts.qsize()), ("response.created", 1))
+            before = self.state.current_response_id, self.state.in_response, self.unit.cancel_scope.generation
+            for field, output in refused.items():
+                with self.subTest(field, active=active):
+                    event = await self.dispatch("response.create", audio={"output": output})
+                    self.assert_unsupported(event, "response.audio.output." + field)
+                    self.assertEqual(prompts.qsize(), int(active))
+                    self.assertEqual((self.state.current_response_id, self.state.in_response,
+                                      self.unit.cancel_scope.generation), before)
+
+    async def test_the_pinned_handler_refuses_a_language_by_name(self):
+        async def language(value):
+            return await self.dispatch(instructions="must not stick", audio={"input": {"transcription": {
+                "language": value}}})
+
+        path, before = "session.audio.input.transcription.language", self.cfg.session.model_dump()
+        self.service.stt_supported_languages = {"en"}
+        self.service.stt_auto_reset_supported = False
+        for value in ("xx", " ", "auto"):
+            with self.subTest(value):
+                self.assert_unsupported(await language(value), path)
+        if self.reads_interruption:
+            from speech_to_speech.speech_languages import SpeechLanguageCapabilities
+
+            fixed = SpeechLanguageCapabilities(languages=frozenset({"en", "de"}), supports_language_selection=False)
+            with patch.object(self.service, "stt_language_capabilities", fixed):
+                event = await language("de")
+            self.assertIn("cannot accept a per-session language hint", event.error.message)
+            self.assert_unsupported(event, path)
+            # The pin's other refusals name no language.
+            for settings in ({"reasoning": {"effort": "Language "}},
+                             {"audio": {"input": {"turn_detection": {"type": "server_vad",
+                                                                       "min_interruption_words": -1}}}}):
+                event = await self.dispatch(**settings)
+                self.assertEqual((event.error.type, event.error.code), ("invalid_request_error", None))
+        self.assertEqual(self.cfg.session.model_dump(), before)
+        self.assertEqual((await language("en")).type, "session.updated")
 
 
 class Decisions(unittest.TestCase):

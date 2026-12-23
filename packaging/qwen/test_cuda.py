@@ -1173,6 +1173,34 @@ class Context(Fixture):
         self.assertEqual([event.type for event in update(300)], ["session.updated"])
         self.assertGreater(len(self.posts("/v1/responses/input_tokens")), counted)
 
+    def test_an_audio_setting_that_does_nothing_is_refused_and_a_reply_continues(self):
+        self.connect()
+        self.service.stt_supported_languages = {"en"}
+
+        def refuse(kind, param, body):
+            (event,) = self.send(kind, **{param.split(".")[0]: body})
+            self.assertEqual(
+                (event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
+                ("error", "invalid_request_error", "unsupported_parameter", param, "client"))
+
+        before = self.state.runtime_config.session.model_dump()
+        for field, value in (
+                ("turn_detection.type", {"type": "semantic_vad"}), ("noise_reduction", {"type": "near_field"}),
+                ("turn_detection.min_interruption_words", {"type": "server_vad", "min_interruption_words": 2}),
+                ("transcription.language", {"language": "xx"})):
+            refuse("session.update", "session.audio.input." + field,
+                   {"type": "realtime", "instructions": "Changed.", "audio": {"input": {field.split(".")[0]: value}}})
+            self.assertEqual(self.state.runtime_config.session.model_dump(), before)
+
+        slow = {"audio": {"output": {"speed": 0.5}}}
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello."))
+        refuse("response.create", "response.audio.output.speed", slow)
+        self.assertTrue(self.prompts.empty())
+        self.accept("response.create", "response.created")
+        refuse("response.create", "response.audio.output.speed", slow)
+        self.assertTrue(self.state.in_response or self.state.response_pending)
+        self.reply()
+
     def test_link_checks_the_selected_request_and_recovers_after_an_overflow(self):
         self.connect(link=True)
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))
@@ -1950,8 +1978,8 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "audio": {"input": {"turn_detection": None}}})
         self.accept("session.update", "session.updated", session={
-            "type": "realtime", "audio": {"output": {"speed": 1.1}}})
-        self.assertEqual(self.state.runtime_config.session.audio.output.speed, 1.1)
+            "type": "realtime", "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}})
+        self.assertEqual(self.state.runtime_config.session.audio.output.format.rate, 24000)
         self.assertEqual(self.state.runtime_config.session.instructions, None)
         self.accept("conversation.item.delete", "conversation.item.deleted", item_id="s1")
 

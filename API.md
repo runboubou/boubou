@@ -252,13 +252,52 @@ See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, event
 
 Public Realtime clients cannot select a voice. Boubou uses the [built-in startup voice](#voice-access) by default. When the language changes, Kokoro can switch to that language's default speaker.
 
-You can set audio formats, instructions and tools. Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
+You can set instructions, tools and [audio settings](#realtime-audio-settings). Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
 
 Boubou rejects the entire event for a name, custom voice object or any other non-null voice value. No settings change and no new reply starts. The `error` event carries `unsupported_parameter` in `error.code`, the full field path in `error.param` and your `event_id` in `error.event_id` if you supplied a string. Requesting a transcription session returns `invalid_session_type` in `error.type` even if you specify a voice.
 
 After `unsupported_parameter`, remove the voice fields and retry on the same connection. An active reply continues. Wait for its `response.done` before sending another `response.create`.
 
 Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
+
+## Realtime audio settings
+
+Boubou refuses audio settings that it cannot apply. These are accepted, and so is leaving any of them out or sending `null`. In `session.update`, a field that you leave out keeps its earlier value:
+
+| Field | Accepts |
+| --- | --- |
+| `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. Session audio is 16 kHz until you set a rate, and `"rate": null` returns to it. A response without a rate uses the session's. G.711 is not supported |
+| `session.audio.input.turn_detection.type` | `server_vad`, required whenever you send `turn_detection` settings. For [turns you end yourself](#requesting-a-reply-to-committed-speech), send `turn_detection: null` |
+| `session.audio.input.turn_detection.eagerness`, `idle_timeout_ms` | Only `null` |
+| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS applies them: a whole number of at least 0 words, and a whole number of milliseconds above 0. Linux and Windows accept only 0 words and a `null` timeout |
+| `session.audio.input.noise_reduction` | Only `null` |
+| `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` |
+| `session.audio.output.speed`, `response.audio.output.speed` | 1 |
+
+Anything else returns an `error` with `unsupported_parameter` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are unsupported, the error names one. Correct it and retry on the same connection.
+
+Some mistakes are refused without `error.code` or `error.param`: an interruption value that macOS does not accept, `turn_detection` settings without a `type`, and text or a number where an object belongs.
+
+Boubou has no semantic turn detection. In place of `semantic_vad` and its `eagerness`, send `"turn_detection": {"type": "server_vad"}`.
+
+Boubou ignores fields it does not know, such as the older `input_audio_format`. `session.updated` still repeats them, so an echo does not confirm that a field works.
+
+### OpenAI Agents SDKs
+
+Both SDKs ask for `semantic_vad` by default, and the Python one also for a voice. Override both. This was checked with `openai-agents` 0.29.0 and `@openai/agents-realtime` 0.25.0.
+
+```python
+session = await runner.run(model_config={"initial_model_settings": {
+    "voice": None,
+    "turn_detection": {"type": "server_vad", "interrupt_response": True},
+}})
+```
+
+```js
+new RealtimeSession(agent, { config: { audio: { input: { turnDetection: { type: "server_vad" } } } } });
+```
+
+In JavaScript, also leave out `voice` on the agent and in `config`.
 
 ## Automatic turn detection
 
