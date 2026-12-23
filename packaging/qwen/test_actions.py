@@ -1003,6 +1003,16 @@ class SpeechPieces(unittest.TestCase):
                 with self.subTest(text=text[-5:], complete=complete):
                     self.assertLess(time.process_time() - start, 3)  # The first one once took 40 seconds.
 
+    def test_a_cut_off_text_keeps_its_whole_sentences(self):
+        for text, whole in (
+                ("", ""), ("Go", ""), ("Okay. I will op", "Okay."), ("Okay. Yes. ", "Okay. Yes."), ("Ask Dr.", ""),
+                ("1. Yes. 2.", "1. Yes."), ("It ends at 5 p.m.", "It ends at 5 p.m."), ("你好。请开", "你好。"),
+                ('He said "Go home." Then', 'He said "Go home."'),
+                ("It is **red. It is** blue. An", "It is **red. It is** blue."),
+                ("It is open. **Go in. The", "It is open. **Go in."), ("Here it is.\n" + FENCE[:-3], "Here it is.")):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(actions.whole_sentences(text), whole)
+
     def test_an_open_fence_is_never_split(self):
         self.assertEqual(actions.speech_pieces(FENCE[:-3]), [FENCE[:-3].strip()])
         self.assertEqual(actions.speech_pieces(FENCE[:-3], complete=True), [FENCE[:-3].strip()])
