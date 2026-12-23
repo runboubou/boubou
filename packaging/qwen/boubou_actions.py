@@ -1182,13 +1182,20 @@ _SCAN = re.compile(
     rf"|(?<![*_])(?<![^\W{_CJK}])(?P<emphasis>\*{{1,3}}|_{{1,3}})(?=[^\s*_])")
 _SPAN_END = re.compile(rf"[{_ENDS}][{_ENDS}{_CLOSERS}*_]*$")
 _AFTER_SPAN = re.compile(rf"[{_ENDS}{_CLOSERS}]*")
-# How far Markdown may hold text back while its closing mark is missing.
-_MARKDOWN_LIMIT = 300
+# How far a missing closing mark, or a missing capital letter after a period, may hold text back.
+_HOLD_LIMIT = 300
 _LETTER = re.compile(r"[^\W_]")
 _LIST_NUMBER = re.compile(r"(?:^|\n)[\W_]*\d{1,3}$")
 _ABBREVIATION = re.compile(
-    r"\b(?:Mr|Mrs|Ms|Mx|Dr|Prof|Rev|Hon|Gen|Col|Maj|Capt|Lt|Sgt|Gov|Sen|Rep|St|[Ee]\.g|[Ii]\.e)$"
+    r"\b(?:Mr|Mrs|Ms|Mx|Dr|Prof|Rev|Hon|Gen|Col|Maj|Capt|Lt|Sgt|Gov|Sen|Rep|St|[JS]r|[Ee]\.g|[Ii]\.e)$"
     r"|(?<![\w'’])[A-ZÀ-ÖØ-Þ]$")
+# "No. 5" and "Jan. 5" are not over, but "2. No. 3. Maybe." has an answer.
+_BEFORE_NUMBER = re.compile(
+    r"[^\W\d_][\W\d_]*\bNos?$|\b(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)$")
+# What can follow "3 p.m." in its sentence: a day, a month or a time zone.
+_AFTER_TIME = re.compile(
+    r"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)days?|January|February|March|April|May|June|July|August|September"
+    r"|October|November|December|Eastern|Central|Mountain|Pacific|[A-Z]{2,4}")
 # "plan B.", "Main St." and "you and I." end a sentence all the same.
 _NO_ABBREVIATION = re.compile(
     r"\b(?:(?i:answer|appendix|block|building|category|choice|class|column|drive|exhibit|exit|figure|form|gate"
@@ -1214,10 +1221,10 @@ def _markdown_end(text, mark, complete):
     run, sign = len(mark[0]), re.escape(mark[0][0])
     # Bold and italics can close together.
     closing = f"{sign}{{{run}}}" if ticks else rf"(?<!\s)(?:{sign}{{{run}}}|{sign}{{3}})"
-    limit = text.find("\n", start, start + _MARKDOWN_LIMIT + 1)
+    limit = text.find("\n", start, start + _HOLD_LIMIT + 1)
     line_ends = limit >= 0
     if not line_ends:
-        limit = start + _MARKDOWN_LIMIT
+        limit = start + _HOLD_LIMIT
     close = re.compile(f"(?<!{sign}){closing}(?!{sign})").search(text, mark.end(), limit + 1)
     if close and close.end() <= limit:
         return close.end()
@@ -1225,7 +1232,10 @@ def _markdown_end(text, mark, complete):
 
 
 def _sentence_ends(text, sentence, mark, end, following):
-    """Whether the marks at `mark`, with their closing quotes up to `end`, end the sentence from `sentence`."""
+    """Whether the marks at `mark`, with their closing quotes up to `end`, end the sentence from `sentence`.
+
+    None while more text can change that.
+    """
     marks = "".join(char for char in text[mark:end] if char in _ENDS)
     spaced = text[end].isspace()
     if any(char in _WIDE_ENDS for char in marks):
@@ -1238,12 +1248,15 @@ def _sentence_ends(text, sentence, mark, end, following):
     before = text[sentence:mark]
     if not spaced or _LIST_NUMBER.search(before):
         return False
-    # "No. 5" is a number, but "2. No. 3. Maybe." has an answer.
-    if re.search(r"[^\W\d_][\W\d_]*\bNos?$", before) and text[following].isdigit():
+    if _BEFORE_NUMBER.search(before) and text[following].isdigit():
         return False
+    if re.search(r"\b[ap]\.m$", before) and text[following].isupper():
+        word = re.compile(r"\w+").match(text, following)
+        return None if word.end() == len(text) else not _AFTER_TIME.fullmatch(word[0])
     if _ABBREVIATION.search(before) and not _NO_ABBREVIATION.search(before):
         return False
-    return not text[following].islower() or "```" in text[end:following]
+    # Some texts have no capital letters at all.
+    return not text[following].islower() or "```" in text[end:following] or mark - sentence > _HOLD_LIMIT
 
 
 def _first_piece(text, complete):
@@ -1266,7 +1279,10 @@ def _first_piece(text, complete):
         following = _LETTER.search(text, at)
         if following is None:
             return None
-        if _sentence_ends(text, sentence, start, at, following.start()):
+        ends = _sentence_ends(text, sentence, start, at, following.start())
+        if ends is None:
+            return None
+        if ends:
             if _words(text[:at]) - numbers >= 3:
                 return at
             sentence = at

@@ -824,6 +824,11 @@ We go with plan B. | Then we leave.
 You got a grade A. | It is in room C. | Go and look.
 You and I. | We should go now.
 He lives on Main St. | It is a quiet road.
+The meeting starts at 3 p.m. Monday in the main hall. | It ends at 5 p.m. Eastern time.
+We open at 9 a.m. and close at 5 p.m. | Then we go home.
+She was born on Jan. 5 in Rome. | We will meet on Sept. 14 at noon.
+We go to Rome in Jan. | Then we rest.
+Martin Luther King Jr. Day is in January. | El Sr. García llega mañana.
 Dr. Smith met Mrs. Jones today. | They talked, e.g. about St. Louis.
 Well... I do not know. | Wait… What is that over there?
 He left the house... and came back. | I saw him.
@@ -845,6 +850,8 @@ The end of it. | (See the note.) | Then go on.
 PIECES = [line.replace("\n- ", " | - ").split(" | ") for line in PIECES] + [
     ["Here is the code.", FENCE + "\n\nThat is all of it.", "Run it now."],
     [BOLD.split(". ")[0] + ".", *["This goes on for a while."] * 15, "** This is the end."],
+    # Without capital letters, a sentence ends only after 300 characters.
+    [" ".join(["we sat by the river for a while."] * 10), " ".join(["we sat by the river for a while."] * 2)],
     ["She was *very tired of it.", "So she left the room."],
 ]
 
@@ -934,7 +941,8 @@ class SpeechPieces(unittest.TestCase):
     def test_random_text_keeps_every_character_and_its_pieces(self):
         chance = random.Random(8101)
         parts = ("a", "B", " ", " ", "\n", ".", ".", "!", "?", "…", "。", "？", "*", "**", "_", "`", "```", "1", "12",
-                 "No", "Dr", "I", "plan ", "你好", '"', "”", "(", ")", "word ", "Word ", "😀", ",", "，", "```\n", "-")
+                 "No", "Dr", "p.m", "Jan", "Monday", "I", "plan ", "你好",
+                 '"', "”", "(", ")", "word ", "Word ", "😀", ",", "，", "```\n", "-")
         for _ in range(1500):
             text = "".join(chance.choices(parts, k=chance.randint(1, 60)))
             pieces = actions.speech_pieces(text)
