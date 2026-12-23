@@ -1092,6 +1092,7 @@ def order_replies(unit, link_line=None):
         return active_chat, counted
 
     def generate_if_current(*args, **kwargs):
+        nonlocal finish_reason
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
@@ -1133,11 +1134,15 @@ def order_replies(unit, link_line=None):
                     _, (tokens, capacity), reserve = counted
                     # MLX does not stop at the end of the context.
                     model.gen_kwargs["max_new_tokens"] = max(reserve, capacity - tokens)
-                return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
-                                               check_context=check_mlx_context, **kwargs))
+                result = yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
+                                                check_context=check_mlx_context, link=link_line is not None, **kwargs)
+                if getattr(args[3], "_boubou_cut_off", False):
+                    finish_reason = "length"
+                return result
             if (local or automatic) and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
-                                                     prepared_body=prepared.body if prepared else body, **kwargs))
+                                                     prepared_body=prepared.body if prepared else body,
+                                                     link=link_line is not None, **kwargs))
             if choice in ("assisted", "required"):
                 raise RuntimeError("The selected provider does not support action decisions")
         return (yield from generate(*args, **kwargs))
@@ -1972,11 +1977,9 @@ def fit_context(dispatch):
     def overflow(service, raw, param, result, reserve):
         code, message = "input_too_long", _context_overflow(result, reserve)
         asked = _number((raw.get(param) or {}).get("max_output_tokens"), whole=True) if param != "item" else None
-        if result is not None and asked is not None and result[1] <= asked < float("inf"):
-            # No shorter request can make room for this reply.
-            code, param = "invalid_value", param + ".max_output_tokens"
-            message = (f"{param} must be below {result[1]}, the number of tokens that the context holds "
-                       "for a request and its reply.")
+        if (result is not None and asked is not None
+                and (refusal := actions.limit_error(f"{param}.max_output_tokens", asked, result[1]))):
+            code, param, message = "invalid_value", param + ".max_output_tokens", refusal
         if message is None:
             return None
         event = service.make_error(message, "invalid_request_error")

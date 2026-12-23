@@ -324,6 +324,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["ask_timeout"] = json!(false);
     hello["turn_tool_choice"] = json!(false);
     hello["exact_instructions"] = json!(false);
+    hello["max_output_tokens"] = json!("60");
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
     let mail = game.mail();
@@ -339,6 +340,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("ask_timeout").is_none());
     assert!(welcome.get("turn_tool_choice").is_none());
     assert!(welcome.get("exact_instructions").is_none());
+    assert!(welcome.get("max_output_tokens").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
 
@@ -350,6 +352,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(session.get("decision_model_confirmed").is_none());
     assert!(session.get("context_budget").is_none());
     assert!(session.get("exact_instructions").is_none());
+    assert!(session.get("max_output_tokens").is_none());
 
     hello["v"] = json!(4);
     hello["decision_model"] = json!({"future": true});
@@ -401,6 +404,8 @@ struct Runner {
     withheld: bool,
     /// Set by a scenario: receipts echo the decision model without confirming it.
     unconfirmed: bool,
+    /// Set by a scenario: the next reply ends at its token limit.
+    cut: bool,
 }
 
 impl Runner {
@@ -429,6 +434,17 @@ impl Runner {
                     receipt["host_deadlines_confirmed"] = json!(true);
                     if event["session"]["decision_turns"] == true && !self.unconfirmed {
                         receipt["decision_turns_confirmed"] = json!(true);
+                    }
+                    if let Some(limit) = event["session"].get("max_output_tokens") {
+                        if limit.as_u64().unwrap() >= 8192 {
+                            self.events.push_back(json!({"type": "error", "error": {
+                                "code": "invalid_value", "event_id": event["event_id"],
+                                "param": "session.max_output_tokens", "minimum": 1, "maximum": 8191}}));
+                            continue;
+                        }
+                        if !self.unconfirmed {
+                            receipt["max_output_tokens_confirmed"] = json!(true);
+                        }
                     }
                     receipt["session"]["id"] = json!("live");
                     // The runner also reports the settings in use that nobody asked for.
@@ -585,7 +601,12 @@ impl Runner {
                 "response_id": id, "call_id": call, "name": name, "arguments": arguments,
             }));
         }
-        let done = json!({"type": "response.done", "response": response("completed")});
+        let mut done = json!({"type": "response.done", "response": response("completed")});
+        if std::mem::take(&mut self.cut) {
+            done["response"]["status"] = json!("incomplete");
+            done["response"]["status_details"] =
+                json!({"type": "incomplete", "reason": "max_output_tokens"});
+        }
         self.events.push_back(done);
         self.active = Some(id);
     }
@@ -676,6 +697,15 @@ fn script(name: &str) -> Script {
         "assistance_unconfirmed_v2.json" => {
             (vec![reply(&[], "I'm here.", &[])], &[], &["Are you there?"])
         }
+        "max_output_tokens_v2.json" => (
+            vec![
+                reply(&[], "The ferry leaves at nine from the", &[]),
+                reply(&[], "The west wing has", &[]),
+                reply(&[], "Gate A.", &[]),
+            ],
+            &[],
+            &["Tell me about the ferry.", "Which gate?"],
+        ),
         "empty_reply_falls_back.json" => (vec![reply(ALL, "", &[])], &[], &["Are you there?"]),
         "non_ascii_round_trip.json" => (
             vec![reply(ALL, "Ça va. Café? 你好 😀", &[])],
@@ -746,7 +776,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -852,6 +882,7 @@ fn replay(name: &str, scenario: &Value) {
                         "release" => runner.withheld = false,
                         "unconfirmed" => (runner.withheld, runner.unconfirmed) = (false, true),
                         "lose" => runner.lose(),
+                        "cut" => runner.cut = true,
                         _ => panic!("{why}: unknown runner {answer}"),
                     }
                 }
@@ -3053,6 +3084,153 @@ fn other_runner_errors_stay_private() {
                 .any(|l| l.contains("PRIVATE") || l.contains("decision model"))
         );
         assert_eq!(game.says().len(), 1, "the turn still fails");
+    }
+}
+
+/// A v2 game that asked for at most 60 tokens for each reply.
+fn limited(replies: Vec<Reply>, confirmed: bool) -> Game {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["v"] = json!(2);
+    hello["max_output_tokens"] = json!(60);
+    let mut game = Game {
+        link: Link::new("m2p7r4tz".into(), talk()),
+        runner: Runner {
+            replies: replies.into(),
+            unconfirmed: !confirmed,
+            ..Runner::default()
+        },
+        file: format!("{hello}\n"),
+        s: 1,
+        now: Instant::now(),
+    };
+    game.step(0);
+    assert_eq!(game.runner.sessions[0]["max_output_tokens"], 60);
+    let expected = confirmed.then(|| json!(60));
+    assert_eq!(
+        game.mail()[0].get("max_output_tokens"),
+        expected.as_ref(),
+        "an echo confirms nothing"
+    );
+    game.status(0, false);
+    game
+}
+
+#[test]
+fn a_cut_reply_keeps_its_words_only_for_an_app_whose_limit_is_confirmed() {
+    for confirmed in [true, false] {
+        for kind in ["typed", "held", "event", "follow-up"] {
+            for text in ["Take the second", ""] {
+                let cut = |tools| Reply {
+                    tools,
+                    ..text_reply(text)
+                };
+                let replies = match kind {
+                    "event" => vec![cut(&[])],
+                    "follow-up" => vec![FOLLOW_CALL, cut(&[])],
+                    _ => vec![cut(ALL)],
+                };
+                let mut game = limited(replies, confirmed);
+                game.runner.cut = kind != "follow-up";
+                match kind {
+                    "held" => game.speak(Some("Where?")),
+                    "event" => game
+                        .send(json!({"t":"event","id":"g1","gen":0,"kind":"arrival","facts":{}})),
+                    _ => game.turn("g1", 1, "Where?"),
+                }
+                game.step(0);
+                if kind == "follow-up" {
+                    game.runner.cut = true;
+                    game.send(json!({"t":"result","call":"c1","status":"done"}));
+                }
+                game.step(0);
+                game.step(0);
+                let case = format!("{kind} {text:?} {confirmed}");
+                let mail = game.mail();
+                let last = mail.iter().rfind(|m| m["t"] == "say").unwrap();
+                assert_eq!(last["final"], true, "{case}");
+                Message::parse_for(&last.to_string(), 2).unwrap();
+                if confirmed {
+                    assert_eq!(last["text"], text, "{case}");
+                    assert_eq!(last["incomplete"], true, "{case}");
+                    assert!(game.runner.readings.is_empty(), "{case}");
+                    let record = game.link.out.turns.back().unwrap();
+                    assert_eq!(record.reply, text, "{case}");
+                } else {
+                    let answers = matches!(kind, "typed" | "held");
+                    assert_eq!(last["text"], if answers { "Say that again?" } else { "" });
+                    assert!(last.get("incomplete").is_none(), "{case}");
+                    assert_eq!(game.runner.readings.len(), usize::from(answers), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_reply_sends_no_action_and_the_next_one_is_whole() {
+    let cut = Reply {
+        text: "On my",
+        ..FOLLOW_CALL
+    };
+    let mut game = limited(
+        vec![
+            cut,
+            Reply {
+                tools: ALL,
+                ..text_reply("Here.")
+            },
+        ],
+        true,
+    );
+    game.runner.cut = true;
+    game.turn("g1", 1, "Follow me.");
+    game.step(0);
+    game.step(0);
+    assert!(game.mail().iter().all(|m| m["t"] != "act"));
+    let failed = "failed: the reply did not finish";
+    assert_eq!(game.runner.outputs, [("c1".into(), failed.into())]);
+    game.turn("g2", 2, "Where are you?");
+    game.step(0);
+    let mail = game.mail();
+    let last = mail.iter().rfind(|m| m["t"] == "say").unwrap();
+    assert_eq!(
+        (&last["turn"], &last["text"]),
+        (&json!("g2"), &json!("Here."))
+    );
+    assert!(last.get("incomplete").is_none());
+}
+
+#[test]
+fn only_a_confirmed_token_limit_explains_an_unfinished_answer() {
+    for (confirmed, status, detail, reason) in [
+        (true, "incomplete", "max_output_tokens", "max_output_tokens"),
+        (true, "incomplete", "content_filter", "error"),
+        (true, "failed", "max_output_tokens", "error"),
+        (false, "incomplete", "max_output_tokens", "error"),
+    ] {
+        for spoken in [false, true] {
+            let reply = Reply {
+                tools: if spoken { ALL } else { &[] },
+                ..text_reply("Room")
+            };
+            let mut game = limited(vec![reply], confirmed);
+            if spoken {
+                game.turn("g1", 1, "Which room?");
+            } else {
+                game.ask("a");
+            }
+            let end = game.runner.events.back_mut().unwrap();
+            end["response"]["status"] = json!(status);
+            end["response"]["status_details"] = json!({"reason": detail});
+            game.step(0);
+            if spoken {
+                let kept = reason == "max_output_tokens";
+                assert_eq!(game.says(), [if kept { "Room" } else { "Say that again?" }]);
+            } else {
+                let answer = json!({"id":"a","status":"failed","reason":reason});
+                assert_eq!(game.answers(), [answer]);
+            }
+        }
     }
 }
 

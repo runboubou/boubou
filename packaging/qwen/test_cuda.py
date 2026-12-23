@@ -830,6 +830,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = "Hi" if record.name == "limited" else "Hi </l"
                 if "json_schema" in body:
                     text = json.dumps({"follow": {"note": "a" * 600}})
+                    if "Which way?" in str(items[-1]):
+                        text = '{"?":"Take the second' + (' street."}' if used == 600 else "")
                 item = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
                         "content": [{"type": "output_text", "text": text, "annotations": []}]}
                 if body.get("tools"):
@@ -842,6 +844,10 @@ class Handler(BaseHTTPRequestHandler):
                 for event in ({"type": "response.output_item.done", "output_index": 0, "item": item},
                               {"type": "response.completed", "response": {
                                   "status": "completed", "output": [item], "usage": usage}}):
+                    if "Report the cut" in str(body) and used < 300 and "response" in event:
+                        event["type"] = "response.incomplete"
+                        event["response"].update(status="incomplete",
+                                                 incomplete_details={"reason": "max_output_tokens"})
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             else:
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
@@ -1347,7 +1353,7 @@ class Context(Fixture):
 
     def test_link_computes_the_smallest_budget_from_the_reply_room(self):
         self.connect(link=True)
-        for limit, total, minimum in ((None, 33002, 257), (None, 256, 257), (100, 100, 101), ("inf", 256, 257)):
+        for limit, total, minimum in ((None, 33002, 257), (None, 256, 257), (100, 1, 2), ("inf", 256, 257)):
             session = {"type": "realtime", "context_budget": {"total_tokens": total}}
             if limit is not None:
                 session["max_output_tokens"] = limit
@@ -1356,6 +1362,55 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 100})
         event, = self.send("session.update", session={"type": "realtime", "context_budget": {"total_tokens": 101}})
         self.assertEqual(event.context_budget_confirmed, {"total_tokens": 101, "maximum_tokens": 8192})
+
+    def test_link_uses_the_reply_limit_of_the_session_and_reports_each_cut(self):
+        self.connect("limited", link=True)
+        ask = {"conversation": "none", "output_modalities": ["text"], "input": [self.user("Notes")]}
+        event, = self.send("session.update", session={"type": "realtime", "max_output_tokens": 8192})
+        self.assertEqual((event.error.param, event.error.maximum), ("session.max_output_tokens", 8191))
+        for limit, status in ((60, "incomplete"), (2000, "completed")):
+            receipt, = self.send("session.update", session={"type": "realtime", "max_output_tokens": limit})
+            self.assertIs(receipt.max_output_tokens_confirmed, True)
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))
+            # A reply that speaks, such as one to a held question or an action result, and an isolated request.
+            for kind, extra in (("output_audio_transcript", {}), ("output_text", ask)):
+                with self.subTest(limit=limit, kind=kind):
+                    self.accept("response.create", "response.created",
+                                response={"tools": [], "tool_choice": "none", **extra})
+                    *events, done = self.events()
+                    self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], limit)
+                    self.assertEqual([e.delta for e in events if e.type == f"response.{kind}.delta"], ["Hi"])
+                    self.assertEqual((done.type, done.response.status), ("response.done", status))
+                    if status == "incomplete":
+                        self.assertEqual(done.response.status_details.reason, "max_output_tokens")
+
+    def test_link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 0)
+        for link, limit, asked, status, text in (
+                (True, 60, "Which way?", "incomplete", "Take the second"),
+                (True, 60, "Report the cut. Which way?", "incomplete", "Take the second"),
+                (True, 2000, "Which way?", "completed", "Take the second street."),
+                (True, 60, "Follow me", "failed", None),  # A cut action.
+                (True, None, "Which way?", "failed", None), (False, 60, "Which way?", "failed", None)):
+            with self.subTest(link=link, limit=limit, asked=asked):
+                self.connect("limited", load=Mock(return_value=decider), link=link)
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled",
+                    **({"max_output_tokens": limit} if limit else {})})
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(asked))
+                self.accept("response.create", "response.created", response={
+                    "tools": [self.NOTE], "tool_choice": "auto"})
+                *events, done = self.events()
+                self.assertIn("json_schema", self.posts("/v1/responses")[-1])
+                self.assertEqual(done.response.status, status)
+                self.assertFalse([e for e in events if "function_call" in e.type])
+                if text:
+                    self.assertEqual("".join(e.delta for e in events if e.type.endswith("transcript.delta")), text)
+                if status == "incomplete":
+                    self.assertEqual(done.response.status_details.reason, "max_output_tokens")
 
     def link_items(self, *items):
         """Add input under client IDs, as the Rust host does. Return the IDs."""

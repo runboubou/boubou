@@ -98,28 +98,36 @@ def negotiate(dispatch, load, *, link=False):
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
         for confirmation in (*(flag + "_confirmed" for flag in SESSION_FLAGS), "decision_model_confirmed",
-                             "context_budget_confirmed", "host_deadlines_confirmed"):
+                             "context_budget_confirmed", "max_output_tokens_confirmed", "host_deadlines_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
-        budget = None
-        if field == "session" and "context_budget" in settings:
-            if not link:
-                return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
-            # A runner that cannot count requests leaves the budget unconfirmed.
-            if context_limits := getattr(unit.service, "context_limits", None):
-                asked = settings["context_budget"]
+        budget = cap = None
+        if field == "session" and "context_budget" in settings and not link:
+            return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
+        # A runner that cannot count requests leaves the budget and the reply limit unconfirmed.
+        if link and field == "session" and (context_limits := getattr(unit.service, "context_limits", None)):
+            asked = settings.get("max_output_tokens")
+            cap = asked if type(asked) is int and asked > 0 else None
+            if "context_budget" in settings or cap is not None:
                 # The first read on Linux asks the model server.
                 default, maximum, room = await asyncio.to_thread(
-                    context_limits, cfg, SimpleNamespace(max_output_tokens=settings.get("max_output_tokens")))
-                total = asked.get("total_tokens", default) if isinstance(asked, dict) else None
-                if type(total) is not int or not room < total <= maximum:
-                    return await reject("context_budget.total_tokens",
-                                        f"Choose a whole number of tokens from {room + 1} to {maximum}.",
-                                        minimum=room + 1, maximum=maximum)
-                budget = {"total_tokens": total, "maximum_tokens": maximum}
+                    context_limits, cfg, SimpleNamespace(max_output_tokens=asked))
+                total = context_budget(cfg, default)
+                if "context_budget" in settings:
+                    asked = settings["context_budget"]
+                    total = asked.get("total_tokens", default) if isinstance(asked, dict) else None
+                    # A reply limit in the same update that does not fit the budget is itself at fault.
+                    room = room if cap is None else 1
+                    if type(total) is not int or not room < total <= maximum:
+                        return await reject("context_budget.total_tokens",
+                                            f"Choose a whole number of tokens from {room + 1} to {maximum}.",
+                                            minimum=room + 1, maximum=maximum)
+                    budget = {"total_tokens": total, "maximum_tokens": maximum}
+                if cap is not None and (message := limit_error("session.max_output_tokens", cap, total)):
+                    return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
         flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
-        if "decision_model" not in settings and not flags and budget is None and not host_deadlines:
+        if "decision_model" not in settings and not flags and budget is None and cap is None and not host_deadlines:
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -163,6 +171,8 @@ def negotiate(dispatch, load, *, link=False):
                         event.host_deadlines_confirmed = True
                     if budget and getattr(event.session, "context_budget", None) == settings["context_budget"]:
                         event.context_budget_confirmed = budget
+                    if cap is not None and getattr(event.session, "max_output_tokens", None) == cap:
+                        event.max_output_tokens_confirmed = True
                     for flag, asked in flags.items():
                         if getattr(event.session, flag, None) == asked:
                             setattr(event, flag + "_confirmed", True)
@@ -634,6 +644,23 @@ def parse(text, tools, choice):
     return item
 
 
+# The start of a spoken decision, with whole JSON characters only.
+_SPOKEN_START = re.compile(r'\s*\{\s*"\?(?:"\s*:\s*"((?:[^"\\]|\\(?:u[0-9a-fA-F]{4}|[^u]))*))?')
+
+
+def cut_answer(text, choice, config, response, link):
+    """The words so far of a spoken decision that reached the limit of a Link app. Anything else fails.
+    An action must be whole, and only such an app can learn of a cut."""
+    start = _SPOKEN_START.match(text)
+    if not link or choice != "assisted" or start is None or requested_tokens(config, response) is None:
+        raise ValueError("Incomplete tool decision")
+    words = json.loads(f'"{start[1] or ""}"', strict=False)
+    if _MARKUP.search(words):
+        raise ValueError("Invalid spoken decision")
+    # The cut can leave half of a character pair or of a tag.
+    return re.sub(r"</?[a-z_]*\Z", "", words.encode("utf-8", "ignore").decode(), flags=re.I).strip()
+
+
 # Default room for a Realtime reply and the default limit of a required, named or selected function.
 REPLY_TOKENS = 256
 
@@ -660,6 +687,14 @@ def mlx_budget(config, response, default):
 def context_budget(config, default):
     """The tokens that a prompt and its reply share: the Link session's own choice, or the runner's default."""
     return (getattr(config.session, "context_budget", None) or {}).get("total_tokens", default)
+
+
+def limit_error(param, asked, context):
+    """Refuse a reply limit as large as the whole context. No shorter request can make room for that reply."""
+    if context <= asked < math.inf:
+        return (f"{param} must be below {context}, the number of tokens that the context holds "
+                "for a request and its reply.")
+    return None
 
 
 def limit(config, response):
@@ -794,7 +829,8 @@ def _private_request(model, items, tools, choice):
     }
 
 
-def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, *, prepared_body=None, **kwargs):
+def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, *, prepared_body=None,
+              link=False, **kwargs):
     """Use the upstream serializer, response ownership, audio processing and history rollback."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
         AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall, Usage,
@@ -825,22 +861,29 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         for event in _checked_stream(stream, cap):
             if cancelled():
                 return
-            if event.type == "response.completed":
+            if event.type in ("response.completed", "response.incomplete"):
                 terminal = event.response
         if terminal is None or not terminal.usage:
             raise ValueError("Incomplete tool decision")
-        room = server.context_tokens() - terminal.usage.input_tokens
-        if terminal.usage.output_tokens >= (room if cap is None else min(cap, room)):
+        details = terminal.incomplete_details
+        if terminal.status == "incomplete" and (details is None or details.reason != "max_output_tokens"):
             raise ValueError("Incomplete tool decision")
+        room = server.context_tokens() - terminal.usage.input_tokens
+        cut = (terminal.status == "incomplete"
+               or terminal.usage.output_tokens >= (room if cap is None else min(cap, room)))
         if len(terminal.output) != 1 or terminal.output[0].type != "message":
             raise ValueError("Unexpected decision output")
         message = terminal.output[0]
         if len(message.content) != 1 or message.content[0].type != "output_text":
             raise ValueError("Missing decision text")
-        result = parse(message.content[0].text, tools, choice)
+        text = message.content[0].text
+        result = (cut_answer(text, choice, turn.runtime_config, turn.response, link) if cut
+                  else parse(text, tools, choice))
         if cancelled():
             return
-        if isinstance(result, str):
+        if cut:
+            yield TextDelta(text=result)
+        elif isinstance(result, str):
             part = message.content[0].model_copy(update={"text": result})
             reply = message.model_copy(update={"content": [part]})
             yield TextDelta(text=result)
@@ -848,7 +891,7 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         else:
             yield ToolCall(item=result, response_item=result)
         yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
-        yield ProviderResponseEnd()
+        yield ProviderResponseEnd(status="incomplete", reason="max_output_tokens") if cut else ProviderResponseEnd()
 
     def native_events(stream):
         # Wait for the terminal and the actual HTTP end before releasing a call.
@@ -1130,7 +1173,8 @@ def mlx_prompt(model, messages, tools, choice):
                                                enable_thinking=False) + MLX_PREFIX
 
 
-def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None):
+def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None,
+        link=False):
     """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
     from speech_to_speech.LLM import language_model as lm
     from speech_to_speech.pipeline.messages import LLMResponseChunk
@@ -1208,10 +1252,14 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
                 finished = token.finish_reason == "stop"
         finally:
             model._finish_mlx_generation(iterator)
-    if not finished or len(pieces) >= cap:
-        raise ValueError("Incomplete tool decision")
     ctx.raw_generated_text = MLX_PREFIX + "".join(pieces)
-    result = parse(ctx.raw_generated_text, tools, choice)
+    if len(pieces) >= cap:
+        result = cut_answer(ctx.raw_generated_text, choice, config, response, link)
+        ctx._boubou_cut_off = True
+    elif finished:
+        result = parse(ctx.raw_generated_text, tools, choice)
+    else:
+        raise ValueError("Incomplete tool decision")
     if cancelled() or model._check_stop(gen, ctx):
         return
     if isinstance(result, str):

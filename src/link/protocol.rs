@@ -86,6 +86,9 @@ pub struct Hello {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_budget: Option<Value>,
+    /// The most tokens that any reply of this epoch can use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     /// Request a deadline for each `ask`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<bool>,
@@ -129,6 +132,7 @@ impl Hello {
             tool_choice: None,
             turn_tool_choice: None,
             context_budget: None,
+            max_output_tokens: None,
             ask_timeout: None,
             exact_instructions: None,
         }
@@ -234,6 +238,9 @@ pub struct Welcome {
     /// Only for an app that sent `context_budget`, once the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudget>,
+    /// The limit in effect, only for an app that asked for it, once the runner has confirmed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     /// Only for an app that sent `ask_timeout`, once the runner has left the deadlines to the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<AskTimeout>,
@@ -386,6 +393,9 @@ pub struct Say {
     pub done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heard: Option<String>,
+    /// The reply reached its token limit. Only after a welcome confirmed `max_output_tokens`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -521,6 +531,8 @@ pub enum Failure {
     Error,
     /// Only for an `ask` with a field that a welcome confirmed.
     Invalid,
+    /// Cut off by its token limit. Only after a welcome confirmed `max_output_tokens`.
+    MaxOutputTokens,
 }
 
 /// BouBou's heartbeat carries `b` and `mode`; the game's carries the rest.
@@ -668,11 +680,18 @@ impl Message {
             object.remove("tool_choice");
             object.remove("turn_tool_choice");
             object.remove("context_budget");
+            object.remove("max_output_tokens");
             object.remove("ask_timeout");
             object.remove("exact_instructions");
         }
         if hello && object.get("ask_timeout").is_some_and(|flag| flag != true) {
             return Err("request ask_timeout with true, otherwise omit it".into());
+        }
+        if object
+            .get("max_output_tokens")
+            .is_some_and(|limit| limit.as_u64().is_none_or(|limit| limit == 0))
+        {
+            return Err("max_output_tokens is an integer of at least 1".into());
         }
         for key in [
             "decision_turns",
@@ -850,6 +869,7 @@ impl Message {
                         && welcome.talk_key.is_none()
                         && welcome.turn_tool_choice.is_none()
                         && welcome.context_budget.is_none()
+                        && welcome.max_output_tokens.is_none()
                         && welcome.ask_timeout.is_none()
                         && welcome.exact_instructions.is_none())
                         || self.v == 2 && welcome.error.is_none(),
@@ -932,6 +952,11 @@ impl Message {
                 rule(
                     say.heard.is_some() == say.turn.starts_with('b'),
                     "heard is on every say of a speech turn and on no other",
+                )?;
+                rule(
+                    say.incomplete.is_none()
+                        || self.v == 2 && say.done && say.incomplete == Some(true),
+                    "only a final v2 say can be incomplete, as true",
                 )
             }
             Body::Delivery(delivery) => rule(
@@ -1023,6 +1048,10 @@ impl Message {
                     ..
                 } = answer
                 {
+                    rule(
+                        self.v == 2 || *reason != Failure::MaxOutputTokens,
+                        "only a v2 answer can reach a token limit",
+                    )?;
                     let invalid = *reason == Failure::Invalid;
                     rule(
                         field.is_some() == invalid

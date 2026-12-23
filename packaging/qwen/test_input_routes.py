@@ -1762,7 +1762,7 @@ class MLXLink:
 
         self.STATE, self.EVENT = voice["CONTEXT_MARK"], voice["EVENT_MARK"]
         self.voice, self.lookup, self.written, self.added = voice, lookup, "Hello.", 0
-        self.counted, self.generated, self.during_count = [], [], None
+        self.counted, self.generated, self.during_count, self.decision = [], [], None, None
         self.prompts, replies, sentences, self.scope = Queue(), Queue(), Queue(), CancelScope()
         self.service = RealtimeService(text_prompt_queue=self.prompts)
         self.session = self.service.register()
@@ -1833,6 +1833,12 @@ class MLXLink:
         self.generated.append(prompt)
         self.limit = max_tokens
         assert len(prompt) + max_tokens <= model.args.max_position_embeddings
+        if self.decision and prompt.endswith('{"'):  # One token per character.
+            for at, char in enumerate(self.decision[:max_tokens], 1):
+                yield SimpleNamespace(text=char, finish_reason="length" if at == max_tokens else None)
+            if len(self.decision) < max_tokens:
+                yield SimpleNamespace(text="", finish_reason="stop")
+            return
         yield SimpleNamespace(text='lookup": {}}' if prompt.endswith('{"') else self.written, finish_reason="stop")
 
     async def send(self, kind, expected, **fields):
@@ -1894,9 +1900,10 @@ class MLXLink:
             assert done.status == expected, done
         if counts is not None:
             assert len(self.counted) == counts, len(self.counted)
-        if expected != "completed":
+        if expected == "input_too_long":
             assert not self.generated
             return None
+        self.done = done
         self.call = next((item.call_id for item in done.output if item.type == "function_call"), None)
         prompt, = self.generated
         # The prompt that was counted last is the one that is generated.
@@ -2134,6 +2141,52 @@ async def link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model(link):
         assert (await link.choose({"total_tokens": limit}, "error")).error.minimum == limit + 1
 
 
+async def link_uses_the_reply_limit_of_the_session(link):
+    link = WideLink(link.voice, type(link.model), link.lookup)
+
+    async def choose(limit, expected="session.updated"):
+        await link.send("session.update", expected, session={"type": "realtime", "max_output_tokens": limit})
+        (event,), = link.wire.send_events.await_args.args
+        return event
+
+    error = (await choose(8192, "error")).error
+    assert (error.param, error.minimum, error.maximum) == ("session.max_output_tokens", 1, 8191)
+    for limit in (60, 2000):
+        assert (await choose(limit)).max_output_tokens_confirmed is True
+        await link.add("Look it up.")
+        for fields in ({}, {"conversation": "none", "output_modalities": ["text"]},
+                       {"tools": [link.lookup], "tool_choice": "required"}):
+            await link.reply(**fields)
+            assert link.limit == limit, (limit, fields)
+        await link.result(link.call, "Done.")
+
+
+async def link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(link):
+    decider = Mock(threshold=0.5)
+    decider.score.return_value = 0.9, 0
+    link.route = link.voice["actions"].negotiate(
+        websocket_router._dispatch_client_event, Mock(return_value=decider), link=True)
+    await link.send("session.update", "session.updated", session={
+        "type": "realtime", "tools": [], "decision_model": "enabled"})
+    said = "Take the second street."
+    for limit, decision, status, text in (
+            (20, f'?":"{said}"}}', "incomplete", said[:16].strip()), (60, f'?":"{said}"}}', "completed", said),
+            (20, 'lookup": {"note": "' + "a" * 40, "failed", None), (None, '?":"' + "a" * 300, "failed", None)):
+        await link.send("session.update", "session.updated", session={
+            "type": "realtime", "max_output_tokens": limit or "inf"})
+        if limit is None:
+            link.config.session.max_output_tokens = None
+        link.decision = decision
+        await link.add("Which way?")
+        await link.reply(status, tools=[link.lookup], tool_choice="auto")
+        assert link.call is None
+        if text:
+            item, = link.done.output
+            assert (item.content[0].transcript, item.status) == (text, status), link.done
+        if status == "incomplete":
+            assert link.done.status_details.reason == "max_output_tokens"
+
+
 async def check_mlx_link(case, *args):
     await case(await MLXLink.connect(*args))
 
@@ -2143,7 +2196,9 @@ LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_c
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
               link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
               link_gives_each_session_exactly_its_own_budget,
-              link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model)
+              link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model,
+              link_uses_the_reply_limit_of_the_session,
+              link_keeps_the_words_of_a_cut_answer_that_a_decision_chose)
 
 
 def check_mlx_limits(voice, handler, lookup):

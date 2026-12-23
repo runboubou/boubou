@@ -278,6 +278,43 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(await self.dispatch(context_budget={"total_tokens": 4000}),
                                  "context_budget_confirmed"))
 
+    async def test_a_link_reply_limit_is_checked_against_the_budget_then_confirmed(self):
+        self.service.context_limits = Mock(return_value=(8192, 32768, 256))
+        self.assertFalse(hasattr(await self.dispatch(max_output_tokens=60), "max_output_tokens_confirmed"))
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        self.assertEqual((await self.dispatch(max_output_tokens_confirmed=True)).error.param,
+                         "session.max_output_tokens_confirmed")
+        before = self.cfg.session.model_dump()
+        limit, budget = "max_output_tokens", "context_budget.total_tokens"
+        for asked, chosen, param, least, most in (
+                (8192, None, limit, 1, 8191), (100_000, None, limit, 1, 8191), (8192, {}, limit, 1, 8191),
+                (4000, {"total_tokens": 4000}, limit, 1, 3999), (40_000, {"total_tokens": 32768}, limit, 1, 32767),
+                (60, {"total_tokens": 32769}, budget, 2, 32768), (60, {"total_tokens": "8192"}, budget, 2, 32768),
+                (60, {"total_tokens": 1}, budget, 2, 32768)):
+            with self.subTest(asked=asked, budget=chosen):
+                changes = {} if chosen is None else {"context_budget": chosen}
+                error = (await self.dispatch(max_output_tokens=asked, instructions="must not stick", **changes)).error
+                self.assertEqual((error.code, error.param, error.event_id),
+                                 ("invalid_value", "session." + param, "control"))
+                self.assertEqual((error.model_dump()["minimum"], error.model_dump()["maximum"]), (least, most))
+                self.assertEqual(self.cfg.session.model_dump(), before)
+        for asked, changes in ((60, {}), (8191, {}), (2000, dict(decision_turns=True)),
+                               (8192, dict(context_budget={"total_tokens": 10_000})), (9999, {})):
+            with self.subTest(asked=asked, **changes):
+                receipt = await self.dispatch(max_output_tokens=asked, **changes)
+                self.assertIs(receipt.model_dump()["max_output_tokens_confirmed"], True)
+                self.assertEqual(self.cfg.session.max_output_tokens, asked)
+                self.assertEqual(hasattr(receipt, "context_budget_confirmed"), "context_budget" in changes)
+        # The budget of the session still counts, not only one in the same update.
+        self.assertEqual((await self.dispatch(max_output_tokens=10_000)).error.model_dump()["maximum"], 9999)
+        for changes in (dict(tools=[]), dict(max_output_tokens="inf"), dict(max_output_tokens=None)):
+            self.assertFalse(hasattr(await self.dispatch(**changes), "max_output_tokens_confirmed"))
+        # A runner that cannot count requests, like an older one, only echoes the setting.
+        del self.service.context_limits
+        receipt = await self.dispatch(max_output_tokens=60)
+        self.assertEqual(receipt.session.max_output_tokens, 60)
+        self.assertFalse(hasattr(receipt, "max_output_tokens_confirmed"))
+
     async def test_only_link_confirms_that_the_host_sets_the_deadlines(self):
         self.service.host_deadlines = True
         self.assertFalse(hasattr(await self.dispatch(tools=[]), "host_deadlines_confirmed"))
@@ -849,6 +886,23 @@ class Decisions(unittest.TestCase):
                         '{"lookup":{"n":1,"n":2}}', '{"talk":{},"talk":{}}', 'null', '{"talk":{}} more'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse(invalid)
+
+
+    def test_a_cut_spoken_answer_keeps_its_whole_characters(self):
+        asked = SimpleNamespace(session=SimpleNamespace(max_output_tokens=60))
+        cut = lambda text, choice="assisted", config=asked, link=True: actions.cut_answer(
+            text, choice, config, None, link)
+        for text, words in (('{"?":"Take the', "Take the"), ('{ "?" : "Say \\"hi\\', 'Say "hi'), ('{"?":"A\\u00', "A"),
+                            ('{"?":"Hi \\ud83d', "Hi"), ('{"?":"\\ud83d\\ude00', "\U0001f600"),
+                            ('{"?":"Hi </tool', "Hi"), ('{"?":"Done."}', "Done."), ('{"?":', ""), ('{"?', "")):
+            with self.subTest(text=text):
+                self.assertEqual(cut(text), words)
+        unlimited = SimpleNamespace(session=SimpleNamespace(max_output_tokens=None))
+        for refused in (lambda: cut('{"talk":{'), lambda: cut('{"'), lambda: cut('{"?":"<tool_call>'),
+                        lambda: cut('{"?":"Hi', "required"), lambda: cut('{"?":"Hi', config=unlimited),
+                        lambda: cut('{"?":"Hi', link=False)):
+            with self.assertRaises(ValueError):
+                refused()
 
 
 FENCE = "```python\n" + "".join(f'print("Line {n}. Then go on. Now!")\n' for n in range(12)) + "```"

@@ -414,6 +414,9 @@ fn session_settings(hello: &Hello, engine: &str) -> Value {
     if let Some(budget) = &hello.context_budget {
         session["context_budget"] = budget.clone();
     }
+    if let Some(limit) = hello.max_output_tokens {
+        session["max_output_tokens"] = json!(limit);
+    }
     session
 }
 
@@ -592,6 +595,7 @@ impl Link {
             tool_choice: None,
             turn_tool_choice: None,
             context_budget: None,
+            max_output_tokens: None,
             ask_timeout: None,
             exact_instructions: None,
         };
@@ -975,6 +979,10 @@ impl Link {
             {
                 epoch.welcome.context_budget = Some(budget);
             }
+            // An older runner echoes the limit without promising to use it.
+            if epoch.runner_session.is_none() && event["max_output_tokens_confirmed"] == true {
+                epoch.welcome.max_output_tokens = epoch.hello.max_output_tokens;
+            }
             // An older runner would still give up on a silent model after 20 seconds.
             if epoch.runner_session.is_none()
                 && epoch.hello.ask_timeout.is_some()
@@ -1022,7 +1030,7 @@ impl Link {
             let kind = epoch.acknowledge(index, now).kind;
             if kind == Write::Decision {
                 epoch.confirm(DecisionStatus::Unavailable);
-            } else if kind == Write::Session && epoch.refuse_budget(&event["error"], out) {
+            } else if kind == Write::Session && epoch.refuse_setting(&event["error"], out) {
                 // The next tick ends the session. The app can start a new epoch.
             } else if kind != Write::DiscardedCall
                 || event["error"]["type"] != "invalid_conversation_item"
@@ -1190,22 +1198,23 @@ impl Epoch {
         self.write(Write::Session, session, out, now);
     }
 
-    /// Refuses the epoch if the runner's error is about its context budget, and says which
-    /// values the runner takes.
-    fn refuse_budget(&mut self, error: &Value, out: &mut Out) -> bool {
-        let (Some(_), Some(minimum), Some(maximum)) = (
-            &self.hello.context_budget,
-            error["minimum"].as_u64(),
-            error["maximum"].as_u64(),
-        ) else {
+    /// Refuses the epoch if the runner's error is about its context budget or token limit, and
+    /// says which values the runner takes.
+    fn refuse_setting(&mut self, error: &Value, out: &mut Out) -> bool {
+        let (field, name) = match error["param"].as_str() {
+            Some("session.context_budget.total_tokens") if self.hello.context_budget.is_some() => {
+                ("context_budget.total_tokens", "context budget")
+            }
+            Some("session.max_output_tokens") if self.hello.max_output_tokens.is_some() => {
+                ("max_output_tokens", "max_output_tokens")
+            }
+            _ => return false,
+        };
+        let (Some(minimum), Some(maximum)) = (error["minimum"].as_u64(), error["maximum"].as_u64())
+        else {
             return false;
         };
-        if error["param"] != "session.context_budget.total_tokens" {
-            return false;
-        }
-        let fix = format!(
-            "The game's mod must ask for a context budget of {minimum} to {maximum} tokens."
-        );
+        let fix = format!("The game's mod must ask for a {name} of {minimum} to {maximum} tokens.");
         out.note(format!("Epoch {} refused: {fix}", self.e));
         out.shown.push(Shown::Note(format!(
             "Cannot link with {} {}. {fix}",
@@ -1218,7 +1227,7 @@ impl Epoch {
             b: self.welcome.b.clone(),
             boubou: self.welcome.boubou.clone(),
             error: Some(Refusal {
-                field: Some("context_budget.total_tokens".into()),
+                field: Some(field.into()),
                 minimum: Some(minimum),
                 maximum: Some(maximum),
                 ..Refusal::new(Code::UnsupportedSetting, fix)
@@ -2283,6 +2292,20 @@ impl Epoch {
         self.say(turn, r#gen, text, true);
     }
 
+    /// End a turn whose reply reached the app's token limit. Keep what the player already
+    /// heard, and let the app decide whether to ask for more.
+    fn cut(&mut self, reply: ReplyTo, text: String, status: Option<DeliveryStatus>) {
+        let status = if text.is_empty() {
+            Some(DeliveryStatus::Failed)
+        } else {
+            status
+        };
+        self.end(reply.turn, reply.r#gen, text, status);
+        if let Some(Body::Say(say)) = self.waiting.back_mut() {
+            say.incomplete = Some(true);
+        }
+    }
+
     fn deliver(&mut self, outcome: Option<DeliveryStatus>) {
         let Some(line) = &mut self.delivery else {
             return;
@@ -2311,6 +2334,7 @@ impl Epoch {
             text,
             done,
             heard,
+            incomplete: None,
         }));
     }
 
@@ -2668,6 +2692,12 @@ impl Epoch {
                     && event["response"]["status_details"]["error"]["type"] == "input_too_long"
                 {
                     "input_too_long"
+                } else if status == "incomplete"
+                    && matches_id
+                    && self.welcome.max_output_tokens.is_some()
+                    && event["response"]["status_details"]["reason"] == "max_output_tokens"
+                {
+                    "max_output_tokens"
                 } else {
                     status
                 };
@@ -2754,10 +2784,12 @@ impl Epoch {
             calls,
             ..
         } = response;
-        out.silence |= status != "completed" && response.audio_started;
+        // Only for an app whose limit is confirmed. What the runner sent of it still counts.
+        let cut = status == "max_output_tokens";
+        out.silence |= status != "completed" && !cut && response.audio_started;
         let delivery = if status == "cancelled" {
             Some(DeliveryStatus::Interrupted)
-        } else if status != "completed" {
+        } else if status != "completed" && !cut {
             Some(DeliveryStatus::Failed)
         } else if response.audio_started && response.audio == Audio::Finished {
             None // The device still owns the last samples.
@@ -2778,6 +2810,7 @@ impl Epoch {
                 "completed" => Answer::Done { id, text },
                 "cancelled" => Answer::Cancelled { id },
                 "input_too_long" => Answer::failed(id, Failure::TooLong),
+                "max_output_tokens" => Answer::failed(id, Failure::MaxOutputTokens),
                 _ => Answer::failed(id, Failure::Error),
             };
             return self.queue(Body::Answer(answer));
@@ -2808,7 +2841,14 @@ impl Epoch {
                 self.write(kind, function_output(&call, output), out, now);
             }
             if let Target::Reply(reply) = target {
-                if !cancelled {
+                if cut {
+                    if let Some(record) = out.turn(&reply.turn) {
+                        record.done = Some(now - record.began);
+                        record.reply.clone_from(&text);
+                    }
+                    out.shown.push(Shown::ReplyDone);
+                    self.cut(reply, text, delivery);
+                } else if !cancelled {
                     self.fail(reply, out);
                 } else if self.welcome.decision_turns.is_some() {
                     self.end(reply.turn, reply.r#gen, String::new(), delivery);
