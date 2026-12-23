@@ -26,7 +26,7 @@ BouBou sends the selected line as the turn's final `say`. The reading waits for 
 
 You can interrupt the reading like any other reply. If the link closes before playback, BouBou drops the reading. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Holds with no recognized words, cancelled replies, event replies, follow-ups after an action's result and failed `ask` requests get no fallback.
 
-`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows developer desktop offers voice to supported games, today `projectzomboid`, after seeing the game's own program in front and negotiating v2 `talk_key`. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
+`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum`, `too_long` or, only for an app that sent `context_budget`, [`unsupported_setting`](#choose-the-context-budget). Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows developer desktop offers voice to supported games, today `projectzomboid`, after seeing the game's own program in front and negotiating v2 `talk_key`. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
 
 `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
 
@@ -277,15 +277,41 @@ The app owns the catalogue and decides which tools to offer. Neither mailbox ver
 
 The transport must be able to carry the message. The selected runner must also fit the actual prompt and reply. This includes instructions, history, the current input and the tools used for generation. An isolated `ask` has its own input and no session tools. Link never silently shortens a list or switches to a different decision model.
 
-Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the remaining context, which must hold at least 256 tokens. Windows uses its configured reply budget. The macOS runner counts the prompt itself and uses the maximum length that the loaded text model reports.
-
-On macOS, every packaged Qwen model reports 262,144 tokens. This is far above the [8,192 tokens of a public Realtime session](../API.md#realtime-context-limit), and long prompts are slow. On a 16 GB Mac, a long conversation can miss the 30-second reply limit well before BouBou removes any turn.
+Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the rest of the [context budget](#choose-the-context-budget), which must hold at least 256 tokens. Windows uses its configured reply limits. The macOS runner counts the prompt itself and keeps 1,024 tokens for an ordinary reply.
 
 When a turn does not fit, BouBou removes enough of the oldest whole turns from the conversation history to make room. One turn is an event, or the state and the user's words, plus the replies, calls and results that followed. The instructions and the current turn always stay. A turn with an action result that may still need a reply goes last. Put lasting facts in `instructions` or repeat them in `state`.
 
 If the current turn does not fit even alone, its reply fails without proposing an action. BouBou forgets that turn only, so a smaller one can work next. Reduce the state, the input or the offers.
 
 An `ask` never changes the history. If it does not fit, it fails with `too_long`. A failed count is a runtime error. It does not mean the request was too long and removes nothing.
+
+### Choose the context budget
+
+The context budget is the number of tokens that a prompt and the room for its reply can use together. It applies to every turn, event, follow-up and `ask`. It does not limit the length of a reply by itself.
+
+| Runner | Default | Largest budget |
+| --- | --- | --- |
+| macOS | 8,192 | The model's own limit, 262,144 for every packaged Qwen model |
+| Linux | 32,768 | 32,768 |
+| Windows | 8,192 | 8,192 |
+
+To choose another budget, add `"context_budget":{"total_tokens":33002}` to a v2 `hello`. Send `"context_budget":{}` to keep the default and learn what it is. The successful `welcome` then has the budget in effect and the largest one:
+
+```json
+"context_budget":{"total_tokens":33002,"maximum_tokens":262144}
+```
+
+If the field is missing, the host or runner is older and has confirmed nothing. The conversation still works. The budget lasts for the epoch.
+
+BouBou uses the number exactly or refuses it. It refuses a value that is not an integer, is above the maximum or leaves no token for the prompt beside the reply. The smallest budget is 1,025 on macOS and 257 on Linux and Windows. An `ask` on Windows keeps 1,024 tokens for its answer, so it needs a larger one. The refusal is one error `welcome` with the range:
+
+```json
+"error":{"code":"unsupported_setting","fix":"The game's mod must ask for a context budget of 257 to 32768 tokens.","field":"context_budget.total_tokens","minimum":257,"maximum":32768}
+```
+
+Only heartbeats follow in that epoch. Start a new epoch with another value.
+
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a larger budget can still hit the 30-second reply limit. On a 16 GB M1 Pro, the first text took about 26 seconds with a prompt of 7,168 tokens, and a prompt of about 10,000 tokens timed out.
 
 ## Realtime mapping
 
@@ -296,6 +322,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `hello.instructions` | `session.update` with `session.instructions` |
 | v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. |
 | v2 `hello.decision_turns` | [`session.decision_turns:true`](../API.md#decision-turns) in the first `session.update`. Wait for server-only top-level `decision_turns_confirmed:true` in `session.updated`. |
+| v2 `hello.context_budget` | Mailbox only. The private link sends it as `session.context_budget` in the first `session.update` and waits for server-only top-level `context_budget_confirmed` in `session.updated`. The public socket refuses it with `unsupported_parameter`. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
