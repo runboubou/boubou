@@ -273,5 +273,7 @@
   },
   {"why": "App replies require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "failed", "reply": "The path is closed.", "reason": "path closed"}},
   {"why": "Talk key reports require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137}},
-  {"why": "Restricted offers require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Book a seat.", "state": {}, "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}]}}
+  {"why": "Restricted offers require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Book a seat.", "state": {}, "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}]}},
+  {"why": "a v1 ask cannot set its timeout", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000}},
+  {"why": "a v1 answer has no invalid reason", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "invalid", "field": "timeout_ms", "minimum": 1, "maximum": 2147483647}}
 ]

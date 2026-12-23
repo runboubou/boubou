@@ -274,7 +274,7 @@ Send an `ask` with a fresh non-empty string `id` and non-empty strings `instruct
 {"v":1,"e":"k3h9x0qa","s":3,"t":"answer","id":"a1","status":"done","text":"41"}
 ```
 
-One `ask` can be waiting or running per link. It waits for held speech, replies, outstanding calls, receipts, follow-ups and fallback synthesis. Once it starts, new replies wait and BouBou reports `idle`. It never speaks or displays this text, adds it to live history or automatically retries it. The app chooses when to ask, validates the answer and stores any memory.
+One `ask` can be waiting or running per link. It waits for held speech, replies, outstanding calls, receipts, follow-ups and fallback synthesis. Once it starts, BouBou reports `idle` and replies to events at the current `gen` wait until it ends. A turn raises `gen`, so it cancels the `ask` instead. BouBou never speaks or displays this text, adds it to live history or automatically retries it. The app chooses when to ask, validates the answer and stores any memory.
 
 Each `answer` repeats the request's `id`. Match by ID, since a second request can fail before the first finishes.
 
@@ -282,9 +282,33 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 | --- | --- |
 | `done` | `text`, the complete model text, unchanged |
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
-| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure, or an answer cut off by its token limit or a full context). |
+| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure, or an answer cut off by its token limit or a full context). With a [deadline of your own](#set-the-deadline-of-a-request) it can also be `invalid`. |
 
-The 30-second deadline starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
+The deadline is 30 seconds unless you [set another](#set-the-deadline-of-a-request). It starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
+
+### Set the deadline of a request
+
+A slow computer or a long input can need more than 30 seconds. Add `"ask_timeout":true` to a v2 `hello`. The successful `welcome` then has the default and the largest deadline, in milliseconds:
+
+```json
+"ask_timeout":{"default_ms":30000,"maximum_ms":2147483647}
+```
+
+If the field is missing, the host or runner is older. Send `ask` without `timeout_ms`, because BouBou drops a request that has it and sends no answer.
+
+After the confirmation an `ask` can carry `timeout_ms`, a whole number from 1 to the maximum. It replaces the 30 seconds for that request only.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":3,"t":"ask","id":"a1","instructions":"Reply with the room number only.","input":"West wing.\nRoom 41.","timeout_ms":60000}
+```
+
+BouBou refuses any other value at once, without starting the model:
+
+```json
+{"v":2,"e":"k3h9x0qa","s":3,"t":"answer","id":"a1","status":"failed","reason":"invalid","field":"timeout_ms","minimum":1,"maximum":2147483647}
+```
+
+A long `ask` holds the model. Events at the current `gen` wait for all that time, and so does turning action assistance on. To let something go first, raise `gen` and send the `ask` again later. Keep sending `status` meanwhile: the link still closes after five seconds without one. Replies to turns and events keep their own 30-second limit.
 
 ### Content limit
 
@@ -350,7 +374,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
 | v2 `result` with `"status":"silent"`, and `delivery` | Mailbox only. Socket clients play the audio themselves and decide whether to request a follow-up. |
 | `cancel` | `response.cancel` |
-| Reply and `ask` deadlines | The mailbox sends `response.cancel` when one passes. Server-only top-level `host_deadlines_confirmed:true` in `session.updated` means that the runner puts no read limit of its own on a reply and that a cancel stops the model. Older Linux and Windows runners give up when the model is silent for 20 seconds. Public Realtime keeps that limit. |
+| Reply and `ask` deadlines, v2 `hello.ask_timeout` and `ask.timeout_ms` | Mailbox only. The mailbox sends `response.cancel` when one passes. Server-only top-level `host_deadlines_confirmed:true` in `session.updated` means that the runner puts no read limit of its own on a reply and that a cancel stops the model. Without it, the `welcome` omits `ask_timeout`. Older Linux and Windows runners give up when the model is silent for 20 seconds. Public Realtime keeps that limit. |
 | `ask` and `answer` | An explicit text-only `response.create` outside the conversation, text deltas and `response.done` |
 
 The modular runner keeps its reply-language rule for speech and text. Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool, unless [decision turns](#decision-turns) are confirmed.

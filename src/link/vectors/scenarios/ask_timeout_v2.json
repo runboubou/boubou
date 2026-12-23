@@ -1,0 +1,173 @@
+{
+  "about": "A v2 game sets the total deadline of each ask. A value out of range fails at once with the range, a silent model ends in a timeout at the chosen time, and a higher generation cancels a request that still has most of a minute left.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game opens an epoch without tools and asks to set the deadline of each request.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "ask_timeout": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello. The runner confirms the session and leaves the deadlines to BouBou.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms ask_timeout with the default and the largest value.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "ask_timeout": {"default_ms": 30000, "maximum_ms": 2147483647}}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game may now add timeout_ms to a request.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome and send one request with a timeout of 0 and one with 5 seconds.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 0},
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "ask", "id": "a2", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 5000}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou refuses a1 and starts a2, whose 5 seconds count from now. The model stays silent.",
+      "runner": "hold",
+      "handle": [2, 3, 4]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The refusal names the field and its range.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a1", "status": "failed", "reason": "invalid", "field": "timeout_ms", "minimum": 1, "maximum": 2147483647},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 4, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 1250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game drops a1. It does not send it again without a change.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 3000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Heartbeat: a2 is still running.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "status", "ack": 3, "gen": 0, "paused": false, "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "The heartbeat does not extend the deadline.",
+      "handle": [5]
+    },
+    {
+      "ms": 6000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Heartbeat.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "status", "ack": 3, "gen": 0, "paused": false, "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 6050,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "50 ms are left.",
+      "handle": [6]
+    },
+    {
+      "ms": 6100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The 5 seconds are over. BouBou stops the model.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "answer", "id": "a2", "status": "failed", "reason": "timeout"}
+      ]
+    },
+    {
+      "ms": 6250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game gives up on a2.",
+      "handle": [4]
+    },
+    {
+      "ms": 7000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the answer and allow the next request 60 seconds.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 7, "t": "status", "ack": 4, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "ask", "id": "a3", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000}
+      ]
+    },
+    {
+      "ms": 7100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "The runner has ended a2, so a3 starts.",
+      "runner": "release",
+      "handle": [7, 8]
+    },
+    {
+      "ms": 8000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The user moves on. A higher generation ends a request of any length.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 9, "t": "cancel", "gen": 1}
+      ]
+    },
+    {
+      "ms": 8100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "The model has not answered yet. BouBou stops it.",
+      "runner": "hold",
+      "handle": [9]
+    },
+    {
+      "ms": 8100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "a3 is cancelled.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "answer", "id": "a3", "status": "cancelled"},
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "status", "ack": 9, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 8250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game discards the cancelled work.",
+      "handle": [5, 6]
+    }
+  ]
+}

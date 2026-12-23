@@ -44,8 +44,13 @@ const SILENT: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_secs(2);
 /// Only status and welcome are added while `to_game.json` is this long.
 const FULL: usize = 8_192;
-/// A spoken reply may go this long without progress. An ask has this long in total.
+/// A spoken reply may go this long without progress.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
+/// An ask has the default in total, unless it sets its own time.
+const ASK_TIMEOUT: AskTimeout = AskTimeout {
+    default_ms: REPLY_LIMIT.as_millis() as u64,
+    maximum_ms: i32::MAX as u64,
+};
 /// End a session that cannot confirm its inputs, settings or cancellation.
 const ACK_LIMIT: Duration = Duration::from_secs(10);
 /// The runner can take up to thirty seconds to load the optional local component.
@@ -583,6 +588,7 @@ impl Link {
             mic_state: None,
             tool_choice: None,
             context_budget: None,
+            ask_timeout: None,
         };
         let session = if let (
             Ready::Talk {
@@ -818,7 +824,11 @@ impl Link {
             {
                 epoch.result(outcome, out, now);
             }
-            Body::Ask(ask) if talking => epoch.ask(ask, now),
+            Body::Ask(ask)
+                if talking && (ask.timeout_ms.is_none() || epoch.welcome.ask_timeout.is_some()) =>
+            {
+                epoch.ask(ask, now);
+            }
             Body::Report(report) => self.out.report = Some(report),
             body => out.note(format!(
                 "Ignored the game's s {}: {}",
@@ -959,6 +969,13 @@ impl Link {
                     .is_none_or(|total| *total == budget.total_tokens)
             {
                 epoch.welcome.context_budget = Some(budget);
+            }
+            // An older runner would still give up on a silent model after 20 seconds.
+            if epoch.runner_session.is_none()
+                && epoch.hello.ask_timeout.is_some()
+                && event["host_deadlines_confirmed"] == true
+            {
+                epoch.welcome.ask_timeout = Some(ASK_TIMEOUT);
             }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];
@@ -1705,13 +1722,26 @@ impl Epoch {
     }
 
     fn ask(&mut self, ask: Ask, now: Instant) {
-        if self.ask.is_some() || self.ask_active() {
-            self.queue(Body::Answer(Answer::Failed {
+        let limit = match &ask.timeout_ms {
+            None => Some(REPLY_LIMIT),
+            Some(ms) => ms
+                .as_u64()
+                .filter(|ms| (1..=ASK_TIMEOUT.maximum_ms).contains(ms))
+                .map(Duration::from_millis),
+        };
+        let Some(limit) = limit else {
+            return self.queue(Body::Answer(Answer::Failed {
                 id: ask.id,
-                reason: Failure::Busy,
+                reason: Failure::Invalid,
+                field: Some("timeout_ms".into()),
+                minimum: Some(1),
+                maximum: Some(ASK_TIMEOUT.maximum_ms),
             }));
+        };
+        if self.ask.is_some() || self.ask_active() {
+            self.queue(Body::Answer(Answer::failed(ask.id, Failure::Busy)));
         } else {
-            self.ask = Some((ask, now + REPLY_LIMIT));
+            self.ask = Some((ask, now + limit));
         }
     }
 
@@ -2409,10 +2439,7 @@ impl Epoch {
         } else {
             return;
         };
-        self.queue(Body::Answer(Answer::Failed {
-            id,
-            reason: Failure::Timeout,
-        }));
+        self.queue(Body::Answer(Answer::failed(id, Failure::Timeout)));
     }
 
     /// A reply that does not come, or stops coming, fails its turn. A held turn in which the
@@ -2737,14 +2764,8 @@ impl Epoch {
             let answer = match status {
                 "completed" => Answer::Done { id, text },
                 "cancelled" => Answer::Cancelled { id },
-                "input_too_long" => Answer::Failed {
-                    id,
-                    reason: Failure::TooLong,
-                },
-                _ => Answer::Failed {
-                    id,
-                    reason: Failure::Error,
-                },
+                "input_too_long" => Answer::failed(id, Failure::TooLong),
+                _ => Answer::failed(id, Failure::Error),
             };
             return self.queue(Body::Answer(answer));
         }
@@ -3209,10 +3230,7 @@ impl Game {
                 _ => epoch.ask.take().map(|(ask, _)| ask.id),
             };
             if let Some(id) = id {
-                epoch.queue(Body::Answer(Answer::Failed {
-                    id,
-                    reason: Failure::Error,
-                }));
+                epoch.queue(Body::Answer(Answer::failed(id, Failure::Error)));
             }
             // Admit messages under the usual pause, backlog and ordering rules.
             let _ = epoch.file(now);
