@@ -3665,6 +3665,36 @@ async def check_heard_position():
     assert history(runner) == [], history(runner)
     assert not [event for event in wire if event.type == "error"], wire
 
+    # The runner ignores a position before the cancel, as OpenAI's Agents SDK sends it, and a malformed one.
+    for position in ({"audio_end_ms": 1000}, {}):
+        runner, state = connect()
+        await speak(runner, state, "earlier", done=True)
+        now += 5
+        item = await speak(runner, state, "reply", done=False)
+        now += 1.0
+        await runner.dispatch({"type": "conversation.item.truncate", "item_id": item, "content_index": 0, **position})
+        await runner.dispatch({"type": "response.cancel"})
+        assert history(runner) == [words, half], (position, history(runner))
+    assert [event.type for event in wire].count("error") == 1, wire
+
+    # A late position for an older reply says nothing about the one that plays.
+    runner, state = connect()
+    older = await speak(runner, state, "older", done=True)
+    now += 5
+    await speak(runner, state, "newer", done=True)
+    now += 1.0
+    await stop(runner, older, 1000)
+    hear_speech(runner)
+    assert history(runner) == [half, half], history(runner)
+
+    # The next reply has text but no audio yet, so the older one is still the newest that plays.
+    runner, state = connect()
+    older = await speak(runner, state, "older", done=True)
+    now += 1.0
+    runner.service.dispatch_pipeline_event(runner.session, AssistantOutputEvent(text=words, response_key="newer"))
+    await stop(runner, older, 1000)
+    assert not runner.transport.has_pending_audio()
+
 
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
