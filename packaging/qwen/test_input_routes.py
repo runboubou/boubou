@@ -1171,6 +1171,7 @@ def check_provider(voice):
     asyncio.run(check_mlx_context(voice, MLX, lookup))
     for case in LINK_CASES:
         asyncio.run(check_mlx_link(case, voice, MLX, lookup))
+    asyncio.run(check_public_budget(voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
 
@@ -1686,20 +1687,23 @@ async def check_mlx_context(voice, handler, lookup):
         refused, = await send("response.create", response={"max_output_tokens": 8192})
         assert (refused.error.code, refused.error.param) == ("invalid_value", "response.max_output_tokens")
         handled, before = dict(config._boubou_handled), config.chat.copy(deep=True)
-        for score in (0.1, 0.9):
+        model.model = SimpleNamespace(args=SimpleNamespace(max_position_embeddings=262_144))
+        for score, total in ((0.1, 8192), (0.9, 8192), (0.1, 20_000), (0.9, 20_000)):
+            await send("session.update", session={"type": "realtime", "context_budget": {"total_tokens": total}})
             decider.score.return_value = score, 0
             await send("response.create", response={"input": [user("Hello")], "max_output_tokens": "inf"})
             finish()
             prompt, limit = generated[-1]
-            assert prompt + limit == 8192 and limit > 1024
+            assert prompt + limit == total and limit > 1024
             config.chat, config._boubou_handled = before.copy(deep=True), dict(handled)
             config.session.max_output_tokens = "inf"
             heard("Hello.")
             finish()
             prompt, limit = generated[-1]
-            assert prompt + limit == 8192 and limit > 1024
+            assert prompt + limit == total and limit > 1024
             config.session.max_output_tokens = None
             config.chat, config._boubou_handled = before.copy(deep=True), dict(handled)
+        await send("session.update", session={"type": "realtime", "context_budget": {}})
         large = {**lookup, "description": "b" * 9000}
         decider.score.return_value = 0.1, 0
         history, asked = len(config.chat.buffer), {"input": [user("Hello")], "tools": [large], "max_output_tokens": 100}
@@ -1785,7 +1789,7 @@ async def check_mlx_context(voice, handler, lookup):
 class MLXLink:
     """A Link session on the pinned MLX handler. Every character of the prompt is one token.
     Beside the system prompt and a reply, the context holds 3,300."""
-    ROOM, REPLY = 3300, 256
+    ROOM, REPLY, LINK = 3300, 256, True
 
     def __init__(self, voice, handler, lookup):
         from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
@@ -1815,9 +1819,11 @@ class MLXLink:
                 text_prompt_queue=self.prompts, cancel_scope=self.scope, response_playing=Event(),
                 output_queue=Queue(), text_output_queue=Queue(),
                 session=SimpleNamespace(session_id=self.session, released_at=None, transport=self.wire))
-            voice["order_replies"](self.unit, SimpleNamespace(get=lambda: None))
+            voice["order_replies"](self.unit, SimpleNamespace(get=lambda: None) if self.LINK else None)
             self.generate = self.language_model.mlx_stream_generate
-        self.route = voice["actions"].negotiate(websocket_router._dispatch_client_event, Mock(), link=True)
+        self.route = voice["actions"].negotiate(websocket_router._dispatch_client_event, Mock(), link=self.LINK)
+        if not self.LINK:
+            self.route = voice["keep_startup_voice"](voice["fit_context"](self.route))
 
     @classmethod
     async def connect(cls, *args):
@@ -2130,6 +2136,129 @@ class WideLink(MLXLink):
     def __init__(self, *args):
         super().__init__(*args)
         self.model.model.args.max_position_embeddings = 262_144
+
+
+class PublicSession(WideLink):
+    """A session of the public Realtime API on the same model."""
+    LINK = False
+
+    async def update(self, expected="session.updated", **session):
+        await self.send("session.update", expected, session={"type": "realtime", **session})
+        (event,), = self.wire.send_events.await_args.args
+        return event
+
+    async def refuse(self, code, param, kind="session.update", **fields):
+        """The event is refused as a whole. Return its error message."""
+        settings, history = self.config.session.model_dump(), self.history()
+        field = kind.split(".")[0]
+        await self.send(kind, "error", **{field: {**({"type": "realtime"} if field == "session" else {}), **fields}})
+        (event,), = self.wire.send_events.await_args.args
+        assert (event.error.code, event.error.param) == (code, param), event
+        assert (self.config.session.model_dump(), self.history()) == (settings, history) and self.prompts.empty()
+        assert not (self.state.in_response or self.state.response_pending)
+        return event.error.message
+
+    async def heard(self, text, expected="completed"):
+        """An automatic reply to speech. Return the prompt."""
+        from speech_to_speech.pipeline.messages import EndOfResponse, TTSInput
+
+        self.generated.clear()
+        for item in (SpeechStartedEvent(), SpeechStoppedEvent(), TranscriptionCompletedEvent(transcript=text)):
+            self.service.dispatch_pipeline_event(self.session, item)
+        events = []
+        with self.patched():
+            for output in self.model.process(self.prompts.get_nowait()):
+                for item in self.processor.process(output):
+                    if isinstance(item, EndOfResponse):
+                        list(self.speaker.process(item))
+                        events += self.service.finish_response(self.session, response_key=item.response_key)
+                    elif not isinstance(item, TTSInput):
+                        events += self.service.dispatch_pipeline_event(self.session, item)
+        assert events[-1].response.status == expected, events
+        return self.generated[-1] if self.generated else None
+
+
+async def check_public_budget(*args):
+    """The public Realtime API on a Mac refuses what does not fit the budget and never drops a turn."""
+    link = PublicSession(*args)
+    forced = {"tools": [link.lookup], "tool_choice": "required"}
+    kinds = (({}, 1024), (forced, 256), ({"conversation": "none", "output_modalities": ["text"]}, 1024),
+             ({"max_output_tokens": 300}, 300), ({"max_output_tokens": "inf"}, 1024))
+
+    def user(size):
+        return [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x" * size}]}]
+
+    # Every session here is a new connection to the same service.
+    for budget, total in ((None, 8192), ({"total_tokens": 33_002}, 33_002), ({}, 8192), ({"total_tokens": 2000}, 2000),
+                          ({"total_tokens": 4000}, 4000), ({"total_tokens": 10_000}, 10_000), (None, 8192)):
+        for response, reserve in kinds:
+            link.reconnect()
+            size = total - reserve - len(await link.reply(**response, input=user(1))) + 1
+            link.reconnect()
+            if budget is not None:
+                receipt = await link.update(context_budget=budget)
+                assert receipt.context_budget_confirmed == {"total_tokens": total, "maximum_tokens": 262_144}
+                assert receipt.session.context_budget == budget
+            message = await link.refuse("input_too_long", "response", "response.create", **{
+                "tools": [], "tool_choice": "none", **response, "input": user(size + 1)})
+            assert str(total) in message
+            assert len(await link.reply(**response, input=user(size))) == total - reserve, (budget, response)
+            assert link.limit == reserve
+        link.reconnect()
+        room = total - 1024 - len(await link.heard("x")) + 1
+        for size, expected in ((room, "completed"), (room + 1, "failed")):
+            link.reconnect()
+            if budget is not None:
+                await link.update(context_budget=budget)
+            prompt = await link.heard("x" * size, expected)
+            assert prompt is None if expected == "failed" else len(prompt) == total - 1024
+
+    # A refused update changes nothing, and works without the bad value.
+    link.reconnect()
+    await link.update(context_budget={"total_tokens": 4000}, instructions="Rhyme.")
+    for total in (262_145, 1024, "9000", None):
+        message = await link.refuse("invalid_value", "session.context_budget.total_tokens",
+                                    context_budget={"total_tokens": total}, instructions="Sing.")
+        assert "from 1025 to 262144" in message
+    await link.refuse("invalid_value", "session.context_budget_confirmed", context_budget_confirmed={})
+    assert "Rhyme." in await link.reply(input=user(1))
+    await link.update(instructions="Sing.")
+    assert "Sing." in await link.reply(input=user(1))
+    await link.refuse("invalid_value", "session.max_output_tokens", max_output_tokens=4000)
+    await link.refuse("invalid_value", "session.max_output_tokens", max_output_tokens=5000,
+                      context_budget={"total_tokens": 5000})
+    await link.refuse("invalid_value", "response.max_output_tokens", "response.create", max_output_tokens=4000)
+    receipt = await link.update(max_output_tokens=5000, context_budget={"total_tokens": 9000})
+    assert not hasattr(receipt, "max_output_tokens_confirmed")
+    await link.refuse("invalid_value", "session.context_budget.total_tokens", context_budget={"total_tokens": 5000})
+
+    # The same update can take the limit away.
+    await link.update(max_output_tokens=None, context_budget={"total_tokens": 4000})
+
+    # The conversation and the settings of the same update decide what a smaller budget must hold.
+    link.reconnect()
+    await link.add("a" * 3000)
+    await link.refuse("input_too_long", "session", context_budget={"total_tokens": 4000})
+    await link.refuse("input_too_long", "session", context_budget={"total_tokens": 6000}, instructions="b" * 3000)
+    await link.update(context_budget={"total_tokens": 9000}, instructions="b" * 3000)
+    await link.refuse("input_too_long", "session", context_budget={"total_tokens": 6000})
+    await link.update(context_budget={"total_tokens": 6000}, instructions="Sing.")
+    small = {"total_tokens": len(await link.reply()) + 200}
+    await link.refuse("input_too_long", "session", context_budget=small)
+    await link.update(context_budget=small, max_output_tokens=100)
+    assert "a" * 3000 in await link.reply()
+
+    # A queued reply keeps the budget it was admitted with.
+    link.reconnect()
+    await link.update(context_budget={"total_tokens": 9000})
+    for before, after in ((9000, 5000), (5000, 9000)):
+        await link.send("response.create", "response.created", response={"max_output_tokens": "inf", "input": user(1)})
+        await link.update(context_budget={"total_tokens": after})
+        with link.patched():
+            *_, end = link.model.process(link.prompts.get_nowait())
+        list(link.speaker.process(end))
+        link.service.finish_response(link.session, response_key=end.response_key)
+        assert len(link.generated[-1]) + link.limit == before
 
 
 async def link_gives_each_session_exactly_its_own_budget(link):
@@ -2451,6 +2580,10 @@ def check_mlx_limits(voice, handler, lookup):
         {"tool_choice": "required", "tools": [lookup], "max_output_tokens": 2},
         {"tool_choice": "auto", "tools": [], "max_output_tokens": 4},
     ))
+    config.session.context_budget = {"total_tokens": 4000}
+    run(3999, 1, session_limit="inf", automatic=True, reissues=({"context_budget": {"total_tokens": 2000}},),
+        mode="stop", status="completed")  # The prompt is one token.
+    del config.session.context_budget
     run(3, 3, limit=3, modality="audio", resume=True)
     run(3, 3, limit=3, modality="audio", resume=True, status="cancelled")
     run(3, 3, limit=3)

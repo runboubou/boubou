@@ -249,13 +249,22 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertLess(deadlines[0], 15)
         self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
 
-    async def test_a_link_context_budget_is_checked_then_confirmed(self):
-        limits = self.service.context_limits = Mock(return_value=(8192, 32768, 256))
-        # The public API does not have this setting yet.
+    async def test_a_context_budget_is_checked_then_confirmed(self):
+        # A public runner that cannot count requests, such as the one on Windows, refuses the setting.
         refused = await self.dispatch(context_budget={"total_tokens": 4000}, instructions="must not stick")
         self.assertEqual((refused.error.code, refused.error.param), ("unsupported_parameter", "session.context_budget"))
-        limits.assert_not_called()
+        await self.check_context_budget()
+
+    async def test_a_link_context_budget_is_checked_then_confirmed(self):
         self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        await self.check_context_budget()
+        # A runner that cannot count requests, like an older one, only echoes the setting.
+        del self.service.context_limits
+        self.assertFalse(hasattr(await self.dispatch(context_budget={"total_tokens": 4000}),
+                                 "context_budget_confirmed"))
+
+    async def check_context_budget(self):
+        self.service.context_limits = Mock(return_value=(8192, 32768, 256))
         self.assertEqual((await self.dispatch(context_budget_confirmed={})).type, "error")
         for budget in ({"total_tokens": 0}, {"total_tokens": -1}, {"total_tokens": 1.5}, {"total_tokens": 4000.0},
                        {"total_tokens": "4000"}, {"total_tokens": None}, {"total_tokens": True}, {"total_tokens": 256},
@@ -275,10 +284,6 @@ class Controls(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(receipt.decision_turns_confirmed)
                 self.assertEqual(actions.context_budget(self.cfg, 8192), total)
         self.assertFalse(hasattr(await self.dispatch(tools=[]), "context_budget_confirmed"))
-        # A runner that cannot count requests, like an older one, only echoes the setting.
-        del self.service.context_limits
-        self.assertFalse(hasattr(await self.dispatch(context_budget={"total_tokens": 4000}),
-                                 "context_budget_confirmed"))
 
     async def test_a_link_reply_limit_is_checked_against_the_budget_then_confirmed(self):
         self.service.context_limits = Mock(return_value=(8192, 32768, 256))
