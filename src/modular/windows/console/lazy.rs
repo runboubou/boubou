@@ -224,7 +224,7 @@ where
         {
             // Before the open, which can take long while the player already talks.
             cut = talk.press(runner, sink)?;
-            // A game silences its reply only on the next pass, which the open delays.
+            // A game silences its reply only after this tick, which the open delays.
             sink.clear().map_err(playback)?;
             // A boundary queued by the talker or speaker invalidates this exact press.
             let keys = self.cold.as_mut().expect("cold key");

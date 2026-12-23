@@ -359,7 +359,12 @@ impl Playback {
 
     /// Fills a device buffer, padding with silence once speech runs out.
     fn fill(&mut self, pcm: &mut [i16]) {
-        self.meter.underran(self.xruns.swap(0, Ordering::Relaxed));
+        let xruns = self.xruns.swap(0, Ordering::Relaxed);
+        self.meter.underran(xruns);
+        if xruns > 0 {
+            // After a hole, a fade would be a burst of a reply that has already ended.
+            self.samples.drain(..std::mem::take(&mut self.fading));
+        }
         let speech = pcm.len().min(self.samples.len());
         let fading = speech.min(self.fading);
         self.fading -= fading;
@@ -457,6 +462,24 @@ mod tests {
             panic!("the next reply has ended");
         };
         assert_eq!((stats.len(), next.gaps, next.low), (2, 0, 100));
+    }
+
+    #[test]
+    fn nothing_of_a_stopped_reply_plays_after_an_underrun() {
+        for underran in [false, true] {
+            let mut playback = Playback::new();
+            playback.push(&[1_000; 4_800]).unwrap();
+            playback.fill(&mut [0; 480]);
+            playback.clear();
+            playback.push(&[7; 100]).unwrap();
+            playback.xruns.store(underran.into(), Ordering::Relaxed);
+            let mut device = [9; 480];
+            playback.fill(&mut device);
+            let next = if underran { 0 } else { 240 };
+            assert_eq!(device[0] > 990, !underran);
+            assert_eq!(device[next..], [vec![7; 100], vec![0; 380 - next]].concat());
+            assert_eq!((playback.samples.len(), playback.fading), (0, 0));
+        }
     }
 
     #[test]

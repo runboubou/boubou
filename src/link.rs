@@ -3683,6 +3683,13 @@ impl Game {
         }
     }
 
+    /// Stops the audio of a reply that a press has just ended. Call it before the speaker gets
+    /// more audio, or the rest of that reply is heard until the next tick.
+    #[cfg(any(windows, test))]
+    pub(crate) fn silence(&mut self, host: &mut impl Host) -> Result<()> {
+        silence(&mut self.link, self.linked.as_deref(), host)
+    }
+
     /// The held audio went to the runner.
     pub fn spoken(&mut self, now: Instant) {
         self.link.spoken(now);
@@ -3849,14 +3856,7 @@ impl Game {
         if self.linked.is_none() {
             link.out.runner.clear();
         }
-        // Only a linked game's replies play; a refused one leaves the conversation alone.
-        if std::mem::take(&mut link.out.silence) && self.linked.is_some() {
-            let heard = host.silence()?;
-            // The epoch may have closed since. The next session does not know these items.
-            if link.session() == self.linked.as_deref() {
-                link.out.heard(heard);
-            }
-        }
+        silence(link, self.linked.as_deref(), host)?;
         link.out.shown.drain(..).for_each(|item| host.show(item));
         if let Some((folder, _)) = mailbox {
             if let Some(report) = link.out.report.take() {
@@ -3898,6 +3898,19 @@ impl Drop for Game {
     fn drop(&mut self) {
         self.finish(None);
     }
+}
+
+/// Stops a reply that has ended early. Only a linked game's replies play; a refused one leaves
+/// the conversation alone.
+fn silence(link: &mut Link, linked: Option<&str>, host: &mut impl Host) -> Result<()> {
+    if std::mem::take(&mut link.out.silence) && linked.is_some() {
+        let heard = host.silence()?;
+        // The epoch may have closed since. The next session does not know these items.
+        if link.session() == linked {
+            link.out.heard(heard);
+        }
+    }
+    Ok(())
 }
 
 fn terminal(body: &Body) -> bool {
