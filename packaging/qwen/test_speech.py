@@ -149,9 +149,9 @@ class Kitten(KittenTTSHandler):
         self.voice = "Kiki"
 
     def process(self, sentence):
-        if sentence.text == "Empty.":
+        if sentence.text == "Empty this time.":
             yield np.empty(0, dtype="<i2")
-        elif sentence.text == "Odd.":
+        elif sentence.text == "Odd this time.":
             yield b"\x01"
         else:
             yield self._resolve_voice(sentence), "english"
@@ -202,28 +202,31 @@ async def check_failures(voice, post, unit, name):
 
     def generate(text, speaker, **options):
         calls.append((text, speaker))
-        if text == "Failed.":
+        if text == "Failed this time.":
             raise RuntimeError("PRIVATE model error")
-        if text == "Empty.":
+        if text == "Empty this time.":
             return
         yield samples.astype(np.float32) / 32768, 16000, None
-        if text == "Partial.":
+        if text == "Partial this time.":
             raise RuntimeError("PRIVATE model error")
+
+    def slow(*args, **options):
+        time.sleep(0.05)
+        yield from generate(*args, **options)
 
     voice.model.generate_custom_voice = generate
     voice.blocksize = len(samples)
     voice._stream = Qwen3TTSHandler._stream.__get__(voice)
-    # Keep the second call distinct even when both sentences are already queued.
-    voice._coalesce_pending_tts_input = lambda item: (item.text, None)
     worker = Thread(target=voice.run)
     worker.start()
     try:
         for stream in (False, True):
-            for parts in (["Failed."], ["Partial."], ["First.", "Failed."], ["First.", "Empty."]):
+            for parts in (["Failed this time."], ["Partial this time."], ["Speak this first.", "Failed this time."],
+                          ["Speak this first.", "Empty this time."]):
                 calls.clear()
-                task, _, received = post(input=" ".join([*parts, "Skipped."]), voice=name,
+                task, _, received = post(input=" ".join([*parts, "Skip this one."]), voice=name,
                                          response_format="pcm", stream=stream)
-                if stream and parts != ["Failed."]:
+                if stream and parts != ["Failed this time."]:
                     try:
                         await task
                     except RuntimeError as error:
@@ -240,6 +243,13 @@ async def check_failures(voice, post, unit, name):
                 speaker = "Ryan" if name == "Default" else name
                 assert calls == [(text, speaker) for text in parts] + [("Next.", "Ryan")], calls
                 assert unit.output_queue.empty()
+        # Each sentence is read on its own, although the later ones are queued while the first is read.
+        calls.clear()
+        parts = ["This is the first.", "This is the second.", "This is the third.", "This is the fourth."]
+        with patch.object(voice.model, "generate_custom_voice", slow):
+            task, _, received = post(input=" ".join(parts), response_format="pcm")
+            await task
+        assert received.get_nowait()["status"] == 200 and calls == [(text, "Ryan") for text in parts], calls
         # Text that looks like Rich markup is read as written, once.
         for stream in (False, True):
             calls.clear()
@@ -840,8 +850,7 @@ async def check(handler, names, folder, language):
             ("ViViAn", "Vivian", lambda: record(folder, "vivian")),
             ("typo", "Ryan", lambda: (folder / "ryan.json").write_text("{")),
         ):
-            task, _, received = post(input="First. Second.", voice=name, stream=True)
-            # Take both before processing, or Qwen can coalesce the two.
+            task, _, received = post(input="This is the first. This is the second.", voice=name, stream=True)
             for index, sentence in enumerate((await take(), await take())):
                 if index:
                     change()
@@ -899,7 +908,7 @@ async def check(handler, names, folder, language):
         reported(await received.get(), default)
 
     for stream, started in ((False, False), (True, False), (True, True)):
-        task, client, received = post(input="One. Two.", stream=stream)
+        task, client, received = post(input="This is one. This is two.", stream=stream)
         sentence, waiting, end = await take(), await take(), await take()
         if started:
             emit(sentence, first)
@@ -954,11 +963,11 @@ async def check(handler, names, folder, language):
 
     # A worker can take another sentence before the HTTP task reads a failure.
     # Some speakers report it directly to the queue, others yield no usable PCM.
-    for text in (["Failed.", "Empty.", "Odd."] if handler is Kitten else ["Failed."]):
-        task, _, received = post(input=f"First. {text} Skipped.")
+    for text in (["Failed", "Empty", "Odd"] if handler is Kitten else ["Failed"]):
+        task, _, received = post(input=f"Speak this first. {text} this time. Skip this one.")
         initial, broken, skipped, end = await take(), await take(), await take(), await take()
         emit(initial, first)
-        if text == "Failed.":
+        if text == "Failed":
             voice.queue_out.put(ResponseFailedEvent(response_key=broken.response_key, message="PRIVATE"))
         else:
             for block in voice.process(broken):
@@ -968,7 +977,7 @@ async def check(handler, names, folder, language):
         await task
         failed(received)
 
-    task, _, received = post(input="Empty.", stream=True)
+    task, _, received = post(input="Empty this time.", stream=True)
     await take()
     emit(await take(), AUDIO_RESPONSE_DONE)
     await task
@@ -1064,7 +1073,7 @@ async def check(handler, names, folder, language):
     if handler is Qwen and language == "english":
         with redirect_stdout(io.StringIO()) as output:
             await check_failures(voice, post, unit, "Vivian" if named_voices else default)
-        assert "Partial." not in output.getvalue() and "Next." not in output.getvalue()
+        assert "Partial this time." not in output.getvalue() and "Next." not in output.getvalue()
 
 
 if __name__ == "__main__":

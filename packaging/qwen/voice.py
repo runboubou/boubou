@@ -3140,7 +3140,6 @@ def read_aloud(*, whisper_model=None):
     import soundfile
     import soxr
     from fastapi.responses import JSONResponse, PlainTextResponse
-    from nltk import sent_tokenize
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -3294,6 +3293,10 @@ def read_aloud(*, whisper_model=None):
             voice._process_custom_voice = confirm(voice._process_custom_voice)
             voice._process_voice_design = confirm(voice._process_voice_design)
             voice._process_voice_clone = confirm(voice._process_voice_clone)
+            # Upstream joins the queued sentences of a reply again. A long text would reach the voice's limit.
+            if not callable(getattr(voice, "_coalesce_pending_tts_input", None)):
+                raise RuntimeError("The runner's sentence joining changed.")
+            voice._coalesce_pending_tts_input = lambda item: (item.text.strip(), item.tts_language_code)
 
         def read(item):
             nonlocal started, finished
@@ -3368,8 +3371,8 @@ def read_aloud(*, whisper_model=None):
         voice.queue_out = mouth = Mouth()
 
         async def pcm(text, speaker):
-            # A client can leave while the tokenizer is working, before we give the voice any work.
-            sentences = await asyncio.to_thread(sent_tokenize, text)
+            # A client can leave while the text is split, before we give the voice any work.
+            sentences = await asyncio.to_thread(actions.speech_pieces, text, complete=True)
             scope = unit.cancel_scope
             key, spoken = f"speech-{next(readings)}", queue.Queue(maxsize=32)
             # Keep one filter across blocks, including the samples held back until flush().
