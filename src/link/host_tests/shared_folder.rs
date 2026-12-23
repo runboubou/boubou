@@ -383,13 +383,24 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     assert_eq!(host.restarts, [true, false, true, false]);
 }
 
+/// When BouBou gives up on the app's unanswered `ask`.
+fn ask_deadline(game: &Game) -> Option<Instant> {
+    let epoch = game.link.epoch.as_ref()?;
+    let waiting = epoch.ask.as_ref().map(|(_, deadline)| *deadline);
+    let running = epoch.response.as_ref();
+    let running = running.filter(|r| matches!(r.target, Target::Ask(_)));
+    waiting.or(running.map(|r| r.deadline))
+}
+
 /// The app in this greeting links, sends these messages and leaves. The model has no answer to
-/// "Hm?". Returns the welcome, everything that the runner got and the rest of the app's mail,
-/// without heartbeats and with placeholders for what differs between two equal conversations.
+/// "Hm?", and each `ask` that it gets has `ask_seconds` to finish. Returns the welcome, everything
+/// that the runner got and the rest of the app's mail, without heartbeats and with placeholders for
+/// what differs between two equal conversations.
 fn conversation(
     (home, game, host): (&Home, &mut Game, &mut Scripted),
     epoch: &str,
     greeting: &Value,
+    ask_seconds: u64,
     messages: &[Value],
 ) -> [Vec<Value>; 3] {
     // An app that comes back finds its folder and its old files.
@@ -402,18 +413,29 @@ fn conversation(
     };
     host.sent.clear();
     send(1, greeting);
+    // The newest file wins, but coarse file times can tie with the previous app's last write.
+    mailbox.date(1_000);
     list(game, host);
     let welcome = until(game, host, &mailbox, welcomed(epoch));
     let alive = status(epoch, 2, welcome["s"].as_u64().unwrap());
     send(2, &alive);
+    let (began, limit) = (Instant::now(), Duration::from_secs(ask_seconds));
+    let mut asked = false;
     for (message, s) in messages.iter().zip(3..) {
         host.fails = message["input"] == "Hm?";
         send(s, message);
         // One round reads the message, and the next ones the runner's answers.
-        for _ in 0..4 {
+        for withheld in [true, false, false, false] {
+            host.withheld = withheld;
             game.tick_with(host, false).unwrap();
+            if let Some(deadline) = ask_deadline(game) {
+                let expected = began + limit..=Instant::now() + limit;
+                assert!(expected.contains(&deadline), "{epoch}: {message}");
+                asked = true;
+            }
         }
     }
+    assert!(asked, "{epoch}");
     // On a slow computer, mail can wait for a fresh status.
     send(messages.len() + 3, &alive);
     game.tick_with(host, false).unwrap();
@@ -496,8 +518,9 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         ..Scripted::default()
     };
     let mut game = home.game(&[], Ready::t1(false));
-    let mut run = |epoch: &str, greeting: &Value, messages: &[Value]| {
-        conversation((&home, &mut game, &mut host), epoch, greeting, messages)
+    let mut run = |epoch: &str, greeting: &Value, ask_seconds: u64, messages: &[Value]| {
+        let host = (&home, &mut game, &mut host);
+        conversation(host, epoch, greeting, ask_seconds, messages)
     };
 
     let line = "Room 41 is open.".repeat(17);
@@ -666,13 +689,19 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         mail(1, vec![say(1, "Hello."), answer("a"), say(2, "What?")]),
     ];
 
-    assert_eq!(run("k3h9x0q1", &guide, &guide_messages), guide_conversation);
     assert_eq!(
-        run("k3h9x0q2", &reader, &reader_messages),
+        run("k3h9x0q1", &guide, 30, &guide_messages),
+        guide_conversation
+    );
+    assert_eq!(
+        run("k3h9x0q2", &reader, 60, &reader_messages),
         reader_conversation
     );
-    assert_eq!(run("k3h9x0q3", &guide, &guide_messages), guide_conversation);
-    assert_eq!(run("k3h9x0q4", &old, &old_messages), old_conversation);
+    assert_eq!(
+        run("k3h9x0q3", &guide, 30, &guide_messages),
+        guide_conversation
+    );
+    assert_eq!(run("k3h9x0q4", &old, 30, &old_messages), old_conversation);
 }
 
 #[test]
