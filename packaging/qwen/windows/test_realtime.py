@@ -457,6 +457,7 @@ def check_application(runner, key, link):
                     assert directory == str(Path.cwd() / "Action 语音")
                     assert sys.platform != "win32" or device == "cpu"
                     assert event["type"] == "session.updated" and event["decision_model_confirmed"] is True
+                    assert event["long_reply_confirmed"] == {"maximum_characters": 4096}
                     assert event["session"]["decision_model"] == "enabled"
                 else:
                     loader.assert_not_called()

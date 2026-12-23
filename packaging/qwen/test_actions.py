@@ -328,6 +328,17 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         del self.service.host_deadlines
         self.assertFalse(hasattr(await self.dispatch(tools=[]), "host_deadlines_confirmed"))
 
+    async def test_only_link_confirms_how_long_an_exact_line_can_be(self):
+        limits = self.service.long_reply = {"maximum_characters": 4096}
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "long_reply_confirmed"))
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        for changes in (dict(tools=[]), dict(decision_turns=True)):
+            self.assertEqual((await self.dispatch(**changes)).model_dump()["long_reply_confirmed"], limits)
+        self.assertEqual((await self.dispatch(long_reply_confirmed=limits)).error.param,
+                         "session.long_reply_confirmed")
+        del self.service.long_reply
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "long_reply_confirmed"))
+
     async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
         from boubou_decision import Decider
 

@@ -2944,6 +2944,7 @@ async def check_interruptions(outcome):
             "voice": "Luna", "format": {"type": "audio/pcm", "rate": 24000}}}})
         receipt, = await until("session.updated")
         assert receipt["decision_turns_confirmed"] is True
+        assert receipt["long_reply_confirmed"] == {"maximum_characters": 4096}
         await send("session.update", session={"type": "realtime", "tools": []})
         await until("session.updated")
         normal = await done(await create("normal", input=[message]), "completed")

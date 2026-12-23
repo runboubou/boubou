@@ -99,7 +99,8 @@ def negotiate(dispatch, load, *, link=False):
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
         for confirmation in (*(flag + "_confirmed" for flag in SESSION_FLAGS), "decision_model_confirmed",
-                             "context_budget_confirmed", "max_output_tokens_confirmed", "host_deadlines_confirmed"):
+                             "context_budget_confirmed", "max_output_tokens_confirmed", "host_deadlines_confirmed",
+                             "long_reply_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
         budget = cap = None
@@ -135,8 +136,10 @@ def negotiate(dispatch, load, *, link=False):
             if message := limit_error("response.max_output_tokens", asked, total):
                 return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
+        long_reply = link and field == "session" and getattr(unit.service, "long_reply", None)
         flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
-        if "decision_model" not in settings and not flags and budget is None and cap is None and not host_deadlines:
+        if ("decision_model" not in settings and not flags and budget is None and cap is None
+                and not host_deadlines and not long_reply):
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -178,6 +181,8 @@ def negotiate(dispatch, load, *, link=False):
                     # Legacy handlers echo unknown session fields. They cannot emit these outer receipts.
                     if host_deadlines:
                         event.host_deadlines_confirmed = True
+                    if long_reply:
+                        event.long_reply_confirmed = long_reply
                     if budget and getattr(event.session, "context_budget", None) == settings["context_budget"]:
                         event.context_budget_confirmed = budget
                     if cap is not None and getattr(event.session, "max_output_tokens", None) == cap:

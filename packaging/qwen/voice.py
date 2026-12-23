@@ -752,6 +752,8 @@ def name_active_reply(service):
 
 
 SENTENCE_PAUSE_MS = 160
+# The longest exact line that a Link host can send.
+LINE_CHARACTERS = 4096
 
 
 def order_replies(unit, link_line=None):
@@ -767,6 +769,7 @@ def order_replies(unit, link_line=None):
     from speech_to_speech.pipeline.messages import (
         AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TTSInput,
     )
+    from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
@@ -1468,6 +1471,9 @@ def order_replies(unit, link_line=None):
         service.context_limits = context_limits
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
+    # An HTTP voice reads no exact lines.
+    if service is not None and link_line is not None and not isinstance(voice, OpenAICompatibleTTSHandler):
+        service.long_reply = {"maximum_characters": LINE_CHARACTERS}
     if service is not None and link_line is None:
         name_refused_language(service)
         name_active_reply(service)
