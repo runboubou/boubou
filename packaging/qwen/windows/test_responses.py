@@ -381,6 +381,13 @@ class ResponsesTest(unittest.TestCase):
                             calls, end, body = ask(choice, limit, 8193 - reserve, 8)
                             self.assertEqual((calls, end._boubou_app_error, body),
                                              ([], ("input_too_long", "response"), None))
+                    if not link:
+                        # Nothing is counted here, so the context can end before the requested limit.
+                        for used in (1191, 1192):
+                            with self.subTest(choice=choice, used=used):
+                                calls, end, _ = ask(choice, 2000, 7000, used)
+                                self.assertEqual((calls, bool(end.error)), (([], True) if used == 1192
+                                                                            else ([arguments], False)))
 
     def test_only_link_waits_longer_than_the_read_timeout(self):
         with self.speech(link=True) as (_, _, reply):

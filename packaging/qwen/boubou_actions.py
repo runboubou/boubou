@@ -821,8 +821,10 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
                 return
             if event.type == "response.completed":
                 terminal = event.response
-        if terminal is None or not terminal.usage or terminal.usage.output_tokens >= (
-                cap or server.context_tokens() - terminal.usage.input_tokens):
+        if terminal is None or not terminal.usage:
+            raise ValueError("Incomplete tool decision")
+        room = server.context_tokens() - terminal.usage.input_tokens
+        if terminal.usage.output_tokens >= (room if cap is None else min(cap, room)):
             raise ValueError("Incomplete tool decision")
         if len(terminal.output) != 1 or terminal.output[0].type != "message":
             raise ValueError("Unexpected decision output")
