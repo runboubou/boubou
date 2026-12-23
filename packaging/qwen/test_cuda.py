@@ -1216,7 +1216,8 @@ class Context(Fixture):
         self.assertIn("context", event.error.message)
 
     def posts(self, path):
-        lines = self.record.read_text().splitlines()[1:]
+        # The server may still be writing the last line, for a history summary.
+        lines = self.record.read_text().rpartition("\n")[0].splitlines()[1:]
         return [body for sent, _, body in map(json.loads, lines) if sent == path]
 
     def reply(self, fails=None):
