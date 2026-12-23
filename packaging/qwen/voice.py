@@ -441,7 +441,7 @@ def _send_at_24k():
 
 
 def _voice_at_24k(voice):
-    """Make a loaded voice return 24 kHz."""
+    """Make a loaded voice return 24 kHz, and shorten the silence around each piece of Kokoro on PyTorch."""
     import numpy as np
 
     module = sys.modules[type(voice).__module__]
@@ -475,7 +475,16 @@ def _voice_at_24k(voice):
         resample = getattr(owner, "resample_poly", None)
 
         def resample_poly(samples, *args, **options):
-            return samples if not args and options == {"up": 2, "down": 3} else resample(samples, *args, **options)
+            if args or options != {"up": 2, "down": 3}:
+                return resample(samples, *args, **options)
+            if getattr(voice, "backend", None) != "kokoro":
+                return samples
+            # Kokoro on PyTorch leaves about 0.3 s of silence on each side of every piece. Keep 100 ms
+            # before the sound and 150 ms after it, so two sentences are about 300 ms apart.
+            sound = np.flatnonzero(np.abs(samples) > 0.001)
+            if not sound.size:
+                return samples
+            return samples[max(0, sound[0] - SPEECH_RATE // 10):sound[-1] + 1 + SPEECH_RATE * 3 // 20]
 
         _replace(owner, "resample_poly", resample_poly)
     elif name == "chatTTS_handler":
@@ -753,7 +762,8 @@ def name_active_reply(service):
     service.handle_response_create = handle
 
 
-SENTENCE_PAUSE_MS = 160
+# MLX leaves 5 ms on each side of a line, so two are 300 ms apart.
+SENTENCE_PAUSE_MS = 290
 # The longest exact line that a Link host can send.
 LINE_CHARACTERS = 4096
 
@@ -1373,14 +1383,19 @@ def order_replies(unit, link_line=None):
             stop_speech.clear()
         if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
             voice_started.clear()
-        # Kokoro on MLX trims the silence around each sentence. Put a pause between two of one reply.
+        # Kokoro on MLX trims the silence around each line. Put a pause between two of one reply.
         pause = kokoro and key is not None and key == heard
+        line = None
         spoken = False
         try:
             for output in speak(item):
                 voice_started.set()
                 spoken = True
                 if isinstance(output, np.ndarray) and output.size:
+                    # The blocks of one line are views of the same array. A filled-up last block is a copy.
+                    if kokoro and output.base is not None:
+                        pause = pause or line is not None and output.base is not line
+                        line = output.base
                     if pause:
                         silence = np.zeros(SPEECH_RATE // 1000 * SENTENCE_PAUSE_MS, output.dtype)
                         output = np.concatenate((silence, output))
