@@ -284,6 +284,54 @@ fn a_given_folder_keeps_its_place_but_one_in_the_shared_folder_needs_its_name() 
 }
 
 #[test]
+fn a_given_folder_with_an_invalid_name_in_the_shared_folder_is_not_answered() {
+    for (made_later, linked) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (home, outside) = (Home::new(), Mailbox::new());
+        let place = home.apps().join("Reader");
+        let mut host = Scripted::default();
+        let mut game = home.game(&[&place], Ready::t1(false));
+        if made_later {
+            game.tick_with(&mut host, false).unwrap();
+        }
+        if linked {
+            fs::create_dir_all(home.apps()).unwrap();
+            link(&outside.0, &place);
+        } else {
+            fs::create_dir_all(&place).unwrap();
+        }
+        let reader = Mailbox(place);
+        for _ in 0..3 {
+            reader.app(&[hello("k3h9x0qa")]);
+            game.tick_with(&mut host, false).unwrap();
+            list(&mut game, &mut host);
+        }
+        assert!(game.mailbox.is_none() && !reader.0.join("to_game.json").exists());
+        let ignored = |note: &&String| note.starts_with("Ignored");
+        assert_eq!(host.shown.iter().filter(ignored).count(), 1);
+    }
+}
+
+#[test]
+fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
+    let home = Home::new();
+    let old = home.add("com.example.old");
+    old.app(&[hello_as("com.example.old", "k3h9x0qa")]);
+    let mut host = Scripted::default();
+    let mut game = home.game(&[], Ready::t1(false));
+    until(&mut game, &mut host, &old, welcomed("k3h9x0qa"));
+
+    let new = home.apps().join(READER);
+    fs::rename(&old.0, &new).unwrap();
+    link(&new, &old.0);
+    away(&mut game, SILENT.as_millis() as u64);
+    let new = Mailbox(new);
+    new.app(&[hello_as(READER, "m4j0y1rb")]);
+    list(&mut game, &mut host);
+    until(&mut game, &mut host, &new, welcomed("m4j0y1rb"));
+    assert_eq!(found(&game), 1);
+}
+
+#[test]
 fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     let home = Home::new();
     let mut host = Scripted::default();
@@ -369,6 +417,20 @@ fn a_huge_shared_folder_is_read_and_watched_only_in_part() {
     fill(&["app", "App_"]);
     let notes = mailboxes.look(Instant::now() + HEARTBEAT).len();
     assert_eq!(mailboxes.folders().count() - shipped + notes, 256);
+
+    // A given folder needs its app ID, wherever it is in the listing.
+    let given: Vec<_> = (0..200)
+        .map(|n| home.apps().join(format!("app{n}")))
+        .collect();
+    let mut all = home.watch(&given.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    all.look(Instant::now() + HEARTBEAT);
+    for folder in &given {
+        let id = folder.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            all.app_id(folder, &mut Vec::new()),
+            Some(Some(id.to_owned()))
+        );
+    }
 
     for prefix in ["later", "last"] {
         fs::remove_dir_all(home.apps()).unwrap();

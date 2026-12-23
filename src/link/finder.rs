@@ -72,14 +72,15 @@ impl Mailboxes {
         folders.map(|place| place.display().to_string()).collect()
     }
 
-    /// The app ID that a watched folder requires. A given folder may have appeared in the shared
-    /// one since the last listing, so list that again before trusting that there is none.
-    pub fn app_id(&mut self, folder: &Path, notes: &mut Vec<String>) -> Option<String> {
+    /// The app ID that a watched folder requires, if any, or `None` if it is not watched. A given
+    /// folder may have appeared in the shared one since the last listing, so list that again
+    /// before trusting that there is no ID.
+    pub fn app_id(&mut self, folder: &Path, notes: &mut Vec<String>) -> Option<Option<String>> {
         let id = |watched: &[Mailbox]| {
             let mailbox = watched.iter().find(|mailbox| mailbox.folder == folder)?;
-            mailbox.app_id.clone()
+            Some(mailbox.app_id.clone())
         };
-        id(&self.watched).or_else(|| {
+        id(&self.watched).filter(Option::is_some).or_else(|| {
             notes.extend(self.list());
             id(&self.watched)
         })
@@ -102,11 +103,43 @@ impl Mailboxes {
         };
         let before = self.stamps.replace(HashMap::new());
         let stamps = self.stamps.get_or_insert_default();
-        let (Ok(entries), Ok(apps)) = (fs::read_dir(shared), shared.canonicalize()) else {
+        let Ok(apps) = shared.canonicalize() else {
             return notes;
         };
-        let real = |mailbox: &Mailbox| mailbox.folder.canonicalize().ok();
-        let mut watched: Vec<_> = self.watched.iter().map(real).collect();
+        let mut ignore = |name: OsString| {
+            if self.noted.len() < LISTED && !self.noted.contains(&name) {
+                notes.push(format!(
+                    "Ignored {}. Its name must be an app ID: up to 64 lowercase ASCII letters \
+                     and digits, in groups joined by a single \".\", \"_\" or \"-\".",
+                    shared.join(&name).display()
+                ));
+                self.noted.insert(name);
+            }
+        };
+        // A folder in the shared one goes by its name there, even if it was given or its app was
+        // renamed.
+        let mut watched = Vec::new();
+        self.watched.retain_mut(|mailbox| {
+            let real = mailbox.folder.canonicalize().ok();
+            if let Some(real) = &real
+                && let Some(name) = name_in(&apps, real, &mailbox.folder)
+            {
+                let Some(id) = name.to_str().filter(|name| is_app_id(name)) else {
+                    ignore(name);
+                    return false;
+                };
+                if watched.iter().flatten().any(|other| other == real) {
+                    return false;
+                }
+                mailbox.folder = shared.join(id);
+                mailbox.app_id = Some(id.into());
+            }
+            watched.push(real);
+            true
+        });
+        let Ok(entries) = fs::read_dir(shared) else {
+            return notes;
+        };
         for entry in entries.take(LISTED).flatten() {
             let (name, folder) = (entry.file_name(), entry.path());
             let Ok(meta) = fs::metadata(folder.join("to_boubou.txt")) else {
@@ -121,24 +154,12 @@ impl Mailboxes {
             let changed = (before.as_ref()).is_some_and(|old| old.get(&name) != Some(&stamp));
             stamps.insert(name.clone(), stamp);
 
-            let id = name.to_str().filter(|name| is_app_id(name));
-            let itself = real == apps.join(&name);
-            let mut known = false;
-            for (mailbox, _) in (self.watched.iter_mut().zip(&watched))
-                .filter(|(_, watched)| watched.as_ref() == Some(&real))
-            {
-                known = true;
-                // A folder in the shared one needs its ID, even if it was also given.
-                if mailbox.app_id.is_none() && (itself || is_entry(&mailbox.folder, &apps, &name)) {
-                    mailbox.app_id = id.map(Into::into);
-                }
-            }
-            if known {
+            if watched.iter().flatten().any(|other| *other == real) {
                 continue;
             }
-            if let Some(id) = id {
+            if let Some(id) = name.to_str().filter(|name| is_app_id(name)) {
                 // A link to a folder beside it is not another app.
-                let alias = !itself && real.parent() == Some(&apps);
+                let alias = real != apps.join(id) && real.parent() == Some(&apps);
                 if (changed || is_recent(modified)) && !alias && self.watched.len() < LISTED {
                     self.watched.push(Mailbox {
                         folder,
@@ -146,22 +167,21 @@ impl Mailboxes {
                     });
                     watched.push(Some(real));
                 }
-            } else if self.noted.len() < LISTED && self.noted.insert(name) {
-                notes.push(format!(
-                    "Ignored {}. Its name must be an app ID: up to 64 lowercase ASCII letters \
-                     and digits, in groups joined by a single \".\", \"_\" or \"-\".",
-                    folder.display()
-                ));
+            } else {
+                ignore(name);
             }
         }
         notes
     }
 }
 
-/// Whether `folder` is the entry `name` of `apps`, which may be a link to somewhere else.
-fn is_entry(folder: &Path, apps: &Path, name: &OsString) -> bool {
-    folder.file_name() == Some(name)
-        && (folder.parent()).is_some_and(|parent| parent.canonicalize().is_ok_and(|p| p == apps))
+/// The name in `apps` of a folder there, or of a link there to a `real` folder elsewhere.
+fn name_in(apps: &Path, real: &Path, folder: &Path) -> Option<OsString> {
+    if real.parent() == Some(apps) {
+        return real.file_name().map(Into::into);
+    }
+    let parent = folder.parent()?.canonicalize().ok()?;
+    (folder.file_name().filter(|_| parent == apps)).map(Into::into)
 }
 
 fn is_app_id(name: &str) -> bool {

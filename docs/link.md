@@ -8,10 +8,10 @@ Make a folder for your app in the [shared folder](#the-shared-folder). BouBou al
 
 Create `~/.boubou/apps/<app ID>/` with its parents, readable only by its user, and keep the two files directly in it. `~` is the home folder on macOS, Linux and Windows. BouBou does not create any of these folders. `boubou run` and the Windows developer command look there from BouBou 0.1.0-beta.23 on. The desktop apps do not yet. An older BouBou gives no answer there.
 
-- **App ID.** 1 to 64 characters: lowercase ASCII letters and digits, in groups joined by a single `.`, `_` or `-`. Use a reverse domain name such as `com.example.reader`. BouBou ignores folders with other names, and says so once in the terminal if one holds `to_boubou.txt`.
+- **App ID.** 1 to 64 characters: lowercase ASCII letters and digits, in groups joined by a single `.`, `_` or `-`. Use a reverse domain name such as `com.example.reader`. BouBou ignores folders with other names, even one passed with `--game-folder`, and says so once in the terminal if one holds `to_boubou.txt`.
 - **Name.** `game` in the `hello` must equal the folder name. Otherwise the `welcome` has the error `update_mod` with the name to use in `fix`, and no session starts.
 - **When BouBou looks.** It lists the folder at start and once a second, up to 256 entries and never deeper. It starts to watch an app whose `to_boubou.txt` is at most five seconds old or has changed since the last listing.
-- **Links.** The app's folder can be a symbolic link or a Windows junction to a folder elsewhere, for an app that can write only in its own folder. The ID is still the name in the shared folder. BouBou watches each real folder once. If it is also one from `mailboxes.json` or `--game-folder`, that place counts, without the check of `game`. A folder that is itself in the shared folder always needs its app ID.
+- **Links.** The app's folder can be a symbolic link or a Windows junction to a folder elsewhere, for an app that can write only in its own folder. The ID is still the name in the shared folder. BouBou watches each real folder once. If an app changes its ID, remove the link under the old one: with two links to the same folder, either ID can be the one that counts. If it is also one from `mailboxes.json` or `--game-folder`, that place counts, without the check of `game`. A folder that is itself in the shared folder always needs its app ID.
 
 ## Start a conversation
 

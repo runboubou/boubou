@@ -3339,8 +3339,9 @@ impl Game {
             && mailbox
                 .as_ref()
                 .is_none_or(|(current, _)| *current != folder)
+            && let Some(app_id) = self.mailboxes.app_id(&folder, &mut notes)
         {
-            link.app_id = self.mailboxes.app_id(&folder, &mut notes);
+            link.app_id = app_id;
             // A new mailbox gets a fresh session even if its epoch ID repeats.
             changed = self.linked.is_some();
             link.close("the game moved to another folder");
