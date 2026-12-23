@@ -1014,7 +1014,8 @@ impl Link {
     }
 
     /// The diagnostics bundle: what the player wrote, this BouBou, the game and its mods, the
-    /// last turns, the link's log and the end of the game's log, read from the mailbox folder,
+    /// last turns, the link's log and the end of the game's log, read from the mailbox folder
+    /// and, for an app in the shared folder, from nowhere outside its own,
     /// without the computer's home folder and user name.
     fn bundle(&self, report: &Report, mailbox: &Path) -> String {
         let mut text = format!(
@@ -1061,6 +1062,10 @@ impl Link {
         if let Ok(path) = mailbox.join(&report.log).canonicalize()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
             && !files.iter().any(|file| name.eq_ignore_ascii_case(file))
+            && (self.app_id.is_none()
+                || mailbox
+                    .canonicalize()
+                    .is_ok_and(|own| path.starts_with(own)))
             && let Ok(log) = tail(&path)
         {
             text += &format!("\nGame log {}, end:\n{log}\n", report.log);

@@ -327,6 +327,34 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
 }
 
 #[test]
+fn a_report_from_the_shared_folder_reads_no_log_outside_the_apps_own() {
+    let (home, elsewhere) = (Home::new(), Mailbox::new());
+    let other = home.add("com.example.writer");
+    fs::create_dir_all(home.apps()).unwrap();
+    link(&elsewhere.0, &home.apps().join(READER));
+    let reader = home.apps().join(READER);
+    fs::write(other.0.join("app.log"), "secret").unwrap();
+    fs::create_dir(reader.join("logs")).unwrap();
+    fs::write(reader.join("logs/app.log"), "mine").unwrap();
+    link(&other.0, &reader.join("other"));
+    let mut link = Link::new("m2p7r4tz".into(), Ready::t1(false));
+    let bundle = |link: &Link, folder: &Path, log: &str| {
+        let report = json!({"note": "It broke.", "turns": [], "mods": [], "log": log});
+        link.bundle(&serde_json::from_value(report).unwrap(), folder)
+    };
+    link.app_id = Some(READER.into());
+    assert!(bundle(&link, &reader, "logs/app.log").contains("mine"));
+    assert!(!bundle(&link, &reader, "other/app.log").contains("Game log"));
+    link.app_id = Some("com.example.writer".into());
+    fs::write(home.apps().join("near.log"), "secret").unwrap();
+    assert!(!bundle(&link, &other.0, "../near.log").contains("Game log"));
+    // A fixed place keeps both levels.
+    link.app_id = None;
+    assert!(bundle(&link, &reader, "other/app.log").contains("secret"));
+    assert!(bundle(&link, &other.0, "../near.log").contains("secret"));
+}
+
+#[test]
 fn a_huge_shared_folder_is_read_and_watched_only_in_part() {
     let home = Home::new();
     let fill = |prefixes: &[&str]| {
