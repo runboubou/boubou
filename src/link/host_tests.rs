@@ -2963,14 +2963,15 @@ fn desktop_key_fixture_claims_a_real_report_only_once() {
 fn a_refused_key_tells_a_closed_desktop_from_a_missed_comparison() {
     let mut f = DesktopKeyFixture::new();
     let (_, earliest, press, _) = key_times(f.sample);
-    let early = f.base() + Duration::from_millis(50);
+    let base = f.base();
+    let at = |ms| base + Duration::from_millis(ms);
     let refused = |f: &mut DesktopKeyFixture, earliest, press| {
         assert_eq!(f.game.claim_talk_key(Some(earliest), press, None), None);
         f.game.key_refusal(Some(earliest), press, None)
     };
     assert_eq!(refused(&mut f, earliest, press), Refusal::NoReport);
     f.key(100, 400);
-    let refusal = refused(&mut f, early, press);
+    let refusal = refused(&mut f, at(50), at(95));
     assert!(
         matches!(refusal, Refusal::Report { lower, upper, .. } if lower < 0.0 && upper > 0.0),
         "{refusal}"
