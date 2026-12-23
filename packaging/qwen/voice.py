@@ -1259,13 +1259,43 @@ def _checked_model(unit):
     return model if getattr(model, "backend", None) == "mlx" else _counting_model(unit)
 
 
+def _manual_input(config):
+    # Only an explicit null. A session that never chose a mode keeps the server's VAD.
+    if config is None or config.session.audio is None or config.session.audio.input is None:
+        return False
+    audio_input = config.session.audio.input
+    return audio_input.turn_detection is None and "turn_detection" in audio_input.model_fields_set
+
+
+def _awaits_transcript(state, raw):
+    """Whether this reply needs the words of a committed turn that is still being transcribed."""
+    response = raw.get("response")
+    return (raw.get("type") == "response.create" and getattr(state, "_boubou_untranscribed", 0) > 0
+            and not (state.in_response or state.response_pending)  # The runner refuses a second reply at once.
+            and not (isinstance(response, dict) and response.get("conversation") == "none"))
+
+
 def _order_preparations(dispatch):
+    """Keep the socket free while a response.create waits for committed speech or its preparation.
+    Later events wait behind it in order. A cancel withdraws it at once."""
     import asyncio
     import logging
     from collections import deque
     from openai.types.realtime import ResponseCancelEvent, ResponseCreateEvent
 
     pending = {}
+
+    def queued(raw):
+        return SimpleNamespace(raw=raw, action=None, withdrawn=False, admitted=False)
+
+    def creates(raw):
+        if raw.get("type") != "response.create":
+            return False
+        try:
+            ResponseCreateEvent.model_validate(raw)
+        except ValueError:
+            return False
+        return True
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         key = (id(unit), session_id)
@@ -1295,6 +1325,10 @@ def _order_preparations(dispatch):
                     if entry.state.in_response or entry.state.response_pending:
                         await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
                     return
+            if (kind == "input_audio_buffer.append" and entry.held and not entry.waiting
+                    and _manual_input(entry.state.runtime_config)):
+                # The next turn's audio changes nothing before its own commit. Keep reading the socket.
+                break
             if len(entry.waiting) >= 4:
                 entry.room.clear()
                 await entry.room.wait()
@@ -1302,26 +1336,25 @@ def _order_preparations(dispatch):
                     return
                 continue
 
-            item = SimpleNamespace(raw=raw, action=None, withdrawn=False, admitted=False)
-            if kind == "response.create":
-                try:
-                    ResponseCreateEvent.model_validate(raw)
-                except ValueError:
-                    pass
+            item = queued(raw)
+            if creates(raw):
+                if reservation is not None:
+                    item.action = "overlap"
                 else:
-                    if reservation is not None:
-                        item.action = "overlap"
-                    else:
-                        entry.reservation = item
+                    entry.reservation = item
             entry.waiting.append(item)
             return
 
-        operation = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        if not isinstance(operation, _Preparation):
-            return operation
-        state = unit.service._conns.get(session_id)
-        entry = SimpleNamespace(owner=operation.owner, state=state, waiting=deque(), room=asyncio.Event(),
-                                reservation=operation, current=operation, task=None)
+        owner, state = getattr(unit, "session", None), unit.service._conns.get(session_id)
+        operation, waiting = None, deque()
+        if _awaits_transcript(state, raw) and creates(raw):
+            waiting.append(queued(raw))
+        else:
+            operation = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            if not isinstance(operation, _Preparation):
+                return operation
+        entry = SimpleNamespace(owner=owner, state=state, waiting=waiting, room=asyncio.Event(), held=False,
+                                reservation=operation or waiting[0], current=operation, task=None)
         pending[key] = entry
 
         def cleanup():
@@ -1357,6 +1390,13 @@ def _order_preparations(dispatch):
                         return
                     item = entry.waiting.popleft()
                     entry.room.set()
+                    while (item.action is None and not item.withdrawn and connected(entry)
+                           and _awaits_transcript(entry.state, item.raw)):
+                        entry.held = True
+                        await asyncio.sleep(0.01)
+                    entry.held = False
+                    if not connected(entry):
+                        return
                     if item.withdrawn:
                         current = None
                         continue
@@ -1963,7 +2003,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         for unit in pool:
             if not order_replies(unit, link_line):
                 decision_dir = None
-            if not link_key and not ordered and _checked_model(unit) is not None:
+            if not link_key and not ordered:
                 websocket_router._dispatch_client_event = _order_preparations(
                     websocket_router._dispatch_client_event)
                 ordered = True
@@ -2047,6 +2087,9 @@ def end_input_on_request():
     speech_started or speech_stopped is sent. A held turn may run 60 seconds at the session's input
     rate. One sample more discards all of it with `input_audio_buffer_too_long`, and the runner then
     ignores audio until the client clears or commits.
+
+    Speech recognition finishes after `committed`. The session counts the commits that it still
+    owes a transcript, so a `response.create` sent before then can wait for the words.
     """
     import base64
     from contextvars import ContextVar
@@ -2055,32 +2098,38 @@ def end_input_on_request():
     import numpy as np
     from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
+    from speech_to_speech.LLM.audio_input_notifier import AudioInputNotifier
     from speech_to_speech.pipeline.events import (
-        AudioInputCompletedEvent, SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent,
+        AudioInputCompletedEvent, PipelineEvent, SpeechStartedEvent, SpeechStoppedEvent,
+        TranscriptionCompletedEvent, TranscriptionFailedEvent,
     )
     from speech_to_speech.pipeline.messages import VADAudio
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
+    from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
     from speech_to_speech.VAD.vad_handler import VADHandler
+
+    class CommitEnd(PipelineEvent):
+        """Follows a committed turn's audio through speech recognition, so it arrives after the transcript
+        even when recognition raised an error. A turn that collected no audio has no ID."""
+        type: str = "boubou.commit_end"
+        turn: tuple[str | None, int | None]
+        # Handlers read these from every input. With the real ID, recognition would drop it after the transcript.
+        mode: str = "final"
+        turn_id: None = None
 
     RuntimeConfig, RealtimeService = runtime_config.RuntimeConfig, service.RealtimeService
     boundary, release, clear = object(), object(), object()
     enter_manual, leave_manual = object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
+    count_commit = RealtimeService.handle_audio_commit
     unregister, held = RealtimeService.unregister, {}  # Seconds of manual input per session, None past the limit.
     limit = 60  # Seconds of input one manual turn may hold.
-
-    def manual(config):
-        # Only an explicit null. A session that never chose a mode keeps the server's VAD.
-        if config is None or config.session.audio is None or config.session.audio.input is None:
-            return False
-        audio_input = config.session.audio.input
-        return audio_input.turn_detection is None and "turn_detection" in audio_input.model_fields_set
 
     # Suppress automatic replies only while handling this manual item's completion.
     completing_manual = ContextVar("boubou_completing_manual", default=None)
     RuntimeConfig.create_response_enabled = property(
-        lambda config: completing_manual.get() is not config and not manual(config) and create.fget(config)
+        lambda config: completing_manual.get() is not config and not _manual_input(config) and create.fget(config)
     )
 
     def pipeline_route(service, session_id, event, *args, **kwargs):
@@ -2091,6 +2140,10 @@ def end_input_on_request():
         revision = getattr(event, "turn_revision", None)
         item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
         item = state.input_items.get(item_id)
+        if getattr(event, "_boubou_commit_end", False):
+            state._boubou_untranscribed -= 1
+            if item is None:
+                return []  # The transcript already closed this turn.
         if isinstance(event, (TranscriptionCompletedEvent, AudioInputCompletedEvent)) and getattr(
                 item, "_boubou_manual_commit", False):
             token = completing_manual.set(state.runtime_config)
@@ -2109,13 +2162,26 @@ def end_input_on_request():
                     for response in sent):
                 item._boubou_manual_commit = True
         speech = ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped")
-        if manual(state.runtime_config):
+        if _manual_input(state.runtime_config):
             return [response for response in sent if response.type not in speech]
         if not marked:
             return sent
         # With automatic mode restored, filter only this item's synthetic notifications.
         return [response for response in sent if not (
             response.type in speech and getattr(response, "item_id", None) == item_id)]
+
+    def end_commit(forward):
+        def route(notifier, event):
+            if not isinstance(event, CommitEnd):
+                return forward(notifier, event)
+            # A cancel keeps this event type when it empties the queue.
+            turn_id, revision = event.turn
+            failed = TranscriptionFailedEvent(
+                message="The speech could not be transcribed.", turn_id=turn_id, turn_revision=revision)
+            failed._boubou_commit_end = True
+            notifier.text_output_queue.put(failed)
+            return ()
+        return route
 
     def flush(unit, session_id, config):
         service = unit.service
@@ -2145,17 +2211,17 @@ def end_input_on_request():
         config = state.runtime_config
         kind = raw.get("type")
         if kind == "session.update":
-            was_manual = manual(config)
+            was_manual = _manual_input(config)
             result = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
             config = unit.service._state(session_id).runtime_config
-            is_manual = manual(config)
+            is_manual = _manual_input(config)
             if was_manual != is_manual:
                 if not is_manual:
                     clear_audio(state)
                     held.pop(session_id, None)
                 unit.input_queue.put((enter_manual if is_manual else leave_manual, config))
             return result
-        if not manual(config) or kind == "input_audio_buffer.clear" or (
+        if not _manual_input(config) or kind == "input_audio_buffer.clear" or (
                 kind == "boubou.input_audio_boundary" and transport_kind == "websocket"):
             held.pop(session_id, None)  # Collection starts over. A boundary submits like a commit.
         elif kind == "input_audio_buffer.append":
@@ -2178,14 +2244,14 @@ def end_input_on_request():
                     error.error.event_id = raw["event_id"]
                 return await transport.send_events([error])
             held[session_id] = size
-        if kind == "input_audio_buffer.clear" and manual(config):
+        if kind == "input_audio_buffer.clear" and _manual_input(config):
             # Only a manual session needs the OpenAI types.
             from openai.types.realtime import InputAudioBufferClearedEvent
 
             discard(unit, state, config)
             return await transport.send_events([InputAudioBufferClearedEvent(
                 type="input_audio_buffer.cleared", event_id=unit.service._next_event_id())])
-        if kind == "input_audio_buffer.commit" and manual(config):
+        if kind == "input_audio_buffer.commit" and _manual_input(config):
             # Less than one 32 ms VAD chunk is empty, as upstream counts it.
             chunks, error = unit.service.handle_audio_commit(session_id)
             if error is None or held.get(session_id) is None:
@@ -2198,12 +2264,19 @@ def end_input_on_request():
                     error.error.event_id = raw["event_id"]
                 return await transport.send_events([error])
             flush(unit, session_id, config)
+            state._boubou_untranscribed = getattr(state, "_boubou_untranscribed", 0) + 1
             unit.input_queue.put((release, config))
             return
         if kind != "boubou.input_audio_boundary" or transport_kind != "websocket":
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         flush(unit, session_id, config)
         unit.input_queue.put((boundary, config))
+
+    def commit_audio(service, session_id):
+        chunks, error = count_commit(service, session_id)
+        if error is not None:
+            error.error.code = error.error.type
+        return chunks, error
 
     def finish(vad, config):
         iterator, turns = vad.iterator, vad.speculative_turns
@@ -2270,6 +2343,13 @@ def end_input_on_request():
         vad._commit_streaming_turn(turn_id, revision)
         yield VADAudio(audio=audio, runtime_config=config, mode="final", turn_id=turn_id, turn_revision=revision)
 
+    def commit(vad, config):
+        turn = None, None
+        for audio in submit(vad, config):
+            turn = audio.turn_id, audio.turn_revision
+            yield audio
+        yield CommitEnd(turn=turn)
+
     def drop(vad):
         if getattr(vad, "_boubou_input", None) is not None:
             vad._boubou_input = bytearray()
@@ -2289,7 +2369,9 @@ def end_input_on_request():
                 return iter(())
             if chunk is clear:
                 return drop(vad)
-            if chunk is release or (chunk is boundary and getattr(vad, "_boubou_manual", False)):
+            if chunk is release:
+                return commit(vad, config)
+            if chunk is boundary and getattr(vad, "_boubou_manual", False):
                 return submit(vad, config)
             if chunk is boundary:
                 return finish(vad, config)
@@ -2308,7 +2390,9 @@ def end_input_on_request():
 
     router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
     VADHandler.on_session_end, RealtimeService.dispatch_pipeline_event = end_session, pipeline_route
-    RealtimeService.unregister = forget
+    RealtimeService.unregister, RealtimeService.handle_audio_commit = forget, commit_audio
+    for notifier in (TranscriptionNotifier, AudioInputNotifier):
+        notifier.process_pipeline_event = end_commit(notifier.process_pipeline_event)
 
 
 # Seconds a reading may go without new audio before the runner gives up. The gateway cannot see

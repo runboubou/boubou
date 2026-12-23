@@ -17,6 +17,7 @@ import torch
 from openai.types.realtime import RealtimeConversationItemFunctionCall, RealtimeFunctionTool
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
+from speech_to_speech.LLM.audio_input_notifier import AudioInputNotifier
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
@@ -24,8 +25,10 @@ from speech_to_speech.pipeline.events import (
     SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.history import ResponseHistory
-from speech_to_speech.pipeline.messages import PIPELINE_END
+from speech_to_speech.pipeline.messages import PIPELINE_END, Transcription, VADAudio
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 from speech_to_speech.VAD.vad_handler import VADHandler
 
 BOUNDARY = {"type": "boubou.input_audio_boundary"}
@@ -40,6 +43,19 @@ class Detector:
 
     def reset_states(self):
         pass
+
+
+class Ears(BaseSTTHandler):
+    """Speech recognition with scripted results."""
+
+    def setup(self, results, turns):
+        self.results, self.speculative_turns = iter(results), turns
+
+    def process(self, audio):
+        result = next(self.results)
+        if isinstance(result, Exception):
+            raise result
+        yield Transcription(text=result, turn_id=audio.turn_id, turn_revision=audio.turn_revision)
 
 
 class Runner:
@@ -69,11 +85,31 @@ class Runner:
         """Run the VAD over everything sent and return its final turns and the events they produced."""
         self.unit.input_queue.put(PIPELINE_END)
         self.vad.run()
-        final = list(iter(self.vad.queue_out.get_nowait, PIPELINE_END))
+        self.recorded = list(iter(self.vad.queue_out.get_nowait, PIPELINE_END))
+        return [item for item in self.recorded if isinstance(item, VADAudio)], self.publish()
+
+    def transcribe(self, *results):
+        """Run speech recognition over what the last run() recorded and return the events it produced."""
+        recorded, heard = Queue(), Queue()
+        for item in (*self.recorded, PIPELINE_END):
+            recorded.put(item)
+        Ears(Event(), recorded, heard, setup_args=(results, self.turns)).run()
+        TranscriptionNotifier(Event(), heard, Queue(), setup_kwargs={"text_output_queue": self.speech}).run()
+        return self.publish()
+
+    def forward_audio(self):
+        """Hand over what the last run() recorded as a pipeline without speech recognition does."""
+        recorded = Queue()
+        for item in (*self.recorded, PIPELINE_END):
+            recorded.put(item)
+        AudioInputNotifier(Event(), recorded, Queue(), setup_args=(self.turns, self.speech)).run()
+        return self.publish()
+
+    def publish(self):
         wire = []
         while not self.speech.empty():
             wire.extend(self.service.dispatch_pipeline_event(self.session, self.speech.get_nowait()))
-        return final, wire
+        return wire
 
 
 async def check(soft_ended):
@@ -205,7 +241,92 @@ async def link_holds():
     assert not state.current_input_item_id and not state.pending_input_terminals
 
 
-async def manual_turns():
+async def reply_after_commit(voice, case):
+    """A reply requested before the transcript of a committed turn waits for it."""
+    runner = Runner()
+    runner.chat.add_item(make_user_message("Earlier."))
+    unit, wire, prompts = runner.unit, runner.transport, runner.service.text_prompt_queue
+    unit.session = SimpleNamespace(session_id=runner.session, transport=wire, released_at=None)
+    route = voice["_order_preparations"](websocket_router._dispatch_client_event)
+
+    async def send(kind, **fields):
+        await asyncio.wait_for(route(unit, runner.session, {"type": kind, **fields}, wire), 1)
+
+    async def say(value):
+        pcm = np.full(4 * 512, value, dtype="<i2")
+        await send("input_audio_buffer.append", audio=base64.b64encode(pcm).decode())
+
+    def sent():
+        events = [event for call in wire.send_events.await_args_list for event in call.args[0]]
+        wire.send_events.reset_mock()
+        return [event.type for event in events]
+
+    async def settle():
+        tasks = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.wait_for(asyncio.gather(*tasks), 3)
+
+    await send("session.update", session={"type": "realtime", "audio": {"input": {"turn_detection": None}}})
+    await say(1000)
+    await send("input_audio_buffer.commit")
+    assert sent() == ["session.updated"]
+    if case != "commit":
+        (turn,), published = runner.run()
+        assert "input_audio_buffer.committed" in [event.type for event in published], published
+    if case == "outside":  # This reply does not need the words.
+        await send("response.create", response={"conversation": "none", "input": []})
+        assert sent() == ["response.created"] and prompts.qsize() == 1
+        return
+    await send("response.create")
+    await asyncio.sleep(0.05)
+    assert sent() == [] and prompts.empty(), case
+    if case in ("cancel", "disconnect"):
+        for _ in range(6):  # The next turn's audio must not keep the runner from reading what follows.
+            await say(-1000)
+        if case == "disconnect":
+            unit.session.released_at = 1
+        else:
+            await send("response.cancel")
+        await settle()  # Before the transcript.
+        runner.transcribe("Withdrawn.")
+        assert sent() == [] and prompts.empty() and not runner.service._state(runner.session).in_response
+        if case == "disconnect":
+            return
+        await send("input_audio_buffer.commit")
+        (turn,), _ = runner.run()
+        assert (turn.audio < 0).sum() == 6 * 4 * 512
+        await send("response.create")
+    elif case == "order":
+        await send("response.create", event_id="second")
+        await send("input_audio_buffer.clear")
+        await say(-1000)
+        await send("input_audio_buffer.commit")
+        assert sent() == []
+    elif case == "commit":
+        (turn,), _ = runner.run()
+    if case == "audio":
+        assert runner.forward_audio() == []
+        await settle()
+        request = prompts.get_nowait()
+        assert sent() == ["response.created"] and prompts.empty() and request.turn_id == turn.turn_id
+        assert [item.content[0].type for item in runner.chat.copy().buffer] == ["input_text", "input_audio"]
+        return
+    result = {"empty": "", "failed": RuntimeError("Recognition failed.")}.get(case, "New words.")
+    heard = runner.transcribe(result)[-1]
+    assert heard.type == "conversation.item.input_audio_transcription." + (
+        "failed" if case == "failed" else "completed"), heard
+    await settle()
+    assert sent() == ["response.created"] + ["error", "input_audio_buffer.cleared"] * (case == "order"), case
+    request = prompts.get_nowait()
+    assert prompts.empty() and (request.turn_id, request.turn_revision) == (
+        (None, None) if case in ("empty", "failed") else (turn.turn_id, turn.turn_revision)), request
+    # The worker drops a reply whose turn is not the latest one.
+    assert runner.turns.is_latest(request.turn_id, request.turn_revision)
+    words = [item.content[0].text for item in runner.chat.copy().buffer]
+    assert words == ["Earlier."] + ["Withdrawn."] * (case == "cancel") + ["New words."] * (
+        case not in ("empty", "failed")), words
+
+
+async def manual_turns(voice):
     """With turn detection off, only the client ends a turn and asks for its reply."""
     manual = {"type": "realtime", "audio": {"input": {"turn_detection": None}}}
     manual = {"type": "session.update", "session": manual}
@@ -225,8 +346,12 @@ async def manual_turns():
     assert [event.type for event in sent] == [
         "session.updated", "error", "error", "input_audio_buffer.cleared", "input_audio_buffer.cleared"], sent
     for error, event_id in zip(sent[1:3], ["empty", "short"]):
-        assert "input_audio_buffer_commit_empty" in (error.error.type, error.error.code), error
+        assert (error.error.type, error.error.code) == ("input_audio_buffer_commit_empty",) * 2, error
         assert error.error.event_id == event_id, error
+    automatic = Runner()  # The server's VAD is on by default.
+    await automatic.dispatch({"type": "input_audio_buffer.commit"})
+    error, = automatic.transport.send_events.await_args.args[0]
+    assert (error.error.type, error.error.code) == ("input_audio_buffer_commit_empty",) * 2, error
     (turn,), wire = runner.run()
     np.testing.assert_array_equal(
         turn.audio[turn.audio != 0], np.repeat([1000 / 32768, -1000 / 32768], [4 * 512, 4 * 512 + 37])
@@ -254,6 +379,8 @@ async def manual_turns():
     await runner.dispatch(BOUNDARY)
     (turn,), _ = runner.run()
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
+    for case in ("commit", "committed", "empty", "failed", "cancel", "disconnect", "order", "outside", "audio"):
+        await reply_after_commit(voice, case)
 
 
 async def mode_updates_only_on_change():
@@ -2518,7 +2645,7 @@ if __name__ == "__main__":
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
-    asyncio.run(manual_turns())
+    asyncio.run(manual_turns(voice))
     asyncio.run(mode_updates_only_on_change())
     asyncio.run(manual_filter_and_unregistered_session())
     asyncio.run(queued_manual_to_auto())
