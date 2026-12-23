@@ -1009,6 +1009,10 @@ class SpeechPieces(unittest.TestCase):
                 ("1. Yes. 2.", "1. Yes."), ("It ends at 5 p.m.", "It ends at 5 p.m."), ("你好。请开", "你好。"),
                 ('He said "Go home." Then', 'He said "Go home."'),
                 ("It is **red. It is** blue. An", "It is **red. It is** blue."),
+                # The next word could still change what these periods mean.
+                ("Okay. It costs $3.", "Okay."), ("It costs $3. ", "It costs $3."), ("It costs $3. Go", "It costs $3."),
+                ("It costs $3!", "It costs $3!"), ("Go to Room No.", ""), ("Is it open? No.", "Is it open? No."),
+                ("It opens on Jan. ", ""), ("It ends at 5 p.", ""), ("Try plan B.", "Try plan B."),
                 ("It is open. **Go in. The", "It is open. **Go in."), ("Here it is.\n" + FENCE[:-3], "Here it is.")):
             with self.subTest(text=text[:40]):
                 self.assertEqual(actions.whole_sentences(text), whole)

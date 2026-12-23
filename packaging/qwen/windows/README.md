@@ -704,9 +704,10 @@ of 256 tokens.
 T1 speaks a whole reply, split into sentences like on macOS and Linux. Each
 one is spoken as soon as it is complete. Captions and history match the spoken
 text. A reply that reaches its token limit speaks the whole sentences so far,
-leaves out the unfinished one and ends as `incomplete`. For short replies, ask
-for them in the instructions. The default of 128 tokens can be longer than two
-sentences.
+leaves out the unfinished one and ends as `incomplete`. It also leaves out a
+last sentence like “It costs $3.”, because the number could go on. For short
+replies, ask for them in the instructions. The default of 128 tokens can be
+longer than two sentences.
 
 The handler checks the full response, counts all tokens and keeps tool
 arguments intact. `boubou.link.speak` reads the supplied line verbatim.

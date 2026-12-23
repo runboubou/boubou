@@ -1374,10 +1374,23 @@ def speech_pieces(text, complete=False):
     return [*pieces, text.rstrip()] if text else pieces
 
 
+def _may_go_on(sentence, spaced):
+    """Whether the last period of a cut-off text can belong to a number or an abbreviation, as in "$3." or "No."."""
+    if not sentence.endswith("."):
+        return False
+    before = sentence[:-1]
+    no = _NO.search(before)
+    return bool(not spaced and re.search(r"\d\Z", before) or re.search(r"(?<![\w.'’])[a-z]\Z", before)
+                or _MONTH.search(before) or no and re.search(r"[^\W\d_]", before[:no.start()]))
+
+
 def whole_sentences(text):
     """The start of a text that was cut off, up to its last sentence end."""
     end = 0
     # Only the start of another sentence shows that the last mark ends one.
     while length := _first_piece(text[end:] + " Then go on", True, words=1):
+        rest = text[end + length:]
+        if not rest.strip() and _may_go_on(text[end:end + length], bool(rest)):
+            break
         end += length
     return text[:end].strip()

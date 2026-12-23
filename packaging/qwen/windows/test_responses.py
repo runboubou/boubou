@@ -502,6 +502,8 @@ class ResponsesTest(unittest.TestCase):
                 ("Things to buy:\n- Milk and eggs.\n- Bread and butter", ["Things to buy:\nMilk and eggs.",
                                                                        "Bread and butter"]),
                 ("Yes.\n#2 is free.", ["Yes.\n#2 is free."]),
+                ("The gate is open. It costs $3.", ["The gate is open.", "It costs $3."]),
+                ("Type `2 ** 3` in here.", ["Type 2 ** 3 in here."]),
                 ("Okay. " + "é" * 160 + " is long.", ["Okay. " + "é" * 160 + " is long."]),
                 (english + " Then we slept well.", [english, "Then we slept well."]),
                 (chinese + "然后回家。", [chinese, "然后回家。"]),
@@ -689,6 +691,8 @@ class ResponsesTest(unittest.TestCase):
                 ("One is here. Two is here.", ["One is here."], ["Two is here."]),
                 ("One is here. Yes. No! Two is not", ["One is here."], ["Yes. No!"]),
                 ("One is here. Ask Dr.", ["One is here."], []),
+                ("One is here. It costs $3.", ["One is here."], []),
+                ("One is here. **Yes. No! Two", ["One is here."], ["Yes. No!"]),
                 ("雪。雪。雪", [], ["雪。雪。"]),
                 ("雪" * 300, [], []),
             ):
@@ -730,7 +734,7 @@ class ResponsesTest(unittest.TestCase):
             self.http.mode = (deltas("One is here. Two is here. Three is here. Four is") + ITEM,
                               deltas(" here. Five is here.") + COMPLETE)
             reply = model.process(turn(output_modalities=["audio"], tools=[TOOL]))
-            self.assertEqual((next(reply).text, next(reply).text), ("One is here.", "Two is here."))
+            self.assertEqual([next(reply).text for _ in range(3)], ["One is here.", "Two is here.", "Three is here."])
             scope.cancel()
             self.http.resume.set()
             end, = reply

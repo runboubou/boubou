@@ -100,7 +100,12 @@ def _spoken_events(events):
     omitted = set()
 
     def clean(text):
-        return remove_markdown(text).strip()
+        cleaned = remove_markdown(text).strip()
+        if "**" in cleaned:  # The reply can be cut off before its bold text closes.
+            closed = remove_markdown(text.rstrip() + "**").strip()
+            if not closed.endswith("**"):
+                return closed
+        return cleaned
 
     def speak(pieces):
         for text in filter(None, map(clean, pieces)):
