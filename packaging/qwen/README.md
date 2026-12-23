@@ -253,7 +253,8 @@ Choose a Whisper entry explicitly for Chinese or Chinese/English conversations:
 | ChatTTS | `chattts:en` | `chattts:whisper` |
 | Kokoro | `kokoro:82m` | `kokoro:82m-whisper` |
 
-Whisper entries detect the input language and reply in that language. Qwen3-TTS
+Whisper entries detect the input language and reply in that language. The Kokoro
+entry replies in English when Kokoro does not speak that language. Qwen3-TTS
 uses automatic synthesis language and the `Vivian` voice in these entries;
 its default entries keep English with `Aiden`. `--language` names one of
 Qwen3-TTS's ten languages for any speaker: `--voice ryan --language de` starts

@@ -145,6 +145,10 @@ TTS = {
 }
 
 
+# Kokoro's language codes. A voice's name starts with the code of its language.
+KOKORO_LANGUAGES = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": "it", "j": "ja", "p": "pt", "z": "zh"}
+
+
 def multilingual_profile(model_id):
     return model_id.endswith("-whisper") or model_id == "chattts:whisper"
 
@@ -166,6 +170,10 @@ def reply_rule(model_id, options, extra=()):
     flag = {"qwen3": "--qwen3-tts-language", "supertonic": "--supertonic-tts-lang",
             "pocket": "--pocket-tts-language", "omnivoice": "--omnivoice-language",
             "facebookMMS": "--tts-language", "kokoro": "--kokoro-lang-code"}.get(tts)
+    if tts == "kokoro":
+        # No voice reads any other language.
+        follow = ("Reply in the language of the user's latest message if it is English, Spanish, French, Italian, "
+                  "Portuguese, Hindi, Japanese or Chinese. Otherwise reply in English.")
     if flag and (selected := option(extra, flag)):
         selected = selected.lower()
         if selected in ("auto", "na"):
@@ -173,8 +181,7 @@ def reply_rule(model_id, options, extra=()):
         if tts == "kokoro":
             if multilingual_profile(model_id):
                 return follow
-            selected = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi",
-                        "i": "it", "j": "ja", "p": "pt", "z": "zh"}.get(selected, selected)
+            selected = KOKORO_LANGUAGES.get(selected, selected)
         if tts == "pocket":
             selected = selected.split("_")[0]
         from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
@@ -768,6 +775,32 @@ SENTENCE_PAUSE_MS = 290
 LINE_CHARACTERS = 4096
 
 
+HAN = "\u3005-\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+KANA = "\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f"
+
+
+def kokoro_language(voice, text, language):
+    """Choose the language for one sentence of Kokoro from its script, or keep the recognized `language`.
+
+    A typed message has none. The voice then keeps the language it spoke last.
+    """
+    code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
+    han, kana, hindi, words = (len(re.findall(script, text)) for script in (
+        f"[{HAN}]", f"[{KANA}]", "[\u0900-\u097f]", "[A-Za-z\u00c0-\u024f]+"))
+    # One foreign word does not change the voice.
+    if (wide := han + kana) > words or wide and code in "jz":
+        # A Japanese sentence without kana is short.
+        return "ja" if kana or code == "j" and han <= 10 else "zh"
+    if hindi > words:
+        return "hi"
+    if words and code in "hjz":
+        # A typed message can be in the language of the startup voice.
+        start = KOKORO_LANGUAGES.get(voice._initial_lang_code, "en")
+        return "en" if language or start in ("hi", "ja", "zh") else start
+    # Whisper also hears Korean. Upstream would keep the last voice, but the reply rule asks for English.
+    return "en" if language == "ko" else language
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import logging
@@ -781,6 +814,7 @@ def order_replies(unit, link_line=None):
     from speech_to_speech.pipeline.messages import (
         AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TTSInput,
     )
+    from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
     from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
@@ -795,10 +829,7 @@ def order_replies(unit, link_line=None):
     # Clear while an MLX voice has a sentence but no sound yet.
     voice_started = threading.Event()
     voice_started.set()
-    kokoro = False
-    if getattr(voice, "backend", None) == "mlx":
-        from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
-        kokoro = isinstance(voice, KokoroTTSHandler)
+    kokoro = isinstance(voice, KokoroTTSHandler) and voice.backend == "mlx"
     # The reply of the last sentence that made a sound.
     heard = None
     # The reply that reads the last exact line.
@@ -1413,6 +1444,16 @@ def order_replies(unit, link_line=None):
             voice_started.set()
             voice.cancel_scope = scope
 
+    if kokoro:
+        read_sentence = voice._process_mlx
+
+        def read_in_language(text, language=None, *, tts_input, **options):
+            # An HTTP reading has no session whose end restores the startup voice.
+            if not (tts_input.response_key or "").startswith("speech-"):
+                language = kokoro_language(voice, text, language)
+            return read_sentence(text, language, tts_input=tts_input, **options)
+
+        voice._process_mlx = read_in_language
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)
     if mlx:

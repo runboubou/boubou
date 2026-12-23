@@ -1834,7 +1834,11 @@ with TemporaryDirectory() as folder:
             assert "--init_chat_prompt" not in argv, argv
             if model == whisper:
                 assert argv[argv.index("--language") + 1] == "auto", argv
-                assert runner["reply_rule"](model, argv) == "Reply in the language of the user's latest message."
+                rule = runner["reply_rule"](model, argv)
+                if default == "kokoro:82m":
+                    assert rule.startswith("Reply in the language of the user's latest message if it is English, "), rule
+                else:
+                    assert rule == "Reply in the language of the user's latest message.", rule
                 os.environ["BOUBOU_REPLY_LANGUAGE"] = "German"
                 assert runner["reply_rule"](model, argv) == "Always reply in German."
                 del os.environ["BOUBOU_REPLY_LANGUAGE"]
