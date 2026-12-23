@@ -80,7 +80,7 @@ class Runner:
         with patch.object(torch.hub, "load", return_value=(detector(), None)):
             self.vad = VADHandler(Event(), self.unit.input_queue, Queue(), setup_kwargs=dict(
                 should_listen=listen, speculative_turns=self.turns, text_output_queue=self.speech,
-                smart_turn=False, **{"short_segment_merge_ms": 7000, **options}))
+                vad="silero", smart_turn=False, **{"short_segment_merge_ms": 7000, **options}))
 
     async def dispatch(self, event):
         await websocket_router._dispatch_client_event(self.unit, self.session, event, self.transport)

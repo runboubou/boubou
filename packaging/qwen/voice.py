@@ -2151,7 +2151,7 @@ def apply_turn_detection():
         vad._boubou_padding = samples
         vad.iterator.speech_pad_samples = max(samples, vad._boubou_startup_padding)
 
-    def set_up(vad, *args, **kwargs):
+    def set_up(vad, /, *args, **kwargs):  # `vad` is also one of the options.
         setup(vad, *args, **kwargs)
         vad._boubou_startup_padding = vad.iterator.speech_pad_samples
         set_padding(vad, vad._boubou_startup_padding)
