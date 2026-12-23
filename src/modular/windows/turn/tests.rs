@@ -822,6 +822,7 @@ fn speech_heard_during_a_reply_does_not_mute_it() {
             heard("Stop."),
             transcript("a", ", two."),
             audio("a", &[4; 10]),
+            done("a", "completed"),
         ],
         now,
     );
@@ -832,6 +833,7 @@ fn speech_heard_during_a_reply_does_not_mute_it() {
             text("One"),
             Some(Output::Heard("Stop.".into())),
             text(", two."),
+            None,
             None
         ]
     );
@@ -1066,7 +1068,7 @@ fn the_speaker_of_the_app_reports_every_reply_that_played_however_it_ended() {
     let lines = crate::trace::traced(|| {
         for status in ["completed", "incomplete", "cancelled"] {
             step(&mut talk, &mut sink, created("a"));
-            step(&mut talk, &mut sink, audio("a", &[1; 2_400]));
+            step(&mut talk, &mut sink, audio("a", &[1; 2_880]));
             play(&mut sink, 50);
             step(&mut talk, &mut sink, audio("a", &[1; 2_400]));
             step(&mut talk, &mut sink, done("a", status));
@@ -1117,4 +1119,43 @@ fn an_end_marker_is_no_unplayed_audio() {
     queue.finish();
     assert!(queue.idle(&sink).unwrap());
     assert!(!queue.clear(&mut sink).unwrap());
+}
+
+#[test]
+fn a_reply_waits_for_a_reserve_its_end_or_half_a_second_without_speech() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut talk = Conversation::new(start);
+    let mut sink = FakeSink::default();
+    run(&mut talk, &mut sink, &[created("a")], start);
+    let speech = |talk: &mut Conversation, sink: &mut FakeSink, count, ms| {
+        run(talk, sink, &[audio("a", &vec![1; count])], at(ms));
+        sink.pending
+    };
+    assert_eq!(speech(&mut talk, &mut sink, 2_879, 0), 0);
+    assert!(!talk.idle(&sink).unwrap(), "held speech is not idle");
+    assert_eq!(speech(&mut talk, &mut sink, 1, 10), 2_880);
+    // It goes on without a reserve until the speaker runs dry.
+    sink.pending = 1;
+    assert_eq!(speech(&mut talk, &mut sink, 10, 20), 11);
+    sink.pending = 0;
+    assert_eq!(speech(&mut talk, &mut sink, 100, 30), 0);
+    assert_eq!(speech(&mut talk, &mut sink, 100, 500), 0);
+    talk.step(None, &mut sink, at(999)).unwrap();
+    assert_eq!(sink.pending, 0);
+    talk.step(None, &mut sink, at(1_000)).unwrap();
+    assert_eq!(sink.pending, 200);
+    // A key press drops held speech.
+    sink.pending = 0;
+    assert_eq!(speech(&mut talk, &mut sink, 100, 1_100), 0);
+    assert!(talk.press(&mut Script::default(), &mut sink).unwrap());
+    talk.release();
+    run(&mut talk, &mut sink, &[done("a", "cancelled")], at(1_110));
+    assert!(talk.idle(&sink).unwrap());
+    // A short reply is held only until its end, however long the last one waited.
+    let events = [created("b"), audio("b", &[2; 100])];
+    run(&mut talk, &mut sink, &events, at(1_700));
+    assert_eq!(sink.pending, 0);
+    run(&mut talk, &mut sink, &[done("b", "completed")], at(1_700));
+    assert_eq!(sink.pending, 100);
 }

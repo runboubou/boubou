@@ -1,10 +1,58 @@
 //! Counts the silence inside a reply while it plays. Every player has a `Meter`. The session
 //! loop takes what it found and prints it with `BOUBOU_TRACE=1`, as numbers only.
+//! `Hold` prevents short gaps.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// Samples per millisecond at 24 kHz.
 const MS: usize = 24;
+
+/// The speech that must be there before a reply starts, and again after a gap.
+const RESERVE: usize = 120 * MS;
+/// Speech waits this long for more, so that a lost end can never silence it.
+const PATIENCE: Duration = Duration::from_millis(500);
+
+/// Reply speech that its player has no room for yet. `None` is the end of a reply.
+pub(crate) type Chunks = VecDeque<Option<Vec<i16>>>;
+
+/// Holds speech back until a short stall behind it cannot be heard. Every reply needs a new one.
+#[derive(Default)]
+pub(crate) struct Hold {
+    /// The reply plays until the player runs dry.
+    released: bool,
+    /// How much of it waits, and since when.
+    waiting: Option<(usize, Instant)>,
+}
+
+impl Hold {
+    /// Whether the speech at the front of `chunks` still has to wait. The player already has the
+    /// first `offset` samples of it, and `scheduled` samples left to play.
+    pub(crate) fn keeps(
+        &mut self,
+        chunks: &Chunks,
+        offset: usize,
+        scheduled: usize,
+        now: Instant,
+    ) -> bool {
+        if self.released && scheduled > 0 {
+            return false;
+        }
+        let reply = chunks.iter().map_while(Option::as_ref);
+        let waiting = reply.map(Vec::len).sum::<usize>() - offset;
+        let since = match self.waiting {
+            Some((before, since)) if before == waiting => since,
+            _ => now,
+        };
+        self.released = chunks.iter().any(Option::is_none)
+            || scheduled + waiting >= RESERVE
+            || now.saturating_duration_since(since) >= PATIENCE;
+        self.waiting = (!self.released).then_some((waiting, since));
+        !self.released
+    }
+}
 
 /// What a player found since it was last asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

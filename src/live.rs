@@ -5,7 +5,7 @@
 use crate::{
     Conversation, Output, Terminal,
     audio::{Audio, CaptureFrame, CapturedAudio, Device, Route},
-    gaps,
+    gaps::{self, Chunks, Hold},
     link::Game,
     modular::{Server, Session},
     next_event, progress,
@@ -16,7 +16,6 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use std::{
-    collections::VecDeque,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -210,7 +209,8 @@ const PLAYBACK_CHUNK: usize = 2_400;
 
 pub(crate) struct Speaker {
     /// Speech that the device has no room for yet. `None` is the end of a reply.
-    chunks: VecDeque<Option<Vec<i16>>>,
+    chunks: Chunks,
+    hold: Hold,
     offset: usize,
     scheduled: usize,
     last_progress: Instant,
@@ -219,7 +219,8 @@ pub(crate) struct Speaker {
 impl Speaker {
     pub(crate) fn new() -> Self {
         Self {
-            chunks: VecDeque::new(),
+            chunks: Chunks::new(),
+            hold: Hold::default(),
             offset: 0,
             scheduled: 0,
             last_progress: Instant::now(),
@@ -242,6 +243,7 @@ impl Speaker {
     /// Drops what the device has no room for yet.
     pub(crate) fn forget(&mut self) {
         self.chunks.clear();
+        self.hold = Hold::default();
         self.offset = 0;
     }
 
@@ -273,9 +275,12 @@ impl Speaker {
             let Some(chunk) = chunk else {
                 audio.finish()?;
                 self.chunks.pop_front();
+                self.hold = Hold::default();
                 continue;
             };
-            if self.scheduled >= PLAYBACK_AHEAD {
+            if self.scheduled >= PLAYBACK_AHEAD
+                || (self.hold).keeps(&self.chunks, self.offset, self.scheduled, now)
+            {
                 break;
             }
             let room = (PLAYBACK_AHEAD - self.scheduled).min(PLAYBACK_CHUNK);

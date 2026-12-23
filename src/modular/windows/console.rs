@@ -151,7 +151,7 @@ fn take_turns<R: Holds, S: Sink>(
                     closed = false;
                 }
                 sink.check().map_err(playback)?;
-                if queue.refill(sink)? || queue.idle(sink)? {
+                if queue.refill(sink, at)? || queue.idle(sink)? {
                     stuck = None;
                 }
                 ensure!(

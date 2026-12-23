@@ -479,7 +479,7 @@ impl Conversation {
             output = self.apply(event, sink, now)?;
         }
         self.takes.expire(now);
-        if self.queue.refill(sink)? {
+        if self.queue.refill(sink, now)? {
             self.last_progress = now;
         }
         // An idle session may wait for the player as long as it likes.
