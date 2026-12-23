@@ -1,5 +1,5 @@
 //! Which program the host approved for which app in the shared folder: with an option at the start,
-//! or in the menu at any time. Nothing that an app writes gets here.
+//! or in the menu at any time. Nothing that an app writes in that folder gets here.
 
 use crate::shared::link::app::is_app_id;
 use std::collections::BTreeMap;
@@ -153,18 +153,20 @@ pub(crate) fn from_options(options: &[OsString], windows: &Path) -> Option<Appro
     Some(approved)
 }
 
-/// Keeps the stored approvals that still follow the rules. Each path was a real one, so one that
-/// now leads somewhere else is another program.
+/// Keeps the stored approvals that still follow the rules. Each path was a real one, with or without
+/// the `\\?\` that Windows puts before it, so one that now leads somewhere else is another program.
 pub(crate) fn from_stored(
     stored: impl IntoIterator<Item = (String, PathBuf)>,
     windows: &Path,
 ) -> Approved {
-    let valid = |(app_id, program): &(String, PathBuf)| {
-        is_app_id(app_id)
-            && approvable(program, windows)
-                .is_ok_and(|real| real.as_os_str().eq_ignore_ascii_case(program))
+    let valid = |(app_id, program): (String, PathBuf)| {
+        let real = approvable(&program, windows).ok()?;
+        let plain = real.to_str().and_then(|real| real.strip_prefix(r"\\?\"));
+        let same = real.as_os_str().eq_ignore_ascii_case(&program)
+            || plain.is_some_and(|plain| program.as_os_str().eq_ignore_ascii_case(plain));
+        (is_app_id(&app_id) && same).then_some((app_id, real))
     };
-    stored.into_iter().filter(valid).collect()
+    stored.into_iter().filter_map(valid).collect()
 }
 
 /// The real path of a program that may be approved for an app.

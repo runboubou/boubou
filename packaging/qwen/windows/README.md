@@ -296,8 +296,8 @@ such as **Voice in com.example.reader…**. Choose it, then choose the program t
 the app runs in. BouBou suggests none. Bring that program to the front, and
 the app can use voice in the same conversation. The choice belongs to that app
 ID and that path. BouBou remembers it for your Windows user, under
-`HKCU\Software\BouBou\VoicePrograms`. If you move the program, clear the switch
-and choose it again.
+`HKCU\Software\BouBou\VoicePrograms`. If you move the program, choose it
+again, after clearing the switch if it is still on.
 
 Clear the switch to take voice back. BouBou drops what you were saying and closes
 the microphone, and only then shows the switch as off. The switch itself opens no

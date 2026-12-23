@@ -1,5 +1,5 @@
 //! The programs that the person approved for voice, kept for this user, and the dialog that asks
-//! for one. Only a choice in that dialog adds to them.
+//! for one. BouBou adds to them only after a choice in that dialog.
 
 use super::startup::{Keys, delete, texts, wide, write_text};
 use crate::windows::console::{self, Approvals};

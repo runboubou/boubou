@@ -206,8 +206,16 @@ fn a_stored_approval_counts_only_for_the_program_it_was_made_for() {
         std::os::unix::fs::symlink(&reader, real.join("Link.exe")).unwrap();
         stored.push(("link".into(), real.join("Link.exe")));
     }
-    let only = Approved::from([stored[0].clone()]);
-    assert_eq!(from_stored(stored.clone(), &windows), only);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut kept = Approved::from([stored[0].clone()]);
+    #[cfg(windows)]
+    {
+        // As a person writes it.
+        let plain = reader.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        stored.push(("plain".into(), plain.into()));
+        kept.insert("plain".into(), reader.clone());
+    }
+    assert_eq!(from_stored(stored.clone(), &windows), kept);
     // Without the Windows folder, no program is known to be outside it.
     stored.truncate(1);
     assert_eq!(from_stored(stored, &real.join("absent")), Approved::new());
