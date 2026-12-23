@@ -310,17 +310,18 @@ def _serve_transcription(cache, *paths):
         whisper.mkdir()
         for source in sources:
             (whisper / source.name).symlink_to(source)
-        from mlx_audio.stt.generate import load_model
-        import uvicorn
-
-        model = load_model(str(whisper))
 
         def recognize(samples, left):
             # One call takes the whole recording, so it cannot stop once the client has left.
             heard = model.generate(samples, verbose=False)
             return heard.text, getattr(heard, "language", None)
 
-        app = voice._private_transcription_app(key, recognize)
+        with voice.exit_on_term(work):
+            from mlx_audio.stt.generate import load_model
+            import uvicorn
+
+            model = load_model(str(whisper))
+            app = voice._private_transcription_app(key, recognize)
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
@@ -341,11 +342,12 @@ def _serve_speech(cache, weights, alba, tokenizer):
     listener, key = voice.private_channel()
     with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-speech-") as work:
         os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
-        pocket = voice.local_module("pocket_speech")
-        model, state = pocket.load(cache, (weights, alba, tokenizer))
-        import uvicorn
+        with voice.exit_on_term(work):
+            pocket = voice.local_module("pocket_speech")
+            model, state = pocket.load(cache, (weights, alba, tokenizer))
+            import uvicorn
 
-        app = pocket.private_app(key, model, state, voice)
+            app = pocket.private_app(key, model, state, voice)
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 

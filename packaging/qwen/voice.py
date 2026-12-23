@@ -1841,13 +1841,16 @@ def private_channel():
 
 
 @contextmanager
-def exit_on_term():
-    """End the process at once on SIGTERM.
+def exit_on_term(work=None):
+    """End the process at once on SIGTERM, after removing its temporary folder `work`.
 
     An import can swallow a SystemExit from a signal handler and go on, as NumPy's does."""
+    import shutil
     import signal
 
     def stop(number, frame):
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
         os._exit(128 + number)
 
     previous = signal.signal(signal.SIGTERM, stop)

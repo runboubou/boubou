@@ -202,7 +202,8 @@ class PocketExecutable(unittest.TestCase):
             os.fstat(socket_fd)
 
     def test_channel_failure_prevents_loading_and_load_failure_cleans_up(self):
-        voice = SimpleNamespace(private_channel=Mock(side_effect=RuntimeError("channel")))
+        voice = SimpleNamespace(private_channel=Mock(side_effect=RuntimeError("channel")),
+                                exit_on_term=mac.voice.exit_on_term)
         with patch.object(pocket, "_local_voice", return_value=voice), patch.object(pocket, "load") as load:
             with self.assertRaisesRegex(RuntimeError, "channel"):
                 pocket.main(["serve-speech", "cache", "one", "two", "three"])
@@ -224,7 +225,8 @@ class PocketExecutable(unittest.TestCase):
 
     def test_sigterm_cleans_up(self):
         listener, temp_dirs = Listener(), []
-        voice = SimpleNamespace(private_channel=Mock(return_value=(listener, b"key")))
+        voice = SimpleNamespace(private_channel=Mock(return_value=(listener, b"key")),
+                                exit_on_term=mac.voice.exit_on_term)
         def load(*args):
             temp_dirs.append(Path(os.environ["XDG_CACHE_HOME"]).parent)
             return object(), object()

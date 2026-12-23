@@ -463,6 +463,20 @@ class EarlyStop(unittest.TestCase):
     def test_parakeet(self):
         self.check("nano_parakeet", "cuda.py", "serve-transcription", [PrivateTranscription.path])
 
+    def test_whisper_on_a_mac(self):
+        self.check("mlx_audio", "mac.py", "serve-transcription", [
+            f"hub/{repo}/snapshots/{'a' * 40}/{count}-{index}"
+            for repo, count in (("models--mlx-community--whisper-large-v3-turbo", 2),
+                                ("models--openai--whisper-large-v3", 8))
+            for index in range(count)])
+
+    def test_pocket(self):
+        pocket = cuda.voice.local_module("pocket_speech")
+        paths = [pocket.relative_path(uri).as_posix() for uri in (pocket.WEIGHTS, pocket.ALBA, pocket.TOKENIZER)]
+        for script in ("pocket_speech.py", "mac.py"):
+            with self.subTest(script=script):
+                self.check("pocket_tts", script, "serve-speech", paths)
+
     def test_the_previous_handler_returns(self):
         previous = signal.getsignal(signal.SIGTERM)
         with cuda.voice.exit_on_term():
