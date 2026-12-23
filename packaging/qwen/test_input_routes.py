@@ -1267,7 +1267,7 @@ def check_mlx_speech(voice, handler):
 
 
 def check_kokoro_pause(voice):
-    """Kokoro on MLX trims each sentence, so two sentences of one reply get a pause. PyTorch keeps the silence."""
+    """Kokoro on MLX trims each sentence, so two sentences of one reply get a pause. PyTorch keeps enough silence."""
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
     from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
 
@@ -1282,7 +1282,7 @@ def check_kokoro_pause(voice):
     def sound(text):
         return np.full(0 if text == "Silent." else 2400, 0.5, dtype=np.float32)
 
-    for backend, pause in (("mlx", 3840), ("kokoro", 0)):
+    for backend, pause in (("mlx", 6960), ("kokoro", 0)):
         scope, prompts, spoken = CancelScope(), Queue(), Queue()
         speaker = Kokoro(Event(), spoken, Queue(), setup_kwargs=dict(backend=backend))
         model = SimpleNamespace(queue_in=prompts, queue_out=Queue(), stop_event=Event(), process=None, _generate=None)

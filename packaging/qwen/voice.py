@@ -762,7 +762,8 @@ def name_active_reply(service):
     service.handle_response_create = handle
 
 
-SENTENCE_PAUSE_MS = 160
+# MLX leaves 5 ms on each side of a sentence, so two are 300 ms apart.
+SENTENCE_PAUSE_MS = 290
 # The longest exact line that a Link host can send.
 LINE_CHARACTERS = 4096
 
