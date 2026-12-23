@@ -628,7 +628,7 @@ def parse(text, tools, choice):
     return item
 
 
-# Default room for a Realtime reply and the local constrained decoder's output budget.
+# Default room for a Realtime reply and the default limit of a required, named or selected function.
 REPLY_TOKENS = 256
 
 
@@ -657,7 +657,16 @@ def context_budget(config, default):
 
 
 def limit(config, response):
-    return min(requested_tokens(config, response) or REPLY_TOKENS, REPLY_TOKENS)
+    """The tokens to keep free for a reply."""
+    return requested_tokens(config, response) or REPLY_TOKENS
+
+
+def call_limit(config, response, room=None):
+    """The token limit of a required, named or selected function. "inf" takes the room that a counted
+    prompt leaves, or has no limit (None)."""
+    if _requested_limit(config, response) == "inf":
+        return None if room is None else max(REPLY_TOKENS, room)
+    return limit(config, response)
 
 
 def _mark_cut(events, cap, context_tokens=None):
@@ -785,12 +794,14 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall, Usage,
     )
 
-    cap = limit(turn.runtime_config, turn.response)
+    # The Link check has already resolved "inf".
+    cap = options.get("max_output_tokens") or call_limit(turn.runtime_config, turn.response)
 
     def private_request(items, _options):
         return model.client.responses.create(
             **(prepared_body if prepared_body is not None else _private_request(model, items, tools, choice)),
-            stream=True, max_output_tokens=cap, temperature=0, timeout=model.request_timeout,
+            **({} if cap is None else {"max_output_tokens": cap}),
+            stream=True, temperature=0, timeout=model.request_timeout,
         )
 
     def native_request(_items, request_options):
@@ -803,13 +814,17 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         )
 
     def private_events(stream):
+        server = model if hasattr(model, "link_context") else model.client
         terminal = None
         for event in _checked_stream(stream, cap):
             if cancelled():
                 return
             if event.type == "response.completed":
                 terminal = event.response
-        if terminal is None or not terminal.usage or terminal.usage.output_tokens >= cap:
+        if terminal is None or not terminal.usage:
+            raise ValueError("Incomplete tool decision")
+        room = server.context_tokens() - terminal.usage.input_tokens
+        if terminal.usage.output_tokens >= (room if cap is None else min(cap, room)):
             raise ValueError("Incomplete tool decision")
         if len(terminal.output) != 1 or terminal.output[0].type != "message":
             raise ValueError("Unexpected decision output")
@@ -890,7 +905,7 @@ def preview(model, chat, config, response, isolated, selected=None):
         request.update(input=items, **model._build_optional_kwargs([], "none"))
     else:
         request.update(input=items, **model._build_optional_kwargs(list(fields.get("tools", session.tools)), choice))
-    return request, requested_tokens(config, response) or REPLY_TOKENS
+    return request, limit(config, response)
 
 
 def mlx_keys(tokenizer, tools, choice):
@@ -1172,7 +1187,7 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
 
     prompt = mlx_prompt(model, chat.to_transformers_chat(), tools, choice)
     ctx.input_tokens = len(model.tokenizer.encode(prompt))
-    cap = limit(config, response)
+    cap = model.gen_kwargs["max_new_tokens"]
     if check_context is not None:
         check_context(config, ctx.input_tokens, cap)
     pieces, finished = [], False

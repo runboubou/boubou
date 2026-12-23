@@ -698,7 +698,8 @@ tools are available, 1,024 for tool-free text with `conversation="none"`
 the 8,192-token context, or of a smaller Link context budget. Link refuses a
 request that does not fit together with this limit, or with the default for
 `"inf"`. A required or named function, or one that the decision model chose,
-gets at most 256 tokens.
+follows the [same rules](../../../API.md#realtime-context-limit) with a default
+of 256 tokens.
 
 T1 speaks up to two whole sentences and 160 Unicode code points per model
 reply, including the space between sentences. It streams the first sentence

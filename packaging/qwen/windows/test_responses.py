@@ -312,6 +312,7 @@ class ResponsesTest(unittest.TestCase):
                     list(speaker.process(end))
                 return outputs
 
+            reply.config = config
             yield model, scope, reply
         self.http.mode = 200
 
@@ -337,6 +338,56 @@ class ResponsesTest(unittest.TestCase):
                             _, (_, _, body) = self.http.requests
                             self.assertEqual(body["max_output_tokens"],
                                              8192 - counted if requested == "inf" else needed)
+
+    def test_a_function_uses_exactly_the_requested_limit(self):
+        from speech_to_speech.LLM.chat import make_user_message
+
+        arguments = json.dumps({"label": "a" * 600})
+        call = message('{"lookup":' + arguments + "}")
+        named = {"type": "function", "name": "lookup"}
+        for link in (True, False):
+            with self.speech(link=link) as (_, _, reply):
+                config = reply.config
+                config.chat.add_item(make_user_message("Look it up."))
+                decider = Mock(threshold=0.5, score=Mock(return_value=(0.9, 0)))
+                config._boubou_decider = lambda: decider
+                chat = config.chat.copy(deep=True)
+
+                def ask(choice, limit, counted, used):
+                    config.chat = chat.copy(deep=True)
+                    config._boubou_handled = {}
+                    config.session.decision_model = "enabled" if choice == "auto" else "disabled"
+                    self.http.counted = counted
+                    usage = {"input_tokens": counted, "output_tokens": used, "total_tokens": counted + used}
+                    self.http.mode = b"", event("response.output_item.done", output_index=0, item=call) + terminal(
+                        output=[call], usage=usage)
+                    self.http.requests.clear()
+                    *chunks, end = reply(tools=[TOOL], tool_choice=choice, max_output_tokens=limit)
+                    body = next((body for path, _, body in self.http.requests if path == "/v1/responses"), None)
+                    return [tool.arguments for chunk in chunks for tool in getattr(chunk, "tools", None) or []], end, body
+
+                for choice in ("required", named, "auto"):
+                    for limit, cap in ((None, 256), (100, 100), (2000, 2000), ("inf", 8150)):
+                        for used in (min(cap - 1, 600), cap):
+                            with self.subTest(link=link, choice=choice, limit=limit, used=used):
+                                calls, end, body = ask(choice, limit, 42, used)
+                                self.assertIn("json_schema", body)
+                                # Without a count, the model stops at the end of the context by itself.
+                                self.assertEqual(body.get("max_output_tokens"), cap if link or limit != "inf" else None)
+                                self.assertEqual((calls, bool(end.error)), (([], True) if used == cap
+                                                                            else ([arguments], False)))
+                        if link:
+                            reserve = cap if limit != "inf" else 256
+                            calls, end, body = ask(choice, limit, 8193 - reserve, 8)
+                            self.assertEqual((calls, end._boubou_app_error, body),
+                                             ([], ("input_too_long", "response"), None))
+                    if not link:
+                        # Nothing is counted here, so the context can end before the requested limit.
+                        for used in (1191, 1192):
+                            with self.subTest(choice=choice, used=used):
+                                calls, end, _ = ask(choice, 2000, 7000, used)
+                                self.assertEqual((calls, bool(end.error)), (([], True) if used == 1192
+                                                                            else ([arguments], False)))
 
     def test_only_link_waits_longer_than_the_read_timeout(self):
         with self.speech(link=True) as (_, _, reply):
