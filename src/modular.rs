@@ -3020,10 +3020,16 @@ except (TimeoutError, OSError):
 
     /// A voice runner without a model. It starts as `modes` says, one letter per start: `r`eady,
     /// `w`ait for the file `go`, `e`xit at once, `b`usy for ever, `s`low to say that it is busy, or `h`ung when asked. It leaves behind a process
-    /// that ignores SIGTERM and holds a lock, so that a second runner sees whether it has gone.
+    /// that ignores SIGTERM and holds a lock, so that a second runner sees whether it has gone. The
+    /// runner itself does not exit on SIGTERM while the file `hold` exists.
     const FAKE_RUNNER: &str = r#"
-import base64, fcntl, hashlib, json, os, socket, struct, subprocess, sys, threading, time
+import base64, fcntl, hashlib, json, os, signal, socket, struct, subprocess, sys, threading, time
 folder, modes = sys.argv[1:3]
+def leave(*_):
+    while os.path.exists(folder + "/hold"):
+        time.sleep(0.01)
+    os._exit(0)
+signal.signal(signal.SIGTERM, leave)
 with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
 listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
@@ -3552,29 +3558,84 @@ while True:
         assert_eq!(launches, 1);
     }
 
+    /// Stopping during a replacement closes the port while the runner of that moment still ends.
     fn stopping_wins(modes: &str, starts: usize) {
         use std::{
-            sync::atomic::Ordering::SeqCst,
+            io::{Read, Write},
+            sync::atomic::{AtomicBool, Ordering::SeqCst},
             time::{Duration, Instant},
         };
+        // The port must be gone once it is closed.
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let mut began = None;
+        let (arrived, checked) = (AtomicBool::new(false), AtomicBool::new(false));
+        // A failed check must not block the other thread for ever.
+        let wait = |flag: &AtomicBool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !flag.load(SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         let launches = with_fake_runner(
             modes,
             |server, stopped| {
                 server.stop()?;
-                stopped.store(starts == 1, SeqCst);
+                if starts == 1 {
+                    wait(&arrived);
+                    stopped.store(true, SeqCst);
+                    wait(&checked);
+                }
                 Ok(())
             },
             |fake| {
                 fake.kill_runner();
+                fake.until("unavailable", || fake.state() == "unavailable");
                 if starts == 2 {
                     fake.until("started again", || fake.starts().len() == 2);
                     // Long enough for the busy runner to be asked.
                     std::thread::sleep(Duration::from_millis(400));
+                    fs::write(fake.folder.join("hold"), "").unwrap();
+                }
+                let mut early = [
+                    ("GET /v1/capabilities", ""),
+                    ("POST /v1/audio/transcriptions", "read"),
+                ]
+                .map(|(line, body)| {
+                    let mut stream = fake.connect();
+                    write!(stream, "{line} HTTP/1.1\r\nX-Slow: ").unwrap();
+                    (stream, body)
+                });
+                // Connections are admitted in order, so those two are by now.
+                assert_eq!(fake.state(), "unavailable");
+                arrived.store(true, SeqCst);
+                if starts == 2 {
                     fake.stop();
                 }
                 fake.until("stopped", || fake.stopped.load(SeqCst));
-                began = Some(Instant::now());
+                let stopped = Instant::now();
+                began = Some(stopped);
+                let (address, key) = fake.address_and_key();
+                fake.until("closed", || std::net::TcpStream::connect(address).is_err());
+                assert!(stopped.elapsed() < Duration::from_secs(1));
+                for (stream, body) in &mut early {
+                    write!(
+                        stream,
+                        "x\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    let mut reply = String::new();
+                    stream.read_to_string(&mut reply).unwrap();
+                    assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+                    assert_eq!(reply.matches("shutting_down").count(), 1, "{reply}");
+                }
+                if starts == 2 {
+                    assert!(!lock_is_free(fake.folder), "The runner ended first");
+                    fs::remove_file(fake.folder.join("hold")).unwrap();
+                }
+                checked.store(true, SeqCst);
             },
         );
         assert_eq!(launches, starts);

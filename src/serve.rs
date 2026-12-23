@@ -7205,6 +7205,21 @@ mod tests {
     }
 
     #[test]
+    fn stopping_while_the_runner_is_replaced_discards_pending_approvals() {
+        let cache = cache();
+        let (door, link) = lan(&cache, offers(model_server()), false);
+        let began = Instant::now();
+        let mut robot = TcpStream::connect(address(&link)).unwrap();
+        write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
+        question(&door);
+        let reply = door.close_on_stop(&AtomicBool::new(true), || exchange(robot, ""));
+        api_refusal(&reply, 503, "shutting_down");
+        assert!(began.elapsed() < ASKING, "The question stayed open");
+        assert_eq!(door.approvals.get(WS), None);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn discovery_separates_tool_support_from_the_optional_component() {
         let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
         api.profile.decision_model = true;
