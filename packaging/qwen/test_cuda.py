@@ -3390,6 +3390,30 @@ class Context(Fixture):
                     self.assertIn("Earlier.", body)
                     self.assertEqual("New words." in body, case not in ("empty", "failed"), path)
 
+    def test_a_reply_as_large_as_the_context_is_refused_by_name(self):
+        self.connect()
+        self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 100})
+        config = self.state.runtime_config
+        before = config.session.model_dump(), config.chat.to_responses_api_chat()
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+        for kind, field, fields in (
+                ("session.update", "session", {"type": "realtime", "instructions": "Rhyme."}),
+                ("response.create", "response", {"input": [self.user("Hello")]}),
+                ("response.create", "response", {"conversation": "none", "input": [self.user("Hello")]}),
+                ("response.create", "response", {"tools": [tool], "tool_choice": "required"})):
+            for size in (8192, 30000):
+                with self.subTest(kind=kind, size=size, fields=fields):
+                    event, = self.send(kind, **{field: {**fields, "max_output_tokens": size}})
+                    self.assertEqual((event.type, event.error.code, event.error.param, event.error.event_id),
+                                     ("error", "invalid_value", field + ".max_output_tokens", "client"))
+                    self.assertIn("8192", event.error.message)
+                    self.assertEqual((config.session.model_dump(), config.chat.to_responses_api_chat()), before)
+                    self.assertTrue(self.prompts.empty())
+        self.refuse("response.create", "response", response={"max_output_tokens": 8191})
+        self.accept("response.create", "response.created", response={"input": [self.user("Hello")]})
+        self.reply()
+        self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], 100)
+
     def test_a_failed_count_applies_the_event(self):
         self.connect("count-error")
         with self.assertLogs(level="WARNING") as logs:

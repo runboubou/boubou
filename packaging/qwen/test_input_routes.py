@@ -1405,6 +1405,30 @@ async def check_mlx_context(voice, handler, lookup):
             await fits(await room(response), response)
             assert generated[-1] == (8192 - reserve, reserve)
         config.session.max_output_tokens = None
+
+        # No shorter request can make room for a reply as large as the context.
+        config.session.max_output_tokens = 200
+        settings, before = config.session.model_copy(deep=True), config.chat.copy(deep=True)
+        for size in (8192, "8192", 10 ** 30):
+            forced = {"tools": [lookup], "tool_choice": "required"}
+            for kind, param, fields in (
+                    ("session.update", "session", {"type": "realtime", "instructions": "Rhyme."}),
+                    ("session.update", "session", {"type": "realtime", **forced}),
+                    ("response.create", "response", {"input": [user("Hello")]}), ("response.create", "response", forced),
+                    ("response.create", "response", {"conversation": "none", "input": [user("Hello")]})):
+                refused, = await send(kind, **{param: {**fields, "max_output_tokens": size}})
+                assert (refused.error.code, refused.error.param, refused.error.event_id) == (
+                    "invalid_value", param + ".max_output_tokens", "client"), refused
+                assert "8192" in refused.error.message
+                assert config.session == settings and config.chat.buffer == before.buffer and prompts.empty()
+                assert not (state.in_response or state.response_pending)
+        # One token less could fit an empty prompt, so it is the prompt that is too long.
+        refused, = await send("response.create", response={"max_output_tokens": 8191})
+        assert (refused.error.code, refused.error.param) == ("input_too_long", "response")
+        await send("response.create")
+        finish()
+        assert generated[-1][1] == 200
+        config.session.max_output_tokens, config.chat = None, before
         # The spoken tool rules differ for an app that takes its decisions in turns.
         config.session.decision_turns = True
         await fits(await room({"tools": [lookup]}), {"tools": [lookup]})
@@ -1594,6 +1618,8 @@ async def check_mlx_context(voice, handler, lookup):
                 config.session.max_output_tokens = None
                 config._boubou_handled = handled
         decider.score.return_value = 0.1, 0
+        refused, = await send("response.create", response={"max_output_tokens": 8192})
+        assert (refused.error.code, refused.error.param) == ("invalid_value", "response.max_output_tokens")
         handled, before = dict(config._boubou_handled), config.chat.copy(deep=True)
         await send("response.create", response={"input": [user("Hello")], "max_output_tokens": "inf"})
         finish()
