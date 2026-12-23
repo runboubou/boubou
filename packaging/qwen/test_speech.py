@@ -9,8 +9,10 @@ import runpy
 import sys
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from functools import partial
+from importlib.util import find_spec
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -1095,6 +1097,21 @@ async def check(handler, names, folder, language):
         assert "Partial this time." not in output.getvalue() and "Next." not in output.getvalue()
 
 
+def check_kokoro_voice(local_kokoro_voices, model):
+    """A voice loaded on one thread speaks on another. Only the real MLX ties a lazy load to its thread."""
+    import mlx.core as mx
+    from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
+
+    (model / "voices").mkdir(parents=True)
+    mx.save_safetensors(str(model / "voices/ef_dora.safetensors"), {"voice": mx.random.normal((510, 1, 256))})
+    with patch.object(KokoroPipeline, "load_single_voice", KokoroPipeline.load_single_voice):
+        local_kokoro_voices(model)
+        pack = KokoroPipeline.load_single_voice(SimpleNamespace(voices={}), "ef_dora")
+    with ThreadPoolExecutor(1) as speaker:
+        total = speaker.submit(lambda: (pack[5] * 2).sum().item()).result(timeout=20)
+    assert np.isfinite(total), total
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory, patch.dict(os.environ, BOUBOU_VOICES=directory,
             BOUBOU_CLONER="base", BOUBOU_VOICE="private", BOUBOU_VOXCPM="vox", BOUBOU_OMNIVOICE="omni"):
@@ -1111,6 +1128,8 @@ if __name__ == "__main__":
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
         check_transcript()
+        if "local_kokoro_voices" in entry and find_spec("mlx"):
+            check_kokoro_voice(entry["local_kokoro_voices"], Path(directory, "kokoro"))
         asyncio.run(asyncio.wait_for(check_languages(entry["voice"].read_aloud), timeout=20))
 
         def launch(handler, names, *languages):
