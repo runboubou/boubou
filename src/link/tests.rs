@@ -648,6 +648,8 @@ fn script(name: &str) -> Script {
         | "new_epoch_after_load.json"
         | "stale_ack_after_restart.json" => (vec![], &[], &[]),
         "ask_and_answer.json" => (vec![reply(&[], "41", &[])], &[], &[]),
+        // Neither answer comes in time.
+        "ask_timeout_v2.json" => (vec![reply(&[], "41", &[]), reply(&[], "41", &[])], &[], &[]),
         "assistance_confirmed_v2.json"
         | "native_choice_v2.json"
         | "ready_after_setup.json"
@@ -731,7 +733,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 17);
+    assert_eq!(names.len(), 18);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
