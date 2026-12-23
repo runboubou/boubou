@@ -218,6 +218,7 @@ after returning to the game. The microphone closes, and BouBou drops what you
 were saying, when any of these happens:
 
 - You switch to another window, lock the PC or pause the game.
+- You clear the switch for an app's voice in the menu.
 - You load another save, or the game has sent BouBou nothing for two seconds.
 - The runner, the sound output or the microphone stops.
 - Windows changes the default microphone.
@@ -290,8 +291,21 @@ with Windows starts the app without a runner.
 
 ### Let an app in the shared folder use voice
 
-Say which program each app runs in, by its app ID. Repeat the option for more
-apps. It applies to this launch only and needs `--runner`:
+While an app that asks for voice is connected, BouBou's menu has a switch for it,
+such as **Voice in com.example.reader…**. Choose it, then choose the program that
+the app runs in. BouBou suggests none. Bring that program to the front, and
+the app can use voice in the same conversation. The choice belongs to that app
+ID and that path. BouBou remembers it for your Windows user, under
+`HKCU\Software\BouBou\VoicePrograms`. If you move the program, clear the switch
+and choose it again.
+
+Clear the switch to take voice back. BouBou drops what you were saying and closes
+the microphone, and only then shows the switch as off. The switch itself opens no
+microphone and changes no Windows setting.
+
+You can also say it when you start BouBou, by app ID. Repeat the option for more
+apps. It applies to this launch only, needs `--runner` and wins over the choice in
+the menu, which shows the switch as on and does not let you change it:
 
 ```powershell
 .\target\x86_64-pc-windows-msvc\debug\boubou-desktop.exe --runner .\runner --index .\t1\index.json --index-sha256 $pin --voice-program "com.example.reader=C:\Program Files\Reader\Reader.exe"
@@ -300,21 +314,23 @@ apps. It applies to this launch only and needs `--runner`:
 Voice then works in that program and no other, not even one with the same file
 name in another folder. BouBou compares real paths, with links resolved, and
 ignores case. A program whose path Windows does not let BouBou read or resolve
-does not count. Without the option, an app in the shared folder can only type.
+does not count. Without an approval, an app in the shared folder can only type.
 
-BouBou accepts the option only if all of these hold:
+BouBou accepts a program only if all of these hold:
 
-- The part before the first `=` is an [app ID](../../../docs/link.md#the-shared-folder),
-  and no other `--voice-program` has the same one.
-- The rest is an absolute path to an existing `.exe` file.
+- It is an absolute path to an existing `.exe` file.
 - The program is not in the Windows folder.
 - It is not a shared runtime, which could be any app: `java.exe`, `javaw.exe`,
   `python.exe`, `pythonw.exe`, `node.exe` or `dotnet.exe`.
 
-The last two rules look at the file that a link leads to. If one option breaks a
-rule, no runner starts and the menu says **BouBou cannot use a program given for
-voice**. The same happens if a path with spaces has no quotes. Correct it and
-start the app again.
+The last two rules look at the file that a link leads to. If your choice in the
+menu breaks a rule, BouBou says which one and changes nothing.
+
+In `--voice-program`, the part before the first `=` must also be an
+[app ID](../../../docs/link.md#the-shared-folder), and no other `--voice-program`
+may have the same one. If one option breaks a rule, no runner starts and the menu
+says **BouBou cannot use a program given for voice**. The same happens if a path
+with spaces has no quotes. Correct it and start the app again.
 
 ### Optional action decisions
 
@@ -392,7 +408,9 @@ Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
 the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)
 uses that to start a [stand-in service](../../../.github/scripts/stand_in_realtime.py)
 without an NVIDIA card. Debug builds also take the shared folder from
-`BOUBOU_TEST_APPS` if it is set, so the check uses one of its own.
+`BOUBOU_TEST_APPS` if it is set, so the check uses one of its own. With
+`BOUBOU_TEST_PROGRAM` set, they open no file dialog for voice, and wait for that
+file to name the program instead.
 
 The ordinary tests exercise native enumeration without an NVIDIA requirement.
 The driver checks two synthetic inventories through the real handoff and
