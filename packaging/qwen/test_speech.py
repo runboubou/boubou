@@ -10,6 +10,7 @@ import sys
 import time
 import wave
 from contextlib import redirect_stdout
+from functools import partial
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -27,8 +28,10 @@ from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.events import ResponseFailedEvent
-from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
+from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure, VADAudio
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+from speech_to_speech.STT.mlx_audio_whisper_handler import MLXAudioWhisperSTTHandler
+from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
 from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
 
@@ -276,6 +279,20 @@ def wav_bytes(frames, rate=16000, channels=1):
     return out.getvalue()
 
 
+async def post_file(app, media, body):
+    incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+    scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions", "query_string": b"",
+             "headers": [(b"boubou-runner-key", RUNNER_KEY)], "asgi": {"spec_version": "2.3"}}
+    if media is not None:
+        scope["headers"].append((b"content-type", media))
+    incoming.put_nowait({"type": "http.request", "body": body})
+    await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 10)
+    head, content = outgoing.get_nowait(), b""
+    while not outgoing.empty():
+        content += outgoing.get_nowait()["body"]
+    return head, content
+
+
 async def check_transcriptions(app, unit):
     """Drive the real route with a stand-in recognizer that records every call."""
     ears = next(h for h in unit.handlers if isinstance(h, BaseSTTHandler))
@@ -290,19 +307,7 @@ async def check_transcriptions(app, unit):
     ears.process = recognize
     # The route must listen on the recognizer's own module logger, not the base class's.
     ears.__class__ = type("Ears", (BaseSTTHandler,), {"__module__": "boubou_test_ears"})
-
-    async def post(media, body):
-        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
-        scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions", "query_string": b"",
-                 "headers": [(b"boubou-runner-key", RUNNER_KEY)], "asgi": {"spec_version": "2.3"}}
-        if media is not None:
-            scope["headers"].append((b"content-type", media))
-        incoming.put_nowait({"type": "http.request", "body": body})
-        await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 10)
-        head, content = outgoing.get_nowait(), b""
-        while not outgoing.empty():
-            content += outgoing.get_nowait()["body"]
-        return head, content
+    post = partial(post_file, app)
 
     recording = ("file", "a.wav", wav_bytes(1600))
 
@@ -517,6 +522,96 @@ async def check_transcriptions(app, unit):
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
 
 
+def pipeline(stop, ears, voice, scope):
+    model = SimpleNamespace(stop_event=stop, queue_in=Queue(), queue_out=Queue(), process=None, _generate=None)
+    processor = SimpleNamespace(queue_in=model.queue_out, queue_out=voice.queue_in)
+    return SimpleNamespace(handlers=[ears, model, processor, voice],
+                           text_prompt_queue=model.queue_in, output_queue=voice.queue_out,
+                           session=None, cancel_scope=scope)
+
+
+class Tiny(WhisperSTTHandler):
+    """Run the pinned handler up to the call into the model, configured as the whisper-tiny profile."""
+
+    def setup(self):
+        self.start_language = self.last_language = "en"
+        self.gen_kwargs = {"language": "en", "max_new_tokens": 128}
+        self.processor = SimpleNamespace(batch_decode=lambda ids, **options: [" Park Street. "])
+        self.model = SimpleNamespace(name_or_path="tiny", config=SimpleNamespace(max_target_positions=448),
+                                     generation_config=SimpleNamespace(eos_token_id=99),
+                                     generate=lambda features, **options: [[1, 99]])
+
+    def prepare_model_inputs(self, audio):
+        return audio
+
+
+async def check_languages(read_aloud):
+    """A file reports only what the pinned Whisper handlers detected in it."""
+    stop = Event()
+
+    def serve(ears):
+        unit = pipeline(stop, ears, Kitten(stop, Queue(), Queue()), CancelScope())
+        with patch.object(server, "create_app", server.create_app):
+            read_aloud(whisper_model="tiny")
+            return server.create_app(pool=[unit], stop_event=stop)
+
+    async def transcribe(app):
+        head, content = await post_file(app, *multipart(("file", "a.wav", wav_bytes(1600)),
+                                                        ("response_format", "verbose_json")))
+        assert head["status"] == 200, content
+        answer = json.loads(content)
+        assert answer["text"] == "Park Street.", answer
+        return answer["language"]
+
+    result = SimpleNamespace(text=" Park Street. ")
+    model = SimpleNamespace(_processor=object(), generate=lambda audio, **options: result)
+    generate = ModuleType("mlx_audio.stt.generate")
+    generate.load_model = lambda name: model
+
+    def whisper(language):
+        with patch.dict(sys.modules, {"mlx_audio": ModuleType("mlx_audio"),
+                                      "mlx_audio.stt": ModuleType("mlx_audio.stt"),
+                                      "mlx_audio.stt.generate": generate}):
+            return MLXAudioWhisperSTTHandler(stop, Queue(), Queue(), setup_kwargs={"language": language})
+
+    # The handler knows no Thai. Each case is both a first file and one after a French file.
+    wrong = []
+    for detected, expected in (("th", "th"), (None, ""), ("", ""), ("de", "de")):
+        app = serve(whisper("auto"))
+        for before in ("", "fr"):
+            if before:
+                result.language = before
+                assert await transcribe(app) == before
+            result.language = detected
+            if (language := await transcribe(app)) != expected:
+                wrong.append((detected, before, language))
+    del result.language
+    if language := await transcribe(serve(whisper("auto"))):
+        wrong.append(("no attribute", "", language))
+    # A configured language is not a detection.
+    result.language = "fr"
+    if language := await transcribe(serve(whisper("fr"))):
+        wrong.append(("configured", "", language))
+    if language := await transcribe(serve(Tiny(stop, Queue(), Queue()))):
+        wrong.append(("whisper-tiny", "", language))
+    assert not wrong, wrong
+
+    # A conversation still replaces a language outside the list with its own last one, not a file's.
+    ears = whisper("auto")
+    app = serve(ears)
+
+    def converse(detected):
+        result.language = detected
+        (said,) = ears.process(VADAudio(audio=np.ones(1600, np.float32), mode="final"))
+        return said.language_code
+
+    assert converse("th") == "en-auto"
+    assert converse("fr") == "fr-auto"
+    result.language = "de"
+    assert await transcribe(app) == "de"
+    assert converse("th") == converse(None) == "fr-auto"
+
+
 async def confirmed(app, key=RUNNER_KEY):
     """Ask, as the gateway does, whether the last visit is over."""
     incoming, outgoing = asyncio.Queue(), asyncio.Queue()
@@ -547,11 +642,7 @@ async def check(handler, names, folder, language):
     default, named_voices = names[0], len(names) > 1
     reading = "auto" if language == "english" else language
     voice.cancel_scope = scope
-    model = SimpleNamespace(stop_event=stop, queue_in=Queue(), queue_out=Queue(), process=None, _generate=None)
-    processor = SimpleNamespace(queue_in=model.queue_out, queue_out=voice.queue_in)
-    unit = SimpleNamespace(handlers=[BaseSTTHandler(stop, Queue(), Queue()), model, processor, voice],
-                           text_prompt_queue=model.queue_in, output_queue=voice.queue_out,
-                           session=None, cancel_scope=scope)
+    unit = pipeline(stop, BaseSTTHandler(stop, Queue(), Queue()), voice, scope)
     app = server.create_app(pool=[unit], stop_event=stop)
     await check_access(app)
     if handler is Kitten:
@@ -992,6 +1083,7 @@ if __name__ == "__main__":
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
         check_transcript()
+        asyncio.run(asyncio.wait_for(check_languages(entry["voice"].read_aloud), timeout=20))
 
         def launch(handler, names, *languages):
             catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}

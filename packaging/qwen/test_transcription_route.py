@@ -684,7 +684,7 @@ class FullServiceTranscription(unittest.TestCase):
                 response = self.post(client, samples, "verbose_json")
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["duration"], round(size / 16000, 3))
-                self.assertEqual(response.json()["language"], "en")
+                self.assertEqual(response.json()["language"], "")
                 self.assertEqual(response.json()["text"], " ".join(["marker"] * len(ears.calls)))
                 self.assertTrue(np.array_equal(np.concatenate([c[0] for c in ears.calls]), samples))
                 self.assertTrue(all(len(c[0]) <= (30 if size <= 30 * 16000 else 25) * 16000

@@ -2804,6 +2804,7 @@ def read_aloud(*, whisper_model=None):
     def with_speech(pool, **options):
         from copy import copy
         from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
+        from speech_to_speech.STT.mlx_audio_whisper_handler import MLXAudioWhisperSTTHandler
 
         unit = pool[0]
         # The voice is the handler that fills the queue of audio for the client.
@@ -2823,6 +2824,16 @@ def read_aloud(*, whisper_model=None):
             reader = copy(ears)
             reader.enable_live_transcription = False
             reader.streaming_handler = None
+        if isinstance(ears, MLXAudioWhisperSTTHandler):
+            def detected(result, forced, **options):
+                # Replaces the handler's own choice, which turns a missing detection or a language
+                # outside its list into the last one or English.
+                language = getattr(result, "language", None)
+                return language if forced is None and isinstance(language, str) else ""
+
+            # A copy also keeps the languages of files out of conversations, and the reverse.
+            reader = copy(ears)
+            reader._resolve_language = detected
         if whisper_model is not None:
             from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 
@@ -3075,7 +3086,8 @@ def read_aloud(*, whisper_model=None):
                         raise RuntimeError("Recognition failed.")
                     if text:
                         texts.append(text)
-                    if heard and (text or not (tiny or parakeet)):
+                    # whisper-tiny is told the language and detects none.
+                    if not tiny and heard and (text or not parakeet):
                         languages.append((heard[-1].language_code or "").removesuffix("-auto"))
                 text = " ".join(texts)
             except Abandoned:
