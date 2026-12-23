@@ -55,7 +55,11 @@ impl Host for Terminal<'_> {
     }
 
     fn play(&mut self, pcm: Vec<i16>) {
-        self.speaker.chunks.push_back(pcm);
+        self.speaker.push(pcm);
+    }
+
+    fn finish(&mut self) {
+        self.speaker.finish();
     }
 
     fn silence(&mut self) -> Result<()> {
@@ -101,5 +105,40 @@ impl Game {
             stopped,
         };
         self.tick_with(&mut terminal, held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::{DeviceQueue, play};
+
+    #[test]
+    fn each_reply_of_a_linked_game_ends_on_the_device() {
+        let mut speaker = Speaker::new();
+        let mut device = DeviceQueue::default();
+        let mut panel = Panel::new(false);
+        let mut terminal = Terminal {
+            talk: None,
+            manual: false,
+            speaker: &mut speaker,
+            audio: &mut device,
+            panel: &mut panel,
+            stopped: &AtomicBool::new(false),
+        };
+        for _ in 0..2 {
+            terminal.play(vec![1; 480]);
+            terminal.finish();
+        }
+        let lines = crate::trace::traced(|| {
+            for _ in 0..2 {
+                speaker
+                    .refill(&mut device, &mut panel, Instant::now())
+                    .unwrap();
+                play(&mut device, 0);
+            }
+        });
+        let reply = "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=20";
+        assert_eq!(lines, ["playback.first ", reply, "playback.first ", reply]);
     }
 }

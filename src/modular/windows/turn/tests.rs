@@ -1047,3 +1047,74 @@ fn a_press_cuts_speech_the_speaker_still_holds() {
     assert!(runner.sent.is_empty());
     assert_eq!(sink.pending, 0);
 }
+
+#[test]
+fn the_speaker_of_the_app_reports_every_reply_that_played_however_it_ended() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    // The app keeps its speaker in an `Option`, which passes on each call by hand.
+    let mut sink = Some(FakeSink::default());
+    let step = |talk: &mut Conversation, sink: &mut Option<FakeSink>, event: Value| {
+        talk.step(Some(&event), sink, now).unwrap();
+    };
+    // Plays what is queued, then stays dry.
+    let play = |sink: &mut Option<FakeSink>, dry_ms: usize| {
+        let sink = sink.as_mut().unwrap();
+        sink.meter
+            .played(std::mem::take(&mut sink.pending), dry_ms * 24);
+    };
+    let lines = crate::trace::traced(|| {
+        for status in ["completed", "incomplete", "cancelled"] {
+            step(&mut talk, &mut sink, created("a"));
+            step(&mut talk, &mut sink, audio("a", &[1; 2_400]));
+            play(&mut sink, 50);
+            step(&mut talk, &mut sink, audio("a", &[1; 2_400]));
+            step(&mut talk, &mut sink, done("a", status));
+            assert!(!talk.idle(&sink).unwrap(), "unplayed audio is not idle");
+            play(&mut sink, 500);
+            assert!(talk.idle(&sink).unwrap());
+            talk.step(None, &mut sink, now).unwrap();
+        }
+        // The key stops the reply, and its end comes later.
+        step(&mut talk, &mut sink, created("a"));
+        step(&mut talk, &mut sink, audio("a", &[1; 4_800]));
+        sink.as_mut().unwrap().pending -= 2_400;
+        sink.as_mut().unwrap().meter.played(2_400, 0);
+        talk.press(&mut Script::default(), &mut sink).unwrap();
+        talk.release();
+        step(&mut talk, &mut sink, audio("a", &[1; 2_400]));
+        step(&mut talk, &mut sink, done("a", "cancelled"));
+        play(&mut sink, 500);
+        // The end of a reply waits behind its audio, and the next reply behind that.
+        for id in ["b", "c"] {
+            step(&mut talk, &mut sink, created(id));
+            step(&mut talk, &mut sink, audio(id, &vec![1; AHEAD]));
+            step(&mut talk, &mut sink, done(id, "completed"));
+        }
+        for _ in 0..2 {
+            play(&mut sink, 0);
+            talk.step(None, &mut sink, now).unwrap();
+        }
+        talk.step(None, &mut sink, now).unwrap();
+    });
+    let expected = [
+        "gaps=1 gap_ms=50 longest_ms=50 low_ms=0",
+        "gaps=1 gap_ms=50 longest_ms=50 low_ms=0",
+        "gaps=1 gap_ms=50 longest_ms=50 low_ms=0",
+        "gaps=0 gap_ms=0 longest_ms=0 low_ms=200",
+        "gaps=0 gap_ms=0 longest_ms=0 low_ms=5000",
+        "gaps=0 gap_ms=0 longest_ms=0 low_ms=5000",
+    ]
+    .map(|line| ["playback.first ".into(), format!("playback.reply {line}")])
+    .concat();
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn an_end_marker_is_no_unplayed_audio() {
+    let mut queue = Queue::default();
+    let mut sink = FakeSink::default();
+    queue.finish();
+    assert!(queue.idle(&sink).unwrap());
+    assert!(!queue.clear(&mut sink).unwrap());
+}

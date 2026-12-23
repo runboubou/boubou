@@ -606,7 +606,10 @@ fn phone_controls_can_revoke_a_robot_without_ending_the_call() {
             );
             assert_eq!(door.approvals.get(WS), None);
             assert_eq!(door.approvals.get(WSS), Some(Remember));
-            assert!(page.read()?.to_text()?.contains("clear"));
+            // The pause, then the end of the conversation.
+            for _ in 0..2 {
+                assert!(page.read()?.to_text()?.contains("clear"));
+            }
             audio.enqueue(&[17])?;
             assert_eq!(page.read()?.into_data().as_ref(), [17, 0]);
             fs::remove_dir_all(cache)?;

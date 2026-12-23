@@ -1,19 +1,33 @@
 use super::*;
-use crate::voice::FRAME;
+use crate::{
+    gaps::{Meter, Stats},
+    voice::FRAME,
+};
 
 #[derive(Default)]
-struct DeviceQueue(VecDeque<i16>);
+pub(crate) struct DeviceQueue(VecDeque<i16>, Meter);
 
 impl Device for DeviceQueue {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
         assert!(pcm.len() <= PLAYBACK_CHUNK);
         assert!(self.0.len() + pcm.len() <= PLAYBACK_AHEAD);
         self.0.extend(pcm);
+        self.1.push(pcm);
         Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.1.finish();
+        Ok(())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        self.1.take()
     }
 
     fn clear(&mut self) -> Result<()> {
         self.0.clear();
+        self.1.clear();
         Ok(())
     }
 
@@ -33,7 +47,7 @@ fn long_reply_drains_in_order_even_after_two_minutes_without_model_output() {
     let mut panel = Panel::new(false);
     let total = 24_000 * 131;
     for range in [0..17, 17..24_000 * 70, 24_000 * 70..total] {
-        speaker.chunks.push_back(range.map(|i| i as i16).collect());
+        speaker.push(range.map(|i| i as i16).collect());
     }
     let start = Instant::now();
     let mut played = 0;
@@ -58,18 +72,63 @@ fn interruption_drops_both_the_scheduled_audio_and_the_unscheduled_tail() {
     let mut speaker = Speaker::new();
     let mut device = DeviceQueue::default();
     let mut panel = Panel::new(false);
-    speaker.chunks.push_back(vec![1; 24_000 * 31]);
-    speaker.chunks.push_back(vec![2; 300]);
+    speaker.push(vec![1; 24_000 * 31]);
+    speaker.push(vec![2; 300]);
     speaker
         .refill(&mut device, &mut panel, Instant::now())
         .unwrap();
     assert_eq!(device.pending_samples(), PLAYBACK_AHEAD);
     speaker.clear(&mut device, &mut panel).unwrap();
-    speaker.chunks.push_back(vec![3, -4]);
+    speaker.push(vec![3, -4]);
     speaker
         .refill(&mut device, &mut panel, Instant::now())
         .unwrap();
     assert_eq!(device.0, [3, -4]);
+}
+
+/// Plays what the device holds, then leaves it dry.
+pub(crate) fn play(device: &mut DeviceQueue, dry_ms: usize) {
+    let count = device.0.drain(..).count();
+    device.1.played(count, dry_ms * 24);
+}
+
+#[test]
+fn an_end_marker_reaches_the_device_after_its_reply_and_is_no_unplayed_audio() {
+    let mut speaker = Speaker::new();
+    let mut device = DeviceQueue::default();
+    let mut panel = Panel::new(false);
+    let now = Instant::now();
+    speaker.finish();
+    assert!(!speaker.playing(&device));
+    let lines = trace::traced(|| {
+        // The second reply is here before the device has room for all of the first.
+        for _ in 0..2 {
+            speaker.push(vec![1; PLAYBACK_AHEAD + PLAYBACK_CHUNK]);
+            speaker.finish();
+        }
+        for _ in 0..4 {
+            speaker.refill(&mut device, &mut panel, now).unwrap();
+            play(&mut device, 0);
+        }
+        // Nothing plays between two replies.
+        play(&mut device, 1_000);
+        speaker.push(vec![1; 480]);
+        speaker.refill(&mut device, &mut panel, now).unwrap();
+        play(&mut device, 0);
+        assert!(!speaker.playing(&device));
+        speaker.clear(&mut device, &mut panel).unwrap();
+    });
+    assert_eq!(
+        lines,
+        [
+            "playback.first ",
+            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=0",
+            "playback.first ",
+            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=0",
+            "playback.first ",
+            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=20",
+        ]
+    );
 }
 
 fn frame(captured_at: Instant, sample: i16) -> CapturedAudio {
@@ -229,16 +288,26 @@ impl Conversation for Chat {
 struct Speakers {
     queued: VecDeque<i16>,
     played: Vec<i16>,
+    meter: Meter,
 }
 
 impl Device for Speakers {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
         self.queued.extend(pcm);
         self.played.extend(pcm);
+        self.meter.push(pcm);
         Ok(())
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.meter.finish();
+        Ok(())
+    }
+    fn take_stats(&mut self) -> Option<Stats> {
+        self.meter.take()
     }
     fn clear(&mut self) -> Result<()> {
         self.queued.clear();
+        self.meter.clear();
         Ok(())
     }
     fn pending_samples(&self) -> usize {
@@ -586,4 +655,87 @@ fn a_scripted_tap_sends_nothing_and_the_next_press_starts_a_new_turn() {
     assert_eq!(log.appended, [2; FRAME]);
     assert_eq!(log.finished, 1);
     assert_eq!(device.played, [1; 10]);
+}
+
+#[test]
+fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() {
+    /// The device of the loop, which the script plays.
+    struct Shared<'a>(
+        std::rc::Rc<std::cell::RefCell<DeviceQueue>>,
+        &'a std::cell::Cell<bool>,
+    );
+    impl Device for Shared<'_> {
+        fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
+            self.0.borrow_mut().enqueue(pcm)
+        }
+        fn finish(&mut self) -> Result<()> {
+            self.0.borrow_mut().finish()
+        }
+        fn take_stats(&mut self) -> Option<Stats> {
+            self.0.borrow_mut().take_stats()
+        }
+        fn clear(&mut self) -> Result<()> {
+            self.0.borrow_mut().clear()
+        }
+        fn pending_samples(&self) -> usize {
+            self.0.borrow().pending_samples()
+        }
+        fn check_error(&self) -> Result<()> {
+            ensure!(!self.1.get(), "The browser disconnected.");
+            Ok(())
+        }
+    }
+
+    let speech = || Output::Audio(vec![1; PLAYBACK_CHUNK]);
+    // A stop, and a browser that left while a reply played.
+    for leaves in [false, true] {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+        let device = std::rc::Rc::new(std::cell::RefCell::new(DeviceQueue::default()));
+        let left = std::cell::Cell::new(false);
+        let mut controls = script(|pass| {
+            play(&mut device.borrow_mut(), 50);
+            let outputs = &mut log.borrow_mut().outputs;
+            match pass {
+                0 | 1 => outputs.push_back(speech()),
+                2 => outputs.extend([speech(), Output::Done]),
+                // The runner heard someone while the speaker was dry, and mutes the end of this one.
+                4 => outputs.push_back(speech()),
+                5 => outputs.push_back(Output::SpeechStarted),
+                8 => outputs.push_back(speech()),
+                // Either way, the reply that still plays ends.
+                10 if leaves => left.set(true),
+                10 => return Some(Intent::Stop),
+                _ => {}
+            }
+            None
+        });
+        let (_frames, captured) = std::sync::mpsc::channel();
+        let lines = trace::traced(|| {
+            let result = drive(
+                Model::liquid(&mut Chat(log.clone())),
+                &mut Shared(device.clone(), &left),
+                &captured,
+                &AtomicBool::new(false),
+                false,
+                None,
+                &mut controls,
+            );
+            assert_eq!(result.is_err(), leaves);
+        });
+        let played: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("playback."))
+            .collect();
+        assert_eq!(
+            played,
+            [
+                "playback.first ",
+                "playback.reply gaps=2 gap_ms=100 longest_ms=50 low_ms=0",
+                "playback.first ",
+                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
+                "playback.first ",
+                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
+            ]
+        );
+    }
 }

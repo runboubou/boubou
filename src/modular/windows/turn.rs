@@ -4,6 +4,9 @@
 use super::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use super::playback::PlaybackError;
 use super::reply::{Reply, ReplyEvent};
+#[cfg(test)]
+use crate::gaps::Meter;
+use crate::gaps::Stats;
 use crate::trace::Refusal;
 use anyhow::{Result, anyhow, ensure};
 use cpal::StreamInstant;
@@ -40,6 +43,10 @@ pub(in crate::windows) trait Sink {
         true
     }
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError>;
+    /// The reply that was queued last has no more audio. Changes nothing that plays.
+    fn finish(&mut self) -> Result<(), PlaybackError>;
+    /// What the replies' playback was like, one thing at a time.
+    fn take_stats(&mut self) -> Option<Stats>;
     fn clear(&mut self) -> Result<(), PlaybackError>;
     fn pending_samples(&self) -> Result<usize, PlaybackError>;
     fn check(&self) -> Result<(), PlaybackError>;
@@ -56,6 +63,14 @@ impl Device for super::playback::Speaker {
 impl Sink for super::playback::Speaker {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         Self::enqueue(self, pcm)
+    }
+
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        Self::finish(self)
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        Self::take_stats(self)
     }
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
@@ -97,6 +112,14 @@ impl<S: Device> Sink for Option<S> {
 
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.as_mut().map_or(Ok(()), |sink| sink.enqueue(pcm))
+    }
+
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        self.as_mut().map_or(Ok(()), |sink| sink.finish())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        self.as_mut().and_then(|sink| sink.take_stats())
     }
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
@@ -483,7 +506,10 @@ impl Conversation {
                 self.awaiting = false;
                 self.open.push(id.to_owned());
             }
-            ("response.done", Some(id)) => self.open.retain(|open| open != id),
+            ("response.done", Some(id)) => {
+                self.open.retain(|open| open != id);
+                self.queue.finish();
+            }
             _ => {}
         }
         let processed = self.reply.process(event)?;
@@ -545,6 +571,8 @@ pub(in crate::windows) struct FakeSink {
     pub(in crate::windows) pending: usize,
     pub(in crate::windows) instant: bool,
     pub(in crate::windows) lost: bool,
+    /// Hears audio as it plays: at once if `instant`, or when the test plays it.
+    pub(in crate::windows) meter: Meter,
 }
 
 #[cfg(test)]
@@ -560,14 +588,27 @@ impl Sink for FakeSink {
         self.check()?;
         self.played.extend_from_slice(pcm);
         self.writes.push(pcm.len());
-        if !self.instant {
+        self.meter.push(pcm);
+        if self.instant {
+            self.meter.played(pcm.len(), 0);
+        } else {
             self.pending += pcm.len();
         }
         Ok(())
     }
 
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        self.meter.finish();
+        Ok(())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        self.meter.take()
+    }
+
     fn clear(&mut self) -> Result<(), PlaybackError> {
         self.pending = 0;
+        self.meter.clear();
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! speech-to-speech server.
 
 use super::*;
-use crate::{audio::Device, live::Speaker, talk::Panel};
+use crate::{audio::Device, gaps::Stats, live::Speaker, talk::Panel};
 use std::sync::{
     atomic::AtomicBool,
     mpsc::{Receiver, Sender, channel},
@@ -3139,6 +3139,14 @@ impl Device for Quiet {
         panic!("unexpected playback");
     }
 
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        None
+    }
+
     fn clear(&mut self) -> Result<()> {
         anyhow::ensure!(!self.fail_clear, "test audio clear failed");
         Ok(())
@@ -4049,6 +4057,14 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
             self.quiet.enqueue(pcm)
         }
 
+        fn finish(&mut self) -> Result<()> {
+            self.quiet.finish()
+        }
+
+        fn take_stats(&mut self) -> Option<Stats> {
+            self.quiet.take_stats()
+        }
+
         fn clear(&mut self) -> Result<()> {
             self.clears += 1;
             assert_eq!(
@@ -4146,7 +4162,7 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
         );
         assert_eq!(stopped.load(Ordering::SeqCst), !fail_check);
         assert_eq!(controls.calls, usize::from(!external && !fail_check));
-        assert_eq!(audio.clears, usize::from(!fail_check));
+        assert_eq!(audio.clears, 1);
         if let Some(failure) = failure {
             let expected = match failure {
                 Failure::Check => "test audio check failed",

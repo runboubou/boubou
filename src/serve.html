@@ -647,7 +647,7 @@
     if (!navigator.mediaDevices || !window.AudioWorkletNode) {
       return show('', 'Start talking', 'This browser shares its microphone only with secure pages. Open the https link that Boubou printed.');
     }
-    const talk = session = { epoch: 0, next: 0, playing: new Set() };
+    const talk = session = { epoch: 0, next: 0, replying: false, playing: new Set() };
     show('', 'Connecting', '');
     try {
       // Both created in the tap, so the browser lets them run.
@@ -675,7 +675,13 @@
         ? 'Boubou stopped or the connection dropped.'
         : key ? 'Boubou is not running, is talking with someone else, or this link no longer has the right key.'
           : 'Boubou is not running, is talking with someone else, or needs the whole link that it printed.');
-      socket.onmessage = ({ data }) => (typeof data === 'string' ? clear(talk, JSON.parse(data).clear) : play(talk, data));
+      socket.onmessage = ({ data }) => {
+        if (typeof data !== 'string') return play(talk, data);
+        const message = JSON.parse(data);
+        // What the reply still has queued plays on. The wait for the next reply is no gap.
+        if (message.finish) talk.replying = false;
+        else clear(talk, message.clear);
+      };
       const capture = new AudioWorkletNode(microphone, 'frames');
       capture.port.onmessage = ({ data }) => {
         if (socket.readyState !== WebSocket.OPEN) return;
@@ -703,6 +709,9 @@
     source.connect(speaker.destination);
     // Chunks play back to back; after a gap, a short lead absorbs network jitter.
     const at = Math.max(talk.next, speaker.currentTime + 0.05);
+    // Silence inside a reply, with the lead, because the listener hears that too.
+    const gap = talk.replying ? Math.round((at - talk.next) * 24000) : 0;
+    talk.replying = true;
     source.start(at);
     talk.next = at + buffer.duration;
     playing.add(source);
@@ -715,7 +724,7 @@
     source.onended = () => {
       // Interrupted speech is not reported: Boubou has already stopped counting it.
       if (playing.delete(source) && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ epoch, played: pcm.length }));
+        socket.send(JSON.stringify({ epoch, played: pcm.length, gap }));
       }
     };
   }
@@ -726,6 +735,7 @@
     character.hush();
     talk.epoch = epoch;
     talk.next = 0;
+    talk.replying = false;
   }
 
   button.onclick = () => (session ? end(session, privacy) : start());

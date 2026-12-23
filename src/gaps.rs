@@ -1,0 +1,363 @@
+//! Counts the silence inside a reply while it plays. Every player has a `Meter`. The session
+//! loop takes what it found and prints it with `BOUBOU_TRACE=1`, as numbers only.
+
+use std::collections::VecDeque;
+
+/// Samples per millisecond at 24 kHz.
+const MS: usize = 24;
+
+/// What a player found since it was last asked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stats {
+    /// The first audible sample of a reply left the queue, not yet the speaker. A Mac and a phone
+    /// report only finished buffers, so there it is up to one buffer of 100 ms late.
+    First,
+    /// A reply played to its end or was stopped.
+    Reply(Reply),
+}
+
+/// Lengths are in samples.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reply {
+    /// How often the player ran dry between the first and the last sample.
+    pub gaps: usize,
+    pub gap: usize,
+    pub longest: usize,
+    /// The least that was queued while more of the reply was to come. For a reply that was
+    /// queued whole, its length. Up to one buffer too high on a Mac and a phone.
+    pub low: usize,
+    /// How often the device itself got audio too late. Only ALSA tells: cpal 0.18.2 reports no
+    /// late output on Windows.
+    pub device_xruns: Option<usize>,
+}
+
+/// Prints everything that `take` still has. Call it outside the audio callback.
+pub(crate) fn report(mut take: impl FnMut() -> Option<Stats>) {
+    while let Some(stats) = take() {
+        match stats {
+            Stats::First => crate::trace("playback.first", format_args!("")),
+            Stats::Reply(reply) => crate::trace("playback.reply", format_args!("{reply}")),
+        }
+    }
+}
+
+impl std::fmt::Display for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "gaps={} gap_ms={} longest_ms={} low_ms={}",
+            self.gaps,
+            self.gap / MS,
+            self.longest / MS,
+            self.low / MS
+        )?;
+        if let Some(xruns) = self.device_xruns {
+            write!(f, " device_xruns={xruns}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Follows the replies in a player's queue. The session adds and removes them. An audio callback
+/// only updates counts.
+pub(crate) struct Meter {
+    replies: VecDeque<Playing>,
+    /// Whether the player calls `underran`.
+    pub(crate) reports_xruns: bool,
+}
+
+#[derive(Default)]
+struct Playing {
+    stats: Reply,
+    /// Samples that have left the queue, and that still wait there.
+    taken: usize,
+    queued: usize,
+    /// Where the first audible sample is.
+    first: Option<usize>,
+    told: bool,
+    /// It has begun to play, and has played since audio was last added.
+    began: bool,
+    drained: bool,
+    /// The silence since its last sample, which is a gap only once more of it follows.
+    dry: usize,
+    finished: bool,
+}
+
+impl Playing {
+    fn count(&mut self, gap: usize) {
+        self.stats.gaps += 1;
+        self.stats.gap += gap;
+        self.stats.longest = self.stats.longest.max(gap);
+        self.stats.low = 0;
+    }
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self {
+            // Rarely grows, and then only on the session's thread.
+            replies: VecDeque::with_capacity(16),
+            reports_xruns: false,
+        }
+    }
+}
+
+impl Meter {
+    /// Audio was queued. It continues the last reply, unless that was finished or stopped.
+    pub(crate) fn push(&mut self, pcm: &[i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        if self.replies.back().is_none_or(|reply| reply.finished) {
+            let mut reply = Playing::default();
+            reply.stats.device_xruns = self.reports_xruns.then_some(0);
+            self.replies.push_back(reply);
+        }
+        let reply = self.replies.back_mut().expect("an open reply");
+        if reply.first.is_none() {
+            let audible = pcm.iter().position(|&sample| sample != 0);
+            reply.first = audible.map(|at| reply.taken + reply.queued + at);
+        }
+        if !reply.began {
+            reply.stats.low = reply.queued + pcm.len();
+        } else if std::mem::take(&mut reply.drained) {
+            reply.stats.low = reply.stats.low.min(reply.queued);
+        }
+        reply.queued += pcm.len();
+    }
+
+    /// The last reply has no more audio.
+    pub(crate) fn finish(&mut self) {
+        if let Some(reply) = self.replies.back_mut() {
+            reply.finished = true;
+        }
+    }
+
+    /// The queue was dropped.
+    pub(crate) fn clear(&mut self) {
+        self.replies.retain_mut(|reply| {
+            reply.queued = 0;
+            reply.finished = true;
+            reply.began
+        });
+    }
+
+    /// The first reply in the queue is playing, though the player has not reported any of it.
+    pub(crate) fn playing(&mut self) {
+        if let Some(reply) = self.replies.iter_mut().find(|reply| reply.queued > 0) {
+            (reply.began, reply.drained) = (true, true);
+        }
+    }
+
+    /// This many samples left the queue, and then it was dry for `dry` samples.
+    pub(crate) fn played(&mut self, mut count: usize, dry: usize) {
+        for reply in &mut self.replies {
+            let own = count.min(reply.queued);
+            count -= own;
+            if own > 0 {
+                let gap = std::mem::take(&mut reply.dry);
+                if gap > 0 {
+                    reply.count(gap);
+                }
+                reply.queued -= own;
+                reply.taken += own;
+                (reply.began, reply.drained) = (true, true);
+            }
+            if reply.began {
+                reply.dry += dry;
+            }
+        }
+    }
+
+    /// The player itself found a gap before audio that is still queued.
+    pub(crate) fn gap(&mut self, samples: usize) {
+        if samples > 0
+            && let Some(reply) = self.replies.iter_mut().find(|reply| reply.queued > 0)
+        {
+            reply.count(samples);
+        }
+    }
+
+    /// The device got audio too late this often, whatever was queued.
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) fn underran(&mut self, count: usize) {
+        let playing = |reply: &&mut Playing| reply.began && (reply.queued > 0 || !reply.finished);
+        if let Some(reply) = self.replies.iter_mut().find(playing)
+            && let Some(xruns) = &mut reply.stats.device_xruns
+        {
+            *xruns += count;
+        }
+    }
+
+    /// The next thing to report, in the order of the replies.
+    pub(crate) fn take(&mut self) -> Option<Stats> {
+        let reply = self.replies.front_mut()?;
+        if !reply.told && reply.first.is_some_and(|first| first < reply.taken) {
+            reply.told = true;
+            return Some(Stats::First);
+        }
+        if !reply.finished || reply.queued > 0 {
+            return None;
+        }
+        let reply = self.replies.pop_front()?;
+        Some(Stats::Reply(reply.stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One device callback.
+    const TICK: usize = 10 * MS;
+
+    /// Plays `ms` with a callback every 10 ms, as a device does whether audio is there or not.
+    fn wait(meter: &mut Meter, queue: &mut usize, ms: usize) {
+        for _ in 0..ms / 10 {
+            let count = (*queue).min(TICK);
+            *queue -= count;
+            meter.played(count, TICK - count);
+        }
+    }
+
+    fn push(meter: &mut Meter, queue: &mut usize, ms: usize) {
+        meter.push(&vec![1; ms * MS]);
+        *queue += ms * MS;
+    }
+
+    fn lines(meter: &mut Meter) -> Vec<String> {
+        std::iter::from_fn(|| meter.take())
+            .map(|stats| match stats {
+                Stats::First => "first".into(),
+                Stats::Reply(reply) => reply.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stall_is_one_gap_on_an_empty_queue_and_only_a_lower_reserve_under_queued_speech() {
+        for stall in [10, 50, 100, 250] {
+            for (reserve, expected) in [
+                (
+                    0,
+                    format!("gaps=1 gap_ms={stall} longest_ms={stall} low_ms=0"),
+                ),
+                (
+                    300,
+                    format!("gaps=0 gap_ms=0 longest_ms=0 low_ms={}", 300 - stall),
+                ),
+            ] {
+                let (mut meter, mut queue) = (Meter::default(), 0);
+                push(&mut meter, &mut queue, 100 + reserve);
+                wait(&mut meter, &mut queue, 100 + stall);
+                push(&mut meter, &mut queue, 400);
+                wait(&mut meter, &mut queue, 1_000);
+                // The end can come long after the last sample.
+                meter.finish();
+                wait(&mut meter, &mut queue, 500);
+                assert_eq!(lines(&mut meter), ["first".to_owned(), expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn gaps_add_up_and_the_longest_stands() {
+        let (mut meter, mut queue) = (Meter::default(), 0);
+        for stall in [50, 100, 10, 0] {
+            push(&mut meter, &mut queue, 100);
+            wait(&mut meter, &mut queue, 100 + stall);
+        }
+        meter.finish();
+        assert_eq!(
+            lines(&mut meter),
+            ["first", "gaps=3 gap_ms=160 longest_ms=100 low_ms=0"]
+        );
+    }
+
+    #[test]
+    fn idle_time_an_end_and_a_stop_count_nothing() {
+        let (mut meter, mut queue) = (Meter::default(), 0);
+        wait(&mut meter, &mut queue, 1_000);
+        meter.finish();
+        meter.clear();
+        assert_eq!(lines(&mut meter), [""; 0], "nothing has played");
+
+        // A stop while audio is queued, and one while the player is dry.
+        for played in [100, 400] {
+            push(&mut meter, &mut queue, 200);
+            wait(&mut meter, &mut queue, played);
+            meter.clear();
+            queue = 0;
+            // The runner ends a stopped reply later.
+            wait(&mut meter, &mut queue, 500);
+            meter.finish();
+            assert_eq!(
+                lines(&mut meter),
+                ["first", "gaps=0 gap_ms=0 longest_ms=0 low_ms=200"]
+            );
+        }
+
+        // One that never began gives no line.
+        push(&mut meter, &mut queue, 200);
+        meter.clear();
+        assert_eq!(lines(&mut meter), [""; 0]);
+    }
+
+    #[test]
+    fn queued_replies_are_reported_apart_and_the_wait_between_them_is_no_gap() {
+        for wait_between in [0, 300] {
+            let (mut meter, mut queue) = (Meter::default(), 0);
+            push(&mut meter, &mut queue, 100);
+            meter.finish();
+            wait(&mut meter, &mut queue, wait_between);
+            push(&mut meter, &mut queue, 100);
+            meter.finish();
+            wait(&mut meter, &mut queue, 200);
+            let reply = "gaps=0 gap_ms=0 longest_ms=0 low_ms=100";
+            assert_eq!(lines(&mut meter), ["first", reply, "first", reply]);
+        }
+    }
+
+    #[test]
+    fn the_first_sample_is_the_first_one_that_can_be_heard() {
+        let mut meter = Meter::default();
+        meter.push(&[0; TICK]);
+        meter.push(&[0, 0, 5]);
+        meter.played(TICK + 2, 0);
+        assert_eq!(meter.take(), None);
+        meter.played(1, 0);
+        assert_eq!(meter.take(), Some(Stats::First));
+        assert_eq!(meter.take(), None);
+
+        // A silent reply still ends.
+        let mut meter = Meter::default();
+        meter.push(&[0; TICK]);
+        meter.finish();
+        meter.played(TICK, 0);
+        assert!(matches!(meter.take(), Some(Stats::Reply(_))));
+        assert_eq!(meter.take(), None);
+    }
+
+    #[test]
+    fn device_underruns_count_only_during_a_reply() {
+        let mut meter = Meter {
+            reports_xruns: true,
+            ..Meter::default()
+        };
+        meter.underran(5);
+        meter.push(&[1; 2 * TICK]);
+        meter.underran(5);
+        meter.played(TICK, 0);
+        meter.underran(2);
+        meter.finish();
+        meter.played(TICK, 0);
+        meter.underran(5);
+        assert_eq!(
+            lines(&mut meter),
+            [
+                "first",
+                "gaps=0 gap_ms=0 longest_ms=0 low_ms=20 device_xruns=2"
+            ]
+        );
+    }
+}

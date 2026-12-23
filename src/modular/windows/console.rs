@@ -22,6 +22,7 @@ pub(in crate::windows) mod mic;
 pub(in crate::windows) mod packets;
 
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
+use crate::gaps;
 use anyhow::{Result, bail, ensure};
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
@@ -100,6 +101,22 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     voice: &mut impl Voice,
     input: &Receiver<io::Result<String>>,
     out: &mut impl Write,
+    now: impl FnMut() -> Instant,
+) -> Result<()> {
+    let result = take_turns(guest, runner, sink, voice, input, out, now);
+    // An error, such as Ctrl+C, also ends the reply that still plays.
+    let cleared = sink.clear().map_err(playback);
+    gaps::report(|| sink.take_stats());
+    result.and(cleared)
+}
+
+fn take_turns<R: Holds, S: Sink>(
+    guest: &mut impl Guest<R, S>,
+    runner: &mut R,
+    sink: &mut S,
+    voice: &mut impl Voice,
+    input: &Receiver<io::Result<String>>,
+    out: &mut impl Write,
     mut now: impl FnMut() -> Instant,
 ) -> Result<()> {
     let mut talk = Conversation::new(now());
@@ -151,7 +168,6 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
             }
             Floor::Release => {
                 voice.discard(now());
-                queue.clear(sink)?;
                 return Ok(());
             }
         }

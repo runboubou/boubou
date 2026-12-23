@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     audio::Device,
     check_cancel,
+    gaps::Stats,
     link::{self, Game},
     live::Speaker,
     owner::MailboxWriter,
@@ -247,11 +248,17 @@ impl Device for Captions {
     fn enqueue(&mut self, _: &[i16]) -> Result<()> {
         Ok(())
     }
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn clear(&mut self) -> Result<()> {
         Ok(())
     }
     fn pending_samples(&self) -> usize {
         0
+    }
+    fn take_stats(&mut self) -> Option<Stats> {
+        None
     }
     fn check_error(&self) -> Result<()> {
         Ok(())
@@ -385,7 +392,7 @@ pub fn run(
                     &mut panel,
                     &stop,
                 )?;
-                speaker.chunks.clear();
+                speaker.forget();
             }
             if let Some((index, epoch)) = &selected
                 && games[*index].reserved() != Some(epoch)

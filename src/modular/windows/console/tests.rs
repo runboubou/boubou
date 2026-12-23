@@ -1,4 +1,5 @@
 use super::*;
+use crate::gaps::Stats;
 use crate::windows::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use crate::windows::playback::PlaybackError;
 use crate::windows::turn::{FakeSink, Runner, Script, Talk, queue::Queue, request};
@@ -108,6 +109,14 @@ impl Sink for Draining {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.0.set(self.0.get() + pcm.len());
         Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        Ok(())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        None
     }
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
@@ -304,9 +313,15 @@ fn runner_errors_end_the_conversation_unchanged() {
         .events
         .extend(reply("a", &["One"], &[1; 10]).into_iter().take(3));
     runner.events.push_back(Err("The T1 runner stopped."));
-    let (result, out) = talk(&mut runner, &mut instant(), &typed(&["private-typed-text"]));
-    assert_eq!(result.unwrap_err().to_string(), "The T1 runner stopped.");
-    assert_eq!(out, "One");
+    let mut sink = instant();
+    let lines = crate::trace::traced(|| {
+        let (result, out) = talk(&mut runner, &mut sink, &typed(&["private-typed-text"]));
+        assert_eq!(result.unwrap_err().to_string(), "The T1 runner stopped.");
+        assert_eq!(out, "One");
+    });
+    // The reply it cut off still gets its line.
+    let last = lines.last().unwrap();
+    assert!(last.starts_with("playback.reply gaps=0 "), "{lines:?}");
 }
 
 #[test]

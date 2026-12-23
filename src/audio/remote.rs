@@ -2,7 +2,7 @@
 //! exchanges PCM16 with Boubou over a WebSocket: 20 ms frames at 16 kHz in, 24 kHz speech out.
 //! Boubou marks the frames that hold the person's speech, as the native devices do.
 
-use super::{CaptureFrame, CapturedAudio, Device, Gate, Playback, Speech};
+use super::{CaptureFrame, CapturedAudio, Device, Gate, Playback, Speech, Stats};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -26,7 +26,8 @@ const UNRESPONSIVE: Duration = Duration::from_secs(5);
 
 /// Owns one browser connection; dropping it closes the connection.
 pub struct Remote {
-    /// Messages for the page: binary speech, or the playback epoch that replaces what it holds.
+    /// Messages for the page: binary speech, the end of a reply, or the playback epoch that
+    /// replaces what it holds.
     outgoing: Sender<Message>,
     playback: Arc<Mutex<Playback>>,
     gone: Arc<AtomicBool>,
@@ -68,12 +69,24 @@ impl Remote {
 
 impl Device for Remote {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
-        self.playback.lock().expect("audio playback lock").pending += pcm.len();
+        self.playback
+            .lock()
+            .expect("audio playback lock")
+            .push(pcm, Instant::now());
         for chunk in pcm.chunks(CHUNK) {
             let bytes: Vec<u8> = chunk.iter().copied().flat_map(i16::to_le_bytes).collect();
             // A browser that left is reported by `check_error`.
             let _ = self.outgoing.send(Message::Binary(bytes.into()));
         }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        playback.meter.finish();
+        drop(playback);
+        let finish = json!({"finish": true}).to_string();
+        let _ = self.outgoing.send(Message::Text(finish.into()));
         Ok(())
     }
 
@@ -86,6 +99,11 @@ impl Device for Remote {
 
     fn pending_samples(&self) -> usize {
         self.playback.lock().expect("audio playback lock").pending
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        playback.meter.take()
     }
 
     fn check_error(&self) -> Result<()> {
@@ -164,10 +182,12 @@ fn exchange<S: Read + Write>(
                     bail!("the browser sent an unknown message");
                 };
                 played = Instant::now();
-                playback
-                    .lock()
-                    .expect("audio playback lock")
-                    .acknowledge(epoch, count as usize);
+                let mut playback = playback.lock().expect("audio playback lock");
+                // Silence that the page heard just before these samples.
+                if let Some(gap) = report["gap"].as_u64() {
+                    playback.gap(epoch, gap as usize);
+                }
+                playback.acknowledge(epoch, count as usize);
             }
             Ok(Message::Close(_)) => {
                 // Sends the closing reply that reading queued, so the page closes cleanly.
@@ -306,6 +326,40 @@ mod tests {
         report(&mut browser, 1, 480);
         until("the current report", || remote.pending_samples() == 0);
         remote.check_error().unwrap();
+    }
+
+    #[test]
+    fn the_page_learns_where_a_reply_ends_and_tells_what_it_heard_of_it() {
+        let (mut remote, _captured, mut browser) = connect();
+        let mut lines = Vec::new();
+        for gaps in [[0, 1_200], [0, 0]] {
+            for _ in gaps {
+                remote.enqueue(&[1; CHUNK]).unwrap();
+            }
+            remote.finish().unwrap();
+            assert!(browser.read().unwrap().is_binary());
+            assert!(browser.read().unwrap().is_binary());
+            assert_eq!(
+                browser.read().unwrap(),
+                Message::Text(r#"{"finish":true}"#.into())
+            );
+            for gap in gaps {
+                let report = json!({"epoch": 0, "played": CHUNK, "gap": gap}).to_string();
+                browser.send(Message::Text(report.into())).unwrap();
+            }
+        }
+        until("both replies", || {
+            lines.extend(std::iter::from_fn(|| remote.take_stats()));
+            lines.len() == 4
+        });
+        let replies: Vec<_> = lines
+            .iter()
+            .filter_map(|stats| match stats {
+                Stats::First => None,
+                Stats::Reply(reply) => Some((reply.gaps, reply.gap, reply.longest)),
+            })
+            .collect();
+        assert_eq!(replies, [(1, 1_200, 1_200), (0, 0, 0)]);
     }
 
     #[test]

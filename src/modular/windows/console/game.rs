@@ -185,6 +185,8 @@ impl Host for Loading {
 
     fn play(&mut self, _pcm: Vec<i16>) {}
 
+    fn finish(&mut self) {}
+
     fn playback_outcome(&mut self) -> DeliveryStatus {
         DeliveryStatus::Failed
     }
@@ -247,6 +249,10 @@ impl<S: Sink> Host for Desk<'_, S> {
 
     fn play(&mut self, pcm: Vec<i16>) {
         self.queue.push(pcm);
+    }
+
+    fn finish(&mut self) {
+        self.queue.finish();
     }
 
     fn silence(&mut self) -> Result<()> {
@@ -449,4 +455,37 @@ fn tick_game<S: Sink>(
         (false, true) => Floor::Back,
         (false, false) => Floor::Free,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::turn::FakeSink;
+
+    #[test]
+    fn each_reply_of_a_linked_game_ends_on_the_speaker() {
+        let mut sink = FakeSink {
+            instant: true,
+            ..FakeSink::default()
+        };
+        let mut queue = Queue::default();
+        let mut desk = Desk {
+            runner: &mut Owner::default(),
+            sink: &mut sink,
+            queue: &mut queue,
+            desktop: false,
+            shown: Vec::new(),
+        };
+        for _ in 0..2 {
+            desk.play(vec![1; 480]);
+            desk.finish();
+        }
+        let lines = crate::trace::traced(|| {
+            for _ in 0..2 {
+                queue.refill(&mut sink).unwrap();
+            }
+        });
+        let reply = "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=20";
+        assert_eq!(lines, ["playback.first ", reply, "playback.first ", reply]);
+    }
 }

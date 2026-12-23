@@ -7,6 +7,7 @@ pub(crate) mod macos_devices;
 pub(crate) mod reference;
 mod remote;
 
+use crate::gaps::{Meter, Stats};
 #[cfg(target_os = "macos")]
 use anyhow::{Context, bail, ensure};
 use anyhow::{Result, anyhow};
@@ -24,9 +25,11 @@ use std::{
         mpsc::{self, Receiver, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
 };
-use std::{io::Read, time::Instant};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 #[cfg(target_os = "linux")]
 pub use linux::Audio;
@@ -97,9 +100,13 @@ pub const CAPTURE_QUEUE: usize = 250;
 pub trait Device {
     /// Schedules PCM16 mono audio at 24 kHz.
     fn enqueue(&mut self, pcm: &[i16]) -> Result<()>;
+    /// The reply that was scheduled last has no more audio. Changes nothing that plays.
+    fn finish(&mut self) -> Result<()>;
     /// Discards scheduled audio that has not played yet.
     fn clear(&mut self) -> Result<()>;
     fn pending_samples(&self) -> usize;
+    /// What the replies' playback was like, one thing at a time.
+    fn take_stats(&mut self) -> Option<Stats>;
     /// A route change can retire queued samples without playing them.
     fn take_discarded(&mut self) -> bool {
         false
@@ -184,17 +191,38 @@ pub struct Audio {
     error: Arc<Mutex<Option<String>>>,
 }
 
+/// The queue of a device that reports each buffer once it has finished.
 #[derive(Default)]
 struct Playback {
     epoch: u64,
     pending: usize,
     discarded: bool,
+    meter: Meter,
+    pushed: Option<Instant>,
 }
 
 impl Playback {
+    fn push(&mut self, pcm: &[i16], now: Instant) {
+        // Audio queued in one go is one reserve. A device callback later, some of it has played.
+        let callback = Duration::from_millis(10);
+        if (self.pushed.replace(now)).is_some_and(|last| now.duration_since(last) >= callback) {
+            self.meter.playing();
+        }
+        self.pending += pcm.len();
+        self.meter.push(pcm);
+    }
+
     fn acknowledge(&mut self, epoch: u64, count: usize) {
         if epoch == self.epoch {
             self.pending = self.pending.saturating_sub(count);
+            self.meter.played(count, 0);
+        }
+    }
+
+    /// The device found this many samples of silence before a buffer that has not finished.
+    fn gap(&mut self, epoch: u64, samples: usize) {
+        if epoch == self.epoch {
+            self.meter.gap(samples);
         }
     }
 
@@ -202,6 +230,8 @@ impl Playback {
         self.epoch = self.epoch.wrapping_add(1);
         self.pending = 0;
         self.discarded = false;
+        self.meter.playing();
+        self.meter.clear();
         self.epoch
     }
 }
@@ -253,18 +283,25 @@ impl NativeCapture {
 
 #[cfg(any(target_os = "macos", test))]
 fn playback_event(payload: &[u8]) -> Result<(u64, u64)> {
-    let &[epoch, count] = payload.as_chunks::<8>().0 else {
-        return Err(anyhow!(
+    gap_event(payload).and_then(|(epoch, count)| {
+        if count > 24_000 * 30 {
+            return Err(anyhow!(
+                "The audio helper returned an invalid playback event"
+            ));
+        }
+        Ok((epoch, count))
+    })
+}
+
+/// Silence inside a reply can last longer than the queue.
+#[cfg(any(target_os = "macos", test))]
+fn gap_event(payload: &[u8]) -> Result<(u64, u64)> {
+    match (payload.as_chunks::<8>().0, payload.len()) {
+        (&[epoch, count], 16) => Ok((u64::from_le_bytes(epoch), u64::from_le_bytes(count))),
+        _ => Err(anyhow!(
             "The audio helper returned an invalid playback event"
-        ));
-    };
-    let count = u64::from_le_bytes(count);
-    if payload.len() != 16 || count > 24_000 * 30 {
-        return Err(anyhow!(
-            "The audio helper returned an invalid playback event"
-        ));
+        )),
     }
-    Ok((u64::from_le_bytes(epoch), count))
 }
 
 #[cfg(target_os = "macos")]
@@ -390,6 +427,11 @@ impl Audio {
                                 u64::from_le_bytes(payload.try_into().expect("eight bytes"));
                             crate::trace("playback.clear.applied", format_args!("epoch={epoch}"));
                         }
+                        8 => {
+                            let (epoch, samples) = gap_event(&payload)?;
+                            let mut state = progress.lock().expect("audio playback lock");
+                            state.gap(epoch, samples as usize);
+                        }
                         _ => bail!("The audio helper returned an unknown event"),
                     }
                 }
@@ -443,7 +485,7 @@ impl Device for Audio {
                 "The response exceeded the 30-second playback queue. Interrupt it and try a shorter question."
             );
         }
-        state.pending += pcm.len();
+        state.push(pcm, Instant::now());
         let epoch = state.epoch;
         drop(state);
         let mut payload = Vec::with_capacity(8 + pcm.len() * 2);
@@ -453,6 +495,15 @@ impl Device for Audio {
         }
         self.command(1, &payload)
             .context("Could not send speech to the audio device")
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let mut state = self.playback.lock().expect("audio playback lock");
+        state.meter.finish();
+        let epoch = state.epoch;
+        drop(state);
+        self.command(4, &epoch.to_le_bytes())
+            .context("Could not end the speech at the audio device")
     }
 
     /// Also stops the currently playing native buffer.
@@ -469,6 +520,11 @@ impl Device for Audio {
 
     fn pending_samples(&self) -> usize {
         self.playback.lock().expect("audio playback lock").pending
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        let mut state = self.playback.lock().expect("audio playback lock");
+        state.meter.take()
     }
 
     fn take_discarded(&mut self) -> bool {
@@ -741,9 +797,8 @@ mod tests {
     #[test]
     fn an_interrupted_buffer_cannot_retire_new_playback() {
         let mut playback = Playback {
-            epoch: 0,
             pending: 2400,
-            discarded: false,
+            ..Playback::default()
         };
         let epoch = playback.clear();
         assert_eq!(playback.pending, 0);
@@ -827,7 +882,7 @@ mod tests {
         let mut playback = Playback {
             epoch: 7,
             pending: 960,
-            discarded: false,
+            ..Playback::default()
         };
         let mut event = [0; 16];
         event[..8].copy_from_slice(&7_u64.to_le_bytes());
@@ -854,6 +909,73 @@ mod tests {
         );
         playback.acknowledge(epoch, 240);
         assert_eq!(playback.pending, 0);
+    }
+
+    #[test]
+    fn a_device_that_reports_whole_buffers_counts_its_own_gaps() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut playback = Playback::default();
+        let reply = |stats| match stats {
+            Some(Stats::Reply(reply)) => reply.to_string(),
+            stats => panic!("unexpected {stats:?}"),
+        };
+        for _ in 0..3 {
+            playback.push(&[1; 2_400], start);
+        }
+        assert_eq!(playback.meter.take(), None);
+        // Half of the first buffer has played by now, which the device has not told yet.
+        playback.push(&[1; 2_400], at(50));
+        playback.acknowledge(0, 7_200);
+        assert_eq!(playback.meter.take(), Some(Stats::First));
+        playback.acknowledge(0, 2_400);
+        playback.meter.finish();
+        assert_eq!(
+            reply(playback.meter.take()),
+            "gaps=0 gap_ms=0 longest_ms=0 low_ms=300"
+        );
+
+        // The gap is known before the buffer after it has finished, or even the one before it.
+        playback.push(&[1; 2_400], at(1_000));
+        playback.push(&[1; 2_400], at(1_350));
+        playback.gap(0, 6_000);
+        playback.gap(7, 6_000);
+        playback.meter.finish();
+        playback.push(&[1; 2_400], at(1_360));
+        playback.acknowledge(0, 4_800);
+        assert_eq!(playback.meter.take(), Some(Stats::First));
+        assert_eq!(
+            reply(playback.meter.take()),
+            "gaps=1 gap_ms=250 longest_ms=250 low_ms=0"
+        );
+
+        // A stop ends a reply whose first buffer has not finished, and a late gap is not the
+        // next one's.
+        let stopped = playback.epoch;
+        playback.clear();
+        assert_eq!(
+            reply(playback.meter.take()),
+            "gaps=0 gap_ms=0 longest_ms=0 low_ms=100"
+        );
+        playback.push(&[1; 2_400], at(1_400));
+        playback.gap(stopped, 2_400);
+        playback.acknowledge(playback.epoch, 2_400);
+        playback.meter.finish();
+        assert_eq!(playback.meter.take(), Some(Stats::First));
+        assert_eq!(
+            reply(playback.meter.take()),
+            "gaps=0 gap_ms=0 longest_ms=0 low_ms=100"
+        );
+    }
+
+    #[test]
+    fn a_gap_can_be_longer_than_the_playback_queue() {
+        let mut event = [0; 16];
+        event[..8].copy_from_slice(&7_u64.to_le_bytes());
+        event[8..].copy_from_slice(&(24_000 * 31_u64).to_le_bytes());
+        assert_eq!(gap_event(&event).unwrap(), (7, 24_000 * 31));
+        assert!(playback_event(&event).is_err());
+        assert!(gap_event(&event[..15]).is_err());
     }
 
     #[test]

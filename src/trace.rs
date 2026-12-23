@@ -43,7 +43,7 @@ thread_local! {
 }
 
 /// Runs this with the trace on, and returns its lines.
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 pub(crate) fn traced(run: impl FnOnce()) -> Vec<String> {
     KEPT.set(Some(Vec::new()));
     run();

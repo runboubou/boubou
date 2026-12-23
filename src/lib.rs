@@ -5,6 +5,7 @@
 mod assets;
 mod audio;
 mod backend;
+mod gaps;
 mod library;
 mod link;
 mod liquid;
