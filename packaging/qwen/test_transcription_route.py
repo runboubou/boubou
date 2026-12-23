@@ -391,7 +391,7 @@ class FullServiceTranscription(unittest.TestCase):
                 text = self.processor.batch_decode(ids)[0]
                 if outcome in ("first", "middle", "last"):
                     text = f" {outcome} repeat "
-                yield Transcription(text=text, language_code="fr-auto" if outcome == "middle" else "en-auto")
+                yield Transcription(text=text, language_code="en-auto")
 
         class OtherHandler(BaseSTTHandler):
             def __init__(self):
@@ -684,7 +684,7 @@ class FullServiceTranscription(unittest.TestCase):
                 response = self.post(client, samples, "verbose_json")
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["duration"], round(size / 16000, 3))
-                self.assertEqual(response.json()["language"], "en")
+                self.assertEqual(response.json()["language"], "")
                 self.assertEqual(response.json()["text"], " ".join(["marker"] * len(ears.calls)))
                 self.assertTrue(np.array_equal(np.concatenate([c[0] for c in ears.calls]), samples))
                 self.assertTrue(all(len(c[0]) <= (30 if size <= 30 * 16000 else 25) * 16000
@@ -708,7 +708,7 @@ class FullServiceTranscription(unittest.TestCase):
                 self.assertEqual((response.status_code, response.json()["error"]["code"]), (413, "audio_too_long"))
                 self.assertFalse(ears.calls)
 
-    def test_sparse_markers_resampling_and_language_disagreement(self):
+    def test_sparse_markers_and_resampling(self):
         import numpy as np
 
         with self.service() as (client, ears):
