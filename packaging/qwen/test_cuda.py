@@ -466,6 +466,7 @@ class EarlyStop(unittest.TestCase):
     def test_parakeet_after_the_load(self):
         (self.root / "libraries/nano_parakeet.py").write_text(
             "hf_hub_download = None\ndef from_pretrained(*args, **kwargs): pass\n")
+        (self.root / "libraries/torch.py").write_text("def set_num_threads(count): pass\n")
         self.check("soundfile", "cuda.py", "serve-transcription", [PrivateTranscription.path])
 
     def test_whisper_on_a_mac(self):
