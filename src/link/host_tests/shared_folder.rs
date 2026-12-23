@@ -383,6 +383,298 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     assert_eq!(host.restarts, [true, false, true, false]);
 }
 
+/// The app in this greeting links, sends these messages and leaves. The model has no answer to
+/// "Hm?". Returns the welcome, everything that the runner got and the rest of the app's mail,
+/// without heartbeats and with placeholders for what differs between two equal conversations.
+fn conversation(
+    (home, game, host): (&Home, &mut Game, &mut Scripted),
+    epoch: &str,
+    greeting: &Value,
+    messages: &[Value],
+) -> [Vec<Value>; 3] {
+    // An app that comes back finds its folder and its old files.
+    let mailbox = std::mem::ManuallyDrop::new(home.add(greeting["game"].as_str().unwrap()));
+    let send = |s: usize, message: &Value| {
+        let mut message = message.clone();
+        message["v"] = greeting["v"].clone();
+        (message["e"], message["s"]) = (json!(epoch), json!(s));
+        mailbox.app(&[message]);
+    };
+    host.sent.clear();
+    send(1, greeting);
+    list(game, host);
+    let welcome = until(game, host, &mailbox, welcomed(epoch));
+    let alive = status(epoch, 2, welcome["s"].as_u64().unwrap());
+    send(2, &alive);
+    for (message, s) in messages.iter().zip(3..) {
+        host.fails = message["input"] == "Hm?";
+        send(s, message);
+        // One round reads the message, and the next ones the runner's answers.
+        for _ in 0..4 {
+            game.tick_with(host, false).unwrap();
+        }
+    }
+    // On a slow computer, mail can wait for a fresh status.
+    send(messages.len() + 3, &alive);
+    game.tick_with(host, false).unwrap();
+    game.writer
+        .wait_delivered(Instant::now() + Duration::from_secs(5));
+    let mail = mailbox.host();
+    away(game, SILENT.as_millis() as u64);
+    game.tick_with(host, false).unwrap();
+    assert!(game.link.epoch.is_none());
+    [vec![welcome], std::mem::take(&mut host.sent), mail].map(|mut messages| {
+        messages.retain(|m| m["t"] != "status");
+        for message in &mut messages {
+            message.as_object_mut().unwrap().remove("s");
+        }
+        let text = json!(messages).to_string();
+        let text = text.replace(epoch, "EPOCH").replace(&game.link.b, "BOOT");
+        serde_json::from_str(&text.replace(&game.runner_key, "KEY")).unwrap()
+    })
+}
+
+/// `base` with these fields added or replaced.
+fn with(mut base: Value, fields: Value) -> Value {
+    let Value::Object(fields) = fields else {
+        panic!("fields are an object")
+    };
+    base.as_object_mut().unwrap().extend(fields);
+    base
+}
+
+/// The complete welcome of a conversation, with what it confirms.
+fn greeted(version: u64, confirmed: Value) -> Vec<Value> {
+    let welcome = json!({"v": version, "e": "EPOCH", "t": "welcome", "b": "BOOT",
+        "boubou": env!("CARGO_PKG_VERSION"), "voice": false, "text": true, "tier": "T1",
+        "model": "Qwen3.5-4B"});
+    vec![with(welcome, confirmed)]
+}
+
+/// The complete runner messages of a conversation, from their bodies.
+fn requests(bodies: Vec<Value>) -> Vec<Value> {
+    let complete = |(mut body, n): (Value, u32)| {
+        let id = json!(format!("boubou_EPOCH_{n}"));
+        match body["type"].as_str().unwrap() {
+            "conversation.item.create" => body["item"]["id"] = id.clone(),
+            "response.create" => body["response"]["metadata"] = json!({"boubou_request": id}),
+            _ => {}
+        }
+        with(body, json!({"event_id": id}))
+    };
+    bodies.into_iter().zip(1..).map(complete).collect()
+}
+
+fn session(settings: Value) -> Value {
+    json!({"type": "session.update", "session": with(json!({"type": "realtime"}), settings)})
+}
+
+fn first_session(settings: Value) -> Value {
+    let detection = json!({"type": "server_vad", "interrupt_response": false,
+        "create_response": false, "silence_duration_ms": 30_000});
+    let audio = json!({"input": {"turn_detection": detection}});
+    session(with(json!({"tools": [], "audio": audio}), settings))
+}
+
+fn item(text: &str) -> Value {
+    json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": text}]}})
+}
+
+fn reply(response: Value) -> Value {
+    json!({"type": "response.create", "response": response})
+}
+
+#[test]
+fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
+    let home = Home::new();
+    let mut host = Scripted {
+        maximum: Some(262_144),
+        patient: true,
+        prompts: true,
+        reads: true,
+        ..Scripted::default()
+    };
+    let mut game = home.game(&[], Ready::t1(false));
+    let mut run = |epoch: &str, greeting: &Value, messages: &[Value]| {
+        conversation((&home, &mut game, &mut host), epoch, greeting, messages)
+    };
+
+    let line = "Room 41 is open.".repeat(17);
+    let tool =
+        |name: &str| json!({"name": name, "description": "Act.", "parameters": {"type": "object"}});
+    let function = |name: &str| with(tool(name), json!({"type": "function"}));
+    let named =
+        |name: &str| json!({"offered": [name], "tool_choice": {"type": "function", "name": name}});
+    let turn = |r#gen: u64, input: &str, fields: Value| {
+        let turn = json!({"t": "turn", "id": format!("g{gen}"), "gen": r#gen, "input": input,
+            "state": {}, "offered": []});
+        with(turn, fields)
+    };
+    let ask = json!({"t": "ask", "id": "a", "instructions": "Count.", "input": "Two."});
+    let slow_ask = with(ask.clone(), json!({"id": "b", "timeout_ms": 60_000}));
+    let context = item("[context, not said by the user] {}");
+    let no_tools = json!({"tools": [], "tool_choice": "none"});
+    let aside = json!({"conversation": "none", "output_modalities": ["text"],
+        "instructions": "Count.", "input": [item("Two.")["item"]]});
+    let aside = reply(with(aside, no_tools.clone()));
+    let spoken = |text: &str| json!({"type": SPEAK, "text": text, "key": "KEY"});
+    let mail = |version: u64, messages: Vec<Value>| -> Vec<Value> {
+        let envelope = json!({"v": version, "e": "EPOCH"});
+        messages
+            .into_iter()
+            .map(|m| with(m, envelope.clone()))
+            .collect()
+    };
+    let say = |r#gen: u64, text: &str| json!({"t": "say", "turn": format!("g{gen}"), "gen": r#gen, "text": text, "final": true});
+    let answer = |id: &str| json!({"t": "answer", "id": id, "status": "done", "text": ""});
+
+    // Short lines, a few tools and both kinds of fallback. It also sends what only the reader
+    // may use.
+    let guide = with(
+        hello_as("com.example.guide", ""),
+        json!({"v": 2, "instructions": "Use short lines.", "tools": [tool("follow"), tool("wait")],
+            "fallback": {"no_answer": ["What?", "Again?"], "refused": ["No."]},
+            "context_budget": {"total_tokens": 4000}, "max_output_tokens": 60, "rejections": true}),
+    );
+    let guide_messages = [
+        turn(1, "Follow me.", json!({"offered": ["follow", "wait"]})),
+        ask.clone(),
+        slow_ask.clone(),
+        turn(2, "Wait.", named("wait")),
+        turn(3, "Read it.", json!({"reply": line})),
+        turn(4, "Hm?", json!({})),
+    ];
+    let rejected = |message: u64, field: &str, rule: &str| json!({"t": "rejected", "message": message, "field": field, "rule": rule});
+    let guide_conversation = [
+        greeted(
+            2,
+            json!({"decision_model": "disabled", "max_output_tokens": 60, "rejections": true,
+                "context_budget": {"total_tokens": 4000, "maximum_tokens": 262_144}}),
+        ),
+        requests(vec![
+            first_session(
+                json!({"instructions": "Use short lines.", "max_output_tokens": 60,
+                "context_budget": {"total_tokens": 4000}}),
+            ),
+            context.clone(),
+            item("Follow me."),
+            session(json!({"tools": [function("follow"), function("wait")]})),
+            reply(json!({})),
+            aside.clone(),
+            context.clone(),
+            item("Hm?"),
+            reply(no_tools.clone()),
+            spoken("What?"),
+        ]),
+        mail(
+            2,
+            vec![
+                say(1, "Hello."),
+                answer("a"),
+                rejected(5, "timeout_ms", UNCONFIRMED),
+                rejected(6, "tool_choice", UNCONFIRMED),
+                with(
+                    rejected(7, "reply", "a reply has too many characters"),
+                    json!({"maximum": 256}),
+                ),
+                say(4, "What?"),
+            ],
+        ),
+    ];
+
+    // Long lines, a large catalogue and no fallback. It is not told of its useless result.
+    let mut reader = with(
+        hello_as(READER, ""),
+        json!({"v": 2, "instructions": "Read in full.",
+            "tools": (0..500).map(|n| tool(&format!("page{n}"))).collect::<Vec<_>>(),
+            "context_budget": {"total_tokens": 33_002}, "max_output_tokens": 2000,
+            "exact_instructions": true, "app_reply_length": true, "ask_timeout": true,
+            "turn_tool_choice": true, "silent_failure": true, "app_reply": true, "long_reply": true}),
+    );
+    reader.as_object_mut().unwrap().remove("fallback");
+    let reader_messages = [
+        slow_ask,
+        turn(
+            1,
+            "Turn the page.",
+            with(named("page499"), json!({"max_output_tokens": 1500})),
+        ),
+        json!({"t": "result", "call": "none", "status": "done"}),
+        turn(2, "Hm?", json!({})),
+        turn(3, "Read it.", json!({"reply": line})),
+    ];
+    let reader_conversation = [
+        greeted(
+            2,
+            json!({"decision_model": "disabled", "max_output_tokens": 2000,
+                "context_budget": {"total_tokens": 33_002, "maximum_tokens": 262_144},
+                "exact_instructions": true, "app_reply_length": true, "turn_tool_choice": true,
+                "ask_timeout": {"default_ms": 30_000, "maximum_ms": 2_147_483_647_u64},
+                "silent_failure": true, "app_reply": true,
+                "long_reply": {"maximum_characters": 4096}}),
+        ),
+        requests(vec![
+            first_session(
+                json!({"instructions": "Read in full.", "max_output_tokens": 2000,
+                "context_budget": {"total_tokens": 33_002}, "exact_instructions": true,
+                "app_reply_length": true}),
+            ),
+            aside.clone(),
+            context.clone(),
+            item("Turn the page."),
+            reply(
+                json!({"tools": [function("page499")], "max_output_tokens": 1500,
+                "tool_choice": {"type": "function", "name": "page499"}}),
+            ),
+            context.clone(),
+            item("Hm?"),
+            reply(no_tools.clone()),
+            context.clone(),
+            spoken(&line),
+        ]),
+        mail(
+            2,
+            vec![answer("b"), say(1, "Hello."), say(2, ""), say(3, &line)],
+        ),
+    ];
+
+    // Only the fields that every version of BouBou knows.
+    let old = with(
+        hello_as("com.example.old", ""),
+        json!({"tools": [tool("follow")]}),
+    );
+    let old_messages = [
+        turn(1, "Follow me.", json!({"offered": ["follow"]})),
+        ask,
+        turn(2, "Hm?", json!({})),
+    ];
+    let old_conversation = [
+        greeted(1, json!({})),
+        requests(vec![
+            first_session(json!({"instructions": "Speak briefly."})),
+            context.clone(),
+            item("Follow me."),
+            session(json!({"tools": [function("follow")]})),
+            reply(json!({})),
+            aside,
+            context,
+            item("Hm?"),
+            reply(no_tools),
+            spoken("What?"),
+        ]),
+        mail(1, vec![say(1, "Hello."), answer("a"), say(2, "What?")]),
+    ];
+
+    assert_eq!(run("k3h9x0q1", &guide, &guide_messages), guide_conversation);
+    assert_eq!(
+        run("k3h9x0q2", &reader, &reader_messages),
+        reader_conversation
+    );
+    assert_eq!(run("k3h9x0q3", &guide, &guide_messages), guide_conversation);
+    assert_eq!(run("k3h9x0q4", &old, &old_messages), old_conversation);
+}
+
 #[test]
 fn a_report_from_the_shared_folder_reads_no_log_outside_the_apps_own() {
     let (home, elsewhere) = (Home::new(), Mailbox::new());
