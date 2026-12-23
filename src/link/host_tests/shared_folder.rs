@@ -570,6 +570,27 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
     }
 }
 
+/// Linux cannot resolve a path beyond 4096 bytes, but short links still reach the folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_links_in_a_given_folder_whose_path_cannot_be_resolved() {
+    let home = Home::new();
+    let mut given = home.0.0.clone();
+    for step in ["a", "b"] {
+        let deep = given.join(vec!["x".repeat(250); 10].join("/"));
+        fs::create_dir_all(&deep).unwrap();
+        given = home.0.0.join(step);
+        link(&deep, &given);
+    }
+    assert!(given.canonicalize().is_err());
+    let mailbox = Mailbox(given);
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[&mailbox.0]), |_| false);
+    desktop_link(&mut group, &mut host, &mailbox, 2, hello("k3h9x0qa"));
+    assert_eq!(group.selected_lease(), Some((mailbox.0.as_path(), true)));
+    assert_eq!(group.games.len(), 1);
+}
+
 #[test]
 fn a_desktop_app_without_a_fresh_running_status_starts_no_runner() {
     let home = Home::new();

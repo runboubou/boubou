@@ -6,7 +6,7 @@ Make a folder for your app in the [shared folder](#the-shared-folder). BouBou al
 
 ### The shared folder
 
-Create `~/.boubou/apps/<app ID>/` with its parents, readable only by its user, and keep the two files directly in it. `~` is the home folder on macOS, Linux and Windows. BouBou does not create any of these folders. `boubou run`, the Windows developer command and the desktop apps look there from BouBou 0.1.0-beta.23 on. An older BouBou gives no answer there.
+Create `~/.boubou/apps/<app ID>/` with its parents, readable only by its user, and keep the two files directly in it. `~` is the home folder on macOS, Linux and Windows. BouBou does not create any of these folders. `boubou run`, the Windows developer command, the Mac app and the Windows developer desktop look there from BouBou 0.1.0-beta.23 on. An older BouBou gives no answer there.
 
 - **App ID.** 1 to 64 characters: lowercase ASCII letters and digits, in groups joined by a single `.`, `_` or `-`. Use a reverse domain name such as `com.example.reader`. BouBou ignores folders with other names, even one passed with `--game-folder`, and says so once in the terminal if one holds `to_boubou.txt`. The desktop apps do not say so.
 - **Name.** `game` in the `hello` must equal the folder name. Otherwise the `welcome` has the error `update_mod` with the name to use in `fix`, and no session starts.

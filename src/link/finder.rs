@@ -14,7 +14,8 @@ pub(super) const LISTED: usize = 256;
 
 struct Mailbox {
     folder: PathBuf,
-    /// Where it was at the last listing, without links. `None` if it did not exist.
+    /// Where it was at the last listing, without links if the system could resolve them. `None` if
+    /// it did not exist.
     real: Option<PathBuf>,
     /// Its name in the shared folder, which `hello.game` must equal.
     app_id: Option<String>,
@@ -80,8 +81,8 @@ impl Mailboxes {
         matches!(&self.watched[..], [one] if one.folder == folder && one.app_id.as_deref() == app_id)
     }
 
-    /// Where each mailbox was at the last listing, without links, and the app ID that it requires.
-    /// One that did not exist is left out.
+    /// The `real` folder of each mailbox that existed at the last listing, and the app ID that it
+    /// requires.
     #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn found(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
         (self.watched.iter())
@@ -138,7 +139,10 @@ impl Mailboxes {
     fn list(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
         for mailbox in &mut self.watched {
-            mailbox.real = mailbox.folder.canonicalize().ok();
+            let folder = &mailbox.folder;
+            // Some Windows volumes cannot resolve the path of a folder that works.
+            mailbox.real =
+                (folder.canonicalize().ok()).or_else(|| folder.is_dir().then(|| folder.clone()));
         }
         let Some(shared) = &self.apps else {
             return notes;
