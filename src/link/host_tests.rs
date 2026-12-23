@@ -233,6 +233,28 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
 }
 
 #[test]
+fn an_app_in_a_given_folder_itself_is_welcomed_and_answered() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted::default();
+    // Without a home folder, the test stays out of the real mailboxes.
+    let folders = places(
+        include_str!("mailboxes.json"),
+        None,
+        vec![mailbox.0.clone()],
+    );
+    let mut game = Game::new(folders, Ready::t1(false)).unwrap();
+    mailbox.app(&[hello("k3h9x0qa")]);
+    until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["text"] == true
+    });
+    app(&mailbox, 1, [status("k3h9x0qa", 2, 1), turn(3)]);
+    let say = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(say["text"], "Hello.");
+}
+
+#[test]
 fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut() {
     for expected in ["completed", "interrupted", "text_only"] {
         let mailbox = Mailbox::new();

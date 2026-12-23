@@ -5842,8 +5842,31 @@ fn the_shipped_mailboxes_are_under_home_and_given_game_folders_follow() {
             home.join("Zomboid/Lua/Someone"),
             "one/mod_storage/someone".into(),
             "one/Lua/Someone".into(),
+            "one".into(),
             "two/mod_storage/someone".into(),
             "two/Lua/Someone".into(),
+            "two".into(),
+        ]
+    );
+}
+
+#[test]
+fn a_folder_given_in_several_ways_is_listed_once() {
+    let home = dirs::home_dir().unwrap();
+    let given = ["one", "one", "one/Lua/Someone"].map(PathBuf::from);
+    let given = given.into_iter().chain([home.join("Zomboid/Lua/Someone")]);
+    assert_eq!(
+        folders(given.collect()),
+        [
+            home.join("Zomboid/mod_storage/someone"),
+            home.join("Zomboid/Lua/Someone"),
+            "one/mod_storage/someone".into(),
+            "one/Lua/Someone".into(),
+            "one".into(),
+            "one/Lua/Someone/mod_storage/someone".into(),
+            "one/Lua/Someone/Lua/Someone".into(),
+            home.join("Zomboid/Lua/Someone/mod_storage/someone"),
+            home.join("Zomboid/Lua/Someone/Lua/Someone"),
         ]
     );
 }
@@ -5855,7 +5878,7 @@ fn a_shipped_folder_has_its_own_mailboxes_and_a_given_one_has_them_all() {
         {"folder": "~/Harbor", "mailboxes": ["anchor", "shared"]}
     ]"#;
     let places = |home| places(shipped, home, vec!["given".into()]);
-    let given = ["given/shared", "given/basket", "given/anchor"].map(PathBuf::from);
+    let given = ["given/shared", "given/basket", "given/anchor", "given"].map(PathBuf::from);
     let all = places(Some("/home".into()));
     assert_eq!(
         all[..4],
