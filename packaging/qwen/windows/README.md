@@ -197,17 +197,19 @@ without loading it again. Meanwhile the menu says **Preparing**. The app stops
 the runner when the program ends, another game needs it or the time is up. A
 save that is back in time keeps the runner, even while it stays paused, and plays
 on the sound output that is the default by then. This works only for games that
-BouBou knows. One started through `java.exe` is not recognized, and its
-runner stops with the conversation.
+BouBou knows and for apps with an [approved program](#let-an-app-in-the-shared-folder-use-voice).
+A game started through `java.exe` is not recognized, and its runner stops with
+the conversation.
 
 Type in the game, or hold Right Ctrl there to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
 here too. Voice requires a mod that supports [talk-key reports](../../../docs/link.md#report-the-talk-key)
-and Project Zomboid running as `ProjectZomboid64.exe` with current foreground
-permission. BouBou offers voice once that program has been in front. Started
-from a `.bat` file, the game runs as `java.exe`, which could be any Java
-program. You can type there, but the key does nothing and the game is not told
-that voice works. The same goes for every app in the shared folder.
+and the app's own program in front. For Project Zomboid that is
+`ProjectZomboid64.exe`. An app in the shared folder needs an
+[approved program](#let-an-app-in-the-shared-folder-use-voice). BouBou offers voice
+once that program has been in front. Started from a `.bat` file, Project Zomboid
+runs as `java.exe`, which could be any Java program. You can type there, but the
+key does nothing and the game is not told that voice works.
 
 The microphone opens after a press is confirmed. It then stays open between
 holds while you play, and Windows shows its microphone icon. An unconfirmed
@@ -285,6 +287,33 @@ does a wrong path or digest. The menu usually shows those as runner files that
 it could not verify. `boubou run` with the same arguments shows the details.
 Quit stops the runner, which can take a few seconds after the icon goes. Start
 with Windows starts the app without a runner.
+
+### Let an app in the shared folder use voice
+
+Say which program each app runs in, by its app ID. Repeat the option for more
+apps. It applies to this launch only and needs `--runner`:
+
+```powershell
+.\target\x86_64-pc-windows-msvc\debug\boubou-desktop.exe --runner .\runner --index .\t1\index.json --index-sha256 $pin --voice-program "com.example.reader=C:\Program Files\Reader\Reader.exe"
+```
+
+Voice then works in that program and no other, not even one with the same file
+name in another folder. BouBou compares real paths, with links resolved, and
+ignores case. A program whose path Windows does not let BouBou read or resolve
+does not count. Without the option, an app in the shared folder can only type.
+
+BouBou accepts the option only if all of these hold:
+
+- The part before the first `=` is an [app ID](../../../docs/link.md#the-shared-folder),
+  and no other `--voice-program` has the same one.
+- The rest is an absolute path to an existing `.exe` file.
+- The program is not in the Windows folder.
+- It is not a shared runtime, which could be any app: `java.exe`, `javaw.exe`,
+  `python.exe`, `pythonw.exe`, `node.exe` or `dotnet.exe`.
+
+The last two rules look at the file that a link leads to. If one option breaks a
+rule, no runner starts and the menu says **BouBou cannot use a program given for
+voice**. Correct it and start the app again.
 
 ### Optional action decisions
 

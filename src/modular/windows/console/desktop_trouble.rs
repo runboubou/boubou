@@ -9,6 +9,8 @@ use crate::windows::{adapter::Unfit, playback::PlaybackError, verify::Unverified
 pub(crate) enum Trouble {
     /// The start options don't name a complete runner.
     Options,
+    /// A `--voice-program` option is wrong.
+    VoiceProgram,
     /// Another BouBou holds the mailbox writer lock.
     Occupied,
     /// The installed runner failed its check.
@@ -31,6 +33,7 @@ impl Trouble {
     pub(crate) fn cause(self) -> &'static str {
         match self {
             Self::Options => "Some start options are missing or wrong.",
+            Self::VoiceProgram => "BouBou cannot use a program given for voice.",
             Self::Occupied => "Another BouBou is answering games.",
             Self::Files => "BouBou could not verify its runner files.",
             Self::Card => "BouBou found no NVIDIA graphics card.",
@@ -46,6 +49,7 @@ impl Trouble {
     pub(crate) fn advice(self) -> &'static str {
         match self {
             Self::Options => "Use --runner, --index and --index-sha256 together.",
+            Self::VoiceProgram => "Use --voice-program <APP ID>=<PATH TO EXE>, once per app.",
             Self::Occupied => "Quit the other copy, then try again.",
             Self::Files => "Reinstall them, then try again.",
             Self::Card => "If you have one, install its driver, then try again.",
@@ -58,7 +62,7 @@ impl Trouble {
 
     /// Whether the menu offers **Try again**. Only a new launch can correct the start options.
     pub(crate) fn can_retry(self) -> bool {
-        self != Self::Options
+        !matches!(self, Self::Options | Self::VoiceProgram)
     }
 }
 
@@ -150,8 +154,9 @@ mod tests {
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 9] = [
+    const TROUBLES: [Trouble; 10] = [
         Trouble::Options,
+        Trouble::VoiceProgram,
         Trouble::Occupied,
         Trouble::Files,
         Trouble::Card,
@@ -197,7 +202,8 @@ mod tests {
     #[test]
     fn only_wrong_options_need_a_new_launch() {
         for trouble in TROUBLES {
-            assert_eq!(trouble.can_retry(), trouble != Trouble::Options);
+            let options = matches!(trouble, Trouble::Options | Trouble::VoiceProgram);
+            assert_eq!(trouble.can_retry(), !options);
         }
     }
 
