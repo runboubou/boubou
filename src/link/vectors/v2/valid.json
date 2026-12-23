@@ -53,5 +53,9 @@
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "ask_timeout": {"default_ms": 30000, "maximum_ms": 2147483647}},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 2147483647},
-  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "invalid", "field": "timeout_ms", "minimum": 1, "maximum": 2147483647}
+  {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "failed", "reason": "invalid", "field": "timeout_ms", "minimum": 1, "maximum": 2147483647},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "turn_tool_choice": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "turn_tool_choice": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "enabled", "turn_tool_choice": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}], "tool_choice": {"type": "function", "name": "book"}}}
 ]

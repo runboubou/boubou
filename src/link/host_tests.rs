@@ -2819,6 +2819,7 @@ fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
         let mut first = hello("k3h9x0qa");
         first["tools"] = json!([{"name": "wait", "description": "Wait here.",
             "parameters": {"type": "object"}}]);
+        first["turn_tool_choice"] = json!(true);
         if let Some(request) = request {
             first["decision_model"] = json!(request);
         }
@@ -2829,6 +2830,10 @@ fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
         assert!(stage.replace());
         stage.record();
         let chat = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        assert_eq!(
+            chat.get("turn_tool_choice").is_some(),
+            version == 2 && native
+        );
         let s = chat["s"].as_u64().unwrap();
         let mut turn = turn(4);
         turn["offered"] = json!(["wait"]);
@@ -2856,6 +2861,7 @@ fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
             m["decision_model"] == "enabled"
         });
         assert_eq!((&ready["e"], &ready["b"]), (&chat["e"], &chat["b"]));
+        assert_eq!(ready["turn_tool_choice"], true);
         assert_eq!(game.assistance(), None, "no acknowledgement yet");
         let mut seen = status("k3h9x0qa", 6, ready["s"].as_u64().unwrap());
         seen["gen"] = json!(1);
@@ -2866,9 +2872,10 @@ fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
 
         // The player turns it off.
         game.withdraw_assistance();
-        until(&mut game, &mut host, &mailbox, |m| {
+        let off = until(&mut game, &mut host, &mailbox, |m| {
             m["decision_model"] == "unavailable"
         });
+        assert!(off.get("turn_tool_choice").is_none());
         assert!(game.configure_assistance(false));
         game.tick_with(&mut host, false).unwrap();
         assert!(!game.assistance_pending());

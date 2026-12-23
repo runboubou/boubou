@@ -74,6 +74,10 @@ pub struct Hello {
     pub mic_state: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
+    /// Request `tool_choice` with or without the decision model. An older host ignores this,
+    /// but drops a greeting with `tool_choice` alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_tool_choice: Option<bool>,
     /// The tokens that a prompt and its reply share. Any value reads, so that the runner can
     /// answer a bad one with its range.
     #[serde(
@@ -120,6 +124,7 @@ impl Hello {
             talk_key: None,
             mic_state: None,
             tool_choice: None,
+            turn_tool_choice: None,
             context_budget: None,
             ask_timeout: None,
         }
@@ -220,6 +225,8 @@ pub struct Welcome {
     pub mic_state: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_tool_choice: Option<bool>,
     /// Only for an app that sent `context_budget`, once the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudget>,
@@ -652,6 +659,7 @@ impl Message {
             object.remove("talk_key");
             object.remove("mic_state");
             object.remove("tool_choice");
+            object.remove("turn_tool_choice");
             object.remove("context_budget");
             object.remove("ask_timeout");
         }
@@ -664,6 +672,7 @@ impl Message {
             "event_reply",
             "talk_key",
             "mic_state",
+            "turn_tool_choice",
         ] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(format!(
@@ -830,10 +839,16 @@ impl Message {
                         && welcome.app_reply.is_none()
                         && welcome.event_reply.is_none()
                         && welcome.talk_key.is_none()
+                        && welcome.turn_tool_choice.is_none()
                         && welcome.context_budget.is_none()
                         && welcome.ask_timeout.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
+                )?;
+                rule(
+                    welcome.turn_tool_choice.is_none()
+                        || welcome.decision_model != Some(DecisionStatus::Unavailable),
+                    "an unavailable decision model leaves no tools to choose",
                 )?;
                 rule(
                     welcome.context_budget.is_none_or(|budget| {
@@ -1017,7 +1032,7 @@ impl Message {
                     )?;
                     if let Some(names) = &review.offered {
                         rule(
-                            review.reply.is_none() && review.tool_choice.is_none(),
+                            review.reply.is_none(),
                             "only a model review can narrow offers",
                         )?;
                         offered(self.v, names)?;
