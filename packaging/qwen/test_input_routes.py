@@ -2161,6 +2161,35 @@ async def link_uses_the_reply_limit_of_the_session(link):
         await link.result(link.call, "Done.")
 
 
+async def link_refuses_an_impossible_limit_of_one_message(link):
+    link = WideLink(link.voice, type(link.model), link.lookup)
+    await link.send("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 60})
+    await link.add(f"{link.STATE} old " + "x" * 3000, "Old words")
+    await link.reply()
+    ask = {"conversation": "none", "output_modalities": ["text"]}
+    forced = {"tools": [link.lookup], "tool_choice": "required"}
+    for budget, total in ((None, 8192), ({"total_tokens": 33_002}, 33_002)):
+        if budget:
+            await link.choose(budget)
+        for fields in ({}, ask, forced):
+            await link.add("Tell me everything.")
+            before = link.history()
+            link.counted.clear()
+            await link.send("response.create", "error", response={
+                "tools": [], "tool_choice": "none", **fields, "max_output_tokens": total})
+            (error,), = link.wire.send_events.await_args.args
+            assert (error.error.code, error.error.param, error.error.maximum) == (
+                "invalid_value", "response.max_output_tokens", total - 1)
+            assert link.history() == before and not link.counted and link.prompts.empty()
+            # The next reply works, and only a reply that sets its own limit leaves the session's.
+            for own, limit in ((1500, 1500), (None, 60)):
+                prompt = await link.reply(**fields, max_output_tokens=own)
+                assert link.limit == limit, (own, fields)
+                assert fields is ask or "Old words" in prompt
+                if link.call:
+                    await link.result(link.call, "Done.")
+
+
 async def link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(link):
     decider = Mock(threshold=0.5)
     decider.score.return_value = 0.9, 0
@@ -2198,6 +2227,7 @@ LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_c
               link_gives_each_session_exactly_its_own_budget,
               link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model,
               link_uses_the_reply_limit_of_the_session,
+              link_refuses_an_impossible_limit_of_one_message,
               link_keeps_the_words_of_a_cut_answer_that_a_decision_chose)
 
 
