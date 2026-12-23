@@ -2906,7 +2906,8 @@ class Context(Fixture):
 
         for owner, name in ((websocket_router, "_dispatch_client_event"), (VADHandler, "process"),
                             (VADHandler, "on_session_end"), (RealtimeService, "dispatch_pipeline_event"),
-                            (RealtimeService, "unregister"), (RuntimeConfig, "create_response_enabled"),
+                            (RealtimeService, "unregister"), (RealtimeService, "handle_audio_commit"),
+                            (RuntimeConfig, "create_response_enabled"),
                             (TranscriptionNotifier, "process_pipeline_event"),
                             (AudioInputNotifier, "process_pipeline_event")):
             self.enterContext(patch.object(owner, name, getattr(owner, name)))

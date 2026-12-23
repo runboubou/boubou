@@ -17,6 +17,7 @@ import torch
 from openai.types.realtime import RealtimeConversationItemFunctionCall, RealtimeFunctionTool
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
+from speech_to_speech.LLM.audio_input_notifier import AudioInputNotifier
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
@@ -94,6 +95,14 @@ class Runner:
             recorded.put(item)
         Ears(Event(), recorded, heard, setup_args=(results, self.turns)).run()
         TranscriptionNotifier(Event(), heard, Queue(), setup_kwargs={"text_output_queue": self.speech}).run()
+        return self.publish()
+
+    def forward_audio(self):
+        """Hand over what the last run() recorded as a pipeline without speech recognition does."""
+        recorded = Queue()
+        for item in (*self.recorded, PIPELINE_END):
+            recorded.put(item)
+        AudioInputNotifier(Event(), recorded, Queue(), setup_args=(self.turns, self.speech)).run()
         return self.publish()
 
     def publish(self):
@@ -294,6 +303,13 @@ async def reply_after_commit(voice, case):
         assert sent() == []
     elif case == "commit":
         (turn,), _ = runner.run()
+    if case == "audio":
+        assert runner.forward_audio() == []
+        await settle()
+        request = prompts.get_nowait()
+        assert sent() == ["response.created"] and prompts.empty() and request.turn_id == turn.turn_id
+        assert [item.content[0].type for item in runner.chat.copy().buffer] == ["input_text", "input_audio"]
+        return
     result = {"empty": "", "failed": RuntimeError("Recognition failed.")}.get(case, "New words.")
     heard = runner.transcribe(result)[-1]
     assert heard.type == "conversation.item.input_audio_transcription." + (
@@ -332,6 +348,10 @@ async def manual_turns(voice):
     for error, event_id in zip(sent[1:3], ["empty", "short"]):
         assert (error.error.type, error.error.code) == ("input_audio_buffer_commit_empty",) * 2, error
         assert error.error.event_id == event_id, error
+    automatic = Runner()  # The server's VAD is on by default.
+    await automatic.dispatch({"type": "input_audio_buffer.commit"})
+    error, = automatic.transport.send_events.await_args.args[0]
+    assert (error.error.type, error.error.code) == ("input_audio_buffer_commit_empty",) * 2, error
     (turn,), wire = runner.run()
     np.testing.assert_array_equal(
         turn.audio[turn.audio != 0], np.repeat([1000 / 32768, -1000 / 32768], [4 * 512, 4 * 512 + 37])
@@ -359,7 +379,7 @@ async def manual_turns(voice):
     await runner.dispatch(BOUNDARY)
     (turn,), _ = runner.run()
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
-    for case in ("commit", "committed", "empty", "failed", "cancel", "disconnect", "order", "outside"):
+    for case in ("commit", "committed", "empty", "failed", "cancel", "disconnect", "order", "outside", "audio"):
         await reply_after_commit(voice, case)
 
 

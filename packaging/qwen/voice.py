@@ -2112,13 +2112,17 @@ def end_input_on_request():
         """Follows a committed turn's audio through speech recognition, so it arrives after the transcript
         even when recognition raised an error. A turn that collected no audio has no ID."""
         type: str = "boubou.commit_end"
-        turn: tuple[str | None, int | None]  # Named turn_id, recognition would drop it once it has the transcript.
+        turn: tuple[str | None, int | None]
+        # Handlers read these from every input. With the real ID, recognition would drop it after the transcript.
+        mode: str = "final"
+        turn_id: None = None
 
     RuntimeConfig, RealtimeService = runtime_config.RuntimeConfig, service.RealtimeService
     boundary, release, clear = object(), object(), object()
     enter_manual, leave_manual = object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
+    count_commit = RealtimeService.handle_audio_commit
     unregister, held = RealtimeService.unregister, {}  # Seconds of manual input per session, None past the limit.
     limit = 60  # Seconds of input one manual turn may hold.
 
@@ -2256,7 +2260,6 @@ def end_input_on_request():
             for chunk in chunks:
                 unit.input_queue.put((chunk, config))
             if error is not None:
-                error.error.code = error.error.type
                 if isinstance(raw.get("event_id"), str):
                     error.error.event_id = raw["event_id"]
                 return await transport.send_events([error])
@@ -2268,6 +2271,12 @@ def end_input_on_request():
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         flush(unit, session_id, config)
         unit.input_queue.put((boundary, config))
+
+    def commit_audio(service, session_id):
+        chunks, error = count_commit(service, session_id)
+        if error is not None:
+            error.error.code = error.error.type
+        return chunks, error
 
     def finish(vad, config):
         iterator, turns = vad.iterator, vad.speculative_turns
@@ -2381,7 +2390,7 @@ def end_input_on_request():
 
     router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
     VADHandler.on_session_end, RealtimeService.dispatch_pipeline_event = end_session, pipeline_route
-    RealtimeService.unregister = forget
+    RealtimeService.unregister, RealtimeService.handle_audio_commit = forget, commit_audio
     for notifier in (TranscriptionNotifier, AudioInputNotifier):
         notifier.process_pipeline_event = end_commit(notifier.process_pipeline_event)
 
