@@ -240,8 +240,6 @@ where
                 return Ok(cut.then_some(Output::Interrupted));
             }
             keys.drop_press();
-            // The open can hold the speaker up, and a fade would play after that hole.
-            sink.cut().map_err(playback)?;
             talk.opening();
             match connect(&mut self.cold, &mut self.open) {
                 Ok(Some((stream, mut held))) => {

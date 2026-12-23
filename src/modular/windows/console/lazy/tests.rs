@@ -37,9 +37,7 @@ struct Fake {
     closed: Cell<bool>,
     /// Playback has been cleared.
     cleared: Cell<bool>,
-    /// The fade of that has been dropped too.
-    cut: Cell<bool>,
-    /// Both already had been when the microphone began to open.
+    /// It already had been when the microphone began to open.
     cut_first: Cell<bool>,
     /// Where the clocks are anchored, in milliseconds since `base`.
     anchored: Cell<u64>,
@@ -92,11 +90,6 @@ impl Sink for Speaker {
         self.0.clear()
     }
 
-    fn cut(&mut self) -> Result<(), PlaybackError> {
-        self.1.cut.set(true);
-        Ok(())
-    }
-
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
         self.0.pending_samples()
     }
@@ -131,7 +124,7 @@ fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static
     let open: Open = Box::new(move || {
         fake.opens.set(fake.opens.get() + 1);
         fake.closed.set(false);
-        fake.cut_first.set(fake.cleared.get() && fake.cut.get());
+        fake.cut_first.set(fake.cleared.get());
         opening(&thread, base)?;
         let capture = Arc::new(Capture::new(RATE, 1).unwrap());
         *fake.capture.borrow_mut() = Some(Arc::clone(&capture));
@@ -339,7 +332,6 @@ fn cold_open_rechecks_boundaries_after_clearing() {
             (0, 1, 1),
             "boundary {boundary}"
         );
-        assert!(!rig.mic.cut.get(), "a stop without a microphone fades");
         rig.voice
             .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
             .unwrap();

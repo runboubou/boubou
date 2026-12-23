@@ -48,12 +48,7 @@ pub(in crate::windows) trait Sink {
     fn finish(&mut self) -> Result<(), PlaybackError>;
     /// What the replies' playback was like, one thing at a time.
     fn take_stats(&mut self) -> Option<Stats>;
-    /// Drops everything that has not played, but for a short fade.
     fn clear(&mut self) -> Result<(), PlaybackError>;
-    /// Drops that fade too, where the device may take it too late.
-    fn cut(&mut self) -> Result<(), PlaybackError> {
-        Ok(())
-    }
     fn pending_samples(&self) -> Result<usize, PlaybackError>;
     fn check(&self) -> Result<(), PlaybackError>;
 }
@@ -81,10 +76,6 @@ impl Sink for super::playback::Speaker {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         Self::clear(self)
-    }
-
-    fn cut(&mut self) -> Result<(), PlaybackError> {
-        Self::cut(self)
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
@@ -134,10 +125,6 @@ impl<S: Device> Sink for Option<S> {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         self.as_mut().map_or(Ok(()), |sink| sink.clear())
-    }
-
-    fn cut(&mut self) -> Result<(), PlaybackError> {
-        self.as_mut().map_or(Ok(()), |sink| sink.cut())
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
