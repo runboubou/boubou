@@ -489,7 +489,7 @@ mod tests {
         }
         let lines = crate::trace::traced(|| {
             for _ in 0..2 {
-                queue.refill(&mut sink).unwrap();
+                queue.refill(&mut sink, Instant::now()).unwrap();
             }
         });
         let reply = "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=20";

@@ -1,10 +1,58 @@
 //! Counts the silence inside a reply while it plays. Every player has a `Meter`. The session
 //! loop takes what it found and prints it with `BOUBOU_TRACE=1`, as numbers only.
+//! `Hold` prevents short gaps.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// Samples per millisecond at 24 kHz.
 const MS: usize = 24;
+
+/// The speech that must be there before a reply starts, and again after a gap.
+const RESERVE: usize = 120 * MS;
+/// Speech waits this long for more, so that a lost end can never silence it.
+const PATIENCE: Duration = Duration::from_millis(500);
+
+/// Reply speech that its player has no room for yet. `None` is the end of a reply.
+pub(crate) type Chunks = VecDeque<Option<Vec<i16>>>;
+
+/// Holds speech back until a short stall behind it cannot be heard. Every reply needs a new one.
+#[derive(Default)]
+pub(crate) struct Hold {
+    /// The reply plays until the player runs dry.
+    released: bool,
+    /// How much of it waits, and since when.
+    waiting: Option<(usize, Instant)>,
+}
+
+impl Hold {
+    /// Whether the speech at the front of `chunks` still has to wait. The player already has the
+    /// first `offset` samples of it, and `scheduled` samples left to play.
+    pub(crate) fn keeps(
+        &mut self,
+        chunks: &Chunks,
+        offset: usize,
+        scheduled: usize,
+        now: Instant,
+    ) -> bool {
+        if self.released && scheduled > 0 {
+            return false;
+        }
+        let reply = chunks.iter().map_while(Option::as_ref);
+        let waiting = reply.map(Vec::len).sum::<usize>() - offset;
+        let since = match self.waiting {
+            Some((before, since)) if before == waiting => since,
+            _ => now,
+        };
+        self.released = chunks.iter().any(Option::is_none)
+            || scheduled + waiting >= RESERVE
+            || now.saturating_duration_since(since) >= PATIENCE;
+        self.waiting = (!self.released).then_some((waiting, since));
+        !self.released
+    }
+}
 
 /// What a player found since it was last asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +103,44 @@ impl std::fmt::Display for Reply {
             write!(f, " device_xruns={xruns}")?;
         }
         Ok(())
+    }
+}
+
+/// Cuts a player's queue to a fade of 10 ms, so that a stop does not click. The fade belongs to
+/// no reply. Returns its length.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn fade(queue: &mut VecDeque<i16>) -> usize {
+    queue.truncate(10 * MS);
+    let length = queue.len();
+    for (left, sample) in (0..length).rev().zip(queue) {
+        *sample = (i32::from(*sample) * left as i32 / length as i32) as i16;
+    }
+    length
+}
+
+/// Keeps a player open while a fade plays, so that closing it right after a stop does not click.
+/// It has to be the player's first field, because fields drop in order.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Default)]
+pub(crate) struct Tail(Option<Instant>);
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Tail {
+    /// The longest device buffer, 120 ms for a Linux speaker chosen by name, then the fade.
+    const LENGTH: Duration = Duration::from_millis(150);
+
+    /// A stop has just begun its fade.
+    pub(crate) fn begin(&mut self) {
+        self.0 = Some(Instant::now() + Self::LENGTH);
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Drop for Tail {
+    fn drop(&mut self) {
+        if let Some(silent) = self.0 {
+            std::thread::sleep(silent.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
@@ -232,6 +318,29 @@ mod tests {
                 Stats::Reply(reply) => reply.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stop_keeps_ten_milliseconds_and_ramps_them_to_silence() {
+        for (queued, expected) in [(4_800, 240), (240, 240), (3, 3), (0, 0)] {
+            let mut queue: VecDeque<i16> = vec![i16::MIN; queued].into();
+            assert_eq!(fade(&mut queue), expected);
+            let step = 32_768.0 / expected as f64;
+            for (at, &sample) in queue.iter().enumerate() {
+                let ramp = step * (expected - 1 - at) as f64;
+                assert!((f64::from(sample) + ramp).abs() < 1.0, "{at}: {sample}");
+            }
+            assert_eq!(queue.len(), expected);
+        }
+    }
+
+    #[test]
+    fn a_player_that_closes_after_a_stop_waits_for_the_fade() {
+        let mut tail = Tail::default();
+        let stopped = Instant::now();
+        tail.begin();
+        drop(tail);
+        assert!(stopped.elapsed() >= Tail::LENGTH);
     }
 
     #[test]

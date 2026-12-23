@@ -78,6 +78,7 @@ impl<R, S: Sink> Guest<R, S> for Visit {
         {
             queue.clear(sink)?;
             queue.push(pcm);
+            queue.finish();
         }
         Ok(floor)
     }
@@ -311,7 +312,7 @@ fn runner_errors_end_the_conversation_unchanged() {
     let mut runner = Script::default();
     runner
         .events
-        .extend(reply("a", &["One"], &[1; 10]).into_iter().take(3));
+        .extend(reply("a", &["One"], &[1; 2_880]).into_iter().take(3));
     runner.events.push_back(Err("The T1 runner stopped."));
     let mut sink = instant();
     let lines = crate::trace::traced(|| {

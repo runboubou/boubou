@@ -3,6 +3,7 @@ use crate::{
     gaps::{Meter, Stats},
     voice::FRAME,
 };
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(crate) struct DeviceQueue(VecDeque<i16>, Meter);
@@ -80,6 +81,7 @@ fn interruption_drops_both_the_scheduled_audio_and_the_unscheduled_tail() {
     assert_eq!(device.pending_samples(), PLAYBACK_AHEAD);
     speaker.clear(&mut device, &mut panel).unwrap();
     speaker.push(vec![3, -4]);
+    speaker.finish();
     speaker
         .refill(&mut device, &mut panel, Instant::now())
         .unwrap();
@@ -112,7 +114,7 @@ fn an_end_marker_reaches_the_device_after_its_reply_and_is_no_unplayed_audio() {
         }
         // Nothing plays between two replies.
         play(&mut device, 1_000);
-        speaker.push(vec![1; 480]);
+        speaker.push(vec![1; 2_880]);
         speaker.refill(&mut device, &mut panel, now).unwrap();
         play(&mut device, 0);
         assert!(!speaker.playing(&device));
@@ -126,9 +128,133 @@ fn an_end_marker_reaches_the_device_after_its_reply_and_is_no_unplayed_audio() {
             "playback.first ",
             "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=0",
             "playback.first ",
-            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=20",
+            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=120",
         ]
     );
+}
+
+/// Speech arrives and plays in steps of 10 ms, with the speaker refilled in each.
+struct Clock {
+    now: Instant,
+    speaker: Speaker,
+    device: DeviceQueue,
+    panel: Panel,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            now: Instant::now(),
+            speaker: Speaker::new(),
+            device: DeviceQueue::default(),
+            panel: Panel::new(false),
+        }
+    }
+
+    /// `arriving` milliseconds of speech in each step. Returns what the device got to play.
+    fn pass(&mut self, ms: usize, arriving: usize) -> usize {
+        let mut heard = 0;
+        for _ in 0..ms / 10 {
+            if arriving > 0 {
+                self.speaker.push(vec![1; arriving * 24]);
+            }
+            (self.speaker)
+                .refill(&mut self.device, &mut self.panel, self.now)
+                .unwrap();
+            let count = self.device.0.len().min(240);
+            self.device.0.drain(..count);
+            self.device.1.played(count, 240 - count);
+            heard += count;
+            self.now += Duration::from_millis(10);
+        }
+        heard / 24
+    }
+}
+
+#[test]
+fn a_reserve_is_held_before_a_reply_and_after_a_gap_and_only_the_gap_counts() {
+    let mut clock = Clock::new();
+    let lines = trace::traced(|| {
+        // At half of real time, the reserve is there after 240 ms.
+        assert_eq!(clock.pass(230, 5), 0);
+        assert!(clock.speaker.playing(&clock.device));
+        gaps::report(|| clock.device.take_stats());
+        // The next 10 ms bring it, and the reply starts.
+        assert_eq!(clock.pass(50, 5), 50);
+        // Nothing arrives until 40 ms after the device ran dry.
+        assert_eq!(clock.pass(130, 0), 90);
+        // The gap lasts until there is a reserve again.
+        assert_eq!(clock.pass(110, 10), 0);
+        assert_eq!(clock.pass(10, 10), 10);
+        clock.speaker.finish();
+        assert_eq!(clock.pass(500, 0), 110);
+        assert!(!clock.speaker.playing(&clock.device));
+    });
+    assert_eq!(
+        lines,
+        [
+            "playback.first ",
+            "playback.reply gaps=1 gap_ms=150 longest_ms=150 low_ms=0"
+        ]
+    );
+}
+
+#[test]
+fn a_short_reply_plays_once_it_ends_and_without_an_end_after_half_a_second() {
+    let mut clock = Clock::new();
+    clock.pass(10, 50);
+    assert_eq!(clock.pass(10, 0), 0);
+    clock.speaker.finish();
+    assert_eq!(clock.pass(100, 0), 50);
+    assert!(!clock.speaker.playing(&clock.device));
+
+    // Each piece of speech starts the wait again.
+    assert_eq!(clock.pass(10, 50), 0);
+    assert_eq!(clock.pass(480, 0), 0);
+    assert_eq!(clock.pass(10, 20), 0);
+    assert_eq!(clock.pass(490, 0), 0);
+    assert_eq!(clock.pass(100, 0), 70);
+    assert!(!clock.speaker.playing(&clock.device));
+}
+
+#[test]
+fn a_stop_drops_held_speech_and_the_next_reply_waits_for_itself() {
+    let mut clock = Clock::new();
+    assert_eq!(clock.pass(10, 50), 0);
+    assert_eq!(clock.pass(480, 0), 0);
+    let lines = trace::traced(|| {
+        let Clock {
+            speaker,
+            device,
+            panel,
+            ..
+        } = &mut clock;
+        speaker.clear(device, panel).unwrap();
+    });
+    assert!(lines.is_empty(), "nothing of it was heard");
+    assert!(!clock.speaker.playing(&clock.device));
+    assert_eq!(clock.pass(10, 50), 0);
+    assert_eq!(clock.pass(490, 0), 0);
+    assert_eq!(clock.pass(100, 0), 50);
+}
+
+#[test]
+fn a_reply_that_waits_behind_another_follows_it_without_a_pause() {
+    // The second has no end yet. It is long enough, or there is enough left of the first.
+    for (first, second) in [(10, 120), (200, 10)] {
+        let mut clock = Clock::new();
+        clock.speaker.push(vec![1; first * 24]);
+        clock.speaker.finish();
+        clock.speaker.push(vec![2; second * 24]);
+        assert_eq!(clock.pass(first + second, 0), first + second);
+    }
+    // Otherwise it gets a reserve of its own, after the end of the first.
+    let mut clock = Clock::new();
+    clock.speaker.push(vec![1; 50 * 24]);
+    clock.speaker.finish();
+    assert_eq!(clock.pass(100, 5), 50);
+    assert_eq!(clock.pass(130, 5), 0);
+    assert_eq!(clock.pass(100, 5), 100);
 }
 
 fn frame(captured_at: Instant, sample: i16) -> CapturedAudio {
@@ -686,7 +812,7 @@ fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() 
         }
     }
 
-    let speech = || Output::Audio(vec![1; PLAYBACK_CHUNK]);
+    let speech = || Output::Audio(vec![1; 2_880]);
     // A stop, and a browser that left while a reply played.
     for leaves in [false, true] {
         let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
@@ -732,9 +858,9 @@ fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() 
                 "playback.first ",
                 "playback.reply gaps=2 gap_ms=100 longest_ms=50 low_ms=0",
                 "playback.first ",
-                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
+                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=120",
                 "playback.first ",
-                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
+                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=120",
             ]
         );
     }

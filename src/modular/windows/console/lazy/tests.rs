@@ -1652,9 +1652,11 @@ fn a_microphone_that_does_not_open_says_why() {
         .unwrap();
     let created = json!({"type":"response.created","response":{"id":"b"}});
     let delta = json!({"type":"response.output_audio.delta","response_id":"b","delta":"AQACAA=="});
-    rig.runner.events.extend([Ok(created), Ok(delta)]);
-    rig.poll();
-    rig.poll();
+    let done = json!({"type":"response.done","response":{"id":"b","status":"completed"}});
+    rig.runner.events.extend([Ok(created), Ok(delta), Ok(done)]);
+    for _ in 0..3 {
+        rig.poll();
+    }
     assert_eq!(rig.sink.0.played, [1, 2]);
     let cancel = json!({"type":"response.cancel"});
     assert_eq!(rig.runner.sent.iter().filter(|e| **e == cancel).count(), 1);

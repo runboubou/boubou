@@ -7,7 +7,7 @@
 use super::CapturedAudio;
 #[cfg(target_os = "linux")]
 use super::{Device, Gate, Route, Speech, devices::Pinned, reference::Reference};
-use crate::gaps::Meter;
+use crate::gaps::{Meter, fade};
 use anyhow::{Result, bail};
 use std::{
     collections::VecDeque,
@@ -20,7 +20,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use {
     super::CaptureFrame,
-    crate::gaps::Stats,
+    crate::gaps::{Stats, Tail},
     anyhow::Context,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::{
@@ -46,6 +46,7 @@ const CAPTURE_CHUNK: usize = CAPTURE_RATE as usize / 100;
 /// Owns the microphone and speaker streams; dropping it closes both.
 #[cfg(target_os = "linux")]
 pub struct Audio {
+    tail: Tail,
     _defaults: Vec<cpal::Stream>,
     chosen: Vec<Pinned>,
     playback: Arc<Mutex<Playback>>,
@@ -160,6 +161,7 @@ impl Audio {
             stream.play().context(*problem)?;
         }
         let audio = Self {
+            tail: Tail::default(),
             _defaults: defaults.into_iter().map(|(stream, _)| stream).collect(),
             chosen,
             playback,
@@ -182,15 +184,19 @@ impl Device for Audio {
         Ok(())
     }
 
-    /// The device plays out at most its current buffer.
+    /// The device plays out at most its current buffer and the fade.
     fn clear(&mut self) -> Result<()> {
-        self.playback.lock().expect("audio playback lock").clear();
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        playback.clear();
+        if playback.fading > 0 {
+            self.tail.begin();
+        }
         Ok(())
     }
 
     fn pending_samples(&self) -> usize {
         let playback = self.playback.lock().expect("audio playback lock");
-        playback.samples.len()
+        playback.samples.len() - playback.fading
     }
 
     fn take_stats(&mut self) -> Option<Stats> {
@@ -317,6 +323,8 @@ const MAX_QUEUED: usize = PLAYBACK_RATE as usize * 30;
 /// Its storage is reserved up front, so the device callback never waits for it to grow.
 struct Playback {
     samples: VecDeque<i16>,
+    /// How many of them still fade out a stopped reply.
+    fading: usize,
     meter: Meter,
     /// Underruns that the device reported since the last callback.
     xruns: Arc<AtomicUsize>,
@@ -326,6 +334,7 @@ impl Playback {
     fn new() -> Self {
         Self {
             samples: VecDeque::with_capacity(MAX_QUEUED),
+            fading: 0,
             meter: Meter::default(),
             xruns: Arc::default(),
         }
@@ -343,7 +352,7 @@ impl Playback {
     }
 
     fn clear(&mut self) {
-        self.samples.clear();
+        self.fading = fade(&mut self.samples);
         self.meter.clear();
     }
 
@@ -351,7 +360,9 @@ impl Playback {
     fn fill(&mut self, pcm: &mut [i16]) {
         self.meter.underran(self.xruns.swap(0, Ordering::Relaxed));
         let speech = pcm.len().min(self.samples.len());
-        self.meter.played(speech, pcm.len() - speech);
+        let fading = speech.min(self.fading);
+        self.fading -= fading;
+        self.meter.played(speech - fading, pcm.len() - speech);
         for sample in pcm {
             *sample = self.samples.pop_front().unwrap_or(0);
         }
@@ -412,6 +423,39 @@ mod tests {
         );
         // A full queue never reallocates under the device callback's lock.
         assert_eq!(playback.samples.capacity(), capacity);
+    }
+
+    #[test]
+    fn a_stop_fades_out_and_leaves_the_next_reply_whole() {
+        let mut playback = Playback::new();
+        playback.push(&[1_000; 4_800]).unwrap();
+        playback.fill(&mut [0; 480]);
+        playback.clear();
+        assert_eq!(playback.samples.len(), 240);
+        assert_eq!(playback.fading, 240, "none of it waits to be played");
+        // The next reply is there before the fade has played.
+        let mut device = [9; 100];
+        playback.fill(&mut device);
+        assert!(device.is_sorted_by(|a, b| a >= b) && device[0] > 990);
+        playback.push(&[7; 100]).unwrap();
+        assert_eq!(playback.samples.len() - playback.fading, 100);
+        let mut device = [9; 480];
+        playback.fill(&mut device[..140]);
+        let stats = std::iter::from_fn(|| playback.meter.take());
+        assert_eq!(stats.count(), 2, "only the stopped reply has played");
+        playback.fill(&mut device[140..]);
+        assert!(device[..140].is_sorted_by(|a, b| a >= b));
+        assert_eq!(
+            device[139..],
+            [vec![0], vec![7; 100], vec![0; 240]].concat()
+        );
+        assert_eq!((playback.samples.len(), playback.fading), (0, 0));
+        playback.meter.finish();
+        let stats: Vec<_> = std::iter::from_fn(|| playback.meter.take()).collect();
+        let Stats::Reply(next) = stats[1] else {
+            panic!("the next reply has ended");
+        };
+        assert_eq!((stats.len(), next.gaps, next.low), (2, 0, 100));
     }
 
     #[test]
