@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import time
@@ -1139,6 +1140,45 @@ class SpeechPieces(unittest.TestCase):
         chat.infer("Okay. Here it is.")
         chat.infer("Okay. Here it is.", stream=True, split_text=True)
         self.assertEqual([call[1:] for call in calls], [(True, False), (False, True), (True, True)])
+
+
+@unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")
+class Startup(unittest.TestCase):
+    def test_a_start_creates_nothing_in_the_installed_runner(self):
+        """A new folder there makes the runner fail its integrity check."""
+        script = """
+import os, socket, sys
+from contextlib import contextmanager
+from pathlib import Path
+import soundfile  # Loads its library by platform.
+
+sys.path.insert(0, sys.argv[1])
+created = []
+sys.addaudithook(lambda event, args: event == "os.mkdir" and created.append(os.path.realpath(args[0])))
+import voice
+
+def split_as_on_a_mac(split=voice.speak_by_sentence, platform=sys.platform):
+    sys.platform = sys.argv[2]
+    split()
+    sys.platform = platform
+
+@contextmanager
+def ready():
+    import speech_to_speech, torch._dynamo
+    package = str(Path(speech_to_speech.__file__).resolve().parent)
+    assert not [path for path in created if path.startswith(package)], created
+    assert os.path.realpath(os.environ["TORCH_HOME"] + "/../inductor") in created, created
+    raise SystemExit("ready")
+    yield
+
+voice.speak_by_sentence = split_as_on_a_mac
+voice.private_channel = lambda: (socket.socket(), "a" * 64)
+voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready()))
+"""
+        platform = "darwin" if hasattr(function_call, "find_json_tool_call_end") else sys.platform
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(Path(__file__).parent), platform],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.stderr.splitlines()[-1:], ["ready"], done.stderr[-4000:])
 
 
 if __name__ == "__main__":
