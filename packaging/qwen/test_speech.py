@@ -1111,15 +1111,40 @@ def check_kokoro_voice(local_kokoro_voices, model):
     assert np.isfinite(total), total
 
 
+def check_own_voice(entry, folder):
+    """A chosen voice that leaves the library fails its replies. No other voice speaks for it."""
+    script = entry["configure_server"].__globals__
+    voice = Qwen(Event(), Queue(), Queue(), ("english",))
+    voice.process, voice._mlx_ref_audio_cache = Mock(return_value=iter(())), {}
+    sentence = TTSInput(text="Hello.", response_key="reply", cancel_generation=3)
+    base = object()
+    with patch.dict(script, OWN="private", CLONES=str(folder), CLONER="base", weights={"base": base}, one_voice=Mock()), \
+            patch.object(server, "create_app", Mock()):
+        entry["configure_server"]()
+        server.create_app([SimpleNamespace(handlers=[voice])])
+        process = voice.process
+        assert list(process(sentence)) == [] and voice.model is base
+        assert (voice.ref_audio, voice.ref_text) == (str((folder / "private.wav").resolve()), "Hello.")
+        script["weights"].pop("base")
+        (unreadable,) = process(sentence)
+        (folder / "private.wav").unlink()
+        script["weights"]["base"] = base
+        (missing,) = process(sentence)
+        for event in (unreadable, missing):
+            assert isinstance(event, ResponseFailedEvent) and "private" not in event.message
+            assert (event.response_key, event.cancel_generation) == ("reply", 3)
+
+
 if __name__ == "__main__":
-    with TemporaryDirectory() as directory, patch.dict(os.environ, BOUBOU_VOICES=directory,
-            BOUBOU_CLONER="base", BOUBOU_VOICE="private", BOUBOU_VOXCPM="vox", BOUBOU_OMNIVOICE="omni"):
-        os.environ.pop("BOUBOU_LINK_KEY", None)
+    # `serve` names no voice, reader or folder. A folder alone must not give one to a visitor.
+    with TemporaryDirectory() as directory, patch.dict(os.environ, BOUBOU_VOICES=directory):
+        for name in ("BOUBOU_LINK_KEY", "BOUBOU_CLONER", "BOUBOU_VOICE", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE"):
+            os.environ.pop(name, None)
         entry = runpy.run_path(sys.argv[1])
         VOICE = entry["voice"]
         named = "configure_server" in entry
         if named:
-            assert all(entry[key] is None for key in ("CLONES", "CLONER", "OWN", "VOXCPM", "OMNIVOICE"))
+            assert all(entry[key] is None for key in ("CLONER", "OWN", "VOXCPM", "OMNIVOICE"))
             check_clone_whisper(entry["load_clone_whisper"])
             record(Path(directory), "private")
             record(Path(directory), "ryan")
@@ -1148,3 +1173,5 @@ if __name__ == "__main__":
             # A subset deliberately omits one of Qwen's built-in speakers.
             launch(Qwen, ["Ryan", "Vivian", "Serena"], "english", "german")
             lookup.assert_not_called()
+            record(Path(directory), "private")
+            check_own_voice(entry, Path(directory))
