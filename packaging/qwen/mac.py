@@ -120,13 +120,17 @@ def local_kokoro_voices(model):
     Upstream names the voice --voice chooses, and the voice it switches to for a reply in another
     language. MLX Audio would look for either in a Hub repository that Boubou does not download.
     """
+    import mlx.core as mx
     from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
 
     load = KokoroPipeline.load_single_voice
 
     def local(self, voice):
         path = model / "voices" / f"{voice}.safetensors"
-        return load(self, str(path) if path.is_file() else voice)
+        pack = load(self, str(path) if path.is_file() else voice)
+        # Upstream preloads voices on one thread and speaks on another, where MLX cannot finish a lazy load.
+        mx.eval(pack)
+        return pack
 
     KokoroPipeline.load_single_voice = local
 

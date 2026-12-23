@@ -1506,6 +1506,12 @@ pipeline = types.ModuleType("mlx_audio.tts.models.kokoro.pipeline")
 pipeline.KokoroPipeline = KokoroPipeline
 sys.modules[pipeline.__name__] = pipeline
 
+# MLX, whose arrays stay lazy until something evaluates them.
+evaluated = []
+mlx, core = types.ModuleType("mlx"), types.ModuleType("mlx.core")
+mlx.core, core.eval = core, evaluated.append
+sys.modules.update({"mlx": mlx, "mlx.core": core})
+
 # The pinned speech-to-speech's filter for what a reply may speak, as it stands upstream.
 import re
 utils = types.ModuleType("speech_to_speech.LLM.utils")
@@ -1553,6 +1559,8 @@ with TemporaryDirectory() as folder:
             (voices / "ef_dora.safetensors").touch()
             assert KokoroPipeline().load_single_voice("ef_dora") == str(model / "voices/ef_dora.safetensors")
             assert KokoroPipeline().load_single_voice("jf_alpha") == "jf_alpha"
+            # Each is evaluated in the thread that loads it, as another one may speak it.
+            assert evaluated == [str(model / "voices/ef_dora.safetensors"), "jf_alpha"], evaluated
         # Shared speech recognition and language models, plus only this profile's speech model.
         assert len(list(work.iterdir())) == 3, argv
         assert (os.environ["HF_HUB_OFFLINE"], os.environ["HF_HUB_CACHE"]) == ("1", str(root / "cache/hub"))
