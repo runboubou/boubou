@@ -96,8 +96,27 @@ Every message is an object with `v` (version), `e` (epoch), `s` (sequence number
 - `e` and `b` are random strings of 8 to 16 lowercase ASCII letters or digits. Each app load starts a new epoch. After the welcome, start another if BouBou goes silent for five seconds or a `welcome` or `status` for this epoch carries a different `b`. Check `b` before `s` so a restart is visible even at `s:1`.
 - Reset sequence numbers, acknowledgements, turns, generation, calls and pending requests on each new epoch. Forget the old files' contents. Never replay a turn, action or request on reconnect.
 - BouBou opens a fresh session on a new `hello`. At startup it answers the last valid hello in a recently written file and counts the existing lines for that epoch as handled. If the file already shows activity beyond `s:1` in that epoch, BouBou advertises its boot without opening a session. It ignores that epoch’s acknowledgements and work, waits for a new epoch, and expires the advertisement after five seconds. It opens nothing from a file older than five seconds until the app writes to it again, and then applies the same rules to the whole file. After five seconds without app status following a normal welcome, BouBou closes the session, stops playback and writes `[]`. The Windows desktop app needs only two seconds if it saw the game's program run and that has ended. An app that missed the welcome can retry its hello.
-- Each side numbers its own messages from 1. `hello` always has `s:1`. In file order handle only messages for this epoch with `s` above the highest handled number. Accept gaps. Drop malformed messages and count them as handled when `e` and `s` can be read.
+- Each side numbers its own messages from 1. `hello` always has `s:1`. In file order handle only messages for this epoch with `s` above the highest handled number. Accept gaps. Drop malformed messages and count them as handled when `e` and `s` can be read. An app can [ask which ones BouBou dropped](#learn-why-a-message-was-dropped).
 - Each `status` includes `ack`, the highest `s` handled from the other side, initially 0. Discard sent messages through that number. Keep only the latest unacknowledged status on each side.
+
+### Learn why a message was dropped
+
+BouBou drops a message that breaks a rule and says so only in its own log. To be told, add `"rejections":true` to a v2 `hello`. If the successful `welcome` also has it, BouBou sends one `rejected` for each message that it drops from then on:
+
+```json
+{"v":2,"e":"k3h9x0qa","s":6,"t":"rejected","message":12,"field":"reply","rule":"a reply has too many characters","maximum":256}
+```
+
+- `message` is the `s` of the dropped message. `rule` says what is wrong in BouBou's own words, for the developer. It never quotes the message, and its wording can change.
+- `field` names the field at fault, such as `reply` or `review.offered`, if there is one that BouBou knows. `minimum` and `maximum` give its range where that applies.
+- A message that breaks a rule changes nothing. For example, a call whose `result` was rejected still waits for one, so send a corrected `result` with a new `s`.
+- A well-formed `turn` whose `tool_choice` or `max_output_tokens` cannot apply still raises `gen`. If the offers, the choice or the limit of a well-formed `status.review` cannot apply, the speech turn ends without an answer, and the rest of the status counts.
+- If a `turn`, an `event` or held speech does not fit the [context budget](#content-limit), `field` is `context_budget.total_tokens` and `maximum` is the budget in effect. For held speech, `turn` names the speech turn, such as `b1`, in place of `message`. The turn's normal end follows.
+- If the `max_output_tokens` of one message [is not below the budget](#set-another-limit-for-one-message), `field` names it and `maximum` is the largest one. The normal end follows, also for an `ask`.
+- A bad `timeout_ms` still gets its [failed `answer`](#set-the-deadline-of-a-request) and no `rejected`.
+- BouBou keeps only the newest unacknowledged rejection of a `status`, because a faulty one repeats every second.
+
+There is no `rejected` for a message of a stale generation, a repeated message or review, another `result` for a call that already has one, or work that a cancellation dropped. BouBou also cannot name a message whose `e` or `s` it cannot read.
 
 ### When two apps are running
 
@@ -111,7 +130,7 @@ Write compact ASCII JSON with no spaces outside strings and one LF per line. Rea
 
 - **App to BouBou.** Append one object per line to `to_boubou.txt`. When an append takes the file past 16,384 bytes, rewrite it with only unacknowledged messages in sequence order. BouBou reads complete lines from the start on each change and ignores an unfinished last line.
 - **BouBou to app.** BouBou writes `to_game.json.tmp` and replaces `to_game.json` with one line containing all unacknowledged messages in order, or `[]`. It retries a failed rename every 20 ms for up to 500 ms. A later write includes undelivered messages.
-- BouBou assigns `s` on adding a message to the array. Only `status` and `welcome` can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
+- BouBou assigns `s` on adding a message to the array. Only `status`, `welcome` and the [rejection of a `status`](#learn-why-a-message-was-dropped) can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
 
 BouBou records delivery only after replacement succeeds. A background writer retries a failed temporary file write on the same schedule as a failed rename. After the first 500 ms, it keeps retrying either failure every 200 ms while BouBou watches the mailbox. Each retry uses the latest array, including `[]`, and preserves message sequence numbers.
 
@@ -136,6 +155,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | App → `key` | `up` and `at`, v2 only, once [confirmed](#report-the-talk-key). |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle, and so can a turn whose only answer was an action when the follow-up has nothing to say. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
+| BouBou → `rejected` | `message` or `turn`, `rule` and optionally `field`, `minimum` and `maximum`, once [confirmed](#learn-why-a-message-was-dropped). |
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
 | App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. In v2, `done` and `failed` can include a [spoken `reply`](#an-exact-reply-to-a-result). |
 
@@ -450,6 +470,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | v2 `hello.app_reply_length` | [`session.app_reply_length:true`](../API.md#length-of-spoken-replies) in the first `session.update`. Wait for server-only top-level `app_reply_length_confirmed:true` in `session.updated`. |
 | v2 `hello.context_budget` | Mailbox only. The private link sends it as `session.context_budget` in the first `session.update` and waits for server-only top-level `context_budget_confirmed` in `session.updated`. The public socket refuses it with `unsupported_parameter`. |
 | v2 `hello.max_output_tokens` | `session.max_output_tokens` in the first `session.update`. The private link waits for server-only top-level `max_output_tokens_confirmed:true` in `session.updated`, because older runners echo the value without checking it. The field of a single message is `response.max_output_tokens` in each `response.create` for it. `say.incomplete` is a `response.done` with status `incomplete` and reason `max_output_tokens`. |
+| v2 `hello.rejections` and `rejected` | Mailbox only. Without `hello.context_budget`, the private link sends `session.context_budget:{}` to learn the default. |
 | v2 `hello.long_reply` | Mailbox only. No session setting asks for it. On the private link, server-only top-level `long_reply_confirmed` in `session.updated` has the longest exact line that the runner reads. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
@@ -488,4 +509,4 @@ Check individual messages against the [valid v1](../src/link/vectors/valid.json)
 
 The [v2 handshake examples](../src/link/vectors/v2.json) cover version pairs and runner receipts. Replay `hello`, `pending`, `empty`, `ready`, `offer` and `turn`. Then interrupt before a proposal, or follow `proposal` with `loss` and a delayed result. A new boot reading the used epoch returns `restart`.
 
-Each [mailbox scenario](../src/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario. A step marked `"ready":true` is where BouBou finishes getting ready and may add a successful `welcome`. Until then it answers `not_ready`. A BouBou step's `runner` sets what the replay's runner does from then on: `hold` keeps its events back, `release` delivers them, `unconfirmed` delivers them but never confirms the decision model, `lose` reports that the session lost the model, and `cut` ends the next reply at its token limit. Like `ready`, it only drives BouBou's side, so apps ignore it.
+Each [mailbox scenario](../src/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario. A step marked `"ready":true` is where BouBou finishes getting ready and may add a successful `welcome`. Until then it answers `not_ready`. A BouBou step's `runner` sets what the replay's runner does from then on: `hold` keeps its events back, `release` delivers them, `unconfirmed` delivers them but never confirms the decision model, `lose` reports that the session lost the model, `cut` ends the next reply at its token limit, and `too_long` refuses the next prompt because it does not fit. Like `ready`, it only drives BouBou's side, so apps ignore it.
