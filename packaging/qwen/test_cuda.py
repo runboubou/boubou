@@ -423,6 +423,73 @@ class ParakeetFolders(unittest.TestCase):
             self.assertEqual([path.name for path in Path(work).iterdir()], ["lock"])
 
 
+# Stands in for a library. SIGTERM arrives during its import, which swallows the exception as NumPy's does.
+SWALLOWS = """
+import signal
+try:
+    signal.raise_signal(signal.SIGTERM)
+except SystemExit:
+    pass
+"""
+
+
+class EarlyStop(unittest.TestCase):
+    """The real entries in their own processes. Only the libraries named here are stand-ins."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / "libraries").mkdir()
+        (self.root / "tmp").mkdir()
+
+    def check(self, library, script, mode, paths):
+        (self.root / "libraries" / f"{library}.py").write_text(SWALLOWS)
+        for path in paths:
+            file = self.root / "cache" / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"fixture")
+        key, write = os.pipe()
+        os.write(write, b"a" * 64)
+        os.close(write)
+        with os.fdopen(key), socket.create_server(("127.0.0.1", 0)) as listener:
+            runner = subprocess.run(
+                [sys.executable, "-B", str(Path(cuda.__file__).with_name(script)), mode,
+                 str(self.root / "cache"), *paths],
+                env={**os.environ, "PYTHONPATH": str(self.root / "libraries"), "TMPDIR": str(self.root / "tmp"),
+                     "BOUBOU_RUNNER_FD": str(key), "BOUBOU_RUNNER_SOCKET": str(listener.fileno())},
+                pass_fds=(key, listener.fileno()), capture_output=True, text=True, timeout=30)
+        self.assertEqual(runner.returncode, 128 + signal.SIGTERM, runner.stderr)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
+    def test_parakeet(self):
+        self.check("nano_parakeet", "cuda.py", "serve-transcription", [PrivateTranscription.path])
+
+    def test_parakeet_after_the_load(self):
+        (self.root / "libraries/nano_parakeet.py").write_text(
+            "hf_hub_download = None\ndef from_pretrained(*args, **kwargs): pass\n")
+        (self.root / "libraries/torch.py").write_text("def set_num_threads(count): pass\n")
+        self.check("soundfile", "cuda.py", "serve-transcription", [PrivateTranscription.path])
+
+    def test_whisper_on_a_mac(self):
+        self.check("mlx_audio", "mac.py", "serve-transcription", [
+            f"hub/{repo}/snapshots/{'a' * 40}/{count}-{index}"
+            for repo, count in (("models--mlx-community--whisper-large-v3-turbo", 2),
+                                ("models--openai--whisper-large-v3", 8))
+            for index in range(count)])
+
+    def test_pocket(self):
+        pocket = cuda.voice.local_module("pocket_speech")
+        paths = [pocket.relative_path(uri).as_posix() for uri in (pocket.WEIGHTS, pocket.ALBA, pocket.TOKENIZER)]
+        for script in ("pocket_speech.py", "mac.py"):
+            with self.subTest(script=script):
+                self.check("pocket_tts", script, "serve-speech", paths)
+
+    def test_the_previous_handler_returns(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with cuda.voice.exit_on_term():
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), previous)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+
 class ModelMetadata(unittest.TestCase):
     def test_every_advertised_profile_and_voice_has_assets(self):
         catalog = lock_models.CATALOG

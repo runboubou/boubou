@@ -233,10 +233,11 @@ def main(args):
     listener, key = voice.private_channel()
     with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-speech-") as work:
         os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
-        model, state = load(args[1], tuple(args[2:]))
-        import uvicorn
+        with voice.exit_on_term(work):
+            model, state = load(args[1], tuple(args[2:]))
+            import uvicorn
 
-        app = private_app(key, model, state, voice)
+            app = private_app(key, model, state, voice)
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
