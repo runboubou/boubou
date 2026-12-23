@@ -190,7 +190,7 @@ impl Host for Loading {
         false
     }
 
-    fn play(&mut self, _pcm: Vec<i16>) {}
+    fn play(&mut self, _pcm: Vec<i16>, _item: Option<&str>) {}
 
     fn finish(&mut self) {}
 
@@ -198,8 +198,8 @@ impl Host for Loading {
         DeliveryStatus::Failed
     }
 
-    fn silence(&mut self) -> Result<()> {
-        Ok(())
+    fn silence(&mut self) -> Result<Vec<Value>> {
+        Ok(Vec::new())
     }
 
     fn show(&mut self, shown: Shown) {
@@ -254,7 +254,7 @@ impl<S: Sink> Host for Desk<'_, S> {
         }
     }
 
-    fn play(&mut self, pcm: Vec<i16>) {
+    fn play(&mut self, pcm: Vec<i16>, _item: Option<&str>) {
         self.queue.push(pcm);
     }
 
@@ -262,9 +262,10 @@ impl<S: Sink> Host for Desk<'_, S> {
         self.queue.finish();
     }
 
-    fn silence(&mut self) -> Result<()> {
+    // This runner keeps every reply whole.
+    fn silence(&mut self) -> Result<Vec<Value>> {
         self.queue.clear(&mut *self.sink)?;
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn show(&mut self, shown: Shown) {
@@ -484,7 +485,7 @@ mod tests {
             shown: Vec::new(),
         };
         for _ in 0..2 {
-            desk.play(vec![1; 480]);
+            desk.play(vec![1; 480], None);
             desk.finish();
         }
         let lines = crate::trace::traced(|| {

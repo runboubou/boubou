@@ -54,16 +54,16 @@ impl Host for Terminal<'_> {
         }
     }
 
-    fn play(&mut self, pcm: Vec<i16>) {
-        self.speaker.push(pcm, None);
+    fn play(&mut self, pcm: Vec<i16>, item: Option<&str>) {
+        self.speaker.push(pcm, item);
     }
 
     fn finish(&mut self) {
         self.speaker.finish();
     }
 
-    fn silence(&mut self) -> Result<()> {
-        self.speaker.clear(self.audio, self.panel).map(drop)
+    fn silence(&mut self) -> Result<Vec<Value>> {
+        self.speaker.clear(self.audio, self.panel)
     }
 
     fn show(&mut self, shown: Shown) {
@@ -126,8 +126,12 @@ mod tests {
             panel: &mut panel,
             stopped: &AtomicBool::new(false),
         };
+        // The runner has to know what was not heard of a stopped one.
+        terminal.play(vec![1; 480], Some("said"));
+        let heard = terminal.silence().unwrap();
+        assert_eq!((&heard[0]["item_id"], heard.len()), (&json!("said"), 1));
         for _ in 0..2 {
-            terminal.play(vec![1; 480]);
+            terminal.play(vec![1; 480], None);
             terminal.finish();
         }
         let lines = crate::trace::traced(|| {

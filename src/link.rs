@@ -1225,6 +1225,14 @@ impl Out {
         Ok(())
     }
 
+    /// Tells the runner how much of a stopped reply was heard. It has to know of the cancel before.
+    /// What already waits behind that can belong to the next turn.
+    fn heard(&mut self, events: Vec<Value>) {
+        let cancel = (self.runner.iter()).rposition(|event| event["type"] == "response.cancel");
+        let at = cancel.map_or(0, |at| at + 1);
+        self.runner.splice(at..at, events);
+    }
+
     fn note(&mut self, line: String) {
         crate::trace("link", format_args!("{line}"));
         if self.log.len() == LOG_KEPT {
@@ -2908,6 +2916,9 @@ impl Epoch {
             }
             return None;
         }
+        if kind == "error" && event["error"]["event_id"] == HEARD {
+            return None;
+        }
         if kind == "error" {
             // A rejected create has no response.done. Generation errors after creation
             // do have one. Never include a runner's message (possibly app input) in a report.
@@ -3385,11 +3396,13 @@ pub(crate) trait Host {
     fn playing(&self) -> bool;
     /// Called only once all submitted samples have left the host queue.
     fn playback_outcome(&mut self) -> DeliveryStatus;
-    fn play(&mut self, pcm: Vec<i16>);
+    /// `item` is the conversation item that the speech belongs to.
+    fn play(&mut self, pcm: Vec<i16>, item: Option<&str>);
     /// The runner ended a reply, however it ended. Nothing more of it plays.
     fn finish(&mut self);
-    /// Drop the reply that is playing or waiting to play.
-    fn silence(&mut self) -> Result<()>;
+    /// Drop the reply that is playing or waiting to play. Returns events that tell the runner how
+    /// much of it was heard, if this host knows.
+    fn silence(&mut self) -> Result<Vec<Value>>;
     fn show(&mut self, shown: Shown);
 }
 
@@ -3805,7 +3818,11 @@ impl Game {
             // Stop the old audio before waiting for a session or collecting new PCM.
             let silence = std::mem::take(&mut link.out.silence);
             if changed || (self.linked.is_some() && silence) {
-                host.silence()?;
+                let heard = host.silence()?;
+                // A new session does not know the items of the last one.
+                if !changed {
+                    link.out.heard(heard);
+                }
             }
             if changed {
                 host.restart(wanted.is_some())?;
@@ -3821,7 +3838,7 @@ impl Game {
                     if let Some(pcm) =
                         Self::runner_output(&self.writer, link, &event, Instant::now())
                     {
-                        host.play(pcm);
+                        host.play(pcm, event["item_id"].as_str());
                     }
                     if event["type"] == "response.done" {
                         host.finish();
@@ -3834,7 +3851,7 @@ impl Game {
         }
         // Only a linked game's replies play; a refused one leaves the conversation alone.
         if std::mem::take(&mut link.out.silence) && self.linked.is_some() {
-            host.silence()?;
+            link.out.heard(host.silence()?);
         }
         link.out.shown.drain(..).for_each(|item| host.show(item));
         if let Some((folder, _)) = mailbox {
