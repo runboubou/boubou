@@ -179,14 +179,14 @@ fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
             assert_eq!(decode(&hello, 2), expected);
         } else {
             let error = Message::parse_for(&hello.to_string(), 2).unwrap_err();
-            assert!(!error.contains(marker));
+            assert!(!error.to_string().contains(marker));
         }
     }
 
     let mut welcome = vectors("v2/valid.json")[4].clone();
     welcome["decision_model"] = json!(marker);
     let error = Message::parse_for(&welcome.to_string(), 2).unwrap_err();
-    assert!(!error.contains(marker));
+    assert!(!error.to_string().contains(marker));
 
     base["v"] = json!(2);
     base["decision_model"] = json!("enabled");
@@ -3069,6 +3069,26 @@ fn malformed_ask_values_do_not_appear_in_diagnostics() {
     game.send(invalid);
     let diagnostic = game.link.out.log.back().unwrap();
     assert!(diagnostic.contains("Dropped") && !diagnostic.contains("720913"));
+}
+
+#[test]
+fn a_broken_rule_names_its_field_and_never_quotes_the_message() {
+    let line = |body: &str| format!(r#"{{"v":2,"e":"k3h9x0qa","s":3,{body}}}"#);
+    for (body, field) in [
+        (r#""t":"cancel","gen":"zq""#, Some("gen")),
+        (r#""t":"cancel""#, Some("gen")),
+        (r#""t":"cancel","gen":1,"zq":1"#, None),
+        (r#""t":"cancel","gen":1,"zq":null"#, None),
+        (r#""t":"zq""#, Some("t")),
+        (
+            r#""t":"result","call":"zq","status":"done","reply":" ""#,
+            Some("reply"),
+        ),
+    ] {
+        let fault = Message::parse_for(&line(body), 2).unwrap_err();
+        assert_eq!(fault.field, field, "{body}");
+        assert!(!format!("{fault:?} {fault}").contains("zq"), "{fault}");
+    }
 }
 
 /// The runner's own sentence, so a new wording there cannot silently hide the author's line.
