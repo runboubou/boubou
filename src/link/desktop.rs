@@ -77,7 +77,7 @@ impl DesktopGroup {
         }
         if let Some((index, last, answered)) = selected {
             let game = &self.games[*index];
-            if let Some(epoch) = game.desktop_epoch() {
+            if let Some(epoch) = game.live_epoch() {
                 // A pause or a newer welcome does not undo the answer.
                 let answered = game.connected_app().is_some() || *answered && last == epoch;
                 self.selected = Some((*index, epoch.to_owned(), answered));
@@ -96,7 +96,7 @@ impl DesktopGroup {
             let game = &self.games[*index];
             let quiet = game.link.quiet.as_deref();
             // Once it is back, it may stay paused for as long as it likes.
-            game.desktop_epoch().is_none()
+            game.live_epoch().is_none()
                 && (Instant::now() >= *until || !quiet.is_some_and(&mut self.running))
         });
         Ok(output)
@@ -106,7 +106,7 @@ impl DesktopGroup {
     pub(crate) fn selected_lease(&self) -> Option<(&Path, bool)> {
         let index = match &self.selected {
             Some((index, ..)) => {
-                self.games[*index].desktop_epoch()?;
+                self.games[*index].live_epoch()?;
                 *index
             }
             None => self.kept?.0,
@@ -163,25 +163,6 @@ impl Game {
             // The file on its way may be older than `sent`, and hold an action that has left it.
             self.writer.submit(epoch.last_view());
         }
-    }
-
-    #[cfg(any(windows, test))]
-    fn desktop_epoch(&self) -> Option<&str> {
-        let epoch = self.link.epoch.as_ref()?;
-        (self.link.inherited.as_ref() != Some(&epoch.e)
-            && match &epoch.welcome.error {
-                Some(error) => error.code == Code::NotReady,
-                None => epoch.talking,
-            })
-        .then_some(&epoch.e)
-    }
-
-    pub(crate) fn reserved(&self) -> Option<&str> {
-        let epoch = self.link.epoch.as_ref()?;
-        (self.link.inherited.as_ref() != Some(&epoch.e)
-            && epoch.game.is_some()
-            && (epoch.talking || epoch.welcome.error.as_ref()?.code == Code::NotReady))
-            .then_some(&epoch.e)
     }
 
     pub(crate) fn eligible(&self) -> bool {

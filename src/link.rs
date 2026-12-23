@@ -2996,8 +2996,9 @@ pub(crate) trait Host {
     fn show(&mut self, shown: Shown);
 }
 
-/// A game linked through the first of `folders` whose `to_boubou.txt` changed last. While an
-/// epoch talks, it holds the runner's one conversation, with push to talk.
+/// A game linked through the one of `folders` whose `to_boubou.txt` changed last. Once it is
+/// reserved, it stays until its epoch ends. While an epoch talks, it holds the runner's one
+/// conversation, with push to talk.
 pub(crate) struct Game {
     folders: Vec<PathBuf>,
     link: Link,
@@ -3103,6 +3104,35 @@ impl Game {
 
     pub fn linked(&self) -> bool {
         self.linked.is_some()
+    }
+
+    /// The epoch that opened with this boot, and talks or waits for the runner.
+    fn live_epoch(&self) -> Option<&str> {
+        let epoch = self.link.epoch.as_ref()?;
+        (self.link.inherited.as_ref() != Some(&epoch.e)
+            && match &epoch.welcome.error {
+                Some(error) => error.code == Code::NotReady,
+                None => epoch.talking,
+            })
+        .then_some(&epoch.e)
+    }
+
+    /// The live epoch, once its game has sent a status.
+    pub(crate) fn reserved(&self) -> Option<&str> {
+        self.live_epoch()
+            .filter(|_| self.link.epoch.as_ref().is_some_and(|e| e.game.is_some()))
+    }
+
+    /// Whether the mailbox stays, even if another changed later. A game that was just welcomed
+    /// gets a moment to read that and send its first status. Leaving earlier would strand it on
+    /// an epoch that it thinks is open.
+    fn keeps_mailbox(&self, now: Instant) -> bool {
+        self.reserved().is_some()
+            || self.live_epoch().is_some()
+                && (self.link.epoch.as_ref())
+                    .is_some_and(|epoch| now.duration_since(epoch.heard) <= STALE)
+                && (self.mailbox.as_ref())
+                    .is_some_and(|(folder, _)| folder.join("to_boubou.txt").exists())
     }
 
     /// The link owns the session during setup, but cannot accept a hold yet.
@@ -3259,6 +3289,7 @@ impl Game {
     pub(crate) fn tick_with(&mut self, host: &mut impl Host, held: bool) -> Result<bool> {
         let now = Instant::now();
         let was_configuring = self.configuring();
+        let keeps = self.keeps_mailbox(now);
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
         #[cfg(any(windows, test))]
@@ -3268,7 +3299,8 @@ impl Game {
             epoch.check_key_clock(desktop::key::Sample::now());
         }
         let mut changed = false;
-        // The mailbox is the folder whose `to_boubou.txt` changed last.
+        // The mailbox is the folder whose `to_boubou.txt` changed last. A live game keeps its own
+        // until its epoch ends, even while its file is missing.
         let newest = self
             .folders
             .iter()
@@ -3280,7 +3312,8 @@ impl Game {
                 Some((changed, folder))
             })
             .max();
-        if let Some((_, folder)) = newest
+        if !keeps
+            && let Some((_, folder)) = newest
             && mailbox
                 .as_ref()
                 .is_none_or(|(current, _)| current != folder)
