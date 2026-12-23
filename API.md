@@ -314,9 +314,11 @@ The `error` event carries the full path in `error.param` and your `event_id`. Th
 
 With `truncation: "auto"`, Boubou shortens a conversation by its number of user messages. Unlike OpenAI, it removes nothing to make a request fit:
 
-- When a reply completes and the conversation has more than 30 user messages, the language model summarizes it in the background. The summary replaces everything before the latest user message, except function calls that still wait for a result. No event reports this.
-- If the summary fails, the history stays and Boubou tries again after the next reply. Above 60 user messages, each new one removes the oldest turn, again without an event.
-- When the context is full, [events are refused and automatic replies fail](#realtime-context-limit) until you make room.
+- On macOS and Linux, when a reply completes and the conversation has more than 30 user messages, the language model summarizes it in the background. The summary replaces everything before the latest user message, except function calls that still wait for a result. No event reports this.
+- If the summary fails, the history stays and Boubou tries again after the next reply.
+- On Windows there is no summary. When a reply completes, the oldest turns above 30 user messages are removed, without an event.
+- On every platform, above 60 user messages each new one removes the oldest turn, again without an event.
+- When the context is full on macOS or Linux, [events are refused and automatic replies fail](#realtime-context-limit) until you make room. The Windows runner does not check this yet.
 
 ## Automatic turn detection
 
