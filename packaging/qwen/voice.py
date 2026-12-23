@@ -2122,6 +2122,85 @@ def set_reply_language(rule):
     text_prompt.build_text_system_prompt = with_language(text_prompt.build_text_system_prompt)
 
 
+def apply_turn_detection():
+    """Give the detector exactly the session's `threshold`, `silence_duration_ms` and `prefix_padding_ms`.
+    An absent or null one, and every new session, uses the detector's startup value.
+
+    The runner decides from where a sound's audio starts whether it continues the last turn. Other
+    padding must not change that, so the decision uses the start that the startup padding gives. The
+    audio itself and its events keep the real start.
+    """
+    import torch
+    from speech_to_speech.VAD.vad_handler import VADHandler
+    from speech_to_speech.VAD.vad_iterator import VADIterator
+
+    setup, session_end, detect = VADHandler.setup, VADHandler.on_session_end, VADIterator.__call__
+
+    def set_padding(vad, samples):
+        # Keep at least the startup padding until a sound starts, to know what it would have given.
+        vad._boubou_padding = samples
+        vad.iterator.speech_pad_samples = max(samples, vad._boubou_startup_padding)
+
+    def set_up(vad, *args, **kwargs):
+        setup(vad, *args, **kwargs)
+        vad._boubou_startup_padding = vad.iterator.speech_pad_samples
+        set_padding(vad, vad._boubou_startup_padding)
+        vad.iterator._boubou_vad = vad
+        vad._boubou_sounds = []  # Start and shift in ms of the current sound and of any it may join.
+        turns = vad.speculative_turns
+        can_reopen = turns._can_reopen_locked
+        turns._can_reopen_locked = lambda start_ms: can_reopen(decision_start(vad, start_ms))
+
+    def apply(vad, config=None):
+        audio = config.session.audio if config is not None else None
+        if audio is None or audio.input is None:
+            return
+        detection = audio.input.turn_detection
+        if hasattr(detection, "model_dump"):
+            detection = detection.model_dump()
+        chosen = tuple(_number((detection or {}).get(name)) for name in (
+            "threshold", "silence_duration_ms", "prefix_padding_ms"))
+        if chosen == vad._last_turn_detection:
+            return  # Keep the values that finish() sets for a moment.
+        vad._last_turn_detection = chosen
+        threshold, silence, padding = chosen
+        rate = vad.sample_rate // 1000  # Whole samples per ms, so no size overflows.
+        vad.iterator.threshold = vad._configured_threshold if threshold is None else threshold
+        vad.iterator.min_silence_samples = (
+            vad._configured_min_silence_samples if silence is None else rate * int(silence))
+        set_padding(vad, vad._boubou_startup_padding if padding is None else rate * int(padding))
+
+    def listen(iterator, chunk):
+        waiting = not iterator.triggered
+        spoken = detect(iterator, chunk)
+        if waiting and iterator.triggered:
+            vad, before = iterator._boubou_vad, iterator.prefix_buffer
+            available = sum(map(len, before))
+            kept = min(available, vad._boubou_padding)
+            if kept < available:
+                iterator.prefix_buffer = [torch.cat(before)[available - kept:]]
+            if vad._pending_short_segment is None:
+                vad._boubou_sounds.clear()
+            rate = vad.sample_rate // 1000
+            vad._boubou_sounds.append((
+                (vad._total_samples - len(chunk) - kept) // rate,
+                (kept - min(available, vad._boubou_startup_padding)) // rate))
+        return spoken
+
+    def decision_start(vad, start_ms):
+        # A start before the current sound belongs to the held sound it joins. Upstream's floats can be 1 ms off.
+        return start_ms + next(
+            (shift for first, shift in reversed(vad._boubou_sounds) if start_ms >= first - 1), 0)
+
+    def end_session(vad):
+        session_end(vad)
+        set_padding(vad, vad._boubou_startup_padding)
+        vad._boubou_sounds.clear()
+
+    VADHandler.setup, VADHandler.on_session_end, VADIterator.__call__ = set_up, end_session, listen
+    VADHandler._apply_runtime_turn_detection = apply
+
+
 def end_input_on_request():
     """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
     push to talk is released. The speech heard so far becomes one turn at once, never stitched to
@@ -2153,6 +2232,8 @@ def end_input_on_request():
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
     from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
     from speech_to_speech.VAD.vad_handler import VADHandler
+
+    apply_turn_detection()
 
     class CommitEnd(PipelineEvent):
         """Follows a committed turn's audio through speech recognition, so it arrives after the transcript
