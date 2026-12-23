@@ -1377,22 +1377,33 @@ async def check_mlx_context(voice, handler, lookup):
             finish()
             config.chat = before
             prompt, reserve = generated[-1]
+            if response.get("max_output_tokens") == "inf":
+                assert prompt + reserve == 8192 and reserve > 1024  # All that the prompt leaves.
+                reserve = 1024
             return 8192 - reserve - prompt + 1
 
         await send("session.update", session={"type": "realtime", "instructions": "Be brief."})
         await send("conversation.item.create", item=user("My name is Mara. " * 50))
+        text = {"output_modalities": ["text"]}
         cases = [({}, 1024), ({"max_output_tokens": 100}, 100), ({"max_output_tokens": "inf"}, 1024),
-                 ({"max_output_tokens": 4000}, 1024), ({"output_modalities": ["text"]}, 1024),
+                 ({"max_output_tokens": 2000}, 2000), ({"max_output_tokens": 4000, **text}, 4000), (text, 1024),
                  ({"tools": [lookup]}, 1024), ({"tools": [lookup], "tool_choice": "none"}, 1024),
                  ({"instructions": "Rhyme."}, 1024), ({"conversation": "none"}, 1024),
-                 ({"conversation": "none", "max_output_tokens": 100}, 100)]
+                 ({"conversation": "none", "max_output_tokens": 100}, 100),
+                 ({"conversation": "none", "max_output_tokens": 2000, **text}, 2000)]
         for response, reserve in cases:
             await fits(await room(response), response)
             # The accepted prompt is the one that was counted, and it fills the budget.
             assert generated[-1] == (8192 - reserve, reserve), (response, generated[-1])
-        config.session.max_output_tokens = 200
-        await fits(await room({}), {})
-        assert generated[-1] == (7992, 200)
+        for limit in (200, 2000):
+            config.session.max_output_tokens = limit
+            await fits(await room({}), {})
+            assert generated[-1] == (8192 - limit, limit)
+        # The reply's own value wins.
+        for response, reserve in (({"max_output_tokens": 300}, 300), ({"max_output_tokens": "inf"}, 1024),
+                                  ({"max_output_tokens": "inf", "tools": [lookup]}, 1024)):
+            await fits(await room(response), response)
+            assert generated[-1] == (8192 - reserve, reserve)
         config.session.max_output_tokens = None
         # The spoken tool rules differ for an app that takes its decisions in turns.
         config.session.decision_turns = True
@@ -1438,7 +1449,7 @@ async def check_mlx_context(voice, handler, lookup):
         await before_reply("conversation.item.create", "item", user, 1024)
         await before_reply("session.update", "session", settings(instructions=str), 1024)
         await before_reply("session.update", "session", settings(instructions=str, max_output_tokens=100), 100)
-        text = {"output_modalities": ["text"]}
+        await before_reply("session.update", "session", settings(instructions=str, max_output_tokens=2000), 2000)
         await before_reply("session.update", "session", settings(instructions=str, **text), 1024, response=text)
         await before_reply("session.update", "session", settings(tools=described), 1024)
         for choice in ("required", {"type": "function", "name": "lookup"}):
@@ -1456,9 +1467,12 @@ async def check_mlx_context(voice, handler, lookup):
         assert [event.type for event in await send("session.update", session=settings(tools=described)("a" * 9000))] == [
             "session.updated"]
         assert (await send("conversation.item.create", item=user("a" * 9000)))[0].error.param == "item"
-        # The app's limit does not shorten its words, so they still need the full room.
-        config.session.max_output_tokens = 100
-        assert (await send("conversation.item.create", item=user("a" * 5500)))[0].type == "error"
+        # Its words follow the app's limit.
+        for limit, kind in ((None, "error"), (100, "conversation.item.created"), (2000, "error")):
+            config.session.max_output_tokens = limit
+            before = config.chat.copy(deep=True)
+            assert (await send("conversation.item.create", item=user("a" * 5500)))[0].type == kind
+            config.chat = before
         config.session, config.chat = saved[0].model_copy(deep=True), saved[1].copy(deep=True)
         # An item that waits for the current reply counts toward the next one, with those already waiting.
         await send("response.create")
@@ -1517,8 +1531,30 @@ async def check_mlx_context(voice, handler, lookup):
         saved = config.session.model_copy(deep=True), config.chat.copy(deep=True)
         await send("session.update", session=settings(tools=described)("Look it up."))
         functions, config.session.tools = config.session.tools, []
-        config.session.max_output_tokens = 100  # An automatic reply does not follow it.
-        await speech(1024)
+        for limit in (100, 2000):
+            config.session.max_output_tokens = limit
+            await speech(limit)
+        config.session.max_output_tokens, before = "inf", config.chat.copy(deep=True)
+        heard("Hello.")
+        finish()
+        prompt, limit = generated[-1]
+        assert prompt + limit == 8192 and limit > 1024
+        config.session.max_output_tokens, config.chat = None, before
+        # A request that waits for its transcript follows the settings that came before it.
+        for limit, own, reserve in ((100, {}, 100), (2000, {}, 2000), (100, {"max_output_tokens": 2000}, 2000)):
+            config.session.max_output_tokens, state._boubou_untranscribed = limit, 1
+            held = asyncio.create_task(send("response.create", response=own))
+            await asyncio.sleep(0.03)
+            assert prompts.empty()
+            update = {"type": "realtime", "max_output_tokens": 50}
+            await route(unit, session, {"type": "session.update", "session": update}, wire)
+            config.chat.add_item(make_user_message("Hello."))
+            state._boubou_untranscribed = 0
+            await asyncio.wait_for(held, 5)
+            assert config.session.max_output_tokens == 50
+            finish()
+            assert generated[-1][1] == reserve
+            config.chat = before.copy(deep=True)
         config.session.max_output_tokens = None
         config.session.tools = functions
         await speech(1024)
@@ -1540,6 +1576,30 @@ async def check_mlx_context(voice, handler, lookup):
             await fits(await room({}), {})
             assert generated[-1] == (8192 - reserve, reserve)
             config._boubou_handled = handled
+        # The words of a reply without a function follow the limit too. A function takes at most 256.
+        for score, limits in ((0.1, (100, 2000)), (0.9, (100, 2000))):
+            decider.score.return_value = score, 0
+            for limit in limits:
+                reserve = limit if score < 0.5 else min(limit, 256)
+                handled = dict(config._boubou_handled)
+                config.session.max_output_tokens = limit
+                await speech(reserve)
+                config._boubou_handled = dict(handled)
+                await fits(await room({}), {})
+                assert generated[-1] == (8192 - reserve, reserve)
+                config.session.max_output_tokens = 300
+                own = {"max_output_tokens": limit}
+                await fits(await room(own), own)
+                assert generated[-1] == (8192 - reserve, reserve)
+                config.session.max_output_tokens = None
+                config._boubou_handled = handled
+        decider.score.return_value = 0.1, 0
+        handled, before = dict(config._boubou_handled), config.chat.copy(deep=True)
+        await send("response.create", response={"input": [user("Hello")], "max_output_tokens": "inf"})
+        finish()
+        prompt, limit = generated[-1]
+        assert prompt + limit == 8192 and limit > 1024
+        config.chat, config._boubou_handled = before, handled
         large = {**lookup, "description": "b" * 9000}
         decider.score.return_value = 0.1, 0
         history, asked = len(config.chat.buffer), {"input": [user("Hello")], "tools": [large], "max_output_tokens": 100}
@@ -1702,6 +1762,7 @@ class MLXLink:
 
     def tokens(self, model, tokenizer, prompt, *, max_tokens, **options):
         self.generated.append(prompt)
+        self.limit = max_tokens
         assert len(prompt) + max_tokens <= model.args.max_position_embeddings
         yield SimpleNamespace(text='lookup": {}}' if prompt.endswith('{"') else self.written, finish_reason="stop")
 
@@ -1931,6 +1992,26 @@ async def link_keeps_a_history_summary_longest(link):
     assert len(link.counted) <= 8 and len(link.history()) == 59 and last[0] not in link.history()
 
 
+async def link_keeps_room_for_the_limit_that_was_asked_for(link):
+    total = link.model.model.args.max_position_embeddings
+    ask = dict(conversation="none", output_modalities=["text"])
+    for session, own, reserve in ((None, 100, 100), (100, None, 100), (100, 2000, 2000), (2000, "inf", link.REPLY)):
+        link.config.session.max_output_tokens = session
+        for fields in (ask, {}):
+            async def request(size, expected="completed"):
+                item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x" * size}]}
+                return await link.reply(expected, **fields, max_output_tokens=own, input=[item])
+
+            link.config.chat.buffer.clear()
+            prompt = await request(1)
+            assert link.limit == (total - len(prompt) if own == "inf" else reserve)
+            size = total - reserve - len(prompt) + 1
+            link.config.chat.buffer.clear()
+            assert len(await request(size)) == total - reserve and link.limit == reserve
+            link.config.chat.buffer.clear()
+            await request(size + 1, "input_too_long")
+
+
 class WideLink(MLXLink):
     """A packaged Qwen model, with the reply room of the Mac runner."""
     REPLY = 1024
@@ -1975,6 +2056,9 @@ async def link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model(link):
         receipt = await link.choose({"total_tokens": total})
         assert receipt.context_budget_confirmed["total_tokens"] == total
         assert receipt.host_deadlines_confirmed is True
+    for limit in (100, 2000):
+        link.config.session.max_output_tokens = limit
+        assert (await link.choose({"total_tokens": limit}, "error")).error.minimum == limit + 1
 
 
 async def check_mlx_link(case, *args):
@@ -1984,7 +2068,8 @@ async def check_mlx_link(case, *args):
 LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_cannot_fit,
               link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
-              link_keeps_a_history_summary_longest, link_gives_each_session_exactly_its_own_budget,
+              link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
+              link_gives_each_session_exactly_its_own_budget,
               link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model)
 
 
@@ -2044,7 +2129,7 @@ def check_mlx_limits(voice, handler, lookup):
                         reason = "length" if mode == "cut off" else "stop"
                         yield SimpleNamespace(text=written, finish_reason=reason)
                         return
-                    assert 0 < max_tokens <= 512
+                    assert 0 < max_tokens < 8192
                     for index in range(max_tokens):
                         last = index == max_tokens - 1
                         if mode == "midstream" and last:
@@ -2154,11 +2239,15 @@ def check_mlx_limits(voice, handler, lookup):
             calls = [(item.name, item.arguments) for item in done.output or [] if item.type == "function_call"]
             assert calls == ([("lookup", "{}")] if mode == "text tool" else []), (mode, done)
 
-        return config, configured, run
+        return config, model, run
 
-    config, configured, run = wire()
+    config, model, run = wire()
     run(3, 3, limit=3, modality="audio", session_limit=7, reissues=({"max_output_tokens": 2},))
-    run(512, 512, session_limit=7, automatic=True, reissues=({},))
+    run(7, 7, session_limit=7, automatic=True, reissues=({"max_output_tokens": 2},))
+    run(600, 600, session_limit=600, automatic=True, reissues=({"max_output_tokens": 2}, {"max_output_tokens": 3}))
+    run(8191, 1, session_limit="inf", automatic=True, reissues=({"max_output_tokens": 2},), mode="stop",
+        status="completed")
+    run(512, 512, automatic=True, reissues=({"max_output_tokens": 2},))
     run(512, 512, automatic=True, resume=True)
     run(7, 7, session_limit=7, bare=True, reissues=({"max_output_tokens": 2},))
     run(7, 7, session_limit=7, bare=True, reissues=(
@@ -2171,8 +2260,11 @@ def check_mlx_limits(voice, handler, lookup):
     run(1, 1, limit=1, modality="audio", session_limit=7)
     run(7, 7, session_limit=7, queued_update=2)
     run(7, 7, session_limit=7, bare=True)
-    run(512, 512, limit="inf", session_limit=7)
-    run(512, 512, limit=600)
+    run(8191, 8191, limit="inf", session_limit=7)  # The prompt is one token.
+    run(8191, 1, session_limit="inf", mode="stop", status="completed")
+    run(8191, 0, limit="inf", tools=[lookup], mode="cut off", written="<tool_call>\n<function=lookup")
+    run(600, 600, limit=600)
+    run(600, 600, limit=600, session_limit=7, modality="audio")
     run(512, 512)
     run(300, 300, limit=300, conversation="none", input=[])
     run(3, 1, limit=3, mode="stop", status="completed")
@@ -2191,51 +2283,63 @@ def check_mlx_limits(voice, handler, lookup):
     with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
         run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
     run(512, 1, mode="stop", status="completed")  # Same worker after cancellation and failure.
-    run(512, 512, session_limit=7, automatic=True)
+    run(7, 7, session_limit=7, automatic=True)
+    run(7, 7, session_limit=7, queued_update=2, automatic=True)
+    run(600, 600, session_limit=600, automatic=True)
     run(512, 1, mode="stop", automatic=True, status="completed")  # The next turn works.
-    configured["max_new_tokens"] = 1
+    model.reply_ceiling = 1
     run(1, 1, automatic=True)
     run(1, 1, mode="stop", automatic=True, status="completed")  # A natural stop on the last allowed token.
-    configured["max_new_tokens"] = 512
+    model.reply_ceiling = 512
     functions = [RealtimeFunctionTool(**lookup)]
     config.session.tools = functions
     run(512, 0, automatic=True, mode="cut off", written=call[:30])
+    run(100, 0, session_limit=100, automatic=True, mode="cut off", written=call)
     config.session.tools = []
 
-    configured["max_new_tokens"] = -1
+    model.reply_ceiling = -1
     run(3, 3, limit=3)
-    run(-1, 1, mode="stop", status="completed")
-    configured["max_new_tokens"] = 512
+    run(8191, 1, mode="stop", status="completed")  # MLX never gets an unlimited value.
+    model.reply_ceiling = 512
 
-    # A rejected assisted decision falls back to ordinary text, but not to the public cap.
+    # A rejected assisted decision falls back to ordinary text and its limit.
+    config.chat.buffer.clear()  # The runner drops the oldest turns of a long history.
     config.chat.add_item(make_user_message("Look it up."))
     config.session.decision_model = "enabled"
     decider = SimpleNamespace(threshold=0.5, score=lambda *args: (0.0, 0))
     config._boubou_decider = lambda: decider
-    run(512, 512, limit=3, tools=[lookup])
+    run(3, 3, limit=3, session_limit=7, tools=[lookup])
     config.chat.add_item(make_user_message("Look it up again."))
-    run(512, 1, limit=3, tools=[lookup], mode="stop", status="completed")
+    run(600, 1, limit=600, tools=[lookup], mode="stop", status="completed")
     config.session.tools = functions
     run(512, 512, automatic=True)
+    run(7, 7, session_limit=7, automatic=True)
+    run(600, 600, session_limit=600, automatic=True)
     run(512, 1, mode="stop", automatic=True, status="completed")
-    _, limits, link = wire(link=True)
-    # Link ignores the public limits, but reports a reply that the runner's own limit cuts.
+    _, model, link = wire(link=True)
+    # Link follows the same limits. Its context holds 513 tokens here.
     ask = dict(conversation="none", input=[], tools=[], tool_choice="none")
     for fields in (ask, dict(modality="audio")):
-        link(512, 512, limit=3, session_limit=7, **fields)
+        link(3, 3, limit=3, session_limit=7, **fields)
+        link(7, 7, session_limit=7, **fields)
+        link(512, 512, **fields)
+        model.reply_ceiling = 7
+        link(500, 500, limit=500, **fields)
+        link(512, 512, limit="inf", session_limit=7, **fields)
+        model.reply_ceiling = 512
         link(512, 1, mode="stop", status="completed", **fields)
-        limits["max_new_tokens"] = 7
+        model.reply_ceiling = 7
         link(7, 7, **fields)
-        limits["max_new_tokens"] = 1
+        model.reply_ceiling = 1
         link(1, 1, **fields)
         link(1, 1, mode="stop", status="completed", **fields)  # A natural stop on the last allowed token.
-        limits["max_new_tokens"] = 512
+        model.reply_ceiling = 512
     link(512, 0, tools=[lookup], modality="audio", mode="cut off", written=call[:30])
     link(512, 0, tools=[lookup], modality="audio", mode="text tool", written=call, status="completed")
-    _, limits, link = wire(link=True)
-    limits["max_new_tokens"] = 513
+    _, model, link = wire(link=True)
+    model.reply_ceiling = 513
     link(None, 0, tools=[lookup], mode="overflow", status="failed")
-    limits["max_new_tokens"] = 512
+    model.reply_ceiling = 512
     link(512, 1, mode="stop", status="completed")
 
 
