@@ -92,7 +92,7 @@ class TranscriptionAppTest(unittest.TestCase):
         key, recognize = factory.call_args.args
         self.assertEqual(key, b"key")
         samples = object()
-        self.assertEqual(recognize(samples), ("recognized", None))
+        self.assertEqual(recognize(samples, None), ("recognized", None))
         model.transcribe.assert_called_once_with(samples)
 
 

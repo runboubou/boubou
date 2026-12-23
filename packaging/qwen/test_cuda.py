@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -74,8 +75,43 @@ class PrivateTranscription(unittest.TestCase):
             self.assertEqual(list(Path(cache).glob("boubou-parakeet-*")), [])
             listener.__exit__.assert_called_once()
             app = uvicorn.Config.call_args.args[0]
-            self.assertEqual(app[1]("samples"), ("heard", None))
+            self.assertEqual(app[1]("samples", threading.Event()), ("heard", None))
             server.run.assert_called_once_with(sockets=[listener])
+
+    def test_recognition_stops_at_the_next_part_once_the_client_left(self):
+        from unittest.mock import MagicMock
+
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as cache:
+            source = Path(cache) / self.path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"fixture")
+            nano = MagicMock()
+            with patch.dict(sys.modules, {"nano_parakeet": nano, "torch": MagicMock(), "uvicorn": MagicMock()}), \
+                    patch.object(cuda.voice, "private_channel", return_value=(MagicMock(), "key")), \
+                    patch.object(cuda.voice, "_private_transcription_app") as private_app:
+                cuda.serve_transcription(cache, self.path)
+        recognize = private_app.call_args.args[1]
+        samples = np.ones(100 * 16000, np.float32)
+        last = len(list(cuda.voice.split_at_pauses(samples)))
+        for leaves_during in (2, last):
+            left, parts = threading.Event(), []
+
+            def transcribe(part):
+                parts.append(part)
+                if len(parts) == leaves_during:
+                    left.set()
+                return f" {len(parts)} "
+
+            nano.from_pretrained.return_value.transcribe = transcribe
+            with self.subTest(leaves_during=leaves_during):
+                if leaves_during == last:
+                    self.assertEqual(recognize(samples, left), (" ".join(map(str, range(1, last + 1))), None))
+                else:
+                    with self.assertRaises(cuda.voice.Abandoned):
+                        recognize(samples, left)
+                self.assertEqual(len(parts), leaves_during)
 
     def test_loading_memory_is_given_back_before_serving(self):
         from unittest.mock import MagicMock

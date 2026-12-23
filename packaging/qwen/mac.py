@@ -315,7 +315,8 @@ def _serve_transcription(cache, *paths):
 
         model = load_model(str(whisper))
 
-        def recognize(samples):
+        def recognize(samples, left):
+            # One call takes the whole recording, so it cannot stop once the client has left.
             heard = model.generate(samples, verbose=False)
             return heard.text, getattr(heard, "language", None)
 

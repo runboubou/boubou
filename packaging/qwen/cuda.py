@@ -494,8 +494,12 @@ def serve_transcription(cache, relative):
             with suppress(AttributeError):
                 ctypes.CDLL(None).malloc_trim(0)
 
-            def recognize(samples):
-                texts = (model.transcribe(part).strip() for part in voice.split_at_pauses(samples))
+            def recognize(samples, left):
+                texts = []
+                for part in voice.split_at_pauses(samples):
+                    if left.is_set():
+                        raise voice.Abandoned
+                    texts.append(model.transcribe(part).strip())
                 return " ".join(filter(None, texts)), None
 
             app = voice._private_transcription_app(key, recognize)

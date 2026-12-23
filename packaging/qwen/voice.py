@@ -2392,7 +2392,7 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
 
             watcher = asyncio.create_task(watch())
             try:
-                # Native recognition cannot be stopped; its worker retains ownership until it returns.
+                # Native recognition of one part cannot be stopped; its worker keeps its turn until then.
                 return await asyncio.to_thread(transcribe, file.file, wanted, left)
             except Abandoned:
                 return departed()
@@ -2460,7 +2460,10 @@ def _silent(samples):
 
 
 def _private_transcription_app(key, recognize):
-    """Build an authenticated transcription-only ASGI app around a synchronous recognizer."""
+    """Build an authenticated transcription-only ASGI app around a synchronous recognizer.
+
+    `recognize` takes the samples and an event that is set once the client has left. One that works
+    in parts checks the event before each and raises Abandoned."""
     import threading
 
     import numpy as np
@@ -2488,9 +2491,11 @@ def _private_transcription_app(key, recognize):
             if left.is_set():
                 raise Abandoned
             try:
-                text, language = ("", None) if _silent(samples) else recognize(samples)
+                text, language = ("", None) if _silent(samples) else recognize(samples, left)
                 if not isinstance(text, str) or not (language is None or isinstance(language, str)):
                     raise TypeError("Invalid recognizer result")
+            except Abandoned:
+                raise
             except Exception:
                 return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
                                "inference_failed", 500)
@@ -2503,7 +2508,7 @@ def _private_transcription_app(key, recognize):
                 "duration": round(len(samples) / 16000, 3), "text": text}
 
     def wait_for_idle():
-        # A recognition that its client abandoned keeps its turn until it returns.
+        # A recognition that its client abandoned keeps its turn until the part it is on returns.
         idle = turn.acquire(timeout=IDLE_PATIENCE)
         if idle:
             turn.release()
