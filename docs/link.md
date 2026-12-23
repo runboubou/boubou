@@ -287,7 +287,7 @@ An `ask` never changes the history. If it does not fit, it fails with `too_long`
 
 ### Choose the context budget
 
-The context budget is the number of tokens that a prompt and the room for its reply can use together. It applies to every turn, event, follow-up and `ask`. It does not limit the length of a reply by itself.
+The context budget is the number of tokens that a prompt and the room for its reply can use together. It applies to every turn, event, follow-up and `ask`. Replies on macOS and Windows keep their own length limits. On Linux, an uncapped reply can use only what the prompt leaves, so a smaller budget can cut it short.
 
 | Runner | Default | Largest budget |
 | --- | --- | --- |
