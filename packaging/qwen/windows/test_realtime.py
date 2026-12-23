@@ -28,6 +28,7 @@ STARTUP_TIMEOUT = 150
 LITERAL_READING = "Keep [/red] and [bold as written."
 RAW_REPLY = f"**Look up.** {LITERAL_READING} Never read this."
 SPOKEN_REPLY = f"Look up. {LITERAL_READING}"
+EXACT = "  Réponds en français, texte brut.\n"
 LINK_READING = "private-fixture. One more. " + "Read this aloud. " * 10
 
 
@@ -77,7 +78,7 @@ class RealtimeTest(unittest.TestCase):
             self.assertFalse("ambient-key" in str(headers))
         if case == "service":
             self.assertEqual([path for path, _, _ in http.requests],
-                             [responses] + [responses + "/input_tokens", responses] * 3)
+                             [responses] + [responses + "/input_tokens", responses] * 4)
             for (_, _, count), (_, _, sent) in zip(http.requests[1::2], http.requests[2::2]):
                 self.assertEqual(count, {k: v for k, v in sent.items() if k not in ("stream", "max_output_tokens")})
             return [body for _, _, body in http.requests[::2]]
@@ -112,12 +113,18 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(len(self.run_case("exited")), 1)
 
     def test_private_service(self):
-        warmup, turn, spoken, followup = self.run_case("service")
+        warmup, turn, spoken, followup, exact = self.run_case("service")
         self.assertFalse(warmup.get("stream"))
         self.assertTrue(turn["stream"])
         self.assertEqual(turn["input"][-1]["content"][0]["text"], "private-fixture")
         self.assertEqual([item["role"] for item in spoken["input"]], ["system", "user"])
         self.assertEqual(followup["input"][-1]["content"][0]["text"], SPOKEN_REPLY)
+        # The last three share a session with exact instructions. Only the isolated one is without rules.
+        for body, rules in ((turn, "Text Rules"), (spoken, "Voice Rules"), (followup, "Text Rules")):
+            system = body["input"][0]["content"][0]["text"]
+            self.assertIn(rules, system)
+            self.assertEqual(system.count("Always reply in English."), 1)
+        self.assertEqual([item["content"][0]["text"] for item in exact["input"]], [EXACT, "private-fixture"])
 
     def test_service_failures(self):
         cases = ("child", "pipeline", "return", "raise", "partial", "lifespan",
@@ -210,12 +217,16 @@ def check_channel(address, key, link):
         }}
         assert "".join(answer(ask, "response.output_text.delta")) == RAW_REPLY
         audio = {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}
-        ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime", "audio": audio}}))
-        assert json.loads(ws.recv(5))["type"] == "session.updated"
+        ws.send(json.dumps({"type": "session.update", "session": {
+            "type": "realtime", "audio": audio, "exact_instructions": True}}))
+        receipt = json.loads(ws.recv(5))
+        assert receipt["type"] == "session.updated" and receipt["exact_instructions_confirmed"] is True
         spoken = {"type": "response.create", "response": {"input": [message], "output_modalities": ["audio"]}}
         assert "".join(answer(spoken, "response.output_audio_transcript.delta", readings=2)) == SPOKEN_REPLY
         followup = {"type": "response.create", "response": {"output_modalities": ["text"]}}
         assert "".join(answer(followup, "response.output_text.delta")) == RAW_REPLY
+        ask["response"]["instructions"] = EXACT
+        assert "".join(answer(ask, "response.output_text.delta")) == RAW_REPLY
         speak = {"type": "boubou.link.speak", "event_id": "line", "text": LINK_READING, "key": link}
         answer(speak, readings=1)
 

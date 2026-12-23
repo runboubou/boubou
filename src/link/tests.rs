@@ -323,6 +323,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["context_budget"] = json!({"total_tokens": 0});
     hello["ask_timeout"] = json!(false);
     hello["turn_tool_choice"] = json!(false);
+    hello["exact_instructions"] = json!(false);
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
     let mail = game.mail();
@@ -337,6 +338,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("tool_choice").is_none());
     assert!(welcome.get("ask_timeout").is_none());
     assert!(welcome.get("turn_tool_choice").is_none());
+    assert!(welcome.get("exact_instructions").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
 
@@ -347,6 +349,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(session.get("decision_model").is_none());
     assert!(session.get("decision_model_confirmed").is_none());
     assert!(session.get("context_budget").is_none());
+    assert!(session.get("exact_instructions").is_none());
 
     hello["v"] = json!(4);
     hello["decision_model"] = json!({"future": true});

@@ -57,6 +57,10 @@ def handled(items):
     return {item.id: (None, None) for item in items if getattr(item, "role", None) == "user"}
 
 
+# Session settings that are true or false. The runner confirms each with <name>_confirmed.
+SESSION_FLAGS = "decision_turns", "exact_instructions"
+
+
 def negotiate(dispatch, load, *, link=False):
     """Check raw choices before either upstream parser can discard or reject a named choice."""
     gate = threading.Lock()
@@ -93,8 +97,8 @@ def negotiate(dispatch, load, *, link=False):
             tools, choice = effective(cfg.session, settings)
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
-        for confirmation in ("decision_model_confirmed", "decision_turns_confirmed", "context_budget_confirmed",
-                             "host_deadlines_confirmed"):
+        for confirmation in (*(flag + "_confirmed" for flag in SESSION_FLAGS), "decision_model_confirmed",
+                             "context_budget_confirmed", "host_deadlines_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
         budget = None
@@ -114,15 +118,16 @@ def negotiate(dispatch, load, *, link=False):
                                         minimum=room + 1, maximum=maximum)
                 budget = {"total_tokens": total, "maximum_tokens": maximum}
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
-        if ("decision_model" not in settings and "decision_turns" not in settings and budget is None
-                and not host_deadlines):
+        flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
+        if "decision_model" not in settings and not flags and budget is None and not host_deadlines:
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
+        for flag, asked in flags.items():
+            if field != "session" or type(asked) is not bool:
+                return await reject(flag, "Choose true or false on the session.")
         turns = settings.get("decision_turns", getattr(cfg.session, "decision_turns", False))
-        if "decision_turns" in settings and (field != "session" or type(turns) is not bool):
-            return await reject("decision_turns", "Choose true or false on the session.")
         strategy = settings.get("decision_model", getattr(cfg.session, "decision_model", "disabled"))
         if turns and strategy == "enabled":
             return await reject("decision_turns" if "decision_turns" in settings else "decision_model",
@@ -158,8 +163,9 @@ def negotiate(dispatch, load, *, link=False):
                         event.host_deadlines_confirmed = True
                     if budget and getattr(event.session, "context_budget", None) == settings["context_budget"]:
                         event.context_budget_confirmed = budget
-                    if "decision_turns" in settings and getattr(event.session, "decision_turns", None) == turns:
-                        event.decision_turns_confirmed = True
+                    for flag, asked in flags.items():
+                        if getattr(event.session, flag, None) == asked:
+                            setattr(event, flag + "_confirmed", True)
                     if "decision_model" in settings and getattr(event.session, "decision_model", None) == strategy:
                         # Enabling after interruption must not revive an old request.
                         cfg._boubou_handled = handled(cfg.chat.copy().buffer)

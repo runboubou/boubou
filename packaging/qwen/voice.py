@@ -50,7 +50,24 @@ class _PreparedCreate(NamedTuple):
 # Producer scopes (live connection state, prepared create) around the SDK dispatch.
 _prepared_create = ContextVar("prepared_create", default=None)
 _replayed_item = ContextVar("replayed_item", default=None)
-_decision_turns = ContextVar("decision_turns", default=False)
+
+
+class _PromptFlags(NamedTuple):
+    # Session flags that change the system message of one request.
+    decision_turns: bool = False
+    exact_instructions: bool = False
+
+
+_prompt_flags = ContextVar("prompt_flags", default=_PromptFlags())
+
+
+def flags_for_prompt(session, response):
+    """The flags of one request, for `_prompt_flags` wherever its prompt is built."""
+    from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
+
+    isolated_text = is_out_of_band(response) and not response_wants_audio(response)
+    return _PromptFlags(getattr(session, "decision_turns", False),
+                        isolated_text and getattr(session, "exact_instructions", False))
 
 
 def pocket(voice):
@@ -799,6 +816,8 @@ def order_replies(unit, link_line=None):
                                 response_key=item.response_key, cancel_generation=scope.generation)
             else:
                 item._queued_generation = scope.generation
+                # Count and generate the same prompt, even if the session changes while this waits.
+                item._boubou_exact = flags_for_prompt(item.runtime_config.session, item.response).exact_instructions
                 handoff = _prepared_create.get()
                 assisted = (handoff is not None and handoff[0].runtime_config is item.runtime_config
                             and handoff[0].current_response_key == item.response_key)
@@ -1184,9 +1203,9 @@ def order_replies(unit, link_line=None):
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
         original_gen_kwargs = None
-        token = _decision_turns.set(getattr(
-            getattr(request, "_boubou_automatic_session", request.runtime_config.session),
-            "decision_turns", False))
+        flags = flags_for_prompt(getattr(request, "_boubou_automatic_session", request.runtime_config.session),
+                                 request.response)
+        token = _prompt_flags.set(flags._replace(exact_instructions=getattr(request, "_boubou_exact", False)))
         try:
             runtime = request.runtime_config
             handoff = getattr(request, "_boubou_prepared", None)
@@ -1249,7 +1268,7 @@ def order_replies(unit, link_line=None):
                                     error=str(exc))
                 end._boubou_app_error = app_error
         finally:
-            _decision_turns.reset(token)
+            _prompt_flags.reset(token)
             if original_gen_kwargs is not None:
                 model.gen_kwargs = original_gen_kwargs
             finish_reason = None
@@ -1888,7 +1907,11 @@ def fit_context(dispatch):
             chosen = response if kind == "response.create" else config.session
             if candidate:
                 return chat, config, response, instructions
-            model._apply_config(chat, instructions, response_wants_audio(chosen))
+            token = _prompt_flags.set(flags_for_prompt(config.session, response))
+            try:
+                model._apply_config(chat, instructions, response_wants_audio(chosen))
+            finally:
+                _prompt_flags.reset(token)
             return actions.preview(model, chat, config, response, is_out_of_band(response))
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
@@ -1926,13 +1949,13 @@ def fit_context(dispatch):
                 tools = fields.get("tools", session.tools)
         if choice in ("required", "assisted"):
             private, choice = choice, "none"
-        token = _decision_turns.set(getattr(session, "decision_turns", False))
+        token = _prompt_flags.set(flags_for_prompt(session, response))
         try:
             model._apply_instructions(
                 chat, instructions, tools, choice, None, spoken,
                 current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
         finally:
-            _decision_turns.reset(token)
+            _prompt_flags.reset(token)
         messages = actions.mlx_messages(chat.to_transformers_chat)
         if private is not None:
             return actions.mlx_prompt(model, messages, functions, private), actions.limit(config, response)
@@ -2454,11 +2477,13 @@ def set_reply_language(rule):
 
     def with_language(build, *, spoken=False):
         def prompt(session_prompt, *, language_name=None, **kwargs):
+            if _prompt_flags.get().exact_instructions:
+                return session_prompt
             # Both builders strip the session prompt. Insert the app's original
             # text after formatting, leaving the tools and channel rules alone.
             template = build("{session_prompt}", language_name=language_name, **kwargs)
             if spoken:
-                tools = DECISION_TOOLS if _decision_turns.get() else USER_TOOLS
+                tools = DECISION_TOOLS if _prompt_flags.get().decision_turns else USER_TOOLS
                 template = f"{template.rstrip()}\n{tools}\n"
             text = template.replace("{session_prompt}", session_prompt, 1)
             return text if language_name else f"{text.rstrip()}\n- {rule}\n"

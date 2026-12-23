@@ -2540,6 +2540,98 @@ class Context(Fixture):
                     texts = [item["content"][0]["text"] for item in generation["input"] if item.get("role") == "user"]
                     self.assertEqual(texts.count(""), 0 if any(texts) else 1)
 
+    def keep_prompt_rules(self):
+        """Install the prompt rules as the runner does, until the test ends."""
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm, text_prompt, voice_prompt
+
+        builders = [(module, name, getattr(module, name)) for module, name in (
+            (text_prompt, "build_text_system_prompt"), (voice_prompt, "build_voice_system_prompt"))]
+        for module, name, build in builders:
+            self.enterContext(patch.object(module, name, build))
+        cuda.voice.set_reply_language("Always reply in English.")
+        for module, name, _ in builders:
+            self.enterContext(patch.object(llm, name, getattr(module, name)))
+
+    def prompted(self):
+        """Generate the queued reply and return its system message. The model gets the request that was counted."""
+        self.reply()
+        generated = self.replies()[-1]
+        self.assertEqual(self.posts("/v1/responses/input_tokens")[-1], {
+            key: value for key, value in generated.items() if key not in ("stream", "temperature", "max_output_tokens")})
+        self.asked = json.dumps(generated["input"][1:], ensure_ascii=False)
+        return generated["input"][0]["content"][0]["text"]
+
+    def test_exact_instructions_are_the_whole_system_message_of_an_isolated_text_reply(self):
+        self.keep_prompt_rules()
+        text = {"output_modalities": ["text"]}
+        isolated = {"conversation": "none", "input": [self.user("Notes")]}
+        ask = {**isolated, **text}
+        others = ({}, text, isolated, {"instructions": "Rhyme."}, {"instructions": "Rhyme.", **text})
+        for link in (False, True):
+            self.connect(link=link, instructions="You are Mara.")
+
+            def system(response):
+                self.accept("response.create", "response.created", response=response)
+                return self.prompted()
+
+            def choose(exact):
+                (receipt,) = self.send("session.update", session={"type": "realtime", "exact_instructions": exact})
+                self.assertIs(receipt.exact_instructions_confirmed, True)
+
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("port"))
+            before = [system(response) for response in (*others, ask)]
+            for prompt in before:
+                self.assertEqual(prompt.count("Always reply in English."), 1)
+            choose(True)
+            for instructions in ("  Réponds en français, texte brut.\n",
+                                 'Return only JSON like {"room": 41}. Keep {session_prompt} and {}.'):
+                with self.subTest(link=link, instructions=instructions):
+                    self.assertEqual(system({**ask, "instructions": instructions}), instructions)
+                    self.assertNotIn("port", self.asked)
+                    self.assertIn("Notes", self.asked)
+            # A request without its own uses the session's.
+            self.assertEqual(system(ask), "You are Mara.")
+            self.assertEqual([system(response) for response in others], before[:-1])
+            # A queued request keeps the prompt that was counted.
+            self.accept("response.create", "response.created", response=ask)
+            choose(False)
+            self.assertEqual(self.prompted(), "You are Mara.")
+            self.assertEqual([system(response) for response in (*others, ask)], before)
+            self.accept("response.create", "response.created", response=ask)
+            choose(True)
+            self.assertEqual(self.prompted(), before[-1])
+            # The next connection starts without it.
+            self.service.unregister(self.session)
+            self.session = self.unit.session.session_id = self.service.register()
+            self.state = self.service._state(self.session)
+            self.assertEqual(system(ask), before[-1])
+
+    def test_a_reply_beside_a_queued_isolated_one_keeps_its_own_prompt(self):
+        from speech_to_speech.LLM.chat import make_user_message
+        from speech_to_speech.pipeline.messages import GenerateResponseRequest
+
+        self.keep_prompt_rules()
+        self.connect(instructions="You are Mara.")
+        self.accept("session.update", "session.updated", session={"type": "realtime", "exact_instructions": True})
+        config = self.state.runtime_config
+        ask = {"conversation": "none", "input": [self.user("Notes")], "output_modalities": ["text"]}
+        for order in ((None, ask), (ask, None), (ask, {"output_modalities": ["audio"]}, ask)):
+            for number, response in enumerate(order):
+                config.chat.add_item(make_user_message("Hello"))
+                self.prompts.put(GenerateResponseRequest(
+                    runtime_config=config, response=response, response_key=f"r{number}"))
+            for response in order:
+                *_, end = self.model.process(self.prompts.get_nowait())
+                self.assertIsNone(end.error)
+                list(self.speaker.process(end))
+                prompt = self.replies()[-1]["input"][0]["content"][0]["text"]
+                with self.subTest(order=order, response=response):
+                    if response is ask:
+                        self.assertEqual(prompt, "You are Mara.")
+                    else:
+                        self.assertIn("Voice Rules", prompt)
+                        self.assertIn("Always reply in English.", prompt)
+
     def test_updates_and_no_eligible_user_count_without_tools(self):
         from unittest.mock import Mock
 

@@ -408,6 +408,9 @@ fn session_settings(hello: &Hello, engine: &str) -> Value {
     if hello.decision_turns.is_some() {
         session["decision_turns"] = json!(true);
     }
+    if hello.exact_instructions.is_some() {
+        session["exact_instructions"] = json!(true);
+    }
     if let Some(budget) = &hello.context_budget {
         session["context_budget"] = budget.clone();
     }
@@ -590,6 +593,7 @@ impl Link {
             turn_tool_choice: None,
             context_budget: None,
             ask_timeout: None,
+            exact_instructions: None,
         };
         let session = if let (
             Ready::Talk {
@@ -977,6 +981,10 @@ impl Link {
                 && event["host_deadlines_confirmed"] == true
             {
                 epoch.welcome.ask_timeout = Some(ASK_TIMEOUT);
+            }
+            // An older runner only echoes the setting.
+            if epoch.runner_session.is_none() && event["exact_instructions_confirmed"] == true {
+                epoch.welcome.exact_instructions = epoch.hello.exact_instructions;
             }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];
