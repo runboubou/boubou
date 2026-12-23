@@ -156,7 +156,7 @@ enum Action {
         /// fr, ru, pt, es and it.
         #[arg(long)]
         language: Option<String>,
-        /// Search this additional game data folder for a mailbox. Repeat for several folders.
+        /// A folder that holds an app's mailbox, or a game's data folder. Repeat for more.
         /// A linked game supplies instructions and tools and handles action requests.
         #[arg(long, value_name = "FOLDER", conflicts_with = "input")]
         game_folder: Vec<PathBuf>,

@@ -2896,7 +2896,8 @@ fn token<const N: usize>() -> Result<String> {
 }
 
 /// The places a game keeps its mailbox: under the home folder, each game folder of
-/// `mailboxes.json` with its own mailbox paths, then each of `given` with all of those paths.
+/// `mailboxes.json` with its own mailbox paths, then each of `given` with all of those paths and
+/// by itself. A place found twice is listed once.
 pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
     places(include_str!("link/mailboxes.json"), dirs::home_dir(), given)
 }
@@ -2908,22 +2909,20 @@ fn places(shipped: &str, home: Option<PathBuf>, given: Vec<PathBuf>) -> Vec<Path
         mailboxes: Vec<String>,
     }
     let shipped: Vec<Shipped> = serde_json::from_str(shipped).expect("valid mailbox list");
-    let (mut places, mut known) = (Vec::new(), Vec::new());
+    let mut places = Vec::new();
     for Shipped { folder, mailboxes } in &shipped {
         if let Some(home) = &home {
             let folder = home.join(folder.trim_start_matches("~/"));
             places.extend(mailboxes.iter().map(|mailbox| folder.join(mailbox)));
         }
-        for mailbox in mailboxes {
-            // Two games can use the same path. A given folder needs it once.
-            if !known.contains(&mailbox) {
-                known.push(mailbox);
-            }
-        }
     }
     for folder in given {
-        places.extend(known.iter().map(|mailbox| folder.join(mailbox)));
+        let known = shipped.iter().flat_map(|shipped| &shipped.mailboxes);
+        places.extend(known.map(|mailbox| folder.join(mailbox)));
+        places.push(folder);
     }
+    let mut listed = HashSet::new();
+    places.retain(|place| listed.insert(place.clone()));
     places
 }
 

@@ -381,10 +381,14 @@ class Game:
         said = (message for message in self.read if message["t"] == "say" and message["final"])
         return next((message["text"] for message in said if message["turn"] == turn), None)
 
+    def welcome(self):
+        """The newest welcome."""
+        welcomes = [message for message in [*self.read, *self.mail()] if message["t"] == "welcome"]
+        return max(welcomes, key=lambda message: message["s"], default={})
+
     def assistance(self):
         """What the newest welcome says about action assistance."""
-        welcomes = [message for message in [*self.read, *self.mail()] if message["t"] == "welcome"]
-        return max(welcomes, key=lambda message: message["s"], default={}).get("decision_model")
+        return self.welcome().get("decision_model")
 
     def mail(self):
         """What BouBou says in this epoch."""
@@ -461,11 +465,11 @@ def check_troubles(exe, data, env):
 
 def check_games(exe, data, env):
     """The menu says how far a game is, and Try again replaces a runner that failed in a turn."""
-    work, games = data / "stand-in", data / "games"
+    # These games use the given folder itself. In `check_troubles`, they use a path below it.
+    work, mailbox = data / "stand-in", data / "mailbox"
     work.mkdir()
     pin = stage(work, Path(__file__).with_name("stand_in_realtime.py"))
-    mailbox = games / "Lua/Someone"
-    mailbox.mkdir(parents=True)
+    mailbox.mkdir()
     files = {"model.bin": b"decide", "NOTICE": b"notice"}
     (work / "decision.json").write_text(json.dumps({"revision": "test", "files": [
         {"path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
@@ -473,7 +477,7 @@ def check_games(exe, data, env):
     # Only debug builds read these. CI has no NVIDIA card and downloads no real decision files.
     env = dict(env, BOUBOU_TEST_CARD="1", BOUBOU_TEST_DECISION=str(work / "decision.json"))
     owner, window = launch(exe, env, "--runner", work / "Moved 语音", "--index-sha256", pin,
-                           "--index", work / "pair/index.json", "--game-folder", games)
+                           "--index", work / "pair/index.json", "--game-folder", mailbox)
 
     def answered(game, words):
         """The stand-in replies with all that it has heard since it started."""
@@ -486,6 +490,8 @@ def check_games(exe, data, env):
         (work / "loaded").touch()
         says(exe, env, owner, CONNECTED)
         answered(game, "Before.")
+        if game.welcome().get("voice") is not False:
+            raise AssertionError("The welcome of this game must say voice: false")
         # The runner stops in the middle of this turn.
         game.type("Fail now.")
         explained(exe, env, owner, FAILED)

@@ -83,7 +83,7 @@ fn main() -> std::process::ExitCode {
             /// SHA-256 of the index from a trusted source.
             #[arg(long, value_name = "DIGEST")]
             index_sha256: String,
-            /// Search this additional game data folder for a mailbox. Repeat for several folders.
+            /// A folder that holds an app's mailbox, or a game's data folder. Repeat for more.
             #[arg(long, value_name = "FOLDER")]
             game_folder: Vec<PathBuf>,
         },

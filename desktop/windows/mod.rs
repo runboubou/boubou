@@ -140,7 +140,7 @@ struct Developer {
     /// The expected SHA-256 of the index file.
     #[arg(long, value_name = "DIGEST", requires = "runner")]
     index_sha256: Option<String>,
-    /// Another folder where a game may keep its mailbox. Repeat for more.
+    /// A folder that holds an app's mailbox, or a game's data folder. Repeat for more.
     #[arg(long = "game-folder", value_name = "FOLDER", requires = "runner")]
     game_folders: Vec<PathBuf>,
 }
