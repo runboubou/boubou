@@ -1136,6 +1136,8 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         if block and not pending and (tools or not said) and not getattr(ctx, "_boubou_cut_off", False):
             raise ValueError("Unusable function call")
         if pending:
+            if getattr(ctx, "_boubou_cut_off", False):
+                return  # The reply ends as incomplete, without its calls.
             if not getattr(ctx, "_boubou_finished", False):
                 raise ValueError("Incomplete tool stream")
             _check_mlx_blocks(ctx.raw_generated_text, (t for chunk in pending for t in chunk.tools), lm)

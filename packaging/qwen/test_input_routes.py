@@ -2179,7 +2179,7 @@ def check_mlx_limits(voice, handler, lookup):
     run(None, 0, limit=3, mode="before inference", status="cancelled")
     run(3, 2, limit=3, mode="midstream", status="cancelled")
     run(3, 3, limit=3, mode="error", status="failed")
-    run(1, 0, limit=1, tools=[lookup], mode="native tool", status="failed")
+    run(1, 0, limit=1, tools=[lookup], mode="native tool")
     # Qwen's own form of a call, through the handler and the Realtime events.
     call = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
     for modality in ("audio", "text"):
