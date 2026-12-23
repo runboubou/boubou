@@ -3106,13 +3106,33 @@ impl Game {
         self.linked.is_some()
     }
 
-    /// The epoch of a live game that has sent a status, and talks or waits for the runner.
-    pub(crate) fn reserved(&self) -> Option<&str> {
+    /// The epoch that opened with this boot, and talks or waits for the runner.
+    fn live_epoch(&self) -> Option<&str> {
         let epoch = self.link.epoch.as_ref()?;
         (self.link.inherited.as_ref() != Some(&epoch.e)
-            && epoch.game.is_some()
-            && (epoch.talking || epoch.welcome.error.as_ref()?.code == Code::NotReady))
-            .then_some(&epoch.e)
+            && match &epoch.welcome.error {
+                Some(error) => error.code == Code::NotReady,
+                None => epoch.talking,
+            })
+        .then_some(&epoch.e)
+    }
+
+    /// The live epoch, once its game has sent a status.
+    pub(crate) fn reserved(&self) -> Option<&str> {
+        self.live_epoch()
+            .filter(|_| self.link.epoch.as_ref().is_some_and(|e| e.game.is_some()))
+    }
+
+    /// Whether the mailbox stays, even if another changed later. A game that was just welcomed
+    /// gets a moment to read that and send its first status. Leaving earlier would strand it on
+    /// an epoch that it thinks is open.
+    fn keeps_mailbox(&self, now: Instant) -> bool {
+        self.reserved().is_some()
+            || self.live_epoch().is_some()
+                && (self.link.epoch.as_ref())
+                    .is_some_and(|epoch| now.duration_since(epoch.heard) <= STALE)
+                && (self.mailbox.as_ref())
+                    .is_some_and(|(folder, _)| folder.join("to_boubou.txt").exists())
     }
 
     /// The link owns the session during setup, but cannot accept a hold yet.
@@ -3269,7 +3289,7 @@ impl Game {
     pub(crate) fn tick_with(&mut self, host: &mut impl Host, held: bool) -> Result<bool> {
         let now = Instant::now();
         let was_configuring = self.configuring();
-        let reserved = self.reserved().is_some();
+        let keeps = self.keeps_mailbox(now);
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
         #[cfg(any(windows, test))]
@@ -3292,7 +3312,7 @@ impl Game {
                 Some((changed, folder))
             })
             .max();
-        if !reserved
+        if !keeps
             && let Some((_, folder)) = newest
             && mailbox
                 .as_ref()

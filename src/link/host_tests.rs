@@ -1989,6 +1989,33 @@ fn a_refused_game_does_not_keep_another_waiting() {
     assert_eq!(game.link.session(), Some("m4j0y1rb"));
 }
 
+#[test]
+fn a_welcomed_game_that_sends_no_status_soon_yields_to_another() {
+    for loading in [false, true] {
+        let (a, b) = (Mailbox::new(), Mailbox::new());
+        let ready = if loading {
+            Ready::waiting()
+        } else {
+            Ready::t1(false)
+        };
+        let mut host = Scripted {
+            loading,
+            ..Scripted::default()
+        };
+        let mut game = Game::new(vec![a.0.clone(), b.0.clone()], ready).unwrap();
+        a.app(&[hello("k3h9x0qa")]);
+        until(&mut game, &mut host, &a, |m| m["t"] == "welcome");
+        // Even a game that polls once a second has had time to answer by then.
+        for (ms, epoch) in [(1_000, "k3h9x0qa"), (1_000, "m4j0y1rb")] {
+            away(&mut game, ms);
+            knock(&b);
+            game.tick_with(&mut host, false).unwrap();
+            assert_eq!(game.link.epoch.as_ref().unwrap().e, epoch, "{loading}");
+        }
+        until(&mut game, &mut host, &b, |m| m["t"] == "welcome");
+    }
+}
+
 /// Both talked with an earlier BouBou, so each first sees the new boot and starts over.
 #[test]
 fn one_of_two_games_live_at_startup_becomes_the_lasting_owner() {
@@ -2004,10 +2031,15 @@ fn one_of_two_games_live_at_startup_becomes_the_lasting_owner() {
     a.app(&[hello("p8d2w6mf")]);
     a.date(2_000);
     until(&mut game, &mut host, &a, |m| m["text"] == true);
+    // B writes before A has read its welcome.
+    b.app(&[status("k3h9x0qb", 8, 5)]);
+    b.date(3_000);
+    game.tick_with(&mut host, false).unwrap();
     a.app(&[status("p8d2w6mf", 2, 1)]);
     a.date(2_000);
     game.tick_with(&mut host, false).unwrap();
-    for s in 3..8 {
+    assert_eq!(game.reserved(), Some("p8d2w6mf"));
+    for s in 4..9 {
         b.app(&[status("k3h9x0qb", 5 + s, 5), hello("m4j0y1rb")]);
         b.date(3_000);
         game.tick_with(&mut host, false).unwrap();

@@ -88,7 +88,7 @@ Every message is an object with `v` (version), `e` (epoch), `s` (sequence number
 
 ### When two apps are running
 
-BouBou talks to one app at a time. In `boubou run` and the Windows developer command, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because until then a write in another mailbox can still take the conversation. A pause does not release it, but an error other than `not_ready` does.
+BouBou talks to one app at a time. In `boubou run` and the Windows developer command, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because BouBou waits only two seconds for it. After that, a write in another mailbox can take the conversation. A pause does not release it, but an error other than `not_ready` does.
 
 A second app gets no answer meanwhile. It keeps repeating its `hello` and links after the first has sent no `status` for five seconds. The desktop apps answer it with `not_ready` and the fix "BouBou is in use." instead.
 
