@@ -77,6 +77,26 @@ class PrivateTranscription(unittest.TestCase):
             self.assertEqual(app[1]("samples"), ("heard", None))
             server.run.assert_called_once_with(sockets=[listener])
 
+    def test_loading_memory_is_given_back_before_serving(self):
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as cache:
+            source = Path(cache) / self.path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"fixture")
+            for libc, trims in ((SimpleNamespace(malloc_trim=lambda pad: steps.append(("trim", pad))), [("trim", 0)]),
+                                (SimpleNamespace(), [])):
+                steps = []
+                nano, uvicorn = MagicMock(), MagicMock()
+                nano.from_pretrained.side_effect = lambda *args, **kwargs: steps.append("load")
+                uvicorn.Server.return_value.run.side_effect = lambda **kwargs: steps.append("serve")
+                with self.subTest(trims=trims), patch("ctypes.CDLL", return_value=libc), \
+                        patch.dict(sys.modules, {"nano_parakeet": nano, "torch": MagicMock(), "uvicorn": uvicorn}), \
+                        patch.object(cuda.voice, "private_channel", return_value=(MagicMock(), "key")), \
+                        patch.object(cuda.voice, "_private_transcription_app"):
+                    cuda.serve_transcription(cache, self.path)
+                    self.assertEqual(steps, ["load", *trims, "serve"])
+
     def test_long_recordings_are_cut_at_pauses(self):
         import numpy as np
 
