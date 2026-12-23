@@ -1208,6 +1208,12 @@ def _within(low, high=float("inf"), whole=False):
     return accepts
 
 
+def _reply_limit(value):
+    """Refuse a boolean and what the parser would read as a number below 1. It judges the rest itself."""
+    number = _number(value, whole=True)
+    return not isinstance(value, bool) and (number is None or number >= 1)
+
+
 def _only(*values):
     """Accept these JSON values alone. A boolean is not a number."""
     return lambda value: not isinstance(value, bool) and value in values
@@ -1220,6 +1226,9 @@ def _blank(value):
 # Settings checked before the runner parses an event: the full path, the test, what it accepts and the
 # error code. The first match is reported. An absent or null setting always passes.
 SETTING_RULES = (
+    ("session.temperature", _only(), "omitted", "unsupported_parameter"),
+    ("session.truncation", _only("auto"), '"auto" or omitted', "unsupported_parameter"),
+    ("session.max_output_tokens", _reply_limit, 'a whole number of at least 1, "inf" or omitted', "invalid_value"),
     ("session.audio.input.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("session.audio.input.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
     ("session.audio.input.transcription.prompt", _blank, "blank or omitted", "unsupported_parameter"),
@@ -1239,6 +1248,9 @@ SETTING_RULES = (
     ("session.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("session.audio.output.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
     ("session.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
+    ("response.temperature", _only(), "omitted", "unsupported_parameter"),
+    ("response.truncation", _only(), "omitted", "unsupported_parameter"),
+    ("response.max_output_tokens", _reply_limit, 'a whole number of at least 1, "inf" or omitted', "invalid_value"),
     ("response.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("response.audio.output.format.rate", _only(24000), "24000, or omitted for the session's rate",
      "unsupported_parameter"),
