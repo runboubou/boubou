@@ -655,6 +655,23 @@ class Decisions(unittest.TestCase):
         batches.assert_called_once()
         self.assertFalse(model.gate.locked())
 
+    def test_a_long_message_names_the_limit_and_not_the_words(self):
+        import time
+
+        model = self.decider()
+        encode = model.tokenizer.encode.side_effect
+        model.tokenizer.encode.side_effect = lambda text, **kw: SimpleNamespace(
+            ids=[1] * text.count("PRIVATE") or encode(text).ids)
+        with patch.object(model, "_logits", wraps=model._logits) as batches:
+            with self.assertRaises(ValueError) as raised:
+                model._score("PRIVATE " * 257, [], {}, [TALK], time.monotonic() + 30, lambda: False)
+            self.assertEqual(str(raised.exception), "The latest message takes 257 tokens, but the decision model reads "
+                             'at most 256. Send a shorter message, or set tool_choice to one function or "none".')
+            self.assertEqual(raised.exception.app_error, ("invalid_value", "response.input"))
+            batches.assert_not_called()
+            model._score("PRIVATE " * 256, [], {}, [TALK], time.monotonic() + 30, lambda: False)
+            batches.assert_called_once()
+
     def test_a_long_description_names_the_tool_and_the_limit(self):
         import time
 
