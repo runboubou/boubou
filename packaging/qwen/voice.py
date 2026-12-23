@@ -1477,6 +1477,9 @@ def order_replies(unit, link_line=None):
     if service is not None and (local if link_line is not None else _checked_model(unit) is model):
         service.context_limits = context_limits
     if service is not None and link_line is not None and local:
+        # Only fit_link_turn() drops history. The pinned handlers would also summarize or drop turns above this
+        # number of user messages.
+        service._chat_size = sys.maxsize
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
     # An HTTP voice reads no exact lines.
