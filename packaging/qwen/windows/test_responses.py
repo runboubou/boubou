@@ -312,6 +312,17 @@ class ResponsesTest(unittest.TestCase):
     def sent(self):
         return [path for path, _, _ in self.http.requests if path == "/v1/responses"]
 
+    def test_only_link_waits_longer_than_the_read_timeout(self):
+        with self.speech(link=True) as (_, _, reply):
+            for number, fields in enumerate((dict(output_modalities=["audio"]), ASK), 1):
+                text, *_, end = reply(**fields)
+                self.assertEqual((text.text, end.error, len(self.sent())), ("OK", None, number))
+            self.http.mode = "lost"  # A connection that really fails is still a failure.
+            self.assertEqual(reply(**ASK)[-1].error, "Language model generation failed: Connection error.")
+        with self.speech(link=False) as (_, _, reply):
+            self.assertEqual(reply(**ASK)[-1].error, "Language model generation failed: Request timed out.")
+            self.assertEqual(len(self.sent()), 1)
+
     def test_a_stop_ends_a_silent_request(self):
         for link in (True, False):
             for stop in ("cancel", "shutdown"):

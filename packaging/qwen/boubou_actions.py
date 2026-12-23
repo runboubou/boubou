@@ -93,7 +93,8 @@ def negotiate(dispatch, load, *, link=False):
             tools, choice = effective(cfg.session, settings)
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
-        for confirmation in ("decision_model_confirmed", "decision_turns_confirmed", "context_budget_confirmed"):
+        for confirmation in ("decision_model_confirmed", "decision_turns_confirmed", "context_budget_confirmed",
+                             "host_deadlines_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
         budget = None
@@ -112,7 +113,9 @@ def negotiate(dispatch, load, *, link=False):
                                         f"Choose a whole number of tokens from {room + 1} to {maximum}.",
                                         minimum=room + 1, maximum=maximum)
                 budget = {"total_tokens": total, "maximum_tokens": maximum}
-        if "decision_model" not in settings and "decision_turns" not in settings and budget is None:
+        host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
+        if ("decision_model" not in settings and "decision_turns" not in settings and budget is None
+                and not host_deadlines):
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -151,6 +154,8 @@ def negotiate(dispatch, load, *, link=False):
                     if event.type != "session.updated":
                         continue
                     # Legacy handlers echo unknown session fields. They cannot emit these outer receipts.
+                    if host_deadlines:
+                        event.host_deadlines_confirmed = True
                     if budget and getattr(event.session, "context_budget", None) == settings["context_budget"]:
                         event.context_budget_confirmed = budget
                     if "decision_turns" in settings and getattr(event.session, "decision_turns", None) == turns:

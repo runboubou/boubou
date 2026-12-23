@@ -1651,6 +1651,41 @@ class Context(Fixture):
         self.assertEqual(self.link_history()[:2], ids)
         self.assertNotIn('"asked"', json.dumps(self.replies()[-1]))
 
+    def ask(self, text):
+        return dict(conversation="none", output_modalities=["text"], tools=[], input=[self.user(text)])
+
+    def test_link_waits_for_a_model_that_is_slower_than_the_read_timeout(self):
+        self.connect(link=True, limit=1)
+        self.model.client.context_tokens()  # Read once.
+        http = self.model.client._client
+        with patch.object(http, "send", wraps=http.send) as send:
+            self.link_items("A slow reply")
+            self.link_reply()
+            self.link_reply(**self.ask("A slow reply"))
+            self.model.compactor([self.user("Old words")])
+        # Counting and history summaries, which the host does not cancel, keep their own limits.
+        self.assertEqual([call.args[0].extensions["timeout"]["read"] for call in send.call_args_list],
+                         [5, None, 5, None, 1])
+        self.assertEqual({call.args[0].extensions["timeout"]["connect"] for call in send.call_args_list}, {1, 5})
+        # A cancel must never reach a socket that the next request uses.
+        self.assertEqual({call.args[0].headers["Connection"] for call in send.call_args_list}, {"close"})
+        self.assertEqual(len(self.replies()), 2)
+        # A connection that really fails is still a failure.
+        self.accept("response.create", "response.created", response=self.ask("drop reply"))
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(self.events()[-1].response.status, "failed")
+        self.assertEqual(len(self.replies()), 3)
+
+    def test_public_realtime_keeps_the_read_timeout(self):
+        self.connect(limit=1)
+        self.accept("response.create", "response.created", response=self.ask("A slow reply"))
+        with self.assertLogs(level="ERROR"):
+            events = self.events()
+        self.assertEqual(events[-1].response.status, "failed")
+        self.assertEqual([event.error.message for event in events if event.type == "error"],
+                         ["The packaged language model request failed."])
+        self.assertEqual(len(self.replies()), 1)
+
     def stop_silent_reply(self, stop):
         """Stop a reply that still waits for the model's first byte. Return the seconds until the worker is free."""
         from concurrent.futures import ThreadPoolExecutor

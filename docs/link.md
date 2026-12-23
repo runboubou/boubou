@@ -350,6 +350,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
 | v2 `result` with `"status":"silent"`, and `delivery` | Mailbox only. Socket clients play the audio themselves and decide whether to request a follow-up. |
 | `cancel` | `response.cancel` |
+| Reply and `ask` deadlines | The mailbox sends `response.cancel` when one passes. Server-only top-level `host_deadlines_confirmed:true` in `session.updated` means that the runner puts no read limit of its own on a reply and that a cancel stops the model. Older Linux and Windows runners give up when the model is silent for 20 seconds. Public Realtime keeps that limit. |
 | `ask` and `answer` | An explicit text-only `response.create` outside the conversation, text deltas and `response.done` |
 
 The modular runner keeps its reply-language rule for speech and text. Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool, unless [decision turns](#decision-turns) are confirmed.

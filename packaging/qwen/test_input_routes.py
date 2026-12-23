@@ -1972,7 +1972,9 @@ async def link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model(link):
         assert (error.minimum, error.maximum) == (1025, 262_144)
         assert not hasattr(link.config.session, "context_budget")
     for total in (1025, 262_144):
-        assert (await link.choose({"total_tokens": total})).context_budget_confirmed["total_tokens"] == total
+        receipt = await link.choose({"total_tokens": total})
+        assert receipt.context_budget_confirmed["total_tokens"] == total
+        assert receipt.host_deadlines_confirmed is True
 
 
 async def check_mlx_link(case, *args):

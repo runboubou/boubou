@@ -1405,6 +1405,11 @@ def order_replies(unit, link_line=None):
             provider._prepare_request = follow_request(provider._prepare_request)
             provider._sleep_for_retry = current_request(provider._sleep_for_retry)
         logging.getLogger("speech_to_speech.LLM.base_openai_compatible_language_model").addFilter(report_failure)
+        if link_line is not None and local:
+            # The Link host gives every reply a deadline and cancels it then. History summaries keep the
+            # limit they were built with, and counting has its own.
+            limits = model.request_timeout
+            model.request_timeout = type(limits)(**{**limits.as_dict(), "read": None})
     speak = voice.process
     prompts.put, scope.cancel, stopped.set = put, interrupt, shutdown
     # A bounded queue can be full when BaseHandler tries its final write to
@@ -1420,6 +1425,8 @@ def order_replies(unit, link_line=None):
     service = getattr(unit, "service", None)
     if service is not None and link_line is not None and local:
         service.context_limits = context_limits
+        # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
+        service.host_deadlines = True
     if service is not None and link_line is None:
         name_refused_language(service)
         name_active_reply(service)
