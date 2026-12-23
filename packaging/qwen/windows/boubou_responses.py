@@ -22,12 +22,15 @@ _SENTENCE_END = re.compile(r"""([.!?。！？…]+)["')\]}]*""")
 _PREFIX = re.compile(r"\b(?:mr|mrs|ms|dr|prof|st|e\.g|i\.e)$", re.IGNORECASE)
 
 
-def _output_limit(turn, options):
+def _output_limit(turn, options, room=None):
+    """The token limit of a reply. "inf" takes the room that a counted prompt leaves, or has no limit (None)."""
     requested = getattr(turn.response, "max_output_tokens", None)
     if requested is None:
         requested = turn.runtime_config.session.max_output_tokens
     if type(requested) is int:
         return requested
+    if requested == "inf" and room is None:
+        return None
 
     if options.get("tools") and options.get("tool_choice") != "none":
         limit = 256
@@ -35,7 +38,7 @@ def _output_limit(turn, options):
         limit = 1024
     else:
         limit = 128
-    return limit
+    return max(limit, room) if requested == "inf" else limit
 
 
 def _sentences(text, complete):
@@ -354,15 +357,19 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 tokens = client.responses.input_tokens.count(**request).input_tokens
                 if type(tokens) is not int or tokens < 0:
                     raise ValueError("Invalid Windows model token count")
+                capacity = context_budget(turn.runtime_config, server.context_tokens)
                 if choice not in ("assisted", "required"):
-                    reserve = _output_limit(turn, options)
-                return (tokens, context_budget(turn.runtime_config, server.context_tokens)), reserve
+                    # Generation sends the limit that this check reserves.
+                    reserve = options["max_output_tokens"] = _output_limit(turn, options, capacity - tokens)
+                return (tokens, capacity), reserve
 
             def _generate(self, active_chat, original_chat, turn, optional_kwargs, **kwargs):
                 # 1.1.0 resolves tools and tool_choice here but drops the token
                 # limit. Direct audio input has its own Chat Completions hooks.
                 if "request_fn" not in kwargs:
-                    optional_kwargs["max_output_tokens"] = _output_limit(turn, optional_kwargs)
+                    if "max_output_tokens" not in optional_kwargs:  # The Link check has not set it.
+                        if (limit := _output_limit(turn, optional_kwargs)) is not None:
+                            optional_kwargs["max_output_tokens"] = limit
                     if turn.wants_audio:
                         kwargs["event_iterator_fn"] = lambda stream: self._iter_stream_events(stream, speech=True)
                 return super()._generate(active_chat, original_chat, turn, optional_kwargs, **kwargs)
@@ -385,7 +392,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     limit = request.get("max_output_tokens")
                     events = _checked_stream(api_response, limit)
                     parsed = super()._iter_stream_events(_speech_items(events) if speech else events)
-                    for event in _speech_deltas(_mark_cut(parsed, limit)):
+                    for event in _speech_deltas(_mark_cut(parsed, limit, self.context_tokens)):
                         if isinstance(event, ToolCall):
                             pending.append(event)
                             continue

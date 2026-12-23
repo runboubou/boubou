@@ -690,12 +690,14 @@ subsequent calls to the same IPv4 loopback `/v1/responses` endpoint without
 proxies, redirects or retries. Keep the launch key in memory and separate
 from the voice credentials.
 
-The handler sets `max_output_tokens` on each streamed request. T1 starts
-with 256 tokens when tools are available, 1,024 for tool-free text with
-`conversation="none"` (a Link `ask`) and 128 for other replies. An empty
-`tools` list or `tool_choice="none"` disables tools. The response limit
-overrides the session default. Either number is sent unchanged, and `"inf"`
-uses the T1 default.
+The handler sends the `max_output_tokens` of the response, otherwise of the
+session, unchanged to the model. Without either, a reply gets 256 tokens when
+tools are available, 1,024 for tool-free text with `conversation="none"`
+(a Link `ask`) and 128 otherwise. An empty `tools` list or
+`tool_choice="none"` disables tools. `"inf"` lets the reply use the rest of
+the 8,192-token context, or of a smaller Link context budget. Link refuses a
+request that does not fit together with this limit, or with the default for
+`"inf"`.
 
 T1 speaks up to two whole sentences and 160 Unicode code points per model
 reply, including the space between sentences. It streams the first sentence
@@ -711,8 +713,8 @@ Text-only replies, including `ask`, stream unchanged. Wait for successful
 completion before using an isolated answer.
 
 The handler requires a positive integer output count and treats a count
-at or above the token limit as `incomplete`, even if the server reports
-success. A failed, incomplete or interrupted turn commits no reply
+at or above the token limit, or a full context, as `incomplete`, even if the
+server reports success. A failed, incomplete or interrupted turn commits no reply
 to history and discards pending calls. Calls also require a clean HTTP end
 and a single `response.completed` confirming the same calls at their original
 output indices.
