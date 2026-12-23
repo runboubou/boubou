@@ -2,8 +2,8 @@
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
 it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
 runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
-for action assistance gets it once its files are verified, and apps in the shared folder link one
-after the other."""
+for action assistance gets it once its files are verified, apps in the shared folder link one after
+the other, and the menu approves a program for voice in one of them."""
 
 import ctypes
 import hashlib
@@ -31,6 +31,9 @@ RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 OWN = r"Software\BouBou"
 OFFERED = "StartWithWindowsOffered"
 ASSISTANCE = "ActionAssistance"
+PROGRAMS = OWN + r"\VoicePrograms"
+READER = "com.example.reader"
+WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 MN_GETHMENU = 0x01E1
@@ -38,6 +41,8 @@ VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_DOWN = 0x28
 MENU_CLASS = "#32768"
+DIALOG_CLASS = "#32770"
+MF_GRAYED = 0x0001
 MF_CHECKED = 0x0008
 MF_HILITE = 0x0080
 MF_BYPOSITION = 0x0400
@@ -64,6 +69,8 @@ FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and star
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -273,6 +280,36 @@ def assisted(exe, env, owner):
     checked = bool(user32.GetMenuState(handle, at, MF_BYPOSITION) & MF_CHECKED)
     dismiss(owner, menu)
     return checked
+
+
+def voice_switch(exe, env, owner):
+    """The menu's row for voice, whether it is checked and whether nobody can choose it."""
+    menu = open_menu(exe, env, owner)
+    handle = user32.SendMessageW(menu, MN_GETHMENU, 0, 0)
+    found = None
+    for at, text in enumerate(rows(menu)):
+        if text.startswith("Voice in "):
+            state = user32.GetMenuState(handle, at, MF_BYPOSITION)
+            found = text, bool(state & MF_CHECKED), bool(state & MF_GRAYED)
+    dismiss(owner, menu)
+    return found
+
+
+def notice(owner):
+    """The text of the owner's message box, if it shows one."""
+    box = user32.FindWindowW(DIALOG_CLASS, "BouBou")
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(box, ctypes.byref(pid))
+    if not box or pid.value != owner.pid:
+        return None
+    said, label = "", None
+    while label := user32.FindWindowExW(box, label, "Static", None):
+        text = ctypes.create_unicode_buffer(512)
+        user32.SendMessageW(label, WM_GETTEXT, len(text), ctypes.addressof(text))
+        said += text.value
+    if said:
+        user32.PostMessageW(box, WM_CLOSE, 0, 0)
+    return said
 
 
 def check_assistance(exe, env):
@@ -570,19 +607,19 @@ def check_games(exe, data, env):
 def check_shared_folder(exe, apps, env, options):
     """An app that makes its folder while BouBou runs links, and another one waits for it."""
     # This approves nothing for the second app below, and the first does not ask for voice.
-    owner, window = launch(exe, env, *options, "--voice-program", f"com.example.reader={exe}")
+    owner, window = launch(exe, env, *options, "--voice-program", f"{READER}={exe}")
     quiet(exe, env, owner, "without a shared folder")
 
-    def connected(app_id):
-        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:]])
+    def connected(app_id, *voice):
+        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:-2], *voice, *CONNECTED[-2:]])
 
     def app(app_id, epoch, **asks):
-        (apps / app_id).mkdir(parents=True)
+        (apps / app_id).mkdir(parents=True, exist_ok=True)
         return Game(apps / app_id, epoch, app_id, **asks)
 
     with ExitStack() as reading:
-        reader = reading.enter_context(app("com.example.reader", "a4n7x2be").playing())
-        connected("com.example.reader")
+        reader = reading.enter_context(app(READER, "a4n7x2be").playing())
+        connected(READER)
         answered(reader, "First.")
         # The ID is that of a game that BouBou knows, but here any app can take it.
         with app("projectzomboid", "h9s3q6mz", version=2, talk_key=True).playing() as second:
@@ -591,12 +628,96 @@ def check_shared_folder(exe, apps, env, options):
             answered(reader, "Again.", "First. Again.")
             reading.close()
             wait(lambda: second.welcome().get("text"), "the second app to link")
-            connected("projectzomboid")
+            connected("projectzomboid", "Voice in projectzomboid…")
             answered(second, "Mine.")
             if second.welcome().get("voice") is not False:
                 raise AssertionError("An app in the shared folder must not get voice")
     says(exe, env, owner, QUIET)
     close(owner, window)
+    check_voice_switch(exe, app, env, options, apps.parent / "choice")
+
+
+def check_voice_switch(exe, app, env, options, answer):
+    """The person approves a program for one app in the menu, and withdraws that again. `answer`
+    stands for the file dialog, which stays open until this file names the program. Only debug builds
+    read it. A real app in front, a microphone and the dialog itself need a real PC."""
+    env = dict(env, BOUBOU_TEST_PROGRAM=str(answer))
+    row = f"Voice in {READER}"
+    ask, on = (row + "…", False, False), (row, True, False)
+
+    def pick(program):
+        written = answer.with_name("choice.new")
+        written.write_text(str(program), encoding="utf-8")
+        written.replace(answer)
+
+    def switched(expected):
+        wait(lambda: voice_switch(exe, env, owner) == expected, f"the row {expected}")
+
+    def approved():
+        stored = value(PROGRAMS, READER)
+        if stored is None:
+            return False
+        path, kind = stored
+        path = os.path.normcase(path.removeprefix("\\\\?\\"))
+        if kind != winreg.REG_SZ or path != os.path.normcase(exe):
+            raise AssertionError(f"The approval must be the path of the chosen program, not {stored}")
+        return True
+
+    owner, window = launch(exe, env, *options)
+    with ExitStack() as reading:
+        reader = reading.enter_context(app(READER, "b7k2m9wd", version=2, talk_key=True).playing())
+        switched(ask)
+        choose(exe, env, owner, ask[0])
+        # The menu still works, with one dialog at a time.
+        switched((ask[0], False, True))
+        pick("")
+        switched(ask)
+        choose(exe, env, owner, ask[0])
+        pick(Path(os.environ["SystemRoot"], "explorer.exe"))
+        if "Windows folder" not in (said := wait(lambda: notice(owner), "the reason")):
+            raise AssertionError(f"The reason must name the rule, not say {said!r}")
+        switched(ask)
+        if value(PROGRAMS, READER) is not None:
+            raise AssertionError("Cancel and a refused program must approve nothing")
+
+        choose(exe, env, owner, ask[0])
+        pick(exe)
+        switched(on)
+        if not approved():
+            raise AssertionError("BouBou must remember the approval")
+        # BouBou itself is the program here, and it is in front while its menu is open. That needs
+        # an interactive desktop and Windows' permission to use a microphone, so it is only reported.
+        for _ in range(3):
+            opened(exe, env, owner)
+        print("With its program in front, the app got voice in the same conversation:",
+              reader.welcome().get("voice"))
+        choose(exe, env, owner, on[0])
+        switched(ask)
+        wait(lambda: reader.welcome().get("voice") is False, "the app to hear that voice is off")
+        if value(PROGRAMS, READER) is not None or reader.welcome().get("b") != reader.boot:
+            raise AssertionError("BouBou must forget the approval in the same conversation")
+
+        # Another app connects while the dialog is open. The choice is still for the first one.
+        choose(exe, env, owner, ask[0])
+        with app("projectzomboid", "n5r8t3yc", version=2, talk_key=True).playing() as second:
+            reading.close()
+            other = "Voice in projectzomboid…"
+            switched((other, False, True))
+            pick(exe)
+            wait(approved, "the approval")
+            switched((other, False, False))
+            if value(PROGRAMS, "projectzomboid") is not None or second.welcome().get("voice"):
+                raise AssertionError("An app that connects during the dialog must get no approval")
+            # Quit works while the dialog is open.
+            choose(exe, env, owner, other)
+            close(owner, window)
+
+    for given, expected in ([], on), (["--voice-program", f"{READER}={exe}"], (row, True, True)):
+        owner, window = launch(exe, env, *options, *given)
+        epoch = "x4c6v1zq" if given else "s2d9f7ge"
+        with app(READER, epoch, version=2, talk_key=True).playing():
+            switched(expected)
+            close(owner, window)
 
 
 def check(exe, data):
@@ -610,6 +731,7 @@ def check(exe, data):
     restore(RUN, "BouBou", None)
     restore(OWN, OFFERED, None)
     restore(OWN, ASSISTANCE, None)
+    restore(PROGRAMS, READER, None)
     owner, window = launch(exe, env)
     command = value(RUN, "BouBou")
     if command is None or command[1] != winreg.REG_SZ or \
@@ -677,7 +799,7 @@ def explain(data):
 
 def main():
     exe = Path(sys.argv[1]).resolve()
-    saved = value(RUN, "BouBou"), value(OWN, OFFERED), value(OWN, ASSISTANCE)
+    saved = value(RUN, "BouBou"), value(OWN, OFFERED), value(OWN, ASSISTANCE), value(PROGRAMS, READER)
     try:
         with TemporaryDirectory(ignore_cleanup_errors=True) as data:
             try:
@@ -691,11 +813,12 @@ def main():
         restore(RUN, "BouBou", saved[0])
         restore(OWN, OFFERED, saved[1])
         restore(OWN, ASSISTANCE, saved[2])
+        restore(PROGRAMS, READER, saved[3])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
           " answer, tried again when asked, remembered the choice about action assistance,"
           " gave a game assistance with verified files, linked apps in the shared folder one after"
-          " the other and quit when closed.")
+          " the other, approved a program for voice in one of them and quit when closed.")
 
 
 if __name__ == "__main__":
