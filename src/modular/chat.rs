@@ -649,6 +649,19 @@ fn only_zombies(group: libc::pid_t) -> bool {
     found
 }
 
+/// The runner itself reported a failure. That ends the conversation, but the runner can take
+/// another one.
+#[derive(Debug)]
+struct ReplyFailed(String);
+
+impl std::fmt::Display for ReplyFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReplyFailed {}
+
 pub(crate) struct Session {
     connection: Connection,
     outgoing: Vec<i16>,
@@ -799,7 +812,10 @@ impl Session {
             .or_else(|| event["response"]["id"].as_str());
         let muted = id.is_some() && id == self.muted.as_deref();
         Ok(match event["type"].as_str().unwrap_or_default() {
-            "error" => bail!("Modular runtime: {}", event["error"]["message"]),
+            "error" => bail!(ReplyFailed(format!(
+                "Modular runtime: {}",
+                event["error"]["message"]
+            ))),
             "input_audio_buffer.speech_started" => {
                 if self.response.is_some() {
                     self.muted = self.response.clone();
@@ -833,10 +849,12 @@ impl Session {
             }
             "response.done" => {
                 let status = event["response"]["status"].as_str().unwrap_or_default();
-                ensure!(
-                    matches!(status, "completed" | "cancelled" | "incomplete"),
-                    "The modular runtime could not answer (status: {status})"
-                );
+                if !matches!(status, "completed" | "cancelled" | "incomplete") {
+                    let message =
+                        format!("The modular runtime could not answer (status: {status})");
+                    ensure!(status != "failed", ReplyFailed(message));
+                    bail!(message);
+                }
                 if self.response.as_deref() == id {
                     self.response = None;
                 }
@@ -887,6 +905,13 @@ pub(super) fn from_browser(
             None,
             Some(door),
         );
+        if let Err(error) = &result
+            && error.is::<ReplyFailed>()
+        {
+            // If the runner exits after all, waiting for the next visitor notices.
+            eprintln!("Could not continue the conversation with the browser: {error:#}");
+            continue;
+        }
         if !browser.left() {
             if result.is_err() {
                 server.await_exit(stopped);
@@ -1826,14 +1851,27 @@ time.sleep(20)
 
     #[test]
     fn runner_errors_and_failed_replies_end_the_session() {
-        for (event, message) in [
+        for (event, message, reported) in [
             (
                 json!({"type":"error","error":{"message":"bad event"}}),
                 "bad event",
+                true,
             ),
             (
                 json!({"type":"response.done","response":{"id":"r1","status":"failed"}}),
                 "status: failed",
+                true,
+            ),
+            // Not a report but a broken protocol, so a service does not go on with this runner.
+            (
+                json!({"type":"response.done","response":{"id":"r1","status":"odd"}}),
+                "status: odd",
+                false,
+            ),
+            (
+                json!({"type":"response.output_audio.delta","response_id":"r1","delta":"AA=="}),
+                "incomplete PCM16",
+                false,
             ),
         ] {
             let (mut session, server) = session(move |socket| send(socket, event));
@@ -1845,6 +1883,7 @@ time.sleep(20)
                 }
             };
             assert!(format!("{error:#}").contains(message), "{error:#}");
+            assert_eq!(error.is::<ReplyFailed>(), reported, "{error:#}");
             server.join().unwrap();
         }
     }

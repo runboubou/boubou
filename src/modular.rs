@@ -3051,9 +3051,11 @@ while mode == "w" and not os.path.exists(folder + "/go"):
     time.sleep(0.01)
 listener.listen()
 
-def send(peer, kind, **session):
-    event = json.dumps({"type": kind, "session": {"id": str(os.getpid()), **session}}).encode()
+def send_event(peer, event):
     peer.sendall(b"\x81\x7e" + struct.pack(">H", len(event)) + event)
+
+def send(peer, kind, **session):
+    send_event(peer, json.dumps({"type": kind, "session": {"id": str(os.getpid()), **session}}).encode())
 
 def converse(peer, nonce):
     accept = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
@@ -3075,6 +3077,13 @@ def converse(peer, nonce):
             peer.shutdown(socket.SHUT_RDWR)
             time.sleep(0.5)
             os._exit(1)
+        if os.path.exists(folder + "/events"):
+            with open(folder + "/events", "rb") as file:
+                events = file.read().splitlines()
+            # Before sending, because the test may answer with the next events.
+            os.remove(folder + "/events")
+            for event in events:
+                send_event(peer, event)
         try:
             if not peer.recv(4096):
                 return
@@ -3204,6 +3213,34 @@ while True:
         fn starts(&self) -> Vec<libc::pid_t> {
             let starts = fs::read_to_string(self.folder.join("starts")).unwrap();
             starts.lines().map(|pid| pid.parse().unwrap()).collect()
+        }
+
+        /// Calls from the phone page, and returns once the runner has the conversation.
+        fn call(&self) -> tungstenite::WebSocket<std::net::TcpStream> {
+            let file = format!("talks-{}", self.starts().last().unwrap());
+            // Starting the runner was the first one.
+            let talks = || {
+                let file = fs::read_to_string(self.folder.join(&file));
+                file.unwrap_or_default().lines().count()
+            };
+            // The runner may record it only after Boubou counts as started.
+            self.until("started", || talks() > 0);
+            let before = talks();
+            let mut page = self.visit("/talk").unwrap();
+            self.until("talking", || talks() > before);
+            // Closed from here on if the conversation ends.
+            page.get_mut()
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            page
+        }
+
+        /// Makes the runner send these Realtime events in its conversation.
+        fn send(&self, events: &[serde_json::Value]) {
+            let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+            let partial = self.folder.join("events-partial");
+            fs::write(&partial, lines).unwrap();
+            fs::rename(partial, self.folder.join("events")).unwrap();
         }
 
         fn kill_runner(&self) {
@@ -3417,34 +3454,82 @@ while True:
                 "rr",
                 |server, _| server.stop(),
                 |fake| {
-                    let call = || {
-                        let file = format!("talks-{}", fake.starts().last().unwrap());
-                        // Starting the runner was the first one.
-                        let talks = || {
-                            let file = fs::read_to_string(fake.folder.join(&file));
-                            file.unwrap_or_default().lines().count()
-                        };
-                        // The runner may record it only after Boubou counts as started.
-                        fake.until("started", || talks() > 0);
-                        let before = talks();
-                        let mut page = fake.visit("/talk").unwrap();
-                        fake.until("talking", || talks() > before);
-                        // Closed from here on if the conversation ends.
-                        page.get_mut()
-                            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-                            .unwrap();
-                        page
-                    };
                     fake.until("idle", || fake.state() == "idle");
-                    let mut page = call();
+                    let mut page = fake.call();
                     // This runner closes the connection half a second before it exits.
                     fs::write(fake.folder.join("drop"), "").unwrap();
                     while page.read().is_ok() {}
                     fake.until("replaced", || {
                         fake.starts().len() == 2 && fake.state() == "idle"
                     });
-                    drop(call());
+                    drop(fake.call());
                     fake.until("idle", || fake.state() == "idle");
+                    eprintln!("\nCalled again.");
+                },
+            );
+            assert_eq!(launches, 2);
+            // The runner still works, so the closed terminal ends the service.
+            result
+        });
+    }
+
+    #[test]
+    fn a_failed_reply_ends_only_its_own_phone_call() {
+        use serde_json::json;
+        let test = "modular::tests::a_failed_reply_ends_only_its_own_phone_call";
+        // Each failure is printed, in this order.
+        let printed: [(&str, &[u8]); 4] = [
+            (
+                "Could not continue the conversation with the browser: Modular runtime: \"No voice.\"",
+                b"",
+            ),
+            ("The conversation ended. Open the link again", b""),
+            ("could not answer (status: failed)", b""),
+            ("Called again.", b""),
+        ];
+        crate::tests::hang_up_with_input(test, b"", &printed, || {
+            let (launches, result) = with_fake_service(
+                Offer::Phone,
+                "rr",
+                |server, _| server.stop(),
+                |fake| {
+                    let idle = || fake.until("idle", || fake.state() == "idle");
+                    let created = |id| json!({"type":"response.created","response":{"id":id}});
+                    let audio = |id, pcm| json!({"type":"response.output_audio.delta","response_id":id,"delta":pcm});
+                    let done = |id, status| json!({"type":"response.done","response":{"id":id,"status":status}});
+                    idle();
+                    let mut first = fake.call();
+                    let error = json!({"type":"error","error":{"type":"response_failed","message":"No voice."}});
+                    fake.send(&[created("r1"), audio("r1", "AQA="), error]);
+                    while first.read().is_ok() {}
+                    idle();
+
+                    // The next visitor hears its own reply only, from the same runner.
+                    let mut second = fake.call();
+                    fake.send(&[created("r2"), audio("r2", "AgA="), done("r2", "completed")]);
+                    let heard = loop {
+                        if let tungstenite::Message::Binary(pcm) = second.read().unwrap() {
+                            break pcm;
+                        }
+                    };
+                    assert_eq!(heard[..], [2, 0]);
+                    fake.send(&[created("r3"), done("r3", "failed")]);
+                    while second.read().is_ok() {}
+                    idle();
+                    drop(fake.call());
+                    idle();
+                    assert_eq!(fake.starts().len(), 1);
+
+                    // A runner that exits after a failure is still replaced.
+                    let mut last = fake.call();
+                    fake.send(&[done("r4", "failed")]);
+                    while last.read().is_ok() {}
+                    fake.kill_runner();
+                    fake.until("replaced", || {
+                        fake.starts().len() == 2 && fake.state() == "idle"
+                    });
+                    drop(fake.call());
+                    idle();
                     eprintln!("\nCalled again.");
                 },
             );

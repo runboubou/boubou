@@ -1631,7 +1631,7 @@ impl Door {
         };
         if self.returning.take() {
             cancel_menu();
-            let gone = "The browser disconnected. Open the link again to continue.";
+            let gone = "The conversation ended. Open the link again to continue.";
             eprintln!("{}\r", Ink::detect().event('○', gone));
         }
         while !stopped.load(Ordering::SeqCst) {
