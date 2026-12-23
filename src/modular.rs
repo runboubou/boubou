@@ -4112,7 +4112,7 @@ while True:
                 "-B",
                 "-c",
                 r#"
-import json, os, runpy, sys
+import json, runpy, sys
 from pathlib import Path
 
 entry, folder, speakers = sys.argv[1:4]
@@ -4120,19 +4120,13 @@ local = runpy.run_path(entry)
 assert local["SPEAKERS"] == {s.lower(): s for s in json.loads(speakers)}
 expected = (str((Path(folder) / "sample.wav").resolve()), "Hello.", "th")
 assert local["cloned"](local["OWN"]) == expected
-
-# The same settings are ignored by serve but usable by the separate editor.
-del os.environ["BOUBOU_LINK_KEY"]
-assert runpy.run_path(entry)["cloned"]("sample") is None
-sys.argv[1] = "clone"
-assert runpy.run_path(entry)["cloned"]("sample") == expected
 "#,
                 "packaging/qwen/mac.py",
             ])
             .arg(&folder)
             .arg(serde_json::to_string(&profiles::VOICES.map(|(name, _)| name)).unwrap());
         local.configure(&mut command, whisper.id(), &cache, false);
-        let output = command.env("BOUBOU_LINK_KEY", "local").output().unwrap();
+        let output = command.output().unwrap();
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -4184,6 +4178,101 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
                 assert!(args.is_empty());
             }
             assert!(env.next().is_none());
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_run_without_games_starts_with_the_chosen_library_voice_or_stops() {
+        let cache = env::temp_dir().join(format!("boubou-own-voice-{}", std::process::id()));
+        let folder = cache.join("voices");
+        let id = "qwen3-tts:1.7b-customvoice-whisper";
+        let reads = [
+            (
+                "mom",
+                "zh",
+                "Chinese",
+                "BOUBOU_CLONER",
+                "qwen3-tts:1.7b-base",
+            ),
+            ("nok", "th", "Thai", "BOUBOU_VOXCPM", VOXCPM),
+            ("kat", "yue", "Cantonese", "BOUBOU_OMNIVOICE", OMNIVOICE),
+        ];
+        let files: Vec<_> = reads
+            .iter()
+            .zip(["Qwen3-TTS-Base", "VoxCPM2", "OmniVoice"])
+            .map(|((.., profile), repo)| {
+                json!({
+                    "path": format!("hub/models--fixture--{repo}/snapshots/pinned/config.json"),
+                    "profiles": [profile]
+                })
+            })
+            .collect();
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("models.json"), json!(files).to_string()).unwrap();
+        for (name, code, language, reader, profile) in reads {
+            library::keep(&folder, name, code);
+            let start = |readers| {
+                let voices = Voices {
+                    selected: Some((name.into(), language)),
+                    readers,
+                    public: None,
+                };
+                let mut command = Command::new("python3");
+                command
+                    .args([
+                        "-I",
+                        "-B",
+                        "-c",
+                        r#"
+import runpy, sys
+
+entry, cache = sys.argv[1:3]
+arguments = runpy.run_path(entry)["arguments"]
+script = arguments.__globals__
+script["keep_marks"] = lambda: None
+script["pinned"] = lambda *_: ["--qwen3_tts_model_name", "stock"]
+options = arguments("qwen3-tts", cache, f"{cache}/models.json", None)
+print(script["kind"](script["cloned"](script["OWN"])), *options)
+"#,
+                        "packaging/qwen/mac.py",
+                    ])
+                    .arg(&cache);
+                voices.configure(&mut command, id, &cache, false);
+                command.output().unwrap()
+            };
+            let output = start(vec![(reader, profile)]);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{error}");
+            let started = String::from_utf8(output.stdout).unwrap();
+            let expected = match name {
+                "mom" => {
+                    let root = fs::canonicalize(&cache).unwrap();
+                    format!(
+                        "base --qwen3_tts_model_name {} --qwen3_tts_ref_audio {} --qwen3_tts_ref_text Hello.",
+                        root.join("hub/models--fixture--Qwen3-TTS-Base/snapshots/pinned")
+                            .display(),
+                        root.join("voices/mom.wav").display()
+                    )
+                }
+                "nok" => "voxcpm --qwen3_tts_model_name stock".into(),
+                _ => "omnivoice --qwen3_tts_model_name stock".into(),
+            };
+            assert_eq!(started.trim(), expected);
+
+            // Neither a voice without its weights nor one that left the library starts another.
+            let unread = start(Vec::new());
+            fs::remove_file(folder.join(format!("{name}.wav"))).unwrap();
+            for output in [unread, start(vec![(reader, profile)])] {
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{error}");
+                assert!(output.stdout.is_empty());
+                assert!(
+                    error.starts_with("Cannot read the chosen voice from your voice library.")
+                        && !error.contains(name),
+                    "{error}"
+                );
+            }
         }
         fs::remove_dir_all(cache).unwrap();
     }

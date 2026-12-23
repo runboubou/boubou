@@ -28,10 +28,8 @@ one_voice = voice.read_aloud
 # of the profile BOUBOU_CLONER for a language Qwen3-TTS speaks, VoxCPM2's of BOUBOU_VOXCPM for twenty
 # more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears, once the person accepted its
 # noncommercial terms. BOUBOU_VOICE names a cloned voice that speaks first. The clone page may choose
-# another folder.
-# Only local run (including Link) and the separate editor open the voice library.
-LOCAL = bool(os.environ.get("BOUBOU_LINK_KEY")) or sys.argv[1:2] == ["clone"]
-CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) if LOCAL else None for name in (
+# another folder. Boubou clears all of these for `serve`, which never opens the voice library.
+CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) for name in (
     "BOUBOU_VOICES", "BOUBOU_CLONER", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE", "BOUBOU_VOICE"))
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 # Qwen3-TTS CustomVoice's own speakers keep their names.
@@ -53,6 +51,8 @@ WHISPER = LANGUAGES | OTHERS | {
 # Weights by kind, "base", "custom_voice", "voxcpm" or "omnivoice": a path until a reading first needs
 # them.
 weights = {}
+# Without the voice's name, as a log may keep it.
+LOST = "Cannot read the chosen voice from your voice library. Check it with `boubou voices`, then try again."
 
 
 def cloned(name):
@@ -102,6 +102,12 @@ def kind(clone):
     if not clone:
         return "custom_voice"
     return "base" if clone[2] in LANGUAGES else "voxcpm" if clone[2] in OTHERS else "omnivoice"
+
+
+def own_voice():
+    """The voice BOUBOU_VOICE names, or None if the library or the weights Boubou verified lack it."""
+    clone = cloned(OWN)
+    return clone if clone and kind(clone) in weights else None
 
 
 def snapshots(manifest, profile):
@@ -181,9 +187,12 @@ def arguments(model_id, cache, manifest, work):
             if profile:
                 (path,) = (path for repo, path in snapshots(manifest, profile).items() if repo.startswith(model))
                 weights[name] = str(Path(cache).resolve() / path)
+    if OWN:
+        if not (own := own_voice()):
+            sys.exit(LOST)
         # A cloned voice Qwen3-TTS reads that speaks first starts with the Base weights, as upstream
         # clones. Any other starts with the entry's own, and its sentences go to VoxCPM2 or OmniVoice.
-        if (own := cloned(OWN)) and kind(own) == "base":
+        if kind(own) == "base":
             options[at] = weights["base"]
             options += ["--qwen3_tts_ref_audio", own[0], "--qwen3_tts_ref_text", own[1]]
     return options
@@ -193,6 +202,7 @@ def configure_server(*, whisper_model=None):
     """Apply the reading's chosen speaker or restore the startup voice for a conversation."""
     from mlx_audio.tts.utils import load_model
     from speech_to_speech.api.openai_realtime import server
+    from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import EndOfResponse
 
     one_voice(whisper_model=whisper_model)
@@ -204,8 +214,9 @@ def configure_server(*, whisper_model=None):
         reader = next((handler for handler in pool[0].handlers if hasattr(handler, "_initial_speaker")), None)
         if reader is None:
             return app
-        speaker = OWN if OWN and cloned(OWN) else reader._initial_speaker
+        speaker = OWN or reader._initial_speaker
         own, process = (speaker, reader.language), reader.process
+        start = reader.model, reader.ref_audio, reader.ref_text
         # A named speaker reads a text in the text's language, as the Whisper entries speak, unless
         # --language named one other than English: Qwen3-TTS's own guess garbles German, for one.
         reading = "auto" if str(reader.language).lower() in ("english", "auto") else reader.language
@@ -223,7 +234,15 @@ def configure_server(*, whisper_model=None):
                 clone = None
             else:
                 reader.speaker, reader.language = own
-                clone = cloned(OWN) if OWN else None
+                if not OWN:
+                    # Pipeline options may name another model or recording. Those speak, not the stock voice.
+                    reader.model, reader.ref_audio, reader.ref_text = start
+                    return process(sentence)
+                clone = own_voice()
+                if not clone:
+                    # Removed since the start. No other voice may speak for it.
+                    return iter([ResponseFailedEvent(message=LOST, response_key=sentence.response_key,
+                                                     cancel_generation=sentence.cancel_generation)])
             if CLONER or VOXCPM or OMNIVOICE:
                 which = kind(clone)
                 if isinstance(weights[which], str):
