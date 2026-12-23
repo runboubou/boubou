@@ -778,7 +778,10 @@ fn misshapen(object: &Value, error: &serde_json::Error) -> Fault {
     let unknown_type = error.starts_with("unknown variant");
     let mut fields = FIELDS.iter().filter(|field| **field != "t" || unknown_type);
     match fields.find(at_fault) {
-        Some(field) => Fault::at(field, "a field has the wrong type or value"),
+        Some(field) => Fault::at(
+            field,
+            "this type of message does not have this field, or its value is wrong",
+        ),
         None => "a message has only the fields of its type, with the right types".into(),
     }
 }
@@ -848,7 +851,7 @@ impl Message {
             ));
         }
         if object.get("mic").is_some_and(|value| !value.is_object()) {
-            return Err("mic must be an object, otherwise omit it".into());
+            return Err(Fault::at("mic", "mic must be an object, otherwise omit it"));
         }
         for key in ["context_budget", "ask_timeout", "long_reply"] {
             if welcome && object.get(key).is_some_and(|v| !v.is_object()) {

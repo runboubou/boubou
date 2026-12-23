@@ -40,9 +40,10 @@ use writer::Writer;
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// The link closes when the game's status has been missing this long after the welcome.
 const SILENT: Duration = Duration::from_secs(5);
-/// Only status and welcome go out while the game's latest is older than this, or paused.
+/// Only status, a rejected status and welcome go out while the game's latest is older than
+/// this, or paused.
 const STALE: Duration = Duration::from_secs(2);
-/// Only status and welcome are added while `to_game.json` is this long.
+/// Only status, a rejected status and welcome are added while `to_game.json` is this long.
 const FULL: usize = 8_192;
 /// A spoken reply may go this long without progress.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
@@ -261,6 +262,8 @@ struct Epoch {
     context_tokens: Option<u64>,
     /// Outstanding actions and the speech count when they were sent.
     calls: HashMap<String, (ReplyTo, u64)>,
+    /// Every call the app got, so that a repeated result is no error.
+    acted: HashSet<String>,
     /// The tools the session offers now.
     tools: Vec<Offer>,
     /// The next fallback lines to use: no answer, refused.
@@ -730,6 +733,7 @@ impl Link {
             asked: 0,
             context_tokens: None,
             calls: HashMap::new(),
+            acted: HashSet::new(),
             tools: Vec::new(),
             lines: [0; 2],
             speeches: 0,
@@ -1628,7 +1632,12 @@ impl Epoch {
                 kept.push_back(body);
                 continue;
             }
-            let immediate = matches!(body, Body::Status(_) | Body::Welcome(_));
+            let immediate = match &body {
+                Body::Status(_) | Body::Welcome(_) => true,
+                // A faulty status itself makes the latest one old. The welcome goes first.
+                Body::Rejected(rejected) => rejected.status && !self.promoting,
+                _ => false,
+            };
             if immediate || (kept.is_empty() && !held && line.len() < FULL) {
                 let (v, e, s) = (self.version, self.e.clone(), self.next_s);
                 #[cfg(any(windows, test))]
@@ -2040,7 +2049,7 @@ impl Epoch {
                 ToolChoice::Function(name) => {
                     tools.retain(|offer| offer.name() == name);
                     if tools.is_empty() {
-                        let rule = "choose a function that the turn offers";
+                        let rule = "choose a function that the turn offers and the session has now";
                         return Err(Fault::at("tool_choice", rule));
                     }
                 }
@@ -2360,9 +2369,8 @@ impl Epoch {
 
     fn result(&mut self, s: u64, outcome: Outcome, out: &mut Out, now: Instant) {
         let Some((call, speeches)) = self.calls.remove(&outcome.call) else {
-            // Every later reply waits for the right one. Without any call, this one was settled.
-            if !self.calls.is_empty() {
-                let rule = "a result names a call that waits for one";
+            if !self.acted.contains(&outcome.call) {
+                let rule = "a result names a call that BouBou sent";
                 self.reject(Origin::Message(s), Fault::at("call", rule));
             }
             return out.note(format!("A result for an unknown call {}", outcome.call));
@@ -3142,6 +3150,7 @@ impl Epoch {
                         name,
                         args,
                     };
+                    self.acted.insert(act.call.clone());
                     self.calls.insert(act.call.clone(), (reply, self.speeches));
                     self.queue(Body::Act(act));
                 }

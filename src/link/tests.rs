@@ -7469,6 +7469,11 @@ fn each_dropped_message_gets_one_rejection_that_never_quotes_it() {
         ),
         (with(&turn, "reply", json!(null)), Some("reply")),
         (with(&turn, PRIVATE, json!(1)), None),
+        (
+            with(&event, "tool_choice", json!("none")),
+            Some("tool_choice"),
+        ),
+        (with(&status, "mic", json!(1)), Some("mic")),
         (with(&turn, PRIVATE, json!(null)), None),
         (with(&event, "id", json!([PRIVATE])), Some("id")),
         (with(&result, "status", json!(PRIVATE)), Some("status")),
@@ -7723,6 +7728,48 @@ fn only_the_newest_rejected_status_waits_in_the_mailbox() {
         ];
         assert_eq!(game.rejected(), expected);
     }
+}
+
+#[test]
+fn a_rejected_status_shows_while_the_app_is_paused_or_its_last_good_status_is_old() {
+    for paused in [true, false] {
+        let mut game = rejecting(vec![], true);
+        game.status(0, paused);
+        for _ in 0..5 {
+            game.now += Duration::from_millis(900);
+            game.send(
+                json!({"t":"status","ack":0,"gen":0,"paused":false,"state":{"hp":null},
+                             "offered":[]}),
+            );
+            let expected = [json!({"message": game.s, "field": "state"})];
+            assert_eq!(game.rejected(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_repeated_result_is_no_error_while_another_call_waits() {
+    let second = Reply {
+        calls: &[("c2", "follow", "{}")],
+        ..FOLLOW_CALL
+    };
+    let mut game = rejecting(vec![FOLLOW_CALL, second], true);
+    let started = json!({"t":"result","call":"c1","status":"started"});
+    game.turn("g1", 1, "Follow me.");
+    game.step(0);
+    game.send(started.clone());
+    game.turn("g2", 2, "Follow me.");
+    game.step(0);
+    assert!(game.mail().iter().any(|m| m["call"] == "c2"));
+    game.send(started);
+    assert!(game.rejected().is_empty());
+}
+
+#[test]
+fn a_result_for_an_unknown_call_is_rejected_without_a_waiting_call() {
+    let mut game = rejecting(vec![], true);
+    game.send(json!({"t":"result","call":"c9","status":"done"}));
+    assert_eq!(game.rejected(), [json!({"message": 3, "field": "call"})]);
 }
 
 #[test]

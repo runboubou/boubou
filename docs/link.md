@@ -116,7 +116,7 @@ BouBou drops a message that breaks a rule and says so only in its own log. To be
 - A bad `timeout_ms` still gets its [failed `answer`](#set-the-deadline-of-a-request) and no `rejected`.
 - BouBou keeps only the newest unacknowledged rejection of a `status`, because a faulty one repeats every second.
 
-There is no `rejected` for a message of a stale generation, a repeated message or review, a `result` when no call waits for one, or work that a cancellation dropped. BouBou also cannot name a message whose `e` or `s` it cannot read.
+There is no `rejected` for a message of a stale generation, a repeated message or review, another `result` for a call that already has one, or work that a cancellation dropped. BouBou also cannot name a message whose `e` or `s` it cannot read.
 
 ### When two apps are running
 
@@ -130,7 +130,7 @@ Write compact ASCII JSON with no spaces outside strings and one LF per line. Rea
 
 - **App to BouBou.** Append one object per line to `to_boubou.txt`. When an append takes the file past 16,384 bytes, rewrite it with only unacknowledged messages in sequence order. BouBou reads complete lines from the start on each change and ignores an unfinished last line.
 - **BouBou to app.** BouBou writes `to_game.json.tmp` and replaces `to_game.json` with one line containing all unacknowledged messages in order, or `[]`. It retries a failed rename every 20 ms for up to 500 ms. A later write includes undelivered messages.
-- BouBou assigns `s` on adding a message to the array. Only `status` and `welcome` can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
+- BouBou assigns `s` on adding a message to the array. Only `status`, `welcome` and the [rejection of a `status`](#learn-why-a-message-was-dropped) can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
 
 BouBou records delivery only after replacement succeeds. A background writer retries a failed temporary file write on the same schedule as a failed rename. After the first 500 ms, it keeps retrying either failure every 200 ms while BouBou watches the mailbox. Each retry uses the latest array, including `[]`, and preserves message sequence numbers.
 
