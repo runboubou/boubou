@@ -2832,12 +2832,12 @@ fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
             assert_eq!(group.connected(), None, "paused in its answer");
             app(&mailbox, version, [status(epoch, 4, s)]);
             until(&mut group, &|group| group.connected().is_some());
-            assert_eq!(group.connected(), Some("example"));
+            assert_eq!(group.connected(), Some(("example", None)));
 
             // Neither a pause nor a newer welcome undoes the answer, nor three silent seconds.
             app(&mailbox, version, [pause(status(epoch, 5, s))]);
             until(&mut group, &paused);
-            assert_eq!(group.connected(), Some("example"));
+            assert_eq!(group.connected(), Some(("example", None)));
             group
                 .poll(|game, _| {
                     let epoch = game.link.epoch.as_mut().unwrap();
@@ -2847,7 +2847,7 @@ fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
                 })
                 .unwrap();
             until(&mut group, &|_| welcomed(epoch, true, s));
-            assert_eq!(group.connected(), Some("example"));
+            assert_eq!(group.connected(), Some(("example", None)));
         }
         group_tick(&mut group, &mut host, true).unwrap();
         assert_eq!(group.connected(), None, "silent for more than five seconds");

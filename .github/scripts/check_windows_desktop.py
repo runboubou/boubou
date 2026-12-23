@@ -566,13 +566,16 @@ def check_shared_folder(exe, apps, env, options):
     owner, window = launch(exe, env, *options)
     quiet(exe, env, owner, "without a shared folder")
 
+    def connected(app_id):
+        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:]])
+
     def app(app_id, epoch, **asks):
         (apps / app_id).mkdir(parents=True)
         return Game(apps / app_id, epoch, app_id, **asks)
 
     with ExitStack() as reading:
         reader = reading.enter_context(app("com.example.reader", "a4n7x2be").playing())
-        says(exe, env, owner, CONNECTED)
+        connected("com.example.reader")
         answered(reader, "First.")
         # The ID is that of a game that BouBou knows, but here any app can take it.
         with app("projectzomboid", "h9s3q6mz", version=2, talk_key=True).playing() as second:
@@ -581,7 +584,7 @@ def check_shared_folder(exe, apps, env, options):
             answered(reader, "Again.", "First. Again.")
             reading.close()
             wait(lambda: second.welcome().get("text"), "the second app to link")
-            says(exe, env, owner, CONNECTED)
+            connected("projectzomboid")
             answered(second, "Mine.")
             if second.welcome().get("voice") is not False:
                 raise AssertionError("An app in the shared folder must not get voice")

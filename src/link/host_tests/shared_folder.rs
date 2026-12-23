@@ -559,10 +559,12 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
             assert!(all.contains(voice) && !all.contains(other), "{all}");
         };
         own(&host, READER, "alba");
+        assert_eq!(group.connected(), Some(("", Some(READER))));
 
         // Only its silence hands the runner over.
         host.sent.clear();
         group_tick(&mut group, &mut host, true).unwrap();
+        assert_eq!(group.connected(), None);
         app(&writer, version, [status("m4j0y1rb", 3, 0)]);
         let ready = desktop_until(&mut group, &mut host, &writer, welcomed("m4j0y1rb"));
         let mut words = turn(5);
@@ -571,6 +573,8 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
         app(&writer, version, [status("m4j0y1rb", 4, ack), words]);
         desktop_until(&mut group, &mut host, &writer, |m| m["final"] == true);
         own(&host, "com.example.writer", "marius");
+        let writing = Some(("", Some("com.example.writer")));
+        assert_eq!(group.connected(), writing);
         assert_eq!(host.restarts, [true, false, true]);
         let order: Vec<_> = (group.games.iter())
             .map(|game| game.mailboxes.folders().next().unwrap().to_owned())
@@ -683,7 +687,12 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
             assert!(Instant::now() < deadline);
             pass(&mut group, &mut host);
         }
-        assert_eq!(group.connected(), Some(if shared { "" } else { game }));
+        let expected = if shared {
+            ("", Some(game))
+        } else {
+            (game, None)
+        };
+        assert_eq!(group.connected(), Some(expected));
         if shared {
             assert!(!mailbox.host().iter().any(|m| m["voice"] == true));
             assert!(group.games[0].talk_until().is_none());
