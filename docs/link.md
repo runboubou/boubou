@@ -126,8 +126,8 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 
 | Message | Fields and handling |
 | --- | --- |
-| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). |
-| App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event) or [offer tools](#decision-turns). Ordinary events have no tools. |
+| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). Without a typed reply, it can set its own [token limit](#set-another-limit-for-one-message). |
+| App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event) or [offer tools](#decision-turns). Without an exact reply, it can set its own [token limit](#set-another-limit-for-one-message). Ordinary events have no tools. |
 | BouBou → `delivery` | [Decision turns](#decision-turns) only. A receipt for one final `say`. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | App → `key` | `up` and `at`, v2 only, once [confirmed](#report-the-talk-key). |
@@ -408,6 +408,7 @@ After the same confirmation, a `turn`, an `event`, an `ask` or a [`status.review
 
 It replaces the limit of the epoch for every reply to that message, including the one permitted correction and the follow-up after its action. The next message uses the limit of the epoch again. To use only such limits, ask for an ordinary number in `hello` first.
 
+- A large limit on a `turn`, an `event` or a review can [remove older turns](#content-limit) from the history to make room. They stay removed for the rest of the epoch. An `ask` never removes any.
 - The number must be below the context budget. Otherwise only that message fails, and no older turn is removed. An `ask` fails with `too_long`. The others end without an answer, as when a turn does not fit, but their words stay in the conversation.
 - Leave the field out next to an exact `reply`, which does not use the model. BouBou drops a message that has both, and one whose number is not a whole number from 1.
 - If the `welcome` has no `max_output_tokens`, leave the field out. BouBou drops a request that has it and sends no answer.
