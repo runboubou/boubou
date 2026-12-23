@@ -522,6 +522,9 @@ def _public_mlx_token_limits(service):
     return snapshot
 
 
+ACTIVE_REPLY = "conversation_already_has_active_response"
+
+
 def name_refused_language(service):
     """Add the code and field that the pinned handler leaves out when it cannot take transcription.language."""
     update = service.handle_session_update
@@ -535,6 +538,19 @@ def name_refused_language(service):
         return refused
 
     service.handle_session_update = handle
+
+
+def name_active_reply(service):
+    """Repeat in `code` the type of the pinned handler's refusal of a second reply, where OpenAI clients look."""
+    create = service.handle_response_create
+
+    def handle(conn_id, event):
+        result = create(conn_id, event)
+        if result is not None and result.type == "error" and result.error.type == ACTIVE_REPLY:
+            result.error.code = ACTIVE_REPLY
+        return result
+
+    service.handle_response_create = handle
 
 
 def order_replies(unit, link_line=None):
@@ -1164,6 +1180,7 @@ def order_replies(unit, link_line=None):
         service.context_limits = context_limits
     if service is not None and link_line is None:
         name_refused_language(service)
+        name_active_reply(service)
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
@@ -1521,7 +1538,8 @@ def _order_preparations(dispatch):
                     if item.action == "overlap":
                         event = unit.service.make_error(
                             "Cannot create response while another response is in progress or pending.",
-                            "conversation_already_has_active_response")
+                            ACTIVE_REPLY)
+                        event.error.code = ACTIVE_REPLY
                         if isinstance(item.raw.get("event_id"), str):
                             event.error.event_id = item.raw["event_id"]
                         await transport.send_events([event])

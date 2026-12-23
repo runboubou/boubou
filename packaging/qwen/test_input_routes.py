@@ -470,6 +470,10 @@ async def reply_after_commit(voice, case):
     assert heard.type == "conversation.item.input_audio_transcription." + (
         "failed" if case == "failed" else "completed"), heard
     await settle()
+    for error in (event.error for call in wire.send_events.await_args_list for event in call.args[0]
+                  if event.type == "error"):
+        assert (error.code, error.type, error.event_id) == (
+            *("conversation_already_has_active_response",) * 2, "second"), error
     assert sent() == ["response.created"] + ["error", "input_audio_buffer.cleared"] * (case == "order"), case
     request = prompts.get_nowait()
     assert prompts.empty() and (request.turn_id, request.turn_revision) == (
@@ -2700,6 +2704,8 @@ async def check_interruptions(outcome):
         await send("response.create", event_id="overlap", response=memory)
         error, = await until("error")
         assert error["error"]["event_id"] == "overlap"
+        if not outcome.startswith("link"):
+            assert error["error"]["code"] == error["error"]["type"] == "conversation_already_has_active_response", error
         # Cancelling waiters must not restart the original cleanup deadline.
         timer.assert_called_once()
         delay, expire, args = timer.call_args.args

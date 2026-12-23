@@ -345,7 +345,7 @@ With `turn_detection: null`, you can send `response.create` right after `input_a
 - If a transcript is empty or fails, the reply still starts. It answers the conversation without that turn. To avoid that, wait for `conversation.item.input_audio_transcription.completed` and look at `transcript` before you ask for a reply.
 - `response.cancel` withdraws a held request. No event follows for that request, and you can send the next one. The committed words stay in the conversation.
 - Wait for the transcript before you add other items. An item added earlier comes before the spoken words in the conversation, so the model reads those words as the latest message.
-- A second `response.create` fails with `conversation_already_has_active_response`, as it does during a reply.
+- A second `response.create` fails with `conversation_already_has_active_response` in both `error.code` and `error.type`, as it does during a reply.
 - A request with `conversation: "none"` does not wait.
 
 A commit with less than 32 ms of audio returns an `error` with `input_audio_buffer_commit_empty` in both `error.code` and `error.type`. It keeps the audio, so you can add more and commit again.

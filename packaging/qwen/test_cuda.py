@@ -1198,6 +1198,9 @@ class Context(Fixture):
         self.assertTrue(self.prompts.empty())
         self.accept("response.create", "response.created")
         refuse("response.create", "response.audio.output.speed", slow)
+        (second,) = self.send("response.create")
+        self.assertEqual((second.error.code, second.error.type, second.error.event_id),
+                         (*("conversation_already_has_active_response",) * 2, "client"))
         self.assertTrue(self.state.in_response or self.state.response_pending)
         self.reply()
 
