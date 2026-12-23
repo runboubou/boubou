@@ -2,7 +2,16 @@
 
 A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping). The Windows [developer command](../packaging/qwen/windows/README.md#talk-to-the-installed-runner) and [desktop app](../packaging/qwen/windows/README.md#answer-games-from-the-desktop-app) link a game the same way.
 
-Use one of the mailbox folders that [mailboxes.json](../src/link/mailboxes.json) lists, or any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently, until [an app holds the conversation](#when-two-apps-are-running). Give only trusted apps access to the folder. Both files can contain private text.
+Make a folder for your app in the [shared folder](#the-shared-folder). BouBou also watches the mailbox folders that [mailboxes.json](../src/link/mailboxes.json) lists and any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently, until [an app holds the conversation](#when-two-apps-are-running). Give only trusted apps access to the folder. Both files can contain private text.
+
+### The shared folder
+
+Create `~/.boubou/apps/<app ID>/` with its parents, readable only by its user, and keep the two files directly in it. `~` is the home folder on macOS, Linux and Windows. BouBou does not create any of these folders. `boubou run` and the Windows developer command look there from BouBou 0.1.0-beta.23 on. The desktop apps do not yet. An older BouBou gives no answer there.
+
+- **App ID.** 1 to 64 characters: lowercase ASCII letters and digits, in groups joined by a single `.`, `_` or `-`. Use a reverse domain name such as `com.example.reader`. BouBou ignores folders with other names, even one passed with `--game-folder`, and says so once in the terminal if one holds `to_boubou.txt`.
+- **Name.** `game` in the `hello` must equal the folder name. Otherwise the `welcome` has the error `update_mod` with the name to use in `fix`, and no session starts.
+- **When BouBou looks.** It lists the folder at start and once a second, up to 256 entries and never deeper. It starts to watch an app whose `to_boubou.txt` is at most five seconds old or has changed since the last listing.
+- **Links.** The app's folder can be a symbolic link or a Windows junction to a folder elsewhere, for an app that can write only in its own folder. The ID is still the name in the shared folder. BouBou watches each real folder once. If an app changes its ID, remove the link under the old one: with two links to the same folder, either ID can be the one that counts. If it is also one from `mailboxes.json` or `--game-folder`, that place counts, without the check of `game`. A folder that is itself in the shared folder always needs its app ID.
 
 ## Start a conversation
 
@@ -357,7 +366,7 @@ The mailbox waits for the runner to confirm each session update and conversation
 
 ## Local reports
 
-On user request the app can send `report` with `note` (text), `turns` (turn IDs), `mods` (up to 500 unique IDs of 1–100 characters) and `log` (a relative path up to 100 characters). Use `/` between names made of `A-Za-z0-9_.-`, with no leading dots except up to two initial `../` components. BouBou saves a local text report under `boubou/reports` in the system data directory. It includes game details, recent turns and actions, link diagnostics and up to the last 4,000 characters of the specified log if available. BouBou excludes the mailbox files. Keep private text out of the app's own logs and review reports before sharing.
+On user request the app can send `report` with `note` (text), `turns` (turn IDs), `mods` (up to 500 unique IDs of 1–100 characters) and `log` (a relative path up to 100 characters). Use `/` between names made of `A-Za-z0-9_.-`, with no leading dots except up to two initial `../` components. BouBou saves a local text report under `boubou/reports` in the system data directory. It includes game details, recent turns and actions, link diagnostics and up to the last 4,000 characters of the specified log if available. BouBou excludes the mailbox files. For an app in the [shared folder](#the-shared-folder), it also leaves out a log outside the app's own folder, whether through `../` or a link. Keep private text out of the app's own logs and review reports before sharing.
 
 ## Shared examples
 

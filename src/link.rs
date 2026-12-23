@@ -5,6 +5,7 @@
 
 #[cfg(any(target_os = "macos", windows, test))]
 pub(crate) mod desktop;
+mod finder;
 #[cfg(test)]
 mod host_tests;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod writer;
 use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub(crate) use finder::Mailboxes;
 pub(crate) use protocol::DeliveryStatus;
 use protocol::*;
 use serde_json::{Value, json};
@@ -130,6 +132,8 @@ impl Ready {
 pub(crate) struct Link {
     b: String,
     ready: Ready,
+    /// The only `game` that may link from this mailbox. Without one, any may.
+    app_id: Option<String>,
     /// The first read of a mailbox applies the start rule.
     started: bool,
     /// The startup epoch whose app messages belong to the previous boot.
@@ -407,6 +411,7 @@ impl Link {
         Self {
             b,
             ready,
+            app_id: None,
             started: false,
             inherited: None,
             opened: String::new(),
@@ -546,6 +551,11 @@ impl Link {
             Some(Refusal::new(
                 Code::UpdateBoubou,
                 "Update BouBou: this version of the game's mod needs a newer one.",
+            ))
+        } else if let Some(id) = self.app_id.as_ref().filter(|id| **id != hello.game) {
+            Some(Refusal::new(
+                Code::UpdateMod,
+                format!("Set game to {id}, the name of this app's mailbox folder."),
             ))
         } else {
             match &self.ready {
@@ -1004,7 +1014,8 @@ impl Link {
     }
 
     /// The diagnostics bundle: what the player wrote, this BouBou, the game and its mods, the
-    /// last turns, the link's log and the end of the game's log, read from the mailbox folder,
+    /// last turns, the link's log and the end of the game's log, read from the mailbox folder
+    /// and, for an app in the shared folder, from nowhere outside its own,
     /// without the computer's home folder and user name.
     fn bundle(&self, report: &Report, mailbox: &Path) -> String {
         let mut text = format!(
@@ -1051,6 +1062,10 @@ impl Link {
         if let Ok(path) = mailbox.join(&report.log).canonicalize()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
             && !files.iter().any(|file| name.eq_ignore_ascii_case(file))
+            && (self.app_id.is_none()
+                || mailbox
+                    .canonicalize()
+                    .is_ok_and(|own| path.starts_with(own)))
             && let Ok(log) = tail(&path)
         {
             text += &format!("\nGame log {}, end:\n{log}\n", report.log);
@@ -2850,6 +2865,11 @@ impl Epoch {
     }
 }
 
+/// A running game writes every second. A time in the future is only a wrong clock.
+fn is_recent(modified: SystemTime) -> bool {
+    !modified.elapsed().is_ok_and(|age| age > SILENT)
+}
+
 /// The complete lines of `to_boubou.txt`.
 fn lines(contents: &str) -> Vec<&str> {
     contents
@@ -2996,11 +3016,11 @@ pub(crate) trait Host {
     fn show(&mut self, shown: Shown);
 }
 
-/// A game linked through the one of `folders` whose `to_boubou.txt` changed last. Once it is
+/// A game linked through the one of `mailboxes` whose `to_boubou.txt` changed last. Once it is
 /// reserved, it stays until its epoch ends. While an epoch talks, it holds the runner's one
 /// conversation, with push to talk.
 pub(crate) struct Game {
-    folders: Vec<PathBuf>,
+    mailboxes: Mailboxes,
     link: Link,
     /// A launcher secret, separate from the boot token the game sees.
     pub(crate) runner_key: String,
@@ -3012,15 +3032,15 @@ pub(crate) struct Game {
 }
 
 impl Game {
-    pub fn new(folders: Vec<PathBuf>, ready: Ready) -> Result<Self> {
+    pub fn new(mailboxes: impl Into<Mailboxes>, ready: Ready) -> Result<Self> {
+        let mailboxes = mailboxes.into();
         let mut link = Link::new(token::<6>()?, ready);
-        let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
         link.out.shown.push(Shown::Note(format!(
             "Watching for a game in {}",
-            names.join(" or ")
+            mailboxes.places().join(" or ")
         )));
         Ok(Self {
-            folders,
+            mailboxes,
             link,
             runner_key: token::<16>()?,
             mailbox: None,
@@ -3290,6 +3310,7 @@ impl Game {
         let now = Instant::now();
         let was_configuring = self.configuring();
         let keeps = self.keeps_mailbox(now);
+        let mut notes = self.mailboxes.look(now);
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
         #[cfg(any(windows, test))]
@@ -3302,8 +3323,8 @@ impl Game {
         // The mailbox is the folder whose `to_boubou.txt` changed last. A live game keeps its own
         // until its epoch ends, even while its file is missing.
         let newest = self
-            .folders
-            .iter()
+            .mailboxes
+            .folders()
             .filter_map(|folder| {
                 let changed = fs::metadata(folder.join("to_boubou.txt"))
                     .ok()?
@@ -3311,20 +3332,24 @@ impl Game {
                     .ok()?;
                 Some((changed, folder))
             })
-            .max();
+            .max()
+            .map(|(_, folder)| folder.to_owned());
         if !keeps
-            && let Some((_, folder)) = newest
+            && let Some(folder) = newest
             && mailbox
                 .as_ref()
-                .is_none_or(|(current, _)| current != folder)
+                .is_none_or(|(current, _)| *current != folder)
+            && let Some(app_id) = self.mailboxes.app_id(&folder, &mut notes)
         {
+            link.app_id = app_id;
             // A new mailbox gets a fresh session even if its epoch ID repeats.
             changed = self.linked.is_some();
             link.close("the game moved to another folder");
             link.started = false;
-            *mailbox = Some((folder.clone(), None));
-            self.writer.select(folder);
+            self.writer.select(&folder);
+            *mailbox = Some((folder, None));
         }
+        link.out.shown.extend(notes.into_iter().map(Shown::Note));
         let previous = link.epoch.as_ref().map(|epoch| epoch.e.clone());
         if let Some((folder, seen)) = mailbox {
             let path = folder.join("to_boubou.txt");
@@ -3343,7 +3368,7 @@ impl Game {
                     let contents = String::from_utf8_lossy(&contents);
                     // A running game writes every second, even while paused. Until one does, an
                     // older file may be left by a game that quit. It opens nothing.
-                    if link.started || !stamp.1.elapsed().is_ok_and(|age| age > SILENT) {
+                    if link.started || is_recent(stamp.1) {
                         link.read(&contents, now);
                         // Only a fresh status may start the desktop's runner, and a waiting game
                         // may have quit after this one. Unless the file's time shows it is fresh,

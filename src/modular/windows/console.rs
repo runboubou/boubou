@@ -572,7 +572,7 @@ fn host<W: Write>(
         game::Games::None
     } else {
         game::Games::Single(Box::new(link::Game::new(
-            link::folders(game_folders),
+            link::Mailboxes::new(game_folders),
             link::Ready::waiting(),
         )?))
     };

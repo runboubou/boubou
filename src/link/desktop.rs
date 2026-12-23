@@ -112,7 +112,7 @@ impl DesktopGroup {
             None => self.kept?.0,
         };
         let game = &self.games[index];
-        Some((game.folders.first()?.as_path(), game.eligible()))
+        Some((game.mailboxes.folders().next()?, game.eligible()))
     }
 
     /// Whether a game has the runner or waits for it, even one that paused before it could get it.

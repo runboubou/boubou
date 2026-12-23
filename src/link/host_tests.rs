@@ -1,4 +1,6 @@
 //! One mailbox conversation on a scripted host, on every platform.
+mod shared_folder;
+
 use super::*;
 use crate::trace::Refusal;
 use std::sync::{

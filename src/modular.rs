@@ -1934,7 +1934,7 @@ pub fn run(
     voices: Voices,
     explicit_language: bool,
     pipeline: &[String],
-    mailboxes: Option<Vec<PathBuf>>,
+    mailboxes: Option<crate::link::Mailboxes>,
     recordings: Option<&crate::Recordings>,
     route: &crate::audio::Route,
     stopped: &std::sync::atomic::AtomicBool,
