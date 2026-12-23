@@ -313,9 +313,11 @@ These values are accepted, and so is leaving a field out or sending `null`:
 | `session.temperature`, `response.temperature` | Only `null` | `unsupported_parameter` |
 | `session.truncation` | `"auto"`, which is the same as leaving it out. Not `"disabled"` or a retention ratio | `unsupported_parameter` |
 | `response.truncation` | Only `null` | `unsupported_parameter` |
-| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"` | `invalid_value` for a number below 1 or a boolean |
+| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the model's [context](#realtime-context-limit) | `invalid_value` for a number below 1, a number as large as the context or a boolean |
 
 The `error` event carries the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. Any other wrong `max_output_tokens`, such as 2.5, returns `unknown_or_invalid_event` in `error.type` without a code or field.
+
+A `max_output_tokens` in `response.create` overrides the session's for that reply, also when it is `"inf"`. [Realtime context limit](#realtime-context-limit) describes what the value does on macOS and Linux.
 
 With `truncation: "auto"`, Boubou shortens a conversation by its number of user messages. Unlike OpenAI, it removes nothing to make a request fit:
 
@@ -466,13 +468,25 @@ A `session.update` is checked only when it sets `instructions`, `tools`, `tool_c
 
 If the request and its reply do not fit the model's context, Boubou rejects the entire event. The `error` event carries `input_too_long` in `error.code`, `session`, `item` or `response` in `error.param` and your `event_id` in `error.event_id` if you supplied a string. No settings or conversation items change and no reply or function call starts. Send less, delete earlier items with `conversation.item.delete` or lower `max_output_tokens`, then retry on the same connection. Boubou does not report the ID of a message sent in `response.input`, so give long ones your own `id` to delete them later.
 
+A `max_output_tokens` as large as the whole context leaves no room for any request. Boubou rejects an event that sets one with `invalid_value` in `error.code` and `session.max_output_tokens` or `response.max_output_tokens` in `error.param`. The message contains the context size. The earlier settings stay in effect.
+
 Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
 
 With the decision model enabled and `tool_choice: "auto"`, the model chooses before a reply is counted, on Linux and macOS. If it chooses words, no tool counts. If it chooses a function, every offered tool counts, not only the chosen one. One large tool can then push a request for a small one over the limit. Name the function in `tool_choice` to count only that one.
 
 This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The Windows runner does not check yet.
 
-On macOS, the same events and automatic replies are checked in the same way, with the same errors. The request and its reply share 8,192 tokens on every Mac. The reply takes `max_output_tokens` from the response or session, and 1,024 when that is larger or not a number. That leaves at least 7,168 tokens for instructions, tools, conversation and new input. A required or named function, or one that the decision model selects, takes at most 256 for the reply. If the decision model selects no function, or the reply is automatic, the words always take 1,024. If the words are cut off at their limit, the reply ends as `incomplete` with `max_output_tokens` in `status_details.reason`. Unlike on Linux, a reply that ends by itself on its last token is `completed`. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072.
+On macOS, the same events and automatic replies are checked in the same way, with the same errors. The request and its reply share 8,192 tokens on every Mac. A reply in words takes its room from `max_output_tokens`:
+
+| `max_output_tokens` | Kept free for the reply | The reply stops at |
+| --- | --- | --- |
+| Left out of the response and session | 1,024 tokens, which leaves 7,168 for instructions, tools, conversation and new input | 1,024 tokens |
+| A number | That number. Above 1,024, less room is left for the request | That number |
+| `"inf"` | 1,024 tokens | The end of the context, so it can be much longer than 1,024 tokens. Some Realtime clients send `"inf"` by default |
+
+This applies to spoken and text replies, to automatic replies, which follow the session's value, and to replies for which the decision model selected no function. A reply keeps the value it was requested with, even if a later `session.update` changes the session's or a brief noise interrupts it and Boubou starts it again. A required or named function, or one that the decision model selects, takes at most 256 tokens for the reply.
+
+If the words are cut off at their limit, the reply ends as `incomplete` with `max_output_tokens` in `status_details.reason` and starts no function call. Unlike on Linux, a reply that ends by itself on its last token is `completed`. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072.
 
 ## Request errors
 
