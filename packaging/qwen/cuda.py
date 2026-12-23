@@ -248,7 +248,8 @@ def local_model(model):
                     and bool(choice.message.content.strip()))
         return False
 
-    def redact_trace(_event, details):
+    def trace(connected, event, details):
+        voice.actions.follow_connection(connected, event, details)
         # httpcore 1.0.9 logs these details after the trace callback. A bad
         # chunk can put raw bytes in the exception long after request() returns.
         if "exception" in details:
@@ -262,7 +263,9 @@ def local_model(model):
             if http.is_closed or server.poll() is not None:
                 raise ModelError(self.private_model_error)
             super()._prepare_request(request)
-            request.extensions["trace"] = redact_trace
+            # A cancel shuts down the socket of one request. Never share it with the next request.
+            request.headers["Connection"] = "close"
+            request.extensions["trace"] = partial(trace, request.extensions.get("boubou_connected"))
 
         def request(self, *args, **kwargs):
             try:
@@ -281,7 +284,9 @@ def local_model(model):
 
         def count_tokens(self, **request):
             """Count a Responses request as the server renders it for generation."""
-            reply = self.with_options(max_retries=0, timeout=voice.COUNT_SECONDS).responses.input_tokens.count(**request)
+            client = self.with_options(max_retries=0, timeout=voice.COUNT_SECONDS)
+            client._prepare_request = self._prepare_request  # A cancel ends this request too.
+            reply = client.responses.input_tokens.count(**request)
             tokens = getattr(reply, "input_tokens", None)
             if type(tokens) is not int or tokens < 0:
                 raise ModelError(self.private_model_error)

@@ -255,6 +255,17 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(await self.dispatch(context_budget={"total_tokens": 4000}),
                                  "context_budget_confirmed"))
 
+    async def test_only_link_confirms_that_the_host_sets_the_deadlines(self):
+        self.service.host_deadlines = True
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "host_deadlines_confirmed"))
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        for changes in (dict(tools=[]), dict(decision_turns=True)):
+            self.assertIs((await self.dispatch(**changes)).model_dump()["host_deadlines_confirmed"], True)
+        self.assertEqual((await self.dispatch(host_deadlines_confirmed=True)).error.param,
+                         "session.host_deadlines_confirmed")
+        del self.service.host_deadlines
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "host_deadlines_confirmed"))
+
     async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
         from boubou_decision import Decider
 

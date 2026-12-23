@@ -3,12 +3,13 @@
 import json
 import re
 from contextlib import contextmanager
+from functools import partial
 from itertools import islice
 from types import FunctionType
 
 from boubou_actions import (
     _check_tool, _checked_stream, _decimal, _mark_cut, _speech_deltas, _unique_fields, _validate_parameters,
-    context_budget,
+    context_budget, follow_connection,
 )
 
 
@@ -250,7 +251,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             http.close()
             raise RuntimeError("The Windows model server exited")
 
-    def authenticate(event, info):
+    def trace(connected, event, info):
+        follow_connection(connected, event, info)
         # httpcore 1.0.9 emits this after connecting, before writing any bytes.
         # A new listener may have taken the child's port during connect().
         if event == "http11.send_request_headers.started":
@@ -267,7 +269,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         request.headers["Connection"] = "close"
         request.headers.pop("OpenAI-Organization", None)
         request.headers.pop("OpenAI-Project", None)
-        request.extensions["trace"] = authenticate
+        request.extensions["trace"] = partial(trace, request.extensions.get("boubou_connected"))
 
     def check_response(response):
         # The SDK includes server error bodies in exceptions shown by the handler.
@@ -346,6 +348,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             def link_context(self, request, turn, options, choice, reserve):
                 # Count through the same authenticated child connection policy as generation.
                 client = self.client.with_options(timeout=5, max_retries=0)
+                client._prepare_request = self.client._prepare_request  # A cancel ends this request too.
                 tokens = client.responses.input_tokens.count(**request).input_tokens
                 if type(tokens) is not int or tokens < 0:
                     raise ValueError("Invalid Windows model token count")
