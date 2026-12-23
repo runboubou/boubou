@@ -326,10 +326,56 @@ def drop_failure_text():
     llm.PROVIDER_FAILURE_FALLBACK = ""
 
 
+# Pocket splits only at the plain marks.
+WIDE_MARKS = str.maketrans("。｡．！？，、；：", "...!?,,;:")
+CLOSERS = "\"'”’)\\]»」』）】》"
+
+
+def pocket_text(text):
+    """End lines and wide sentences with the plain marks that Pocket splits at."""
+    text = re.sub(f"([。｡！？][。｡！？{CLOSERS}]*)", r"\1 ", text)
+    # "1，000" and "10：30" stay together, but "100、200" is a list.
+    text = re.sub(r"([、；]|[，：](?!\d))", r"\1 ", text).translate(WIDE_MARKS)
+    *lines, last = [line for line in text.splitlines() if line.strip()] or [""]
+    # A line that stops at a comma or colon goes on.
+    ended = re.compile(rf"[.!?,;:][{CLOSERS}\s]*$")
+    return " ".join([line if ended.search(line) else line.rstrip() + "." for line in lines] + [last])
+
+
+def pocket_pieces(split, prepare, tokenizer, text, max_tokens, *args, **options):
+    """Pocket's own pieces, cut between words where one is over the token limit and would lose some."""
+    def size(piece):
+        return len(tokenizer(prepare(piece, *args, **options)[0])[0])
+
+    def cut(piece):
+        # Pocket's counts are a token or two off when it joins sentences. Part those before any phrase.
+        places = next((found for mark in (r"(?<=[.!?,;:])\s", r"\s")
+                       if (found := [space.start() for space in re.finditer(mark, piece)])), [len(piece) // 2])
+        middle = min(places, key=lambda place: abs(place - len(piece) // 2))
+        for half in (piece[:middle].strip(), piece[middle:].strip()):
+            yield from cut(half) if len(half) > 1 and size(half) > max_tokens else (half,)
+
+    pieces = []
+    for piece in split(tokenizer, pocket_text(text), max_tokens, *args, **options):
+        pieces.extend(cut(piece) if size(piece) > max_tokens else (piece,))
+    # The model makes up sounds for a lone quote or a rule of dashes.
+    return [piece for piece in pieces if re.search(r"\w", piece)] or pieces[:1]
+
+
 def finish_pocket_streams(voice, stop, on_failure):
-    """Keep Pocket's workers attached to the sentence even if its handler stops reading."""
+    """Split text for Pocket, and keep its workers attached to the sentence even if its handler stops reading."""
+    import logging
+    from functools import partial
     from queue import Queue
     from threading import current_thread
+
+    from pocket_tts.models import tts_model
+
+    split = tts_model.split_into_best_sentences
+    if not isinstance(split, partial):
+        tts_model.split_into_best_sentences = partial(pocket_pieces, split, tts_model.prepare_text_prompt)
+        # Its warning quotes the text, and pocket_pieces cuts the piece it warns about.
+        logging.getLogger("pocket_tts.models.text_chunking").disabled = True
 
     model = voice.model
     process, stream, start = voice.process, model.generate_audio_stream, model._generate

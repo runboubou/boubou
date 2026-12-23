@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import re
 import runpy
 import sys
 from itertools import permutations, product
@@ -465,6 +466,66 @@ def check_marked_items(voice):
     # Ordinary adjacent Responses inputs still use the runner's default behavior.
     chat.add_item(make_user_message("Now."))
     assert chat.to_responses_api_chat()[-1]["content"][0]["text"] == "Follow me.\nNow."
+
+
+def check_pocket_text(voice):
+    """Pocket's real splitter with a synthetic tokenizer: a word, a mark or a leading capital is one token."""
+    from pocket_tts.models.text_chunking import prepare_text_prompt, split_into_best_sentences
+
+    class Tokenizer:
+        def __call__(self, text):
+            return [np.array(["", *re.findall(r"\.\.\.|^[A-Z]| ?\w{1,9}| ?\W", text)])]
+
+        def decode(self, tokens):
+            return "".join(tokens).strip()
+
+    tokenizer = Tokenizer()
+
+    def upstream(text):
+        return split_into_best_sentences(tokenizer, text, 50, False, remove_semicolons=False)
+
+    def pieces(text):
+        found = voice["pocket_pieces"](split_into_best_sentences, prepare_text_prompt, tokenizer, text, 50,
+                                       False, remove_semicolons=False)
+        # The model gets each piece prepared, which can add a token.
+        assert all(len(tokenizer(prepare_text_prompt(piece, False, False)[0])[0]) <= 50 for piece in found), found
+        assert re.findall(r"\w", "".join(found).lower()) == re.findall(r"\w", text.lower()), found
+        return found
+
+    prose = ('Dr. Lee paid 1,000.50 dollars at 10:30, then read https://example.com/a?b=1. "Was it late?" '
+             "No... it was early; the ferry (our last) waited! ")
+    for text in ("milk", "Yes.", prose, prose * 2):
+        assert pieces(text) == upstream(text)
+    # Pocket counts one token too few after its first piece, so it joins the last two sentences into 51.
+    ones, twos, threes = ("one " * 45 + "end.", "two " * 29 + "end.", "three " * 17 + "end.")
+    text = f"{ones} {twos} {threes}"
+    assert upstream(text) == [ones.capitalize(), f"{twos} {threes}"]
+    assert pieces(text) == [ones.capitalize(), twos, threes]
+
+    for count in range(40, 52):
+        pieces(f"{'one ' * count}end, " * 3)
+
+    sentences = [f"The {word} sailor carried a lantern near the garden gate" for word in ("quiet", "tall", "old")] * 27
+    plain = upstream(". ".join(sentences))
+    assert len(plain) > 10
+    for stop in ("\n", "\r\n", "\n \n", ".\n", "\u2028", "。", "。\n"):
+        assert pieces(stop.join(sentences)) == plain, stop
+    for wide, mark in ("！!", "？?", "，,", "、,", "；;", "：:"):
+        assert pieces(wide.join(sentences)) == upstream(f"{mark} ".join(sentences)), wide
+    assert pieces("他说。”Then left！？ Ok") == ["他说. ” Then left!? Ok."]
+    assert pieces("Pay 1，000 at 10：30\n3．5 more") == ["Pay 1,000 at 10:30. 3.5 more."]
+    assert pieces("Rooms 100、200；300 and 400") == ["Rooms 100, 200; 300 and 400."]
+    assert pieces("Shopping, today:\n- **milk**\n- eggs\n\nBye") == ["Shopping, today: - **milk**. - eggs. Bye."]
+    # The quotes and brackets after a stop do not hide it.
+    assert pieces('I said "no."\n(Never!)\nBye') == upstream('I said "no." (Never!) Bye')
+
+    # Without a mark, only spaces are left to cut at, then only the middle of a word.
+    for text in (" and ".join(sentences), "\t".join(sentences), " ".join(map(str, range(400)))):
+        assert [word for piece in pieces(text) for word in piece.rstrip(".").lower().split()] == text.lower().split()
+    assert len(pieces("a" * 4096)) > 9
+    # A piece without words makes the model invent sounds, but a reading needs at least one.
+    assert pieces("=" * 80 + "\nTitle\n" + "-" * 80 + "\nText") == ["Title.", "Text."]
+    assert len(pieces("-" * 4096)) == 1
 
 
 async def check_prompts(voice):
@@ -2390,6 +2451,7 @@ if __name__ == "__main__":
     voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
     check_marked_items(voice)
+    check_pocket_text(voice)
     asyncio.run(check_prompts(voice))
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))

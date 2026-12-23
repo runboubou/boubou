@@ -4,6 +4,7 @@ import asyncio
 import queue
 import runpy
 import struct
+import sys
 import threading
 import unittest
 from pathlib import Path
@@ -96,6 +97,38 @@ class Model:
 
 
 class PocketStream(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.sdk = SimpleNamespace(
+            split_into_best_sentences=lambda tokenizer, text, limit: text.split(". "),
+            prepare_text_prompt=lambda text: (text, 1))
+        self.enterContext(patch.dict(sys.modules, {
+            "pocket_tts": SimpleNamespace(), "pocket_tts.models": SimpleNamespace(tts_model=self.sdk)}))
+
+    async def test_lines_reach_the_model_apart_and_stop_between_them(self):
+        sdk, spoken = self.sdk, []
+
+        class Lines(Model):
+            def generate_audio_stream(self, state, text, *, stop):
+                for piece in sdk.split_into_best_sentences(lambda text: [text], text, 9):
+                    if stop.is_set():
+                        break
+                    spoken.append(piece)
+                    yield from super().generate_audio_stream(state, piece, stop=stop)
+
+        model = Lines()
+        model.allow_producer.set()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        self.assertEqual(len([x async for x in pcm("one\ntwo。three four five", None)]), 4)
+        self.assertEqual(spoken, ["one", "two", "three", "four five"])
+        spoken.clear()
+        model.allow_producer.clear()
+        reading = pcm("one\ntwo", None)
+        await anext(reading)
+        await reading.aclose()
+        model.allow_producer.set()
+        self.assertTrue(await asyncio.to_thread(wait_for_idle))
+        self.assertEqual(spoken, ["one"])
+
     async def test_pcm_and_first_error(self):
         model = Model()
         model.allow_producer.set()
