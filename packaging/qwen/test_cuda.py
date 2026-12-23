@@ -3078,6 +3078,27 @@ class Context(Fixture):
 
         audio_receipts.check(self.service, self.session, vad, update)
 
+    def test_a_turn_the_client_ends_has_the_published_limits(self):
+        import base64
+
+        spec = json.loads((Path(__file__).parents[2] / "docs/openapi.json").read_text("utf-8"))
+        published = spec["components"]["schemas"]["RealtimeCapability"]["properties"]
+        longest, shortest = (published[name]["const"] for name in ("max_turn_seconds", "min_input_ms"))
+        detector = self.end_input_on_request()
+        for rate, audio_format in ((16000, None), (24000, {"type": "audio/pcm", "rate": 24000})):
+            for samples, code in (((shortest - 1) * rate // 1000, "input_audio_buffer_commit_empty"),
+                                  (shortest * rate // 1000, None), (longest * rate, None),
+                                  (longest * rate + 1, "input_audio_buffer_too_long")):
+                with self.subTest(rate=rate, samples=samples):
+                    self.connect_speech(detector)
+                    self.accept("session.update", "session.updated", session={
+                        "type": "realtime", "audio": {"input": {"format": audio_format}}})
+                    audio = base64.b64encode(b"\1\0" * samples).decode()
+                    sent = self.send("input_audio_buffer.append", audio=audio)
+                    if code != "input_audio_buffer_too_long":
+                        sent += self.send("input_audio_buffer.commit")
+                    self.assertEqual([event.error.code for event in sent], [code] if code else [])
+
     def test_a_reply_waits_for_the_transcript_of_committed_speech(self):
         import asyncio
         import base64
