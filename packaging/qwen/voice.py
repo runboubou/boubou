@@ -334,7 +334,8 @@ CLOSERS = "\"'”’)\\]»」』）】》"
 def pocket_text(text):
     """End lines and wide sentences with the plain marks that Pocket splits at."""
     text = re.sub(f"([。｡！？][。｡！？{CLOSERS}]*)", r"\1 ", text)
-    text = re.sub(r"([，、；：])(?!\d)", r"\1 ", text).translate(WIDE_MARKS)
+    # "1，000" and "10：30" stay together, but "100、200" is a list.
+    text = re.sub(r"([、；]|[，：](?!\d))", r"\1 ", text).translate(WIDE_MARKS)
     *lines, last = [line for line in text.splitlines() if line.strip()] or [""]
     # A line that stops at a comma or colon goes on.
     ended = re.compile(rf"[.!?,;:][{CLOSERS}\s]*$")
@@ -356,7 +357,7 @@ def pocket_pieces(split, prepare, tokenizer, text, max_tokens, *args, **options)
 
     pieces = []
     for piece in split(tokenizer, pocket_text(text), max_tokens, *args, **options):
-        pieces.extend(cut(piece) if len(tokenizer(piece)[0]) > max_tokens else (piece,))
+        pieces.extend(cut(piece) if size(piece) > max_tokens else (piece,))
     # The model makes up sounds for a lone quote or a rule of dashes.
     return [piece for piece in pieces if re.search(r"\w", piece)] or pieces[:1]
 
