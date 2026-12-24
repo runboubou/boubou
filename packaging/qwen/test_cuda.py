@@ -895,9 +895,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
-        # Like the pinned model's template, refuse a conversation without a user message.
+        # Like the pinned model's template, refuse a conversation without a user message or with a
+        # later system message.
         items = body.get("input", body.get("messages"))
-        if not isinstance(items, str) and not any(item.get("role") == "user" for item in items):
+        if not isinstance(items, str) and (not any(item.get("role") == "user" for item in items)
+                                           or any(item.get("role") == "system" for item in items[1:])):
             return self.reply({"error": {"message": "PRIVATE"}}, 500)
         if self.path == "/v1/responses/input_tokens":
             if record.name == "count-error":
@@ -2760,6 +2762,32 @@ class Context(Fixture):
         count = self.posts("/v1/responses/input_tokens")[-1]
         self.reply()
         self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
+
+    def test_a_system_message_after_some_turns_reaches_the_model(self):
+        note = {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "The bridge is shut."}]}
+        for link in (False, True):
+            self.connect("remembered", link=link, instructions="Guide the user.")
+            serialize = self.model._serialize
+
+            def in_place(chat):
+                """speech-to-speech 1.1.0 moves the message to the prompt. Leave it where 358dbfe does."""
+                *before, last = serialize(chat)
+                return [*before, note, last]
+
+            def ask(text):
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(text))
+                self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+                self.prompted()  # The model gets the request that was counted.
+                return self.replies()[-1]["input"]
+
+            ask("Hello")
+            self.accept("conversation.item.create", "conversation.item.created", item=note)
+            with self.subTest(link=link, serializer="pinned"):
+                self.assertIn("The bridge is shut.", json.dumps(ask("Can I cross?")))
+            with self.subTest(link=link, serializer="358dbfe"), patch.object(self.model, "_serialize", in_place):
+                *_, marked, last = ask("Which way, then?")
+                self.assertEqual((marked, last), (
+                    self.user("[System message]\nThe bridge is shut.\n[/System message]"), self.user("Which way, then?")))
 
     def test_each_sentence_is_spoken_on_its_own_and_before_a_call(self):
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm

@@ -20,7 +20,7 @@ from openai.types.realtime.conversation_item import (
 )
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
-from speech_to_speech.LLM.chat import make_assistant_message, make_user_message
+from speech_to_speech.LLM.chat import Chat, make_assistant_message, make_system_message, make_user_message
 from speech_to_speech.LLM.tool_call import function_call
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import GenerateResponseRequest
@@ -702,6 +702,15 @@ class Decisions(unittest.TestCase):
         self.assertEqual(actions._decision_input(messages), [
             {"role": "assistant", "content": "Checking."}, {"role": "user", "content": context}, messages[-1]])
         self.assertEqual(json.dumps([items, messages]), before)
+
+    def test_a_model_server_gets_a_system_message_as_an_mlx_model_does(self):
+        chat = Chat(10)
+        for item in (make_user_message("Hello"), make_assistant_message("Hi"), make_system_message("The bridge is shut.")):
+            chat.add_item(item)
+        items = actions._prompt(SimpleNamespace(_serialize=lambda chat: chat.to_responses_api_chat()), chat, "auto")
+        self.assertIn("The bridge is shut.", json.dumps(items))
+        self.assertEqual([(item["role"], item["content"][0]["text"]) for item in items],
+                         [(message["role"], message["content"]) for message in chat.to_transformers_chat()])
 
     @mlx_pin
     def test_mlx_native_requires_lossless_tool_blocks(self):
