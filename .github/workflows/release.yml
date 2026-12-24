@@ -3,6 +3,8 @@ name: Release
 # Pushing a v<version> tag (maintainers only) releases that version. It builds the
 # new package, checks it with the two common voices and the models that changed
 # since the last release, publishes that exact tarball, then waits until npm serves it.
+# The GitHub release carries the same program as archives that need no Node.js. They are built and checked with the
+# package, and they are all attached before anything is public. If one of them fails, nothing is published.
 # A Qwen runner whose sources changed is built and
 # published as a GitHub release asset. Otherwise the package keeps the runner
 # an earlier release published, so people who upgrade do not download it again.
@@ -150,6 +152,17 @@ jobs:
         with:
           name: mac-installer
           path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: boubou-native-cli
+          path: native
+      - name: Check the command-line archives
+        env:
+          MAC_ARCHIVE: ${{ needs.verify.outputs.darwin-arm64-sha256 }}
+          LINUX_ARCHIVE: ${{ needs.verify.outputs.linux-x64-sha256 }}
+        run: |
+          bash .github/scripts/release_archives.sh native "$VERSION" "$MAC_ARCHIVE" "$LINUX_ARCHIVE"
+          cp native/* release/
       # The package downloads the runner from a release, so it must be public before npm publish.
       - name: Publish the checked release assets
         env:
@@ -162,27 +175,7 @@ jobs:
             test "$(jq -r .sha256 release/macos-arm64.json)" = "$MAC_SHA"
             test -s release/BouBou.dmg.sha256
           fi
-          shopt -s nullglob
-          assets=(release/*)
-          flags=()
-          [[ "$VERSION" == *-* ]] && flags+=(--prerelease)
-          # On retry, keep previously uploaded bytes and only complete a draft.
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes "${flags[@]}"
-          else
-            gh release view "$GITHUB_REF_NAME" --json assets,isDraft > existing.json
-            for file in "${assets[@]}"; do
-              name=${file##*/}
-              digest=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' existing.json)
-              if [[ -n "$digest" ]]; then
-                test "$digest" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)"
-              else
-                jq -e '.isDraft' existing.json >/dev/null
-                gh release upload "$GITHUB_REF_NAME" "$file"
-              fi
-            done
-          fi
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          bash .github/scripts/publish_release.sh release/*
           if [[ -n "$MAC_SHA" ]]; then
             curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou.dmg" -o mac-readback.dmg
             echo "$MAC_SHA  mac-readback.dmg" | sha256sum -c -
