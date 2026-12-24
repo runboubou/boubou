@@ -18,12 +18,12 @@ from score import measure, score
 class Fixtures(unittest.TestCase):
     def test_frozen_corpora(self):
         train, a, b = (read(name) for name in ("train", "a", "b"))
-        self.assertEqual([len(d["cases"]) for d in (train, a, b)], [6156, 420, 500])
+        self.assertEqual([len(d["cases"]) for d in (train, a, b)], [6950, 420, 500])
         self.assertTrue(train["domains"].keys().isdisjoint(a["domains"] | b["domains"]))
         for name, digest in {
             "a": "73456a26c4cb1bcd228b76f745f9c16b4683f6040ce06b7af78c7dd8659c0cad",
             "b": "2d17af1e88aaf22a08feb53d767e52e8ceb0ecb3733a573f11fc497acdcf1e5d",
-            "train": "66f3772daf0b28d742e0b0a50918890a5df4f34ed8014bdcd6c7beb1874c8bae",
+            "train": "c06ce1adb8ffdccf3fef4749b721740fa22131b385ba16520615d350fef7d290",
             "paired": "9f2935cc0028e99dfd3bc713d2ce4f78beba0902166d12591e202fc71045798f",
             "history": "97b45912006a63b385e07974b73e38798400f7d01814416c718a30b340434cd0",
             "lantern": "067de3d0dee268c7cc379c3e92253fa09f053b67ed981631ce484df4d985ca89",
@@ -49,6 +49,30 @@ class Fixtures(unittest.TestCase):
                             self.assertGreaterEqual(value, field["minimum"])
                         if "maximum" in field:
                             self.assertLessEqual(value, field["maximum"])
+
+    def test_newer_training_cases_only_follow_the_older_ones(self):
+        cases = read("train")["cases"]
+        newer = [c for c in cases if c["id"].startswith("s-")]
+        self.assertEqual(cases[-794:], newer)
+        for group, split in ((cases[:-794], (1010, 5130)), (cases, (1130, 5804))):
+            in_dev = [c["domain"] in encoder.DEV for c in group if c["offered"]]
+            self.assertEqual((sum(in_dev), len(in_dev) - sum(in_dev)), split)
+        # Without the newer lines, the file is the one that trained R2-S1.
+        lines = (ROOT / "train.json").read_text(encoding="utf-8").splitlines(keepends=True)
+        older = "".join(line for line in lines if not line.startswith('    {"id": "s-')).replace("},\n  ]", "}\n  ]")
+        self.assertEqual(hashlib.sha256(older.encode()).hexdigest(),
+                         "66f3772daf0b28d742e0b0a50918890a5df4f34ed8014bdcd6c7beb1874c8bae")
+
+    def test_labels_name_offered_tools(self):
+        train = read("train")
+        newer = [(train, c) for c in train["cases"] if c["id"].startswith("s-")]
+        for data, c in newer:
+            with self.subTest(case=c["id"]):
+                self.assertTrue(offered(data, c))  # A name that the app does not have is an error.
+                self.assertEqual(len(c["expect"]), 1)
+                self.assertIn(c["expect"][0], c["offered"] if c["kind"] == "request" else ["talk"])
+                self.assertTrue(c["history"])
+                self.assertEqual(c["history"][-1]["role"], "assistant")
 
     def test_history_prefixes_and_matched_contrasts(self):
         data = read("history")
