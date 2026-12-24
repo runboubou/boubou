@@ -420,8 +420,8 @@ def keep_heard_wide_text():
     record = response.ResponseHandler._record_audio_text
 
     def padded(number):
-        parts = (part.ljust(len(with_pauses(digit_words(part) + ",")), "\0") for part in number.split(" "))
-        return (" " + "\0" * PAUSE_LENGTH).join(parts)
+        parts = re.sub(r"\S+", lambda part: part[0].ljust(len(with_pauses(digit_words(part[0]) + ",")), "\0"), number)
+        return re.sub(" +", lambda gap: gap[0] + "\0" * PAUSE_LENGTH, parts)
 
     def record_with_time(handler, conn_id, item_id, text):
         record(handler, conn_id, item_id, spell_digits(text, padded))
