@@ -231,9 +231,13 @@ static void check_stop(void) {
     assert(stop.signal == PROBE_DEVICE_ALIVE && stop.input_lost && !stop.output_lost);
     assert(stop.signal_ticks == 100 && !stop.stopped_ticks);
     struct probe_stop begun = stop;
-    probe_stop_end(&stop, true, 120);
+    probe_stop_end(&stop, true, 0, 0, 120);
+    for (int unit = -1; unit <= 1; unit += 2) {
+        probe_stop_end(&stop, false, unit, 0, 120);
+        probe_stop_end(&stop, false, 0, unit, 120);
+    }
     assert(!stop.stopped_ticks);
-    probe_stop_end(&stop, false, 130);
+    probe_stop_end(&stop, false, 0, 0, 130);
     assert(stop.stopped_ticks == 130 && stop.signal_ticks == 100);
 
     // Nothing was lost.

@@ -161,9 +161,9 @@ static inline bool probe_stop_begin(struct probe_stop *stop, enum probe_signal s
     return true;
 }
 
-// A stop that left the engine or a unit running is not complete.
-static inline void probe_stop_end(struct probe_stop *stop, bool running, uint64_t ticks) {
-    if (!running) stop->stopped_ticks = ticks;
+// A stop that left the engine or a unit running is not complete. A unit is -1 if unreadable, which proves no stop.
+static inline void probe_stop_end(struct probe_stop *stop, bool engine, int input_unit, int output_unit, uint64_t ticks) {
+    if (!engine && input_unit == 0 && output_unit == 0) stop->stopped_ticks = ticks;
 }
 
 // The poll can miss a device that came back quickly, so the signal counts as a loss too.

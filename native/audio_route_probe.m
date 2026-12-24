@@ -284,9 +284,11 @@ static BOOL bindUnit(AudioUnit unit, AudioUnitElement element, AudioDeviceID id)
     return status == noErr;
 }
 
-static BOOL unitRunning(AudioUnit unit) {
+// -1: unreadable, 0: stopped, 1: running.
+static int unitRunning(AudioUnit unit) {
     UInt32 running = 0, size = sizeof running;
-    return unit && AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &running, &size) == noErr && running;
+    if (!unit || AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &running, &size) != noErr) return -1;
+    return size == sizeof running ? running != 0 : -1;
 }
 
 static BOOL pinned(AudioUnit inputUnit, AudioUnit outputUnit, AudioDeviceID input, AudioDeviceID output, NSData *snapshot) {
@@ -357,7 +359,7 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     [engine attachNode:player];
     [engine connect:player to:engine.mainMixerNode format:markerFormat];
     [engine connect:engine.mainMixerNode to:engine.outputNode format:outputFormat];
-    // Only the sampler queue touches the run. The tap and the main queue send it what they saw.
+    // Only the sampler queue touches the run. The tap and the queue that owns the engine send it what they saw.
     dispatch_queue_t sampler = dispatch_queue_create("audio-route-probe.sampler", DISPATCH_QUEUE_SERIAL);
     __block struct probe_run run = { .stop_on_loss = stopOnLoss };
     [engine.inputNode installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
@@ -452,8 +454,10 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         atomic_store_explicit(&captureEnabled, false, memory_order_release);
         [engine stop];
         uint64_t stopped = mach_absolute_time();
-        BOOL running = engine.running || unitRunning(engine.inputNode.audioUnit) || unitRunning(engine.outputNode.audioUnit);
-        probe_stop_end(&stop, running, stopped);
+        BOOL running = engine.running;
+        int inputUnit = unitRunning(engine.inputNode.audioUnit), outputUnit = unitRunning(engine.outputNode.audioUnit);
+        printf("stop_state engine_running=%d input_unit_running=%d output_unit_running=%d\n", running, inputUnit, outputUnit);
+        probe_stop_end(&stop, running, inputUnit, outputUnit, stopped);
         struct probe_stop ended = stop;
         dispatch_async(sampler, ^{ probe_note_stop(&run, ended); });
     };
