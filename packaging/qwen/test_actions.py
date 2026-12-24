@@ -1390,6 +1390,7 @@ class SpokenDigits(unittest.TestCase):
                     ("Call plus one, two one", "Call +1"), ("Call plus one, two one two, five five", "Call +1 212"),
                     ("Call plus one, two one two, five five five, zero one four", "Call +1 212 555"),
                     ("Call plus one, two one two, five five five, zero one four tw", "Call +1 212 555"))),
+                ("Call +1 212  555 0142 now.", (("Call plus one, two one two, five five", "Call +1 212"),)),
                 ("Call (020) 7946 0958 now.", (
                     ("Call zero two", "Call"), ("Call zero two zero, seven nine", "Call (020)"),
                     ("Call zero two zero, seven nine four six, zero", "Call (020) 7946")))):
