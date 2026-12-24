@@ -12,6 +12,7 @@ on:
     paths:
       - 'packaging/qwen/**'
       - '!packaging/qwen/**/*.md'
+      - 'docs/realtime-examples.json'
       - 'packaging/build-macos.py'
       - 'src/modular.rs'
       - 'src/modular/**'
@@ -22,6 +23,7 @@ on:
     paths:
       - 'packaging/qwen/**'
       - '!packaging/qwen/**/*.md'
+      - 'docs/realtime-examples.json'
       - 'packaging/build-macos.py'
       - 'src/modular.rs'
       - 'src/modular/**'

@@ -1,6 +1,6 @@
 # Requests to `boubou serve`
 
-Use the printed API URL as the base for the paths below. It already ends in `/v1`. Send the key once, preferably in `Authorization: Bearer <key>`. For browser WebSockets, use the [Realtime offers below](#browser-realtime). [openapi.json](docs/openapi.json) describes these routes, their requests and their HTTP failures in OpenAPI 3.1.
+Use the printed API URL as the base for the paths below. It already ends in `/v1`. Send the key once, preferably in `Authorization: Bearer <key>`. For browser WebSockets, use the [Realtime offers below](#browser-realtime). [openapi.json](docs/openapi.json) describes these routes, their requests and their HTTP failures in OpenAPI 3.1. [realtime-examples.json](docs/realtime-examples.json) shows the messages of short Realtime conversations, from setup to refused settings.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -395,7 +395,11 @@ A value that is not accepted returns an `error` with `invalid_value` in `error.c
 
 ## Letting the assistant speak first
 
-A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. This has not been tried on Windows yet.
+A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`.
+
+A `response.create` right after a reply, without a new message, gives another reply. Say in its `instructions` what it is for.
+
+None of this has been tried on Windows yet.
 
 ## Requesting a reply to committed speech
 

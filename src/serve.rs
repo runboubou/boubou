@@ -2911,6 +2911,7 @@ fn forward(
     let mut leaving = None;
     let mut carry = || -> io::Result<()> {
         loop {
+            let mut most = buffer.len();
             if closing.load(Ordering::SeqCst) {
                 let until = *leaving.get_or_insert_with(|| Instant::now() + LEAVING);
                 if visitor.leave()? {
@@ -2920,6 +2921,10 @@ fn forward(
                 // The rest of a frame never came.
                 if Instant::now() >= until {
                     return Ok(());
+                }
+                // A reply can arrive faster than it goes out. Leave the next frame unread.
+                if let Some(frames) = &visitor.frames {
+                    most = most.min(frames.rest());
                 }
             }
             let Some(bytes) = receive(&mut visitor, &mut buffer)? else {
@@ -2935,7 +2940,7 @@ fn forward(
                 server.write_all(&allowed)?;
                 server.flush()?;
             }
-            if !pass(&mut server, &mut visitor, &mut buffer)? {
+            if !pass(&mut server, &mut visitor, &mut buffer[..most])? {
                 return Ok(());
             }
         }
@@ -3073,6 +3078,12 @@ impl Outbound {
 
     fn between_frames(&self) -> bool {
         self.left == 0 && self.head.is_empty()
+    }
+
+    /// How many bytes can surely follow within the current frame: its payload, or one at a time
+    /// until its header tells the length.
+    fn rest(&self) -> usize {
+        usize::try_from(self.left.max(1)).unwrap_or(usize::MAX)
     }
 }
 
@@ -5430,9 +5441,9 @@ mod tests {
         assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
     }
 
-    /// What a visitor reads when Boubou stops after the runner has sent `before`. The runner
-    /// sends `after` once it has stopped, and its conversation ends in any case.
-    fn read_while_stopping(before: &'static [u8], after: &'static [u8]) -> Vec<u8> {
+    /// A Realtime visitor and the runner's side of its conversation, which the runner has not
+    /// accepted yet.
+    fn realtime_visit() -> (Door, TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
         let (door, links) = loopback(&cache, offers(listener.local_addr().unwrap()), true);
@@ -5454,6 +5465,13 @@ mod tests {
             runner.read_exact(&mut byte).unwrap();
             sent.push(byte[0]);
         }
+        (door, client, runner)
+    }
+
+    /// What a visitor reads when Boubou stops after the runner has sent `before`. The runner
+    /// sends `after` once it has stopped, and its conversation ends in any case.
+    fn read_while_stopping(before: &'static [u8], after: &'static [u8]) -> Vec<u8> {
+        let (door, mut client, mut runner) = realtime_visit();
         runner.write_all(before).unwrap();
         let mut reply = vec![0; before.len()];
         if before.windows(4).any(|end| end == b"\r\n\r\n") {
@@ -5497,6 +5515,77 @@ mod tests {
             let reply = read_while_stopping(before, b"");
             api_refusal(str::from_utf8(&reply).unwrap(), 503, "shutting_down");
         }
+    }
+
+    #[test]
+    fn stopping_finishes_only_the_frame_that_has_begun() {
+        // The runner has already sent more: the end of the message and part of another.
+        const MORE: &[u8] = b"\x80\x02no\x81\x04mo";
+        for (begun, rest, end) in [
+            (&b"\x81\x04so"[..], &b"me"[..], GOING_AWAY),
+            (b"\x81", b"\x02hi", GOING_AWAY),
+            (b"\x01\x04so", b"me", GOING_AWAY),
+            // No frame follows the runner's own close.
+            (b"\x88\x02\x03", b"\xf4", b""),
+        ] {
+            let pair = || {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                (near, listener.accept().unwrap().0)
+            };
+            let ((mut client, socket), (server, mut runner)) = (pair(), pair());
+            let mut visitor = Stamped::new(socket.try_clone().unwrap(), None, Some(false));
+            let accepted = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+            visitor.write_all(&[accepted, begun].concat()).unwrap();
+            runner.write_all(rest).unwrap();
+            if !end.is_empty() {
+                runner.write_all(MORE).unwrap();
+            }
+            runner.shutdown(Shutdown::Write).unwrap();
+            let stopping = thread::spawn(move || {
+                forward(visitor, &socket, server, b"", b"", &AtomicBool::new(true))
+            });
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            drop(client);
+            stopping.join().unwrap().unwrap();
+            assert_eq!(reply, [accepted, begun, rest, end].concat());
+        }
+    }
+
+    #[test]
+    fn realtime_says_that_boubou_is_going_away_during_a_fast_reply() {
+        let (door, mut client, mut runner) = realtime_visit();
+        runner
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .unwrap();
+        // A sound event of a 24 kHz reply. The runner has more of them than Boubou passes on.
+        let size: u16 = 8397;
+        let mut frame = vec![0x81, 126];
+        frame.extend_from_slice(&size.to_be_bytes());
+        frame.resize(frame.len() + usize::from(size), b'a');
+        let sound = frame.clone();
+        let speaking = thread::spawn(move || while runner.write_all(&sound).is_ok() {});
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            reply.push(byte[0]);
+        }
+        client.read_exact(&mut vec![0; 20 * frame.len()]).unwrap();
+        let stopping = thread::spawn(move || {
+            let started = Instant::now();
+            drop(door);
+            started.elapsed()
+        });
+        reply.clear();
+        client.read_to_end(&mut reply).unwrap();
+        drop(client);
+        let sounds = reply.chunks_exact(frame.len());
+        assert!(sounds.remainder() == GOING_AWAY, "cut off inside a frame");
+        assert!(sounds.into_iter().all(|sound| sound == frame));
+        assert!(stopping.join().unwrap() < LEAVING);
+        speaking.join().unwrap();
     }
 
     #[test]
