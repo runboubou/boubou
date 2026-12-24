@@ -414,11 +414,12 @@ def keep_heard_wide_text():
     split = response._split_transcript
 
     # Upstream shares the time of a sentence between its characters and keeps whole words. Give each part of a number
-    # the length of what is said for it, with the comma.
+    # the length of what is said for it, with the commas and their pauses.
     record = response.ResponseHandler._record_audio_text
 
     def padded(number):
-        return re.sub(r"\S+", lambda part: part[0].ljust(len(digit_words(part[0]) + ","), "\0"), number)
+        parts = (part.ljust(len(with_pauses(digit_words(part) + ",")), "\0") for part in number.split(" "))
+        return (" " + "\0" * PAUSE_LENGTH).join(parts)
 
     def record_with_time(handler, conn_id, item_id, text):
         record(handler, conn_id, item_id, spell_digits(text, padded))
