@@ -1,3 +1,4 @@
+use super::device::{self, DefaultDevice};
 use super::queue::{AHEAD, CHUNK};
 use super::*;
 use crate::gaps::HEARD;
@@ -410,25 +411,16 @@ fn failures_are_reported_in_fixed_words() {
         ),
         (
             PlaybackError::OutputUnavailable,
-            "No Windows audio output is available. Check the output device and restart.",
+            "No Windows audio output is available.",
         ),
         (
             PlaybackError::OutputLost,
-            "The Windows audio output was lost. Check the output device and restart.",
+            "The Windows audio output was lost.",
         ),
     ];
     for (error, message) in messages {
         assert_eq!(playback(error).to_string(), message);
     }
-
-    let mut sink = FakeSink {
-        lost: true,
-        ..FakeSink::default()
-    };
-    let lost = Conversation::new(now)
-        .step(None, &mut sink, now)
-        .unwrap_err();
-    assert_eq!(lost.to_string(), messages[3].1);
 
     let private = json!({"type":"error","error":{"message":"private-fixture"}});
     let error = Conversation::new(now)
@@ -1232,14 +1224,14 @@ fn a_press_cuts_speech_the_speaker_still_holds() {
 fn the_speaker_of_the_app_reports_every_reply_that_played_however_it_ended() {
     let now = Instant::now();
     let mut talk = Conversation::new(now);
-    // The app keeps its speaker in an `Option`, which passes on each call by hand.
-    let mut sink = Some(FakeSink::default());
-    let step = |talk: &mut Conversation, sink: &mut Option<FakeSink>, event: Value| {
+    // The app's speaker can change, so it passes on each call by hand.
+    let mut sink = device::only(Some(FakeSink::default()));
+    let step = |talk: &mut Conversation, sink: &mut DefaultDevice<_, _>, event: Value| {
         talk.step(Some(&event), sink, now).unwrap();
     };
     // Plays what is queued, then stays dry.
-    let play = |sink: &mut Option<FakeSink>, dry_ms: usize| {
-        let sink = sink.as_mut().unwrap();
+    let play = |sink: &mut DefaultDevice<FakeSink, _>, dry_ms: usize| {
+        let sink = sink.device();
         sink.meter
             .played(std::mem::take(&mut sink.pending), dry_ms * 24);
     };
@@ -1258,8 +1250,8 @@ fn the_speaker_of_the_app_reports_every_reply_that_played_however_it_ended() {
         // The key stops the reply, and its end comes later.
         step(&mut talk, &mut sink, created("a"));
         step(&mut talk, &mut sink, audio("a", &[1; 4_800]));
-        sink.as_mut().unwrap().pending -= 2_400;
-        sink.as_mut().unwrap().meter.played(2_400, 0);
+        sink.device().pending -= 2_400;
+        sink.device().meter.played(2_400, 0);
         talk.press(&mut Script::default(), &mut sink).unwrap();
         talk.release();
         step(&mut talk, &mut sink, audio("a", &[1; 2_400]));
@@ -1444,7 +1436,7 @@ fn speech_that_the_runner_heard_itself_tells_it_what_was_heard() {
 fn without_an_output_device_no_position_is_sent() {
     let now = Instant::now();
     let mut talk = Conversation::new(now);
-    let mut sink = None::<FakeSink>;
+    let mut sink = device::only(None);
     let mut runner = Script::default();
     // The second piece waits for more speech, so it is still here.
     let events = [created("r1"), said("r1", "a", 4_800), said("r1", "a", 240)];

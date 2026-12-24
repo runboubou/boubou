@@ -128,9 +128,9 @@ same. Delete `checked` to force it.
 
 The command then starts the runner and waits up to five minutes for its
 models. Type a line and press Enter. The reply text
-appears as it is spoken, and lines typed during a reply wait their turn. If
-the audio output cannot open, the command says so and shows replies as text
-only.
+appears as it is spoken, and lines typed during a reply wait their turn.
+Replies [follow the default sound output](#when-the-sound-output-changes). If it
+cannot open, the command says so and shows replies as text only.
 
 To speak, hold Right Ctrl while the console window has focus and release it
 when done. Pressing it stops the current reply. Recording ends by itself
@@ -211,7 +211,8 @@ The desktop app can answer games with a runner that you installed by hand:
 
 This manually configured developer launch stays in the notification area and
 starts the runner, out of sight, when a game says hello. The game is told to
-wait while the runner loads, then links. Replies play on the default output.
+wait while the runner loads, then links. Replies play on the
+[default output](#when-the-sound-output-changes).
 The app watches the same folders as `boubou run`, with the
 [shared folder](../../../docs/link.md#the-shared-folder), and `--game-folder <FOLDER>`
 adds one here too. It answers one app at a time. Another one is told that BouBou
@@ -255,7 +256,7 @@ were saying, when any of these happens:
 - You switch to another window, lock the PC or pause the game.
 - You clear the switch for an app's voice in the menu.
 - You load another save, or the game has sent BouBou nothing for two seconds.
-- The runner, the sound output or the microphone stops.
+- The runner or the microphone stops.
 - Windows changes the default microphone.
 - Windows no longer lets BouBou read the key.
 - You quit BouBou.
@@ -323,6 +324,22 @@ does a wrong path or digest. The menu usually shows those as runner files that
 it could not verify. `boubou run` with the same arguments shows the details.
 Quit stops the runner, which can take a few seconds after the icon goes. Start
 with Windows starts the app without these arguments.
+
+### When the sound output changes
+
+Replies in the app and in `boubou run` play on the Windows default sound output.
+You can plug in or remove a headset, or choose another default, during a game or a
+conversation. The game stays linked, and typing, captions and voice go on.
+
+- A reply that was playing stops for good. Its text still arrives in full, and
+  BouBou tells the model how much of the reply was heard. A game that asks for
+  [delivery receipts](../../../docs/link.md#decision-turns) gets `interrupted`.
+- The next reply plays on the new default output.
+- Without any output, replies show as text only, and BouBou looks for one every two
+  seconds. A reply that began as text stays text. The next one plays.
+
+While there is no output, the app's menu says so for a connected game, and
+`boubou run` prints a line when the output goes and when there is one again.
 
 ### Let an app in the shared folder use voice
 

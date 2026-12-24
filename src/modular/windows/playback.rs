@@ -44,12 +44,8 @@ impl std::fmt::Display for PlaybackError {
         formatter.write_str(match self {
             Self::QueueFull => "The reply overflowed the 30-second playback queue.",
             Self::Storage => "Cannot reserve memory for reply playback.",
-            Self::OutputUnavailable => {
-                "No Windows audio output is available. Check the output device and restart."
-            }
-            Self::OutputLost => {
-                "The Windows audio output was lost. Check the output device and restart."
-            }
+            Self::OutputUnavailable => "No Windows audio output is available.",
+            Self::OutputLost => "The Windows audio output was lost.",
         })
     }
 }
@@ -230,9 +226,10 @@ impl Speaker {
         Ok(queue.samples.len() - queue.fading)
     }
 
-    /// The session checks this while it waits, since a lost stream stops calling back.
+    /// The session checks this while it waits, since a lost stream stops calling back. A stream
+    /// that plays on after the default output has changed counts as lost too.
     pub(in crate::windows) fn check(&self) -> Result<(), PlaybackError> {
-        if self.lost.load(Ordering::Acquire) {
+        if self.lost.load(Ordering::Acquire) || self.queue.is_poisoned() {
             return Err(PlaybackError::OutputLost);
         }
         Ok(())
