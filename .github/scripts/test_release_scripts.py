@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,7 +18,7 @@ GH = f"""#!{sys.executable}
 import hashlib, json, pathlib, sys
 state, calls = pathlib.Path("release.json"), pathlib.Path("calls")
 command, tag, *args = sys.argv[2:]
-files = [a for a in args if a.startswith("files/")]
+files = [a for a in args if a.startswith("release/")]
 assets = [{{"name": pathlib.Path(f).name, "digest": "sha256:" + hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest()}}
           for f in files]
 if command == "view":
@@ -75,19 +77,19 @@ class Publish(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
-        for folder in ("bin", "files", "packaging"):
+        for folder in ("bin", "release", "packaging"):
             (self.work / folder).mkdir()
         (self.work / "bin/gh").write_text(GH)
         (self.work / "bin/gh").chmod(0o755)
         (self.work / "packaging/release-notes.md").write_bytes((ROOT / "packaging/release-notes.md").read_bytes())
         for name in (MAC, LINUX):
-            (self.work / "files" / name).write_bytes(name.encode())
+            (self.work / "release" / name).write_bytes(name.encode())
 
     def publish(self, tag="v1.2.3-beta.4"):
         """Whether it succeeded, and what it changed."""
         (self.work / "calls").write_text("")
         result = subprocess.run(
-            ["bash", ROOT / ".github/scripts/publish_release.sh", f"files/{MAC}", f"files/{LINUX}"], cwd=self.work,
+            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{MAC}", f"release/{LINUX}"], cwd=self.work,
             env={"PATH": f"{self.work}/bin:{os.environ['PATH']}", "GITHUB_REF_NAME": tag, "GITHUB_REPOSITORY": "o/r"},
             capture_output=True)
         return result.returncode == 0, [line.split()[0] for line in (self.work / "calls").read_text().splitlines()]
@@ -131,6 +133,41 @@ class Publish(unittest.TestCase):
                 before = self.release()
                 self.assertEqual(self.publish(), (False, []))
                 self.assertEqual(self.release(), before)
+
+
+class ReleaseJob(unittest.TestCase):
+    def test_its_steps_attach_exactly_the_archives_in_a_checkout(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+
+        def commands(step):
+            return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)\n {{6}}\S", workflow, re.S)[1])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            checkout = temporary / "checkout"
+            subprocess.run(["git", "checkout-index", "--all", f"--prefix={checkout}/"], cwd=ROOT, check=True)
+            (checkout / "release").mkdir()
+            # A download adds its files to whatever the folder already holds.
+            archives = checkout / re.search(r"name: boubou-native-cli\n +path: (\S+)", workflow)[1]
+            archives.mkdir(exist_ok=True)
+            for name in (MAC, LINUX):
+                (archives / name).write_bytes(name.encode())
+                (archives / f"{name}.sha256").write_text(f"{digest(name.encode())}  {name}\n")
+            (temporary / "gh").write_text(GH)
+            (temporary / "gh").chmod(0o755)
+            (temporary / "runner").write_bytes(b"runner")
+            env = {"PATH": f"{temporary}:{os.environ['PATH']}", "GITHUB_REF_NAME": "v1.2.3-beta.4",
+                   "GITHUB_REPOSITORY": "o/r", "VERSION": "1.2.3-beta.4", "MAC_ARCHIVE": digest(MAC.encode()),
+                   "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": "",
+                   "RUNNER_URL": (temporary / "runner").as_uri(), "RUNNER_SHA": digest(b"runner")}
+            for step in ("Check the command-line archives", "Publish the checked release assets"):
+                result = subprocess.run(["bash", "-e", "-c", commands(step)], cwd=checkout, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            release = json.loads((checkout / "release.json").read_text())
+        self.assertFalse(release["isDraft"])
+        self.assertEqual(sorted(asset["name"] for asset in release["assets"]),
+                         sorted([MAC, f"{MAC}.sha256", LINUX, f"{LINUX}.sha256"]))
 
 
 if __name__ == "__main__":

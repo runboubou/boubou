@@ -445,7 +445,7 @@ jobs:
         with:
           name: boubou-native-cli
           path: ${{ runner.temp }}/native
-      # A release checks the same files in the same way before it attaches them.
+      # A release runs the same script on the same files before it attaches them.
       - name: Check the archives' names and digests
         env:
           VERSION: ${{ needs.candidate.outputs.version }}
