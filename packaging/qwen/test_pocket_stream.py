@@ -12,6 +12,8 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import patch
 
+# Python does not add this folder with -I, as in CI.
+sys.path.insert(0, str(Path(__file__).parent))
 import pocket_speech
 
 voice = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("voice.py"))))
