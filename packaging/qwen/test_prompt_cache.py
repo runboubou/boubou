@@ -122,6 +122,7 @@ class Session(PublicSession):
 
     def held(self):
         """The bytes of the kept cache."""
+        mx.synchronize()  # A Mac can still hold what the last comparison used.
         return mx.get_active_memory() - self.empty
 
     def compact(self, snapshot):
