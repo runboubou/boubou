@@ -54,7 +54,10 @@ IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
 QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", "Quit BouBou"]
 PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
-CONNECTED = ["BouBou\tConnected", *QUIET[1:]]
+# A hosted runner has no sound output, and the menu then says so for a connected game.
+SILENT = [] if ctypes.WinDLL("winmm").waveOutGetNumDevs() else [
+    "BouBou cannot open a sound output.", "Check your speakers or headset. Typing goes on."]
+CONNECTED = ["BouBou\tConnected", *SILENT, *QUIET[1:]]
 PAUSED = ["BouBou\tPaused", "Your progress is saved.", "Resume", *QUIET[1:]]
 TESTING = ["BouBou\tTesting", "Pause", *QUIET[1:]]
 READY = ["BouBou\tReady", *QUIET[1:]]
@@ -71,7 +74,7 @@ NO_CARD = ["BouBou found no NVIDIA graphics card.",
 OLD_DRIVER = ["The NVIDIA driver is too old.", "Install version 616.92 or later, then try again.",
               "Try again"]
 DAMAGED = ["BouBou's files need repair.", "Repair downloads only what is damaged.", "Repair"]
-CHAT_ONLY = ["BouBou\tConnected", "Chat only. BouBou could not get its action files.",
+CHAT_ONLY = ["BouBou\tConnected", *SILENT, "Chat only. BouBou could not get its action files.",
              "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
           "Try again"]
@@ -900,7 +903,7 @@ def check_setup(exe, data, env, pair):
             (folder / "stopped").touch()
             (folder / "loaded").touch()
             # The runner starts twice, for the test and for the game.
-            says(exe, env, owner, ["BouBou\tConnected", app, *QUIET[1:]], 60)
+            says(exe, env, owner, [CONNECTED[0], app, *CONNECTED[1:]], 60)
             welcome = game.welcome()
             if welcome.get("b") != game.boot or welcome.get("voice") is not False:
                 raise AssertionError(f"The game must link without a new hello or voice, not {welcome}")
