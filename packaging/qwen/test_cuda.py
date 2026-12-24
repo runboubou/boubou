@@ -2462,6 +2462,60 @@ class Context(Fixture):
         self.automatic("Hello")
         self.finished("incomplete", 20)
 
+    def test_a_cut_reply_that_resumes_after_noise_is_still_incomplete(self):
+        from speech_to_speech.pipeline.events import PipelineEvent, SpeechStartedEvent, SpeechStoppedEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
+
+        self.connect("limited")
+        self.accept("session.update", "session.updated", session={"type": "realtime", "audio": {"input": {
+            "turn_detection": {"type": "server_vad", "min_interruption_words": 2}}}})
+        for limit, status in ((20, "incomplete"), (301, "completed")):
+            with self.subTest(limit=limit):
+                self.accept("response.create", "response.created", response={
+                    "input": [self.user("Hello")], "output_modalities": ["audio"], "max_output_tokens": limit})
+                for output in self.model.process(self.prompts.get_nowait()):
+                    for event in self.processor.process(output):
+                        if isinstance(event, PipelineEvent):
+                            self.service.dispatch_pipeline_event(self.session, event)
+                        elif isinstance(event, EndOfResponse):
+                            terminal = event
+                        else:
+                            self.service.encode_audio_chunk(self.session, bytes(3200), event.response_key)
+                # The model is done, but its last sound is not.
+                started = self.service.dispatch_pipeline_event(
+                    self.session, SpeechStartedEvent(turn_id="noise", interrupt_response=True))
+                self.assertEqual([event.response.status for event in started if event.type == "response.done"],
+                                 ["cancelled"])
+                self.assertFalse(self.service.response.note_interrupting_event(
+                    self.session, SpeechStoppedEvent(turn_id="noise", discarded=True)))
+                self.assertIsNotNone(self.service.response.resume_suspended(self.session))
+                list(self.speaker.process(terminal))
+                *_, done = self.service.finish_response(self.session, response_key=terminal.response_key)
+                self.assertEqual(done.response.status, status)
+                if status == "incomplete":
+                    self.assertEqual(done.response.status_details.reason, "max_output_tokens")
+
+    def test_a_reply_waits_for_open_calls_only_right_after_another_result(self):
+        from openai.types.realtime import RealtimeConversationItemFunctionCall
+
+        self.connect("remembered")
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Look both up."))
+        for call in ("one", "two"):  # As a reply that makes both calls leaves them.
+            self.state.runtime_config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+                type="function_call", call_id=call, name="lookup", arguments="{}"))
+        self.accept("response.create", "response.created", response={"conversation": "auto"})
+        self.unit.cancel_scope.cancel()
+        self.service.finish_response(self.session, status="cancelled")
+        self.prompts.get_nowait()
+        self.accept("conversation.item.create", "conversation.item.created", item={
+            "type": "function_call_output", "call_id": "one", "output": "Done."})
+        (refused,) = self.send("response.create")
+        self.assertEqual(refused.error.type, "function_call_output_pending")
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("And now?"))
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        self.events()
+        self.assertIn("Still running: lookup({})", json.dumps(self.posts("/v1/responses")[-1]))
+
     def test_a_reply_cut_inside_a_tag_is_incomplete(self):
         for link in (False, True):
             self.connect("partial", link=link)

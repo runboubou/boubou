@@ -472,7 +472,7 @@ Stop playback. Send `response.cancel` once for an active reply and wait for its 
 
 - A cancel can take effect late, after the runner has checked the events you sent before it. On packaged Linux each check can take up to 5 seconds. The reply can still finish as `completed` in that time.
 - Once you cancel, ignore that request's audio and calls, whatever its final status.
-- If it finished with a function call, return a `function_call_output` for each `call_id`. Until then the next `response.create` fails with `function_call_output_pending`.
+- If it finished with a function call, return a `function_call_output` for each `call_id`. On Windows, `response.create` fails with `function_call_output_pending` until you do. On macOS and Linux it fails only while the conversation ends with a result and another call since the user's last message has none. Otherwise the reply starts, and the model is told which calls still run.
 - With the decision model on, a cancel can arrive before `response.created`. No event follows for that request, and you can send the next one.
 
 On modular profiles, you can send the next `response.create` as soon as the cancelled reply ends. Generation waits for the previous model and speech workers to finish, even for text-only requests outside the conversation. You can cancel a waiting reply the same way.
