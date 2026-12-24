@@ -837,8 +837,9 @@ def _app_data(items):
 
 
 def _prompt(model, chat, choice):
-    """The input of chat's next request. The model's template refuses it without a user message, as when
-    the assistant speaks first. Add a blank one to this prompt only. Never alter live history."""
+    """The input of chat's next request, with a blank user message at the end if it has none or ends with a
+    reply. The model's template refuses the first. After a reply, llama-server would continue that reply, and
+    the model can answer as the user or call a function unasked. Never alter live history."""
     items = model._serialize(chat)
     for i, item in enumerate(items):
         if i and item.get("role") == "system":
@@ -849,7 +850,7 @@ def _prompt(model, chat, choice):
                 {"type": "input_text", "text": f"[System message]\n{text}\n[/System message]"}]}
     if choice == "none":
         items = _app_data(items)
-    if not any(item.get("role") == "user" for item in items):
+    if not any(item.get("role") == "user" for item in items) or items[-1].get("role") == "assistant":
         items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]})
     return items
 
@@ -1210,7 +1211,7 @@ def _check_mlx_blocks(text, calls, lm):
 def mlx_messages(serialize):
     """The messages of an MLX prompt, with the blank user message of _prompt()."""
     messages = serialize()
-    if not any(message["role"] == "user" for message in messages):
+    if not any(message["role"] == "user" for message in messages) or messages[-1]["role"] == "assistant":
         messages.append({"role": "user", "content": ""})
     return messages
 
