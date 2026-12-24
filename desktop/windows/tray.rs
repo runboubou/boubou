@@ -79,11 +79,14 @@ pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// How far the setup of the runner is, in an app that downloads it.
 static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+/// Whether that runner was complete at the last check.
+static COMPLETE: AtomicBool = AtomicBool::new(false);
 /// Whether the person paused that setup.
 pub(super) static PAUSED: AtomicBool = AtomicBool::new(false);
 pub(super) const CONTROLS: Controls = Controls {
     paused: &PAUSED,
     menu: &SETUP,
+    complete: &COMPLETE,
     trouble: &TROUBLE,
 };
 /// Whether the person allows action assistance. Off until the stored choice is read.
