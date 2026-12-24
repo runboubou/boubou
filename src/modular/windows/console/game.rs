@@ -140,10 +140,9 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
 
 /// One pass while the runner loads. A game that says hello is told to wait.
 pub(in crate::windows) fn wait(game: &mut Game, out: &mut impl Write) -> Result<()> {
-    let mut loading = Loading::default();
-    game.tick_with(&mut loading, false)?;
+    let notes = game.wait()?;
     let mut console = Console { out, open: false };
-    for note in loading.0 {
+    for note in notes {
         console.line(&format!("Game link: {note}"))?;
     }
     Ok(())
@@ -163,51 +162,6 @@ pub(in crate::windows) fn hand_over(
         .context("The T1 runner was started without a game link.")?;
     game.activate(Ready::t1(voice));
     Ok(())
-}
-
-/// There is no conversation to hand over yet. Keeps the notes to print.
-#[derive(Default)]
-struct Loading(Vec<String>);
-
-impl Host for Loading {
-    fn talking(&self) -> bool {
-        false
-    }
-
-    fn restart(&mut self, _linked: bool) -> Result<()> {
-        Ok(())
-    }
-
-    fn send_event(&mut self, _event: Value) -> Result<()> {
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<Option<Value>> {
-        Ok(None)
-    }
-
-    fn playing(&self) -> bool {
-        false
-    }
-
-    fn play(&mut self, _pcm: Vec<i16>, _item: Option<&str>) {}
-
-    fn finish(&mut self) {}
-
-    fn playback_outcome(&mut self) -> DeliveryStatus {
-        DeliveryStatus::Failed
-    }
-
-    fn silence(&mut self) -> Result<Vec<Value>> {
-        Ok(Vec::new())
-    }
-
-    fn show(&mut self, shown: Shown) {
-        // A game that waits has no turns.
-        if let Shown::Note(text) = shown {
-            self.0.push(text);
-        }
-    }
 }
 
 struct Desk<'a, S> {

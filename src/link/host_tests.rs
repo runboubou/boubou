@@ -1,5 +1,7 @@
 //! One mailbox conversation on a scripted host, on every platform.
 mod shared_folder;
+#[cfg(unix)]
+mod startup;
 
 use super::*;
 use crate::trace::Refusal;

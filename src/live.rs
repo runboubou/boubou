@@ -333,8 +333,9 @@ impl Speaker {
     }
 }
 
-/// The conversation at the microphone. With `game`, a game that links through its mailbox takes
-/// the runner while it is linked; push to talk is then how the player speaks to it.
+/// The conversation at the microphone. With a `game`, one that links through its mailbox takes
+/// the runner while it is linked; push to talk is then how the player speaks to it. `game` is
+/// called once the audio devices are open.
 pub(super) fn microphone(
     cache: &Path,
     model: Model<'_>,
@@ -342,7 +343,7 @@ pub(super) fn microphone(
     manual: bool,
     route: &Route,
     language: &str,
-    mut game: Option<&mut Game>,
+    game: impl FnOnce() -> Result<Option<Game>>,
 ) -> Result<()> {
     let (mut audio, captured) = {
         let _progress = progress::opening_audio();
@@ -351,17 +352,18 @@ pub(super) fn microphone(
     if !progress::finish(&progress::ready(language)) {
         eprintln!("Ready. Speak {language}.");
     }
+    let mut game = game()?;
     let result = converse(
         model,
         &mut audio,
         &captured,
         stopped,
         manual,
-        game.as_deref_mut(),
+        game.as_mut(),
         None,
     );
     if result.is_err()
-        && let Some(game) = game
+        && let Some(game) = &mut game
     {
         game.runner_failed(Instant::now());
     }

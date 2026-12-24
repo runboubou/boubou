@@ -1,12 +1,12 @@
 //! Apps that make their own folder in `~/.boubou/apps`, under a home folder of the test's own.
 use super::{desktop::DesktopGroup, *};
 
-const READER: &str = "com.example.reader";
+pub(super) const READER: &str = "com.example.reader";
 
-struct Home(Mailbox);
+pub(super) struct Home(Mailbox);
 
 impl Home {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Mailbox::new())
     }
 
@@ -14,13 +14,13 @@ impl Home {
         self.0.0.join(".boubou/apps")
     }
 
-    fn add(&self, name: &str) -> Mailbox {
+    pub(super) fn add(&self, name: &str) -> Mailbox {
         let folder = self.apps().join(name);
         fs::create_dir_all(&folder).unwrap();
         Mailbox(folder)
     }
 
-    fn watch(&self, given: &[&Path]) -> Mailboxes {
+    pub(super) fn watch(&self, given: &[&Path]) -> Mailboxes {
         let given = given.iter().map(|folder| folder.to_path_buf()).collect();
         let home = Some(self.0.0.clone());
         Mailboxes::shared(
@@ -34,13 +34,13 @@ impl Home {
     }
 }
 
-fn hello_as(game: &str, epoch: &str) -> Value {
+pub(super) fn hello_as(game: &str, epoch: &str) -> Value {
     let mut greeting = hello(epoch);
     greeting["game"] = json!(game);
     greeting
 }
 
-fn welcomed(epoch: &str) -> impl Fn(&Value) -> bool {
+pub(super) fn welcomed(epoch: &str) -> impl Fn(&Value) -> bool {
     move |m| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
 }
 

@@ -6,7 +6,13 @@ use crate::{
     modular::{Server, Session},
     talk::Panel,
 };
-use std::sync::{atomic::AtomicBool, mpsc::Receiver};
+use std::{
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
+    thread::{self, JoinHandle},
+};
 
 struct Terminal<'a> {
     talk: Option<(&'a mut Server, &'a mut Session, &'a Receiver<CaptureFrame>)>,
@@ -76,6 +82,63 @@ impl Host for Terminal<'_> {
             Shown::Input(text) => self.panel.heard(&text),
             Shown::Reply(who, text) => self.panel.reply(&who, &text),
             Shown::ReplyDone => self.panel.reply_close(),
+        }
+    }
+}
+
+/// Answers games on a thread of its own while the model is prepared and loaded. Dropping it ends
+/// the answers, so a failed or cancelled start leaves nothing behind.
+pub(crate) struct Answering {
+    /// The link key that the runner has to start with.
+    pub runner_key: String,
+    /// Dropping the sender stops the thread, which returns the game. That then gets what is ready.
+    thread: Option<(Sender<()>, JoinHandle<Result<Game>>, Ready)>,
+}
+
+impl Answering {
+    /// `ready` is what the games get once the runner has loaded.
+    pub fn start(mailboxes: impl Into<Mailboxes>, ready: Ready) -> Result<Self> {
+        let mut game = Game::new(mailboxes, Ready::waiting())?;
+        let runner_key = game.runner_key.clone();
+        let (sender, stop) = channel();
+        let thread = thread::Builder::new()
+            .name("loading-link".into())
+            .spawn(move || {
+                let mut notes = Vec::new();
+                loop {
+                    notes.extend(game.wait()?);
+                    let next = stop.recv_timeout(Duration::from_millis(100));
+                    if next != Err(RecvTimeoutError::Timeout) {
+                        // The startup checklist had the terminal until now.
+                        let shown = notes.into_iter().map(Shown::Note);
+                        game.link.out.shown.extend(shown);
+                        return Ok(game);
+                    }
+                }
+            })?;
+        Ok(Self {
+            runner_key,
+            thread: Some((sender, thread, ready)),
+        })
+    }
+
+    /// The runner has loaded. The next tick links a game that has been waiting, on its own epoch.
+    pub fn finish(mut self) -> Result<Game> {
+        let (stop, thread, ready) = self.thread.take().context("The game link has stopped")?;
+        drop(stop);
+        let mut game = thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        game.activate(ready);
+        Ok(game)
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if let Some((stop, thread, _)) = self.thread.take() {
+            drop(stop);
+            let _ = thread.join();
         }
     }
 }

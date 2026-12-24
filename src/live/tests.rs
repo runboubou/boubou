@@ -606,6 +606,23 @@ fn queued_echo_keeps_playing_and_a_short_interruption_gets_through() {
 }
 
 #[test]
+fn a_game_is_taken_over_only_once_the_audio_devices_are_open() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    // The devices do not open, because the start was cancelled.
+    let end = microphone(
+        Path::new(""),
+        Model::liquid(&mut Chat(log)),
+        &AtomicBool::new(true),
+        false,
+        &Route::default(),
+        "English",
+        || panic!("The game was taken over too early"),
+    )
+    .unwrap_err();
+    assert!(end.is::<crate::Cancelled>(), "{end:#}");
+}
+
+#[test]
 fn scripted_push_to_talk_sends_only_the_held_audio_and_plays_the_reply_without_a_terminal() {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
     let mut chat = Chat(log.clone());
