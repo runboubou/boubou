@@ -1,5 +1,6 @@
 //! What the desktop app's menu says about the game link while it has a runner.
 
+use super::super::turn::Sink;
 use super::key::front::name;
 use crate::shared::link::app::App;
 use std::sync::{Mutex, PoisonError};
@@ -50,20 +51,24 @@ pub(in crate::windows) struct Showing(&'static Mutex<Option<State>>);
 impl Showing {
     pub(in crate::windows) fn new(menu: &'static Mutex<Option<State>>) -> Self {
         let showing = Self(menu);
-        showing.tell(None, None, true);
+        showing.set(State::Preparing);
         showing
     }
 
-    /// The connected app, if one is connected, the switch for its voice, and whether replies can
-    /// sound.
-    pub(super) fn tell(&self, app: Option<App>, switch: Option<Switch>, sound: bool) {
+    /// The connected app, if one is connected, the switch for its voice, and where its replies
+    /// play.
+    pub(super) fn tell(&self, app: Option<App>, switch: Option<Switch>, sink: &impl Sink) {
         let state = app.map_or(State::Preparing, |app| {
             let name = match app {
                 App::Shared(id) => Some(shorten(id)),
                 App::Named(game) => name(game).map(Into::into),
             };
-            State::Connected(name, switch, sound)
+            State::Connected(name, switch, !sink.silent())
         });
+        self.set(state);
+    }
+
+    fn set(&self, state: State) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
 }
@@ -85,6 +90,7 @@ fn shorten(app_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::turn::{FakeSink, device::only};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     type Menu = &'static Mutex<Option<State>>;
@@ -113,12 +119,24 @@ mod tests {
             (App::Shared(&full), Some(&*full)),
             (App::Shared(&long), Some(&*short)),
         ] {
-            showing.tell(Some(app), None, true);
+            showing.tell(Some(app), None, &FakeSink::default());
             let connected = State::Connected(name.map(Into::into), None, true);
             assert_eq!(says(menu), Some(connected), "{app:?}");
             // Another save has to connect first.
-            showing.tell(None, None, true);
+            showing.tell(None, None, &FakeSink::default());
             assert_eq!(says(menu), Some(State::Preparing));
+        }
+    }
+
+    #[test]
+    fn the_menu_says_whether_replies_of_the_connected_app_can_sound() {
+        let menu: Menu = Box::leak(Box::default());
+        let showing = Showing::new(menu);
+        for device in [true, false] {
+            let sink = only(device.then(FakeSink::default));
+            showing.tell(Some(App::Named("projectzomboid")), None, &sink);
+            let name = Some("Project Zomboid".into());
+            assert_eq!(says(menu), Some(State::Connected(name, None, device)));
         }
     }
 
@@ -146,13 +164,13 @@ mod tests {
         let menu: Menu = Box::leak(Box::default());
         for game in [None, Some(App::Shared("com.example.reader"))] {
             let showing = Showing::new(menu);
-            showing.tell(game, None, true);
+            showing.tell(game, None, &FakeSink::default());
             drop(showing);
             assert_eq!(says(menu), None, "{game:?}");
 
             let panicked = catch_unwind(AssertUnwindSafe(|| {
                 let showing = Showing::new(menu);
-                showing.tell(game, None, true);
+                showing.tell(game, None, &FakeSink::default());
                 panic!("expected by this test");
             }));
             assert!(panicked.is_err());

@@ -208,6 +208,37 @@ fn without_any_device_text_goes_on_and_a_look_starts_only_from_time_to_time() {
 }
 
 #[test]
+fn it_is_silent_from_a_failed_look_until_one_finds_a_device() {
+    let mut rig = rig().on();
+    rig.lose();
+    assert!(rig.sink.opening() && !rig.sink.silent(), "a new one?");
+    for _ in 0..2 {
+        rig.find(Err(PlaybackError::OutputUnavailable));
+        assert!(rig.sink.silent());
+        rig.now += LOOK;
+        rig.pass();
+        assert!(rig.sink.opening() && rig.sink.silent(), "it looks again");
+    }
+    rig.find(Ok(FakeSink::default()));
+    assert!(!rig.sink.silent());
+    // Too early for another look.
+    rig.lose();
+    assert!(!rig.sink.opening() && rig.sink.silent());
+    rig.now += LOOK;
+    rig.pass();
+    rig.find(Ok(FakeSink::default()));
+    rig.now += LOOK;
+    rig.lose();
+    assert!(!rig.sink.silent());
+    // Windows takes too long to answer this look.
+    rig.now += LOOK;
+    rig.pass();
+    assert!(rig.sink.silent());
+    rig.sink.close();
+    assert!(!rig.sink.silent(), "nobody knows while it is closed");
+}
+
+#[test]
 fn a_reply_that_began_without_a_device_never_starts_in_the_middle() {
     let mut rig = rig();
     rig.pass();

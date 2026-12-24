@@ -21,6 +21,7 @@ pub(in crate::windows) struct DefaultDevice<S, O> {
     looked: Option<Instant>,
     /// That look takes so long that replies no longer wait for it.
     late: bool,
+    silent: bool,
 }
 
 impl<S, O> DefaultDevice<S, O>
@@ -36,6 +37,7 @@ where
             opening: None,
             looked: None,
             late: false,
+            silent: false,
         }
     }
 
@@ -51,6 +53,7 @@ pub(in crate::windows) fn only(
     device: Option<super::FakeSink>,
 ) -> DefaultDevice<super::FakeSink, fn() -> Result<super::FakeSink, PlaybackError>> {
     DefaultDevice {
+        silent: device.is_none(),
         device,
         looked: Some(Instant::now() + Duration::from_secs(3_600)),
         ..DefaultDevice::new(|| Err(PlaybackError::OutputUnavailable))
@@ -64,6 +67,7 @@ where
 {
     fn close(&mut self) {
         (self.device, self.lost, self.opening) = (None, None, None);
+        self.silent = false;
     }
 
     fn reopen(&mut self, now: Instant) -> Result<(), PlaybackError> {
@@ -73,6 +77,7 @@ where
             Err(PlaybackError::OutputUnavailable) => None,
             device => Some(device?),
         };
+        self.silent = self.device.is_none();
         Ok(())
     }
 
@@ -87,7 +92,8 @@ where
         if let Some(opening) = self.opening.take_if(|opening| opening.is_finished()) {
             // Whatever failed may work the next time.
             self.device = opening.join().ok().and_then(Result::ok);
-            return self.device.is_some();
+            self.silent = self.device.is_none();
+            return !self.silent;
         }
         let due = (self.looked).is_none_or(|at| now.saturating_duration_since(at) >= LOOK);
         self.late = due && self.opening.is_some();
@@ -103,6 +109,7 @@ where
                 })
                 .ok();
         }
+        self.silent |= !self.opening();
         false
     }
 
@@ -112,6 +119,10 @@ where
 
     fn available(&self) -> bool {
         self.device.is_some()
+    }
+
+    fn silent(&self) -> bool {
+        self.silent
     }
 
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {

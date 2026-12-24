@@ -55,6 +55,11 @@ pub(in crate::windows) trait Sink {
     fn available(&self) -> bool {
         true
     }
+    /// Replies cannot sound, as far as anyone knows. A look for a device that has just begun
+    /// changes nothing about it.
+    fn silent(&self) -> bool {
+        false
+    }
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError>;
     /// The reply that was queued last has no more audio. Changes nothing that plays.
     fn finish(&mut self) -> Result<(), PlaybackError>;

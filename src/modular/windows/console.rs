@@ -141,7 +141,7 @@ fn take_turns<R: Holds, S: Sink>(
     let mut queue = Queue::default();
     let mut stuck = None;
     let mut closed = false;
-    let mut sound = sink.available();
+    let mut sound = !sink.silent();
     loop {
         // First, so nothing below uses a session that has just been replaced.
         match guest.tick(runner, sink, &mut queue, voice, &mut console)? {
@@ -228,7 +228,7 @@ fn take_turns<R: Holds, S: Sink>(
 /// What to tell the person once the sound output has gone or come back. A change from one device
 /// to another needs no words.
 fn sound_line(sound: &mut bool, sink: &impl Sink) -> Option<&'static str> {
-    if sink.opening() || sink.available() == *sound {
+    if sink.silent() != *sound {
         return None;
     }
     *sound = !*sound;
