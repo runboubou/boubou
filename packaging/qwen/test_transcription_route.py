@@ -464,8 +464,29 @@ class FullServiceTranscription(unittest.TestCase):
         sdk = import_module("speech_to_speech.STT.parakeet_tdt_handler")
 
         class Model:
+            sp = types.SimpleNamespace(IdToPiece=lambda piece: piece,
+                                       DecodeIds=lambda pieces: "".join(pieces).replace("\u2581", " "))
+
             def __init__(self):
                 self.calls, self.outcomes = [], []
+
+            def tokens(self, audio):
+                """An outcome is a text, or words with the seconds where each starts and ends."""
+                heard = self.transcribe(audio)
+                if isinstance(heard, str):
+                    heard = [(word, 0, 0) for word in heard.split()]
+                return [("\u2581" + word, round(start / 0.08), round(end / 0.08)) for word, start, end in heard]
+
+            def transcribe_audio(self, audio, return_timestamps):
+                tokens = self.tokens(audio)
+                # As on CUDA. On a CPU there are two values.
+                return [piece for piece, _, _ in tokens], [(start, end) for _, start, end in tokens], 0
+
+            def chunk(self, audio, verbose):
+                tokens = [types.SimpleNamespace(text=piece.replace("\u2581", " "), start=start * 0.08, end=end * 0.08)
+                          for piece, start, end in self.tokens(audio)]
+                return types.SimpleNamespace(text="".join(token.text for token in tokens),
+                                             sentences=[types.SimpleNamespace(tokens=tokens)] if tokens else [])
 
             def transcribe(self, audio):
                 self.calls.append(audio.copy())
@@ -489,7 +510,20 @@ class FullServiceTranscription(unittest.TestCase):
                 setup_kwargs={"device": "cpu", "enable_live_transcription": True})
         model.calls.clear()
         ears._detect_language_from_text = Mock(return_value="en")
-        yield ears, model
+        # SciPy looks for the class.
+        torch = types.SimpleNamespace(from_numpy=lambda samples: samples, Tensor=type("Tensor", (), {}))
+        with patch.dict(sys.modules, {"torch": torch}):
+            yield ears, model
+
+    @staticmethod
+    @contextmanager
+    def mlx(ears):
+        mlx = types.ModuleType("mlx")
+        mlx.core = Mock(array=lambda samples, dtype: samples)
+        ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
+        ears.model.decode_chunk = ears.model.chunk
+        with patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
+            yield mlx
 
     @staticmethod
     def post(client, samples, fmt="json", rate=16000):
@@ -582,11 +616,7 @@ class FullServiceTranscription(unittest.TestCase):
         import numpy as np
 
         samples = np.full(50 * 16000, 0.125, np.float32)
-        mlx = types.ModuleType("mlx")
-        mlx.core = Mock()
-        with self.parakeet() as (ears, model), patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
-            ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
-            ears._process_mlx = model.transcribe
+        with self.parakeet() as (ears, model), self.mlx(ears) as mlx:
             ears.streaming_handler.fixed_sentences = ["live words"]
             with self.service(recognizer=ears, platform="darwin") as (client, _):
                 response = self.post(client, samples)
@@ -594,6 +624,16 @@ class FullServiceTranscription(unittest.TestCase):
             np.testing.assert_array_equal(np.concatenate(model.calls), samples)
             self.assertEqual(mlx.core.clear_cache.call_count, 2)
             self.assertEqual(ears.streaming_handler.fixed_sentences, ["live words"])
+
+    def test_parakeet_words_have_the_times_of_their_letters(self):
+        import numpy as np
+
+        # The full stop comes a second late.
+        tokens = [("\u2581Lu", 1, 2), ("cy", 3, 3), (".", 15, 16), ("\u2581reads", 20, 22)]
+        with self.parakeet() as (_, model):
+            model.tokens = lambda audio: tokens
+            expected = "Lucy. reads", [["Lucy.", 1280, 3840], ["reads", 25600, 28160]]
+            self.assertEqual(voice.read_parakeet(model, np.zeros(16000, np.float32)), expected)
 
     def test_parakeet_language_and_empty_results(self):
         import numpy as np

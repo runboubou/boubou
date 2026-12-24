@@ -3805,6 +3805,36 @@ def split_at_pauses(samples, longest=30 * 16000, search=5 * 16000, pause=4800):
     yield samples
 
 
+def read_parakeet(model, samples):
+    """Return Parakeet's text for the samples and its words, each with the samples where it starts and ends."""
+    if hasattr(model, "decode_chunk"):
+        import mlx.core as mx
+
+        result = model.decode_chunk(mx.array(samples, dtype=mx.float32), verbose=False)
+        text = result.text.strip()
+        tokens = [(token.text, round(token.start * 16000), round(token.end * 16000))
+                  for sentence in result.sentences for token in sentence.tokens]
+    else:
+        import torch
+
+        # Its transcribe() fails on a CPU when asked for times. On CUDA this returns a third value.
+        ids, frames = model.transcribe_audio(torch.from_numpy(samples.astype("float32")), return_timestamps=True)[:2]
+        text = model.sp.DecodeIds(ids).strip()
+        # One step of the decoder is 80 ms.
+        tokens = [(model.sp.IdToPiece(token).replace("\u2581", " "), start * 1280, end * 1280)
+                  for token, (start, end) in zip(ids, frames)]
+    words = []
+    for piece, start, end in tokens:
+        if piece.startswith(" ") or not words:
+            words.append([piece.strip(), start, end])
+        else:
+            words[-1][0] += piece
+            # A full stop can come later, in the pause.
+            if re.search(r"\w", piece):
+                words[-1][2] = end
+    return text, [word for word in words if word[0]]
+
+
 def read_aloud(*, whisper_model=None):
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -3898,6 +3928,7 @@ def read_aloud(*, whisper_model=None):
             reader = copy(ears)
             reader.enable_live_transcription = False
             reader.streaming_handler = None
+            reader._process_mlx = reader._process_nano_parakeet = lambda samples: read_parakeet(reader.model, samples)[0]
         if isinstance(ears, MLXAudioWhisperSTTHandler):
             def detected(result, forced, **options):
                 # Replaces the handler's own choice, which turns a missing detection or a language

@@ -522,7 +522,7 @@ def serve_transcription(cache, relative):
                 for part in voice.split_at_pauses(samples):
                     if left.is_set():
                         raise voice.Abandoned
-                    texts.append(model.transcribe(part).strip())
+                    texts.append(voice.read_parakeet(model, part)[0])
                 return " ".join(filter(None, texts)), None
 
             with voice.exit_on_term():
