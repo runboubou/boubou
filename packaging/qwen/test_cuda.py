@@ -731,6 +731,7 @@ class QwenNumbers(unittest.TestCase):
         from queue import Queue
         from speech_to_speech.api.openai_realtime import server
         from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.console import console
         from speech_to_speech.pipeline.messages import TTSInput
         from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
         from speech_to_speech.TTS import qwen3_tts_handler
@@ -760,7 +761,7 @@ class QwenNumbers(unittest.TestCase):
                       SimpleNamespace(queue_in=model.queue_out, queue_out=read), voice],
             text_prompt_queue=prompts, output_queue=voice.queue_out, session=None, cancel_scope=CancelScope())
         with patch.object(server, "create_app", server.create_app), \
-                patch.object(qwen3_tts_handler.console, "print") as shown:
+                patch.object(console, "print") as shown:
             cuda.voice.order_replies(unit, Queue())
             cuda.voice.read_aloud()
             client = TestClient(server.create_app(pool=[unit], stop_event=stop))
