@@ -1212,6 +1212,23 @@ class Handler(BaseHTTPRequestHandler):
                         event["response"].update(status="incomplete",
                                                  incomplete_details={"reason": "max_output_tokens"})
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+            elif record.name == "examples":
+                # What docs/realtime-examples.json lets the model write.
+                script = json.loads(record.with_suffix(".json").read_text())
+                if call := script.get("call"):
+                    item = {"type": "function_call", "id": "f", "call_id": "call_1", "status": "completed",
+                            "name": call["name"], "arguments": json.dumps(call["arguments"])}
+                else:
+                    item = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": script["text"], "annotations": []}]}
+                    delta = {"type": "response.output_text.delta", "delta": script["text"]}
+                    self.wfile.write(("data: " + json.dumps(delta) + "\n\n").encode())
+                if script.get("unfinished"):
+                    select.select([self.connection], [], [], 5)
+                    return
+                for event in ({"type": "response.output_item.done", "output_index": 0, "item": item},
+                              {"type": "response.completed", "response": {"status": "completed", "output": [item]}}):
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             elif record.name == "remembered":
                 # Name the words that this reply answers.
                 text = "reply" + str(items[-1]["content"]).partition("words")[2].partition("'")[0]
@@ -5067,6 +5084,11 @@ class Context(Fixture):
     def test_speech_keeps_its_pitch_length_and_treble(self):
         checked = subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"),
                                   cuda.voice.__file__], capture_output=True, text=True, timeout=120)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_the_published_example_messages_are_what_a_session_sends(self):
+        checked = subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("realtime_examples.py"),
+                                  cuda.__file__], capture_output=True, text=True, timeout=120)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_a_session_reports_the_audio_settings_in_use(self):

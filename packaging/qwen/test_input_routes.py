@@ -3890,7 +3890,8 @@ if __name__ == "__main__":
     voice["end_input_on_request"]()
     voice["_send_at_24k"]()
     voice["keep_heard_wide_text"]()
-    subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"), sys.argv[1]], check=True)
+    for script in ("speech_receipts.py", "realtime_examples.py"):
+        subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name(script), sys.argv[1]], check=True)
     check_marked_items(voice)
     check_pocket_text(voice)
     check_kokoro_pause(voice)
