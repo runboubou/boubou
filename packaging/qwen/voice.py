@@ -373,7 +373,8 @@ SPACE_BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}]) (?=[{WIDE}])")
 # Where a voice pauses inside a text. "1,000", "09:30", "twenty-one", "Dr. Lee" and "U.S. Army" have no pause.
 CLOSERS = r"""["'”’)\]」』）》*_]*+"""
 PAUSE = re.compile(rf"""
-    (?: (?: [,;:!?] | (?<!\b\w)(?<!\b\w\w)\. | (?<=\w\ )[-–] ) {CLOSERS} \s++
+    (?: (?: [,;:!?] | (?<!\b[^\W\d])(?<!\b(?:Dr|Mr|Ms|St|vs))(?<!\bMrs)(?<!\bProf)\.
+          | (?<=\w\ )[-–] ) {CLOSERS} \s++
       | (?: [—…、。；！？] | [，：](?!\d) ) {CLOSERS} \s*+
       | \n\s*+ )
     (?= [^\s\0—…、。，；！？] )
@@ -385,8 +386,9 @@ def with_pauses(text):
     """Put a \\0 before the word after a pause for each letter that the voice could say in that time.
 
     A test on a Mac stopped "One, two, three, four, five" 3.4 s after its start, before "five". At 12 letters a
-    second that fits 3.3 to 6.2 letters for each comma. The other marks get the same as a guess. A Chinese
-    or Japanese character takes about as long as four letters, so one is the guess there.
+    second that fits 3.3 to 6.2 letters for each comma. This is one voice at one pace, so the kept words can
+    still be a few off. The other marks get the same as a guess. A Chinese or Japanese character takes about
+    as long as four letters, so one is the guess there.
     """
     def pause(match):
         wide = max(match[0][0], text[match.end()]) >= "\u2e80"

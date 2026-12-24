@@ -1419,6 +1419,7 @@ class HeardPauses(unittest.TestCase):
                 "It is **big**, ____not small.",
                 "Go \u2014 ____or stay\u2014____or wait - ____now.", "Wait\u2026 ____what?", "Apples\n____- Pears",
                 "Pay 1,000 at 09:30 for twenty-one or 10\u201315.", "Ask Dr. Lee of the U.S. Army, ____e.g. today.",
+                "No. ____I told Mrs. Smith so. ____Prof. Lee has 12. ____Go. ____Now.",
                 "\u4ed6\u8bf4\uff1a_\u201c\u4f60\u597d\u201d\uff0c_\u6211\u6765\u4e86\u3002_\u597d\uff01",
                 "\u300c\u732b\u3002\u300d_\u79c1\u3001_\u732b\u3002", "\u6bd4\u5206 3\uff1a2\uff0c_\u5171 1\uff0c000\u3002"):
             with self.subTest(text=text):
@@ -1436,8 +1437,9 @@ class HeardPauses(unittest.TestCase):
                 (["One, two, three, four."], "One,_ two,_ three,_ four.", 4),
                 # Upstream joins texts that come before their speech.
                 (["Yes, I can.", "Well, go on."], "Yes,_ I can._ Well,_ go on.", 4),
-                (["\u4e00\uff0c\u4e8c\uff0c\u4e09\uff0c\u6211\u662f\u4e00\u53ea\u5c0f\u732b\u3002"],
-                 "\u4e00\uff0c_\u4e8c\uff0c_\u4e09\uff0c_\u6211\u662f\u4e00\u53ea\u5c0f\u732b\u3002", 1)):
+                # The long end without a pause shows whether a pause before it counts as much as a character.
+                (["\u4e00\uff0c\u4e8c\uff0c\u4e09\uff0c\u56db\uff0c\u4e94\uff0c\u516d\uff0c" + "\u732b" * 20],
+                 "\u4e00\uff0c_\u4e8c\uff0c_\u4e09\uff0c_\u56db\uff0c_\u4e94\uff0c_\u516d\uff0c_" + "\u732b" * 20, 1)):
             written = " ".join(texts)
             with self.subTest(text=written), heard_wide_text(response):
                 service = RealtimeService()
