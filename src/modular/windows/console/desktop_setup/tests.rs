@@ -1,0 +1,398 @@
+use super::*;
+use crate::windows::{adapter::Unfit, turn::Script, verify::NoSpace};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+const PIN: &str = "pin";
+const TOTAL: u64 = 4_000_000;
+
+/// The folder and the menu of one test, and how often each step of its stand-in runner ran.
+struct Desk {
+    home: PathBuf,
+    controls: Controls,
+    stop: AtomicBool,
+    downloads: Arc<AtomicUsize>,
+    replies: Arc<AtomicUsize>,
+}
+
+impl Desk {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "boubou-setup-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let home = std::env::temp_dir().join(name);
+        fs::create_dir_all(&home).unwrap();
+        Self {
+            home,
+            controls: Controls {
+                paused: Box::leak(Box::default()),
+                menu: Box::leak(Box::default()),
+                trouble: Box::leak(Box::default()),
+            },
+            stop: AtomicBool::new(false),
+            downloads: Arc::default(),
+            replies: Arc::default(),
+        }
+    }
+
+    /// Runs the setup until it ends, as the desktop app does. `person` sees what the menu says
+    /// and what the games are told after each pass.
+    fn run(
+        &self,
+        select: impl Fn() -> Result<()> + Send + Sync + 'static,
+        download: impl Fn(&dyn Fn() -> Result<()>, &dyn Fn(u64, u64)) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
+        reply: impl Fn(&Work) -> Result<()> + Send + Sync + 'static,
+        mut person: impl FnMut(Option<Setup>, Option<Trouble>, Option<&'static str>),
+    ) -> Option<PathBuf> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (home, downloads, replies) = (
+            self.home.clone(),
+            self.downloads.clone(),
+            self.replies.clone(),
+        );
+        run(
+            &self.controls,
+            &self.stop,
+            move |work| {
+                work.prepare(
+                    &home,
+                    PIN,
+                    |_| select(),
+                    |check, progress| {
+                        downloads.fetch_add(1, Ordering::Relaxed);
+                        download(check, progress)?;
+                        Ok(home.join("runner"))
+                    },
+                    |_| {
+                        replies.fetch_add(1, Ordering::Relaxed);
+                        reply(work)
+                    },
+                )
+            },
+            |fix| {
+                assert!(Instant::now() < deadline, "the setup hangs");
+                let menu = *lock(self.controls.menu);
+                let trouble = *lock(self.controls.trouble);
+                person(menu, trouble, fix);
+                Ok(())
+            },
+        )
+        .unwrap()
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        let count = |count: &AtomicUsize| count.load(Ordering::Relaxed);
+        (count(&self.downloads), count(&self.replies))
+    }
+
+    fn retry(&self) {
+        *lock(self.controls.trouble) = None;
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+/// A step that waits until the test lets it go on.
+fn gate() -> (Sender<()>, impl Fn() -> Result<()> + Send + Sync) {
+    let (open, gate): (_, Receiver<()>) = channel();
+    let gate = Mutex::new(gate);
+    (open, move || {
+        Ok(gate.lock().unwrap().recv_timeout(Duration::from_secs(20))?)
+    })
+}
+
+/// Downloads until it is cancelled.
+fn endless(check: &dyn Fn() -> Result<()>, progress: &dyn Fn(u64, u64)) -> Result<()> {
+    progress(1_000_000, TOTAL);
+    loop {
+        check()?;
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_menu_follows_each_step_and_games_only_have_to_wait() {
+    let desk = Desk::new();
+    let (selected, select) = gate();
+    let (downloaded, download) = gate();
+    let (replied, reply) = gate();
+    let part = Setup::Downloading {
+        done: 1_000_000,
+        total: TOTAL,
+    };
+    let mut seen = Vec::new();
+    let folder = desk.run(
+        select,
+        move |_, progress| {
+            progress(1_000_000, TOTAL);
+            download()?;
+            progress(TOTAL, TOTAL);
+            Ok(())
+        },
+        move |_| reply(),
+        |menu, trouble, fix| {
+            assert_eq!((trouble, fix), (None, None));
+            let menu = menu.unwrap();
+            if seen.last() == Some(&menu) {
+                return;
+            }
+            seen.push(menu);
+            match menu {
+                Setup::Checking => {
+                    // The second time, the PC has been checked.
+                    let _ = selected.send(());
+                }
+                Setup::Downloading { .. } => downloaded.send(()).unwrap(),
+                Setup::Testing => replied.send(()).unwrap(),
+                Setup::Paused => panic!("nobody paused"),
+                Setup::Ready => {}
+            }
+        },
+    );
+    assert_eq!(folder, Some(desk.home.join("runner")));
+    // The last check of the files can be too short to see.
+    if seen.get(2) == Some(&Setup::Checking) {
+        seen.remove(2);
+    }
+    assert_eq!(seen, [Setup::Checking, part, Setup::Testing, Setup::Ready]);
+    assert_eq!(desk.counts(), (1, 1));
+}
+
+#[test]
+fn an_unsupported_pc_downloads_nothing_until_that_is_corrected() {
+    let desk = Desk::new();
+    let fits = Arc::new(AtomicBool::new(false));
+    let corrected = fits.clone();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checked = checks.clone();
+    let mut refused = 0;
+    let folder = desk.run(
+        move || {
+            checked.fetch_add(1, Ordering::Relaxed);
+            ensure!(fits.load(Ordering::Acquire), Unfit::Driver);
+            Ok(())
+        },
+        |_, _| Ok(()),
+        |_| Ok(()),
+        |_, trouble, fix| {
+            let Some(trouble) = trouble else { return };
+            assert_eq!(trouble, Trouble::Driver);
+            assert_eq!(desk.counts(), (0, 0));
+            if fix.is_none() {
+                return;
+            }
+            assert_eq!(fix, Some("Open BouBou to see why it could not get ready."));
+            // Nothing tries again before the person does.
+            assert_eq!(checks.load(Ordering::Relaxed), 1);
+            refused += 1;
+            if refused == 3 {
+                corrected.store(true, Ordering::Release);
+                desk.retry();
+            }
+        },
+    );
+    assert!(folder.is_some() && refused == 3);
+    assert_eq!(desk.counts(), (1, 1));
+}
+
+#[test]
+fn a_pause_ends_the_download_and_resume_starts_one_more() {
+    let desk = Desk::new();
+    let paused = desk.controls.paused;
+    let running = Arc::new(AtomicUsize::new(0));
+    let active = running.clone();
+    let first = AtomicBool::new(true);
+    let mut waited = 0;
+    let folder = desk.run(
+        || Ok(()),
+        move |check, progress| {
+            assert_eq!(active.fetch_add(1, Ordering::AcqRel), 0);
+            let result = if first.swap(false, Ordering::AcqRel) {
+                endless(check, progress)
+            } else {
+                Ok(())
+            };
+            active.fetch_sub(1, Ordering::AcqRel);
+            result
+        },
+        |_| Ok(()),
+        |menu, trouble, fix| {
+            assert_eq!(trouble, None);
+            match menu.unwrap() {
+                Setup::Downloading { .. } => paused.store(true, Ordering::Release),
+                Setup::Paused => {
+                    let told = "Open BouBou to go on with its setup, which is paused.";
+                    assert_eq!(fix, Some(told));
+                    waited += 1;
+                    if waited == 5 {
+                        assert_eq!(running.load(Ordering::Acquire), 0);
+                        assert_eq!(desk.counts(), (1, 0));
+                        paused.store(false, Ordering::Release);
+                    }
+                }
+                _ => assert_eq!(fix, None),
+            }
+        },
+    );
+    assert!(folder.is_some() && waited == 5);
+    assert_eq!(desk.counts(), (2, 1));
+}
+
+#[test]
+fn a_setup_that_starts_paused_does_nothing_and_quit_ends_it() {
+    let desk = Desk::new();
+    desk.controls.paused.store(true, Ordering::Release);
+    let mut passes = 0;
+    let folder = desk.run(
+        || Ok(()),
+        |_, _| Ok(()),
+        |_| Ok(()),
+        |menu, _, _| {
+            assert_eq!(menu, Some(Setup::Paused));
+            passes += 1;
+            desk.stop.store(passes == 3, Ordering::Release);
+        },
+    );
+    assert_eq!((folder, desk.counts()), (None, (0, 0)));
+}
+
+#[test]
+fn quit_ends_a_download_and_a_test_soon() {
+    for testing in [false, true] {
+        let desk = Desk::new();
+        let mut asked = None;
+        let folder = desk.run(
+            || Ok(()),
+            move |check, progress| {
+                if testing {
+                    return Ok(());
+                }
+                endless(check, progress)
+            },
+            |work| {
+                loop {
+                    work.check()?;
+                    thread::sleep(Duration::from_millis(1));
+                }
+            },
+            |menu, _, _| {
+                let far = if testing {
+                    menu == Some(Setup::Testing)
+                } else {
+                    matches!(menu, Some(Setup::Downloading { .. }))
+                };
+                if far {
+                    asked.get_or_insert_with(Instant::now);
+                    desk.stop.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert_eq!(folder, None);
+        assert!(asked.unwrap().elapsed() < Duration::from_secs(2));
+        // A later launch has to try the reply again.
+        assert!(!desk.home.join("tested").exists());
+    }
+}
+
+#[test]
+fn each_failure_waits_for_the_person_and_says_why() {
+    let desk = Desk::new();
+    let failures = Mutex::new(vec!["panic", "lost", "full"]);
+    let silent = AtomicBool::new(true);
+    let mut seen = Vec::new();
+    let folder = desk.run(
+        || Ok(()),
+        move |_, _| {
+            let failure = failures.lock().unwrap().pop();
+            match failure {
+                Some("full") => Err(anyhow::Error::msg(NoSpace(5_000_000))),
+                Some("lost") => Err(anyhow!(r"C:\Users\Mara\runner")),
+                Some(_) => panic!("expected by this test"),
+                None => Ok(()),
+            }
+        },
+        move |_| {
+            ensure!(!silent.swap(false, Ordering::AcqRel), "No sound.");
+            Ok(())
+        },
+        |_, trouble, _| {
+            if let Some(trouble) = trouble {
+                seen.push(trouble);
+                desk.retry();
+            }
+        },
+    );
+    assert!(folder.is_some());
+    assert_eq!(
+        seen,
+        [
+            Trouble::Space(NoSpace(5_000_000)),
+            Trouble::Download,
+            Trouble::Failed,
+            Trouble::Reply
+        ]
+    );
+}
+
+#[test]
+fn a_runner_that_has_replied_is_tried_again_only_after_a_download() {
+    let desk = Desk::new();
+    let launch = |downloads: bool| {
+        let folder = desk.run(
+            || Ok(()),
+            move |_, progress| {
+                if downloads {
+                    progress(TOTAL, TOTAL);
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+            |_, trouble, _| assert_eq!(trouble, None),
+        );
+        assert!(folder.is_some());
+        desk.counts().1
+    };
+    assert_eq!(
+        [true, false, false, true, false].map(launch),
+        [1, 1, 1, 2, 2]
+    );
+    // Another release has another digest.
+    fs::write(desk.home.join("tested"), "other").unwrap();
+    assert_eq!(launch(false), 3);
+}
+
+#[test]
+fn a_test_reply_needs_words_and_sound() {
+    let event = |kind: &str, delta: &str| -> Value {
+        json!({"type": kind, "response_id": "r1", "delta": delta})
+    };
+    let words = |text| event("response.output_audio_transcript.delta", text);
+    let sound = |pcm: &[u8]| event("response.output_audio.delta", &STANDARD.encode(pcm));
+    for (said, complete) in [
+        (vec![words("Hello."), sound(&[0, 1])], true),
+        (vec![words("Hello."), sound(&[0, 0])], false),
+        (vec![words("Hello.")], false),
+        (vec![words(" "), sound(&[0, 1])], false),
+    ] {
+        let mut runner = Script::default();
+        let response = |status: &str| json!({"id": "r1", "status": status});
+        let created = json!({"type": "response.created", "response": response("in_progress")});
+        let done = json!({"type": "response.done", "response": response("completed")});
+        let events = [vec![created], said, vec![done]].concat();
+        runner.events.extend(events.into_iter().map(Ok));
+        assert_eq!(reply(&mut runner).is_ok(), complete);
+        assert_eq!(runner.sent.len(), 2);
+    }
+}

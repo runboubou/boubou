@@ -1,10 +1,14 @@
 //! Why the desktop app answers no games, or why the connected one has no voice, in fixed words
 //! for its menu.
 
-use super::mic::MicError;
+use super::{desktop_setup, mic::MicError};
 use crate::windows::{
-    adapter::Unfit, exit::ModelStopped, playback::PlaybackError, verify::Unverified,
+    adapter::Unfit,
+    exit::ModelStopped,
+    playback::PlaybackError,
+    verify::{NoSpace, Unverified},
 };
+use std::borrow::Cow;
 
 /// Games get no answer until the person does something about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +21,14 @@ pub(crate) enum Trouble {
     Occupied,
     /// The installed runner failed its check.
     Files,
+    /// The same for the runner that the app downloaded, so it can also repair it.
+    Damaged,
+    /// The drive lacks space for the runner.
+    Space(NoSpace),
+    /// The runner's files could not be downloaded.
+    Download,
+    /// The downloaded runner did not complete its first reply.
+    Reply,
     /// Windows is older than Windows 11, or the processor is not x64.
     Windows,
     /// No NVIDIA card was found.
@@ -42,6 +54,10 @@ impl Trouble {
             Self::VoiceProgram => "BouBou cannot use a program given for voice.",
             Self::Occupied => "Another BouBou is answering games.",
             Self::Files => "BouBou could not verify its runner files.",
+            Self::Damaged => "BouBou's files need repair.",
+            Self::Space(_) => "The drive is too full.",
+            Self::Download => "BouBou could not get its files.",
+            Self::Reply => "BouBou could not complete a local reply.",
             Self::Windows => "BouBou cannot run on this version of Windows.",
             Self::Card => "BouBou found no NVIDIA graphics card.",
             Self::OldCard => "BouBou cannot run on this graphics card.",
@@ -54,24 +70,41 @@ impl Trouble {
     }
 
     /// The one thing to do about it.
-    pub(crate) fn advice(self) -> &'static str {
-        match self {
+    pub(crate) fn advice(self) -> Cow<'static, str> {
+        let advice = match self {
+            Self::Space(space) => return space.to_string().into(),
             Self::Options => "Use --runner, --index and --index-sha256 together.",
             Self::VoiceProgram => "Use --voice-program <APP ID>=<PATH TO EXE>, once per app.",
             Self::Occupied => "Quit the other copy, then try again.",
             Self::Files => "Reinstall them, then try again.",
+            Self::Damaged => "Repair downloads only what is damaged.",
+            Self::Download => "Check your internet connection, then try again.",
+            Self::Reply => "Close other apps to free memory, then try again.",
             Self::Windows => "It needs Windows 11 on an x64 PC.",
             Self::Card => "If you have one, install its driver, then try again.",
             Self::OldCard | Self::Memory => "It needs an NVIDIA RTX card with 8 GB or more.",
             Self::Driver => "Install version 616.92 or later, then try again.",
             Self::Sound => "Check your speakers or headset, then try again.",
             Self::Model | Self::Failed => "Try again, or quit BouBou and start it again.",
+        };
+        advice.into()
+    }
+
+    /// The row in the menu that tries again. Only a new launch can correct the start options.
+    pub(crate) fn retry(self) -> Option<&'static str> {
+        match self {
+            Self::Options | Self::VoiceProgram => None,
+            Self::Damaged => Some("Repair"),
+            _ => Some("Try again"),
         }
     }
 
-    /// Whether the menu offers **Try again**. Only a new launch can correct the start options.
-    pub(crate) fn can_retry(self) -> bool {
-        !matches!(self, Self::Options | Self::VoiceProgram)
+    /// The same trouble with a runner that the app downloaded.
+    pub(crate) fn repairable(self) -> Self {
+        match self {
+            Self::Files => Self::Damaged,
+            trouble => trouble,
+        }
     }
 }
 
@@ -92,6 +125,13 @@ impl From<anyhow::Error> for Trouble {
             }
         } else if let Some(PlaybackError::OutputLost) = error.downcast_ref() {
             Self::Sound
+        } else if let Some(space) = error.downcast_ref() {
+            Self::Space(*space)
+        } else if let Some(failed) = error.downcast_ref() {
+            match failed {
+                desktop_setup::Failed::Download => Self::Download,
+                desktop_setup::Failed::Reply => Self::Reply,
+            }
         } else {
             Self::Failed
         }
@@ -168,11 +208,15 @@ mod tests {
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 12] = [
+    const TROUBLES: [Trouble; 16] = [
         Trouble::Options,
         Trouble::VoiceProgram,
         Trouble::Occupied,
         Trouble::Files,
+        Trouble::Damaged,
+        Trouble::Space(NoSpace(u64::MAX)),
+        Trouble::Download,
+        Trouble::Reply,
         Trouble::Windows,
         Trouble::Card,
         Trouble::OldCard,
@@ -195,9 +239,9 @@ mod tests {
     #[test]
     fn every_reason_is_a_short_cause_and_a_short_action() {
         let mut reasons = TROUBLES.map(|why| (why.cause(), why.advice())).to_vec();
-        reasons.extend(VOICE_OFF.map(|why| (why.cause(), why.advice())));
+        reasons.extend(VOICE_OFF.map(|why| (why.cause(), why.advice().into())));
         for (cause, advice) in &reasons {
-            for line in [cause, advice] {
+            for line in [*cause, &**advice] {
                 assert!(line.ends_with('.') && line.len() <= 60, "{line}");
                 // A menu starts a column at a tab and underlines the letter after an `&`.
                 assert!(!line.contains(['\t', '\n', '&']), "{line}");
@@ -219,7 +263,17 @@ mod tests {
     fn only_wrong_options_need_a_new_launch() {
         for trouble in TROUBLES {
             let options = matches!(trouble, Trouble::Options | Trouble::VoiceProgram);
-            assert_eq!(trouble.can_retry(), !options);
+            assert_eq!(trouble.retry().is_none(), options);
+        }
+    }
+
+    #[test]
+    fn only_a_downloaded_runner_offers_a_repair() {
+        for trouble in TROUBLES {
+            let repairs = trouble == Trouble::Damaged;
+            assert_eq!(trouble.retry() == Some("Repair"), repairs);
+            let files = matches!(trouble, Trouble::Files | Trouble::Damaged);
+            assert_eq!(trouble.repairable() == Trouble::Damaged, files);
         }
     }
 
@@ -253,6 +307,27 @@ mod tests {
             (Unfit::Driver.into(), Trouble::Driver),
             (unclean(71), Trouble::Model),
             (unclean(1), Trouble::Failed),
+            (
+                anyhow::Error::msg(NoSpace(1)).context(desktop_setup::Failed::Download),
+                Trouble::Space(NoSpace(1)),
+            ),
+            (
+                anyhow!("Offline.").context(desktop_setup::Failed::Download),
+                Trouble::Download,
+            ),
+            (
+                anyhow!("Silent.").context(desktop_setup::Failed::Reply),
+                Trouble::Reply,
+            ),
+            // The step hides no better cause.
+            (
+                files(&digest, go).context(desktop_setup::Failed::Reply),
+                Trouble::Files,
+            ),
+            (
+                unclean(71).context(desktop_setup::Failed::Reply),
+                Trouble::Model,
+            ),
             (playback(PlaybackError::OutputLost), Trouble::Sound),
             (playback(PlaybackError::OutputUnavailable), Trouble::Failed),
             (playback(PlaybackError::QueueFull), Trouble::Failed),

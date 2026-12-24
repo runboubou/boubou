@@ -1,18 +1,23 @@
 //! The Windows owner. It claims this user's desktop lock before touching anything else, so a
 //! second launch only asks the first one to show itself. It turns Start with Windows on at the
-//! first launch, then waits in the notification area until Quit. Given a developer's runner, it
-//! also answers games with it until Quit. When it can't, its menu says why, and the person can
-//! try again from there.
+//! first launch, then waits in the notification area until Quit. A build that knows where to get
+//! the runner prepares it, and then answers games with it until Quit. Another build does that only
+//! with a developer's runner. When it can't, its menu says why, and the person can try again from
+//! there.
 
 mod assistance;
 mod attempts;
 mod icon;
 mod owner;
+mod pause;
 mod startup;
 mod tray;
 mod voice;
 
-use crate::windows::console::{self, Actions, Approvals, Approved, Trouble};
+use crate::windows::{
+    console::{self, Actions, Approvals, Approved, Source, Trouble},
+    verify::install::Release,
+};
 use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{
@@ -28,6 +33,29 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// The runner that this build downloads. The release workflow sets all four, or none.
+const RELEASE: Option<Release<'static>> = match Release::read(
+    option_env!("BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL"),
+    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_URL"),
+    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_SIZE"),
+    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_SHA256"),
+) {
+    Ok(release) => release,
+    Err(wrong) => panic!("{}", wrong),
+};
+
+fn release() -> Option<Release<'static>> {
+    // Lets CI use a small archive. The named file holds the four values, one on each line.
+    #[cfg(debug_assertions)]
+    if let Some(list) = std::env::var_os("BOUBOU_TEST_RELEASE") {
+        let list = std::fs::read_to_string(list).expect("the test's release");
+        let mut values = list.leak().lines();
+        let mut next = || values.next();
+        return Release::read(next(), next(), next(), next()).expect("a release");
+    }
+    RELEASE
+}
 
 pub fn main() -> ExitCode {
     // Velopack waits for its hooks to exit. Neither hook starts or reveals the desktop.
@@ -52,10 +80,7 @@ pub fn main() -> ExitCode {
     }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
-    let runner = Developer::read(std::env::args_os().collect()).unwrap_or_else(|trouble| {
-        tray::explain(trouble);
-        None
-    });
+    let runner = Developer::read(std::env::args_os().collect());
     let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
     let (_owner, folder) = match claimed {
         Ok((Some(owner), folder)) => (owner, folder),
@@ -76,12 +101,21 @@ pub fn main() -> ExitCode {
     {
         return ExitCode::SUCCESS;
     }
+    let runner = match runner {
+        Ok(Some(runner)) => Some(runner),
+        Ok(None) => release().map(|release| Runner::download(folder.join("runner"), release)),
+        Err(trouble) => {
+            tray::explain(trouble);
+            None
+        }
+    };
     // Best effort: a registry failure must not keep BouBou out of the notification area.
     if let Ok(command) = startup::command() {
         let _ = startup::launch(&startup::Keys::user(), &command);
     }
     let assistance = assistance::allowed(&startup::Keys::user());
     tray::ASSISTANCE.store(assistance, Ordering::Release);
+    tray::PAUSED.store(pause::stored(&startup::Keys::user()), Ordering::Release);
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
         folder.join("decision"),
@@ -154,13 +188,23 @@ struct Developer {
 /// A runner to answer games with.
 #[derive(Debug, PartialEq)]
 struct Runner {
-    root: PathBuf,
-    index: PathBuf,
-    pin: String,
+    source: Source,
     game_folders: Vec<PathBuf>,
     /// Whether games get held speech. Only a developer's launch sets this (#695).
     held_speech: bool,
     approved: Approved,
+}
+
+impl Runner {
+    /// What an ordinary launch answers games with.
+    fn download(folder: PathBuf, release: Release<'static>) -> Self {
+        Self {
+            source: Source::Download(folder, release),
+            game_folders: Vec::new(),
+            held_speech: false,
+            approved: Approved::new(),
+        }
+    }
 }
 
 impl Developer {
@@ -194,9 +238,7 @@ impl Developer {
         };
         let approved = console::approve(&self.voice_programs).ok_or(Trouble::VoiceProgram)?;
         Ok(Some(Runner {
-            root,
-            index,
-            pin,
+            source: Source::Installed(root, index, pin),
             game_folders: self.game_folders,
             held_speech: true,
             approved,
@@ -228,10 +270,9 @@ impl GameLink {
                 attempts::run(&tray::TROUBLE, &flag, Trouble::Failed, || {
                     // The desktop types no lines. `flag` alone ends the host.
                     let (_typing, typed) = mpsc::channel();
-                    console::serve(
-                        &runner.root,
-                        &runner.index,
-                        &runner.pin,
+                    let served = console::serve(
+                        &runner.source,
+                        &tray::CONTROLS,
                         runner.game_folders.clone(),
                         runner.held_speech,
                         approvals,
@@ -240,7 +281,11 @@ impl GameLink {
                         &tray::VOICE_OFF,
                         &tray::STATE,
                         &mut actions,
-                    )
+                    );
+                    served.map_err(|trouble| match runner.source {
+                        Source::Installed(..) => trouble,
+                        Source::Download(..) => trouble.repairable(),
+                    })
                 });
             })?;
         Ok(Self { stop, thread })
@@ -293,6 +338,15 @@ mod tests {
         assert_eq!(developer.into_runner(), Ok(None));
     }
 
+    #[test]
+    fn an_ordinary_launch_offers_no_held_speech() {
+        let digest = "0".repeat(64).leak();
+        let address = Some("https://example.com/runner");
+        let release = Release::read(address, address, Some("1"), Some(digest));
+        let runner = Runner::download("home".into(), release.unwrap().unwrap());
+        assert!(!runner.held_speech && runner.approved.is_empty());
+    }
+
     fn refused(args: &[&str]) -> bool {
         matches!(
             Developer::try_parse_from(std::iter::once("boubou-desktop").chain(args.iter().copied())),
@@ -330,9 +384,7 @@ mod tests {
         assert_eq!(
             developer.into_runner(),
             Ok(Some(Runner {
-                root: "r".into(),
-                index: "i".into(),
-                pin: "d".into(),
+                source: Source::Installed("r".into(), "i".into(), "d".into()),
                 game_folders: vec!["g1".into(), "g2".into()],
                 held_speech: true,
                 approved: Approved::new(),
