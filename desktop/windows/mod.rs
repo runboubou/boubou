@@ -1,9 +1,9 @@
-//! The Windows owner. It claims this user's desktop lock before touching anything else, so a
-//! second launch only asks the first one to show itself. It turns Start with Windows on at the
-//! first launch, then waits in the notification area until Quit. A build that knows where to get
-//! the runner prepares it, and then answers games with it until Quit. Another build does that only
-//! with a developer's runner. When it can't, its menu says why, and the person can try again from
-//! there.
+//! The Windows owner. It claims this user's desktop lock before touching anything else, so a second
+//! launch only asks the first one to show itself. It turns Start with Windows on at the first
+//! launch, then waits in the notification area until Quit. A build that knows where to get the
+//! runner prepares it, shows that in a small window, and then answers games with it until Quit.
+//! Another build does that only with a developer's runner. When it can't, its menu says why, and
+//! the person can try again from there.
 
 mod assistance;
 mod attempts;
@@ -13,6 +13,7 @@ mod pause;
 mod startup;
 mod tray;
 mod voice;
+mod window;
 
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
@@ -73,20 +74,24 @@ pub fn main() -> ExitCode {
     }
     // Setup holds the claim. It only wants to know whether this version starts.
     if std::env::args_os().skip(1).eq([owner::CHECK]) {
-        return match tray::run(true) {
+        return match tray::run(true, true) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
     }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
-    let runner = Developer::read(std::env::args_os().collect());
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let background = take_background(&mut args);
+    let runner = Developer::read(args);
     let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
     let (_owner, folder) = match claimed {
         Ok((Some(owner), folder)) => (owner, folder),
-        // Another BouBou already runs for this user: show it instead.
+        // Another BouBou already runs for this user: show it instead, if a person asked for it.
         Ok((None, _)) => {
-            tray::reveal();
+            if !background {
+                tray::reveal();
+            }
             return ExitCode::SUCCESS;
         }
         Err(_) => return ExitCode::FAILURE,
@@ -96,6 +101,7 @@ pub fn main() -> ExitCode {
     if folder.join(owner::PREVIOUS).exists()
         && Command::new(folder.join(owner::SETUP))
             .arg(owner::RECOVER)
+            .args(background.then_some(startup::BACKGROUND))
             .spawn()
             .is_ok()
     {
@@ -116,6 +122,13 @@ pub fn main() -> ExitCode {
     let assistance = assistance::allowed(&startup::Keys::user());
     tray::ASSISTANCE.store(assistance, Ordering::Release);
     tray::PAUSED.store(pause::stored(&startup::Keys::user()), Ordering::Release);
+    if let Some(Runner {
+        source: Source::Download(home, release),
+        ..
+    }) = &runner
+    {
+        tray::CONTROLS.begin(home, release.index_sha256);
+    }
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
         folder.join("decision"),
@@ -130,7 +143,7 @@ pub fn main() -> ExitCode {
         Ok(link) => link,
         Err(_) => return ExitCode::FAILURE,
     };
-    let result = tray::run(false);
+    let result = tray::run(false, background);
     if let Some(link) = link {
         link.stop();
     }
@@ -159,7 +172,16 @@ fn installer_hook(mut args: impl Iterator<Item = OsString>) -> Option<InstallerH
         .then_some(parsed)
 }
 
-/// Options for a developer who installed a T1 runner by hand. Start with Windows passes none.
+/// Whether Windows started BouBou at sign-in. If so, no option is left.
+fn take_background(args: &mut Vec<OsString>) -> bool {
+    let background = args.iter().skip(1).eq([startup::BACKGROUND]);
+    if background {
+        args.truncate(1);
+    }
+    background
+}
+
+/// Options for a developer who installed a T1 runner by hand.
 #[derive(Parser)]
 #[command(name = "boubou-desktop")]
 struct Developer {
@@ -329,6 +351,24 @@ mod tests {
             &["--veloapp-updated", version],
         ] {
             assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_command_of_start_with_windows_is_a_background_launch() {
+        let (nothing, wrong) = (Ok(None), Err(Trouble::Options));
+        for (args, background, runner) in [
+            (&["boubou-desktop"][..], false, &nothing),
+            (&["boubou-desktop", "--background"], true, &nothing),
+            (
+                &["boubou-desktop", "--background", "--runner=r"],
+                false,
+                &wrong,
+            ),
+        ] {
+            let mut args = args.iter().map(OsString::from).collect();
+            assert_eq!(take_background(&mut args), background);
+            assert_eq!(&Developer::read(args), runner);
         }
     }
 

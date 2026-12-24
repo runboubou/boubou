@@ -42,6 +42,7 @@ impl Desk {
             controls: Controls {
                 paused: Box::leak(Box::default()),
                 menu: Box::leak(Box::default()),
+                complete: Box::leak(Box::default()),
                 trouble: Box::leak(Box::default()),
             },
             stop: AtomicBool::new(false),
@@ -160,10 +161,8 @@ fn the_menu_follows_each_step_and_games_only_have_to_wait() {
             }
             seen.push(menu);
             match menu {
-                Setup::Checking => {
-                    // The second time, the PC has been checked.
-                    let _ = selected.send(());
-                }
+                Setup::Checking => selected.send(()).unwrap(),
+                Setup::CheckingFiles => {}
                 Setup::Downloading { .. } => downloaded.send(()).unwrap(),
                 Setup::Testing => replied.send(()).unwrap(),
                 Setup::Paused => panic!("nobody paused"),
@@ -172,10 +171,8 @@ fn the_menu_follows_each_step_and_games_only_have_to_wait() {
         },
     );
     assert_eq!(folder, Some(desk.home.join("runner")));
-    // The last check of the files can be too short to see.
-    if seen.get(2) == Some(&Setup::Checking) {
-        seen.remove(2);
-    }
+    // Each check of the files can be too short to see.
+    seen.retain(|&step| step != Setup::CheckingFiles);
     assert_eq!(seen, [Setup::Checking, part, Setup::Testing, Setup::Ready]);
     assert_eq!(desk.counts(), (1, 1));
 }
@@ -472,4 +469,145 @@ fn a_test_reply_needs_words_and_sound() {
         assert_eq!(reply(&mut runner).is_ok(), complete);
         assert_eq!(runner.sent.len(), 2);
     }
+}
+
+#[test]
+fn the_window_says_what_the_menu_says() {
+    let total = 4_300_000_000;
+    let half = Setup::Downloading {
+        done: total / 2,
+        total,
+    };
+    let keep = "You can keep using your computer.";
+    let pause = Some((Action::Pause, "Pause"));
+    for (setup, heading, detail, bar, amount, action) in [
+        (
+            Setup::Checking,
+            "Checking your computer",
+            keep,
+            Bar::Busy,
+            "",
+            pause,
+        ),
+        (
+            Setup::CheckingFiles,
+            "Checking files",
+            keep,
+            Bar::Busy,
+            "",
+            pause,
+        ),
+        (
+            half,
+            "Getting ready",
+            keep,
+            Bar::Percent(50),
+            "Downloading: 2150 of 4300 MB (50%)",
+            pause,
+        ),
+        (
+            Setup::Testing,
+            "Trying a local reply",
+            keep,
+            Bar::Busy,
+            "",
+            pause,
+        ),
+        (
+            Setup::Paused,
+            "Paused",
+            "Your progress is saved.",
+            Bar::Hidden,
+            "",
+            Some((Action::Resume, "Resume")),
+        ),
+        (
+            Setup::Ready,
+            "BouBou is ready.",
+            "You can reopen BouBou from the notification area or the Start menu.",
+            Bar::Hidden,
+            "",
+            None,
+        ),
+    ] {
+        let page = Page {
+            heading,
+            detail: detail.into(),
+            bar,
+            amount: amount.into(),
+            action,
+            closes: setup == Setup::Ready,
+        };
+        assert_eq!(Page::new(None, setup), page);
+        for (trouble, retry) in [
+            (Trouble::Damaged, "Repair"),
+            (Trouble::Space(NoSpace(1)), "Try again"),
+        ] {
+            let page = Page {
+                heading: "Needs attention",
+                detail: format!("{}\n{}", trouble.cause(), trouble.advice()),
+                action: Some((Action::TryAgain, retry)),
+                ..Page::default()
+            };
+            assert_eq!(Page::new(Some(trouble), setup), page);
+        }
+    }
+}
+
+#[test]
+fn a_second_click_on_pause_keeps_the_pause() {
+    for (action, setup, paused) in [
+        (Action::Pause, Some(Setup::Testing), true),
+        (Action::Pause, Some(Setup::Paused), true),
+        (Action::Pause, Some(Setup::Ready), false),
+        (Action::Pause, None, false),
+        (Action::Resume, Some(Setup::Paused), false),
+    ] {
+        assert_eq!(action.pauses(setup), paused, "{action:?} {setup:?}");
+    }
+}
+
+#[test]
+fn only_an_unfinished_setup_is_there_to_show() {
+    let desk = Desk::new();
+    let controls = desk.controls;
+    // Another launch prepares nothing.
+    assert!(!controls.unfinished());
+    controls.begin(&desk.home, PIN);
+    assert!(controls.unfinished());
+    let run = |seen: &mut Vec<_>, damaged: bool| {
+        desk.run(
+            || Ok(()),
+            move |_, progress| {
+                if damaged {
+                    // The files are checked once more after the download.
+                    for done in [1_000_000, TOTAL] {
+                        progress(done, TOTAL);
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+            |menu, _, _| seen.push((menu != Some(Setup::Ready), controls.unfinished())),
+        );
+    };
+    let mut seen = Vec::new();
+    run(&mut seen, true);
+    assert_eq!(seen.pop(), Some((false, false)));
+    assert!(!seen.is_empty() && seen.iter().all(|&seen| seen == (true, true)));
+
+    // The next launch only checks it, unless the person paused that or a file is damaged.
+    controls.begin(&desk.home, PIN);
+    assert!(!controls.unfinished());
+    run(&mut seen, false);
+    controls.paused.store(true, Ordering::Release);
+    controls.begin(&desk.home, PIN);
+    assert!(controls.unfinished());
+    controls.paused.store(false, Ordering::Release);
+    controls.begin(&desk.home, PIN);
+    let mut seen = Vec::new();
+    run(&mut seen, true);
+    seen.dedup();
+    assert_eq!(seen, [(true, false), (true, true), (false, false)]);
 }
