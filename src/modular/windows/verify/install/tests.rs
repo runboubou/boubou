@@ -708,3 +708,41 @@ fn neighbouring_files_share_a_request_up_to_the_limit() {
     assert!(sizes.len() < index.entries.len());
     assert_eq!(names(1, "").len(), index.entries.len());
 }
+
+#[test]
+fn a_build_names_the_whole_release_or_none() {
+    const PAGE: &str = "https://example.com/runner";
+    let digest = "0a".repeat(32);
+    let read = |values: [&str; 4]| {
+        let [archive, index, size, digest] = values;
+        Release::read(Some(archive), Some(index), Some(size), Some(digest)).map(|release| {
+            release.map(|release| (release.index_url.to_owned(), release.index_size))
+        })
+    };
+    let good = [PAGE, PAGE, "12", &digest];
+    assert_eq!(read(good), Ok(Some((PAGE.to_owned(), 12))));
+    assert_eq!(Release::read(None, None, None, None), Ok(None));
+    // A workflow passes on a variable that is not set as an empty one.
+    assert_eq!(read([""; 4]), Ok(None));
+    for (at, wrong) in [
+        (0, ""),
+        (1, ""),
+        (2, ""),
+        (3, ""),
+        (0, "https://"),
+        (0, "ftp://example.com/runner"),
+        (1, "https://example.com/a runner"),
+        (2, "0"),
+        (2, "-1"),
+        (2, "33554433"),
+        (3, &digest.to_uppercase()),
+        (3, &digest[1..]),
+    ] {
+        let mut values = good;
+        values[at] = wrong;
+        assert!(read(values).is_err(), "{values:?}");
+    }
+    let mut local = good;
+    local[0] = "http://127.0.0.1/runner";
+    assert_eq!(read(local).is_ok(), cfg!(debug_assertions));
+}

@@ -2420,8 +2420,14 @@ async def check(kind, field):
             transport.reset_mock()
     dispatch.assert_not_awaited()
 
-    # Leave unrelated settings and malformed containers to the normal parser.
-    for body in (None, [], {"audio": "pcm"}, {"audio": {"output": []}},
+    # Name a malformed container, and leave unrelated settings to the normal parser.
+    for body, param in (({"audio": "pcm"}, ".audio"), ({"audio": {"output": []}}, ".audio.output")):
+        await route(unit, "visit", {"type": kind, field: body}, transport)
+        (event,), = transport.send_events.await_args.args
+        assert event.error.param == field + param, event.error.param
+        transport.reset_mock()
+    dispatch.assert_not_awaited()
+    for body in (None, [],
                  {"voice": None, "audio": {"output": {"voice": None}}}, {"metadata": {"voice": "data"}}):
         raw = {"type": kind, field: body}
         await route(unit, "visit", raw, transport)

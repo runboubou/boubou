@@ -4,7 +4,8 @@ it quits when asked. Action assistance stays off once it is turned off. When gam
 runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
 for action assistance gets it once its files are verified, apps in the shared folder link one after
 the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
-executable is beside this one, both name a model that stopped."""
+executable is beside this one, both name a model that stopped. An app that knows a release downloads
+it from a server on this machine, but only for a PC that can run it, and then links the waiting game."""
 
 import ctypes
 import hashlib
@@ -19,6 +20,7 @@ import time
 import winreg
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -32,6 +34,7 @@ RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 OWN = r"Software\BouBou"
 OFFERED = "StartWithWindowsOffered"
 ASSISTANCE = "ActionAssistance"
+PAUSE = "SetupPaused"
 PROGRAMS = OWN + r"\VoicePrograms"
 READER = "com.example.reader"
 WM_GETTEXT = 0x000D
@@ -52,6 +55,9 @@ IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", "Quit BouBou"]
 PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
 CONNECTED = ["BouBou\tConnected", *QUIET[1:]]
+PAUSED = ["BouBou\tPaused", "Your progress is saved.", "Resume", *QUIET[1:]]
+TESTING = ["BouBou\tTesting", "Pause", *QUIET[1:]]
+READY = ["BouBou\tReady", *QUIET[1:]]
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
 WRONG_PROGRAM = ["BouBou cannot use a program given for voice.",
@@ -64,6 +70,7 @@ NO_CARD = ["BouBou found no NVIDIA graphics card.",
            "If you have one, install its driver, then try again.", "Try again"]
 OLD_DRIVER = ["The NVIDIA driver is too old.", "Install version 616.92 or later, then try again.",
               "Try again"]
+DAMAGED = ["BouBou's files need repair.", "Repair downloads only what is damaged.", "Repair"]
 CHAT_ONLY = ["BouBou\tConnected", "Chat only. BouBou could not get its action files.",
              "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
@@ -338,9 +345,9 @@ def quiet(exe, env, owner, when):
         raise AssertionError(f"The menu must stay quiet {when}, not say {said}")
 
 
-def says(exe, env, owner, expected):
+def says(exe, env, owner, expected, seconds=20):
     """Wait until the owner's menu has these rows, and no others."""
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + seconds
     while (said := opened(exe, env, owner)) != expected:
         if time.monotonic() > deadline:
             raise AssertionError(f"The menu must say {expected}, not {said}")
@@ -767,6 +774,174 @@ def check_voice_switch(exe, app, env, options, answer):
             close(owner, window)
 
 
+class Site:
+    """A server with a runner archive and its index. It keeps every request."""
+
+    def __init__(self, pair):
+        self.files = {f"/{name}": (pair / name).read_bytes() for name in ("runner.tar.gz", "index.json")}
+        self.asked, self.sent, self.slow = [], 0, threading.Event()
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                site.answer(self)
+
+            def log_message(self, *_):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.address = f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def answer(self, request):
+        asked = request.headers.get("Range")
+        self.asked.append((request.path, asked))
+        body = self.files[request.path]
+        size = len(body)
+        request.send_response(206 if asked else 200)
+        if asked:
+            first, last = map(int, asked.removeprefix("bytes=").split("-"))
+            body = body[first:last + 1]
+            request.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+        request.send_header("ETag", '"release"')
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        step = 8 << 10
+        try:
+            for start in range(0, len(body), step):
+                if self.slow.is_set():
+                    time.sleep(0.1)
+                request.wfile.write(body[start:start + step])
+                self.sent += step
+        except OSError:
+            pass  # The app left, as when it is paused.
+
+    def release(self, pin):
+        """What a build knows about this release, for BOUBOU_TEST_RELEASE."""
+        size = len(self.files["/index.json"])
+        return f"{self.address}/runner.tar.gz\n{self.address}/index.json\n{size}\n{pin}\n"
+
+
+def check_setup(exe, data, env, pair):
+    """An ordinary launch of an app that knows a release prepares it, and then links the game."""
+    pin = hashlib.sha256((pair / "index.json").read_bytes()).hexdigest()
+    folder, driver, release = data / "BouBou/runner" / pin[:16], data / "driver", data / "release"
+    app = "com.example.setup"
+    mailbox = data / "apps" / app
+    mailbox.mkdir(parents=True)
+    # Only debug builds read the release and the card.
+    env = dict(env, BOUBOU_TEST_RELEASE=str(release))
+    carded = dict(env, BOUBOU_TEST_CARD=str(driver))
+
+    def told(game, words):
+        wait(lambda: words in game.welcome().get("error", {}).get("fix", ""), f"BouBou to say {words}")
+
+    def asks(site):
+        """Wait until the archive is on its way, and return its newest request."""
+        before = site.sent
+        wait(lambda: site.sent > before + (128 << 10), "the download", 60)
+        if (said := opened(exe, env, owner))[0] != "BouBou\tPreparing" or "Pause" not in said \
+                or not said[1].startswith("Downloading: "):
+            raise AssertionError(f"The menu must say how far the download is, not {said}")
+        return site.asked[-1]
+
+    with Site(pair) as site:
+        release.write_text(site.release(pin))
+        owner, window = launch(exe, env)
+        explained(exe, env, owner, NO_CARD)
+        close(owner, window)
+
+        driver.write_text("61691")
+        owner, window = launch(exe, carded)
+        explained(exe, env, owner, OLD_DRIVER)
+        with Game(mailbox, "q2w8e5rt", app).playing() as game:
+            told(game, "see why")
+            if site.asked:
+                raise AssertionError(f"A PC that cannot run BouBou must ask for nothing, not {site.asked}")
+            # Corrected, the setup goes on, until the person pauses it.
+            driver.write_text("61692")
+            site.slow.set()
+            try_again(exe, env, owner)
+            told(game, "Wait for BouBou")
+            asks(site)
+            choose(exe, env, owner, "Pause")
+            says(exe, env, owner, PAUSED)
+            told(game, "paused")
+        asked = len(site.asked)
+        close(owner, window)
+
+        # The pause outlives the app, and Resume fetches only the rest.
+        owner, window = launch(exe, carded)
+        says(exe, env, owner, PAUSED)
+        time.sleep(2)
+        if len(site.asked) != asked or value(OWN, PAUSE) != (1, winreg.REG_DWORD):
+            raise AssertionError("A paused setup must stay paused and ask for nothing")
+        choose(exe, env, owner, "Resume")
+        path, part = asks(site)
+        if path != "/runner.tar.gz" or not part or part.startswith("bytes=0-"):
+            raise AssertionError(f"Resume must fetch only the rest, not {part}")
+        # Quit does not wait for the download. The next launch goes on with it.
+        began = time.monotonic()
+        close(owner, window)
+        if time.monotonic() - began > 10:
+            raise AssertionError("Quit must end a download soon")
+        site.slow.clear()
+        owner, window = launch(exe, carded)
+        with Game(mailbox, "u6i1o9pa", app, version=2, talk_key=True).playing() as game:
+            says(exe, env, owner, TESTING, 60)
+            told(game, "Wait for BouBou")
+            (folder / "stopped").touch()
+            (folder / "loaded").touch()
+            # The runner starts twice, for the test and for the game.
+            says(exe, env, owner, ["BouBou\tConnected", app, *QUIET[1:]], 60)
+            welcome = game.welcome()
+            if welcome.get("b") != game.boot or welcome.get("voice") is not False:
+                raise AssertionError(f"The game must link without a new hello or voice, not {welcome}")
+            answered(game, "Hello.")
+        says(exe, env, owner, READY)
+        close(owner, window)
+
+        # With everything in place, a launch asks for nothing and loads nothing.
+        asked = len(site.asked)
+        (folder / "loading").unlink()
+        owner, window = launch(exe, carded)
+        says(exe, env, owner, READY)
+        if len(site.asked) != asked or (folder / "loading").exists():
+            raise AssertionError("A launch with a complete runner must neither download nor test it")
+
+        # A file that is damaged later is found when a game needs the runner. Repair replaces only
+        # that file, and tries the runner again.
+        damaged = folder / "runner/py/boubou_runner.py"
+        whole = damaged.read_bytes()
+        damaged.write_bytes(b"damaged")
+        with Game(mailbox, "d3f7g2hj", app).playing():
+            explained(exe, env, owner, DAMAGED)
+        choose(exe, env, owner, "Repair")
+        wait((folder / "loading").exists, "the repaired runner to load", 60)
+        says(exe, env, owner, READY, 60)
+        close(owner, window)
+        if damaged.read_bytes() != whole or len(site.asked) != asked + 1:
+            raise AssertionError(f"Repair must fetch one damaged file, not {site.asked[asked:]}")
+
+        # A launch does the same by itself.
+        asked = len(site.asked)
+        (folder / "loading").unlink()
+        damaged.write_bytes(b"damaged")
+        owner, window = launch(exe, carded)
+        says(exe, env, owner, READY, 60)
+        close(owner, window)
+        if damaged.read_bytes() != whole or len(site.asked) != asked + 1 \
+                or not (folder / "loading").exists():
+            raise AssertionError(f"A launch must fetch one damaged file, not {site.asked[asked:]}")
+
+
 def check(exe, data):
     if subsystem(exe) != IMAGE_SUBSYSTEM_WINDOWS_GUI:
         raise AssertionError("The desktop app must not open a console")
@@ -779,6 +954,7 @@ def check(exe, data):
     restore(OWN, OFFERED, None)
     restore(OWN, ASSISTANCE, None)
     restore(PROGRAMS, READER, None)
+    restore(OWN, PAUSE, None)
     owner, window = launch(exe, env)
     command = value(RUN, "BouBou")
     if command is None or command[1] != winreg.REG_SZ or \
@@ -827,6 +1003,7 @@ def check(exe, data):
     check_assistance(exe, env)
     check_troubles(exe, data, env)
     check_games(exe, data, env)
+    check_setup(exe, data, env, data / "stand-in/pair")
 
     # The claim ends with the process, so the next launch owns BouBou again. Once the person
     # turned Start with Windows off, a launch leaves it off.
@@ -846,7 +1023,8 @@ def explain(data):
 
 def main():
     exe = Path(sys.argv[1]).resolve()
-    saved = value(RUN, "BouBou"), value(OWN, OFFERED), value(OWN, ASSISTANCE), value(PROGRAMS, READER)
+    saved = value(RUN, "BouBou"), value(OWN, OFFERED), value(OWN, ASSISTANCE), value(PROGRAMS, READER), \
+        value(OWN, PAUSE)
     try:
         with TemporaryDirectory(ignore_cleanup_errors=True) as data:
             try:
@@ -861,11 +1039,13 @@ def main():
         restore(OWN, OFFERED, saved[1])
         restore(OWN, ASSISTANCE, saved[2])
         restore(PROGRAMS, READER, saved[3])
+        restore(OWN, PAUSE, saved[4])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
           " answer, tried again when asked, remembered the choice about action assistance,"
           " gave a game assistance with verified files, linked apps in the shared folder one after"
-          " the other, approved a program for voice in one of them and quit when closed.")
+          " the other, approved a program for voice in one of them, downloaded a runner only for a"
+          " PC that can run it, paused, resumed and repaired that, and quit when closed.")
 
 
 if __name__ == "__main__":
