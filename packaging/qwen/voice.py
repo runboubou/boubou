@@ -384,14 +384,11 @@ def keep_heard_wide_text():
     """Keep the heard start of a half-played Chinese or Japanese sentence in the reply's history.
 
     After an interruption upstream keeps only the words heard, counted between spaces, so a sentence
-    without spaces was dropped whole and the model forgot what it had just begun to say. Upstream
-    1.1.0 keeps every reply whole and has nothing to change.
+    without spaces was dropped whole and the model forgot what it had just begun to say.
     """
     from speech_to_speech.api.openai_realtime.handlers import response
 
-    split = getattr(response, "_split_transcript", None)
-    if split is None:
-        return
+    split = response._split_transcript
 
     # Upstream shares the time of a sentence between its characters and keeps whole words. Give each part of a number
     # the length of what is said for it, with the comma.
@@ -418,7 +415,8 @@ def keep_heard_wide_text():
         response.logger.debug(
             "Interrupted reply %s kept in history (%s): %s", item_id, source, transcript_for_log(heard))
 
-    response._split_transcript, response._log_heard = by_character, log_heard
+    _replace(response, "_log_heard", log_heard)
+    response._split_transcript = by_character
     response.ResponseHandler._record_audio_text = record_with_time
 
 
@@ -427,7 +425,7 @@ def disable_tool_prefetch():
     from speech_to_speech.api.openai_realtime.handlers.response import ResponseHandler
 
     # Either the last result or the end of generation can trigger prefetch.
-    # Both pinned runners also retry it when the session settings change.
+    # The pinned service also retries it when the session settings change.
     # A bare or metadata-only create can otherwise claim work queued before admission.
     if not callable(getattr(ResponseHandler, "maybe_start_tool_followup_prefetch", None)):
         raise RuntimeError("The runner's tool prefetch hook changed.")
@@ -468,7 +466,7 @@ def _replace(owner, name, value):
 
 
 def speak_at_24k():
-    """Keep speech at 24 kHz, the rate of most voices. Both pins reduce every voice to 16 kHz.
+    """Keep speech at 24 kHz, the rate of most voices. speech-to-speech reduces every voice to 16 kHz.
 
     The microphone and speech recognition stay at 16 kHz. So does the speech of a client that sets no rate."""
     from speech_to_speech import s2s_pipeline
@@ -519,8 +517,6 @@ def _send_at_24k():
         return events
 
     audio.StreamingPcm16Resampler, audio.AudioHandler.encode_audio_chunk = resampler, encode_audio_chunk
-    if not hasattr(response.ResponseHandler, "record_audio_samples"):
-        return  # 1.1.0 does not count the samples it sent, to keep what the user heard.
     from speech_to_speech.api.openai_realtime import false_interruption, transports, websocket_router
 
     # The router uses its rate for a log line, and for WebRTC input, which Boubou does not package.
@@ -547,8 +543,7 @@ def _voice_at_24k(voice):
         _replace(voice, "sample_rate", SPEECH_RATE)
     elif name == "qwen3_tts_handler":
         _replace(module, "PIPELINE_SR", SPEECH_RATE)
-    elif name == "phonon_tts_handler" or (name in ("supertonic_tts_handler", "omnivoice_handler")
-                                          and hasattr(module, "PIPELINE_SAMPLE_RATE")):
+    elif name == "phonon_tts_handler":
         _replace(module, "PIPELINE_SAMPLE_RATE", SPEECH_RATE)
     elif name in ("supertonic_tts_handler", "omnivoice_handler"):
         # It converts to a fixed 16 kHz. With two thirds of the real rate, the same samples are 24 kHz.
@@ -583,18 +578,8 @@ def _voice_at_24k(voice):
     elif name == "chatTTS_handler":
         size = "chunk_size"
         _replace(module, "librosa", SimpleNamespace(resample=unchanged))
-        if hasattr(module, "PCMBlockBuffer"):  # speech-to-speech 358dbfe.
-            _replace(module, "soxr", SimpleNamespace(
-                ResampleStream=lambda *args, **options: SimpleNamespace(resample_chunk=unchanged)))
-        else:
-            class WithoutPadding:
-                """NumPy for a handler that fills up every streamed chunk with silence."""
-                pad = staticmethod(lambda samples, widths: samples)
-
-                def __getattr__(self, name):
-                    return getattr(np, name)
-
-            _replace(module, "np", WithoutPadding())
+        _replace(module, "soxr", SimpleNamespace(
+            ResampleStream=lambda *args, **options: SimpleNamespace(resample_chunk=unchanged)))
     elif name == "facebookmms_handler":
         import librosa
 
@@ -832,15 +817,14 @@ ACTIVE_REPLY = "conversation_already_has_active_response"
 def name_refused_language(service):
     """Refuse a transcription.language that does nothing, and name the code and field that the pinned handler
     leaves out."""
-    recognizer = getattr(service, "stt_language_capabilities", None)
-    if recognizer is not None and not recognizer.supports_language_selection:
-        # speech-to-speech 358dbfe accepts any language that the recognizer covers, even if it ignores the choice.
+    if not service.stt_language_capabilities.supports_language_selection:
+        # The pinned handler accepts any language that the recognizer covers, even if it ignores the choice.
         service.stt_supported_languages = set()
     update = service.handle_session_update
 
     def handle(conn_id, event):
         refused = update(conn_id, event)
-        # Every language message of both pins opens like this, and no other refusal of an update does.
+        # Every language message of the pinned handler opens like this, and no other refusal of an update does.
         if refused is not None and refused.error.message.startswith(("Auto ", "Language ", "The active ")):
             refused.error.code = "unsupported_parameter"
             refused.error.param = "session.audio.input.transcription.language"
@@ -1077,7 +1061,7 @@ def order_replies(unit, link_line=None):
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
-    # Both runners have one model, output processor and synthesizer per unit.
+    # Every runner has one model, output processor and synthesizer per unit.
     prompts, scope = unit.text_prompt_queue, unit.cancel_scope
     index = next(i for i, handler in enumerate(unit.handlers) if getattr(handler, "queue_in", None) is prompts)
     model, processor, voice = unit.handlers[index:index + 3]
@@ -1110,9 +1094,9 @@ def order_replies(unit, link_line=None):
     chosen_budget = None
     kept, conversation, once = KeptPrompt(), None, False
     mlx = getattr(model, "backend", None) == "mlx"
-    # Only speech-to-speech 358dbfe can resume a reply. Only MLX uses the budgets.
+    # Only MLX uses the budgets.
     keep_budget = None
-    if link_line is None and hasattr(getattr(getattr(unit, "service", None), "response", None), "_suspended_reply"):
+    if link_line is None and getattr(unit, "service", None) is not None:
         keep_budget = _public_token_limits(unit.service)
     local = (mlx or
              (getattr(model, "stream", False) and
@@ -1121,7 +1105,7 @@ def order_replies(unit, link_line=None):
 
     def put(item, *args, **kwargs):
         # The model can already have dequeued a request when the router flushes
-        # the queue. Neither pin tags the request until generation starts.
+        # the queue. The runner does not tag the request until generation starts.
         if isinstance(item, GenerateResponseRequest):
             if link_line is not None and (text := link_line.get()) is not None:
                 # The router reserved an out-of-band audio response. Replace the
@@ -1264,19 +1248,17 @@ def order_replies(unit, link_line=None):
         return run
 
     def stop_blocked_writes(queue):
-        from contextlib import nullcontext
         from queue import Full
         from speech_to_speech.LLM import language_model
 
         # A streaming MLX generator holds the lock that the voice needs to
         # drain its queue. Use the runner's own synchronization before waiting.
-        suspend = getattr(language_model, "suspend_mlx_lock", nullcontext)
         send = queue.put
 
         def write(item, block=True, timeout=None):
             if not block or timeout is not None:
                 return send(item, block, timeout)
-            with suspend(getattr(model, "_mlx_generation_stream", None)):
+            with language_model.suspend_mlx_lock(getattr(model, "_mlx_generation_stream", None)):
                 while not stopped.is_set():
                     try:
                         return send(item, timeout=0.05)
@@ -1814,7 +1796,7 @@ def order_replies(unit, link_line=None):
         provider = model.client
         provider._prepare_request = follow_request(provider._prepare_request)
         provider._sleep_for_retry = current_request(provider._sleep_for_retry)
-        if model.stream and hasattr(model, "_streaming_client"):
+        if model.stream:
             provider = model._streaming_client()
             if provider is not model.client:
                 provider._prepare_request = follow_request(provider._prepare_request)
@@ -1943,11 +1925,6 @@ SETTING_RULES = (
      "unsupported_parameter"),
     ("response.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
 )
-# Added for a pin whose service does not read them.
-INTERRUPTION_RULES = (
-    ("session.audio.input.turn_detection.min_interruption_words", _only(0), "0 or omitted", "unsupported_parameter"),
-    ("session.audio.input.turn_detection.false_interruption_timeout_ms", _only(), "omitted", "unsupported_parameter"),
-)
 
 
 def keep_startup_voice(dispatch):
@@ -1971,12 +1948,9 @@ def keep_startup_voice(dispatch):
         if settings.get("voice") is not None:
             return field + ".voice"
 
-    def refused_setting(raw, service):
+    def refused_setting(raw):
         field, settings = requested(raw)
-        rules = SETTING_RULES
-        if not hasattr(service, "session_min_interruption_words"):
-            rules += INTERRUPTION_RULES
-        for param, accepts, expected, code in rules:
+        for param, accepts, expected, code in SETTING_RULES:
             root, *keys = param.split(".")
             value = settings if root == field else None
             for key in keys:
@@ -1988,7 +1962,7 @@ def keep_startup_voice(dispatch):
         public = transport_kind == "websocket"
         if public and (param := voice_field(raw)):
             code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
-        elif public and (refused := refused_setting(raw, unit.service)):
+        elif public and (refused := refused_setting(raw)):
             param, code, message = refused
         else:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -2243,7 +2217,11 @@ def fit_context(dispatch):
     import logging
     import threading
     from copy import copy, deepcopy
+    from speech_to_speech.api.openai_realtime import websocket_router
+    from speech_to_speech.LLM.chat import Chat
 
+    # A runner without these must not start. Later, a failed check lets the event pass.
+    waits_for_results, drop_suspended_reply = Chat.has_incomplete_tool_batch, websocket_router._drop_suspended_reply
     log = logging.getLogger(__name__)
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
@@ -2294,9 +2272,8 @@ def fit_context(dispatch):
                 else:
                     for item in getattr(response, "input", None) or []:
                         add_supported_item(chat, item.model_copy(deep=True))
-                    # The runner refuses a reply that waits for tool results.
-                    # speech-to-speech 358dbfe answers a new message first.
-                    if getattr(chat, "has_incomplete_tool_batch", chat.has_pending_tool_calls)():
+                    # The runner refuses a reply that waits for tool results, but answers a new message first.
+                    if waits_for_results(chat):
                         return None
             instructions = (response.instructions if response is not None and response.instructions is not None
                             else config.session.instructions) or ""
@@ -2404,9 +2381,6 @@ def fit_context(dispatch):
                     or getattr(cfg, "_boubou_handled", {}) != handled or cfg.session != settings
                     or current.init_chat_message != baseline.init_chat_message or current.buffer != baseline.buffer
                     or current._pending_tool_calls != baseline._pending_tool_calls
-                    # speech-to-speech 358dbfe keeps no such list. The history above holds its calls.
-                    or getattr(current, "_ordered_pending_calls", None) != getattr(
-                        baseline, "_ordered_pending_calls", None)
                     or service.response_input_turn(session_id) != turn
                     or (tracker.current_turn() if tracker is not None else None) != cursor
                     or service.speculative_turns is not tracker):
@@ -2516,11 +2490,9 @@ def fit_context(dispatch):
                     and state.tool_followup_prefetch_request is None
                     and "decision_model" not in settings and "decision_model_confirmed" not in settings
                     and "decision_model_confirmed" not in raw):
-                # speech-to-speech 358dbfe keeps an interrupted reply in case it heard no words. A new request ends it.
+                # The runner keeps an interrupted reply in case it heard no words. A new request ends it.
                 # Do that first, because it holds the model and ending it later would cancel this preparation.
-                from speech_to_speech.api.openai_realtime import websocket_router
-                if drop := getattr(websocket_router, "_drop_suspended_reply", None):
-                    drop(unit, session_id, "response.create")
+                drop_suspended_reply(unit, session_id, "response.create")
                 tracker = unit.service.speculative_turns
                 entry = _Preparation(
                     abandoned=threading.Event(), admitted=False, task=None,
@@ -2672,7 +2644,7 @@ def link_speech(key):
             unit.service._state(session_id)._boubou_hold = hold
             unit.input_queue.put(hold)
             return
-        # Both pins use the OpenAI handler for all HTTP voices, including
+        # speech-to-speech uses the OpenAI handler for all HTTP voices, including
         # overrides of a local profile. Never send a fallback to one of them.
         if (not valid or kind != "boubou.link.speak" or not isinstance(text, str) or not text
                 or any(isinstance(handler, OpenAICompatibleTTSHandler) for handler in unit.handlers)):
@@ -2735,7 +2707,7 @@ def exit_on_term(work=None):
 
 
 def use_listener(listener):
-    """Both pinned Realtime servers call uvicorn.Server.run() once the models are ready."""
+    """The pinned Realtime server calls uvicorn.Server.run() once the models are ready."""
     from types import SimpleNamespace
     from speech_to_speech.api.openai_realtime import server
 
@@ -2791,13 +2763,8 @@ def print_literally():
 def trust_heard_position(dispatch):
     """Drop the runner's own estimate of what still plays once the client tells where playback stopped.
 
-    At the next speech or cancel, speech-to-speech 358dbfe would take that estimate off the client's position too.
-    It still needs the estimate if it did not apply that position, or if newer audio plays.
-    Upstream 1.1.0 keeps every reply whole."""
-    from speech_to_speech.api.openai_realtime.handlers.response import ResponseHandler
-
-    if not hasattr(ResponseHandler, "truncate_unplayed_audio"):
-        return dispatch
+    At the next speech or cancel, it would take that estimate off the client's position too.
+    It still needs the estimate if it did not apply that position, or if newer audio plays."""
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -2943,7 +2910,7 @@ def repeat_kokoro_rule(rule):
     in a script that shows its language, such as Chinese, ask for that language if `rule` allows it. The model
     can miss `rule`, which comes before the whole conversation, and go on in the language of earlier replies.
 
-    Only the prompt of a reply gets this, with both pins and for speech and text alike. The history keeps the
+    Only the prompt of a reply gets this, for speech and text alike. The history keeps the
     message as it was. The system message does not change, so the model server can reuse all before the message.
     """
     from speech_to_speech.LLM.chat import Chat
@@ -4151,7 +4118,7 @@ def read_aloud(*, whisper_model=None):
         class Sentence(TTSInput):
             speaker: str | None
 
-        # Both pins catch Qwen generation errors, even after yielding audio.
+        # The pinned handler catches Qwen generation errors, even after yielding audio.
         # The serial voice worker must see the selected generator finish, not
         # just the independent end marker queued by the reading or reply.
         process, qwen = voice.process, isinstance(voice, Qwen3TTSHandler)

@@ -1282,6 +1282,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 messages.append(UserMessage(content))
         chat.TransformersUserMessage = UserMessage
         chat._append_user_message = append_user_message
+        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None)
         def append_user_input(messages, content):
             if messages and messages[-1]["role"] == "user":
                 messages[-1]["content"].extend(content)
@@ -1323,6 +1324,9 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 (listener,) = sockets
                 assert listener.fileno() == listener_fd
         realtime.server.uvicorn.Server = FakeServer
+        def at_rate(pcm, *, sample_rate=16000):
+            return pcm
+        realtime.false_interruption.resume_rewind_samples = realtime.false_interruption.apply_fade_in = at_rate
         sys.modules["speech_to_speech.api.openai_realtime"] = realtime
         handlers = types.ModuleType("speech_to_speech.api.openai_realtime.handlers")
         handlers.__path__ = []
@@ -1339,6 +1343,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             kept = len(words) * played_samples // duration
             return " ".join(words[:kept]), [(" ".join(words[kept:]), 0, 0)]
         replies._split_transcript = split_transcript
+        replies._log_heard, replies.PIPELINE_SAMPLE_RATE = None, 16000
         handlers.response = replies
         sys.modules["speech_to_speech.api.openai_realtime.handlers"] = handlers
         sys.modules["speech_to_speech.api.openai_realtime.handlers.response"] = replies

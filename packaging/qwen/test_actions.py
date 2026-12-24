@@ -1,4 +1,4 @@
-"""Exercise action policy against both packaged Realtime SDKs, without model weights."""
+"""Exercise action policy against the packaged Realtime SDK, without model weights."""
 
 import json
 import os
@@ -21,16 +21,12 @@ from openai.types.realtime.conversation_item import (
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_assistant_message, make_system_message, make_user_message
-from speech_to_speech.LLM.tool_call import function_call
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boubou_actions as actions
 import voice
-
-mlx_pin = unittest.skipUnless(hasattr(function_call, "find_json_tool_call_end"),
-                              "Only the MLX pin parses calls from text")
 
 LOOKUP = {"type": "function", "name": "lookup", "description": "Look up an entry.",
           "parameters": {"type": "object", "properties": {"n": {"type": "integer"}},
@@ -419,15 +415,13 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
 
 class PublicSettings(unittest.IsolatedAsyncioTestCase):
-    """What a public Realtime socket does with its settings, on either pin."""
+    """What a public Realtime socket does with its settings."""
 
     setUp, dispatch = Controls.setUp, Controls.dispatch
 
     async def asyncSetUp(self):
         self.route = voice.keep_startup_voice(self.route)
         voice.name_refused_language(self.service)
-        # 1.1.0 does not.
-        self.reads_interruption = hasattr(self.service, "session_min_interruption_words")
 
     def assert_unsupported(self, event, param, code="unsupported_parameter"):
         self.assertEqual((event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
@@ -453,9 +447,6 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                   "noise_reduction": ({"type": "near_field"}, {}), "transcription.prompt": ("Park Street", 1),
                   "transcription.keywords": (["Park"], "Park"), "transcription.languages": (["en"],),
                   "transcription.delay": ("low",)}
-        if not self.reads_interruption:
-            inputs.update({"turn_detection.min_interruption_words": (2, True, "0"),
-                           "turn_detection.false_interruption_timeout_ms": (900, 0)})
         outputs = {**formats, "speed": speeds}
         for side, fields in (("input", inputs), ("output", outputs)):
             for field, values in fields.items():
@@ -486,7 +477,6 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                            "transcription": {"model": "gpt-4o-transcribe", "language": "auto"},
                            "turn_detection": {"type": "server_vad", "interrupt_response": True}},
                  "output": {"format": {"type": "audio/pcm", "rate": None}}}
-        words, timeout = (2, 900) if self.reads_interruption else (0, None)
         for audio in (
                 robot,
                 # The first update of @openai/agents-realtime 0.25.0 with server_vad chosen.
@@ -495,8 +485,8 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                 {"input": {"format": None, "transcription": {"model": "whisper-1", "prompt": " ", "keywords": [],
                                                               "languages": [], "delay": None},
                            "turn_detection": {"type": "server_vad", "idle_timeout_ms": None,
-                                              "min_interruption_words": words,
-                                              "false_interruption_timeout_ms": timeout}},
+                                              "min_interruption_words": 2,
+                                              "false_interruption_timeout_ms": 900}},
                  "output": {"format": None, "speed": 1.0}},
                 {"input": {"format": {"rate": 24000}, "transcription": None, "turn_detection": None},
                  "output": {"speed": None}}):
@@ -602,24 +592,22 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         for value in ("xx", " ", "auto"):
             with self.subTest(value):
                 self.assert_unsupported(await language(value), path)
-        if self.reads_interruption:
-            from speech_to_speech.speech_languages import SpeechLanguageCapabilities
+        from speech_to_speech.speech_languages import SpeechLanguageCapabilities
 
-            fixed = SpeechLanguageCapabilities(languages=frozenset({"en", "de"}), supports_language_selection=False)
-            with patch.object(self.service, "stt_language_capabilities", fixed):
-                event = await language("de")
-            self.assertIn("cannot accept a per-session language hint", event.error.message)
-            self.assert_unsupported(event, path)
-            # The pin's other refusals name no language.
-            for settings in ({"reasoning": {"effort": "Language "}},
-                             {"audio": {"input": {"turn_detection": {"type": "server_vad",
-                                                                       "min_interruption_words": -1}}}}):
-                event = await self.dispatch(**settings)
-                self.assertEqual((event.error.type, event.error.code), ("invalid_request_error", None))
+        fixed = SpeechLanguageCapabilities(languages=frozenset({"en", "de"}), supports_language_selection=False)
+        with patch.object(self.service, "stt_language_capabilities", fixed):
+            event = await language("de")
+        self.assertIn("cannot accept a per-session language hint", event.error.message)
+        self.assert_unsupported(event, path)
+        # The pin's other refusals name no language.
+        for settings in ({"reasoning": {"effort": "Language "}},
+                         {"audio": {"input": {"turn_detection": {"type": "server_vad",
+                                                                   "min_interruption_words": -1}}}}):
+            event = await self.dispatch(**settings)
+            self.assertEqual((event.error.type, event.error.code), ("invalid_request_error", None))
         self.assertEqual(self.cfg.session.model_dump(), before)
         self.assertEqual((await language("en")).type, "session.updated")
 
-    @mlx_pin
     def test_heard_words_stay_out_of_the_debug_log(self):
         from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.pipeline import transcript_logging
@@ -759,7 +747,6 @@ class Decisions(unittest.TestCase):
         self.assertEqual([(item["role"], item["content"][0]["text"]) for item in items],
                          [(message["role"], message["content"]) for message in chat.to_transformers_chat()])
 
-    @mlx_pin
     def test_mlx_native_requires_lossless_tool_blocks(self):
         from speech_to_speech.LLM import language_model as lm
 
@@ -820,7 +807,6 @@ class Decisions(unittest.TestCase):
             self.assertNotRegex(text, r"[<>]|tool_call|function|parameter")
         return text.strip(), calls
 
-    @mlx_pin
     def test_mlx_text_form_calls_at_every_chunk_boundary(self):
         call = "<tool_call>\n<function=talk>\n</function>\n</tool_call>"
         lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
@@ -836,7 +822,6 @@ class Decisions(unittest.TestCase):
                     self.assertEqual(reply, expected)
         self.assertEqual(self.mlx_reply([call], [LOOKUP, TALK]), ("", [("talk", {})]))
 
-    @mlx_pin
     def test_mlx_text_form_arguments_follow_the_schema(self):
         properties = {
             "text": {"type": "string"}, "n": {"type": "integer"}, "x": {"type": "number", "maximum": 0.3},
@@ -874,7 +859,6 @@ class Decisions(unittest.TestCase):
                 self.assertIsNone(reply((name, text)))
         self.assertIsNone(reply(("n", "1"), ("n", "1")))
 
-    @mlx_pin
     def test_mlx_unusable_text_form_call_is_refused(self):
         lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
         for block in (lookup.replace("=lookup", "=other"), lookup.replace("=lookup", "=look"),
@@ -890,7 +874,6 @@ class Decisions(unittest.TestCase):
             text = block + " Done. The gate is open."
             self.assertEqual(self.mlx_reply(list(text), [LOOKUP, TALK]), ("", None))
 
-    @mlx_pin
     def test_mlx_reply_with_only_an_unusable_call_does_not_complete(self):
         lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
         for block in ('<tool_call>{"name": "other", "arguments": {}}</tool_call>', '<tool_call>{"name": "lookup"',
@@ -923,7 +906,6 @@ class Decisions(unittest.TestCase):
                 self.assertIsNone(self.mlx_reply(list(text), tools)[1])
         self.assertEqual(self.mlx_reply(["No calls ", "here."], [LOOKUP]), ("No calls here.", []))
 
-    @mlx_pin
     def test_mlx_stray_markup_around_a_call_is_refused(self):
         lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
         native = '<tool_call>{"name": "lookup", "arguments": {"n": 7}}</tool_call>'
@@ -943,7 +925,6 @@ class Decisions(unittest.TestCase):
                 self.assertEqual(self.mlx_reply(list(block + " Done."), [LOOKUP], modality=modality),
                                  ("Done.", [("lookup", {"n": 7})]))
 
-    @mlx_pin
     def test_mlx_nothing_is_spoken_after_an_unusable_call(self):
         for block in ('<tool_call>{"name": "other", "arguments": {}}</tool_call>', "<tool_call>[]</tool_call>",
                       '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>', "<code>other()</code>"):
@@ -955,7 +936,6 @@ class Decisions(unittest.TestCase):
                 self.assertEqual(self.mlx_reply(["One moment. ", *text], [LOOKUP], modality=modality),
                                  ("One moment.", None))
 
-    @mlx_pin
     def test_mlx_reply_without_tools_can_mention_other_tags(self):
         for text in ('Use this. <pre><code class="js">x</code></pre> Ok.', "In F#, write f <| x. That works.",
                      "End it with </code>. That works.", "Use vector<function<int()>> here. That works."):
@@ -984,7 +964,6 @@ class Decisions(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse(invalid)
 
-    @mlx_pin
     def test_mlx_decision_that_ended_by_itself_can_lack_only_closing_brackets(self):
         from speech_to_speech.LLM import language_model as lm
 
@@ -1111,14 +1090,14 @@ def joined(pieces):
 
 class SpeechPieces(unittest.TestCase):
     def openai_loop(self, deltas):
-        """Speak streamed text through the loop that Linux uses."""
+        """Speak streamed text through the loop that Linux and Windows use."""
         from speech_to_speech.LLM import base_openai_compatible_language_model as lm
 
-        model = SimpleNamespace(stream_batch_sentences=1, _chunk=lambda turn, text: text,
+        model = SimpleNamespace(stream=True, stream_batch_sentences=1, _chunk=lambda turn, state, text: text,
                                 _turn_is_cancelled=lambda *_: False, _turn_is_latest=lambda *_: True,
-                                _turn_output_allowed=lambda *_: True)
+                                _turn_allowed=lambda *_: True)
         turn = SimpleNamespace(turn_id=None, turn_revision=None, wants_audio=True)
-        yield from lm.BaseOpenAICompatibleHandler._consume_streaming(
+        yield from lm.BaseOpenAICompatibleHandler._consume_events(
             model, (lm.TextDelta(text=delta) for delta in deltas), lm._GenState(), turn)
 
     def mlx_loop(self, deltas, tools=()):
@@ -1141,21 +1120,16 @@ class SpeechPieces(unittest.TestCase):
         if ctx.printable_text.strip():
             yield ctx.printable_text.strip()
 
-    def loop(self):
-        """This runner's own loop with Boubou's splitter, and without the removal of Markdown."""
-        from speech_to_speech.LLM import base_openai_compatible_language_model as module
+    def loops(self):
+        """The runners' own loops with Boubou's splitter, and without the removal of Markdown."""
+        from speech_to_speech.LLM import base_openai_compatible_language_model, language_model
 
-        platform, loop, modules = "linux", self.openai_loop, [module]
-        if hasattr(function_call, "find_json_tool_call_end"):
-            from speech_to_speech.LLM import language_model
-            platform, loop = "darwin", self.mlx_loop
-            modules.append(language_model)
-        for module in modules:
+        for module in (base_openai_compatible_language_model, language_model):
             for name in ("sent_tokenize_preserving_markdown_code", "remove_markdown", "remove_unspeechable"):
                 self.enterContext(patch.object(module, name, str))
-        with patch.object(sys, "platform", platform):
+        with patch.object(sys, "platform", "darwin"):
             voice.speak_by_sentence()
-        return loop
+        return self.openai_loop, self.mlx_loop
 
     @staticmethod
     def stream(deltas):
@@ -1257,37 +1231,47 @@ class SpeechPieces(unittest.TestCase):
         self.assertEqual(actions.speech_pieces(FENCE[:-3], complete=True), [FENCE[:-3].strip()])
 
     def test_the_runner_speaks_the_same_pieces(self):
-        chance, loop = random.Random(168), self.loop()
+        chance, loops = random.Random(168), self.loops()
         for pieces in PIECES:
             text = joined(pieces)
             held = [text] if "*very" in text else pieces
             with self.subTest(text=text[:60]):
                 for deltas in ([text], text, *(self.cuts(text, chance) for _ in range(5))):
-                    self.assertEqual(list(loop(deltas)), held)
+                    for loop in loops:
+                        self.assertEqual(list(loop(deltas)), held)
 
     def test_a_sentence_leaves_before_the_next_one_ends(self):
         text = "I will open the door. Then we go in and take the key."
-        read = []
-        first = next(self.loop()(read.append(char) or char for char in text))
-        self.assertEqual((first, "".join(read)), ("I will open the door.", "I will open the door. T"))
+        for loop in self.loops():
+            read = []
+            first = next(loop(read.append(char) or char for char in text))
+            self.assertEqual((first, "".join(read)), ("I will open the door.", "I will open the door. T"))
 
-    @mlx_pin
     def test_words_before_a_call_are_spoken_first_and_its_markup_never(self):
         text = 'I will look it up! Wait a moment <tool_call>{"name": "lookup", "arguments": {"n": 7}}</tool_call>'
-        loop = self.loop()
+        _, loop = self.loops()
         self.assertEqual(list(loop(text, [LOOKUP])), ["I will look it up!", "Wait a moment", "lookup"])
         start = text.index("<tool_call>")
         for end in range(start, len(text)):
             self.assertEqual("".join(loop(text[:end], [LOOKUP])).replace(" ", ""), "Iwilllookitup!Waitamoment")
 
     def test_a_changed_runner_is_refused(self):
+        from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.LLM import base_openai_compatible_language_model as hosted
+        from speech_to_speech.LLM.chat import Chat
 
         with patch.object(hosted, "sent_tokenize_preserving_markdown_code", None), \
                 self.assertRaisesRegex(RuntimeError, "sentence splitter changed"):
             voice.speak_by_sentence()
+        for owner, name, install in ((Chat, "has_incomplete_tool_batch", lambda: voice.fit_context(None)),
+                                     (websocket_router, "_drop_suspended_reply", lambda: voice.fit_context(None)),
+                                     (response, "_split_transcript", voice.keep_heard_wide_text),
+                                     (response, "_log_heard", voice.keep_heard_wide_text)):
+            with self.subTest(name), patch.object(owner, name):
+                delattr(owner, name)
+                with self.assertRaisesRegex((AttributeError, RuntimeError), name):
+                    install()
 
-    @mlx_pin
     def test_a_batch_option_of_the_user_wins(self):
         from speech_to_speech.s2s_pipeline import parse_arguments
 
@@ -1316,7 +1300,7 @@ class SpeechPieces(unittest.TestCase):
             voice.chattts(work)
             chat = object.__new__(sys.modules["ChatTTS"].Chat)
             os.chdir("/")
-        chat.infer("Okay. Here it is.", params_infer_code=None, stream=True)  # As 1.1.0 calls it.
+        chat.infer("Okay. Here it is.", params_infer_code=None, stream=True)
         chat.infer("Okay. Here it is.")
         chat.infer("Okay. Here it is.", stream=True, split_text=True)
         self.assertEqual([call[1:] for call in calls], [(True, False), (False, True), (True, True)])
@@ -1377,7 +1361,6 @@ class SpokenDigits(unittest.TestCase):
             self.assertEqual(voice.spell_numbers("Call 555-0142 at 5% off."),
                              "Call five five five, zero one four two at <5> percent off.")
 
-    @mlx_pin
     def test_an_interrupted_reply_keeps_the_words_heard_and_the_written_number(self):
         from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.api.openai_realtime.service import RealtimeService
@@ -1421,7 +1404,7 @@ sys.addaudithook(lambda event, args: event == "os.mkdir" and created.append(os.p
 import voice
 
 def split_as_on_a_mac(split=voice.speak_by_sentence, platform=sys.platform):
-    sys.platform = sys.argv[2]
+    sys.platform = "darwin"
     split()
     sys.platform = platform
 
@@ -1438,8 +1421,7 @@ voice.speak_by_sentence = split_as_on_a_mac
 voice.private_channel = lambda: (socket.socket(), "a" * 64)
 voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready()))
 """
-        platform = "darwin" if hasattr(function_call, "find_json_tool_call_end") else sys.platform
-        done = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(Path(__file__).parent), platform],
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(Path(__file__).parent)],
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(done.stderr.splitlines()[-1:], ["ready"], done.stderr[-4000:])
 

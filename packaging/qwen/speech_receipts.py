@@ -120,7 +120,7 @@ def check_voices(speak_at_24k):
     # Each voice in two pipelines, as with --num_pipelines 2.
     cases = [(name, native, *(build(name, kind, {"chunks": None, **settings}) for _ in range(2)))
              for name, kind, native, settings in voices(tones(RATE))]
-    # The pins' own 16 kHz, before any handler is changed.
+    # The pin's own 16 kHz, before any handler is changed.
     before = [len(speak(voice)) for _, _, voice, _ in cases]
     speak_at_24k()
     for (name, native, voice, second), count in zip(cases, before):
@@ -128,8 +128,7 @@ def check_voices(speak_at_24k):
             unit.handlers = [SimpleNamespace(), handler]
             assert s2s_pipeline._build_pipeline_unit() is unit
         speech = speak(voice)
-        if name != "chatTTS":  # 1.1.0 filled up every chunk of ChatTTS with silence.
-            assert abs(len(speech) * 2 / 3 - count) <= 1, (name, len(speech), count)
+        assert abs(len(speech) * 2 / 3 - count) <= 1, (name, len(speech), count)
         assert 0 <= len(speech) - 2 * RATE < 768, (name, len(speech))
         for tone in TONES if native > 2 * max(TONES) else TONES[:1]:
             assert abs(20 * np.log10(level(speech, tone, RATE) / 0.3)) < 1, (name, tone, level(speech, tone, RATE))
@@ -147,9 +146,8 @@ def check_voices(speak_at_24k):
             "pocket_tts": (voice, "sample_rate"), "qwen3_tts": (module, "PIPELINE_SR"),
             "kitten_tts": (module, "resample_poly"), "chatTTS": (module, "librosa"),
             "facebookmms": (module, "librosa"), "kokoro": (type(voice), f"_process_{voice.backend}")
-            if name == "kokoro" else None,
-        }.get(name) or (module, next(target for target in ("PIPELINE_SAMPLE_RATE", "padded_waveform_blocks")
-                                     if hasattr(module, target)))
+            if name == "kokoro" else None, "phonon_tts": (module, "PIPELINE_SAMPLE_RATE"),
+        }.get(name) or (module, "padded_waveform_blocks")
         unit.handlers = [voice]
         value = getattr(owner, target)
         if name == "kokoro":
@@ -255,12 +253,11 @@ def check_realtime():
     update(None)
     assert np.array_equal(reply("changed"), at_16k)
 
-    if hasattr(service.response, "record_audio_samples"):
-        check_history(service, session, state, speech)
+    check_history(service, session, state, speech)
 
 
 def check_history(service, session, state, speech):
-    """speech-to-speech 358dbfe keeps in history what the user heard, and can send the rest again."""
+    """speech-to-speech keeps in history what the user heard, and can send the rest again."""
     import asyncio
 
     from openai.types.realtime import ConversationItemTruncateEvent

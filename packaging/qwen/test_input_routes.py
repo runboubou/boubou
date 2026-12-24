@@ -1162,7 +1162,7 @@ def check_provider(voice):
                         assert not list(outputs)
 
             # Exercise each SDK's actual retry loop without contacting a server.
-            client = model._streaming_client() if stream and hasattr(model, "_streaming_client") else model.client
+            client = model._streaming_client() if stream else model.client
             with (patch.object(client._client, "send", side_effect=ReadError("Connection closed")) as send,
                   patch.object(client, "_sleep_for_retry") as retry):
                 notes = {"type": "message", "role": "user", "content": [
@@ -1752,7 +1752,7 @@ async def check_mlx_context(voice, handler, lookup):
         await fits(await room({"tools": [lookup]}), {"tools": [lookup]})
         assert generated[-1] == (7168, 1024)
         config.session.decision_turns = False
-        # speech-to-speech 358dbfe answers a new message while an earlier call has no result.
+        # The runner answers a new message while an earlier call has no result.
         config.chat.add_item(RealtimeConversationItemFunctionCall(
             type="function_call", call_id="open", name="lookup", arguments="{}"))
         await fits(await room({}), {})
@@ -2002,7 +2002,7 @@ async def check_mlx_context(voice, handler, lookup):
         await send("conversation.item.create", item={
             "type": "function_call_output", "call_id": call.call_id, "output": "Done."})
 
-        # speech-to-speech 358dbfe keeps an interrupted reply until it knows that it heard words.
+        # The runner keeps an interrupted reply until it knows that it heard words.
         # A new request ends it at once.
         decider.score.return_value = 0.1, 0
         service.min_interruption_words = 2
@@ -2311,7 +2311,7 @@ async def link_keeps_a_call_with_its_result(link):
 
 
 async def link_answers_past_a_call_without_a_result(link):
-    """speech-to-speech 358dbfe answers a new message while an earlier call is still running. 1.1.0 does not."""
+    """The runner answers a new message while an earlier call is still running."""
     old, asked = await link.ask_for_call()
     call = link.call
     words = await link.add(f"{link.STATE} newer " + "n" * 2000, "Newer words")
@@ -3228,7 +3228,7 @@ async def check_interruptions(outcome):
                 raise ValueError("Speech cleanup failed")
 
     class Kitten(KittenTTSHandler):
-        """Use the real session voice selection and PCM path on both pins."""
+        """Use the real session voice selection and PCM path."""
         def setup(self):
             self.voice, self.blocksize = "startup", 512
             self.cancel_scope, self.speculative_turns = scope, None
@@ -3255,21 +3255,15 @@ async def check_interruptions(outcome):
     size = 1 if outcome in ("release", "shutdown", "timeout", "link cancel", "link disconnect") else 0
     # The runner queues every sentence of an exact line at once.
     prompts, generated, sentences = Queue(), Queue(maxsize=size), Queue(maxsize=size * (1 + outcome.startswith("link")))
-    options = {}
-    if hasattr(pipeline_unit, "OutputSignal"):
-        signal = options["output_signal"] = pipeline_unit.OutputSignal()
-        output = pipeline_unit.NotifyingQueue(signal=signal)
-        text = pipeline_unit.NotifyingQueue(signal=signal)
-    else:
-        output, text = Queue(), Queue()
+    signal = pipeline_unit.OutputSignal()
+    output, text = pipeline_unit.NotifyingQueue(signal=signal), pipeline_unit.NotifyingQueue(signal=signal)
     service = RealtimeService(text_prompt_queue=prompts, should_listen=listen)
     model = Model(stop, prompts, generated, setup_kwargs=dict(device="cpu", cancel_scope=scope))
     if outcome == "compact":
         model.compactor = compact
     processor = Processor(stop, generated, sentences, setup_kwargs=dict(text_output_queue=text))
-    if hasattr(processor, "cancel_scope"):
-        processor.cancel_scope = scope
-    # Keep language detection out of this test on the older runner.
+    processor.cancel_scope = scope
+    # Keep language detection out of this test.
     processor._observe_assistant_language = lambda text: None
     pocket = Pocket()
     if outcome in ("public", "link", "busy voice"):
@@ -3281,7 +3275,8 @@ async def check_interruptions(outcome):
     handlers = [model, processor, speaker]
     unit = pipeline_unit.PipelineUnit(index=0, service=service, cancel_scope=scope, should_listen=listen,
                                       response_playing=Event(), input_queue=Queue(), output_queue=output,
-                                      text_output_queue=text, text_prompt_queue=prompts, handlers=handlers, **options)
+                                      text_output_queue=text, text_prompt_queue=prompts, handlers=handlers,
+                                      output_signal=signal)
     app = websocket_router.create_app(pool=[unit], stop_event=stop)
     wire = asyncio.Queue()
     transport = WebSocketTransport(SimpleNamespace(application_state=WebSocketState.CONNECTED, send_json=wire.put))

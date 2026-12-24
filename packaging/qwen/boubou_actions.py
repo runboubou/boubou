@@ -538,7 +538,7 @@ def _checked_stream(events, limit):
         ResponseIncompleteEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
     )
 
-    # 1.1.0 invents a successful end on exhaustion. Only pass it a real
+    # speech-to-speech invents a successful end on exhaustion. Only pass it a real
     # terminal, after the SDK has finished reading the HTTP body.
     endings = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent, ResponseErrorEvent)
     terminal = None
@@ -843,8 +843,8 @@ def _prompt(model, chat, choice):
     items = model._serialize(chat)
     for i, item in enumerate(items):
         if i and item.get("role") == "system":
-            # speech-to-speech 358dbfe keeps this message in its place, which the template also refuses.
-            # Send the text that 358dbfe itself gives an MLX model.
+            # speech-to-speech keeps this message in its place, which the template also refuses.
+            # Send the text that it gives an MLX model.
             text = " ".join(part["text"] for part in item["content"])
             items[i] = {"type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": f"[System message]\n{text}\n[/System message]"}]}
@@ -1335,7 +1335,7 @@ _WIDE_ENDS = "。！？｡؟।॥"
 _ENDS = ".!?…" + _WIDE_ENDS
 _CLOSERS = "\"'”’)\\]}»」』）】》"
 # What can end a sentence or open Markdown. Marks take the closing quotes and stray Markdown right after them.
-# As in both pins, emphasis starts at the edge of a word.
+# As in speech-to-speech, emphasis starts at the edge of a word.
 _SCAN = re.compile(
     rf"(?P<end>[{_ENDS}](?:[{_ENDS}{_CLOSERS}]|[*_`]+(?=[\s{_ENDS}{_CLOSERS}]))*)"
     rf"|(?P<ticks>`+)"

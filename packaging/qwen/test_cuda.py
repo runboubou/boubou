@@ -3674,13 +3674,13 @@ class Context(Fixture):
         self.assertLess(len(json.dumps({"type": "response.create", "response": response}).encode()), 65536)
         cfg = self.state.runtime_config
         before = (cfg.session.model_dump(), cfg.chat.to_responses_api_chat(), dict(cfg._boubou_handled),
-                  self.state.current_response_id if hasattr(self.state, "current_response_id") else None)
+                  self.state.current_response_id)
         counts = len(self.posts("/v1/responses/input_tokens"))
         self.refuse("response.create", "response", response=response)
         self.assertEqual(len(self.posts("/v1/responses/input_tokens")), counts + 1)
         self.assertIn("a!" * 18000, json.dumps(self.posts("/v1/responses/input_tokens")[-1]))
         self.assertEqual((cfg.session.model_dump(), cfg.chat.to_responses_api_chat(), dict(cfg._boubou_handled),
-                          self.state.current_response_id if hasattr(self.state, "current_response_id") else None), before)
+                          self.state.current_response_id), before)
         self.assertTrue(self.prompts.empty())
         self.assertFalse(self.state.in_response or self.state.response_pending)
         self.assertEqual(len(self.posts("/v1/responses")), 1)
