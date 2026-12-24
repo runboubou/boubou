@@ -492,10 +492,7 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                  "output": {"speed": None}}):
             with self.subTest(audio):
                 self.assertEqual((await self.dispatch(audio=audio)).type, "session.updated")
-        # The parser still reports malformed containers, and unknown fields still mean nothing.
-        for audio in ({"input": {"format": "pcm16"}}, {"input": {"turn_detection": "semantic_vad"}}):
-            event = await self.dispatch(audio=audio)
-            self.assertEqual((event.error.type, event.error.code), ("unknown_or_invalid_event", None))
+        # Unknown fields still mean nothing.
         self.assertEqual((await self.dispatch(input_audio_format="g711_ulaw")).type, "session.updated")
         robot["output"]["voice"] = "Aiden"
         self.assert_unsupported(await self.dispatch(audio=robot), "session.audio.output.voice")
@@ -517,10 +514,6 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f"session.{field} must be ", event.error.message)
                     self.assertIn("omitted", event.error.message)
                     self.assertEqual(self.cfg.session.model_dump(), before)
-        for value in (2.5, "x", [], "1e2"):  # The parser still refuses these.
-            event = await self.dispatch(**changes, max_output_tokens=value)
-            self.assertEqual((event.error.type, event.error.code), ("unknown_or_invalid_event", None))
-            self.assertEqual(self.cfg.session.model_dump(), before)
         event = await self.dispatch(**changes)
         self.assertEqual((event.type, event.session.instructions), ("session.updated", "must not stick"))
 
@@ -548,6 +541,99 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(prompts.qsize(), int(active))
                         self.assertEqual((self.state.current_response_id, self.state.in_response,
                                           self.unit.cancel_scope.generation), before)
+
+    DETECTION = "session.audio.input.turn_detection"
+    VALUES = (None, True, False, 0, 1, 2, -1, 0.0, 1.0, 2.0, 2.5, 0.5, 900, 1e19, 10 ** 30, float("inf"), float("nan"),
+              "", " ", "0", "1", "2", "-1", " 100 ", "+5", "100.0", "100.", "1e2", "1_000", "\u0667",
+              "true", "TRUE", "f", "yes", "Off", " true ", "maybe", "inf", "INF", [], [1], {}, {"a": 1})
+
+    @staticmethod
+    def request(path, value):
+        """The event and its settings with this value at the path. A detection setting gets its type."""
+        root, *keys, last = path.split(".")
+        settings = found = {}
+        for key in keys:
+            found[key] = found = {"type": "server_vad"} if key == "turn_detection" else {}
+        found[last] = value
+        return {"session": "session.update", "response": "response.create"}[root], settings
+
+    async def test_settings_that_the_runner_reads_are_still_accepted(self):
+        """Each value gets the runner's own answer: the same session or a refusal of the same type, now named."""
+        named, runner = self.route, actions.negotiate(websocket_router._dispatch_client_event, self.load)
+        prompts, accepted = self.unit.text_prompt_queue, 0
+        fields = [f"{self.DETECTION}.{field}" for field in (
+            "create_response", "interrupt_response", "min_interruption_words", "false_interruption_timeout_ms")]
+        fields += [self.DETECTION, "session.audio.input.format", "session.audio.input.transcription",
+                   "session.audio.input.transcription.model", "session.audio.output",
+                   "session.audio.output.format", "response.audio", "response.audio.output",
+                   "response.audio.output.format", "session.max_output_tokens", "response.max_output_tokens"]
+        for field in fields:
+            for value in self.VALUES:
+                if field.endswith("max_output_tokens") and not voice._reply_limit(value):
+                    continue  # The runner would take a boolean or a number below 1.
+                answers = []
+                for route in (runner, named):
+                    self.session = self.service.register()
+                    self.state = self.service._state(self.session)
+                    self.route, config = route, self.state.runtime_config
+                    kind, settings = self.request(field, value)
+                    event = await self.dispatch(kind, **settings)
+                    asked = [prompts.get_nowait().response.max_output_tokens for _ in range(prompts.qsize())]
+                    answers.append((event.type, event.type == "error" and event.error.type, asked,
+                                    config.session.model_dump()))
+                with self.subTest(field, value=value):
+                    self.assertEqual(*map(repr, answers))  # In repr, 1 is not True.
+                    if event.type == "error":
+                        self.assertEqual((event.error.code, event.error.event_id), ("invalid_value", "control"))
+                        self.assertIn(event.error.param, (field, field + ".type"))  # An object needs its type.
+                    else:
+                        accepted += 1
+        self.assertGreater(accepted, 80)
+
+    async def test_a_setting_that_the_runner_cannot_read_is_named(self):
+        unread, known = "unknown_or_invalid_event", "invalid_request_error"
+        whole = 'a whole number of at least 1, "inf" or omitted'
+        cases = [(f"{self.DETECTION}.{field}", value, good, unread, "true or false")
+                 for field in ("create_response", "interrupt_response") for value, good in (("maybe", "no"), (2, 0))]
+        cases += [(f"{self.DETECTION}.min_interruption_words", value, 0, known, "a JSON integer of at least 0")
+                  for value in (-1, "2", 2.0, True)]
+        cases += [(f"{self.DETECTION}.false_interruption_timeout_ms", value, 1, known, "a JSON integer of at least 1")
+                  for value in (0, "900", 900.0, True)]
+        cases += [(f"{field}.max_output_tokens", value, "inf", unread, whole)
+                  for field in ("session", "response") for value in (2.5, "Private words", "1e2", [])]
+        cases += [(self.DETECTION, "semantic_vad", None, unread, "an object"),
+                  ("session.audio.input.format", "pcm16", {}, unread, "an object"),
+                  ("session.audio", [], {}, unread, "an object"),
+                  ("session.audio.input.transcription.model", 1, "whisper-1", unread, "a string"),
+                  ("session.audio.input.transcription.language", 1, "auto", unread, "a string")]
+        await self.dispatch(instructions="Original.", max_output_tokens=50, audio={
+            "input": {"turn_detection": {"type": "server_vad", "threshold": 0.3, "create_response": False}}})
+        before, prompts = self.cfg.session.model_dump(), self.unit.text_prompt_queue
+
+        async def send(path, value):
+            kind, settings = self.request(path, value)
+            return await self.dispatch(kind, instructions="must not stick", **settings)
+
+        async def refused(event, path, error_type, expected):
+            self.assertEqual((event.type, event.error.type, event.error.code, event.error.param, event.error.event_id,
+                              event.error.message),
+                             ("error", error_type, "invalid_value", path, "control", f"{path} must be {expected}."))
+            self.assertEqual((self.cfg.session.model_dump(), prompts.qsize(), self.state.in_response),
+                             (before, 0, False))
+
+        for path, value, _, error_type, expected in cases:
+            with self.subTest(path, value=value):
+                await refused(await send(path, value), path, error_type, expected)
+        for settings in ({}, {"threshold": 0.7}, {"type": None, "create_response": False}):
+            with self.subTest(settings):
+                event = await self.dispatch(
+                    instructions="must not stick", audio={"input": {"turn_detection": settings}})
+                await refused(event, self.DETECTION + ".type", unread,
+                              '"server_vad", as in "turn_detection": {"type": "server_vad"}')
+        for path, good in {path: good for path, _, good, _, _ in cases}.items():
+            with self.subTest(path, corrected=good):
+                self.assertIn((await send(path, good)).type, ("session.updated", "response.created"))
+        self.assertEqual(self.cfg.session.instructions, "must not stick")
 
     async def test_only_a_null_rate_returns_a_session_to_16_khz(self):
         for side in ("input", "output"):
@@ -600,11 +686,8 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cannot accept a per-session language hint", event.error.message)
         self.assert_unsupported(event, path)
         # The pin's other refusals name no language.
-        for settings in ({"reasoning": {"effort": "Language "}},
-                         {"audio": {"input": {"turn_detection": {"type": "server_vad",
-                                                                   "min_interruption_words": -1}}}}):
-            event = await self.dispatch(**settings)
-            self.assertEqual((event.error.type, event.error.code), ("invalid_request_error", None))
+        event = await self.dispatch(reasoning={"effort": "Language "})
+        self.assertEqual((event.error.type, event.error.code), ("invalid_request_error", None))
         self.assertEqual(self.cfg.session.model_dump(), before)
         self.assertEqual((await language("en")).type, "session.updated")
 

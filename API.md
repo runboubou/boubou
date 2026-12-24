@@ -278,14 +278,12 @@ Boubou refuses audio settings that it cannot apply. These are accepted, and so i
 | `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. G.711 is not supported | 16 kHz for the session. A response uses the session's rate |
 | `session.audio.input.turn_detection.type` | `server_vad`, required whenever you send `turn_detection` settings. For [turns you end yourself](#requesting-a-reply-to-committed-speech), send `turn_detection: null` | `server_vad` |
 | `session.audio.input.turn_detection.eagerness`, `idle_timeout_ms` | Only `null` | `null` |
-| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | A whole number of at least 0 words, and a whole number of milliseconds above 0 | 0 words and 2000 |
+| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | A JSON integer of at least 0 words, and one of at least 1 millisecond. Not `"2"` or `2.0` | 0 words and 2000 |
 | `session.audio.input.noise_reduction` | Only `null` | `null` |
 | `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` | `null` |
 | `session.audio.output.speed`, `response.audio.output.speed` | 1 | 1 |
 
-Anything else returns an `error` with `unsupported_parameter` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are unsupported, the error names one. Correct it and retry on the same connection.
-
-Some mistakes are refused without `error.code` or `error.param`: an interruption value outside its range, a `create_response` or `interrupt_response` that cannot be read as a boolean, such as `"maybe"`, `turn_detection` settings without a `type`, and text or a number where an object belongs.
+Anything else returns an `error` with the full path in `error.param` and your `event_id`. Its `error.code` is `invalid_value` for a wrong interruption value, a wrong value for a field under [Automatic turn detection](#automatic-turn-detection), `turn_detection` settings without a `type`, and a value of the wrong JSON type for an object, `model` or `language`. Otherwise it is `unsupported_parameter`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are wrong, the error names one. Correct it and retry on the same connection.
 
 Use 24 kHz, the rate that OpenAI clients expect: set `format` for both `input` and `output`, and check it in `session.updated` before you send audio. A session direction runs at 16 kHz while its `format` or `rate` is left out. To return to 16 kHz, send `"format": null` or `"rate": null`. A `format` without a `rate` keeps the earlier rate.
 
@@ -321,9 +319,9 @@ These values are accepted, and so is leaving a field out or sending `null`:
 | `session.temperature`, `response.temperature` | Only `null` | `unsupported_parameter` |
 | `session.truncation` | `"auto"`, which is the same as leaving it out. Not `"disabled"` or a retention ratio | `unsupported_parameter` |
 | `response.truncation` | Only `null` | `unsupported_parameter` |
-| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the session's [context budget](#choose-the-context-budget) | `invalid_value` for a number below 1, a number as large as the budget or a boolean |
+| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the session's [context budget](#choose-the-context-budget) | `invalid_value` |
 
-The `error` event carries the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. Any other wrong `max_output_tokens`, such as 2.5, returns `unknown_or_invalid_event` in `error.type` without a code or field.
+The `error` event carries the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues.
 
 A `max_output_tokens` in `response.create` overrides the session's for that reply, also when it is `"inf"`. [Realtime context limit](#realtime-context-limit) describes what the value does on macOS and Linux.
 
@@ -377,7 +375,7 @@ The end-of-turn model can wait longer than `silence_duration_ms` when a sentence
 
 A field that you leave out of a later update keeps its value. `null` restores its default. Changing to `turn_detection: null` and back to `server_vad` starts from the defaults, and so does a new session.
 
-A number that is not accepted returns an `error` with `invalid_value` in `error.code` and the full path in `error.param`. A wrong `create_response` or `interrupt_response` returns `unknown_or_invalid_event` in `error.type` without a code or field. Either way, the whole event is refused and no setting changes. Correct the value and retry on the same connection.
+A value that is not accepted returns an `error` with `invalid_value` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused and no setting changes. Correct the value and retry on the same connection.
 
 ## Letting the assistant speak first
 
