@@ -1,5 +1,6 @@
 """Run the pinned HF conversation using only assets prepared by Boubou."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -3694,6 +3695,62 @@ class Abandoned(Exception):
     """The client left before recognition completed."""
 
 
+class VoiceUnavailable(RuntimeError):
+    """A file of the shared voice changed, or cannot be read."""
+
+
+class Shared:
+    """The private voice that the person shares for this run, as both files were when Boubou started.
+
+    Only the voice's thread opens and closes it. After one failure it stays `gone`. No error names a file."""
+
+    def __init__(self, pinned, work):
+        self.id, self.code, self.language = pinned["id"], pinned["code"], pinned["language"]
+        self.files = pinned["files"]
+        # The voice looks its recording up by the resolved path. macOS keeps temporary files behind a link.
+        self.copy = Path(work).resolve() / "shared.wav"
+        self.clone, self.kept, self.gone = None, False, False
+
+    def open(self):
+        """Return a copy of the recording, its words and its language, if both files are still the same.
+
+        The copy holds the bytes that were checked, so it is the same voice until `close`."""
+        try:
+            if self.gone:
+                raise VoiceUnavailable
+            for file in self.files:
+                now = os.lstat(file["path"])
+                if file["version"] != [now.st_ino, now.st_size, *divmod(now.st_mtime_ns, 10**9),
+                                       *divmod(now.st_ctime_ns, 10**9)]:
+                    raise VoiceUnavailable
+            if not self.kept:
+                self.kept = True
+                recording, words = (Path(file["path"]).read_bytes() for file in self.files)
+                if [hashlib.sha256(read).hexdigest() for read in (recording, words)] != [
+                        file["sha256"] for file in self.files]:
+                    raise VoiceUnavailable
+                with open(os.open(self.copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
+                    copy.write(recording)
+                self.clone = str(self.copy), json.loads(words)["text"], self.code
+            return self.clone
+        except Exception:
+            self.gone = True
+            raise VoiceUnavailable from None
+
+    def close(self):
+        """Forget the words and delete the copy."""
+        self.clone = None
+        try:
+            self.copy.unlink(missing_ok=True)
+        except OSError:
+            self.gone = True
+        self.kept = False
+
+
+# The voice that `boubou serve --share-voice` names. run() sets it.
+shared = None
+
+
 def register_idle(app, wait_for_idle):
     """Confirm to the gateway that the last owner's work is over. `wait_for_idle` waits up to
     IDLE_PATIENCE seconds and says whether it is. Only the gateway can ask: it never relays this path.
@@ -3954,7 +4011,7 @@ SPEECH_RULES = (
 )
 
 
-def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, readable=lambda text: True):
+def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, readable=lambda text: True, shared=None):
     import asyncio
     import math
     import struct
@@ -3971,6 +4028,10 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, reada
     def unsettled():
         return invalid(None, f"The voice was still finishing earlier work after a {IDLE_PATIENCE}-second wait. "
                        "Try again later.", "runner_unavailable", 503)
+
+    def unavailable():
+        return invalid("voice", "This voice is no longer available. Choose another from /v1/audio/voices.",
+                       "voice_unavailable", 409)
 
     def wav_header(size):
         # A live WAV has no final length yet. Readers play it through the end of the HTTP body.
@@ -3995,6 +4056,8 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, reada
                         first = b"".join([part async for part in chunks])
                 except Unsettled:
                     error = unsettled()
+                except VoiceUnavailable:
+                    error = unavailable()
                 except Stalled:
                     error = invalid(None, f"The voice made no progress for {INFERENCE_IDLE} seconds. "
                                     "Ask the owner to check the voice model.", "runner_timeout", 504)
@@ -4111,7 +4174,12 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, reada
         if not isinstance(strict, bool):
             return invalid("strict_voice", "Set strict_voice to true or false.")
         selected = name.lower() if name.isascii() else ""
-        if selected not in voices:
+        # The gateway sends this header for clients with the key. To others the ID is unknown.
+        if shared and selected == shared.id and request.headers.get("boubou-shared-voice") == "live":
+            if shared.gone:
+                return unavailable()
+            speaker = shared.id
+        elif selected not in voices:
             if strict:
                 return invalid("voice", "Choose a listed voice.", "voice_not_found")
             # Keep the startup language as well as its speaker on fallback.
@@ -4274,7 +4342,8 @@ def read_aloud(*, whisper_model=None):
     MAX_FILE_BYTES = 25 * 1024 * 1024
 
     def invalid(param, message, code="invalid_request", status=400):
-        kind = "server_error" if status >= 500 else "invalid_request_error"
+        kind = ("server_error" if status >= 500 else "conflict_error" if status == 409
+                else "invalid_request_error")
         error = {"type": kind, "code": code, "param": param, "message": message}
         return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
 
@@ -4535,6 +4604,9 @@ def read_aloud(*, whisper_model=None):
                         if time.monotonic() >= deadline:
                             raise Stalled("The voice made no progress.") from None
                         continue
+                    # Not even audio that was ready before the voice changed.
+                    if shared and speaker == shared.id and shared.gone:
+                        raise VoiceUnavailable
                     deadline = time.monotonic() + INFERENCE_IDLE
                     audio = getattr(chunk, "audio", None)
                     if audio is None or chunk.cleanup_only or scope.is_stale(generation):
@@ -4557,7 +4629,7 @@ def read_aloud(*, whisper_model=None):
             return code is None or (left := kokoro_text(code, text)) == text or re.search(r"\w", left)
 
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
-                        wait_for_idle=lambda: wait_for_idle(unit), readable=readable)
+                        wait_for_idle=lambda: wait_for_idle(unit), readable=readable, shared=shared)
         # On a stop, the workers end before they release the last conversation or reading, but the server
         # waits for this answer. Boubou would kill the runner first.
         register_idle(app, lambda: wait_for_idle(unit, options["stop_event"],
@@ -4669,11 +4741,14 @@ def read_aloud(*, whisper_model=None):
 
 
 def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryDirectory):
+    global shared
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
+    pinned = os.environ.pop("BOUBOU_SHARED_VOICE", None)
     # Keep model-name aliases and compiled caches outside the verified package.
     with listener, folder(prefix="boubou-qwen-") as work:
         work = Path(work)
+        shared = Shared(json.loads(pinned), work) if pinned else None
         hub = work / "torch/hub"
         hub.mkdir(parents=True)
         silero = "snakers4_silero-vad_master"
