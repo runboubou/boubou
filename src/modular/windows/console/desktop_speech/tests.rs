@@ -1531,10 +1531,24 @@ fn every_end_takes_the_reason_out_of_the_menu() {
 #[test]
 fn two_sessions_in_turn_start_the_real_key_thread() {
     for _ in 0..2 {
-        let mut speech = Speech::start(menu(), Arc::default());
+        let mut speech = Speech::start(true, menu(), Arc::default()).unwrap();
         in_front(&mut speech);
         assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_launch_without_held_speech_offers_none_and_says_nothing_about_it() {
+    let (_folder, app, approvals, _) = approved_app();
+    let menu = menu();
+    let mut speech = Speech::start(false, menu, approvals);
+    assert!(speech.is_none());
+    for app in [GAME, app] {
+        assert!(!speech.offers_first(app) && !speech.offers(app));
+        assert_eq!(speech.switch(app), None);
+    }
+    assert_eq!(says(menu), None);
 }
 
 #[test]

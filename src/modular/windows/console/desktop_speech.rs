@@ -48,16 +48,23 @@ impl Speech {
     /// Starts the key thread. An accepted press opens the microphone. A process
     /// has one key thread at a time, so drop the last `Speech` first.
     /// `approvals` holds the programs that count for apps in the shared folder.
-    pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>, approvals: Arc<Approvals>) -> Self {
-        Self::new(
-            menu,
-            approvals,
-            super::mic::consent::denied(),
-            |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
-            Microphone::open_unless_denied,
-            super::mic::aside(Microphone::check),
-            Instant::now,
-        )
+    /// `None` without `held_speech`: no key is read, no microphone opens and no game gets voice.
+    pub(super) fn start(
+        held_speech: bool,
+        menu: &'static Mutex<Option<VoiceOff>>,
+        approvals: Arc<Approvals>,
+    ) -> Option<Self> {
+        held_speech.then(|| {
+            Self::new(
+                menu,
+                approvals,
+                super::mic::consent::denied(),
+                |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
+                Microphone::open_unless_denied,
+                super::mic::aside(Microphone::check),
+                Instant::now,
+            )
+        })
     }
 }
 
