@@ -5,13 +5,20 @@ use crate::{
     audio::CaptureFrame,
     link::Answering,
     live::{Controls, Intent, Model, drive, tests::DeviceQueue},
-    modular::{Voices, run_with},
+    modular::{
+        Server, Session, Voices,
+        desktop::{self, Action, Status},
+        run_with,
+    },
     talk::Panel,
     test_support::write_program,
 };
 use std::{
     net::TcpListener,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::{
+        Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
     thread::{self, Scope, ScopedJoinHandle},
 };
 use tungstenite::Message as Frame;
@@ -20,11 +27,17 @@ const EPOCH: &str = "k3h9x0qa";
 
 /// Loads until the file `loaded` appears, then passes each connection on to the test's own port.
 /// The file `end` holds its exit status, or nothing to go on, and an event of up to 125 bytes to
-/// send before that.
+/// send before that. If the file `stubborn` exists at its start, it only closes its connection
+/// then, and ignores SIGTERM. It fails to start while another one runs.
 const RUNNER: &str = r#"
-import os, pathlib, socket, sys, threading, time
+import fcntl, os, pathlib, signal, socket, sys, threading, time
 folder = pathlib.Path(__file__).parent
 assert os.environ["BOUBOU_LINK_KEY"]
+alone = open(folder / "alone", "w")
+fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+stubborn = (folder / "stubborn").exists()
+if stubborn:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 while not (folder / "loaded").exists():
     time.sleep(0.01)
 def pump(source, target):
@@ -41,7 +54,9 @@ def end():
     if event:
         client.sendall(b"\x81" + bytes([len(event)]) + event)
         time.sleep(0.6)
-    if status:
+    if stubborn:
+        client.shutdown(socket.SHUT_RDWR)
+    elif status:
         os._exit(int(status))
 threading.Thread(target=end, daemon=True).start()
 listener = socket.socket(fileno=int(os.environ["BOUBOU_RUNNER_SOCKET"]))
@@ -82,7 +97,8 @@ impl Package {
         fs::write(self.folder.0.join("loaded"), "").unwrap();
     }
 
-    /// Answers each conversation of the runner as `Scripted` does. The words "Fail." get no reply.
+    /// Answers each conversation of the runner as `Scripted` does. The words "Fail." get no reply,
+    /// and "Wait." none before the runner ends.
     fn serve(&self) {
         let listener = self.listener.try_clone().unwrap();
         thread::spawn(move || {
@@ -101,6 +117,7 @@ impl Package {
                         Ok(Frame::Text(text)) => {
                             if text.contains("conversation.item.create") {
                                 host.fails = text.contains("Fail.");
+                                host.hangs = text.contains("Wait.");
                             }
                             host.send_event(serde_json::from_str(&text).unwrap())
                                 .unwrap();
@@ -259,6 +276,27 @@ impl<'a> App<'a> {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Acknowledges what it has read and sends a typed turn.
+    fn turn(&mut self, epoch: &str, r#gen: u64, input: &str) {
+        let turn = json!({"e": epoch, "s": self.s + 2, "t": "turn", "id": format!("g{gen}"),
+            "gen": r#gen, "input": input, "state": {}, "offered": []});
+        let latest = status(epoch, self.s + 1, self.ack);
+        app(self.mailbox, self.version, [latest, turn]);
+        self.s += 2;
+    }
+
+    fn end_of(&mut self, epoch: &str, r#gen: u64) -> Value {
+        let id = format!("g{gen}");
+        self.until(epoch, |m| {
+            m["t"] == "say" && m["turn"] == id && m["final"] == true
+        })
+    }
+
+    fn answer(&mut self, epoch: &str, r#gen: u64, input: &str) -> Value {
+        self.turn(epoch, r#gen, input);
+        self.end_of(epoch, r#gen)
     }
 
     /// Waits for two more heartbeats, and returns the last.
@@ -446,4 +484,150 @@ fn a_runner_that_lost_its_model_says_so_also_after_the_reply_that_failed_for_it(
             assert!(since.elapsed() < Duration::from_secs(4));
         });
     }
+}
+
+/// The Mac app's setup with the stand-in runner. The files are ready once the test says so.
+struct MacSetup<'a> {
+    script: PathBuf,
+    prepared: Mutex<Receiver<Result<()>>>,
+    stopped: &'a AtomicBool,
+}
+
+impl desktop::Setup for MacSetup<'_> {
+    fn prepare(&self, _: &AtomicBool, _: &impl Fn(Status), _: bool) -> Result<()> {
+        let prepared = self.prepared.lock().unwrap();
+        while !self.stopped.load(Ordering::SeqCst) {
+            if let Ok(result) = prepared.recv_timeout(Duration::from_millis(10)) {
+                return result;
+            }
+        }
+        Err(crate::Cancelled.into())
+    }
+
+    fn prepare_actions(&self, _: &AtomicBool, _: &Mutex<(u64, u64)>) -> Result<()> {
+        unreachable!("the app asked for no actions")
+    }
+
+    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+        desktop::launch_script(&self.script, key, stop)
+    }
+
+    fn remove(&self) -> Result<()> {
+        unreachable!("nobody removed the files")
+    }
+}
+
+/// Ends the Mac app's loop, also when the test fails.
+struct Quit<'a>(Sender<Action>, &'a AtomicBool);
+
+impl Drop for Quit<'_> {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::SeqCst);
+        let _ = self.0.send(Action::Quit);
+    }
+}
+
+#[test]
+fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
+    const SECRET: &str = "/Users/mara/model.bin is damaged";
+    let (home, package) = (Home::new(), Package::new());
+    package.serve();
+    package.loaded();
+    let (act, actions) = channel();
+    let (prepare, prepared) = channel();
+    let stopped = AtomicBool::new(false);
+    let setup = MacSetup {
+        script: package.folder.0.join("mac.py"),
+        prepared: Mutex::new(prepared),
+        stopped: &stopped,
+    };
+    let window = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let quit = Quit(act, &stopped);
+        let (home, setup, window) = (&home, &setup, &window);
+        let app_loop = scope.spawn(move || {
+            let show = |status| {
+                if let Status::Attention(text) = status {
+                    window.lock().unwrap().push(text);
+                }
+            };
+            desktop::answer(setup, home.watch(&[]), &actions, true, &mut true, show)
+        });
+        let act = |action| quit.0.send(action).unwrap();
+        let told = |fix: &'static str| {
+            move |m: &Value| m["error"]["code"] == "not_ready" && m["error"]["fix"] == fix
+        };
+        let failed = "Open BouBou to see what went wrong, then choose Retry.";
+        let paused = "Open BouBou and choose Resume to finish the setup.";
+        let reader = home.add(READER);
+        let mut reading = App::hello(&reader, 2, READER, EPOCH);
+        let first = reading.until(EPOCH, told(GETTING_READY));
+
+        prepare.send(Err(anyhow::anyhow!(SECRET))).unwrap();
+        reading.until(EPOCH, told(failed));
+        assert_eq!(*window.lock().unwrap(), [SECRET]);
+        assert!(!json!(reader.host()).to_string().contains("mara"));
+        // The person can choose Pause just before the window shows the failure.
+        for retry in [false, true] {
+            if retry {
+                act(Action::Start);
+                reading.until(EPOCH, told(GETTING_READY));
+            }
+            act(Action::Pause);
+            reading.until(EPOCH, told(paused));
+        }
+        prepare.send(Ok(())).unwrap();
+        act(Action::Start);
+        reading.until(EPOCH, told(GETTING_READY));
+
+        prepare.send(Ok(())).unwrap();
+        let welcome = reading.until(EPOCH, welcomed(EPOCH));
+        assert_eq!(welcome["b"], first["b"]);
+        assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");
+
+        let end = package.folder.0.join("end");
+        fs::write(end.with_extension("partial"), "1\n").unwrap();
+        reading.turn(EPOCH, 2, "Wait.");
+        let sent = reading.s;
+        reading.until(EPOCH, |m| {
+            m["mode"] == "thinking" && m["ack"].as_u64() >= Some(sent)
+        });
+        fs::rename(end.with_extension("partial"), &end).unwrap();
+        assert_eq!(reading.end_of(EPOCH, 2)["text"], "What?");
+        let lost = reading.until(EPOCH, told(failed));
+        assert_eq!(lost["b"], first["b"]);
+        reading.heartbeats(EPOCH);
+        assert_eq!(window.lock().unwrap().len(), 2);
+
+        fs::remove_file(&end).unwrap();
+        let stubborn = package.folder.0.join("stubborn");
+        fs::write(&stubborn, "").unwrap();
+        act(Action::Start);
+        reading.until(EPOCH, told(GETTING_READY));
+        prepare.send(Ok(())).unwrap();
+        let again = reading.until(EPOCH, welcomed(EPOCH));
+        assert_eq!(again["b"], first["b"]);
+        assert!(again["s"].as_u64() > lost["s"].as_u64());
+        assert_eq!(reading.answer(EPOCH, 3, "Hi.")["text"], "Hello.");
+
+        // This runner takes ten seconds to go. The app and the window hear of it at once, and
+        // the next runner waits.
+        fs::write(end.with_extension("partial"), "\n").unwrap();
+        fs::rename(end.with_extension("partial"), &end).unwrap();
+        let since = Instant::now();
+        reading.until(EPOCH, told(failed));
+        reading.heartbeats(EPOCH);
+        assert_eq!(window.lock().unwrap().len(), 3);
+        fs::remove_file(&end).unwrap();
+        fs::remove_file(&stubborn).unwrap();
+        prepare.send(Ok(())).unwrap();
+        act(Action::Start);
+        reading.until(EPOCH, told(GETTING_READY));
+        assert!(since.elapsed() < Duration::from_secs(8));
+        reading.until(EPOCH, welcomed(EPOCH));
+        assert!(since.elapsed() > Duration::from_secs(9));
+        assert_eq!(reading.answer(EPOCH, 4, "Hi.")["text"], "Hello.");
+        drop(quit);
+        app_loop.join().unwrap().unwrap();
+    });
 }
