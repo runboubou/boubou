@@ -19,7 +19,8 @@ use tungstenite::Message as Frame;
 const EPOCH: &str = "k3h9x0qa";
 
 /// Loads until the file `loaded` appears, then passes each connection on to the test's own port.
-/// The file `end` holds its exit status, and an event of up to 125 bytes to send before that.
+/// The file `end` holds its exit status, or nothing to go on, and an event of up to 125 bytes to
+/// send before that.
 const RUNNER: &str = r#"
 import os, pathlib, socket, sys, threading, time
 folder = pathlib.Path(__file__).parent
@@ -40,7 +41,8 @@ def end():
     if event:
         client.sendall(b"\x81" + bytes([len(event)]) + event)
         time.sleep(0.6)
-    os._exit(int(status))
+    if status:
+        os._exit(int(status))
 threading.Thread(target=end, daemon=True).start()
 listener = socket.socket(fileno=int(os.environ["BOUBOU_RUNNER_SOCKET"]))
 listener.listen()
@@ -369,12 +371,18 @@ fn a_start_that_fails_or_is_cancelled_stops_answering() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_runner_that_lost_its_model_says_so_also_after_the_reply_that_failed_for_it() {
     const LOST: &str = "The local model stopped. Start Boubou again.";
     const FAILED: &str = "The modular runtime could not answer (status: failed)";
     let reply = r#"{"type":"response.done","response":{"id":"r","status":"failed"}}"#;
-    for (status, event, expected) in [(71, "", LOST), (71, reply, LOST), (1, reply, FAILED)] {
+    for (status, event, expected) in [
+        ("71", "", LOST),
+        ("71", reply, LOST),
+        ("1", reply, FAILED),
+        ("", reply, FAILED),
+    ] {
         let (home, package) = (Home::new(), Package::new());
         package.serve();
         package.loaded();
@@ -386,7 +394,9 @@ fn a_runner_that_lost_its_model_says_so_also_after_the_reply_that_failed_for_it(
             let folder = &package.folder.0;
             fs::write(folder.join("end-partial"), format!("{status}\n{event}")).unwrap();
             fs::rename(folder.join("end-partial"), folder.join("end")).unwrap();
+            let since = Instant::now();
             assert_eq!(format!("{:#}", run.end()), expected);
+            assert!(since.elapsed() < Duration::from_secs(4));
         });
     }
 }

@@ -542,7 +542,11 @@ exec "$@" </dev/null
     /// A runner's connections close a moment before it exits. Gives it that moment, so that
     /// [`Self::check`] tells a lost runner from one that still runs.
     fn await_exit(&mut self, stopped: &AtomicBool) {
-        let until = Instant::now() + Duration::from_secs(5);
+        self.await_exit_for(Duration::from_secs(5), stopped);
+    }
+
+    fn await_exit_for(&mut self, limit: Duration, stopped: &AtomicBool) {
+        let until = Instant::now() + limit;
         while self.check().is_ok() && Instant::now() < until && crate::check_cancel(stopped).is_ok()
         {
             thread::sleep(Duration::from_millis(20));
@@ -550,9 +554,15 @@ exec "$@" </dev/null
     }
 
     /// The error that ended a conversation, unless the runner lost its model, which is then the
-    /// cause. The runner exits for that only after the reply has failed.
+    /// cause. Only the Linux runner has a model process to lose. It exits for that about 0.6
+    /// seconds after the reply has failed.
     pub(super) fn explain(&mut self, error: anyhow::Error, stopped: &AtomicBool) -> anyhow::Error {
-        if error.is::<ReplyFailed>() || error.is::<tungstenite::Error>() {
+        if !cfg!(target_os = "linux") {
+            return error;
+        }
+        if error.is::<ReplyFailed>() {
+            self.await_exit_for(Duration::from_secs(2), stopped);
+        } else if error.is::<tungstenite::Error>() {
             self.await_exit(stopped);
         }
         match self.check() {
@@ -668,7 +678,7 @@ fn only_zombies(group: libc::pid_t) -> bool {
     found
 }
 
-/// `MODEL_STOPPED` in `packaging/qwen/cuda.py`. A runner from before it had this status goes on.
+/// `MODEL_STOPPED` in `packaging/qwen/cuda.py`.
 const MODEL_STOPPED: i32 = 71;
 
 /// The runner ended because its model process ended by itself.
