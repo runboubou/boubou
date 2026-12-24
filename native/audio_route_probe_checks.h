@@ -39,6 +39,14 @@ struct probe_sample {
     struct probe_use input, output;
 };
 
+// What told --stop-on-loss first: a listener on a selected device or on the device list, or a direct read.
+enum probe_signal { PROBE_NO_SIGNAL, PROBE_DEVICE_ALIVE, PROBE_DEVICE_LIST, PROBE_POLL };
+struct probe_stop {
+    enum probe_signal signal;
+    bool input_lost, output_lost;
+    uint64_t signal_ticks, stopped_ticks; // host time; 0 is never
+};
+
 // Everything one run observed. Flags stay set once seen.
 struct probe_run {
     bool input_lost, output_lost, census_changed, unreadable;
@@ -50,6 +58,8 @@ struct probe_run {
     double marker_gap; // seconds
     uint64_t buffers, sampled_buffers;
     struct probe_channel channel[PROBE_CHANNELS];
+    bool stop_on_loss;
+    struct probe_stop stop;
 };
 
 // These are exit codes. 1 means the probe stopped before a verdict and 2 means bad arguments.
@@ -138,12 +148,49 @@ static inline void probe_read_back(struct probe_run *run, struct probe_use input
     if ((!input.selected && !input.other) || (!output.selected && !output.other)) run->unreadable = true;
 }
 
+// alive is -1 if unreadable. That proves no loss, and neither does a device list that could not be read.
+static inline bool probe_lost(int alive, bool census_read, bool present) {
+    return alive == 0 || (census_read && !present);
+}
+
+// Whether to stop the session now. Only the first loss says so.
+static inline bool probe_stop_begin(struct probe_stop *stop, enum probe_signal signal,
+                                    bool input_lost, bool output_lost, uint64_t ticks) {
+    if (stop->signal || (!input_lost && !output_lost)) return false;
+    *stop = (struct probe_stop){.signal = signal, .input_lost = input_lost, .output_lost = output_lost, .signal_ticks = ticks};
+    return true;
+}
+
+// A stop that left the engine or a unit running is not complete.
+static inline void probe_stop_end(struct probe_stop *stop, bool running, uint64_t ticks) {
+    if (!running) stop->stopped_ticks = ticks;
+}
+
+// The poll can miss a device that came back quickly, so the signal counts as a loss too.
+static inline void probe_note_stop(struct probe_run *run, struct probe_stop stop) {
+    run->stop = stop;
+    if (stop.input_lost) run->input_lost = true;
+    if (stop.output_lost) run->output_lost = true;
+}
+
+static inline const char *probe_signal_name(enum probe_signal signal) {
+    switch (signal) {
+        case PROBE_DEVICE_ALIVE: return "device-alive";
+        case PROBE_DEVICE_LIST: return "device-list";
+        case PROBE_POLL: return "poll";
+        case PROBE_NO_SIGNAL: break;
+    }
+    return "none";
+}
+
 // A switch outranks the loss that caused it. Only device observations can report either one:
 // what the tap heard can make a run inconclusive, never prove a route.
+// A loss without the stop that --stop-on-loss asked for does not test that stop.
 static inline enum probe_verdict probe_verdict(const struct probe_run *run) {
     if (run->session_input_other || run->session_output_other ||
         run->readback_input_other || run->readback_output_other) return PROBE_UNEXPECTED_SWITCH;
-    if (run->input_lost || run->output_lost) return PROBE_ROUTE_LOST;
+    if (run->input_lost || run->output_lost)
+        return run->stop_on_loss && !run->stop.stopped_ticks ? PROBE_INCONCLUSIVE : PROBE_ROUTE_LOST;
     bool heard880 = false;
     for (unsigned i = 0; i < run->channels; i++) heard880 |= run->channel[i].heard880;
     if (run->census_changed || run->unreadable || run->input_stalled ||
