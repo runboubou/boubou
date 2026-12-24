@@ -1253,6 +1253,7 @@ def check_provider(voice):
     for case in LINK_CASES:
         asyncio.run(check_mlx_link(case, voice, MLX, lookup))
     asyncio.run(check_public_budget(voice, MLX, lookup))
+    asyncio.run(check_mlx_picture(voice, MLX, lookup))
     asyncio.run(check_mlx_call_usage(voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
@@ -2550,6 +2551,29 @@ async def check_public_budget(*args):
         list(link.speaker.process(end))
         link.service.finish_response(link.session, response_key=end.response_key)
         assert len(link.generated[-1]) + link.limit == before
+
+
+async def check_mlx_picture(*args):
+    """What happens today, not a promise: a picture is accepted, and the text model gets only its placeholder.
+    The messages are those of the Reachy Mini conversation app in test_cuda.py."""
+    link = PublicSession(*args)
+    text = link.template
+
+    def template(messages, tokenize, **options):
+        """Write a picture as the template of the pinned Qwen3.5 does."""
+        return text([{**message, "content": message["content"] if isinstance(message["content"], str) else "".join(
+            "<|image_pad|>" if "image_url" in part else part["text"] for part in message["content"])}
+            for message in messages], tokenize, **options)
+
+    link.model.tokenizer.apply_chat_template = template
+    await link.add("What do you see?")
+    link.config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+        type="function_call", call_id="call_1", name="camera", arguments='{"question": "What do you see?"}'))
+    await link.result("call_1", '{"image_attached": true}')
+    await link.add({"type": "message", "role": "user", "content": [
+        {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}]})
+    prompt = await link.reply()  # Completes without an error.
+    assert prompt.endswith("<user><|image_pad|><assistant>") and "/9j/" not in prompt, prompt
 
 
 async def check_mlx_call_usage(*args):
