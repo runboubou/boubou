@@ -1164,19 +1164,6 @@ class Fixture(unittest.TestCase):
         pid, work, host = json.loads((self.dir / name).read_text().splitlines()[0])
         return pid, Path(work) / host
 
-    def runner_stops(self):
-        """Return a check that this process, as the runner, got one SIGTERM of its own."""
-        stops = []
-        previous = signal.signal(signal.SIGTERM, lambda *_: stops.append(True))
-        self.addCleanup(signal.signal, signal.SIGTERM, previous)
-
-        def check():
-            deadline = time.monotonic() + 5
-            while not stops and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertEqual(stops, [True])
-        return check
-
 
 class Launch(Fixture):
     def test_failed_directory_open_leaves_no_directory(self):
@@ -1198,7 +1185,6 @@ class Launch(Fixture):
         node.parent.rmdir()
 
     def test_independent_launches_and_replaced_socket(self):
-        stopped = self.runner_stops()
         with cuda.model_socket(self.dir / "old") as (old, _), cuda.model_socket(self.dir / "new") as (new, _):
             pid, node = self.child("old")
             other, second = self.child("new")
@@ -1220,9 +1206,6 @@ class Launch(Fixture):
                     self.assertEqual(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED), other)
                 with socket.socket(socket.AF_UNIX) as conn, self.assertRaises(ConnectionRefusedError):
                     conn.connect(old)
-            stopped()
-        # Closing the other launch was no loss.
-        stopped()
         self.assertTrue(node.is_socket())
         for child in (pid, other):
             with self.assertRaises(ChildProcessError):
@@ -1252,13 +1235,84 @@ class Launch(Fixture):
                         os.waitpid(pid, os.WNOHANG)
 
 
+# The pinned threads with only the language model, in a process group of their own like the real runner.
+# Its s2s_pipeline.py needs torch, so this repeats how that module starts and stops them.
+WATCHED = r'''
+import signal, sys, tempfile, time
+from pathlib import Path
+from queue import Queue
+from threading import Event
+
+sys.path.insert(0, sys.argv[1])
+import cuda
+from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+from speech_to_speech.utils.thread_manager import ThreadManager
+
+root, mode = Path(sys.argv[2]), sys.argv[3]
+cuda.voice.RUNNER = root
+with tempfile.TemporaryDirectory(dir=root, prefix=mode + "-") as work, cuda.local_model(root / mode, Path(work)):
+    prompts = Queue()
+    model = ResponsesApiModelHandler(Event(), prompts, Queue(), setup_kwargs=dict(
+        base_url=cuda.MODEL_URL, model_name="qwen"))
+    if mode == "failed-start":
+        time.sleep(1)
+        raise RuntimeError("Another model failed")
+    if mode == "reply":
+        def process(prompt):
+            model._request([{"role": "user", "content": prompt}], {})
+            return ()
+
+        model.process = process
+        prompts.put("slow reply")
+    threads = ThreadManager([model])
+
+    def stop(*_):
+        time.sleep(0.3)  # A busy runner hears of the stop only after the model is gone.
+        threads.stop()
+
+    signal.signal(signal.SIGTERM, stop)
+    threads.start()
+    print("started", flush=True)
+    threads.wait()
+'''
+
+
 class Pipeline(Fixture):
+    def test_only_a_model_that_ends_by_itself_ends_the_runner_with_its_status(self):
+        environment = {name: value for name, value in os.environ.items() if "PRIVATE" not in value}
+        for mode, status in (("idle", 71), ("reply", 71), ("stop", 0), ("stop-group", 0), ("failed-start", 1)):
+            with self.subTest(mode):
+                runner = self.enterContext(subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", WATCHED, str(Path(cuda.__file__).parent), str(self.dir), mode],
+                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True))
+                self.addCleanup(runner.kill)
+                started = runner.stdout.readline()
+                self.assertEqual(started, "" if mode == "failed-start" else "started\n")
+                if mode == "reply":
+                    deadline = time.monotonic() + 10
+                    while "slow reply" not in (self.dir / mode).read_text():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                elif started:
+                    time.sleep(1)  # Nothing ends by itself.
+                    self.assertIsNone(runner.poll())
+                if status == 71:
+                    os.kill(self.child(mode)[0], signal.SIGTERM if mode == "idle" else signal.SIGKILL)
+                elif mode == "stop":
+                    runner.terminate()
+                elif mode == "stop-group":
+                    os.killpg(runner.pid, signal.SIGTERM)
+                _, errors = runner.communicate(timeout=20)
+                self.assertEqual(runner.returncode, status, errors)
+                self.assertEqual("The packaged language model stopped." in errors, status == 71)
+                self.assertEqual(list(self.dir.glob(mode + "-*")), [])
+
     def test_lost_model_stops_retries_and_late_requests(self):
         from queue import Queue
         from threading import Event
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
 
-        stopped = self.runner_stops()
         with cuda.local_model(self.dir / "lost"):
             model = ResponsesApiModelHandler(Event(), Queue(), Queue(), setup_kwargs=dict(
                 base_url=cuda.MODEL_URL, model_name="qwen", compact_history=True))
@@ -1280,7 +1334,6 @@ class Pipeline(Fixture):
                 with self.assertRaises(cuda.ModelError):
                     copy.responses.create(model="qwen", input="Late request")
                 send.assert_called_once()
-            stopped()
             model.cleanup()
 
     def test_in_flight_connection_cannot_send_to_the_next_launch(self):

@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -46,6 +45,8 @@ TTS = {
 MODEL_URL = "boubou://model/v1"
 # On cards older than RTX 30, the driver compiles GPU code during the first start.
 START_TIMEOUT = 300
+# The runner's exit status when its model ends by itself. Boubou knows it.
+MODEL_STOPPED = 71
 # The model server's context with its one slot. Realtime events that would overflow it are refused.
 CONTEXT_TOKENS = 32768
 
@@ -70,6 +71,21 @@ def stop_model(server):
         server.wait(timeout=5)
     except subprocess.TimeoutExpired:
         raise ModelError("The packaged language model did not stop.") from None
+
+
+def watch_model(server, stopping, work=None):
+    """End the runner, after removing its temporary folder `work`, if the model ends before `stopping`."""
+    while not stopping.wait(0.1):
+        if server.poll() is None:
+            continue
+        # Boubou stops the whole process group at once. The model can be gone before this runner knows.
+        if stopping.wait(0.5):
+            return
+        with suppress(OSError):
+            os.write(2, b"The packaged language model stopped.\n")
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        os._exit(MODEL_STOPPED)
 
 
 def model_peer(sock, server):
@@ -137,22 +153,15 @@ def bind_model(model, ready, stack):
         )
         stack.callback(stop_model, server)
 
-        closing = threading.Event()
-
-        def watch():
-            # A per-read timeout alone cannot bound trickling health or warm-up replies.
+        # A per-read timeout alone cannot bound trickling health or warm-up replies.
+        def deadline():
             if not ready.wait(START_TIMEOUT):
-                return server.kill()
-            # Leave the exit status to poll(), which may also have taken it already.
-            with suppress(ChildProcessError):
-                os.waitid(os.P_PID, server.pid, os.WEXITED | os.WNOWAIT)
-            if not closing.is_set():
-                # Every later reply would fail. Stop the runner, so that Boubou ends or replaces it.
-                os.kill(os.getpid(), signal.SIGTERM)
+                server.kill()
 
-        threading.Thread(target=watch, daemon=True).start()
+        watch = threading.Thread(target=deadline, daemon=True)
+        watch.start()
+        stack.callback(watch.join)
         stack.callback(ready.set)
-        stack.callback(closing.set)
 
         # Pin the socket inode. Drop the name and directory before probing,
         # even if the runner will be killed while the model is still loading.
@@ -226,7 +235,7 @@ def private_request():
 
 
 @contextmanager
-def local_model(model):
+def local_model(model, work=None):
     """Bind the LLM client before the handler captures it for summaries and warm-up."""
     from unittest.mock import patch
 
@@ -358,8 +367,17 @@ def local_model(model):
         def warm_up(model, send):
             send(model.client.with_options(max_retries=llm.WARMUP_MAX_RETRIES))
 
+        run_handler = handler.run
+
+        def run(model):
+            # The pipeline runs its handlers once all of them are ready. It sets stop_event before it lets the
+            # model go, so a failed start or a normal end is not taken for a lost model.
+            if server is not None:
+                threading.Thread(target=watch_model, args=(server, model.stop_event, work), daemon=True).start()
+            run_handler(model)
+
         with patch.object(llm, "OpenAI", client), \
-                patch.multiple(handler, _streaming_client=lambda model: model.client,
+                patch.multiple(handler, run=run, _streaming_client=lambda model: model.client,
                                _iter_stream_chunks_interruptibly=stream_chunks, _send_warmup=warm_up):
             yield
 
@@ -420,7 +438,7 @@ def arguments(model_id, cache, manifest, work):
         "--responses_api_base_url", MODEL_URL, "--responses_api_api_key", "",
         "--stream_batch_sentences", "1",
         *TTS[family](tts),
-    ], local_models(model, cache)
+    ], local_models(model, cache, work)
 
 
 run = partial(voice.run, prepare=arguments)
@@ -501,13 +519,14 @@ def parakeet_in_cache(root):
 
 
 @contextmanager
-def local_models(model, root):
-    with parakeet_in_cache(root), local_model(model):
+def local_models(model, root, work):
+    with parakeet_in_cache(root), local_model(model, work):
         yield
 
 
 def serve_transcription(cache, relative):
     """Serve the verified Parakeet asset on the inherited private listener."""
+    import signal
     import stat
     import tempfile
     from unittest.mock import patch
