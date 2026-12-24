@@ -229,10 +229,16 @@ def option(args, name):
             return value if equals or i + 1 == len(args) else args[i + 1]
 
 
-def other_language_model(extra):
-    """Whether pipeline options replace the packaged language model."""
-    return any(option(extra, name) is not None for name in (
-        "--llm-backend", "--model-name", "--responses-api-base-url", "--llm-is-vlm"))
+def takes_pictures(options, extra):
+    """Whether pipeline options choose a language model that gets pictures: one on another server, or a local one
+    that the runner loads as a vision model. The packaged one cannot see under any name or client."""
+    args = [*options, *extra]
+    if option(args, "--llm-backend") in ("responses-api", "chat-completions"):
+        # Without a URL, upstream uses OpenAI.
+        url = option(args, "--responses-api-base-url")
+        return url is None or url != option(options, "--responses-api-base-url")
+    vision = option(args, "--llm-is-vlm")  # The option alone means true.
+    return vision is not None and vision.lower() not in ("no", "false", "f", "n", "0")
 
 
 def reply_rule(model_id, options, extra=()):
@@ -2173,7 +2179,7 @@ RUNNER_RULES = (
 
 def keep_startup_voice(dispatch, pictures=False):
     """Reject public voice choices, unusable settings and pictures before the runner merges settings, adds an item
-    or queues a reply. A language model that the owner chose may see `pictures`."""
+    or queues a reply. Allow `pictures` if the owner chose a language model that gets them."""
     def requested(raw):
         kind = raw.get("type")
         if kind not in ("session.update", "response.create"):
@@ -4733,7 +4739,7 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         speak_by_sentence()
         use_listener(listener)
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None),
-                        pictures=other_language_model(extra))
+                        pictures=takes_pictures(options, extra))
         set_spoken_rules()
         end_input_on_request()
         speak_at_24k()

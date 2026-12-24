@@ -2683,15 +2683,36 @@ class Context(Fixture):
             (event,) = self.send("conversation.item.create", item=item)
             self.assertEqual((event.type, event.error.type), ("error", "unknown_or_invalid_event"))
 
-    def test_a_language_model_that_the_owner_chose_gets_pictures(self):
+    def test_only_a_language_model_that_the_owner_chose_gets_pictures(self):
         import asyncio
-        from unittest.mock import AsyncMock
+        from contextlib import nullcontext
+        from unittest.mock import AsyncMock, Mock
 
-        for extra, other in (((), False), (("--tts", "kokoro"), False), (("--llm_is_vlm",), True),
-                             (("--llm-backend", "chat-completions"), True), (("--model_name=other",), True),
-                             (("--responses_api_base_url", "http://127.0.0.1:1"), True)):
-            with self.subTest(extra=extra):
-                self.assertIs(cuda.voice.other_language_model(extra), other)
+        linux = ["--llm_backend", "responses-api", "--model_name", "qwen", "--responses_api_base_url", cuda.MODEL_URL]
+        mac = ["--llm_backend", "mlx-lm", "--model_name", "packaged"]
+        other = ("--responses_api_base_url", "http://127.0.0.1:1")
+        changes = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
+                   "drop_failure_text", "speak_by_sentence", "use_listener", "set_spoken_rules", "end_input_on_request",
+                   "speak_at_24k", "read_aloud", "set_reply_language", "wait_for_speech")
+        for options, extra, pictures in (
+                (linux, (), False), (linux, ("--tts", "kokoro"), False), (linux, other, True),
+                (linux, ("--llm-backend", "chat-completions"), False), (linux, ("--model-name=other",), False),
+                (linux, ("--llm_is_vlm",), False), (linux, ("--llm-backend", "chat-completions", *other), True),
+                (linux, ("--llm-backend", "transformers"), False),
+                (linux, ("--llm-backend", "transformers", "--llm_is_vlm"), True),
+                (mac, (), False), (mac, ("--model_name", "other"), False), (mac, other, False),
+                (mac, ("--llm_is_vlm",), True), (mac, ("--llm-is-vlm", "--tts", "kokoro"), True),
+                (mac, ("--llm_is_vlm", "true"), True), (mac, ("--llm_is_vlm", "false"), False),
+                (mac, ("--llm-is-vlm=False",), False), (mac, ("--llm-backend", "responses-api"), True),
+                (mac, ("--llm-backend", "responses-api", *other), True)):
+            with self.subTest(options=options, extra=extra), patch.dict(os.environ), \
+                    patch.object(sys, "pycache_prefix", sys.pycache_prefix), \
+                    patch.dict(sys.modules, {"speech_to_speech.s2s_pipeline": Mock()}), \
+                    patch.multiple(cuda.voice, private_channel=lambda: (nullcontext(), b"a" * 64),
+                                   **{name: Mock() for name in changes}):
+                cuda.voice.run("serve", "test", "cache", "manifest", *extra,
+                               prepare=lambda *_: (list(options), nullcontext()))
+                self.assertIs(cuda.voice.wait_for_speech.call_args.kwargs["pictures"], pictures)
         dispatch, picture = AsyncMock(), {"type": REACHY_MINI["picture"]["kind"], "item": REACHY_MINI["picture"]["item"]}
         asyncio.run(cuda.voice.keep_startup_voice(dispatch, pictures=True)("unit", "session", picture, "wire"))
         dispatch.assert_awaited_once_with("unit", "session", picture, "wire", transport_kind="websocket")
