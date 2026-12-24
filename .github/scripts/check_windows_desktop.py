@@ -961,7 +961,7 @@ def check(exe, data):
     owner, window = launch(exe, env)
     command = value(RUN, "BouBou")
     if command is None or command[1] != winreg.REG_SZ or \
-            os.path.normcase(command[0]) != os.path.normcase(f'"{exe}"'):
+            os.path.normcase(command[0]) != os.path.normcase(f'"{exe}" --background'):
         raise AssertionError(f"The first launch must start this executable with Windows: {command}")
     if value(OWN, OFFERED) is None:
         raise AssertionError("The first launch must remember that it turned Start with Windows on")

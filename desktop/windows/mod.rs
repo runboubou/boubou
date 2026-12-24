@@ -80,13 +80,17 @@ pub fn main() -> ExitCode {
     }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
-    let runner = Developer::read(std::env::args_os().collect());
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let background = take_background(&mut args);
+    let runner = Developer::read(args);
     let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
     let (_owner, folder) = match claimed {
         Ok((Some(owner), folder)) => (owner, folder),
-        // Another BouBou already runs for this user: show it instead.
+        // Another BouBou already runs for this user: show it instead, if a person asked for it.
         Ok((None, _)) => {
-            tray::reveal();
+            if !background {
+                tray::reveal();
+            }
             return ExitCode::SUCCESS;
         }
         Err(_) => return ExitCode::FAILURE,
@@ -159,7 +163,16 @@ fn installer_hook(mut args: impl Iterator<Item = OsString>) -> Option<InstallerH
         .then_some(parsed)
 }
 
-/// Options for a developer who installed a T1 runner by hand. Start with Windows passes none.
+/// Whether Windows started BouBou at sign-in. If so, no option is left.
+fn take_background(args: &mut Vec<OsString>) -> bool {
+    let background = args.iter().skip(1).eq([startup::BACKGROUND]);
+    if background {
+        args.truncate(1);
+    }
+    background
+}
+
+/// Options for a developer who installed a T1 runner by hand.
 #[derive(Parser)]
 #[command(name = "boubou-desktop")]
 struct Developer {
@@ -329,6 +342,24 @@ mod tests {
             &["--veloapp-updated", version],
         ] {
             assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_command_of_start_with_windows_is_a_background_launch() {
+        let (nothing, wrong) = (Ok(None), Err(Trouble::Options));
+        for (args, background, runner) in [
+            (&["boubou-desktop"][..], false, &nothing),
+            (&["boubou-desktop", "--background"], true, &nothing),
+            (
+                &["boubou-desktop", "--background", "--runner=r"],
+                false,
+                &wrong,
+            ),
+        ] {
+            let mut args = args.iter().map(OsString::from).collect();
+            assert_eq!(take_background(&mut args), background);
+            assert_eq!(&Developer::read(args), runner);
         }
     }
 
