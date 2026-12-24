@@ -191,12 +191,18 @@ game. No workflow sets them yet, so this includes the signed installer.
 The app checks the PC first and requests nothing if BouBou cannot run on it. It
 then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a
 download, tries one reply without a microphone or sound. Games that say hello
-meanwhile are told to wait and link afterwards. The app opens no window and shows
-no notification. Its menu says **Checking**, **Preparing** with the size of the
+meanwhile are told to wait and link afterwards. The app shows no notification.
+Its menu says **Checking**, **Preparing** with the size of the
 download, **Testing** or **Ready**, and offers **Pause** and **Resume**. A pause
 lasts until **Resume**, also after a restart. If something fails, the menu says
 why and offers **Try again**, or **Repair** for damaged files. Each launch checks
 the files and replaces damaged ones.
+
+Until the runner is ready, a small window shows the same with a progress bar. It
+opens when a person starts the app, but not when Windows does, which passes
+`--background`. **Run in background**, Esc and closing hide it, and the setup goes
+on. Start the app again or choose **Show setup** in the menu to bring it back. It
+closes by itself once BouBou is ready.
 
 An ordinary launch offers typing and spoken replies, but
 [no voice](#answer-games-from-the-desktop-app).
