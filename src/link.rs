@@ -1344,22 +1344,43 @@ impl Epoch {
             "Cannot link with {} {}. {fix}",
             self.hello.game, self.hello.game_version
         )));
+        self.refuse(Refusal {
+            field: Some(field.into()),
+            minimum: Some(minimum),
+            maximum: Some(maximum),
+            ..Refusal::new(Code::UnsupportedSetting, fix)
+        });
+        true
+    }
+
+    /// Ends the session, and tells the app so in a new welcome on its epoch.
+    fn refuse(&mut self, refusal: Refusal) {
         self.talking = false;
         self.promoting = false;
         self.receipts.clear();
         self.welcome = Welcome {
             b: self.welcome.b.clone(),
             boubou: self.welcome.boubou.clone(),
-            error: Some(Refusal {
-                field: Some(field.into()),
-                minimum: Some(minimum),
-                maximum: Some(maximum),
-                ..Refusal::new(Code::UnsupportedSetting, fix)
-            }),
+            error: Some(refusal),
             ..Welcome::default()
         };
         self.queue(Body::Welcome(self.welcome.clone()));
-        true
+    }
+
+    /// The runner is gone. Fails the request that it was working on or that waited for it.
+    fn fail_ask(&mut self, out: &mut Out, now: Instant) {
+        self.deliver(Some(DeliveryStatus::Failed));
+        self.expire_ask(out, now);
+        let running = self
+            .response
+            .take_if(|response| matches!(response.target, Target::Ask(_)));
+        let id = match running.map(|response| response.target) {
+            Some(Target::Ask(id)) => Some(id),
+            _ => self.ask.take().map(|(ask, _)| ask.id),
+        };
+        if let Some(id) = id {
+            self.queue(Body::Answer(Answer::failed(id, Failure::Error)));
+        }
     }
 
     fn configuring(&self) -> bool {
@@ -3652,15 +3673,7 @@ impl Game {
         let dirty = pending.is_some() && !clear_due;
         let before = epoch.next_s;
         if let Some(now) = runner_failed {
-            epoch.deliver(Some(DeliveryStatus::Failed));
-            epoch.expire_ask(&mut self.link.out, now);
-            let id = match epoch.response.take().map(|response| response.target) {
-                Some(Target::Ask(id)) => Some(id),
-                _ => epoch.ask.take().map(|(ask, _)| ask.id),
-            };
-            if let Some(id) = id {
-                epoch.queue(Body::Answer(Answer::failed(id, Failure::Error)));
-            }
+            epoch.fail_ask(&mut self.link.out, now);
             // Admit messages under the usual pause, backlog and ordering rules.
             let _ = epoch.file(now);
         }

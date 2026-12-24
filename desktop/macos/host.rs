@@ -376,6 +376,7 @@ pub fn run(
 
             // Keep finding, reading and acknowledging mailboxes even during a cold download or load.
             link::desktop::find_games(&mut mailboxes, &mut games);
+            let mut lost = None;
             for (index, game) in games.iter_mut().enumerate() {
                 let owns = selected.as_ref().is_some_and(|(i, _)| *i == index);
                 game.waits(if failed {
@@ -391,7 +392,8 @@ pub fn run(
                     .as_mut()
                     .filter(|_| owns)
                     .map(|(server, session)| (server, session, &captured));
-                game.tick(
+                let talks = talk.is_some();
+                let result = game.tick(
                     talk,
                     true,
                     false,
@@ -399,8 +401,28 @@ pub fn run(
                     &mut Captions,
                     &mut panel,
                     &stop,
-                )?;
+                );
                 speaker.forget();
+                match result {
+                    Err(error) if talks => lost = Some(error),
+                    result => _ = result?,
+                }
+            }
+            if let Some((server, _)) = &mut running
+                && let Err(error) = server.check()
+            {
+                lost = Some(error);
+            }
+            if let Some(error) = lost
+                && let Some((index, _)) = &selected
+            {
+                games[*index].runner_lost(Instant::now());
+                cancel.store(true, Ordering::Release);
+                assistance = Assistance::Waiting;
+                running = None;
+                ready = false;
+                failed = true;
+                show(Status::Attention(error.to_string()));
             }
             if let Some((index, epoch)) = &selected
                 && games[*index].reserved() != Some(epoch)
@@ -497,9 +519,8 @@ pub fn run(
                 assistance = Assistance::Waiting;
             }
             if let Some((index, _)) = eligible
-                && let Some((server, _)) = &mut running
+                && running.is_some()
             {
-                server.check()?;
                 let game = &mut games[*index];
                 if !game.linked() {
                     game.activate_text(PROFILE);

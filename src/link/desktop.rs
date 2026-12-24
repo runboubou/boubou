@@ -70,7 +70,7 @@ pub(crate) enum Waiting {
     Busy,
     /// The person paused the setup.
     Paused,
-    /// The setup failed. Only the person can start another try.
+    /// The setup failed or the runner stopped. Only the person can start another try.
     Failed,
 }
 
@@ -285,6 +285,22 @@ impl Game {
             error.fix = fix.into();
             epoch.queue(Body::Welcome(epoch.welcome.clone()));
         }
+    }
+
+    /// The runner stopped. Ends the current turn or request and keeps the app waiting on its
+    /// epoch, where `activate_text` can open a fresh session with another runner.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn runner_lost(&mut self, now: Instant) {
+        self.linked = None;
+        let link = &mut self.link;
+        if let Some(epoch) = &mut link.epoch
+            && epoch.talking
+        {
+            epoch.lose_runner(&mut link.out, now);
+            // The app hears of it even if the runner takes a moment to go.
+            publish_current(&self.writer, link, now);
+        }
+        link.out.runner.clear();
     }
 
     /// Opens the conversation of a game that was told to wait. `voice` says whether to offer held
@@ -513,5 +529,67 @@ impl Game {
     #[cfg(any(windows, test))]
     pub(crate) fn takes_speech(&self) -> bool {
         self.linked() && !self.configuring() && !self.assistance_pending()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Epoch {
+    /// Ends the current turn or request, and tells the app to wait for the person.
+    fn lose_runner(&mut self, out: &mut Out, now: Instant) {
+        out.note("The runner stopped".into());
+        self.take_speech();
+        self.fail_ask(out, now);
+        // Nobody could follow up on a proposal.
+        self.waiting.retain(|body| !matches!(body, Body::Act(_)));
+        self.sent.retain(|msg| !matches!(msg.body, Body::Act(_)));
+        let answering = match self.response.take().map(|response| response.target) {
+            Some(Target::Reply(reply)) => Some(reply),
+            _ => None,
+        };
+        // The app may have carried out the action, so this must not ask the player again.
+        let acting = std::mem::take(&mut self.calls)
+            .into_values()
+            .map(|(reply, _)| ReplyTo {
+                after_action: true,
+                ..reply
+            })
+            .find(|reply| !reply.spoke && reply.r#gen >= self.r#gen);
+        let queued = std::mem::take(&mut self.next)
+            .into_iter()
+            .find(|next| match next {
+                Next::Event(_, Event { r#gen, .. })
+                | Next::Reply(ReplyTo { r#gen, .. })
+                | Next::Reading { r#gen, .. } => *r#gen >= self.r#gen,
+            });
+        let failed = Some(DeliveryStatus::Failed);
+        // A line that still waits for a paused app is the end of the current turn.
+        if self.delivery.is_none() {
+            match (answering.or(acting), queued) {
+                (Some(reply), _) | (None, Some(Next::Reply(reply))) => self.unanswered(reply, true),
+                (None, Some(Next::Event(_, event))) => {
+                    let line = event.reply.unwrap_or_default();
+                    self.end(event.id, event.r#gen, line, failed);
+                }
+                (
+                    None,
+                    Some(Next::Reading {
+                        subtitle_for: Some(turn),
+                        r#gen,
+                        text,
+                    }),
+                ) => self.end(turn, r#gen, text, failed),
+                _ => {}
+            }
+        }
+        // A fallback line is only shown.
+        self.next.clear();
+        // The end of the turn goes before the welcome.
+        let _ = self.file(now);
+        self.tools.clear();
+        self.runner_session = None;
+        self.context_tokens = None;
+        self.awaiting_state = None;
+        let fix = Waiting::Failed.fix();
+        self.refuse(protocol::Refusal::new(Code::NotReady, fix));
     }
 }
