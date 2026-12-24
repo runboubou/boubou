@@ -15,6 +15,10 @@ from websockets.exceptions import ConnectionClosed
 SESSION = "stand-in"
 CONTEXT = "[context, not said by the user]"
 FAIL = "Fail now."
+# The real runner ends with this status when its model does.
+MODEL_STOPPED = 71
+LOSE_MODEL = "Lose the model."
+REPORT_LOST_MODEL = "Report an error and lose the model."
 heard = []
 
 
@@ -43,6 +47,12 @@ async def converse(connection):
     async def answer(request):
         if heard[-1] == FAIL:
             os._exit(1)
+        if heard[-1] == LOSE_MODEL:
+            os._exit(MODEL_STOPPED)
+        if heard[-1] == REPORT_LOST_MODEL:
+            await send("error", error={"message": "private-fixture"})
+            await connection.wait_closed()
+            os._exit(MODEL_STOPPED)
         reply = {"id": request["event_id"], "metadata": request["response"]["metadata"]}
         await send("response.created", response={**reply, "status": "in_progress"})
         await send("response.output_audio_transcript.delta", response_id=reply["id"],

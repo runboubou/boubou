@@ -39,7 +39,10 @@ mode, report = sys.argv[1:]
 key = os.environ["LLAMA_API_KEY"]
 print("private output " + key, file=sys.stderr)
 if mode == "exit":
-    sys.exit(7)
+    os.close(1)
+    os.close(2)
+    time.sleep(0.3)
+    os._exit(7)
 if mode == "silent":
     time.sleep(30)
 
@@ -282,6 +285,16 @@ class LaunchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no worker"), launch:
                 self.fail("Exposed an unverified endpoint")
         self.assertTrue(supervision.closing.is_set())
+        self.assertIs(supervision.model_stopped, False)
+        self.assert_reaped()
+
+    def test_an_exit_during_startup_is_noted_after_the_output_ends(self):
+        self.mode = "exit"
+        supervision = launch_llama.Supervision(Event())
+        with self.assertRaises(RuntimeError):
+            with launch_llama.launch(self.server, self.model, luid=1234, node=2, _supervision=supervision):
+                self.fail("Exposed an unverified endpoint")
+        self.assertIs(supervision.model_stopped, True)
         self.assert_reaped()
 
     def test_timeout_during_loading_and_slow_headers(self):
@@ -299,8 +312,10 @@ class LaunchTest(unittest.TestCase):
             with self.launch():
                 raise KeyboardInterrupt
         self.assert_reaped()
-        with self.launch() as server:
+        supervision = launch_llama.Supervision(Event())
+        with launch_llama.launch(self.server, self.model, luid=1234, node=2, _supervision=supervision) as server:
             self.child.kill()
             self.child.wait(timeout=5)
             self.assertIsNotNone(server.process.poll())
+        self.assertIs(supervision.model_stopped, True)
         self.assert_reaped()

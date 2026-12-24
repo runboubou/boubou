@@ -11,7 +11,7 @@ use super::{
     connection::Connection,
     console::desktop_state::Showing,
     decision::Package,
-    verify,
+    exit, verify,
 };
 use anyhow::{Context, Result, bail, ensure};
 use cpal::StreamInstant;
@@ -311,6 +311,7 @@ impl Owner {
 
     /// Stop after `error`. A cancelled runner may close the session before the
     /// owner sees the flag, so the cancellation replaces the error it caused.
+    /// So does a stopped model, which only the runner's exit status names.
     fn abandon(&mut self, error: anyhow::Error) -> anyhow::Error {
         let cancelled = self
             .running
@@ -321,9 +322,9 @@ impl Owner {
             verify::recheck(&run.root);
         }
         match self.stop() {
-            Err(error) => error,
+            Err(error) if cancelled => error,
             Ok(()) if cancelled => Cancelled("T1 session cancelled.").into(),
-            Ok(()) => error,
+            stopped => exit::settle(Err(error), stopped).unwrap_err(),
         }
     }
 
@@ -643,8 +644,13 @@ struct Child {
 impl Child {
     fn check(&self, watcher: &JoinHandle<Result<()>>) -> Result<()> {
         ensure!(!self.cancelled(), Cancelled("T1 session cancelled."));
+        let stopping = self.stopping();
+        let exited = self.process.wait(0);
+        if !stopping && let Ok(Some(status)) = exited {
+            return Err(exit::unexpected(status));
+        }
         ensure!(
-            !self.stopping() && !watcher.is_finished() && matches!(self.process.wait(0), Ok(None)),
+            !stopping && !watcher.is_finished() && exited.is_ok(),
             "The T1 runner stopped."
         );
         Ok(())
@@ -661,8 +667,8 @@ impl Child {
     fn watch(&self, control: File) -> Result<()> {
         // Retire descendants on an unexpected exit even if the caller never polls.
         while !self.stopping() {
-            if let Some(code) = self.process.wait(50)? {
-                bail!("The T1 runner exited unexpectedly (status {code}).");
+            if let Some(status) = self.process.wait(50)? {
+                return Err(exit::unexpected(status));
             }
         }
         drop(control);
@@ -680,7 +686,7 @@ impl Child {
         match status {
             Some(0) => Ok(()),
             _ if self.cancelled() => Ok(()),
-            Some(code) => bail!("The T1 runner failed to stop cleanly (status {code})."),
+            Some(status) => Err(exit::unclean(status)),
             None => bail!("The T1 runner timed out during shutdown."),
         }
     }

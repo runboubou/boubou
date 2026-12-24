@@ -2,6 +2,7 @@
 
 import os
 import platform
+import runpy
 import shutil
 import socket
 import struct
@@ -210,6 +211,18 @@ class HandoffTest(unittest.TestCase):
             with patch.object(sys, "argv", ["boubou_runner", *args]), self.assertRaises(ValueError):
                 boubou_runner.main()
         inherit.assert_not_called()
+
+    def test_only_the_status_leaves_the_runner(self):
+        stopped = RuntimeError("private-fixture")
+        stopped.exit_status = 71
+        api = Mock()
+        for error, status in ((stopped, 71), (RuntimeError("private-fixture"), 1), (SystemExit("private-fixture"), 1)):
+            api.GetFileType.side_effect = error
+            with (self.subTest(status=status), patch.dict(sys.modules, {"_winapi": api}),
+                  patch.object(sys, "platform", "win32"), patch.object(sys, "argv", ["boubou_runner", "8"]),
+                  patch.object(os, "set_handle_inheritable", create=True), self.assertRaises(SystemExit) as ended):
+                runpy.run_path(boubou_runner.__file__, run_name="__main__")
+            self.assertEqual(ended.exception.code, status)
 
 
 if __name__ == "boubou_realtime":

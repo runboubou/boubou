@@ -430,6 +430,7 @@ pub(crate) fn serve(
         return Err(Trouble::Occupied);
     };
     use super::{
+        exit,
         playback::Speaker,
         runner::{Cancelled, Owner},
     };
@@ -557,7 +558,7 @@ pub(crate) fn serve(
         if stopped.is_ok() {
             lifecycle.stopped(attempt);
         }
-        result.and(stopped)?;
+        exit::settle(result, stopped)?;
     }
 }
 
@@ -587,6 +588,7 @@ fn host<W: Write>(
     inputs: impl FnOnce(&mut W) -> Result<Inputs>,
 ) -> Result<()> {
     use super::{
+        exit,
         playback::Speaker,
         runner::{Cancelled, Owner},
     };
@@ -643,7 +645,7 @@ fn host<W: Write>(
     }
     // An orderly stop can take seconds, so the game's last messages go out first.
     drop(game);
-    result.and(owner.stop())
+    exit::settle(result, owner.stop())
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@ restart, Start with Windows on only at the first launch, a second launch that op
 it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
 runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
 for action assistance gets it once its files are verified, apps in the shared folder link one after
-the other, and the menu approves a program for voice in one of them."""
+the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
+executable is beside this one, both name a model that stopped."""
 
 import ctypes
 import hashlib
@@ -65,6 +66,7 @@ CHAT_ONLY = ["BouBou\tConnected", "Chat only. BouBou could not get its action fi
              "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
           "Try again"]
+MODEL_STOPPED = ["The local model stopped.", FAILED[1], "Try again"]
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -550,6 +552,14 @@ def check_games(exe, data, env):
         wait(lambda: game.said > reported + 1, "the game to report again")
         quiet(exe, env, owner, "until the game starts over")
 
+    with Game(mailbox, "e6y3u0lp").playing() as game:
+        says(exe, env, owner, CONNECTED)
+        answered(game, "Before the model stops.")
+        game.type("Lose the model.")
+        explained(exe, env, owner, MODEL_STOPPED)
+        try_again(exe, env, owner)
+        wait(game.welcomed_again, "the next attempt to welcome the game again")
+
     with Game(mailbox, "t6z1b9hu", "projectzomboid").playing() as game:
         # More rows follow if voice does not work on this machine.
         wait(lambda: opened(exe, env, owner)[:2] == ["BouBou\tConnected", "Project Zomboid"],
@@ -601,7 +611,18 @@ def check_games(exe, data, env):
         close(owner, window)
 
     (work / "loaded").touch()
+    check_console(exe.with_name("boubou.exe"), env, work / "Moved 语音", work / "pair/index.json", pin)
     check_shared_folder(exe, data / "apps", env, options)
+
+
+def check_console(exe, env, runner, index, pin):
+    """`boubou run` names a model that stopped in the middle of a typed turn, although it hears of
+    an error first."""
+    result = subprocess.run([exe, "run", runner, index, "--index-sha256", pin], env=env, timeout=60,
+                            input=b"Report an error and lose the model.\n", capture_output=True)
+    last = result.stderr.splitlines()[-1:]
+    if result.returncode != 1 or last != [b"boubou: The local model stopped. Start BouBou again."]:
+        raise AssertionError(f"The console must name the stopped model, not say {last}")
 
 
 def check_shared_folder(exe, apps, env, options):

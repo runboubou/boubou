@@ -10,6 +10,9 @@ pub(crate) mod verify;
 #[path = "../chat/connection.rs"]
 mod connection;
 
+#[cfg(any(windows, test))]
+mod exit;
+
 // The CLI verifies an installation and talks with it from a console.
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]

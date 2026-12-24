@@ -2,7 +2,9 @@
 //! for its menu.
 
 use super::mic::MicError;
-use crate::windows::{adapter::Unfit, playback::PlaybackError, verify::Unverified};
+use crate::windows::{
+    adapter::Unfit, exit::ModelStopped, playback::PlaybackError, verify::Unverified,
+};
 
 /// Games get no answer until the person does something about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +27,8 @@ pub(crate) enum Trouble {
     Driver,
     /// The sound output was lost during a game.
     Sound,
+    /// The local model's process ended by itself.
+    Model,
     /// Anything else: the runner, lock file, game folder, mailbox or playback failed.
     Failed,
 }
@@ -41,6 +45,7 @@ impl Trouble {
             Self::Memory => "This graphics card has too little memory.",
             Self::Driver => "The NVIDIA driver is too old.",
             Self::Sound => "The sound output stopped or changed.",
+            Self::Model => "The local model stopped.",
             Self::Failed => "BouBou stopped answering games.",
         }
     }
@@ -56,7 +61,7 @@ impl Trouble {
             Self::OldCard | Self::Memory => "It needs an NVIDIA RTX card with 8 GB or more.",
             Self::Driver => "Install version 616.92 or later, then try again.",
             Self::Sound => "Check your speakers or headset, then try again.",
-            Self::Failed => "Try again, or quit BouBou and start it again.",
+            Self::Model | Self::Failed => "Try again, or quit BouBou and start it again.",
         }
     }
 
@@ -71,6 +76,8 @@ impl From<anyhow::Error> for Trouble {
     fn from(error: anyhow::Error) -> Self {
         if error.is::<Unverified>() {
             Self::Files
+        } else if error.is::<ModelStopped>() {
+            Self::Model
         } else if let Some(unfit) = error.downcast_ref() {
             match unfit {
                 Unfit::Missing => Self::Card,
@@ -150,11 +157,13 @@ impl From<MicError> for VoiceOff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::{adapter::select_card, turn::playback, verify::runner_until};
+    use crate::windows::{
+        adapter::select_card, exit::unclean, turn::playback, verify::runner_until,
+    };
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 10] = [
+    const TROUBLES: [Trouble; 11] = [
         Trouble::Options,
         Trouble::VoiceProgram,
         Trouble::Occupied,
@@ -164,6 +173,7 @@ mod tests {
         Trouble::Memory,
         Trouble::Driver,
         Trouble::Sound,
+        Trouble::Model,
         Trouble::Failed,
     ];
 
@@ -234,6 +244,8 @@ mod tests {
             (Unfit::TooOld.into(), Trouble::OldCard),
             (Unfit::Memory.into(), Trouble::Memory),
             (Unfit::Driver.into(), Trouble::Driver),
+            (unclean(71), Trouble::Model),
+            (unclean(1), Trouble::Failed),
             (playback(PlaybackError::OutputLost), Trouble::Sound),
             (playback(PlaybackError::OutputUnavailable), Trouble::Failed),
             (playback(PlaybackError::QueueFull), Trouble::Failed),

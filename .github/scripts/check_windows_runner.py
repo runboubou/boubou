@@ -30,10 +30,11 @@ SESSION_CASES = (
     "session-wrong-audio", "session-after-wrong-audio",
     "session-cancelled", "session-after-cancelled",
     "session-crash", "session-after-crash",
+    "session-model", "session-after-model",
     "session-recording",
     "session-recording-revoked", "session-after-recording-revoked",
 )
-CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", "loading", "closing", *SESSION_CASES, "host")
+CASES = ("clean", "plain", "failure", "model", "crash", "cancel", "stuck", "loading", "closing", *SESSION_CASES, "host")
 NO_LAUNCH = ("selection-unverified", "selection-stale", "selection-cancelled")
 PRIVATE = "private-fixture"
 LOOPBACK = "127.0.0.1"
@@ -280,6 +281,10 @@ def websocket_fixture(sock, stop, case, key, link):
                     (case / "turn-started").touch()
                     await expect_disconnect()
                     return
+                if name == "session-model":
+                    await send("error", error={"message": PRIVATE})
+                    await expect_disconnect()
+                    return
                 if name == "session-held":
                     # A tap cancels the reply and sends nothing. The held take
                     # that follows is heard and answered.
@@ -387,20 +392,25 @@ def serve(sock, stop, **options):
     digest = hashlib.sha256(key + (link or "").encode()).hexdigest()
     (case / "runner").write_text(f"{os.getpid()} {sock.getsockname()[1]} {digest}")
     session = case.name.startswith("session-")
-    if not session and case.name not in ("failure", "cancel", "stuck", "loading", "closing"):
+    if not session and case.name not in ("failure", "model", "cancel", "stuck", "loading", "closing"):
         sock.listen()
     child = subprocess.Popen(
         [sys.executable, "-I", "-B", "-m", "boubou_realtime", "child"],
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    if case.name == "failure":
+    failure = RuntimeError("private-fixture")
+    if case.name in ("model", "session-model"):
+        failure.exit_status = 71  # As boubou_realtime.ModelStopped has it.
+    if case.name in ("failure", "model"):
         wait(case / "fail")
-        raise RuntimeError("private-fixture")
+        raise failure
     if session:
         websocket_fixture(sock, stop, case, key.decode(), link)
     else:
         assert stop.wait(45)
     (case / "stopped").touch()
+    if case.name == "session-model":
+        raise failure
     if case.name in ("stuck", "loading", "closing", "host"):
         time.sleep(120)
     if case.name == "clean":
@@ -486,7 +496,7 @@ def exercise(case, host):
             host.wait(timeout=5)
         elif name == "crash":
             _winapi.TerminateProcess(process, 42)
-        elif name == "failure":
+        elif name in ("failure", "model"):
             (case / "fail").touch()
         else:
             (case / "action").touch()
@@ -557,10 +567,10 @@ def exercise(case, host):
         assert (case / "update").exists() == (name != "session-refused")
     if name != "host":
         assert host.poll() is None
-        assert (case / "stopped").exists() == (name not in ("failure", "crash", "session-crash"))
+        assert (case / "stopped").exists() == (name not in ("failure", "model", "crash", "session-crash"))
         if name == "cancel":
             (case / "retired").touch()
-        elif name in ("failure", "crash"):
+        elif name in ("failure", "model", "crash"):
             (case / "action").touch()
         wait(case / "done", host)
         (case / "next").touch()

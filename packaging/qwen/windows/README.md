@@ -387,7 +387,7 @@ descendant holding a second port. It checks ordinary shutdown, startup
 failure and cancellation, forced cleanup, and runner and host crashes.
 The Realtime cases check 24 kHz session setup, delayed listening, a typed
 reply, and retirement after a refusal, missing or incorrect acknowledgement,
-cancellation or runner exit. One case links a game that says hello
+cancellation, runner exit or a stopped model. One case links a game that says hello
 through a real mailbox folder before the session opens. One case replaces the session on a loaded runner that is briefly busy. In another, the runner stays busy until the host gives up.
 The same host starts a fresh session after each failure. The unrelated control process must survive every case.
 
@@ -663,8 +663,9 @@ Use little-endian fields without padding (`<4sQBH64s32s628s`).
 
 Keep the write end open without sending more data. Closing it signals
 stop, including during startup. The runner calls [`serve`](boubou_realtime.py)
-once with the reserved socket. It exits with status 0 on owner stop or 1
-on an invalid or truncated handoff, extra data or service failure.
+once with the reserved socket. It exits with status 0 on owner stop, 71 if
+the model process ended by itself, or 1 on an invalid or truncated handoff,
+extra data or any other service failure.
 
 The listener opens after [model startup](launch_llama.py), one `qwen` warmup,
 all six workers and ASGI startup. Connect to `/v1/realtime` over WebSocket
@@ -673,10 +674,11 @@ at a time and rejects HTTP requests, including WebRTC offers.
 
 `serve()` returns on owner stop. An invalid socket raises `ValueError`.
 Startup failure, an unexpected pipeline stop or a worker or model exit
-raises `RuntimeError`. The service closes the listener and connections,
+raises `RuntimeError`, as `ModelStopped` if the model process ended by itself.
+The service closes the listener and connections,
 joins the workers, then leaves `application()`, which closes the model
 client before reaping the server. If cleanup stalls for ten seconds,
-the runner exits with status 1. Never replay a turn after failure.
+the runner exits with the same status, 71 or 1. Never replay a turn after failure.
 
 The builder copies [voice.py](../voice.py) unchanged as `boubou_voice.py`.
 Its hooks apply to the whole process. The context suppresses Python logs
