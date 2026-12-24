@@ -9,7 +9,7 @@ use crate::{
     link::Game,
     modular::{Server, Session},
     next_event, progress,
-    talk::{Note, Panel},
+    talk::{Note, Panel, plain},
     trace,
     voice::{MAX_TURN_SAMPLES, PendingAudio, Segment, Voice},
 };
@@ -628,6 +628,12 @@ fn take_turns(
                 Output::Done => {
                     panel.reply_done();
                     speaker.finish();
+                }
+                Output::Failed(message) => {
+                    // The runner forgets this reply. A position in it could pass for a stop by the user.
+                    speaker.clear(audio, panel)?;
+                    panel.reply_done();
+                    panel.notice(&plain(&format!("The reply failed. {message}")));
                 }
                 // The rest of an interrupted reply is muted, and so is its end.
                 Output::SpeechStarted | Output::Interrupted => speaker.finish(),

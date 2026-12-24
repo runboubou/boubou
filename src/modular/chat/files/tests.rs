@@ -121,7 +121,7 @@ fn a_turn_without_a_complete_spoken_reply_fails() {
             "The reply has no speech",
         ),
         (
-            vec![json!({"type":"error","error":{"message":"broken"}})],
+            vec![json!({"type":"error","error":{"type":"response_failed","message":"broken"}})],
             "broken",
         ),
     ] {

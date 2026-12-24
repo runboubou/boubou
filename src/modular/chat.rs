@@ -693,8 +693,7 @@ impl std::fmt::Display for ModelStopped {
 
 impl std::error::Error for ModelStopped {}
 
-/// The runner itself reported a failure. That ends the conversation, but the runner can take
-/// another one.
+/// The runner itself reported a failure. It can take another conversation after this one.
 #[derive(Debug)]
 struct ReplyFailed(String);
 
@@ -718,6 +717,9 @@ pub(crate) struct Session {
     push_to_talk: bool,
     /// The key is held. A reply created now answers an earlier turn, which key-down cancelled.
     held: bool,
+    /// A failed reply is an error, as for a phone page or recordings. The terminal goes on, unless
+    /// the conversation no longer fits. A runner that lost its language model exits by itself.
+    ends_on_failure: bool,
 }
 
 // Opening a fresh runner session can take longer than the microphone queue.
@@ -763,6 +765,7 @@ impl Session {
             item: None,
             push_to_talk,
             held: false,
+            ends_on_failure: false,
         })
     }
 
@@ -866,10 +869,19 @@ impl Session {
         Ok(match event["type"].as_str().unwrap_or_default() {
             // The runner keeps its own estimate of what was heard.
             "error" if event["error"]["event_id"] == HEARD => None,
-            "error" => bail!(ReplyFailed(format!(
-                "Modular runtime: {}",
-                event["error"]["message"]
-            ))),
+            "error" => {
+                let error = &event["error"];
+                let message = format!("Modular runtime: {}", error["message"]);
+                // Once the conversation no longer fits, every later reply fails as well.
+                ensure!(
+                    error["type"] == "response_failed" && error["code"] != "input_too_long",
+                    ReplyFailed(message)
+                );
+                // It names no reply, but only the current one can fail. The end of that one follows.
+                let muted = self.response.is_some() && self.muted == self.response;
+                self.muted = self.response.clone();
+                self.failed(message, muted)?
+            }
             "input_audio_buffer.speech_started" => {
                 if self.response.is_some() {
                     self.muted = self.response.clone();
@@ -903,25 +915,32 @@ impl Session {
                 Some(Output::Audio(pcm.map(i16::from_le_bytes).collect()))
             }
             "response.done" => {
-                let status = event["response"]["status"].as_str().unwrap_or_default();
-                if !matches!(status, "completed" | "cancelled" | "incomplete") {
-                    let message =
-                        format!("The modular runtime could not answer (status: {status})");
-                    ensure!(status != "failed", ReplyFailed(message));
-                    bail!(message);
-                }
-                if self.response.as_deref() == id {
+                // A late end must not end the reply that came after it.
+                let late = self.response.is_some() && self.response.as_deref() != id;
+                if !late {
                     self.response = None;
                 }
                 if muted {
                     self.muted = None;
-                    None
-                } else {
-                    Some(Output::Done)
+                }
+                let status = event["response"]["status"].as_str().unwrap_or_default();
+                let message = format!("The modular runtime could not answer (status: {status})");
+                match status {
+                    "completed" | "cancelled" | "incomplete" => {
+                        (!muted && !late).then_some(Output::Done)
+                    }
+                    "failed" => self.failed(message, muted || late)?,
+                    _ => bail!(message),
                 }
             }
             _ => None,
         })
+    }
+
+    /// One reply failed. `known` if the user stopped it or was already told.
+    fn failed(&self, message: String, known: bool) -> Result<Option<Output>> {
+        ensure!(!self.ends_on_failure, ReplyFailed(message));
+        Ok((!known).then_some(Output::Failed(message)))
     }
 
     pub(crate) fn read(&mut self) -> Result<Option<Value>> {
@@ -950,6 +969,7 @@ pub(super) fn from_browser(
                 continue;
             }
         };
+        session.ends_on_failure = true;
         let (mut browser, captured) = guest.start();
         let result = live::converse(
             live::Model::Modular(server, &mut session),
@@ -1745,13 +1765,16 @@ time.sleep(20)
     }
 
     #[test]
-    fn closing_the_terminal_ends_a_modular_conversation() {
+    fn a_failed_reply_is_shown_and_closing_the_terminal_ends_the_conversation() {
         use std::os::unix::net::UnixStream;
         crate::tests::hang_up(
-            "modular::chat::tests::closing_the_terminal_ends_a_modular_conversation",
-            "Ctrl+C exits",
+            "modular::chat::tests::a_failed_reply_is_shown_and_closing_the_terminal_ends_the_conversation",
+            "The reply failed. Modular runtime: \"No voice.\"",
             || {
                 let (mut session, runner) = session(|socket| {
+                    send(socket, created("r1"));
+                    send(socket, no_voice());
+                    send(socket, done("r1", "failed"));
                     let _ = socket.read();
                 });
                 let mut server = Server {
@@ -2042,7 +2065,7 @@ time.sleep(20)
     }
 
     #[test]
-    fn runner_errors_and_failed_replies_end_the_session() {
+    fn errors_that_the_next_reply_would_meet_too_end_the_session() {
         for (event, message, reported) in [
             (
                 json!({"type":"error","error":{"message":"bad event"}}),
@@ -2050,8 +2073,9 @@ time.sleep(20)
                 true,
             ),
             (
-                json!({"type":"response.done","response":{"id":"r1","status":"failed"}}),
-                "status: failed",
+                json!({"type":"error","error":{"type":"response_failed","code":"input_too_long",
+                    "message":"no room"}}),
+                "no room",
                 true,
             ),
             // Not a report but a broken protocol, so a service does not go on with this runner.
@@ -2077,6 +2101,280 @@ time.sleep(20)
             assert!(format!("{error:#}").contains(message), "{error:#}");
             assert_eq!(error.is::<ReplyFailed>(), reported, "{error:#}");
             server.join().unwrap();
+        }
+    }
+
+    fn created(id: &str) -> Value {
+        json!({"type":"response.created","response":{"id":id}})
+    }
+
+    fn done(id: &str, status: &str) -> Value {
+        json!({"type":"response.done","response":{"id":id,"status":status}})
+    }
+
+    fn no_voice() -> Value {
+        json!({"type":"error","error":{"type":"response_failed","message":"No voice."}})
+    }
+
+    #[test]
+    fn a_failed_reply_is_told_once_and_the_next_one_works() {
+        let told = "Modular runtime: \"No voice.\"";
+        let ended = "The modular runtime could not answer (status: failed)";
+        for (failure, message) in [
+            (vec![no_voice(), done("r1", "failed")], told),
+            (vec![done("r1", "failed")], ended),
+            // The end comes late, during the next reply.
+            (vec![no_voice(), created("r2"), done("r1", "failed")], told),
+        ] {
+            let (mut session, server) = session(move |socket| {
+                let next = !failure.contains(&created("r2"));
+                send(socket, created("r1"));
+                for event in failure {
+                    send(socket, event);
+                }
+                if next {
+                    send(socket, created("r2"));
+                }
+                send(socket, audio("r2", &[2]));
+                send(socket, done("r2", "completed"));
+                // Speech that starts after the failure cancels nothing.
+                assert_eq!(receive(socket)["type"], "input_audio_buffer.append");
+            });
+            assert_eq!(next(&mut session), Output::Failed(message.into()));
+            if message == told {
+                assert!(!session.interrupt(false).unwrap());
+            }
+            assert_eq!(next(&mut session), Output::Audio(vec![2]));
+            assert_eq!(next(&mut session), Output::Done);
+            session.send(&[5; APPEND_SAMPLES]).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stopped_reply_that_then_fails_says_nothing() {
+        let (mut session, server) = session(|socket| {
+            send(socket, created("r1"));
+            send(socket, audio("r1", &[1]));
+            assert_eq!(receive(socket)["type"], "response.cancel");
+            for event in [no_voice(), done("r1", "failed"), heard("Go on.")] {
+                send(socket, event);
+            }
+        });
+        assert_eq!(next(&mut session), Output::Audio(vec![1]));
+        assert!(session.interrupt(false).unwrap());
+        assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
+        server.join().unwrap();
+
+        // The reply that failed before the stopped one ends only now.
+        let (mut session, server) = self::session(|socket| {
+            for event in [created("r1"), no_voice(), created("r2"), audio("r2", &[2])] {
+                send(socket, event);
+            }
+            assert_eq!(receive(socket)["type"], "response.cancel");
+            for event in [
+                done("r1", "failed"),
+                done("r2", "cancelled"),
+                heard("Go on."),
+            ] {
+                send(socket, event);
+            }
+        });
+        assert_eq!(
+            next(&mut session),
+            Output::Failed("Modular runtime: \"No voice.\"".into())
+        );
+        assert_eq!(next(&mut session), Output::Audio(vec![2]));
+        assert!(session.interrupt(false).unwrap());
+        assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
+        server.join().unwrap();
+    }
+
+    /// The first reply fails after some speech. The user talks again before the runner has ended it.
+    #[test]
+    fn a_held_or_automatic_turn_works_after_a_failed_reply() {
+        use crate::{
+            audio::{CapturedAudio, Device},
+            gaps::Stats,
+            live::Intent,
+            talk::Panel,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        /// Plays nothing. `state` counts what it was told: speech, a stop, speech, its end.
+        struct Queue {
+            samples: Vec<i16>,
+            state: Arc<AtomicUsize>,
+            dropped: usize,
+        }
+        impl Device for Queue {
+            fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
+                self.samples.extend(pcm);
+                self.state.fetch_max(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<()> {
+                assert_eq!(self.samples, [2; 4_800], "only the second reply");
+                self.state.store(3, Ordering::SeqCst);
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<usize> {
+                if self.state.load(Ordering::SeqCst) == 1 {
+                    self.dropped = self.samples.len();
+                    self.state.store(2, Ordering::SeqCst);
+                }
+                Ok(self.samples.drain(..).count())
+            }
+            fn pending_samples(&self) -> usize {
+                self.samples.len()
+            }
+            fn take_stats(&mut self) -> Option<Stats> {
+                None
+            }
+            fn check_error(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        /// Talks once at the start and once after the failure. The microphone always runs.
+        struct User {
+            manual: bool,
+            state: Arc<AtomicUsize>,
+            turns: usize,
+            /// Frames since the turn began.
+            frames: Option<usize>,
+            microphone: std::sync::mpsc::Sender<CaptureFrame>,
+        }
+        impl live::Controls for User {
+            fn next(&mut self, _: &mut Panel) -> Result<Option<Intent>> {
+                const SPOKEN: usize = 10;
+                if self.state.load(Ordering::SeqCst) == 2 * self.turns && self.turns < 2 {
+                    self.turns += 1;
+                    self.frames = Some(0);
+                    return Ok(self.manual.then_some(Intent::Talk));
+                }
+                let speaks = self.frames.is_some_and(|frames| frames < SPOKEN);
+                let frame = CapturedAudio {
+                    samples: vec![if speaks { 9 } else { 0 }; FRAME],
+                    captured_at: Instant::now(),
+                    near_end_speech: speaks,
+                    playback: None,
+                };
+                self.microphone.send(CaptureFrame::Samples(frame))?;
+                if let Some(frames) = &mut self.frames {
+                    *frames += 1;
+                    if *frames == SPOKEN {
+                        return Ok(self.manual.then_some(Intent::Talk));
+                    }
+                }
+                Ok(None)
+            }
+        }
+        /// Reads until the user speaks, and until the key is released if there is one.
+        fn turn(socket: &mut WebSocket<TcpStream>, manual: bool, mut spoken: impl FnMut()) {
+            let mut heard = false;
+            loop {
+                let event = receive(socket);
+                if event["type"] == "boubou.input_audio_boundary" {
+                    assert!(manual && heard);
+                    return;
+                }
+                assert_eq!(event["type"], "input_audio_buffer.append");
+                let pcm = STANDARD.decode(event["audio"].as_str().unwrap()).unwrap();
+                if !heard && pcm.contains(&9) {
+                    heard = true;
+                    spoken();
+                    if !manual {
+                        return;
+                    }
+                }
+            }
+        }
+
+        for manual in [true, false] {
+            let state = Arc::new(AtomicUsize::new(0));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (seen, stop) = (state.clone(), stopped.clone());
+            let runner = thread::spawn(move || {
+                let until = |wanted| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while seen.load(Ordering::SeqCst) < wanted {
+                        assert!(Instant::now() < deadline, "state {wanted}");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                let mut socket = accept(&listener);
+                set_up(&mut socket);
+                turn(&mut socket, manual, || {});
+                send(&mut socket, created("r1"));
+                send(&mut socket, audio("r1", &[1; 4_800]));
+                until(1);
+                send(&mut socket, no_voice());
+                until(2);
+                let mut peer = WebSocket::from_raw_socket(
+                    socket.get_ref().try_clone().unwrap(),
+                    tungstenite::protocol::Role::Server,
+                    None,
+                );
+                turn(&mut socket, manual, || {
+                    send(&mut peer, audio("r1", &[1; 4_800]));
+                    send(&mut peer, done("r1", "failed"));
+                });
+                send(&mut socket, created("r2"));
+                send(&mut socket, audio("r2", &[2; 4_800]));
+                send(&mut socket, done("r2", "completed"));
+                until(3);
+                stop.store(true, Ordering::SeqCst);
+                while socket.read().is_ok() {}
+            });
+            let mut session = Session::connect(
+                TcpStream::connect(address).unwrap(),
+                address,
+                "private-test-key",
+                manual,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let mut server = Server {
+                address,
+                channel: None,
+                child: Command::new("sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+                output: Arc::default(),
+                readers: Vec::new(),
+                stopped: false,
+                stuck: Arc::default(),
+            };
+            let (microphone, captured) = std::sync::mpsc::channel();
+            let mut device = Queue {
+                samples: Vec::new(),
+                state: state.clone(),
+                dropped: 0,
+            };
+            let mut user = User {
+                manual,
+                state: state.clone(),
+                turns: 0,
+                frames: None,
+                microphone,
+            };
+            live::drive(
+                live::Model::Modular(&mut server, &mut session),
+                &mut device,
+                &captured,
+                &stopped,
+                manual,
+                None,
+                &mut user,
+            )
+            .unwrap();
+            assert_eq!(device.dropped, 4_800, "{manual}");
+            drop(session);
+            runner.join().unwrap();
         }
     }
 
