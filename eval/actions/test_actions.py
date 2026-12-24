@@ -18,13 +18,14 @@ from score import measure, score
 class Fixtures(unittest.TestCase):
     def test_frozen_corpora(self):
         train, a, b = (read(name) for name in ("train", "a", "b"))
-        self.assertEqual([len(d["cases"]) for d in (train, a, b)], [6156, 420, 500])
+        self.assertEqual([len(d["cases"]) for d in (train, a, b)], [6950, 420, 500])
         self.assertTrue(train["domains"].keys().isdisjoint(a["domains"] | b["domains"]))
         for name, digest in {
             "a": "73456a26c4cb1bcd228b76f745f9c16b4683f6040ce06b7af78c7dd8659c0cad",
             "b": "2d17af1e88aaf22a08feb53d767e52e8ceb0ecb3733a573f11fc497acdcf1e5d",
-            "train": "66f3772daf0b28d742e0b0a50918890a5df4f34ed8014bdcd6c7beb1874c8bae",
+            "train": "c06ce1adb8ffdccf3fef4749b721740fa22131b385ba16520615d350fef7d290",
             "paired": "9f2935cc0028e99dfd3bc713d2ce4f78beba0902166d12591e202fc71045798f",
+            "reports": "dee74397580f3e925716ec20c30033b1e4d074576a7c8696672e8e1c1f3a763e",
             "history": "97b45912006a63b385e07974b73e38798400f7d01814416c718a30b340434cd0",
             "lantern": "067de3d0dee268c7cc379c3e92253fa09f053b67ed981631ce484df4d985ca89",
             "lantern_live": "8cf9ae77c9ebd4c0709cba73c6cd70beac54a9557b87d01ba373e1f9a3ce875c",
@@ -49,6 +50,45 @@ class Fixtures(unittest.TestCase):
                             self.assertGreaterEqual(value, field["minimum"])
                         if "maximum" in field:
                             self.assertLessEqual(value, field["maximum"])
+
+    def test_newer_training_cases_only_follow_the_older_ones(self):
+        cases = read("train")["cases"]
+        newer = [c for c in cases if c["id"].startswith("s-")]
+        self.assertEqual(cases[-794:], newer)
+        for group, split in ((cases[:-794], (1010, 5130)), (cases, (1130, 5804))):
+            in_dev = [c["domain"] in encoder.DEV for c in group if c["offered"]]
+            self.assertEqual((sum(in_dev), len(in_dev) - sum(in_dev)), split)
+        # Without the newer lines, the file is the one that trained R2-S1.
+        lines = (ROOT / "train.json").read_text(encoding="utf-8").splitlines(keepends=True)
+        older = "".join(line for line in lines if not line.startswith('    {"id": "s-')).replace("},\n  ]", "}\n  ]")
+        self.assertEqual(hashlib.sha256(older.encode()).hexdigest(),
+                         "66f3772daf0b28d742e0b0a50918890a5df4f34ed8014bdcd6c7beb1874c8bae")
+
+    def test_labels_name_offered_tools(self):
+        train, reports = read("train"), read("reports")
+        newer = [(train, c) for c in train["cases"] if c["id"].startswith("s-")]
+        for data, c in newer + [(reports, c) for c in reports["cases"]]:
+            with self.subTest(case=c["id"]):
+                self.assertTrue(offered(data, c))  # A name that the app does not have is an error.
+                self.assertEqual(len(c["expect"]), 1)
+                self.assertIn(c["expect"][0], c["offered"] if c["kind"] == "request" else ["talk"])
+                self.assertTrue(c["history"])
+                self.assertEqual(c["history"][-1]["role"], "assistant")
+
+    def test_reports_are_held_out(self):
+        reports, train = read("reports"), read("train")
+        self.assertEqual(Counter(c["kind"] for c in reports["cases"]),
+                         {"request": 157, "chat": 98, "trap": 55, "unavailable": 9})
+        self.assertEqual(Counter(c["situation"] for c in reports["cases"]), {
+            "words": 44, "talk": 51, "closing": 26, "fresh": 52, "offer-yes": 32, "offer-no": 22,
+            "failed-retry": 32, "failed-talk": 20, "repeat": 21, "answer": 19})
+        self.assertEqual(len(reports["domains"]), 8)
+        for name in ("train", "a", "b", "paired"):
+            self.assertTrue(reports["domains"].keys().isdisjoint(read(name)["domains"]), name)
+
+        def said(case):
+            return case["line"].strip().lower(), json.dumps(case["history"]).lower()
+        self.assertTrue({said(c) for c in reports["cases"]}.isdisjoint(said(c) for c in train["cases"]))
 
     def test_history_prefixes_and_matched_contrasts(self):
         data = read("history")
@@ -146,6 +186,22 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(encoder.options(data, case)[0], encoder.TALK)
         self.assertEqual(encoder.target(dict(offered=["one", "two"], expect=["talk", "two"])), [0.5, 0, 0.5])
 
+    def test_seed_and_scored_set_come_from_the_command_line(self):
+        for mode, options, seed, scored in (("train", [], 1, None), ("train", ["--seed", "3"], 3, None),
+                                            ("evaluate", [], 1, "b"), ("evaluate", ["--set", "reports"], 1, "reports")):
+            torch = MagicMock()
+            with patch.dict(sys.modules, {"torch": torch}), patch.object(encoder, "Encoder"), \
+                    patch.object(encoder, "digest", return_value=encoder.BASE), \
+                    patch.object(encoder.random, "seed") as python, \
+                    patch.object(encoder, "train") as train, patch.object(encoder, "evaluate") as evaluate, \
+                    patch.object(sys, "argv", ["encoder.py", mode, "model", "out", *options]):
+                encoder.main()
+            python.assert_called_once_with(seed)
+            torch.manual_seed.assert_called_once_with(seed)
+            self.assertEqual((train.call_count, evaluate.call_count), (mode == "train", mode == "evaluate"))
+            if scored:
+                self.assertEqual(evaluate.call_args.args[-1], scored)
+
     def test_selection_does_not_need_b(self):
         cases = [dict(kind="chat"), dict(kind="request", expect=["pick"])]
         self.assertEqual(encoder.threshold(cases, [(0.1, "pick"), (0.13, "pick")]), 0.13)
@@ -193,6 +249,18 @@ class Scoring(unittest.TestCase):
             result = dict(measure(dict(case, offered=[name], expect=[name]), row, "route"))
             self.assertFalse(result["miss"])
             self.assertNotIn("exact_call", result)
+
+    def test_reports_are_counted_by_situation_without_arguments(self):
+        cases = [c for c in read("reports")["cases"] if c["situation"] in ("repeat", "words")]
+        for stage, chosen in (("route", lambda name: {"route": name}),
+                              ("proposal", lambda name: {"calls": [dict(self.call, name=name)]})):
+            rows = [dict(id=c["id"], sample=0, stage=stage, status="completed", **chosen(c["offered"][0]))
+                    for c in cases]
+            total = score(cases, rows, stage, 1)
+            self.assertEqual(total["words"]["negative_call"], [44, 44])
+            self.assertEqual(total["repeat"]["miss"], [0, 21])
+            self.assertEqual(total["all"]["incomplete"], [0, 65])
+            self.assertNotIn("exact_call", total["all"])
 
     def test_duplicate_requires_both_replays_and_one_effect(self):
         case = dict(self.case, id="duplicate", outcome="done")
@@ -607,6 +675,31 @@ class Replay(unittest.TestCase):
     @staticmethod
     def spoken(text):
         return HistoryCLI.message(text, content=[{"type": "output_audio", "transcript": text}])
+
+    def test_reports_run_from_replay_to_score(self):
+        cases = read("reports")["cases"]
+        sockets = []
+        client = MagicMock(connect=lambda url, proxy: Socket(sockets))
+        with tempfile.TemporaryDirectory() as directory:
+            out = str(Path(directory) / "rows.jsonl")
+            argv = ["replay.py", out, "--set", "reports", "--samples", "1", "--decision-model", "enabled",
+                    "--build", "test-build", "--model", "test-model"]
+            with patch.dict(sys.modules, {"websockets.sync.client": client}), patch.object(sys, "argv", argv), \
+                    patch.object(replay, "wait_until_idle"), patch("sys.stdout"):
+                replay.main()
+            command = [sys.executable, str(ROOT / "score.py"), "proposal", out, "--set", "reports", "--samples", "1"]
+            run = subprocess.run(command, capture_output=True, text=True)
+            command[2] = "effect"
+            self.assertIn("--set reports supports only", subprocess.run(command, capture_output=True, text=True).stderr)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertRegex(run.stdout, r"incomplete +0/319 ")
+        self.assertRegex(run.stdout, r"\nfailed-retry\n  incomplete +0/32 .*\n  miss +32/32 ")
+        for socket, case in zip(sockets, cases, strict=True):
+            items = [event["item"] for event in socket.sent if event["type"] == "conversation.item.create"]
+            spoken = [(item["role"], item["content"][0]["text"]) for item in items]
+            turns = [(turn["role"], turn["text"]) for turn in case["history"]]
+            self.assertEqual(spoken[:len(turns)], turns)
+            self.assertEqual(len(spoken) - len(turns), bool(case["state"]))
 
     def test_live_conversations_keep_their_own_replies_as_history(self):
         data = read("lantern_live")

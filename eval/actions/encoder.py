@@ -1,4 +1,7 @@
-"""Reference implementation of the R2-S1 training and routing experiment (CUDA)."""
+"""Reference implementation of the R2-S1 and R3-S3 training and routing experiments (CUDA).
+
+Both use this recipe. R2-S1 is seed 1 on the 6,156 older cases, R3-S3 is seed 3 on all of train.json. See README.md.
+"""
 import argparse
 import hashlib
 import json
@@ -124,7 +127,7 @@ def train(encoder, source, out):
         return sum(-(torch.tensor(y, device="cuda") * z.float().log_softmax(-1)).sum()
                    for (_, y), z in zip(chunk, scores))
 
-    # R2-S1 measured the initial loss before training. Dropout here advances its RNG.
+    # Both checkpoints measured the initial loss before training. Dropout here advances its RNG.
     with torch.inference_mode():
         initial = sum(float(loss(dev[i:i + 8])) for i in range(0, len(dev), 8)) / len(dev)
     print(f"epoch=0 dev_loss={initial:.8f}", flush=True)
@@ -169,12 +172,12 @@ def threshold(cases, predictions):
     return min((n / 100 for n in range(5, 100)), key=cost)
 
 
-def evaluate(encoder, checkpoint, out):
+def evaluate(encoder, checkpoint, out, scored):
     import torch
 
     encoder.net.eval()
     with torch.inference_mode(), out.open("x", encoding="utf-8") as stream:
-        for split in ("a", "b"):
+        for split in ("a", scored):
             data = read(split)
             decisions = []
             for case in data["cases"]:
@@ -199,9 +202,11 @@ def main():
     parser.add_argument("mode", choices=("train", "evaluate"))
     parser.add_argument("model", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--seed", type=int, default=1, help="for train")
+    parser.add_argument("--set", choices=("b", "reports"), default="b", help="for evaluate, after A")
     args = parser.parse_args()
-    random.seed(1)
-    torch.manual_seed(1)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = args.mode == "train"
     checkpoint = digest(args.model / "model.safetensors")
     if args.mode == "train" and checkpoint != BASE:
@@ -210,7 +215,7 @@ def main():
     if args.mode == "train":
         train(encoder, args.model, args.out)
     else:
-        evaluate(encoder, checkpoint, args.out)
+        evaluate(encoder, checkpoint, args.out, args.set)
 
 
 if __name__ == "__main__":

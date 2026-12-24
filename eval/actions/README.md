@@ -25,7 +25,16 @@ The system frame uses the [speech-to-speech 1.1.0 voice template](https://github
 
 ## Train and check the encoder
 
-All corpora are synthetic. `train.json` contains 6,156 English cases across 24 invented apps. Skip 16 with no offers. Use the 1,010 cases from drone controller, strategy advisor, camera and lab arm for epoch selection. Train on the remaining 5,130. Set A has 420 cases for threshold selection. Set B has 500 cases in three other apps. B was already used in development. Reserve `paired.json` for acceptance.
+All corpora are synthetic. `train.json` contains 6,950 English cases across 24 invented apps. Skip 16 with no offers. Use the 1,130 cases from drone controller, strategy advisor, camera and lab arm for epoch selection. Train on the remaining 5,804. Set A has 420 cases for threshold selection. Set B has 500 cases in three other apps. B was already used in development. Reserve `paired.json` and [`reports.json`](#words-after-a-report) for acceptance.
+
+The recipe has produced two checkpoints. The runner uses R2-S1, pinned in [`decision-model.json`](../../packaging/qwen/decision-model.json), and rejects any other checkpoint name. The R3-S3 weights are not published.
+
+| Checkpoint | Cases in `train.json` | Epoch selection / training | Seed | Threshold | Weights SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| [R2-S1](https://huggingface.co/runboubou/action-decider-149m) | the first 6,156 | 1,010 / 5,130 | 1 | 0.13 | `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936` |
+| R3-S3 | all 6,950 | 1,130 / 5,804 | 3 | 0.16 | `86c141694f902d927814f99f10480cb5ef509126ae59d11db040e43013af75df` |
+
+The 794 newer cases have IDs that start with `s-`. In all of them the assistant has just spoken, mostly to report a finished or failed action, to offer one or to ask for a detail.
 
 Use a fresh environment on a CUDA device. The reference run used Python 3.12.3, CUDA 13.2 and an RTX 5070 Ti. The script loads only a local model and checks all five base files. It never runs code from the model repository.
 
@@ -34,15 +43,24 @@ python3 -m pip install torch==2.15.0 transformers==5.27.1 tokenizers==0.23.3 \
   safetensors==0.8.0 numpy==2.5.5 huggingface-hub==2.7.0 triton==3.9.0
 hf download tasksource/tasksource-decider-nano --revision 2c7c01ffe5aba74dd15968cf38b0fdc83d1f3810 \
   config.json decider_config.json tokenizer.json tokenizer_config.json model.safetensors --local-dir "$out/base"
-HF_HUB_OFFLINE=1 python3 encoder.py train "$out/base" "$out/trained"
+HF_HUB_OFFLINE=1 python3 encoder.py train "$out/base" "$out/trained" --seed 3
 HF_HUB_OFFLINE=1 python3 encoder.py evaluate "$out/trained" "$out/routes.jsonl"
 python3 score.py route "$out/routes.jsonl" --samples 1
 ```
 
-- Seed 1, four epochs, batches of eight turns, BF16 autocast, AdamW, 2e-5 peak learning rate before decay, weight decay 0.01 and gradient clipping at 1. The first tenth of the steps ramps the learning rate up while linear decay runs across all 2,568 steps. Retain the epoch with the lowest validation loss.
+This is the recipe of R3-S3. For R2-S1, train in a copy with the older cases:
+
+```sh
+mkdir "$out/r2" && cp *.py *.json "$out/r2"
+git show 082eaad5:./train.json > "$out/r2/train.json"
+HF_HUB_OFFLINE=1 python3 "$out/r2/encoder.py" train "$out/base" "$out/trained-r2" --seed 1
+```
+
+- Four epochs, batches of eight turns, BF16 autocast, AdamW, 2e-5 peak learning rate before decay, weight decay 0.01 and gradient clipping at 1. The first tenth of the steps ramps the learning rate up while linear decay runs across all steps: 2,904 for R3-S3 and 2,568 for R2-S1. Retain the epoch with the lowest validation loss.
 - Put current words first, followed by earlier turns and compact sorted JSON state. The research recipe keeps the first 256 context tokens and 64 per option, followed by a separator. Pool only the option tokens and separator. Softmax over the private speech option at index zero and all offered options. The app can use names such as `talk` and `other`.
 - In FP32 on A, select the threshold on 0.05 through 0.99 in steps of 0.01 minimizing (misses + wrong functions) / requests + calls / negatives. Break ties by closeness to 0.5, then by lower threshold. Route when one minus the speech probability reaches the threshold. Score B once with that threshold. Report wrong functions divided by requests **with calls** for the release check.
-- A retraining run can yield different weights and needs its own calibration. Use the archived [R2-S1 weights](https://huggingface.co/runboubou/action-decider-149m) (SHA-256 `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936`, threshold 0.13) to reproduce the reference routing results. Always report the actual digest.
+- For R3, seeds 1, 2 and 3 were trained. Each got its own threshold on A, and the seed with the lowest cost on A was taken. The costs were 0.1641, 0.1937 and 0.1632, so seeds 1 and 3 differ by less than one case. These scores came from the [runner's own scorer](../../packaging/qwen/boubou_decision.py) in CUDA FP16. `encoder.py evaluate` in FP32 selects the same threshold for R3-S3.
+- A retraining run can yield different weights, even with the same seed, and needs its own calibration. To reproduce the R2-S1 routing results, use its published weights. Always report the actual digest.
 
 ## Score a runner or app
 
@@ -70,6 +88,28 @@ python3 replay.py "$out/${side:?}.jsonl" --set paired --samples 5 --decision-mod
 ```
 
 A rule that moves from the runner into the apps needs a fixture for each side. Run a copy of these scripts with the older `paired.json` against the older runner. Change only the apps' instructions between the two: the decision model reads names and descriptions, not instructions, so its input stays the same. Assisted decisions are generated without sampling, so five samples of a case are not five independent answers. Compare case by case.
+
+### Words after a report
+
+`reports.json` has 319 cases in eight apps that no other set uses: 157 requests, 98 chats, 55 traps and nine unavailable requests. Each `line` follows something the assistant just said, such as “A red flare went up and lit the whole bay.” It was written separately from the training cases. Keep it out of training, epoch selection, and the choice of a seed or threshold.
+
+```sh
+HF_HUB_OFFLINE=1 python3 encoder.py evaluate "$out/trained" "$out/reports.jsonl" --set reports
+python3 score.py route "$out/reports.jsonl" --samples 1 --set reports
+```
+
+For proposals, use the commands in [Compare two runners](#compare-two-runners) with `--set reports`. The scorer also prints counts per `situation`. A case fixes the function but not its arguments, so there is no `exact_call`.
+
+| `situation` | The latest words |
+| --- | --- |
+| `words` | ask for words only, such as a translation |
+| `talk` | are small talk, or ask for an action that is not offered (the nine `unavailable` cases) |
+| `closing` | answer an open question such as “Anything else?”, or accept an offered joke, story or fact (nine cases). Only `test1-102` asks for an action |
+| `fresh` | ask for something new |
+| `offer-yes`, `offer-no` | accept an action that the assistant offered, or decline or postpone it |
+| `failed-retry`, `failed-talk` | ask to try again after a failure, or only comment on it |
+| `repeat` | ask for the same action again |
+| `answer` | give a detail that the assistant asked for |
 
 ## Replay stale action intent
 

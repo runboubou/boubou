@@ -72,7 +72,8 @@ def measure(case, row, stage):
         yield "miss", not names or not complete
         if names:
             yield "wrong_function", len(names) != 1 or names[0] not in case["expect"]
-        if not route:
+        # A reports case fixes the function, not its arguments.
+        if not route and "situation" not in case:
             match = complete and len(names) == 1 and valid(calls[0], case)
             yield "exact_call", match
             if case.get("args"):
@@ -229,7 +230,7 @@ def score(cases, rows, stage, samples, *, history_observations=None):
             else:
                 metrics = measure(case, row, stage)
             for metric, hit in metrics:
-                for group in ("all", case["domain"]):
+                for group in ("all", case["domain"], *([case["situation"]] if "situation" in case else [])):
                     count = counts[group][metric]
                     count[0] += int(hit)
                     count[1] += 1
@@ -242,11 +243,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=STAGES)
     parser.add_argument("file")
-    parser.add_argument("--set", choices=("b", "paired", *HISTORY_SETS), default="b")
+    parser.add_argument("--set", choices=("b", "paired", "reports", *HISTORY_SETS), default="b")
     parser.add_argument("--samples", type=int, required=True)
     args = parser.parse_args()
     history = args.set in HISTORY_SETS
-    if history and args.stage not in HISTORY_STAGES:
+    if (history or args.set == "reports") and args.stage not in HISTORY_STAGES:
         parser.error(f"--set {args.set} supports only route and proposal")
     cases = read(args.set)["cases"]
     number_hooks = dict(parse_float=finite_json_number, parse_constant=finite_json_number) if history else {}
