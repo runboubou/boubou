@@ -33,7 +33,7 @@ def carry_on(case, response, result):
 
 
 def before(case):
-    """The conversation before the line under test. A paired case lists turns and the app's state instead."""
+    """The conversation before the line under test. Paired and reports cases list turns and the app's state instead."""
     if "prefix" in case:
         return case["prefix"]
     turns = [(turn["role"], turn["text"]) for turn in case.get("history", [])]
@@ -44,7 +44,7 @@ def before(case):
 
 
 def observed(output):
-    """The calls and words of a paired case, as the scorer reads them."""
+    """The calls and words of a paired or reports case, as the scorer reads them."""
     return {"calls": [item for item in output if item["type"] == "function_call"],
             "text": "".join(part["text"] for item in output if item["type"] == "message"
                             for part in item["content"] if part["type"] == "output_text")}
@@ -142,7 +142,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out")
-    parser.add_argument("--set", choices=(*HISTORY_SETS, "paired"), required=True)
+    parser.add_argument("--set", choices=(*HISTORY_SETS, "paired", "reports"), required=True)
     parser.add_argument("--samples", type=int, required=True)
     parser.add_argument("--decision-model", choices=("enabled", "disabled"), required=True)
     parser.add_argument("--build", required=True, help="app and runner revision, platform and backend")

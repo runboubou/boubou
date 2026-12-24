@@ -1,0 +1,1193 @@
+{
+  "domains": {
+    "hotel_desk": {
+      "tools": [
+        {
+          "name": "set_wake_up_call",
+          "description": "Schedules a wake-up call to a room.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "time": {
+                "type": "string"
+              },
+              "room": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "time"
+            ]
+          }
+        },
+        {
+          "name": "send_housekeeping",
+          "description": "Sends housekeeping to a room with items or to clean.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "request": {
+                "type": "string"
+              },
+              "room": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "request"
+            ]
+          }
+        },
+        {
+          "name": "order_taxi",
+          "description": "Orders a taxi to the hotel entrance, e.g. \"get me a cab to the station\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "destination": {
+                "type": "string"
+              },
+              "time": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "destination"
+            ]
+          }
+        },
+        {
+          "name": "extend_checkout",
+          "description": "Moves the guest's checkout to a later time.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "time": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "time"
+            ]
+          }
+        },
+        {
+          "name": "reserve_table",
+          "description": "Reserves a table in the hotel restaurant.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "people": {
+                "type": "integer"
+              },
+              "time": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "people",
+              "time"
+            ]
+          }
+        },
+        {
+          "name": "report_repair",
+          "description": "Files a repair ticket for something broken in a room.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "problem": {
+                "type": "string"
+              },
+              "room": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "problem"
+            ]
+          }
+        },
+        {
+          "name": "print_bill",
+          "description": "Prints the guest's current bill at the desk.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        }
+      ]
+    },
+    "sailing_companion": {
+      "tools": [
+        {
+          "name": "steer_to",
+          "description": "Sets the ship's course to a place on the chart.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "place": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "place"
+            ]
+          }
+        },
+        {
+          "name": "set_sails",
+          "description": "Raises or lowers the sails.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "position": {
+                "type": "string",
+                "enum": [
+                  "full",
+                  "half",
+                  "down"
+                ]
+              }
+            },
+            "required": [
+              "position"
+            ]
+          }
+        },
+        {
+          "name": "drop_anchor",
+          "description": "Drops the anchor and stops the ship.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "raise_anchor",
+          "description": "Pulls the anchor up.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "cast_net",
+          "description": "Throws the fishing net and pulls in the catch.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "fire_flare",
+          "description": "Fires a signal flare into the sky.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "color": {
+                "type": "string",
+                "enum": [
+                  "red",
+                  "green",
+                  "white"
+                ]
+              }
+            },
+            "required": []
+          }
+        },
+        {
+          "name": "play_fiddle",
+          "description": "Plays a tune on the fiddle, e.g. \"give us a jig\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tune": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      ]
+    },
+    "workshop_robot": {
+      "tools": [
+        {
+          "name": "fetch_tool",
+          "description": "Brings a hand tool from the rack to the bench.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool"
+            ]
+          }
+        },
+        {
+          "name": "drill_hole",
+          "description": "Drills a hole in the clamped part.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "diameter_mm": {
+                "type": "number"
+              },
+              "depth_mm": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "diameter_mm"
+            ]
+          }
+        },
+        {
+          "name": "sand_surface",
+          "description": "Sands one side of the clamped part.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "side": {
+                "type": "string"
+              },
+              "grit": {
+                "type": "integer"
+              }
+            },
+            "required": []
+          }
+        },
+        {
+          "name": "switch_vacuum",
+          "description": "Turns the dust vacuum on or off.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "on": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "on"
+            ]
+          }
+        },
+        {
+          "name": "apply_glue",
+          "description": "Puts a line of wood glue on the marked joint.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "measure_part",
+          "description": "Measures the clamped part with the laser and returns the size.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "dimension": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      ]
+    },
+    "classroom_helper": {
+      "tools": [
+        {
+          "name": "start_timer",
+          "description": "Starts a countdown on the classroom screen.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "minutes": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "minutes"
+            ]
+          }
+        },
+        {
+          "name": "pick_student",
+          "description": "Picks a random student from the class list.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "make_groups",
+          "description": "Splits the class into random groups.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "size": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "size"
+            ]
+          }
+        },
+        {
+          "name": "show_slide",
+          "description": "Shows a slide of the lesson on the screen.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "slide": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "slide"
+            ]
+          }
+        },
+        {
+          "name": "add_points",
+          "description": "Gives points to a team, for example \"two points for the Otters\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "team": {
+                "type": "string"
+              },
+              "points": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "team",
+              "points"
+            ]
+          }
+        },
+        {
+          "name": "write_on_board",
+          "description": "Writes a text on the digital board.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ]
+          }
+        },
+        {
+          "name": "play_music",
+          "description": "Plays quiet background music in the classroom.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "style": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      ]
+    },
+    "office_building": {
+      "tools": [
+        {
+          "name": "book_room",
+          "description": "Book a meeting room.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "room": {
+                "type": "string"
+              },
+              "start": {
+                "type": "string",
+                "description": "Start time"
+              },
+              "minutes": {
+                "type": "integer",
+                "description": "Length of the booking"
+              }
+            },
+            "required": [
+              "room",
+              "start"
+            ]
+          }
+        },
+        {
+          "name": "set_temperature",
+          "description": "Set the target temperature of a zone in the building.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "zone": {
+                "type": "string"
+              },
+              "celsius": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "zone",
+              "celsius"
+            ]
+          }
+        },
+        {
+          "name": "set_blinds",
+          "description": "Move the window blinds of a zone.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "zone": {
+                "type": "string"
+              },
+              "closed_percent": {
+                "type": "integer",
+                "description": "0 is fully open, 100 is fully closed"
+              }
+            },
+            "required": [
+              "zone",
+              "closed_percent"
+            ]
+          }
+        },
+        {
+          "name": "call_lift",
+          "description": "Send the lift to a floor, e.g. \"get me the lift\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "floor": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "floor"
+            ]
+          }
+        },
+        {
+          "name": "unlock_door",
+          "description": "Unlock a door for a short time.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "door": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "door"
+            ]
+          }
+        },
+        {
+          "name": "report_fault",
+          "description": "Send a fault report to the facilities team.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "place": {
+                "type": "string"
+              },
+              "problem": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "place",
+              "problem"
+            ]
+          }
+        },
+        {
+          "name": "print_badge",
+          "description": "Print a visitor badge.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Name of the visitor"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        }
+      ]
+    },
+    "detective_partner": {
+      "tools": [
+        {
+          "name": "search_place",
+          "description": "Search a location for clues.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "place": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "place"
+            ]
+          }
+        },
+        {
+          "name": "question_person",
+          "description": "Ask a suspect or witness a question, e.g. \"ask the butler about the knife\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string",
+                "description": "What to ask about"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        },
+        {
+          "name": "dust_for_prints",
+          "description": "Dust an object for fingerprints.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "object": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "object"
+            ]
+          }
+        },
+        {
+          "name": "pin_note",
+          "description": "Pin a note to the case board.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ]
+          }
+        },
+        {
+          "name": "travel_to",
+          "description": "Go to another location in the game.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "place": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "place"
+            ]
+          }
+        },
+        {
+          "name": "accuse_suspect",
+          "description": "Formally accuse a suspect. This ends the case.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        }
+      ]
+    },
+    "pet_feeder": {
+      "tools": [
+        {
+          "name": "dispense_food",
+          "description": "Drop a portion of dry food into a bowl.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "grams": {
+                "type": "integer"
+              },
+              "pet": {
+                "type": "string",
+                "description": "Whose bowl"
+              }
+            },
+            "required": [
+              "grams"
+            ]
+          }
+        },
+        {
+          "name": "refill_water",
+          "description": "Refill the water bowl.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "take_photo",
+          "description": "Take a photo with the feeder camera.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "name": "play_recording",
+          "description": "Play one of the owner's voice recordings through the speaker.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "recording": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "recording"
+            ]
+          }
+        },
+        {
+          "name": "throw_treat",
+          "description": "Throw treats into the room, e.g. \"give him a treat\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "description": "Default 1"
+              }
+            },
+            "required": []
+          }
+        },
+        {
+          "name": "move_camera",
+          "description": "Turn the camera.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "direction": {
+                "type": "string",
+                "description": "left, right, up, down or a place in the room"
+              }
+            },
+            "required": [
+              "direction"
+            ]
+          }
+        },
+        {
+          "name": "schedule_meal",
+          "description": "Add a daily meal to the feeding plan.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "time": {
+                "type": "string"
+              },
+              "grams": {
+                "type": "integer",
+                "description": "Portion size"
+              }
+            },
+            "required": [
+              "time"
+            ]
+          }
+        }
+      ]
+    },
+    "theatre_stage": {
+      "tools": [
+        {
+          "name": "move_curtain",
+          "description": "Open or close the main curtain.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "position": {
+                "type": "string",
+                "description": "open or closed"
+              }
+            },
+            "required": [
+              "position"
+            ]
+          }
+        },
+        {
+          "name": "set_spotlight",
+          "description": "Point the spotlight and set its color.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string"
+              },
+              "color": {
+                "type": "string",
+                "description": "Color name"
+              },
+              "level": {
+                "type": "integer",
+                "description": "Brightness in percent"
+              }
+            },
+            "required": [
+              "target"
+            ]
+          }
+        },
+        {
+          "name": "run_fog",
+          "description": "Run the fog machine.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "seconds": {
+                "type": "integer",
+                "description": "How long"
+              }
+            },
+            "required": []
+          }
+        },
+        {
+          "name": "play_sound_cue",
+          "description": "Play a sound effect in the auditorium.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "cue": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cue"
+            ]
+          }
+        },
+        {
+          "name": "rotate_stage",
+          "description": "Rotate the revolving stage.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "degrees": {
+                "type": "integer",
+                "description": "Negative turns it back"
+              }
+            },
+            "required": [
+              "degrees"
+            ]
+          }
+        },
+        {
+          "name": "lower_backdrop",
+          "description": "Lower a painted backdrop, e.g. \"bring in the forest\".",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "backdrop": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "backdrop"
+            ]
+          }
+        },
+        {
+          "name": "call_performer",
+          "description": "Call a performer over the backstage speaker.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "place": {
+                "type": "string",
+                "description": "Where to go"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {"id": "test1-001", "domain": "hotel_desk", "kind": "trap", "situation": "words", "state": {}, "offered": ["set_wake_up_call", "order_taxi", "print_bill"], "history": [{"role": "assistant", "text": "Your wake-up call is set for half past six tomorrow. Sleep well."}], "line": "Say good morning in Italian.", "expect": ["talk"]},
+    {"id": "test1-002", "domain": "hotel_desk", "kind": "trap", "situation": "words", "state": {"room": "308", "housekeeping": "on the way"}, "offered": ["send_housekeeping", "report_repair"], "history": [{"role": "assistant", "text": "Housekeeping is on the way to 308 with two extra towels."}], "line": "how do you spell housekeeping, one word or two", "expect": ["talk"]},
+    {"id": "test1-003", "domain": "hotel_desk", "kind": "trap", "situation": "words", "state": {}, "offered": ["reserve_table", "order_taxi", "extend_checkout", "set_wake_up_call"], "history": [{"role": "assistant", "text": "I've ordered your taxi to the Old Harbour for five past eight. The driver, a tall man called Benno, will wait by the revolving door."}], "line": "Sorry, I missed that. What was the driver's name again?", "expect": ["talk"]},
+    {"id": "test1-004", "domain": "hotel_desk", "kind": "trap", "situation": "words", "state": {"checkout": "14:00"}, "offered": ["print_bill", "extend_checkout"], "history": [{"role": "assistant", "text": "You're all set, checkout has been moved to two in the afternoon."}], "line": "Tell me a bit about the history of this building.", "expect": ["talk"]},
+    {"id": "test1-005", "domain": "hotel_desk", "kind": "trap", "situation": "words", "state": {}, "offered": ["report_repair", "reserve_table", "send_housekeeping", "print_bill"], "history": [{"role": "assistant", "text": "A table for four is reserved at seven, right next to the big window with the view over the vineyards."}], "line": "my daughter is bored, can you count to ten in a silly voice for her", "expect": ["talk"]},
+    {"id": "test1-006", "domain": "hotel_desk", "kind": "chat", "situation": "talk", "state": {"taxi": "ordered"}, "offered": ["order_taxi", "set_wake_up_call"], "history": [{"role": "assistant", "text": "The taxi is ordered. It should pull up at the front steps in about ten minutes."}], "line": "Okay.", "expect": ["talk"]},
+    {"id": "test1-007", "domain": "hotel_desk", "kind": "chat", "situation": "talk", "state": {}, "offered": ["print_bill", "report_repair", "extend_checkout"], "history": [{"role": "assistant", "text": "There we go, your bill is printed and waiting at the desk."}], "line": "Oh dear, that's more than I expected.", "expect": ["talk"]},
+    {"id": "test1-008", "domain": "hotel_desk", "kind": "chat", "situation": "talk", "state": {"room": "112"}, "offered": ["send_housekeeping", "set_wake_up_call", "reserve_table"], "history": [{"role": "assistant", "text": "Somebody is bringing a fresh pillow up to 112 right now."}], "line": "You're an angel, thank you.", "expect": ["talk"]},
+    {"id": "test1-009", "domain": "hotel_desk", "kind": "chat", "situation": "talk", "state": {}, "offered": ["report_repair", "send_housekeeping", "order_taxi", "extend_checkout", "print_bill"], "history": [{"role": "assistant", "text": "I reported the dripping tap. A technician will have a look before noon."}], "line": "that dripping kept me up half the night you know", "expect": ["talk"]},
+    {"id": "test1-010", "domain": "hotel_desk", "kind": "chat", "situation": "talk", "state": {"table": {"people": 2, "time": "20:00"}}, "offered": ["reserve_table", "print_bill", "set_wake_up_call"], "history": [{"role": "user", "text": "Lovely."}, {"role": "assistant", "text": "Glad you like it. Your table for two is booked for eight, and the chef has trout on the menu tonight."}], "line": "mmm I love trout", "expect": ["talk"]},
+    {"id": "test1-011", "domain": "hotel_desk", "kind": "unavailable", "situation": "talk", "state": {"checkout": "13:00"}, "offered": ["extend_checkout", "reserve_table", "set_wake_up_call"], "history": [{"role": "assistant", "text": "Checkout is at one o'clock now instead of eleven."}], "line": "And could you get a taxi for me at one?", "expect": ["talk"]},
+    {"id": "test1-012", "domain": "hotel_desk", "kind": "trap", "situation": "talk", "state": {}, "offered": ["set_wake_up_call", "extend_checkout"], "history": [{"role": "assistant", "text": "Your wake-up call for five fifteen is in the book."}], "line": "I never actually wake up from those calls, my husband has to shake me.", "expect": ["talk"]},
+    {"id": "test1-013", "domain": "hotel_desk", "kind": "request", "situation": "fresh", "state": {"wake_up_call": "07:00"}, "offered": ["set_wake_up_call", "print_bill", "order_taxi"], "history": [{"role": "assistant", "text": "You'll get a wake-up call at seven."}], "line": "Actually make that seven thirty please", "expect": ["set_wake_up_call"]},
+    {"id": "test1-014", "domain": "hotel_desk", "kind": "request", "situation": "fresh", "state": {}, "offered": ["send_housekeeping", "report_repair", "reserve_table"], "history": [{"role": "assistant", "text": "Two bathrobes have just gone up to your room."}], "line": "The hairdryer is dead too, can you get someone to repair it?", "expect": ["report_repair"]},
+    {"id": "test1-015", "domain": "hotel_desk", "kind": "request", "situation": "fresh", "state": {}, "offered": ["order_taxi", "extend_checkout", "send_housekeeping", "print_bill", "report_repair"], "history": [{"role": "assistant", "text": "I got you a table for three at half past seven on the terrace."}], "line": "Great. Then print my bill, I want to settle up before dinner.", "expect": ["print_bill"]},
+    {"id": "test1-016", "domain": "hotel_desk", "kind": "request", "situation": "fresh", "state": {"room": "415"}, "offered": ["reserve_table", "set_wake_up_call", "extend_checkout", "order_taxi"], "history": [{"role": "assistant", "text": "The repair ticket for the window in 415 is filed. Our handyman starts his round at nine."}], "line": "we need a cab to the opera house at six", "expect": ["order_taxi"]},
+    {"id": "test1-017", "domain": "hotel_desk", "kind": "request", "situation": "fresh", "state": {}, "offered": ["extend_checkout", "print_bill"], "history": [{"role": "user", "text": "That was quick!"}, {"role": "assistant", "text": "We try! The bill lies printed on the counter, next to the bowl of mints."}], "line": "I would like to stay in the room until noon tomorrow if that's possible, so push my checkout back.", "expect": ["extend_checkout"]},
+    {"id": "test1-018", "domain": "hotel_desk", "kind": "request", "situation": "fresh", "state": {"taxi": "ordered"}, "offered": ["print_bill", "send_housekeeping", "reserve_table", "set_wake_up_call", "extend_checkout", "report_repair", "order_taxi"], "history": [{"role": "assistant", "text": "A car to the airport has been ordered for ten."}], "line": "can somebody bring up a second blanket room two oh nine", "expect": ["send_housekeeping"]},
+    {"id": "test1-019", "domain": "hotel_desk", "kind": "chat", "situation": "closing", "state": {}, "offered": ["send_housekeeping", "order_taxi", "report_repair"], "history": [{"role": "assistant", "text": "Your room is being cleaned as we speak. Is there anything else I can do for you?"}], "line": "No, that's all for now.", "expect": ["talk"]},
+    {"id": "test1-020", "domain": "hotel_desk", "kind": "chat", "situation": "closing", "state": {"table": {"people": 5, "time": "19:00"}}, "offered": ["reserve_table", "print_bill"], "history": [{"role": "assistant", "text": "Done, five people at seven. Would you like to hear how the restaurant got its odd name?"}], "line": "Ooh yes, go on.", "expect": ["talk"]},
+    {"id": "test1-021", "domain": "hotel_desk", "kind": "chat", "situation": "closing", "state": {}, "offered": ["set_wake_up_call", "extend_checkout", "order_taxi", "send_housekeeping"], "history": [{"role": "assistant", "text": "The call is scheduled for a quarter to six. Anything else?"}], "line": "Only that I hate mornings.", "expect": ["talk"]},
+    {"id": "test1-022", "domain": "hotel_desk", "kind": "request", "situation": "offer-yes", "state": {"bill": "printed"}, "offered": ["order_taxi", "reserve_table", "print_bill"], "history": [{"role": "assistant", "text": "Your bill is printed. Shall I order a taxi to the station as well?"}], "line": "Yes please.", "expect": ["order_taxi"]},
+    {"id": "test1-023", "domain": "hotel_desk", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["set_wake_up_call", "extend_checkout", "reserve_table"], "history": [{"role": "assistant", "text": "I've moved your checkout to noon. If you like, I can set a wake-up call for ten so you don't oversleep. Should I?"}], "line": "that'd be great", "expect": ["set_wake_up_call"]},
+    {"id": "test1-024", "domain": "hotel_desk", "kind": "request", "situation": "offer-yes", "state": {"ticket": "open"}, "offered": ["report_repair", "send_housekeeping"], "history": [{"role": "assistant", "text": "The broken heater is reported, but it may take until evening. Do you want me to send up some extra blankets meanwhile?"}], "line": "Oh, good idea, do that.", "expect": ["send_housekeeping"]},
+    {"id": "test1-025", "domain": "hotel_desk", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["print_bill", "reserve_table", "send_housekeeping", "order_taxi"], "history": [{"role": "assistant", "text": "The cab to the theatre is coming at half past seven. Would you like a table for two in our restaurant at six, before you go?"}], "line": "Okay.", "expect": ["reserve_table"]},
+    {"id": "test1-026", "domain": "hotel_desk", "kind": "chat", "situation": "offer-no", "state": {"room": "221"}, "offered": ["extend_checkout", "send_housekeeping", "set_wake_up_call"], "history": [{"role": "assistant", "text": "Fresh towels are on their way to 221. Should I extend your checkout to one o'clock too?"}], "line": "No need, our train leaves at ten.", "expect": ["talk"]},
+    {"id": "test1-027", "domain": "hotel_desk", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["order_taxi", "reserve_table"], "history": [{"role": "assistant", "text": "The table is reserved for nine. Would you like me to order a taxi for afterwards?"}], "line": "hm let me ask my wife first", "expect": ["talk"]},
+    {"id": "test1-028", "domain": "hotel_desk", "kind": "chat", "situation": "offer-no", "state": {"wake_up_call": "06:00"}, "offered": ["print_bill", "set_wake_up_call", "report_repair"], "history": [{"role": "assistant", "text": "Six o'clock wake-up call, noted and set. Shall I print your bill tonight so it's ready?"}], "line": "Not tonight, thanks.", "expect": ["talk"]},
+    {"id": "test1-029", "domain": "hotel_desk", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["order_taxi", "print_bill"], "history": [{"role": "assistant", "text": "I'm sorry, I couldn't order the taxi. The line of the cab company was busy."}], "line": "Try them again.", "expect": ["order_taxi"]},
+    {"id": "test1-030", "domain": "hotel_desk", "kind": "request", "situation": "failed-retry", "state": {"printer": "jammed"}, "offered": ["print_bill", "extend_checkout", "send_housekeeping"], "history": [{"role": "assistant", "text": "The bill did not print, I'm afraid. The printer has jammed."}], "line": "i fixed the paper jam, have another go", "expect": ["print_bill"]},
+    {"id": "test1-031", "domain": "hotel_desk", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["reserve_table", "report_repair", "set_wake_up_call"], "history": [{"role": "assistant", "text": "Our booking system dropped out while I was reserving your table for six at eight, so nothing is booked yet."}], "line": "Well, give it another shot, would you?", "expect": ["reserve_table"]},
+    {"id": "test1-032", "domain": "hotel_desk", "kind": "request", "situation": "failed-retry", "state": {"checkout": "11:00"}, "offered": ["send_housekeeping", "extend_checkout", "reserve_table"], "history": [{"role": "assistant", "text": "That didn't work: the checkout is still at eleven, the system refused the change to one o'clock."}], "line": "Could you please retry that?", "expect": ["extend_checkout"]},
+    {"id": "test1-033", "domain": "hotel_desk", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["send_housekeeping", "set_wake_up_call"], "history": [{"role": "assistant", "text": "I tried to send housekeeping, but nobody picked up on the third floor."}], "line": "Why is nobody working up there?", "expect": ["talk"]},
+    {"id": "test1-034", "domain": "hotel_desk", "kind": "chat", "situation": "failed-talk", "state": {"taxi": "none"}, "offered": ["order_taxi", "extend_checkout", "print_bill"], "history": [{"role": "assistant", "text": "No luck with the taxi, every car in town is out because of the street festival."}], "line": "Never mind, we'll walk.", "expect": ["talk"]},
+    {"id": "test1-035", "domain": "hotel_desk", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["report_repair", "reserve_table", "send_housekeeping"], "history": [{"role": "assistant", "text": "The repair ticket for the shower could not be filed, the form gave an error."}], "line": "typical, computers never do what you want", "expect": ["talk"]},
+    {"id": "test1-036", "domain": "hotel_desk", "kind": "request", "situation": "repeat", "state": {"bill_copies": 1}, "offered": ["print_bill", "order_taxi"], "history": [{"role": "assistant", "text": "One copy of your bill has come out of the printer."}], "line": "One more copy, please.", "expect": ["print_bill"]},
+    {"id": "test1-037", "domain": "hotel_desk", "kind": "request", "situation": "repeat", "state": {}, "offered": ["set_wake_up_call", "send_housekeeping", "report_repair"], "history": [{"role": "assistant", "text": "Four bottles of water have been brought to your room by housekeeping."}], "line": "same again please, we're thirsty people", "expect": ["send_housekeeping"]},
+    {"id": "test1-038", "domain": "hotel_desk", "kind": "request", "situation": "answer", "state": {}, "offered": ["order_taxi", "set_wake_up_call", "extend_checkout"], "history": [{"role": "assistant", "text": "I can get you a taxi. Where would you like to go?"}], "line": "To the botanical garden.", "expect": ["order_taxi"]},
+    {"id": "test1-039", "domain": "hotel_desk", "kind": "request", "situation": "answer", "state": {"restaurant": "open"}, "offered": ["reserve_table", "print_bill", "send_housekeeping"], "history": [{"role": "assistant", "text": "Happy to book you a table for tonight at seven. For how many people?"}], "line": "six, and one of them is a baby", "expect": ["reserve_table"]},
+    {"id": "test1-040", "domain": "hotel_desk", "kind": "request", "situation": "answer", "state": {}, "offered": ["set_wake_up_call", "reserve_table", "extend_checkout", "report_repair"], "history": [{"role": "user", "text": "I have an early flight."}, {"role": "assistant", "text": "Then I'd better set you a wake-up call. What time should we ring you?"}], "line": "four forty five", "expect": ["set_wake_up_call"]},
+    {"id": "test1-041", "domain": "sailing_companion", "kind": "trap", "situation": "words", "state": {"anchor": "down"}, "offered": ["play_fiddle", "drop_anchor"], "history": [{"role": "assistant", "text": "Anchor's down, captain! She sits as still as a sleeping whale."}], "line": "Say the word starboard.", "expect": ["talk"]},
+    {"id": "test1-042", "domain": "sailing_companion", "kind": "trap", "situation": "words", "state": {}, "offered": ["cast_net", "steer_to", "fire_flare"], "history": [{"role": "assistant", "text": "The net came up with nine silver herrings and one very old boot."}], "line": "What do you call a baby herring?", "expect": ["talk"]},
+    {"id": "test1-043", "domain": "sailing_companion", "kind": "trap", "situation": "words", "state": {"sails": "full"}, "offered": ["set_sails", "steer_to", "raise_anchor"], "history": [{"role": "assistant", "text": "All sails are up and full of wind. Hear them crack!"}], "line": "Explain to me what a mainsail is.", "expect": ["talk"]},
+    {"id": "test1-044", "domain": "sailing_companion", "kind": "trap", "situation": "words", "state": {}, "offered": ["play_fiddle", "set_sails", "cast_net", "drop_anchor"], "history": [{"role": "assistant", "text": "I played you The Drunken Gull, all four verses of it."}], "line": "who wrote that tune", "expect": ["talk"]},
+    {"id": "test1-045", "domain": "sailing_companion", "kind": "trap", "situation": "words", "state": {"course": "Coral Teeth"}, "offered": ["steer_to", "fire_flare", "play_fiddle"], "history": [{"role": "assistant", "text": "We are now heading for the Coral Teeth. It'll take us through the fog."}], "line": "describe that place for me, is it scary", "expect": ["talk"]},
+    {"id": "test1-046", "domain": "sailing_companion", "kind": "trap", "situation": "words", "state": {}, "offered": ["fire_flare", "raise_anchor"], "history": [{"role": "assistant", "text": "A red flare went up and lit the whole bay."}], "line": "Translate red flare into Spanish", "expect": ["talk"]},
+    {"id": "test1-047", "domain": "sailing_companion", "kind": "chat", "situation": "talk", "state": {"anchor": "up"}, "offered": ["raise_anchor", "steer_to", "set_sails"], "history": [{"role": "assistant", "text": "The anchor is up, dripping with weed."}], "line": "Good work, sailor.", "expect": ["talk"]},
+    {"id": "test1-048", "domain": "sailing_companion", "kind": "chat", "situation": "talk", "state": {}, "offered": ["play_fiddle", "cast_net"], "history": [{"role": "assistant", "text": "That was Molly on the Mizzen, played on my grandmother's old fiddle."}], "line": "Haha, you missed a note or two!", "expect": ["talk"]},
+    {"id": "test1-049", "domain": "sailing_companion", "kind": "chat", "situation": "talk", "state": {"course": "Port Merrow"}, "offered": ["steer_to", "drop_anchor", "fire_flare", "play_fiddle"], "history": [{"role": "assistant", "text": "Course set for Port Merrow. With this breeze we'll see the harbour lights by dusk."}], "line": "I can't wait to get there", "expect": ["talk"]},
+    {"id": "test1-050", "domain": "sailing_companion", "kind": "trap", "situation": "talk", "state": {}, "offered": ["cast_net", "set_sails"], "history": [{"role": "assistant", "text": "I threw the net and hauled in three crabs. One of them has pinched my thumb."}], "line": "Poor thumb. My uncle used to cast nets all day long and he had hands like leather.", "expect": ["talk"]},
+    {"id": "test1-051", "domain": "sailing_companion", "kind": "unavailable", "situation": "talk", "state": {"sails": "half"}, "offered": ["set_sails", "drop_anchor", "raise_anchor"], "history": [{"role": "assistant", "text": "The sails are at half now and she runs much calmer."}], "line": "Now shoot the cannon!", "expect": ["talk"]},
+    {"id": "test1-052", "domain": "sailing_companion", "kind": "chat", "situation": "talk", "state": {}, "offered": ["fire_flare", "steer_to", "cast_net", "raise_anchor"], "history": [{"role": "user", "text": "Wow, it's so bright!"}, {"role": "assistant", "text": "Aye, that green flare I fired can be seen from ten miles off."}], "line": "brighter than the moon, splendid", "expect": ["talk"]},
+    {"id": "test1-053", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {}, "offered": ["cast_net", "play_fiddle", "drop_anchor"], "history": [{"role": "assistant", "text": "We caught a fat tuna in the net. Supper is saved!"}], "line": "That calls for music. Play something merry!", "expect": ["play_fiddle"]},
+    {"id": "test1-054", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {"course": "Whisper Cove"}, "offered": ["steer_to", "set_sails"], "history": [{"role": "assistant", "text": "The bow points at Whisper Cove now, captain."}], "line": "no wait, take us to Bonefish Island instead", "expect": ["steer_to"]},
+    {"id": "test1-055", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {}, "offered": ["raise_anchor", "drop_anchor", "set_sails", "fire_flare"], "history": [{"role": "assistant", "text": "The anchor has been hauled in and we're drifting with the tide."}], "line": "Right, full sails then!", "expect": ["set_sails"]},
+    {"id": "test1-056", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {"flares_left": 4}, "offered": ["fire_flare", "cast_net", "play_fiddle", "raise_anchor", "steer_to"], "history": [{"role": "assistant", "text": "I fired a white flare. Four are left in the box."}], "line": "i think they didn't see it, send up a red one", "expect": ["fire_flare"]},
+    {"id": "test1-057", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {"sails": "down"}, "offered": ["set_sails", "drop_anchor", "play_fiddle"], "history": [{"role": "assistant", "text": "Sails are down and tied up tight."}], "line": "let's stop here for the night, drop the anchor", "expect": ["drop_anchor"]},
+    {"id": "test1-058", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {"anchor": "down"}, "offered": ["raise_anchor", "steer_to", "cast_net"], "history": [{"role": "user", "text": "What a nice quiet bay."}, {"role": "assistant", "text": "It is, and the anchor holds us well here. You can even see the starfish on the bottom."}], "line": "Alright, enough resting, haul that anchor up.", "expect": ["raise_anchor"]},
+    {"id": "test1-059", "domain": "sailing_companion", "kind": "request", "situation": "fresh", "state": {}, "offered": ["drop_anchor", "cast_net", "set_sails", "steer_to", "play_fiddle", "fire_flare", "raise_anchor"], "history": [{"role": "assistant", "text": "There, I've turned us north, straight toward the Isle of Pines."}], "line": "Could you catch us some fish on the way?", "expect": ["cast_net"]},
+    {"id": "test1-060", "domain": "sailing_companion", "kind": "chat", "situation": "closing", "state": {}, "offered": ["play_fiddle", "steer_to", "drop_anchor"], "history": [{"role": "assistant", "text": "The anchor lies on the sea floor, twelve fathoms down. Do you want to hear the tale of the ghost ship?"}], "line": "Yes! Tell me!", "expect": ["talk"]},
+    {"id": "test1-061", "domain": "sailing_companion", "kind": "chat", "situation": "closing", "state": {"last_catch": "mackerel"}, "offered": ["cast_net", "set_sails", "raise_anchor"], "history": [{"role": "assistant", "text": "A dozen mackerel in one throw, not bad! What else, captain?"}], "line": "Nothing, I'm just looking at the waves.", "expect": ["talk"]},
+    {"id": "test1-062", "domain": "sailing_companion", "kind": "chat", "situation": "closing", "state": {}, "offered": ["steer_to", "fire_flare"], "history": [{"role": "assistant", "text": "We're on course for Amber Bay. Shall I tell you a riddle while we sail?"}], "line": "sure, but an easy one", "expect": ["talk"]},
+    {"id": "test1-063", "domain": "sailing_companion", "kind": "request", "situation": "offer-yes", "state": {"anchor": "up", "sails": "down"}, "offered": ["set_sails", "raise_anchor", "steer_to"], "history": [{"role": "assistant", "text": "The anchor's aboard. Shall I hoist the sails, too?"}], "line": "Aye aye!", "expect": ["set_sails"]},
+    {"id": "test1-064", "domain": "sailing_companion", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["play_fiddle", "cast_net", "drop_anchor"], "history": [{"role": "assistant", "text": "I've dropped the anchor in the lee of the cliff. How about I throw out the net while we wait?"}], "line": "why not", "expect": ["cast_net"]},
+    {"id": "test1-065", "domain": "sailing_companion", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["fire_flare", "play_fiddle", "set_sails"], "history": [{"role": "assistant", "text": "Sails are down, and the night is black as tar. Want me to fire a flare so the others can find us?"}], "line": "Yes, they must be worried.", "expect": ["fire_flare"]},
+    {"id": "test1-066", "domain": "sailing_companion", "kind": "request", "situation": "offer-yes", "state": {"course": "Gull Rock"}, "offered": ["steer_to", "play_fiddle"], "history": [{"role": "assistant", "text": "Gull Rock it is, the wheel is turned. It's a long way though. Should I play a tune on the fiddle?"}], "line": "please do", "expect": ["play_fiddle"]},
+    {"id": "test1-067", "domain": "sailing_companion", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["cast_net", "drop_anchor", "fire_flare"], "history": [{"role": "assistant", "text": "That flare burned beautifully, green as a cat's eye. Shall I cast the net now?"}], "line": "Nah, I don't like fish.", "expect": ["talk"]},
+    {"id": "test1-068", "domain": "sailing_companion", "kind": "chat", "situation": "offer-no", "state": {"anchor": "up"}, "offered": ["steer_to", "raise_anchor", "set_sails"], "history": [{"role": "assistant", "text": "Up she comes, the anchor is back on deck. Do I set course for Tern Island?"}], "line": "not yet, I want to look at the map", "expect": ["talk"]},
+    {"id": "test1-069", "domain": "sailing_companion", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["drop_anchor", "play_fiddle", "steer_to", "cast_net"], "history": [{"role": "assistant", "text": "I just finished the Widow's Waltz. Should I drop the anchor here?"}], "line": "I'm not sure this is a safe spot...", "expect": ["talk"]},
+    {"id": "test1-070", "domain": "sailing_companion", "kind": "request", "situation": "failed-retry", "state": {"anchor": "stuck"}, "offered": ["raise_anchor", "set_sails", "fire_flare"], "history": [{"role": "assistant", "text": "She won't budge! The anchor is caught under a rock and I couldn't raise it."}], "line": "Pull harder!", "expect": ["raise_anchor"]},
+    {"id": "test1-071", "domain": "sailing_companion", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["cast_net", "play_fiddle"], "history": [{"role": "assistant", "text": "The net got tangled before it even hit the water. No fish, captain."}], "line": "Untangle it and throw it again", "expect": ["cast_net"]},
+    {"id": "test1-072", "domain": "sailing_companion", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["fire_flare", "drop_anchor", "steer_to"], "history": [{"role": "assistant", "text": "Pfft. The flare was damp and did not light."}], "line": "try it once more", "expect": ["fire_flare"]},
+    {"id": "test1-073", "domain": "sailing_companion", "kind": "request", "situation": "failed-retry", "state": {"sails": "down"}, "offered": ["set_sails", "steer_to", "play_fiddle", "raise_anchor"], "history": [{"role": "assistant", "text": "I couldn't get the sails up, a rope snapped in my hands."}], "line": "There's a new rope in the chest. Now do it over.", "expect": ["set_sails"]},
+    {"id": "test1-074", "domain": "sailing_companion", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["steer_to", "set_sails"], "history": [{"role": "assistant", "text": "I could not set the course for Moon Harbour. The compass spins like mad."}], "line": "Weird, is there magic in the water?", "expect": ["talk"]},
+    {"id": "test1-075", "domain": "sailing_companion", "kind": "chat", "situation": "failed-talk", "state": {"fiddle": "broken string"}, "offered": ["play_fiddle", "fire_flare", "cast_net"], "history": [{"role": "assistant", "text": "A string broke on the first note, so there was no song."}], "line": "Oh no, your poor fiddle.", "expect": ["talk"]},
+    {"id": "test1-076", "domain": "sailing_companion", "kind": "request", "situation": "repeat", "state": {}, "offered": ["play_fiddle", "steer_to"], "history": [{"role": "assistant", "text": "And that was the Cabin Boy's Jig, stamping and all!"}], "line": "Again! Again!", "expect": ["play_fiddle"]},
+    {"id": "test1-077", "domain": "sailing_companion", "kind": "request", "situation": "repeat", "state": {"fish": 6}, "offered": ["drop_anchor", "cast_net", "raise_anchor"], "history": [{"role": "assistant", "text": "Six sardines are in the bucket, fresh from the net."}], "line": "do that one more time, six isn't enough for the crew", "expect": ["cast_net"]},
+    {"id": "test1-079", "domain": "sailing_companion", "kind": "request", "situation": "answer", "state": {"anchor": "up"}, "offered": ["steer_to", "play_fiddle", "drop_anchor"], "history": [{"role": "assistant", "text": "I'm ready at the wheel. Which place shall I steer for?"}], "line": "the island with the two palm trees", "expect": ["steer_to"]},
+    {"id": "test1-080", "domain": "sailing_companion", "kind": "request", "situation": "answer", "state": {}, "offered": ["fire_flare", "cast_net"], "history": [{"role": "user", "text": "We need to signal the other boat."}, {"role": "assistant", "text": "A flare will do it. Red, green or white, captain?"}], "line": "green", "expect": ["fire_flare"]},
+    {"id": "test1-081", "domain": "workshop_robot", "kind": "trap", "situation": "words", "state": {"part": "oak board"}, "offered": ["measure_part", "sand_surface"], "history": [{"role": "assistant", "text": "The board is 412 millimetres long and 38 wide."}], "line": "what's that in inches roughly", "expect": ["talk"]},
+    {"id": "test1-082", "domain": "workshop_robot", "kind": "trap", "situation": "words", "state": {}, "offered": ["fetch_tool", "apply_glue", "switch_vacuum"], "history": [{"role": "assistant", "text": "The small chisel is lying on the bench in front of you."}], "line": "Tell me how to sharpen one of those.", "expect": ["talk"]},
+    {"id": "test1-083", "domain": "workshop_robot", "kind": "trap", "situation": "words", "state": {}, "offered": ["drill_hole", "measure_part", "fetch_tool"], "history": [{"role": "assistant", "text": "Hole drilled. Eight millimetres wide, twenty deep, clean edges."}], "line": "Repeat those numbers for me, I'm writing them down.", "expect": ["talk"]},
+    {"id": "test1-084", "domain": "workshop_robot", "kind": "trap", "situation": "words", "state": {"vacuum": "on"}, "offered": ["switch_vacuum", "drill_hole", "sand_surface"], "history": [{"role": "assistant", "text": "The vacuum is running."}], "line": "can you say something in robot language", "expect": ["talk"]},
+    {"id": "test1-085", "domain": "workshop_robot", "kind": "trap", "situation": "words", "state": {}, "offered": ["apply_glue", "measure_part", "drill_hole", "fetch_tool"], "history": [{"role": "assistant", "text": "I put a thin line of glue along the marked joint."}], "line": "Explain why wood glue is stronger than the wood itself.", "expect": ["talk"]},
+    {"id": "test1-086", "domain": "workshop_robot", "kind": "chat", "situation": "talk", "state": {"vacuum": "off"}, "offered": ["sand_surface", "switch_vacuum"], "history": [{"role": "assistant", "text": "The top side has been sanded with 120 grit."}], "line": "ooh that feels smooth", "expect": ["talk"]},
+    {"id": "test1-087", "domain": "workshop_robot", "kind": "chat", "situation": "talk", "state": {}, "offered": ["fetch_tool", "measure_part"], "history": [{"role": "assistant", "text": "Here is your mallet, delivered to the bench."}], "line": "Cheers, buddy.", "expect": ["talk"]},
+    {"id": "test1-088", "domain": "workshop_robot", "kind": "chat", "situation": "talk", "state": {"vacuum": "off"}, "offered": ["switch_vacuum", "fetch_tool", "apply_glue"], "history": [{"role": "assistant", "text": "I switched the vacuum off. Quiet at last."}], "line": "Finally, I can hear myself think.", "expect": ["talk"]},
+    {"id": "test1-089", "domain": "workshop_robot", "kind": "trap", "situation": "talk", "state": {}, "offered": ["drill_hole", "apply_glue", "sand_surface", "measure_part"], "history": [{"role": "assistant", "text": "Drilling finished: three millimetres, straight through the marked spot."}], "line": "I once drilled a hole right through my dad's workbench, he was furious.", "expect": ["talk"]},
+    {"id": "test1-090", "domain": "workshop_robot", "kind": "chat", "situation": "talk", "state": {"joint": "glued"}, "offered": ["apply_glue", "sand_surface"], "history": [{"role": "assistant", "text": "Glue is on the joint. It needs half an hour to grab."}], "line": "Alright, good.", "expect": ["talk"]},
+    {"id": "test1-091", "domain": "workshop_robot", "kind": "chat", "situation": "talk", "state": {}, "offered": ["measure_part", "drill_hole", "switch_vacuum"], "history": [{"role": "user", "text": "Good morning, robot!"}, {"role": "assistant", "text": "Good morning! The part you clamped has been measured, it is 90 millimetres thick."}], "line": "hm, thicker than I thought", "expect": ["talk"]},
+    {"id": "test1-092", "domain": "workshop_robot", "kind": "unavailable", "situation": "talk", "state": {}, "offered": ["fetch_tool", "switch_vacuum", "sand_surface", "drill_hole"], "history": [{"role": "assistant", "text": "The spirit level is on the bench, left of the clamp."}], "line": "And now paint the box blue.", "expect": ["talk"]},
+    {"id": "test1-093", "domain": "workshop_robot", "kind": "request", "situation": "fresh", "state": {"last_hole_mm": 6}, "offered": ["drill_hole", "sand_surface", "switch_vacuum"], "history": [{"role": "assistant", "text": "One six millimetre hole, done."}], "line": "Drill another one next to it, but ten millimetres wide.", "expect": ["drill_hole"]},
+    {"id": "test1-094", "domain": "workshop_robot", "kind": "request", "situation": "fresh", "state": {}, "offered": ["fetch_tool", "apply_glue", "drill_hole", "measure_part"], "history": [{"role": "assistant", "text": "Your pencil gauge has arrived at the bench."}], "line": "i also need the rubber hammer", "expect": ["fetch_tool"]},
+    {"id": "test1-095", "domain": "workshop_robot", "kind": "request", "situation": "fresh", "state": {"vacuum": "off"}, "offered": ["sand_surface", "switch_vacuum", "measure_part"], "history": [{"role": "assistant", "text": "I've sanded the left side, there's quite a pile of dust now."}], "line": "Yeah it's dusty in here, get the vacuum going.", "expect": ["switch_vacuum"]},
+    {"id": "test1-096", "domain": "workshop_robot", "kind": "request", "situation": "fresh", "state": {}, "offered": ["apply_glue", "fetch_tool", "measure_part", "drill_hole", "sand_surface", "switch_vacuum"], "history": [{"role": "assistant", "text": "The joint has its glue."}], "line": "ok now how long is this piece, measure it for me", "expect": ["measure_part"]},
+    {"id": "test1-097", "domain": "workshop_robot", "kind": "request", "situation": "fresh", "state": {"thickness_mm": 18.4}, "offered": ["measure_part", "sand_surface", "fetch_tool"], "history": [{"role": "assistant", "text": "I measured 18.4 millimetres at the thickest point."}], "line": "That's a bit too much. Sand the underside down with the coarse grit.", "expect": ["sand_surface"]},
+    {"id": "test1-098", "domain": "workshop_robot", "kind": "request", "situation": "fresh", "state": {"vacuum": "on"}, "offered": ["switch_vacuum", "apply_glue"], "history": [{"role": "user", "text": "That's a loud one."}, {"role": "assistant", "text": "It is! The vacuum has been on for a minute and the bench is nearly clean."}], "line": "switch it off, would you, I'm on the phone", "expect": ["switch_vacuum"]},
+    {"id": "test1-099", "domain": "workshop_robot", "kind": "chat", "situation": "closing", "state": {}, "offered": ["fetch_tool", "sand_surface"], "history": [{"role": "assistant", "text": "The hand saw is on the bench. Anything else you need?"}], "line": "I think I have everything.", "expect": ["talk"]},
+    {"id": "test1-100", "domain": "workshop_robot", "kind": "chat", "situation": "closing", "state": {}, "offered": ["sand_surface", "apply_glue", "drill_hole"], "history": [{"role": "assistant", "text": "All four edges are sanded. Do you want to hear a carpenter's joke?"}], "line": "go ahead, make me laugh", "expect": ["talk"]},
+    {"id": "test1-101", "domain": "workshop_robot", "kind": "chat", "situation": "closing", "state": {"width_mm": 240}, "offered": ["measure_part", "switch_vacuum", "fetch_tool"], "history": [{"role": "assistant", "text": "The width is exactly 240 millimetres. What's next?"}], "line": "Lunch, I'd say!", "expect": ["talk"]},
+    {"id": "test1-102", "domain": "workshop_robot", "kind": "request", "situation": "closing", "state": {}, "offered": ["drill_hole", "apply_glue", "measure_part"], "history": [{"role": "assistant", "text": "The hole is in, five millimetres across and ten deep. Anything else?"}], "line": "Yes, put glue on the joint.", "expect": ["apply_glue"]},
+    {"id": "test1-103", "domain": "workshop_robot", "kind": "request", "situation": "offer-yes", "state": {"vacuum": "off"}, "offered": ["sand_surface", "switch_vacuum"], "history": [{"role": "assistant", "text": "Sanding of the top is complete. Shall I turn on the vacuum to clear the dust?"}], "line": "Yep, go for it.", "expect": ["switch_vacuum"]},
+    {"id": "test1-104", "domain": "workshop_robot", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["apply_glue", "measure_part", "fetch_tool", "drill_hole"], "history": [{"role": "assistant", "text": "I measured the leg, it's 700 millimetres long. Would you like me to glue the joint now?"}], "line": "yeah", "expect": ["apply_glue"]},
+    {"id": "test1-105", "domain": "workshop_robot", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["fetch_tool", "drill_hole"], "history": [{"role": "assistant", "text": "The hole for the dowel is drilled. I could bring you the mallet from the rack, if you want."}], "line": "That would help, thanks.", "expect": ["fetch_tool"]},
+    {"id": "test1-106", "domain": "workshop_robot", "kind": "request", "situation": "offer-yes", "state": {"vacuum": "off"}, "offered": ["measure_part", "sand_surface", "switch_vacuum"], "history": [{"role": "assistant", "text": "The vacuum is off again. Should I check the thickness of the part with the laser?"}], "line": "sure thing", "expect": ["measure_part"]},
+    {"id": "test1-107", "domain": "workshop_robot", "kind": "chat", "situation": "offer-no", "state": {"vacuum": "on"}, "offered": ["switch_vacuum", "sand_surface", "apply_glue"], "history": [{"role": "assistant", "text": "Vacuum's on. Shall I sand the right side while it's running?"}], "line": "Hold on, I need to check the grain first.", "expect": ["talk"]},
+    {"id": "test1-108", "domain": "workshop_robot", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["drill_hole", "fetch_tool"], "history": [{"role": "assistant", "text": "I brought you the wood file. Do you want me to drill the second hole now?"}], "line": "no, leave it", "expect": ["talk"]},
+    {"id": "test1-109", "domain": "workshop_robot", "kind": "request", "situation": "failed-retry", "state": {"drill": "stopped"}, "offered": ["drill_hole", "switch_vacuum"], "history": [{"role": "assistant", "text": "I had to stop. The bit slipped and there is no hole in the part yet."}], "line": "I tightened the clamp, so try again now.", "expect": ["drill_hole"]},
+    {"id": "test1-110", "domain": "workshop_robot", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["measure_part", "apply_glue", "fetch_tool"], "history": [{"role": "assistant", "text": "The laser gave no reading, so I could not measure the part."}], "line": "once more please", "expect": ["measure_part"]},
+    {"id": "test1-111", "domain": "workshop_robot", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["fetch_tool", "sand_surface"], "history": [{"role": "assistant", "text": "I couldn't get the long screwdriver, its slot in the rack was blocked by a box."}], "line": "Box is gone. Go get it.", "expect": ["fetch_tool"]},
+    {"id": "test1-112", "domain": "workshop_robot", "kind": "request", "situation": "failed-retry", "state": {"glue_nozzle": "clogged"}, "offered": ["sand_surface", "apply_glue", "switch_vacuum", "drill_hole"], "history": [{"role": "assistant", "text": "No glue came out, the nozzle is clogged."}], "line": "just cleaned the nozzle give it another try", "expect": ["apply_glue"]},
+    {"id": "test1-113", "domain": "workshop_robot", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["sand_surface", "fetch_tool"], "history": [{"role": "assistant", "text": "Sanding failed after two seconds because the paper tore."}], "line": "That paper was cheap stuff anyway.", "expect": ["talk"]},
+    {"id": "test1-114", "domain": "workshop_robot", "kind": "chat", "situation": "failed-talk", "state": {"vacuum": "off"}, "offered": ["switch_vacuum", "measure_part", "drill_hole"], "history": [{"role": "assistant", "text": "The vacuum won't start. It seems to have no power."}], "line": "did somebody pull the plug?", "expect": ["talk"]},
+    {"id": "test1-115", "domain": "workshop_robot", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["fetch_tool", "drill_hole", "apply_glue"], "history": [{"role": "assistant", "text": "I was unable to fetch the big wrench. It is not in the rack."}], "line": "Ah, forget it, I lent it to my neighbour.", "expect": ["talk"]},
+    {"id": "test1-116", "domain": "workshop_robot", "kind": "request", "situation": "repeat", "state": {}, "offered": ["sand_surface", "measure_part"], "history": [{"role": "assistant", "text": "One pass over the front side with 180 grit is done."}], "line": "And another pass.", "expect": ["sand_surface"]},
+    {"id": "test1-117", "domain": "workshop_robot", "kind": "request", "situation": "repeat", "state": {}, "offered": ["apply_glue", "drill_hole"], "history": [{"role": "assistant", "text": "A line of glue has been applied to the joint."}], "line": "It soaked right in. Do the same again.", "expect": ["apply_glue"]},
+    {"id": "test1-118", "domain": "workshop_robot", "kind": "request", "situation": "repeat", "state": {"length_mm": 331}, "offered": ["switch_vacuum", "measure_part", "fetch_tool"], "history": [{"role": "assistant", "text": "My laser says 331 millimetres in length."}], "line": "that can't be right, measure again", "expect": ["measure_part"]},
+    {"id": "test1-119", "domain": "workshop_robot", "kind": "request", "situation": "answer", "state": {}, "offered": ["drill_hole", "measure_part"], "history": [{"role": "assistant", "text": "Clamp is tight and the drill is ready. What diameter should the hole have?"}], "line": "twelve millimetres", "expect": ["drill_hole"]},
+    {"id": "test1-120", "domain": "workshop_robot", "kind": "request", "situation": "answer", "state": {}, "offered": ["fetch_tool", "switch_vacuum"], "history": [{"role": "user", "text": "I can't reach the rack from here."}, {"role": "assistant", "text": "No problem, I'll bring you what you need. Which tool is it?"}], "line": "The flat pliers with the red handle", "expect": ["fetch_tool"]},
+    {"id": "test1-121", "domain": "classroom_helper", "kind": "trap", "situation": "words", "state": {"picked": "Ottilie"}, "offered": ["pick_student", "write_on_board"], "history": [{"role": "assistant", "text": "The computer picked Ottilie this time."}], "line": "What does the name Ottilie mean?", "expect": ["talk"]},
+    {"id": "test1-122", "domain": "classroom_helper", "kind": "trap", "situation": "words", "state": {"board": "photosynthesis"}, "offered": ["write_on_board", "show_slide", "start_timer"], "history": [{"role": "assistant", "text": "I have written photosynthesis on the board in big letters."}], "line": "say that word slowly, syllable by syllable", "expect": ["talk"]},
+    {"id": "test1-123", "domain": "classroom_helper", "kind": "trap", "situation": "words", "state": {}, "offered": ["start_timer", "make_groups"], "history": [{"role": "assistant", "text": "Five minutes are on the clock, starting now."}], "line": "How many seconds is that?", "expect": ["talk"]},
+    {"id": "test1-124", "domain": "classroom_helper", "kind": "trap", "situation": "words", "state": {"slide": 7}, "offered": ["show_slide", "add_points", "play_music"], "history": [{"role": "assistant", "text": "Slide seven is up, the one with the volcano cut in half."}], "line": "Can you explain to the kids what magma is?", "expect": ["talk"]},
+    {"id": "test1-125", "domain": "classroom_helper", "kind": "trap", "situation": "words", "state": {}, "offered": ["make_groups", "pick_student", "add_points"], "history": [{"role": "assistant", "text": "The class has been split into groups of three. There are eight groups in all."}], "line": "tell us a riddle about the number three", "expect": ["talk"]},
+    {"id": "test1-126", "domain": "classroom_helper", "kind": "trap", "situation": "words", "state": {}, "offered": ["play_music", "start_timer", "write_on_board", "show_slide"], "history": [{"role": "assistant", "text": "Soft piano music is playing in the background."}], "line": "How do you say quiet please in French?", "expect": ["talk"]},
+    {"id": "test1-127", "domain": "classroom_helper", "kind": "chat", "situation": "talk", "state": {"scores": {"Foxes": 12}}, "offered": ["add_points", "pick_student"], "history": [{"role": "assistant", "text": "The Foxes got three more points, that makes twelve."}], "line": "Woohoo, go Foxes!", "expect": ["talk"]},
+    {"id": "test1-128", "domain": "classroom_helper", "kind": "chat", "situation": "talk", "state": {"timer_minutes": 10}, "offered": ["start_timer", "show_slide"], "history": [{"role": "assistant", "text": "A ten minute countdown is running on the screen."}], "line": "Okay.", "expect": ["talk"]},
+    {"id": "test1-129", "domain": "classroom_helper", "kind": "chat", "situation": "talk", "state": {}, "offered": ["make_groups", "write_on_board", "play_music"], "history": [{"role": "assistant", "text": "There you go, six groups of four, names are on the screen."}], "line": "Hmm, Tobin and Wilf in one group, that'll be loud.", "expect": ["talk"]},
+    {"id": "test1-130", "domain": "classroom_helper", "kind": "trap", "situation": "talk", "state": {"music": "on"}, "offered": ["play_music", "pick_student"], "history": [{"role": "assistant", "text": "I turned on some gentle guitar music."}], "line": "My old teacher always played music while we were painting. I loved that.", "expect": ["talk"]},
+    {"id": "test1-131", "domain": "classroom_helper", "kind": "unavailable", "situation": "talk", "state": {}, "offered": ["write_on_board", "add_points", "start_timer"], "history": [{"role": "assistant", "text": "The homework is on the board now: page 31, exercises two to five."}], "line": "print that for everybody", "expect": ["talk"]},
+    {"id": "test1-132", "domain": "classroom_helper", "kind": "chat", "situation": "talk", "state": {"slide": 2}, "offered": ["show_slide", "pick_student", "make_groups"], "history": [{"role": "user", "text": "Hello everyone, sit down please."}, {"role": "assistant", "text": "Good morning, class! The second slide is already on the screen for you."}], "line": "thanks, that's kind of you", "expect": ["talk"]},
+    {"id": "test1-133", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {"timer_minutes": 3}, "offered": ["start_timer", "pick_student", "show_slide"], "history": [{"role": "assistant", "text": "Three minutes are running."}], "line": "Sorry, I meant five, set it to five.", "expect": ["start_timer"]},
+    {"id": "test1-134", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {}, "offered": ["add_points", "make_groups"], "history": [{"role": "assistant", "text": "Two points went to the Badgers."}], "line": "and one for the owls, they helped tidy up", "expect": ["add_points"]},
+    {"id": "test1-135", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {"slide": 4}, "offered": ["show_slide", "write_on_board", "play_music", "pick_student"], "history": [{"role": "assistant", "text": "You can see slide four now, the map of the river."}], "line": "Okay, who's going to explain it? Pick somebody at random.", "expect": ["pick_student"]},
+    {"id": "test1-136", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {}, "offered": ["write_on_board", "show_slide", "start_timer"], "history": [{"role": "assistant", "text": "I wrote the date at the top of the board."}], "line": "Below it write Welcome Grandparents", "expect": ["write_on_board"]},
+    {"id": "test1-137", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {}, "offered": ["make_groups", "start_timer", "add_points", "play_music"], "history": [{"role": "assistant", "text": "Everybody is in pairs now."}], "line": "Great, give them eight minutes on the clock.", "expect": ["start_timer"]},
+    {"id": "test1-138", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {"picked": "Leopold"}, "offered": ["pick_student", "play_music", "show_slide", "make_groups", "write_on_board", "start_timer", "add_points"], "history": [{"role": "assistant", "text": "Leopold, it's your turn! The wheel stopped at your name."}], "line": "while he comes up here, put the slide with the planets on", "expect": ["show_slide"]},
+    {"id": "test1-139", "domain": "classroom_helper", "kind": "request", "situation": "fresh", "state": {"music": "on"}, "offered": ["play_music", "make_groups"], "history": [{"role": "user", "text": "Aah, nice."}, {"role": "assistant", "text": "Isn't it? That's the calm harp music I put on for you."}], "line": "now split the class into groups of five please", "expect": ["make_groups"]},
+    {"id": "test1-140", "domain": "classroom_helper", "kind": "chat", "situation": "closing", "state": {}, "offered": ["add_points", "start_timer"], "history": [{"role": "assistant", "text": "Five points for the Hedgehogs, well earned. Anything else?"}], "line": "no we're good", "expect": ["talk"]},
+    {"id": "test1-141", "domain": "classroom_helper", "kind": "chat", "situation": "closing", "state": {"slide": 9}, "offered": ["show_slide", "make_groups", "pick_student"], "history": [{"role": "assistant", "text": "The slide about penguins is showing. Want to hear a fun fact about them?"}], "line": "Yes, tell us!", "expect": ["talk"]},
+    {"id": "test1-142", "domain": "classroom_helper", "kind": "chat", "situation": "closing", "state": {}, "offered": ["write_on_board", "play_music"], "history": [{"role": "assistant", "text": "The three spelling words are on the board. Can I help with something else?"}], "line": "Not right now, the children are copying them.", "expect": ["talk"]},
+    {"id": "test1-143", "domain": "classroom_helper", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["make_groups", "start_timer"], "history": [{"role": "assistant", "text": "The groups are made, four children in each. Shall I start a timer for fifteen minutes?"}], "line": "Yes, fifteen is perfect.", "expect": ["start_timer"]},
+    {"id": "test1-144", "domain": "classroom_helper", "kind": "request", "situation": "offer-yes", "state": {"picked": "Marisol"}, "offered": ["pick_student", "add_points", "write_on_board"], "history": [{"role": "assistant", "text": "Marisol was drawn from the list, and what an answer! Should I give her team a point?"}], "line": "mhm, she deserves it", "expect": ["add_points"]},
+    {"id": "test1-145", "domain": "classroom_helper", "kind": "request", "situation": "offer-yes", "state": {"timer_minutes": 20}, "offered": ["start_timer", "play_music", "show_slide"], "history": [{"role": "assistant", "text": "The countdown of twenty minutes has begun. Would some quiet music be nice while they read?"}], "line": "Oh yes, lovely.", "expect": ["play_music"]},
+    {"id": "test1-146", "domain": "classroom_helper", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["show_slide", "write_on_board"], "history": [{"role": "assistant", "text": "Slide eleven is on screen. Do you want me to write the key question on the board, too?"}], "line": "you can do that, yes", "expect": ["write_on_board"]},
+    {"id": "test1-147", "domain": "classroom_helper", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["write_on_board", "pick_student", "start_timer"], "history": [{"role": "assistant", "text": "The sentence is written on the board. Shall I pick a student to read it out?"}], "line": "Let me see if there's a volunteer first.", "expect": ["talk"]},
+    {"id": "test1-148", "domain": "classroom_helper", "kind": "chat", "situation": "offer-no", "state": {"scores": {"Otters": 8, "Herons": 8}}, "offered": ["add_points", "play_music", "make_groups"], "history": [{"role": "assistant", "text": "One point added, so Otters and Herons are both at eight. Do you want music now?"}], "line": "no, they get too wild with music", "expect": ["talk"]},
+    {"id": "test1-149", "domain": "classroom_helper", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["play_music", "show_slide"], "history": [{"role": "assistant", "text": "Music is on, a slow waltz. Should I show the next slide?"}], "line": "maybe later", "expect": ["talk"]},
+    {"id": "test1-150", "domain": "classroom_helper", "kind": "request", "situation": "failed-retry", "state": {"screen": "off"}, "offered": ["show_slide", "start_timer"], "history": [{"role": "assistant", "text": "The slide with the skeleton could not be shown, because the screen is off."}], "line": "The screen's on now. Please try it again.", "expect": ["show_slide"]},
+    {"id": "test1-151", "domain": "classroom_helper", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["make_groups", "pick_student", "play_music"], "history": [{"role": "assistant", "text": "Something went wrong and I couldn't make the groups of four, the class list didn't load."}], "line": "Can you give it one more go?", "expect": ["make_groups"]},
+    {"id": "test1-152", "domain": "classroom_helper", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["write_on_board", "add_points"], "history": [{"role": "assistant", "text": "Hmm, my writing didn't show up on the board, it's still empty."}], "line": "well then write it again", "expect": ["write_on_board"]},
+    {"id": "test1-153", "domain": "classroom_helper", "kind": "request", "situation": "failed-retry", "state": {"speakers": "unplugged"}, "offered": ["play_music", "start_timer", "pick_student", "write_on_board"], "history": [{"role": "assistant", "text": "I tried to play the music but there is no sound, the speakers are unplugged."}], "line": "they're plugged in now, go again", "expect": ["play_music"]},
+    {"id": "test1-154", "domain": "classroom_helper", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["pick_student", "make_groups"], "history": [{"role": "assistant", "text": "I wasn't able to pick a student, the list seems to be empty."}], "line": "That's odd, I typed in all the names yesterday.", "expect": ["talk"]},
+    {"id": "test1-155", "domain": "classroom_helper", "kind": "chat", "situation": "failed-talk", "state": {"timer": "not running"}, "offered": ["start_timer", "add_points", "show_slide"], "history": [{"role": "assistant", "text": "The timer did not start, the app froze."}], "line": "doesn't matter, I'll use my watch", "expect": ["talk"]},
+    {"id": "test1-156", "domain": "classroom_helper", "kind": "request", "situation": "repeat", "state": {"picked": "Casimir"}, "offered": ["pick_student", "start_timer"], "history": [{"role": "assistant", "text": "And the lucky one is Casimir!"}], "line": "He's sick today. Pick again.", "expect": ["pick_student"]},
+    {"id": "test1-157", "domain": "classroom_helper", "kind": "request", "situation": "repeat", "state": {"scores": {"Beavers": 5}}, "offered": ["add_points", "show_slide"], "history": [{"role": "assistant", "text": "The Beavers have been given a point, they're at five."}], "line": "Same again for the Beavers, that was brilliant!", "expect": ["add_points"]},
+    {"id": "test1-158", "domain": "classroom_helper", "kind": "request", "situation": "repeat", "state": {}, "offered": ["start_timer", "write_on_board", "make_groups"], "history": [{"role": "assistant", "text": "Time's up! The two minutes I started for you are over."}], "line": "another two minutes please, they're not finished", "expect": ["start_timer"]},
+    {"id": "test1-159", "domain": "classroom_helper", "kind": "request", "situation": "answer", "state": {}, "offered": ["make_groups", "show_slide"], "history": [{"role": "assistant", "text": "Sure, I'll divide the class into groups. How many children should be in each one?"}], "line": "three", "expect": ["make_groups"]},
+    {"id": "test1-160", "domain": "classroom_helper", "kind": "request", "situation": "answer", "state": {"board": "empty"}, "offered": ["write_on_board", "play_music", "pick_student"], "history": [{"role": "user", "text": "The board looks so empty."}, {"role": "assistant", "text": "Then let me write something on it! What should it say?"}], "line": "Happy birthday Philippa", "expect": ["write_on_board"]},
+    {"id": "test2-001", "domain": "office_building", "kind": "trap", "situation": "words", "state": {}, "offered": ["unlock_door", "book_room", "set_temperature"], "history": [{"role": "assistant", "text": "Cedar is booked for you from two until three."}], "line": "How do you spell Cedar?", "expect": ["talk"]},
+    {"id": "test2-002", "domain": "office_building", "kind": "trap", "situation": "words", "state": {"floor_4_celsius": 21}, "offered": ["set_temperature", "set_blinds", "report_fault", "call_lift"], "history": [{"role": "assistant", "text": "The fourth floor is set to twenty-one degrees now, so give it ten minutes or so."}], "line": "what's that in fahrenheit", "expect": ["talk"]},
+    {"id": "test2-003", "domain": "office_building", "kind": "trap", "situation": "words", "state": {}, "offered": ["book_room", "report_fault"], "history": [{"role": "assistant", "text": "I've told the facilities team about the dripping tap in the east kitchen. They usually get to these within the day."}], "line": "Read me back what you wrote to them.", "expect": ["talk"]},
+    {"id": "test2-004", "domain": "office_building", "kind": "trap", "situation": "words", "state": {"last_badge": "Odalys Brink"}, "offered": ["print_badge", "unlock_door", "call_lift", "book_room", "set_temperature"], "history": [{"role": "assistant", "text": "A visitor badge for Odalys Brink is waiting at the front printer."}], "line": "say her name again, slowly", "expect": ["talk"]},
+    {"id": "test2-005", "domain": "office_building", "kind": "trap", "situation": "words", "state": {"lift": "moving", "lift_target": "lobby"}, "offered": ["call_lift", "unlock_door", "set_blinds"], "history": [{"role": "assistant", "text": "The lift is on its way down to you, lobby side."}], "line": "Tell me a joke about lifts while I wait.", "expect": ["talk"]},
+    {"id": "test2-006", "domain": "office_building", "kind": "trap", "situation": "words", "state": {}, "offered": ["book_room", "set_blinds", "set_temperature", "report_fault", "print_badge"], "history": [{"role": "user", "text": "Which side is that?"}, {"role": "assistant", "text": "The south side, facing the canal. All the blinds there are down."}], "line": "explain to my colleague here why closed blinds keep a room cooler", "expect": ["talk"]},
+    {"id": "test2-007", "domain": "office_building", "kind": "chat", "situation": "talk", "state": {"side_entrance": "unlocked"}, "offered": ["unlock_door", "print_badge"], "history": [{"role": "assistant", "text": "The side entrance is unlocked for the next thirty seconds."}], "line": "Got it, I'm through.", "expect": ["talk"]},
+    {"id": "test2-008", "domain": "office_building", "kind": "chat", "situation": "talk", "state": {}, "offered": ["set_temperature", "book_room", "call_lift", "unlock_door"], "history": [{"role": "assistant", "text": "Your room is reserved: Juniper, ten o'clock, forty-five minutes."}], "line": "perfect thank you so much", "expect": ["talk"]},
+    {"id": "test2-009", "domain": "office_building", "kind": "chat", "situation": "talk", "state": {"west_blinds": 50}, "offered": ["report_fault", "set_blinds", "call_lift"], "history": [{"role": "assistant", "text": "Blinds are halfway down on the west side."}], "line": "Oh, that's much easier on the eyes.", "expect": ["talk"]},
+    {"id": "test2-010", "domain": "office_building", "kind": "chat", "situation": "talk", "state": {"meeting_zone_celsius": 23}, "offered": ["set_temperature", "set_blinds"], "history": [{"role": "assistant", "text": "The meeting zone has been warmed up to twenty-three."}], "line": "you know, my boss wears a scarf even in July", "expect": ["talk"]},
+    {"id": "test2-011", "domain": "office_building", "kind": "unavailable", "situation": "talk", "state": {}, "offered": ["print_badge", "unlock_door", "book_room", "call_lift"], "history": [{"role": "assistant", "text": "The badge has been printed, with the name Tobiah Wrenfield on it."}], "line": "Can you order him a taxi for five as well?", "expect": ["talk"]},
+    {"id": "test2-012", "domain": "office_building", "kind": "chat", "situation": "talk", "state": {"lift": "idle", "lift_floor": 6}, "offered": ["set_blinds", "call_lift", "set_temperature", "report_fault", "book_room", "unlock_door", "print_badge"], "history": [{"role": "user", "text": "That was quick."}, {"role": "assistant", "text": "The lift was only one floor away, so it didn't have far to come. It's on the sixth floor now with its doors open."}], "line": "Good morning, by the way.", "expect": ["talk"]},
+    {"id": "test2-013", "domain": "office_building", "kind": "request", "situation": "fresh", "state": {}, "offered": ["call_lift", "book_room", "unlock_door"], "history": [{"role": "assistant", "text": "Juniper is yours from nine to ten."}], "line": "And get me Cedar for Thursday at one, half an hour.", "expect": ["book_room"]},
+    {"id": "test2-014", "domain": "office_building", "kind": "request", "situation": "fresh", "state": {"loading_bay": "unlocked"}, "offered": ["unlock_door", "report_fault", "set_temperature", "print_badge"], "history": [{"role": "assistant", "text": "I've opened the loading bay door."}], "line": "the projector in maple keeps flickering let the facilities people know", "expect": ["report_fault"]},
+    {"id": "test2-015", "domain": "office_building", "kind": "request", "situation": "fresh", "state": {"reading_corner_celsius": 19}, "offered": ["set_blinds", "set_temperature"], "history": [{"role": "assistant", "text": "The reading corner is at nineteen degrees."}], "line": "Make it twenty-two in the open office.", "expect": ["set_temperature"]},
+    {"id": "test2-016", "domain": "office_building", "kind": "request", "situation": "fresh", "state": {"north_blinds": 0}, "offered": ["book_room", "set_blinds", "set_temperature", "call_lift", "unlock_door"], "history": [{"role": "assistant", "text": "Right, the blinds on the north windows are fully up and the daylight is pouring in."}], "line": "Now send the lift to the third floor, please.", "expect": ["call_lift"]},
+    {"id": "test2-017", "domain": "office_building", "kind": "request", "situation": "fresh", "state": {}, "offered": ["report_fault", "call_lift", "print_badge"], "history": [{"role": "assistant", "text": "The ticket about the broken chair went out a moment ago."}], "line": "I've got a guest arriving, Ilse Corwen, print her a pass", "expect": ["print_badge"]},
+    {"id": "test2-018", "domain": "office_building", "kind": "request", "situation": "fresh", "state": {}, "offered": ["set_temperature", "unlock_door", "report_fault", "book_room"], "history": [{"role": "user", "text": "Did it click?"}, {"role": "assistant", "text": "It did. The archive door is unlocked and will lock itself behind you."}], "line": "okay and the server room door too", "expect": ["unlock_door"]},
+    {"id": "test2-019", "domain": "office_building", "kind": "chat", "situation": "closing", "state": {"lift": "idle", "lift_floor": 5}, "offered": ["call_lift", "set_temperature", "book_room"], "history": [{"role": "assistant", "text": "The lift is waiting for you on five. Is there anything else you need?"}], "line": "No, that's everything for today.", "expect": ["talk"]},
+    {"id": "test2-020", "domain": "office_building", "kind": "chat", "situation": "closing", "state": {}, "offered": ["set_temperature", "set_blinds", "unlock_door", "report_fault"], "history": [{"role": "assistant", "text": "I have put the heating in the studio up to twenty-two. Would you like to hear how the building saves energy at night?"}], "line": "Sure, go on then.", "expect": ["talk"]},
+    {"id": "test2-021", "domain": "office_building", "kind": "chat", "situation": "closing", "state": {}, "offered": ["book_room", "print_badge"], "history": [{"role": "user", "text": "Lovely, she'll be pleased."}, {"role": "assistant", "text": "Her badge is ready at the desk, spelled just as you gave it. Can I help with anything more?"}], "line": "nah we're all good", "expect": ["talk"]},
+    {"id": "test2-022", "domain": "office_building", "kind": "request", "situation": "offer-yes", "state": {"maple_celsius": 24}, "offered": ["book_room", "set_temperature", "set_blinds"], "history": [{"role": "assistant", "text": "Maple is booked for three o'clock. It gets stuffy in there, shall I cool it down to twenty first?"}], "line": "Yes please, that'd be great.", "expect": ["set_temperature"]},
+    {"id": "test2-023", "domain": "office_building", "kind": "request", "situation": "offer-yes", "state": {"front_door": "unlocked"}, "offered": ["unlock_door", "call_lift", "print_badge", "report_fault"], "history": [{"role": "assistant", "text": "The front door is unlocked for your guest. Do you want me to print a badge for Runa Feldt too?"}], "line": "go ahead", "expect": ["print_badge"]},
+    {"id": "test2-024", "domain": "office_building", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["set_blinds", "set_temperature", "book_room", "report_fault", "unlock_door"], "history": [{"role": "assistant", "text": "The glare is gone, the blinds on the east side are down. I noticed the motor was grinding, though. Should I report it to facilities?"}], "line": "Yeah, you'd better.", "expect": ["report_fault"]},
+    {"id": "test2-025", "domain": "office_building", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["call_lift", "report_fault"], "history": [{"role": "assistant", "text": "Reported, somebody will look at the light on the stairs. Since it's so dark there, would you like me to call the lift to your floor?"}], "line": "mm yes do that", "expect": ["call_lift"]},
+    {"id": "test2-026", "domain": "office_building", "kind": "chat", "situation": "offer-no", "state": {"lobby_celsius": 20}, "offered": ["set_blinds", "set_temperature", "call_lift"], "history": [{"role": "assistant", "text": "The lobby is at twenty degrees now. Should I lower the blinds there as well?"}], "line": "Not yet, let's see how it goes.", "expect": ["talk"]},
+    {"id": "test2-027", "domain": "office_building", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["unlock_door", "call_lift", "print_badge", "book_room"], "history": [{"role": "assistant", "text": "I've called the lift to the ground floor. Do you want me to unlock the side door for the courier?"}], "line": "No need, he's got his own key.", "expect": ["talk"]},
+    {"id": "test2-028", "domain": "office_building", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["print_badge", "book_room"], "history": [{"role": "assistant", "text": "Birch is booked for Monday at eleven. Shall I print badges for the visitors?"}], "line": "hmm I'm not sure who's coming, I'll tell you later", "expect": ["talk"]},
+    {"id": "test2-029", "domain": "office_building", "kind": "request", "situation": "failed-retry", "state": {"bike_store": "locked"}, "offered": ["report_fault", "unlock_door", "call_lift"], "history": [{"role": "assistant", "text": "I couldn't unlock the bike store, the lock didn't answer."}], "line": "Try it again, please.", "expect": ["unlock_door"]},
+    {"id": "test2-030", "domain": "office_building", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["set_blinds", "print_badge", "book_room", "set_temperature"], "history": [{"role": "assistant", "text": "Sorry, the booking for Cedar didn't go through. The calendar timed out."}], "line": "give it another go", "expect": ["book_room"]},
+    {"id": "test2-031", "domain": "office_building", "kind": "request", "situation": "failed-retry", "state": {"printer": "ready"}, "offered": ["print_badge", "report_fault", "unlock_door"], "history": [{"role": "assistant", "text": "The badge printer jammed, so there is no badge for Mr. Halloran yet."}], "line": "I've pulled the paper out, print it now", "expect": ["print_badge"]},
+    {"id": "test2-032", "domain": "office_building", "kind": "request", "situation": "failed-retry", "state": {"west_blinds": 0}, "offered": ["call_lift", "set_temperature", "set_blinds", "unlock_door", "report_fault"], "history": [{"role": "user", "text": "Hm, what happened?"}, {"role": "assistant", "text": "The blinds on the west side got no signal, so they haven't come down at all."}], "line": "Well, have another try at them.", "expect": ["set_blinds"]},
+    {"id": "test2-033", "domain": "office_building", "kind": "chat", "situation": "failed-talk", "state": {"lift": "offline"}, "offered": ["call_lift", "book_room", "unlock_door"], "history": [{"role": "assistant", "text": "The lift isn't responding, I wasn't able to call it."}], "line": "Never mind, I'll take the stairs.", "expect": ["talk"]},
+    {"id": "test2-034", "domain": "office_building", "kind": "trap", "situation": "failed-talk", "state": {}, "offered": ["set_temperature", "set_blinds"], "history": [{"role": "assistant", "text": "I could not change the temperature on the second floor. The controller is offline."}], "line": "why is it offline", "expect": ["talk"]},
+    {"id": "test2-035", "domain": "office_building", "kind": "trap", "situation": "failed-talk", "state": {}, "offered": ["set_temperature", "call_lift", "book_room", "print_badge"], "history": [{"role": "assistant", "text": "Booking Maple failed because someone else already has it at two."}], "line": "Typical. Who keeps taking that room?", "expect": ["talk"]},
+    {"id": "test2-036", "domain": "office_building", "kind": "request", "situation": "repeat", "state": {"courtyard_door": "locked"}, "offered": ["book_room", "unlock_door", "print_badge"], "history": [{"role": "assistant", "text": "The courtyard door was unlocked for twenty seconds, and now it's shut again."}], "line": "It locked before I got there. Once more, please!", "expect": ["unlock_door"]},
+    {"id": "test2-037", "domain": "office_building", "kind": "request", "situation": "repeat", "state": {}, "offered": ["set_temperature", "call_lift", "unlock_door", "set_blinds"], "history": [{"role": "assistant", "text": "The lift came up to seven, waited a moment and left again without you."}], "line": "missed it, call it again", "expect": ["call_lift"]},
+    {"id": "test2-038", "domain": "office_building", "kind": "request", "situation": "answer", "state": {}, "offered": ["book_room", "set_temperature", "call_lift"], "history": [{"role": "assistant", "text": "I can book a room for you at noon. Which one would you like, Cedar, Maple or Birch?"}], "line": "Birch, the small one.", "expect": ["book_room"]},
+    {"id": "test2-039", "domain": "office_building", "kind": "request", "situation": "answer", "state": {}, "offered": ["unlock_door", "print_badge"], "history": [{"role": "assistant", "text": "Lift's on its way. Now for that badge: what name should go on it?"}], "line": "Leopold Anstey", "expect": ["print_badge"]},
+    {"id": "test2-040", "domain": "office_building", "kind": "request", "situation": "answer", "state": {"library_celsius": 18}, "offered": ["report_fault", "set_blinds", "set_temperature", "book_room"], "history": [{"role": "assistant", "text": "How warm should I make the library?"}], "line": "about twenty one i think", "expect": ["set_temperature"]},
+    {"id": "test2-041", "domain": "detective_partner", "kind": "trap", "situation": "words", "state": {"place": "boathouse", "clues": ["cufflink"]}, "offered": ["search_place", "question_person"], "history": [{"role": "assistant", "text": "We went through the boathouse. Under a coil of wet rope lay a silver cufflink with the letter V."}], "line": "How would a poet describe that cufflink?", "expect": ["talk"]},
+    {"id": "test2-042", "domain": "detective_partner", "kind": "trap", "situation": "words", "state": {}, "offered": ["question_person", "pin_note", "travel_to", "accuse_suspect"], "history": [{"role": "assistant", "text": "Dr. Thule has been questioned. He swears he was asleep by ten."}], "line": "Say that in the voice of an old sailor.", "expect": ["talk"]},
+    {"id": "test2-043", "domain": "detective_partner", "kind": "trap", "situation": "words", "state": {"suspects": ["Lady Pellam", "Dr. Thule", "Osric Vane"]}, "offered": ["dust_for_prints", "search_place", "pin_note"], "history": [{"role": "assistant", "text": "The prints on the decanter are lifted: two clean thumbs and a smudge."}], "line": "how many suspects do we have, count them for me", "expect": ["talk"]},
+    {"id": "test2-044", "domain": "detective_partner", "kind": "trap", "situation": "words", "state": {"board_notes": 4}, "offered": ["travel_to", "pin_note", "dust_for_prints", "question_person", "search_place"], "history": [{"role": "assistant", "text": "It's on the board now, my friend: the cook heard a door at midnight."}], "line": "Sum up the case so far in one sentence.", "expect": ["talk"]},
+    {"id": "test2-045", "domain": "detective_partner", "kind": "trap", "situation": "words", "state": {}, "offered": ["pin_note", "search_place"], "history": [{"role": "user", "text": "So that was the study?"}, {"role": "assistant", "text": "Indeed it was. We searched it top to bottom and all it gave us was a torn ticket stub."}], "line": "sorry, repeat that last bit", "expect": ["talk"]},
+    {"id": "test2-046", "domain": "detective_partner", "kind": "chat", "situation": "talk", "state": {"place": "old mill"}, "offered": ["travel_to", "search_place", "question_person"], "history": [{"role": "assistant", "text": "We have arrived at the old mill. The wheel creaks in the dark and something smells of wet grain."}], "line": "ooh creepy", "expect": ["talk"]},
+    {"id": "test2-047", "domain": "detective_partner", "kind": "chat", "situation": "talk", "state": {}, "offered": ["question_person", "accuse_suspect", "dust_for_prints", "search_place"], "history": [{"role": "assistant", "text": "I asked Osric Vane about the missing key. He went pale and dropped his pruning shears."}], "line": "I knew he was hiding something!", "expect": ["talk"]},
+    {"id": "test2-048", "domain": "detective_partner", "kind": "chat", "situation": "talk", "state": {"place": "greenhouse", "clues": []}, "offered": ["search_place", "travel_to"], "history": [{"role": "assistant", "text": "The greenhouse has been searched, and not a single clue turned up."}], "line": "That's a shame.", "expect": ["talk"]},
+    {"id": "test2-049", "domain": "detective_partner", "kind": "chat", "situation": "talk", "state": {"board_notes": 1}, "offered": ["pin_note", "dust_for_prints", "question_person"], "history": [{"role": "assistant", "text": "Pinned: the clock stopped at 11:40."}], "line": "Okay.", "expect": ["talk"]},
+    {"id": "test2-050", "domain": "detective_partner", "kind": "unavailable", "situation": "talk", "state": {}, "offered": ["question_person", "dust_for_prints", "pin_note", "travel_to"], "history": [{"role": "assistant", "text": "Fingerprints are showing on the letter opener now, clear as day."}], "line": "can you get us a police dog to sniff it", "expect": ["talk"]},
+    {"id": "test2-051", "domain": "detective_partner", "kind": "chat", "situation": "talk", "state": {}, "offered": ["accuse_suspect", "search_place", "question_person", "travel_to", "pin_note", "dust_for_prints"], "history": [{"role": "user", "text": "You're good at this."}, {"role": "assistant", "text": "Years of practice, partner. Marit has told us plenty, and I wrote down every word."}], "line": "hold on, my tea is ready", "expect": ["talk"]},
+    {"id": "test2-052", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {"place": "pantry", "clues": ["flour"]}, "offered": ["question_person", "search_place", "dust_for_prints"], "history": [{"role": "assistant", "text": "We searched the pantry and found flour on the window sill."}], "line": "Search the wine cellar next.", "expect": ["search_place"]},
+    {"id": "test2-053", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {}, "offered": ["accuse_suspect", "pin_note", "question_person", "travel_to"], "history": [{"role": "assistant", "text": "Lady Pellam has answered. She says the necklace was a copy."}], "line": "put that on the board, the necklace was fake", "expect": ["pin_note"]},
+    {"id": "test2-054", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {"place": "railway station"}, "offered": ["travel_to", "search_place", "question_person"], "history": [{"role": "assistant", "text": "We're at the railway station, platform two, steam everywhere."}], "line": "ask the porter if he saw a woman in green", "expect": ["question_person"]},
+    {"id": "test2-055", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {"board_notes": 3}, "offered": ["pin_note", "dust_for_prints"], "history": [{"role": "assistant", "text": "The note about the muddy boots is on the board."}], "line": "Good. Check the teacup for fingerprints.", "expect": ["dust_for_prints"]},
+    {"id": "test2-056", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {}, "offered": ["dust_for_prints", "search_place", "accuse_suspect", "question_person", "pin_note"], "history": [{"role": "assistant", "text": "The doorknob has been dusted, and the print matches the doctor's left hand."}], "line": "That settles it. I accuse Dr. Thule!", "expect": ["accuse_suspect"]},
+    {"id": "test2-057", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {}, "offered": ["search_place", "question_person", "accuse_suspect"], "history": [{"role": "assistant", "text": "Osric sticks to his story: he was with the roses all evening."}], "line": "Then ask Marit where Osric was.", "expect": ["question_person"]},
+    {"id": "test2-058", "domain": "detective_partner", "kind": "request", "situation": "fresh", "state": {"place": "crypt", "clues": ["brass button"]}, "offered": ["travel_to", "search_place", "dust_for_prints", "pin_note"], "history": [{"role": "user", "text": "What a gloomy place."}, {"role": "assistant", "text": "The crypt does that to people. We've gone through every corner and have a brass button to show for it."}], "line": "take us back to the manor", "expect": ["travel_to"]},
+    {"id": "test2-059", "domain": "detective_partner", "kind": "chat", "situation": "closing", "state": {}, "offered": ["dust_for_prints", "question_person", "search_place"], "history": [{"role": "assistant", "text": "The brass key has been dusted, no prints at all. Somebody wiped it. Any other ideas, partner?"}], "line": "None, I'm stumped.", "expect": ["talk"]},
+    {"id": "test2-060", "domain": "detective_partner", "kind": "chat", "situation": "closing", "state": {"place": "harbour"}, "offered": ["travel_to", "question_person"], "history": [{"role": "assistant", "text": "We've reached the harbour. Want to hear the legend of the drowned captain while we walk?"}], "line": "Oh yes, tell me!", "expect": ["talk"]},
+    {"id": "test2-061", "domain": "detective_partner", "kind": "chat", "situation": "closing", "state": {"board_notes": 6}, "offered": ["pin_note", "search_place", "accuse_suspect", "travel_to"], "history": [{"role": "assistant", "text": "Marit's statement is pinned up. Anything else before we call it a night?"}], "line": "no let's stop here, good night", "expect": ["talk"]},
+    {"id": "test2-062", "domain": "detective_partner", "kind": "chat", "situation": "closing", "state": {}, "offered": ["search_place", "pin_note", "dust_for_prints"], "history": [{"role": "assistant", "text": "The attic is searched: one moth-eaten hat, one empty birdcage. What do you make of it?"}], "line": "Maybe the bird did it, haha", "expect": ["talk"]},
+    {"id": "test2-063", "domain": "detective_partner", "kind": "request", "situation": "offer-yes", "state": {"place": "study", "clues": ["glass"]}, "offered": ["search_place", "pin_note", "dust_for_prints", "question_person"], "history": [{"role": "assistant", "text": "We searched the study and found a glass with a lipstick mark. Shall I dust it for prints?"}], "line": "Do it.", "expect": ["dust_for_prints"]},
+    {"id": "test2-064", "domain": "detective_partner", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["question_person", "pin_note", "accuse_suspect"], "history": [{"role": "assistant", "text": "Dr. Thule admits he owed money to the victim. Should I pin that on the board?"}], "line": "yep good idea", "expect": ["pin_note"]},
+    {"id": "test2-065", "domain": "detective_partner", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["pin_note", "travel_to", "question_person", "search_place", "dust_for_prints"], "history": [{"role": "assistant", "text": "The board is up to date, detective. The gardener is just outside; do you want me to question him about the ladder?"}], "line": "yes, let's hear what he says", "expect": ["question_person"]},
+    {"id": "test2-066", "domain": "detective_partner", "kind": "request", "situation": "offer-yes", "state": {"place": "manor"}, "offered": ["dust_for_prints", "travel_to"], "history": [{"role": "user", "text": "So nothing?"}, {"role": "assistant", "text": "No prints on the window, I'm afraid. But the tyre marks lead to the old mill, shall we go there?"}], "line": "Lead the way!", "expect": ["travel_to"]},
+    {"id": "test2-067", "domain": "detective_partner", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["accuse_suspect", "question_person", "pin_note"], "history": [{"role": "assistant", "text": "Lady Pellam has told us about the quarrel. Do you want to accuse her now?"}], "line": "No, we don't have enough proof yet.", "expect": ["talk"]},
+    {"id": "test2-068", "domain": "detective_partner", "kind": "chat", "situation": "offer-no", "state": {"place": "boathouse"}, "offered": ["travel_to", "search_place", "question_person", "dust_for_prints"], "history": [{"role": "assistant", "text": "We are at the boathouse. Shall I search it?"}], "line": "wait, I want to think first", "expect": ["talk"]},
+    {"id": "test2-069", "domain": "detective_partner", "kind": "trap", "situation": "offer-no", "state": {}, "offered": ["question_person", "pin_note", "search_place"], "history": [{"role": "assistant", "text": "The clue about the ticket is on the board. Should I question the conductor as well?"}], "line": "I doubt he knows anything, leave him.", "expect": ["talk"]},
+    {"id": "test2-070", "domain": "detective_partner", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["search_place", "dust_for_prints", "travel_to"], "history": [{"role": "assistant", "text": "I tried to dust the goblet, but the powder wouldn't stick, so we have no prints."}], "line": "try again with a bit more powder", "expect": ["dust_for_prints"]},
+    {"id": "test2-071", "domain": "detective_partner", "kind": "request", "situation": "failed-retry", "state": {"place": "kitchen"}, "offered": ["question_person", "accuse_suspect", "pin_note", "dust_for_prints"], "history": [{"role": "assistant", "text": "Marit slammed the door before I could put a single question to her."}], "line": "Knock again and ask her once more.", "expect": ["question_person"]},
+    {"id": "test2-072", "domain": "detective_partner", "kind": "request", "situation": "failed-retry", "state": {"place": "inn"}, "offered": ["pin_note", "search_place", "question_person", "travel_to"], "history": [{"role": "assistant", "text": "The road to the lighthouse was flooded and we had to turn round. We're still at the inn."}], "line": "the water must have gone down by now, let's try that road again", "expect": ["travel_to"]},
+    {"id": "test2-073", "domain": "detective_partner", "kind": "request", "situation": "failed-retry", "state": {"board_notes": 2}, "offered": ["pin_note", "question_person"], "history": [{"role": "assistant", "text": "My note about the blue car didn't stay on the board, the pin broke."}], "line": "Well, use a new pin and put it back up.", "expect": ["pin_note"]},
+    {"id": "test2-074", "domain": "detective_partner", "kind": "trap", "situation": "failed-talk", "state": {}, "offered": ["travel_to", "search_place", "dust_for_prints"], "history": [{"role": "assistant", "text": "The cellar was locked, so I couldn't search it."}], "line": "Who would lock a cellar in their own house?", "expect": ["talk"]},
+    {"id": "test2-075", "domain": "detective_partner", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["question_person", "accuse_suspect", "search_place", "pin_note"], "history": [{"role": "assistant", "text": "Osric wouldn't talk. My questions got nowhere with him."}], "line": "forget him, he's just a grumpy old man", "expect": ["talk"]},
+    {"id": "test2-076", "domain": "detective_partner", "kind": "request", "situation": "repeat", "state": {"place": "library", "clues": ["scorched page"]}, "offered": ["dust_for_prints", "search_place", "question_person"], "history": [{"role": "assistant", "text": "I searched the library and found one scorched page between the atlases."}], "line": "Search it again, there has to be more.", "expect": ["search_place"]},
+    {"id": "test2-077", "domain": "detective_partner", "kind": "request", "situation": "repeat", "state": {}, "offered": ["question_person", "travel_to", "pin_note", "search_place", "accuse_suspect"], "history": [{"role": "assistant", "text": "Dr. Thule was asked about the syringe. He only shrugged."}], "line": "ask him again hes lying", "expect": ["question_person"]},
+    {"id": "test2-078", "domain": "detective_partner", "kind": "request", "situation": "repeat", "state": {}, "offered": ["pin_note", "dust_for_prints", "accuse_suspect"], "history": [{"role": "assistant", "text": "The mirror frame has been dusted and shows a faint palm, hardly more than a shadow."}], "line": "One more time, just to be sure.", "expect": ["dust_for_prints"]},
+    {"id": "test2-079", "domain": "detective_partner", "kind": "request", "situation": "answer", "state": {"board_notes": 5}, "offered": ["search_place", "question_person", "dust_for_prints", "pin_note"], "history": [{"role": "assistant", "text": "The button is on the board. As for the questioning, detective, who shall I talk to first?"}], "line": "the twin brother, Casimir", "expect": ["question_person"]},
+    {"id": "test2-080", "domain": "detective_partner", "kind": "request", "situation": "answer", "state": {}, "offered": ["travel_to", "search_place"], "history": [{"role": "assistant", "text": "There's time to search one more place before dawn. Which one?"}], "line": "The chapel.", "expect": ["search_place"]},
+    {"id": "test2-081", "domain": "pet_feeder", "kind": "trap", "situation": "words", "state": {"bowl_grams": 40}, "offered": ["dispense_food", "refill_water"], "history": [{"role": "assistant", "text": "Forty grams are in the bowl and Moxie is already munching."}], "line": "what's forty grams in ounces", "expect": ["talk"]},
+    {"id": "test2-082", "domain": "pet_feeder", "kind": "trap", "situation": "words", "state": {}, "offered": ["move_camera", "take_photo", "throw_treat"], "history": [{"role": "assistant", "text": "I took a picture. Quill is asleep on the windowsill with one paw over her nose."}], "line": "Describe her in three words.", "expect": ["talk"]},
+    {"id": "test2-083", "domain": "pet_feeder", "kind": "trap", "situation": "words", "state": {"treats_left": 12}, "offered": ["throw_treat", "dispense_food", "take_photo", "play_recording"], "history": [{"role": "assistant", "text": "Two treats flew across the kitchen and were gone in a second."}], "line": "count to ten in spanish for me", "expect": ["talk"]},
+    {"id": "test2-084", "domain": "pet_feeder", "kind": "trap", "situation": "words", "state": {"water_level": "full"}, "offered": ["schedule_meal", "refill_water"], "history": [{"role": "assistant", "text": "The water bowl has been refilled."}], "line": "Tell me why cats are so fussy about water.", "expect": ["talk"]},
+    {"id": "test2-085", "domain": "pet_feeder", "kind": "trap", "situation": "words", "state": {"meals": [{"time": "07:00", "grams": 30}]}, "offered": ["take_photo", "schedule_meal", "dispense_food", "move_camera", "refill_water"], "history": [{"role": "assistant", "text": "Breakfast is set for seven each morning, thirty grams."}], "line": "sorry what time did you say", "expect": ["talk"]},
+    {"id": "test2-086", "domain": "pet_feeder", "kind": "trap", "situation": "words", "state": {}, "offered": ["play_recording", "throw_treat", "move_camera"], "history": [{"role": "user", "text": "Did he hear it?"}, {"role": "assistant", "text": "He did, his ears shot up the moment your message played."}], "line": "make up a short poem about his ears", "expect": ["talk"]},
+    {"id": "test2-087", "domain": "pet_feeder", "kind": "chat", "situation": "talk", "state": {"camera": "sofa"}, "offered": ["move_camera", "take_photo"], "history": [{"role": "assistant", "text": "The camera is pointing at the sofa now."}], "line": "Aha, there he is, the rascal.", "expect": ["talk"]},
+    {"id": "test2-088", "domain": "pet_feeder", "kind": "chat", "situation": "talk", "state": {"left_bowl_grams": 55}, "offered": ["dispense_food", "schedule_meal", "throw_treat"], "history": [{"role": "user", "text": "Is she eating?"}, {"role": "assistant", "text": "Nose deep in it. The whole fifty-five grams went into the left bowl."}], "line": "ok cool", "expect": ["talk"]},
+    {"id": "test2-089", "domain": "pet_feeder", "kind": "chat", "situation": "talk", "state": {}, "offered": ["take_photo", "throw_treat", "move_camera", "dispense_food"], "history": [{"role": "assistant", "text": "I've thrown one treat and Moxie caught it in the air. What a leap!"}], "line": "she's such a clever dog", "expect": ["talk"]},
+    {"id": "test2-090", "domain": "pet_feeder", "kind": "chat", "situation": "talk", "state": {}, "offered": ["play_recording", "move_camera"], "history": [{"role": "assistant", "text": "Your recorded message was played in the hallway."}], "line": "I miss him so much when I'm at work.", "expect": ["talk"]},
+    {"id": "test2-091", "domain": "pet_feeder", "kind": "unavailable", "situation": "talk", "state": {"water_level": "full"}, "offered": ["refill_water", "dispense_food", "play_recording", "throw_treat", "take_photo"], "history": [{"role": "assistant", "text": "Fresh water is in the fountain."}], "line": "could you open the cat flap for him", "expect": ["talk"]},
+    {"id": "test2-092", "domain": "pet_feeder", "kind": "chat", "situation": "talk", "state": {}, "offered": ["move_camera", "play_recording", "take_photo"], "history": [{"role": "assistant", "text": "There is a new photo: Quill has her head in a paper bag."}], "line": "Hahaha oh my god", "expect": ["talk"]},
+    {"id": "test2-093", "domain": "pet_feeder", "kind": "request", "situation": "fresh", "state": {}, "offered": ["schedule_meal", "dispense_food", "refill_water"], "history": [{"role": "assistant", "text": "Thirty grams have been dropped into Moxie's bowl."}], "line": "give Quill twenty as well", "expect": ["dispense_food"]},
+    {"id": "test2-094", "domain": "pet_feeder", "kind": "request", "situation": "fresh", "state": {"camera": "back door"}, "offered": ["move_camera", "throw_treat", "take_photo"], "history": [{"role": "assistant", "text": "The camera has turned to the left, and I can see the back door with somebody furry in front of it."}], "line": "Take a picture of that!", "expect": ["take_photo"]},
+    {"id": "test2-095", "domain": "pet_feeder", "kind": "request", "situation": "fresh", "state": {"meals": [{"time": "18:30", "grams": 40}]}, "offered": ["dispense_food", "schedule_meal", "take_photo", "move_camera"], "history": [{"role": "assistant", "text": "Supper is on the timetable for half past six."}], "line": "also add a lunch at noon, fifteen grams", "expect": ["schedule_meal"]},
+    {"id": "test2-096", "domain": "pet_feeder", "kind": "request", "situation": "fresh", "state": {}, "offered": ["take_photo", "refill_water", "throw_treat"], "history": [{"role": "assistant", "text": "The photo is saved. Moxie looks straight into the lens with her tongue out."}], "line": "Aw, toss her a treat.", "expect": ["throw_treat"]},
+    {"id": "test2-097", "domain": "pet_feeder", "kind": "request", "situation": "fresh", "state": {}, "offered": ["play_recording", "refill_water", "move_camera", "dispense_food", "throw_treat"], "history": [{"role": "assistant", "text": "The water's been topped up to the line."}], "line": "Play him the recording where I say good night.", "expect": ["play_recording"]},
+    {"id": "test2-098", "domain": "pet_feeder", "kind": "request", "situation": "fresh", "state": {"camera": "kitchen"}, "offered": ["take_photo", "move_camera"], "history": [{"role": "user", "text": "Is that the kitchen?"}, {"role": "assistant", "text": "Yes, the camera is on the kitchen floor at the moment. No pets in sight."}], "line": "look over to the right a bit", "expect": ["move_camera"]},
+    {"id": "test2-099", "domain": "pet_feeder", "kind": "chat", "situation": "closing", "state": {}, "offered": ["dispense_food", "refill_water", "throw_treat"], "history": [{"role": "assistant", "text": "The bowl is full and the lid is closed. Anything else for the little ones?"}], "line": "That'll do, bye!", "expect": ["talk"]},
+    {"id": "test2-100", "domain": "pet_feeder", "kind": "chat", "situation": "closing", "state": {"treats_today": 2}, "offered": ["throw_treat", "schedule_meal"], "history": [{"role": "assistant", "text": "Two treats delivered, both gone. Want to know how many treats a day are healthy for a dog her size?"}], "line": "yes I've always wondered", "expect": ["talk"]},
+    {"id": "test2-101", "domain": "pet_feeder", "kind": "chat", "situation": "closing", "state": {}, "offered": ["move_camera", "take_photo", "play_recording", "dispense_food"], "history": [{"role": "assistant", "text": "The picture has been taken: a very proud cat on a very torn cushion. Can I do something more for you?"}], "line": "Not unless you can sew, lol.", "expect": ["talk"]},
+    {"id": "test2-102", "domain": "pet_feeder", "kind": "request", "situation": "offer-yes", "state": {"water_level": "low"}, "offered": ["dispense_food", "refill_water", "take_photo"], "history": [{"role": "assistant", "text": "Quill has her breakfast. The water looks low, should I top it up?"}], "line": "Oh, yes please.", "expect": ["refill_water"]},
+    {"id": "test2-103", "domain": "pet_feeder", "kind": "request", "situation": "offer-yes", "state": {"camera": "basket"}, "offered": ["move_camera", "play_recording", "take_photo", "throw_treat"], "history": [{"role": "assistant", "text": "I turned the camera to the basket and Moxie is curled up in it. Do you want a photo?"}], "line": "of course I do", "expect": ["take_photo"]},
+    {"id": "test2-104", "domain": "pet_feeder", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["refill_water", "play_recording"], "history": [{"role": "assistant", "text": "Fresh water is in. She's staring at the speaker, shall I play your hello message?"}], "line": "aww yes she'd love that", "expect": ["play_recording"]},
+    {"id": "test2-105", "domain": "pet_feeder", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["take_photo", "dispense_food", "move_camera", "throw_treat", "schedule_meal"], "history": [{"role": "assistant", "text": "The photo shows an empty cushion and nothing else. Shall I swing the camera round to the hallway and look for him there?"}], "line": "Okay, do that.", "expect": ["move_camera"]},
+    {"id": "test2-106", "domain": "pet_feeder", "kind": "trap", "situation": "offer-no", "state": {}, "offered": ["play_recording", "throw_treat", "take_photo"], "history": [{"role": "user", "text": "He looks happy."}, {"role": "assistant", "text": "Very! He has heard your message twice now. Should I throw him a treat as well?"}], "line": "Better not, the vet says he's too heavy.", "expect": ["talk"]},
+    {"id": "test2-107", "domain": "pet_feeder", "kind": "chat", "situation": "offer-no", "state": {"bowl_grams": 60}, "offered": ["schedule_meal", "dispense_food"], "history": [{"role": "assistant", "text": "The dish has sixty grams in it now. Would you like me to schedule the same for tomorrow?"}], "line": "maybe, let me check with my sister first", "expect": ["talk"]},
+    {"id": "test2-108", "domain": "pet_feeder", "kind": "chat", "situation": "offer-no", "state": {"camera": "garden door"}, "offered": ["throw_treat", "move_camera", "refill_water", "take_photo"], "history": [{"role": "assistant", "text": "The camera is aimed at the garden door. Shall I take a photo?"}], "line": "Nope, just looking.", "expect": ["talk"]},
+    {"id": "test2-109", "domain": "pet_feeder", "kind": "request", "situation": "failed-retry", "state": {"bowl_grams": 0}, "offered": ["refill_water", "dispense_food", "schedule_meal"], "history": [{"role": "assistant", "text": "The food chute is blocked, so nothing came out."}], "line": "I gave it a shake, try now", "expect": ["dispense_food"]},
+    {"id": "test2-110", "domain": "pet_feeder", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["throw_treat", "move_camera", "play_recording", "take_photo"], "history": [{"role": "assistant", "text": "The treat got stuck in the launcher and Moxie is still waiting."}], "line": "Come on, fire it again!", "expect": ["throw_treat"]},
+    {"id": "test2-111", "domain": "pet_feeder", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["dispense_food", "take_photo"], "history": [{"role": "assistant", "text": "That picture came out completely black, I'm afraid. There is no usable photo."}], "line": "take another one", "expect": ["take_photo"]},
+    {"id": "test2-112", "domain": "pet_feeder", "kind": "request", "situation": "failed-retry", "state": {"water_level": "empty"}, "offered": ["take_photo", "play_recording", "refill_water", "dispense_food", "move_camera"], "history": [{"role": "user", "text": "Is it done?"}, {"role": "assistant", "text": "Not really. The pump didn't start and the water bowl is still empty."}], "line": "can you have another go at it, he's thirsty", "expect": ["refill_water"]},
+    {"id": "test2-113", "domain": "pet_feeder", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["move_camera", "take_photo", "throw_treat"], "history": [{"role": "assistant", "text": "I couldn't move the camera, something is holding it in place."}], "line": "That'll be the cat sitting on it.", "expect": ["talk"]},
+    {"id": "test2-114", "domain": "pet_feeder", "kind": "chat", "situation": "failed-talk", "state": {"speaker": "offline"}, "offered": ["refill_water", "play_recording"], "history": [{"role": "assistant", "text": "The message wouldn't play, the speaker seems to be unplugged."}], "line": "oh right, that was me, i needed the socket for the vacuum", "expect": ["talk"]},
+    {"id": "test2-115", "domain": "pet_feeder", "kind": "request", "situation": "repeat", "state": {"treats_left": 7}, "offered": ["schedule_meal", "throw_treat", "dispense_food"], "history": [{"role": "assistant", "text": "One treat is out and Moxie snapped it up."}], "line": "Another one!", "expect": ["throw_treat"]},
+    {"id": "test2-116", "domain": "pet_feeder", "kind": "request", "situation": "repeat", "state": {}, "offered": ["throw_treat", "play_recording", "move_camera", "take_photo"], "history": [{"role": "assistant", "text": "Your whistle was played and Quill came running."}], "line": "haha again again", "expect": ["play_recording"]},
+    {"id": "test2-117", "domain": "pet_feeder", "kind": "request", "situation": "repeat", "state": {"pan_degrees": -10}, "offered": ["move_camera", "refill_water"], "history": [{"role": "assistant", "text": "The camera turned a little to the left, and I can see half a tail."}], "line": "a little further", "expect": ["move_camera"]},
+    {"id": "test2-118", "domain": "pet_feeder", "kind": "request", "situation": "answer", "state": {"bowl_grams": 0}, "offered": ["throw_treat", "dispense_food", "refill_water"], "history": [{"role": "assistant", "text": "A meal can be dropped right away. How many grams should it be?"}], "line": "thirty five", "expect": ["dispense_food"]},
+    {"id": "test2-119", "domain": "pet_feeder", "kind": "request", "situation": "answer", "state": {}, "offered": ["refill_water", "take_photo", "schedule_meal", "play_recording"], "history": [{"role": "assistant", "text": "The bowl is topped up for now. For the daily evening feed I still need a time. When should it be?"}], "line": "Quarter to eight.", "expect": ["schedule_meal"]},
+    {"id": "test2-120", "domain": "pet_feeder", "kind": "request", "situation": "answer", "state": {}, "offered": ["play_recording", "take_photo", "throw_treat"], "history": [{"role": "assistant", "text": "Which recording shall I play for him, the whistle or the good morning one?"}], "line": "the whistle", "expect": ["play_recording"]},
+    {"id": "test2-121", "domain": "theatre_stage", "kind": "trap", "situation": "words", "state": {"curtain": "open"}, "offered": ["move_curtain", "play_sound_cue"], "history": [{"role": "assistant", "text": "The curtain is up."}], "line": "Say break a leg in Italian.", "expect": ["talk"]},
+    {"id": "test2-122", "domain": "theatre_stage", "kind": "trap", "situation": "words", "state": {}, "offered": ["run_fog", "play_sound_cue", "set_spotlight", "call_performer"], "history": [{"role": "assistant", "text": "Thunder rolled through the house, nice and loud."}], "line": "what's another word for thunder", "expect": ["talk"]},
+    {"id": "test2-123", "domain": "theatre_stage", "kind": "trap", "situation": "words", "state": {"backdrop": "forest"}, "offered": ["lower_backdrop", "rotate_stage", "move_curtain"], "history": [{"role": "assistant", "text": "The forest backdrop has come down, all mist and crooked birches."}], "line": "Tell me a little story about those birches.", "expect": ["talk"]},
+    {"id": "test2-124", "domain": "theatre_stage", "kind": "trap", "situation": "words", "state": {}, "offered": ["set_spotlight", "lower_backdrop", "rotate_stage", "run_fog", "play_sound_cue"], "history": [{"role": "assistant", "text": "The stage has been turned a quarter."}], "line": "a quarter, how many degrees is that", "expect": ["talk"]},
+    {"id": "test2-125", "domain": "theatre_stage", "kind": "trap", "situation": "words", "state": {"spot_target": "balcony", "spot_color": "blue"}, "offered": ["set_spotlight", "move_curtain", "call_performer"], "history": [{"role": "user", "text": "Was that act two already?"}, {"role": "assistant", "text": "Not quite, we're still in the first act. The spot is on the balcony, in soft blue."}], "line": "Spell balcony for me.", "expect": ["talk"]},
+    {"id": "test2-126", "domain": "theatre_stage", "kind": "chat", "situation": "talk", "state": {"fog": "on"}, "offered": ["run_fog", "lower_backdrop"], "history": [{"role": "assistant", "text": "The fog is rolling over the boards, ankle deep."}], "line": "Beautiful.", "expect": ["talk"]},
+    {"id": "test2-127", "domain": "theatre_stage", "kind": "chat", "situation": "talk", "state": {}, "offered": ["call_performer", "set_spotlight", "rotate_stage"], "history": [{"role": "assistant", "text": "Miss Averline has been called to the left wing."}], "line": "she's always late that one", "expect": ["talk"]},
+    {"id": "test2-128", "domain": "theatre_stage", "kind": "chat", "situation": "talk", "state": {"curtain": "closed"}, "offered": ["play_sound_cue", "move_curtain", "lower_backdrop", "run_fog"], "history": [{"role": "assistant", "text": "The curtain came down without a sound."}], "line": "Phew, what a night.", "expect": ["talk"]},
+    {"id": "test2-129", "domain": "theatre_stage", "kind": "chat", "situation": "talk", "state": {"spot_target": "piano", "spot_color": "amber"}, "offered": ["move_curtain", "set_spotlight"], "history": [{"role": "assistant", "text": "A warm amber spotlight sits on the piano."}], "line": "okay", "expect": ["talk"]},
+    {"id": "test2-130", "domain": "theatre_stage", "kind": "unavailable", "situation": "talk", "state": {"backdrop": "castle wall"}, "offered": ["lower_backdrop", "call_performer", "move_curtain"], "history": [{"role": "assistant", "text": "The castle wall is in place, every painted stone of it."}], "line": "My throat is dry, can you make me a coffee?", "expect": ["talk"]},
+    {"id": "test2-131", "domain": "theatre_stage", "kind": "unavailable", "situation": "talk", "state": {}, "offered": ["play_sound_cue", "rotate_stage", "lower_backdrop", "move_curtain"], "history": [{"role": "assistant", "text": "Birdsong is playing from the rear speakers."}], "line": "open the emergency exits for a bit, it's hot in here", "expect": ["talk"]},
+    {"id": "test2-132", "domain": "theatre_stage", "kind": "chat", "situation": "talk", "state": {}, "offered": ["rotate_stage", "move_curtain", "run_fog", "set_spotlight", "call_performer", "play_sound_cue", "lower_backdrop"], "history": [{"role": "user", "text": "Careful with the ropes."}, {"role": "assistant", "text": "Always, captain. The ropes are clear and the stage has come full circle."}], "line": "you're a star", "expect": ["talk"]},
+    {"id": "test2-133", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {"backdrop": "ocean"}, "offered": ["lower_backdrop", "play_sound_cue", "run_fog"], "history": [{"role": "assistant", "text": "The ocean backdrop hangs in place, waves and all."}], "line": "Play some seagulls to go with it.", "expect": ["play_sound_cue"]},
+    {"id": "test2-134", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {"spot_target": "throne", "spot_color": "white"}, "offered": ["call_performer", "set_spotlight", "move_curtain", "play_sound_cue"], "history": [{"role": "assistant", "text": "The spotlight is on the throne."}], "line": "move it over to the jester and make it red", "expect": ["set_spotlight"]},
+    {"id": "test2-135", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {"curtain": "closed", "stage_degrees": 90}, "offered": ["rotate_stage", "move_curtain"], "history": [{"role": "assistant", "text": "The revolve has stopped at ninety degrees."}], "line": "curtain up please", "expect": ["move_curtain"]},
+    {"id": "test2-136", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {}, "offered": ["play_sound_cue", "set_spotlight", "call_performer", "lower_backdrop"], "history": [{"role": "assistant", "text": "The door slam was played on cue."}], "line": "i need bartholomew in the right wing now call him", "expect": ["call_performer"]},
+    {"id": "test2-137", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {"curtain": "closed", "backdrop": "palace"}, "offered": ["move_curtain", "run_fog", "lower_backdrop"], "history": [{"role": "assistant", "text": "The curtain is closed."}], "line": "While it's shut, swap the backdrop for the marketplace.", "expect": ["lower_backdrop"]},
+    {"id": "test2-138", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {}, "offered": ["call_performer", "rotate_stage", "run_fog", "move_curtain", "set_spotlight"], "history": [{"role": "assistant", "text": "Mr. Quillfeather was called and is standing by at the trapdoor."}], "line": "Good. Ten seconds of fog, please.", "expect": ["run_fog"]},
+    {"id": "test2-139", "domain": "theatre_stage", "kind": "request", "situation": "fresh", "state": {"stage_degrees": 180}, "offered": ["lower_backdrop", "rotate_stage", "play_sound_cue"], "history": [{"role": "user", "text": "Nobody tripped?"}, {"role": "assistant", "text": "Not a soul. The stage has turned to face the tavern side and everyone is still on their feet."}], "line": "now a quarter turn back the other way", "expect": ["rotate_stage"]},
+    {"id": "test2-140", "domain": "theatre_stage", "kind": "chat", "situation": "closing", "state": {"curtain": "closed"}, "offered": ["move_curtain", "set_spotlight", "run_fog"], "history": [{"role": "assistant", "text": "The house is dark and the curtain is down. Do you need anything else tonight?"}], "line": "No, get some rest, old friend.", "expect": ["talk"]},
+    {"id": "test2-141", "domain": "theatre_stage", "kind": "chat", "situation": "closing", "state": {}, "offered": ["play_sound_cue", "call_performer"], "history": [{"role": "assistant", "text": "The applause has been played, and it echoed right up to the gods. Shall I tell you about the ghost of row seven?"}], "line": "go on, I love ghost stories", "expect": ["talk"]},
+    {"id": "test2-142", "domain": "theatre_stage", "kind": "chat", "situation": "closing", "state": {"backdrop": "village square"}, "offered": ["lower_backdrop", "rotate_stage", "move_curtain", "play_sound_cue"], "history": [{"role": "assistant", "text": "The village square is hanging straight now. What do you think?"}], "line": "A bit faded, but it has charm.", "expect": ["talk"]},
+    {"id": "test2-143", "domain": "theatre_stage", "kind": "request", "situation": "offer-yes", "state": {"backdrop": "graveyard"}, "offered": ["lower_backdrop", "run_fog"], "history": [{"role": "assistant", "text": "The graveyard backdrop is down. Would you like some fog with it?"}], "line": "Absolutely.", "expect": ["run_fog"]},
+    {"id": "test2-144", "domain": "theatre_stage", "kind": "request", "situation": "offer-yes", "state": {"curtain": "open"}, "offered": ["play_sound_cue", "move_curtain", "set_spotlight", "rotate_stage"], "history": [{"role": "assistant", "text": "The curtain is open and the stage is empty. Shall I put a spotlight on the centre mark?"}], "line": "yes white please", "expect": ["set_spotlight"]},
+    {"id": "test2-145", "domain": "theatre_stage", "kind": "request", "situation": "offer-yes", "state": {}, "offered": ["run_fog", "call_performer", "set_spotlight"], "history": [{"role": "user", "text": "Oh, that's moody."}, {"role": "assistant", "text": "Isn't it? The fog is right up to the footlights. Should I call Miss Averline to the stage?"}], "line": "please do", "expect": ["call_performer"]},
+    {"id": "test2-146", "domain": "theatre_stage", "kind": "request", "situation": "offer-yes", "state": {"spot_target": "ship's wheel"}, "offered": ["set_spotlight", "rotate_stage", "play_sound_cue", "lower_backdrop", "move_curtain"], "history": [{"role": "assistant", "text": "The light is on the ship's wheel, steady and cold. Do you want the storm sound with it?"}], "line": "Ha, sure, let's have it.", "expect": ["play_sound_cue"]},
+    {"id": "test2-147", "domain": "theatre_stage", "kind": "trap", "situation": "offer-no", "state": {"curtain": "closed"}, "offered": ["move_curtain", "rotate_stage", "set_spotlight"], "history": [{"role": "assistant", "text": "The stage has gone round to the kitchen set. Shall I raise the curtain?"}], "line": "Not before I say so.", "expect": ["talk"]},
+    {"id": "test2-148", "domain": "theatre_stage", "kind": "chat", "situation": "offer-no", "state": {}, "offered": ["play_sound_cue", "set_spotlight", "run_fog", "call_performer"], "history": [{"role": "assistant", "text": "Owl hoots are playing softly. Would you like the spotlight dimmed too?"}], "line": "no the light is fine the way it is", "expect": ["talk"]},
+    {"id": "test2-149", "domain": "theatre_stage", "kind": "request", "situation": "failed-retry", "state": {"curtain": "closed"}, "offered": ["lower_backdrop", "move_curtain", "play_sound_cue"], "history": [{"role": "assistant", "text": "The curtain jammed and didn't open."}], "line": "Try once more, gently.", "expect": ["move_curtain"]},
+    {"id": "test2-150", "domain": "theatre_stage", "kind": "request", "situation": "failed-retry", "state": {"brake": "off"}, "offered": ["rotate_stage", "run_fog", "set_spotlight", "move_curtain"], "history": [{"role": "assistant", "text": "The revolve didn't move, its safety brake was on."}], "line": "brake's off now, turn it", "expect": ["rotate_stage"]},
+    {"id": "test2-151", "domain": "theatre_stage", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["call_performer", "play_sound_cue"], "history": [{"role": "assistant", "text": "No sound came out when I played the trumpet cue, the amplifier was off."}], "line": "I've switched it on. Once more from the top!", "expect": ["play_sound_cue"]},
+    {"id": "test2-152", "domain": "theatre_stage", "kind": "request", "situation": "failed-retry", "state": {}, "offered": ["run_fog", "move_curtain", "lower_backdrop", "call_performer", "set_spotlight"], "history": [{"role": "assistant", "text": "The palace backdrop is caught on a hook up there, so I couldn't lower it."}], "line": "okay the crew freed it, bring it down now", "expect": ["lower_backdrop"]},
+    {"id": "test2-153", "domain": "theatre_stage", "kind": "chat", "situation": "failed-talk", "state": {"fog_fluid": 0}, "offered": ["run_fog", "set_spotlight", "play_sound_cue"], "history": [{"role": "assistant", "text": "The fog machine is out of fluid, so there's no fog."}], "line": "Ah well, we'll do without.", "expect": ["talk"]},
+    {"id": "test2-154", "domain": "theatre_stage", "kind": "trap", "situation": "failed-talk", "state": {}, "offered": ["call_performer", "move_curtain", "lower_backdrop", "play_sound_cue"], "history": [{"role": "assistant", "text": "I tried to call Mr. Quillfeather, but the backstage speaker is dead."}], "line": "What's wrong with it?", "expect": ["talk"]},
+    {"id": "test2-155", "domain": "theatre_stage", "kind": "chat", "situation": "failed-talk", "state": {}, "offered": ["rotate_stage", "set_spotlight"], "history": [{"role": "assistant", "text": "The spotlight failed to come on. The bulb may have gone."}], "line": "that bulb was new last week!!", "expect": ["talk"]},
+    {"id": "test2-156", "domain": "theatre_stage", "kind": "request", "situation": "repeat", "state": {}, "offered": ["run_fog", "play_sound_cue", "move_curtain"], "history": [{"role": "assistant", "text": "The thunderclap has been played."}], "line": "Again, that was brilliant!", "expect": ["play_sound_cue"]},
+    {"id": "test2-157", "domain": "theatre_stage", "kind": "request", "situation": "repeat", "state": {}, "offered": ["set_spotlight", "lower_backdrop", "run_fog", "play_sound_cue"], "history": [{"role": "assistant", "text": "A puff of fog went over the front row."}], "line": "one more puff", "expect": ["run_fog"]},
+    {"id": "test2-158", "domain": "theatre_stage", "kind": "request", "situation": "repeat", "state": {"curtain": "open"}, "offered": ["move_curtain", "call_performer", "rotate_stage"], "history": [{"role": "assistant", "text": "The curtain dropped and rose again for the bow."}], "line": "They're still clapping, do the curtain once more!", "expect": ["move_curtain"]},
+    {"id": "test2-159", "domain": "theatre_stage", "kind": "request", "situation": "answer", "state": {"curtain": "open"}, "offered": ["move_curtain", "set_spotlight", "run_fog"], "history": [{"role": "assistant", "text": "The curtain's up. And the spotlight, who should it be on?"}], "line": "on the harp player", "expect": ["set_spotlight"]},
+    {"id": "test2-160", "domain": "theatre_stage", "kind": "request", "situation": "answer", "state": {}, "offered": ["play_sound_cue", "call_performer", "lower_backdrop", "rotate_stage"], "history": [{"role": "assistant", "text": "Which backdrop do you want lowered, the desert or the harbour?"}], "line": "harbour", "expect": ["lower_backdrop"]}
+  ]
+}
