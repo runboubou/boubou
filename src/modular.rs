@@ -2155,8 +2155,10 @@ pub(crate) fn run_with(
             )
         }
         (None, Some(recordings)) => chat::FileTurns::new(&mut server, &mut session, stopped)
-            .and_then(|mut turns| crate::from_files(recordings, &mut turns, stopped)),
-        (None, None) => microphone(crate::live::Model::Modular(&mut server, &mut session), game),
+            .and_then(|mut turns| crate::from_files(recordings, &mut turns, stopped))
+            .map_err(|error| server.explain(error, stopped)),
+        (None, None) => microphone(crate::live::Model::Modular(&mut server, &mut session), game)
+            .map_err(|error| server.explain(error, stopped)),
     };
     crate::check_cancel(stopped)?;
     result

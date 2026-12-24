@@ -9,7 +9,7 @@ use crate::{
     live,
     voice::{FRAME, MAX_TURN_SAMPLES, Segment},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::{
@@ -521,6 +521,12 @@ exec "$@" </dev/null
             {
                 thread::sleep(Duration::from_millis(10));
             }
+            // Until the runner is ready, this is a failed start, whose output says more.
+            let started = self.output.lock().expect("runner output lock").is_none();
+            ensure!(
+                !started || status.code() != Some(MODEL_STOPPED),
+                ModelStopped
+            );
             bail!(
                 "The modular voice runner stopped ({status}).{}",
                 self.output()
@@ -540,6 +546,18 @@ exec "$@" </dev/null
         while self.check().is_ok() && Instant::now() < until && crate::check_cancel(stopped).is_ok()
         {
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The error that ended a conversation, unless the runner lost its model, which is then the
+    /// cause. The runner exits for that only after the reply has failed.
+    pub(super) fn explain(&mut self, error: anyhow::Error, stopped: &AtomicBool) -> anyhow::Error {
+        if error.is::<ReplyFailed>() || error.is::<tungstenite::Error>() {
+            self.await_exit(stopped);
+        }
+        match self.check() {
+            Err(lost) if lost.is::<ModelStopped>() => anyhow!("{lost} Start Boubou again."),
+            _ => error,
         }
     }
 
@@ -649,6 +667,21 @@ fn only_zombies(group: libc::pid_t) -> bool {
     }
     found
 }
+
+/// `MODEL_STOPPED` in `packaging/qwen/cuda.py`. A runner from before it had this status goes on.
+const MODEL_STOPPED: i32 = 71;
+
+/// The runner ended because its model process ended by itself.
+#[derive(Debug)]
+struct ModelStopped;
+
+impl std::fmt::Display for ModelStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The local model stopped.")
+    }
+}
+
+impl std::error::Error for ModelStopped {}
 
 /// The runner itself reported a failure. That ends the conversation, but the runner can take
 /// another one.
@@ -2233,6 +2266,43 @@ sys.exit(1)
         let error = server.check().unwrap_err().to_string();
         assert!(error.contains("exit status: 1"));
         assert!(!error.contains("spoken reply") && !error.contains("heard speech"));
+    }
+
+    #[test]
+    fn only_a_runner_that_was_ready_reports_a_stopped_model() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
+        for ready in [true, false] {
+            let mut command = Server::command("python3");
+            command.args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import socket, sys
+ready, _, host, _, port = sys.argv[1:]
+print("loading", flush=True)
+if ready == "true":
+    with socket.create_server((host, int(port))) as listener:
+        listener.accept()[0].recv(1)
+sys.exit(71)
+"#,
+                &ready.to_string(),
+            ]);
+            let stopped = AtomicBool::new(false);
+            let started = Server::launch(command, Duration::from_secs(10), &stopped);
+            if ready {
+                let (mut server, probe) = started.unwrap();
+                drop(probe);
+                server.await_exit(&stopped);
+                let error = server.check().unwrap_err();
+                assert_eq!(error.to_string(), "The local model stopped.");
+            } else {
+                let error = started.err().expect("a failed start").to_string();
+                assert!(error.contains("exit status: 71") && error.contains("loading"));
+            }
+        }
     }
 
     #[test]
