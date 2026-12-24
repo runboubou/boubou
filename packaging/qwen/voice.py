@@ -207,6 +207,14 @@ KOKORO_LANGUAGES = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": 
 # No voice reads any other language.
 KOKORO_RULE = ("Reply in the language of the user's latest message if it is English, Spanish, French, Italian, "
                "Portuguese, Hindi, Japanese or Chinese. Otherwise reply in English.")
+# Names no language, since a short Japanese message can look Chinese. An app can ask for one language, and so can
+# the user, in this message or an earlier one.
+SAME_LANGUAGE = ("Reply in the language of the message above, unless the user or your instructions have asked for "
+                 "another language.")
+# Words that begin a question or request about a text in another script, in the languages in Latin letters that
+# Kokoro reads. Left out are words that are also technical names, such as "do" and "can".
+ASKING = ("what|how|why|is|are|does|explain|translate|say|define|pronounce|please|me|my|you|(?-i:I)|"
+          "qu[eé]|significa|dice|dit|traduce|traduci|traduis|traduisez|traduza")
 
 
 def multilingual_profile(model_id):
@@ -905,9 +913,30 @@ def needs_english(text):
     """
     unread = sum(len(re.findall(f"[{UNSPACED}]{{1,4}}", word)) or 1 for word in text.split()
                  if kokoro_text(KOKORO_SCRIPTS, word) != word)
-    read = re.findall(rf"[{HAN}{KANA}]{{1,2}}|[{DEVANAGARI}]+", text)
-    read += re.findall(r"[A-Z]\S*(?:\s+[A-Z\d]\S*)*|[a-z\u00c0-\u024f]\S*", text)
-    return unread > 0 and unread >= len(read)
+    return unread > 0 and unread >= sum(count_words(text))
+
+
+def count_words(text):
+    """Count the words in Han, kana or Devanagari, and the names and other words in Latin letters."""
+    return (len(re.findall(rf"[{HAN}{KANA}]{{1,2}}|[{DEVANAGARI}]+", text)),
+            len(re.findall(r"[A-Z]\S*(?:\s+[A-Z\d]\S*)*|[a-z\u00c0-\u024f]\S*", text)))
+
+
+def shows_language(text):
+    """Whether a message is mostly in Chinese, Japanese or Hindi characters. Other languages in Devanagari, such
+    as Marathi, look the same.
+
+    A question in English about a long Chinese text can have more Chinese words. It has one of the `ASKING` words
+    before that text. But a message with more Latin words later that ends in Chinese, such as "is 和 are
+    有什么区别？", is Chinese.
+    """
+    own, latin = count_words(text)
+    if own <= latin:
+        return False
+    start, *later = re.split(f"[{HAN}{KANA}{DEVANAGARI}]+", text)
+    letters = [bool(re.search("[A-Za-z\u00c0-\u024f]", part)) for part in later]
+    asks = re.search(rf"(?<![\w./?=-])(?:{ASKING})(?![\w/=-])", start, re.IGNORECASE)  # Not in a web address.
+    return not (asks and (letters[-1] or not any(letters)))
 
 
 def kokoro_language(voice, text, language, japanese=False):
@@ -2798,8 +2827,9 @@ def set_reply_language(rule, *, kokoro=False):
 
 
 def repeat_kokoro_rule(rule):
-    """Ask for English right after a message in a script that no Kokoro voice reads, such as Korean. The
-    model can miss `rule`, which comes before the whole conversation.
+    """Ask for English right after a message in a script that no Kokoro voice reads, such as Korean. After one
+    in a script that shows its language, such as Chinese, ask for that language if `rule` allows it. The model
+    can miss `rule`, which comes before the whole conversation, and go on in the language of earlier replies.
 
     Only the prompt of a reply gets this, with both pins and for speech and text alike. The history keeps the
     message as it was. The system message does not change, so the model server can reuse all before the message.
@@ -2819,10 +2849,12 @@ def repeat_kokoro_rule(rule):
                 text = " ".join(item.content[n].text for n in words)
                 if not text.strip() or text.startswith((CONTEXT_MARK, EVENT_MARK)):
                     continue
-                if needs_english(text):
+                line = ("Reply in English." if needs_english(text) else
+                        SAME_LANGUAGE if rule == KOKORO_RULE and shows_language(text) else None)
+                if line:
                     content = list(item.content)
                     last = content[words[-1]]
-                    content[words[-1]] = last.model_copy(update={"text": f"{last.text}\n\nReply in English."})
+                    content[words[-1]] = last.model_copy(update={"text": f"{last.text}\n\n{line}"})
                     chat.buffer[i] = item.model_copy(update={"content": content})
                 break
             return serialize(chat, *args, **kwargs)

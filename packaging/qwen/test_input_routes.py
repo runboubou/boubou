@@ -939,11 +939,12 @@ async def check_prompts(voice):
 
 
 async def check_kokoro_rule(voice):
-    """A message in a script that no Kokoro voice reads repeats the rule in the MLX prompt of its own turn."""
+    """A message whose script shows the language of the reply repeats the rule in the MLX prompt of its own turn."""
     from speech_to_speech.LLM import language_model, text_prompt, voice_prompt
 
     rule, korean = voice["KOKORO_RULE"], "한국의 수도에 대해 두 문장으로 알려 주세요."
-    asked = f"{korean}\n\nReply in English."
+    asked, chinese = f"{korean}\n\nReply in English.", "北京的冬天冷吗？"
+    same = f"{chinese}\n\n{voice['SAME_LANGUAGE']}"
 
     class PromptRecorder(language_model.BaseLanguageModelHandler):
         def _load_model(self, *args):
@@ -990,10 +991,24 @@ async def check_kokoro_rule(voice):
             assert await typed(event) == ["Hola.", asked, event]
             assert await typed("Thanks.") == ["Hola.", korean, event, "Thanks."]
             assert (await typed(korean, output_modalities=["text"]))[-1] == asked
-            for text, other in ((korean, True), ("Привет!", True), ("What does 안녕하세요 mean?", False), ("你好。", False)):
+            # After English replies, a Chinese message needs the rule again. The next turn has the plain message.
+            assert (await typed(chinese))[-1] == same
+            assert (await typed("And in summer?"))[-2:] == [chinese, "And in summer?"]
+            assert (await typed(chinese, instructions="Always answer in English. You are Mara."))[-1] == same
+            assert "Always answer in English." in model.system["content"]
+            for text, other in ((korean, True), ("Привет!", True), ("What does 안녕하세요 mean?", False)):
                 runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(transcript=text))
                 assert reply()[-1] == (f"{text}\n\nReply in English." if other else text), text
-            assert "Reply in English." not in str(runner.chat.buffer)
+            # Recognized speech gets it too, unless the prompt already names the language that was heard.
+            heard = TranscriptionCompletedEvent(transcript=chinese, language_code="zh")
+            runner.service.dispatch_pipeline_event(runner.session, heard)
+            assert reply()[-1] == same
+            model.enable_lang_prompt = True
+            runner.service.dispatch_pipeline_event(runner.session, heard)
+            done, = model.process(runner.service.text_prompt_queue.get_nowait())
+            assert not done.error and "chinese" in model.system["content"].lower().replace(rule.lower(), ""), done
+            assert rule not in model.system["content"] and model.messages[-1]["content"] == chinese
+            assert not re.search("Reply in (English|the)", str(runner.chat.buffer))
 
 
 async def check_tool_followups(results, order, *, followup=None):
