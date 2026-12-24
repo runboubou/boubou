@@ -158,11 +158,12 @@ impl std::fmt::Display for Reply {
     }
 }
 
-/// Cuts a player's queue to a fade of 10 ms, so that a stop does not click. The fade belongs to
-/// no reply. Returns its length.
+/// Cuts a player's queue to a fade of 5 ms, so that a stop does not click. Before it, a Linux
+/// speaker plays up to 40 ms from its own buffer, and a stop should be silent within 50 ms.
+/// The fade belongs to no reply. Returns its length.
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn fade(queue: &mut VecDeque<i16>) -> usize {
-    queue.truncate(10 * MS);
+    queue.truncate(5 * MS);
     let length = queue.len();
     for (left, sample) in (0..length).rev().zip(queue) {
         *sample = (i32::from(*sample) * left as i32 / length as i32) as i16;
@@ -411,8 +412,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_keeps_ten_milliseconds_and_ramps_them_to_silence() {
-        for (queued, expected) in [(4_800, 240), (240, 240), (3, 3), (0, 0)] {
+    fn a_stop_keeps_five_milliseconds_and_ramps_them_to_silence() {
+        for (queued, expected) in [(4_800, 120), (120, 120), (3, 3), (0, 0)] {
             let mut queue: VecDeque<i16> = vec![i16::MIN; queued].into();
             assert_eq!(fade(&mut queue), expected);
             let step = 32_768.0 / expected as f64;

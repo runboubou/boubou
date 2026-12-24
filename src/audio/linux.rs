@@ -437,8 +437,8 @@ mod tests {
         playback.push(&[1_000; 4_800]).unwrap();
         playback.fill(&mut [0; 480]);
         playback.clear();
-        assert_eq!(playback.samples.len(), 240);
-        assert_eq!(playback.fading, 240, "none of it waits to be played");
+        assert_eq!(playback.samples.len(), 120);
+        assert_eq!(playback.fading, 120, "none of it waits to be played");
         // The next reply is there before the fade has played.
         let mut device = [9; 100];
         playback.fill(&mut device);
@@ -446,15 +446,12 @@ mod tests {
         playback.push(&[7; 100]).unwrap();
         assert_eq!(playback.samples.len() - playback.fading, 100);
         let mut device = [9; 480];
-        playback.fill(&mut device[..140]);
+        playback.fill(&mut device[..20]);
         let stats = std::iter::from_fn(|| playback.meter.take());
         assert_eq!(stats.count(), 2, "only the stopped reply has played");
-        playback.fill(&mut device[140..]);
-        assert!(device[..140].is_sorted_by(|a, b| a >= b));
-        assert_eq!(
-            device[139..],
-            [vec![0], vec![7; 100], vec![0; 240]].concat()
-        );
+        playback.fill(&mut device[20..]);
+        assert!(device[..20].is_sorted_by(|a, b| a >= b));
+        assert_eq!(device[19..], [vec![0], vec![7; 100], vec![0; 360]].concat());
         assert_eq!((playback.samples.len(), playback.fading), (0, 0));
         playback.meter.finish();
         let stats: Vec<_> = std::iter::from_fn(|| playback.meter.take()).collect();
@@ -475,7 +472,7 @@ mod tests {
             playback.xruns.store(underran.into(), Ordering::Relaxed);
             let mut device = [9; 480];
             playback.fill(&mut device);
-            let next = if underran { 0 } else { 240 };
+            let next = if underran { 0 } else { 120 };
             assert_eq!(device[0] > 990, !underran);
             assert_eq!(device[next..], [vec![7; 100], vec![0; 380 - next]].concat());
             assert_eq!((playback.samples.len(), playback.fading), (0, 0));

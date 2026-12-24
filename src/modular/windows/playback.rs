@@ -268,8 +268,8 @@ mod tests {
         queue.push(&[1_000; 4_800]).unwrap();
         queue.fill(&mut [0; 480]);
         queue.clear();
-        assert_eq!(queue.samples.len(), 240);
-        assert_eq!(queue.fading, 240, "none of it waits to be played");
+        assert_eq!(queue.samples.len(), 120);
+        assert_eq!(queue.fading, 120, "none of it waits to be played");
         // The next reply is there before the fade has played.
         let mut device = [9; 100];
         queue.fill(&mut device);
@@ -277,15 +277,12 @@ mod tests {
         queue.push(&[7; 100]).unwrap();
         assert_eq!(queue.samples.len() - queue.fading, 100);
         let mut device = [9; 480];
-        queue.fill(&mut device[..140]);
+        queue.fill(&mut device[..20]);
         let stats = std::iter::from_fn(|| queue.meter.take());
         assert_eq!(stats.count(), 2, "only the stopped reply has played");
-        queue.fill(&mut device[140..]);
-        assert!(device[..140].is_sorted_by(|a, b| a >= b));
-        assert_eq!(
-            device[139..],
-            [vec![0], vec![7; 100], vec![0; 240]].concat()
-        );
+        queue.fill(&mut device[20..]);
+        assert!(device[..20].is_sorted_by(|a, b| a >= b));
+        assert_eq!(device[19..], [vec![0], vec![7; 100], vec![0; 360]].concat());
         assert_eq!((queue.samples.len(), queue.fading), (0, 0));
         queue.meter.finish();
         let stats: Vec<_> = std::iter::from_fn(|| queue.meter.take()).collect();
@@ -333,7 +330,7 @@ mod tests {
             queue.push(&[7; 100]).unwrap();
             let mut device = [9; 528];
             queue.supply(&mut device, start + Duration::from_millis(wait));
-            let next = if faded { 240 } else { 0 };
+            let next = if faded { 120 } else { 0 };
             assert!(device[..next].is_sorted_by(|a, b| a >= b));
             assert_eq!(device[..next].first().is_some_and(|&s| s > 990), faded);
             assert_eq!(device[next..next + 100], [7; 100], "{wait} ms");
