@@ -7,7 +7,7 @@ import re
 import runpy
 import subprocess
 import sys
-from itertools import permutations, product
+from itertools import islice, permutations, product
 from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
@@ -2584,10 +2584,21 @@ async def check_mlx_call_usage(*args):
                 await link.reply(expected, tools=[link.lookup], tool_choice=choice)
             else:
                 await link.heard("Look it up.", expected)
-            check('{"' + link.decision[:limit])
+            check(link.decision[:limit])  # The prompt has the '{"' before it.
             if expected == "failed":
                 await link.reply()
                 check(link.written)
+
+    # The model can stop with an error during a call.
+    def broken(*args, **options):
+        yield from islice(generate(*args, **options), 3)
+        raise RuntimeError("Out of memory")
+
+    generate, link.decision = link.generate, call
+    await connect("required", 100)
+    with patch.object(link, "generate", broken):
+        await link.reply("failed", tools=[link.lookup], tool_choice="required")
+    check(call[:3])
 
     # An ordinary reply can fail at its call too.
     link.written = '<tool_call>{"name": "other", "arguments": {}}</tool_call>'

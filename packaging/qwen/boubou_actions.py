@@ -1309,13 +1309,15 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
                 pieces.append(token.text)
                 finished = token.finish_reason == "stop"
         finally:
+            # The output tokens are counted from this text. The prompt already has the prefix.
+            ctx.raw_generated_text = "".join(pieces)
             model._finish_mlx_generation(iterator)
-    ctx.raw_generated_text = MLX_PREFIX + "".join(pieces)
+    text = MLX_PREFIX + ctx.raw_generated_text
     if len(pieces) >= cap:
-        result = cut_answer(ctx.raw_generated_text, choice, config, response, link)
+        result = cut_answer(text, choice, config, response, link)
         ctx._boubou_cut_off = True
     elif finished:
-        result = parse(close_brackets(ctx.raw_generated_text), tools, choice)
+        result = parse(close_brackets(text), tools, choice)
     else:
         raise ValueError("Incomplete tool decision")
     if cancelled() or model._check_stop(gen, ctx):
