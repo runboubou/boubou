@@ -302,7 +302,7 @@ loader = SimpleNamespace(tempfile=tempfile)
 nano = SimpleNamespace(_loader=loader, load_nemo_state_dict=load,
                        from_pretrained=lambda model_name, device: nano.load_nemo_state_dict("nemo"))
 sys.modules["nano_parakeet"] = nano
-with tempfile.TemporaryDirectory(prefix=cuda.voice.WORK, dir=sys.argv[2]) as work:
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
     _, provider = cuda.arguments("kokoro:82m", *sys.argv[2:], Path(work))
     with provider:
         from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
@@ -389,42 +389,6 @@ class ParakeetFolders(unittest.TestCase):
         self.assertIn("RuntimeError: load failed", errors)
         self.assertEqual(self.folders(), set())
 
-    def test_a_start_removes_the_folder_of_a_killed_runner_and_keeps_others(self):
-        source = self.root / PrivateTranscription.path
-        source.parent.mkdir(parents=True)
-        source.write_bytes(b"fixture")
-        manifest = self.root / "models.json"
-        manifest.write_text(json.dumps([
-            {"path": f"hub/{repo}/snapshots/1/{name}", "profiles": ["kokoro:82m"]}
-            for repo, name in ((cuda.LLM, "model.gguf"), ("models--kokoro", "config.json"))]))
-        # An older version made it, so nothing tells whether its runner still works.
-        unknown = self.root / "boubou-qwen-unknown"
-        unknown.mkdir()
-        os.utime(unknown, (0, 0))
-
-        def folders():
-            return set(self.root.glob("boubou-qwen-*")) - {unknown}
-
-        killed, _ = self.start(FULL_LOADING, str(manifest))
-        left = folders()
-        self.assertEqual(len(left), 1)
-        killed.send_signal(signal.SIGKILL)
-        killed.wait(timeout=10)
-        self.assertEqual(folders(), left)
-
-        live, _ = self.start(FULL_LOADING, str(manifest))
-        kept = folders()
-        self.assertEqual(len(kept), 1)
-        self.assertFalse(kept & left)
-        second, _ = self.start(FULL_LOADING, str(manifest))
-        self.assertEqual(len(folders()), 2)
-        self.assertLess(kept, folders())
-        for child in (second, live):
-            child.communicate("\n", timeout=30)
-            self.assertEqual(child.returncode, 0)
-        self.assertEqual(folders(), set())
-        self.assertTrue(unknown.is_dir())
-
     def test_the_full_service_gives_back_loading_memory_once_after_the_load(self):
         from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
 
@@ -502,6 +466,84 @@ class ParakeetFolders(unittest.TestCase):
         with patch("os.rename", interrupted), cuda.parakeet_folder(self.root) as work:
             self.assertEqual(self.folders(), {Path(work)})
             self.assertEqual([path.name for path in Path(work).iterdir()], ["lock"])
+
+
+# Stand-ins for the libraries that a Kokoro runner imports before its models load. The last one waits.
+STARTING = {
+    "espeakng_loader.py": "def get_data_path(): return '/espeak-ng-data'\n",
+    "misaki/espeak.py": "class EspeakWrapper:\n    set_data_path = print\n",
+    "phonemizer/backend/espeak/api.py": "import shutil, tempfile\n",
+    "speech_to_speech/__init__.py": """
+import sys, weakref
+from phonemizer.backend.espeak import api
+
+class Espeak: pass
+
+library = Espeak()
+copy = api.tempfile.mkdtemp()
+weakref.finalize(library, lambda: api.shutil.rmtree(copy))
+print("starting", flush=True)
+sys.stdin.readline()
+sys.exit("over")
+""",
+}
+
+
+class RunnerFolders(unittest.TestCase):
+    """The real Linux entry in its own process, up to its first import from the pipeline."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.temporary = self.root / "tmp"
+        self.temporary.mkdir()
+        for name, source in STARTING.items():
+            file = self.root / "libraries" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(source)
+        (self.root / "models.json").write_text(json.dumps([
+            {"path": f"hub/{repo}/snapshots/1/{name}", "profiles": ["kokoro:82m"]}
+            for repo, name in ((cuda.LLM, "model.gguf"), ("models--kokoro", "config.json"))]))
+
+    def start(self):
+        """Start a runner and return it with the folders that are new."""
+        before = set(self.temporary.iterdir())
+        key, write = os.pipe()
+        os.write(write, b"a" * 64)
+        os.close(write)
+        with os.fdopen(key), socket.create_server(("127.0.0.1", 0)) as listener:
+            runner = self.enterContext(subprocess.Popen(
+                [sys.executable, "-B", cuda.__file__, "kokoro:82m", str(self.root), str(self.root / "models.json")],
+                env={**os.environ, "PYTHONPATH": str(self.root / "libraries"), "TMPDIR": str(self.temporary),
+                     "BOUBOU_RUNNER_FD": str(key), "BOUBOU_RUNNER_SOCKET": str(listener.fileno())},
+                pass_fds=(key, listener.fileno()), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True))
+        self.addCleanup(runner.kill)
+        while line := runner.stdout.readline():
+            if line == "starting\n":
+                return runner, set(self.temporary.iterdir()) - before
+        self.fail(runner.stderr.read())
+
+    def test_a_start_removes_what_a_stopped_or_killed_start_left_and_keeps_others(self):
+        # An older version made it, so nothing tells whether its runner still works.
+        unknown = self.temporary / "boubou-qwen-unknown"
+        unknown.mkdir()
+        os.utime(unknown, (0, 0))
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(number=number):
+                killed, left = self.start()
+                killed.send_signal(number)
+                killed.wait(timeout=10)
+                # The copy of the espeak library is in the runner's folder too.
+                self.assertEqual(len(left), 1)
+                self.assertEqual(set(self.temporary.iterdir()), {unknown} | left)
+                live, kept = self.start()
+                self.assertEqual(set(self.temporary.iterdir()), {unknown} | kept)
+                second, own = self.start()
+                self.assertEqual(set(self.temporary.iterdir()), {unknown} | kept | own)
+                for runner in (second, live):
+                    _, errors = runner.communicate("\n", timeout=30)
+                    self.assertEqual(errors, "over\n")
+                self.assertEqual(set(self.temporary.iterdir()), {unknown})
 
 
 # Stands in for a library. SIGTERM arrives during its import, which swallows the exception as NumPy's does.

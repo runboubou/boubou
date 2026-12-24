@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from http.client import HTTPResponse
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
@@ -442,12 +442,6 @@ def arguments(model_id, cache, manifest, work):
     ], local_models(model, cache, work)
 
 
-run = partial(voice.run, prepare=arguments)
-
-
-PARAKEET_LOADING = "boubou-parakeet-"
-
-
 def remove_crashed(root, prefix, patience=math.inf):
     """Delete the folders in `root` whose owner was killed. One that cannot be deleted stays. `patience` is
     how long to keep a folder without a lock, which can still be in use."""
@@ -470,24 +464,30 @@ def remove_crashed(root, prefix, patience=math.inf):
 
 
 @contextmanager
-def locked(folder):
-    """Show remove_crashed() that this process uses the folder."""
-    with open(Path(folder, "lock.new"), "w") as lock:
+def locked_folder(prefix, root=None, patience=math.inf):
+    """Yield a new temporary folder after remove_crashed(). A lock shows other starts that this process uses it."""
+    root = root or Path(gettempdir())
+    remove_crashed(root, prefix, patience)
+    with TemporaryDirectory(prefix=prefix, dir=root) as work, open(Path(work, "lock.new"), "w") as lock:
         # Lock before the rename, so that no other start finds "lock" free. On a file system
         # without locks, the folder gets no "lock".
         with suppress(OSError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.rename(lock.name, Path(folder, "lock"))
-        yield
-
-
-@contextmanager
-def parakeet_folder(root):
-    """Yield a folder in the cache for the unpacked weights, which can be larger than /tmp."""
-    # The launcher stops a load after an hour at most, so after that nobody uses a folder without a lock.
-    remove_crashed(root, PARAKEET_LOADING, patience=3600)
-    with TemporaryDirectory(prefix=PARAKEET_LOADING, dir=root) as work, locked(work):
+            os.rename(lock.name, Path(work, "lock"))
         yield work
+
+
+# A service can run for months, so its folder without a lock always stays.
+run = partial(voice.run, prepare=arguments, folder=locked_folder)
+
+
+PARAKEET_LOADING = "boubou-parakeet-"
+
+
+def parakeet_folder(root):
+    """A folder in the cache for the unpacked weights, which can be larger than /tmp."""
+    # The launcher stops a load after an hour at most, so after that nobody uses a folder without a lock.
+    return locked_folder(PARAKEET_LOADING, root, patience=3600)
 
 
 def give_back_load_memory():
@@ -528,9 +528,7 @@ def parakeet_in_cache(root):
 
 @contextmanager
 def local_models(model, root, work):
-    # A service can run for months, so a folder without a lock always stays.
-    remove_crashed(work.parent, voice.WORK)
-    with locked(work), parakeet_in_cache(root), local_model(model, work):
+    with parakeet_in_cache(root), local_model(model, work):
         yield
 
 
