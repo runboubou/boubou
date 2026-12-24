@@ -1332,6 +1332,16 @@ class SpokenDigits(unittest.TestCase):
                 ("Is it (212) 555-0142?", "Is it two one two, five five five, zero one four two?"),
                 ("Call +1 212 555 0142 now.", "Call plus one, two one two, five five five, zero one four two now."),
                 ("Call 020 7946 0958.", "Call zero two zero, seven nine four six, zero nine five eight."),
+                ("Call (020) 7946 0958 or (0161) 496 0123.", "Call zero two zero, seven nine four six, zero nine five "
+                 "eight or zero one six one, four nine six, zero one two three."),
+                ("Call 044 668 18 00.", "Call zero four four, six six eight, one eight, zero zero."),
+                ("Call 089 123 45 67.", "Call zero eight nine, one two three, four five, six seven."),
+                ("Call 020-7946 0958.", "Call zero two zero, seven nine four six, zero nine five eight."),
+                ("Call 0800 123 4567 24 hours a day.", "Call zero eight zero zero, one two three, "
+                 "four five six seven 24 hours a day."),
+                ("Call (212)-555-0142.", "Call two one two, five five five, zero one four two."),
+                ("Call 212.555.0142.", "Call two one two, five five five, zero one four two."),
+                ("Call +1.212.555.0142.", "Call plus one, two one two, five five five, zero one four two."),
                 ("Enter 0142, then 40-0817.", "Enter zero one four two, then four zero, zero eight one seven."),
                 ("Agent 007 is here.", "Agent zero zero seven is here."),
                 ("The ZIP code 90210 is **4400123**.", "The ZIP code nine zero two one zero is "
@@ -1341,9 +1351,10 @@ class SpokenDigits(unittest.TestCase):
 
     def test_other_numbers_stay(self):
         for text in (
-                "In 1984 and 2026, 4817 came.", "On 2026-12-24, 12/24/2026, 12-24-2026 or 05/06.", "On May 05.",
+                "In 1984 and 2026, 4817 came.", "On 2026-12-24, 12/24/2026, 12-24-2026 or 05/06.", "On May 05 2026.",
                 "At 09:30 or 7:05, open 10:30-11:00.", "From 10-15, 90-110, 250-1200 or 2024-2025.", "In 1914-18.",
-                "It is $12345, € 12345, 12345 € or USD 12345.", "Pay 12345 dollars.", "Up 12345% or 12345 percent.",
+                "It is $12345, € 12345, 12345 € or USD 12345.", "Pay 12345 dollars.",
+                "It costs 48213 yen, 48213 euro, 12345 rupees or CHF 48213.", "Pay 48213 US dollars.", "Up 12345% or 12345 percent.",
                 "Add 0.5, .05, .005 or 12345.67.", "Use 1.0.10 at 192.168.001.001.", "It has 1,000 of 1,000,000.",
                 "It has 10 000 of 1 500 000.", "We won 3-2 and ate 1/2.", "An RTX 5090, B12, USB3, KB5005112, B-0142.",
                 "It is -5 or -12345.", "About 12000, 12500 or 1500000 people.", "Call 1-800-FLOWERS.",
@@ -1355,7 +1366,7 @@ class SpokenDigits(unittest.TestCase):
                 self.assertEqual(voice.spell_digits(text), text)
 
     def test_streamed_text_keeps_a_number_whole(self):
-        for number in ("(212) 555-0142", "+1 212 555 0142", "0142"):
+        for number in ("(212) 555-0142", "+1 212 555 0142", "212.555.0142", "044 668 18 00", "0142"):
             text = f"The number to call is {number}. Then ask for the harbor office."
             for end in range(1, len(text) + 1):
                 *ready, _ = actions.speech_pieces(text[:end])
@@ -1371,20 +1382,27 @@ class SpokenDigits(unittest.TestCase):
         from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.api.openai_realtime.service import RealtimeService
 
-        text = "Call 555-0142 now, and then ask for Ann."
-        with heard_wide_text(response):
-            service = RealtimeService()
-            session = service.register()
-            service.response._record_audio_text(session, "item", text)
-            # The voice takes about as long for each character of what it says.
-            spoken = voice.spell_digits(text)
-            segments = service._state(session).assistant_audio_segments["item"]
-            segments[0][1:] = [len(spoken) * 1000] * 2
-            for said, heard in (("Call five five", "Call"), ("Call five five five, zero one four two now,", text[:18]),
-                                (spoken, text)):
-                self.assertEqual(response._heard_transcript(segments, len(said) * 1000 + 500), heard)
-            _, unheard = response._split_transcript(segments, 0)
-            self.assertEqual([part for part, *_ in unheard], [text])
+        for text, cuts in (
+                ("Call 555-0142 now, and then ask for Ann.", (
+                    ("Call five five", "Call"), ("Call five five five, zero one four two now,", "Call 555-0142 now,"))),
+                ("Call +1 212 555 0142 now.", (
+                    ("Call plus one, two one", "Call +1"), ("Call plus one, two one two, five five", "Call +1 212"),
+                    ("Call plus one, two one two, five five five, zero one four", "Call +1 212 555"))),
+                ("Call (020) 7946 0958 now.", (
+                    ("Call zero two", "Call"), ("Call zero two zero, seven nine", "Call (020)"),
+                    ("Call zero two zero, seven nine four six, zero", "Call (020) 7946")))):
+            with self.subTest(text=text), heard_wide_text(response):
+                service = RealtimeService()
+                session = service.register()
+                service.response._record_audio_text(session, "item", text)
+                # The voice takes about as long for each character of what it says.
+                spoken = voice.spell_digits(text)
+                segments = service._state(session).assistant_audio_segments["item"]
+                segments[0][1:] = [len(spoken) * 1000] * 2
+                for said, heard in (*cuts, (spoken, text)):
+                    self.assertEqual(response._heard_transcript(segments, len(said) * 1000 + 500), heard)
+                _, unheard = response._split_transcript(segments, 0)
+                self.assertEqual([part for part, *_ in unheard], [text])
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")

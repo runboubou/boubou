@@ -89,27 +89,31 @@ def supertonic(path):
 DIGITS = "zero one two three four five six seven eight nine".split()
 HYPHEN = "\\-\u2010-\u2013\u2212"
 CURRENCY = "$€£¥₩₹"
+CURRENCIES = "USD|EUR|GBP|JPY|CHF|CAD|AUD|CNY|INR|KRW"
 # Numbers that may need spell_digits(). Decimals, times, dates with slashes, IP addresses, numbers with
 # thousands separators, prices, percentages and parts of a word do not match.
 NUMBER = re.compile(rf"""
-    (?<![\w./+{CURRENCY}{HYPHEN}]) (?<!\d[,:\s]) (?<![{CURRENCY}]\s) (?<!USD\s) (?<!EUR\s) (?<!GBP\s)
+    (?<![\w./+{CURRENCY}{HYPHEN}]) (?<!\d[,:\s]) (?<![{CURRENCY}]\s) (?<!(?:{CURRENCIES})\s)
     (?: \+\d[\d(){HYPHEN}\ ]*\d                                                        # +1 212 555 0142
-      | (?:1[{HYPHEN}\ ])? (?:\([2-9]\d\d\)\ ? | [2-9]\d\d[{HYPHEN}\ ]) [2-9]\d\d [{HYPHEN}\ ] \d{{4}}
-      | 0\d\d+ (?:\ \d{{3,}})+                                                           # 020 7946 0958
+      | (?:1[{HYPHEN}\ ])? (?:\([2-9]\d\d\)[{HYPHEN}\ ]? | [2-9]\d\d[{HYPHEN}\ ]) [2-9]\d\d [{HYPHEN}\ ] \d{{4}}
+      | (?:\+?1\.)? [2-9]\d\d \. [2-9]\d\d \. \d{{4}}
+      | (?:\(0\d+\)[{HYPHEN}\ ]? | 0\d\d+[{HYPHEN}\ ])                                   # 020 7946 0958
+        (?: \d{{3,}} (?: (?:[{HYPHEN}\ ]\d{{3,}})+ | (?:[{HYPHEN}\ ]\d\d)+ )? | \d\d (?:[{HYPHEN}\ ]\d\d){{2,}} )
       | \d+ (?:[{HYPHEN}]\d+)+
       | \d+ (?!\s\d)
     )
-    (?! \w | [{HYPHEN}]\w | [.,:/]\d | \s?[%{CURRENCY}] | \s(?:percent|dollars|euros|pounds|USD|EUR|GBP)\b )
+    (?! \w | [{HYPHEN}]\w | [.,:/]\d | \s?[%{CURRENCY}] | \s(?:percent|{CURRENCIES})\b
+      | \s(?:[A-Z]\w+\s)?(?:dollar|euro|pound|franc|peso|rupee|yen|yuan)s?\b )
 """, re.VERBOSE)
 
 
 def read_by_digit(number):
-    """Whether a match of NUMBER can only be a phone number or a code, not a quantity, year, date or range."""
+    """Whether to read a match of NUMBER digit by digit. A year, date, range or round quantity is read as a number."""
     groups = re.findall(r"\d+", number)
     sizes = [len(group) for group in groups]
     if any(group[0] == "0" and len(group) > 2 for group in groups):
         return True
-    if number[0] == "+":
+    if number[0] in "+(":
         return sum(sizes) >= 8
     if len(groups) == 1:
         # 12000, 12500 and 1500000 are quantities.
@@ -381,12 +385,15 @@ def keep_heard_wide_text():
     if split is None:
         return
 
-    # Upstream shares the time of a sentence between its characters. Give a number the length of its spoken words.
+    # Upstream shares the time of a sentence between its characters and keeps whole words. Give each part of a number
+    # the length of what is said for it, with the comma.
     record = response.ResponseHandler._record_audio_text
 
+    def padded(number):
+        return re.sub(r"\S+", lambda part: part[0].ljust(len(digit_words(part[0]) + ","), "\0"), number)
+
     def record_with_time(handler, conn_id, item_id, text):
-        record(handler, conn_id, item_id, spell_digits(
-            text, lambda number: number.ljust(len(digit_words(number)), "\0")))
+        record(handler, conn_id, item_id, spell_digits(text, padded))
 
     def written(text):
         return SPACE_BETWEEN_WIDE.sub("", text).replace("\0", "")
