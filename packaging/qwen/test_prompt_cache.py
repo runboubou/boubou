@@ -3,6 +3,7 @@
     <runner>/bin/python3 -I -B test_prompt_cache.py path/to/voice.py
 """
 
+import gc
 import logging
 import runpy
 import sys
@@ -118,11 +119,11 @@ class Session(PublicSession):
         self.model.model, self.model.tokenizer = Counted(model), byte_tokenizer(bos)
         self.keep, self.on_word, self.difference = self.generate, None, 0
         self.generate = self.compare
+        gc.collect()  # An earlier session that goes only later would count as less than nothing.
         self.empty = mx.get_active_memory()
 
     def held(self):
         """The bytes of the kept cache."""
-        mx.synchronize()  # A Mac can still hold what the last comparison used.
         return mx.get_active_memory() - self.empty
 
     def compact(self, snapshot):
@@ -358,6 +359,7 @@ class KeptCache(unittest.IsolatedAsyncioTestCase):
             await session.update(**SETTINGS)
             await session.turn("Hello.")
             self.read_from(session, 0)
+            del session
 
     async def test_a_history_summary_frees_the_cache_first(self):
         session = await self.talk()
