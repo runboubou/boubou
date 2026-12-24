@@ -86,13 +86,65 @@ def supertonic(path):
     return ["--tts", "supertonic", "--supertonic_tts_voice", "M1", "--supertonic_tts_lang", "en"]
 
 
+DIGITS = "zero one two three four five six seven eight nine".split()
+HYPHEN = "\\-\u2010-\u2013\u2212"
+CURRENCY = "$€£¥₩₹"
+# Numbers that may need spell_digits(). Decimals, times, dates with slashes, IP addresses, numbers with
+# thousands separators, prices, percentages and parts of a word do not match.
+NUMBER = re.compile(rf"""
+    (?<![\w./+{CURRENCY}{HYPHEN}]) (?<!\d[,:\s]) (?<![{CURRENCY}]\s) (?<!USD\s) (?<!EUR\s) (?<!GBP\s)
+    (?: \+\d[\d(){HYPHEN}\ ]*\d                                                        # +1 212 555 0142
+      | (?:1[{HYPHEN}\ ])? (?:\([2-9]\d\d\)\ ? | [2-9]\d\d[{HYPHEN}\ ]) [2-9]\d\d [{HYPHEN}\ ] \d{{4}}
+      | 0\d\d+ (?:\ \d{{3,}})+                                                           # 020 7946 0958
+      | \d+ (?:[{HYPHEN}]\d+)+
+      | \d+ (?!\s\d)
+    )
+    (?! \w | [{HYPHEN}]\w | [.,:/]\d | \s?[%{CURRENCY}] | \s(?:percent|dollars|euros|pounds|USD|EUR|GBP)\b )
+""", re.VERBOSE)
+
+
+def read_by_digit(number):
+    """Whether a match of NUMBER can only be a phone number or a code, not a quantity, year, date or range."""
+    groups = re.findall(r"\d+", number)
+    sizes = [len(group) for group in groups]
+    if any(group[0] == "0" and len(group) > 2 for group in groups):
+        return True
+    if number[0] == "+":
+        return sum(sizes) >= 8
+    if len(groups) == 1:
+        # 12000, 12500 and 1500000 are quantities.
+        return sizes[0] >= 5 and not re.fullmatch(r"\d{1,3}00+|\d+000", number)
+    if len(groups) == 2:
+        # 555-2368 or the ZIP code 90210-1234. 250-1200 is a range, and so may 40-817 be.
+        return sizes == [5, 4] or (sizes == [3, 4] and groups[0][0] >= "2"
+                                   and not all(group[-1] == "0" for group in groups))
+    # A date has eight digits at most, and 2024-2025-2026 has only years.
+    return sum(sizes) >= 9 and set(sizes) != {4}
+
+
+def digit_words(number):
+    groups = [" ".join(DIGITS[int(digit)] for digit in group) for group in re.findall(r"\d+", number)]
+    return "plus " * (number[0] == "+") + ", ".join(groups)
+
+
+def spell_digits(text):
+    """Write phone numbers and codes as English digit words: 555-0142 is "five five five, zero one four two".
+
+    Small voices garble such digits. Call this only for the voice, never for text that a person or app gets.
+    """
+    letters = [character for character in text if character.isalpha()]
+    if 2 * len(re.findall("[A-Za-z\u00c0-\u024f]", text)) < len(letters):
+        return text
+    return NUMBER.sub(lambda match: digit_words(match[0]) if read_by_digit(match[0]) else match[0], text)
+
+
 def spell_numbers(text):
     from num2words import num2words
 
     def words(match):
         number = match[0].replace(",", "")
         return num2words(float(number) if "." in number else int(number)).replace("-", " ")
-    return re.sub(r"\d+(?:,\d{3})*(?:\.\d+)?", words, text).replace("%", " percent")
+    return re.sub(r"\d+(?:,\d{3})*(?:\.\d+)?", words, spell_digits(text)).replace("%", " percent")
 
 
 def chattts(work):
@@ -611,6 +663,8 @@ def finish_pocket_streams(voice, stop, on_failure):
 
     model = voice.model
     process, stream, start = voice.process, model.generate_audio_stream, model._generate
+    # The name of a Pocket config starts with its language.
+    english = voice.language.startswith("english")
     started, workers = Queue(), []
     frames = None
 
@@ -634,9 +688,9 @@ def finish_pocket_streams(voice, stop, on_failure):
             raise
         workers.append(started.get())
 
-    def audio(*args, **kwargs):
+    def audio(state, text, *args, **kwargs):
         nonlocal frames
-        frames = stream(*args, stop=stop, **kwargs)
+        frames = stream(state, spell_digits(text) if english else text, *args, stop=stop, **kwargs)
         return frames
 
     def speak(item):
@@ -1516,7 +1570,7 @@ def order_replies(unit, link_line=None):
 
         def read_script(text, language=None, *, tts_input, **options):
             nonlocal warned, japanese
-            key = tts_input.response_key
+            key, code = tts_input.response_key, voice.lang_code
             # An HTTP reading has no session whose end restores the startup voice, and cannot say what it left out.
             if not (key or "").startswith("speech-"):
                 if voice.backend == "mlx":
@@ -1537,6 +1591,8 @@ def order_replies(unit, link_line=None):
                     if not re.search(r"\w", readable):
                         return
                     text = readable
+            if code in ("a", "b"):
+                text = spell_digits(text)
             yield from read_sentence(text, language, tts_input=tts_input, **options)
 
         setattr(voice, f"_process_{voice.backend}", read_script)
@@ -3819,12 +3875,15 @@ def read_aloud(*, whisper_model=None):
         # just the independent end marker queued by the reading or reply.
         process, qwen = voice.process, isinstance(voice, Qwen3TTSHandler)
         started = finished = False
+        recognized = None  # The language of the user's words, for a voice that follows it.
 
         def confirm(generate):
-            def blocks(*args, **kwargs):
+            def blocks(text, language=None, *args, **kwargs):
                 nonlocal started, finished
                 started = True
-                yield from generate(*args, **kwargs)
+                if language == "english" or language == "auto" and recognized == "en":
+                    text = spell_digits(text)
+                yield from generate(text, language, *args, **kwargs)
                 finished = True
             return blocks
 
@@ -3864,7 +3923,13 @@ def read_aloud(*, whisper_model=None):
             # Upstream joins the queued sentences of a reply again. A long text would reach the voice's limit.
             if not callable(getattr(voice, "_coalesce_pending_tts_input", None)):
                 raise RuntimeError("The runner's sentence joining changed.")
-            voice._coalesce_pending_tts_input = lambda item: (item.text.strip(), item.tts_language_code)
+
+            def one_sentence(item):
+                nonlocal recognized
+                recognized = item.tts_language_code
+                return item.text.strip(), recognized
+
+            voice._coalesce_pending_tts_input = one_sentence
 
         def read(item):
             nonlocal started, finished

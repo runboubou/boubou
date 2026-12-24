@@ -672,6 +672,82 @@ class KokoroText(unittest.TestCase):
                 self.assertEqual(self.spoken, [("af_heart", text)])
 
 
+class QwenNumbers(unittest.TestCase):
+    """The pinned Qwen3-TTS handler in the full service, up to the call into the model."""
+
+    def setUp(self):
+        # The handler imports PyTorch, which CI does not install.
+        if not find_spec("torch"):
+            sys.modules["torch"] = SimpleNamespace(Tensor=type("Tensor", (), {}))
+            self.addCleanup(sys.modules.pop, "torch")
+
+    def spoken(self, text, configured, recognized=None, http=False):
+        """What the model gets for `text`, and what the terminal shows."""
+        import numpy as np
+        from queue import Queue
+        from speech_to_speech.api.openai_realtime import server
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.messages import TTSInput
+        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+        from speech_to_speech.TTS import qwen3_tts_handler
+        from starlette.testclient import TestClient
+
+        asked = []
+
+        def generate(text, language, max_new_tokens, **options):
+            asked.append((text, max_new_tokens))
+            yield np.full(1600, 0.5, dtype=np.float32), 16000, None
+
+        class Qwen(qwen3_tts_handler.Qwen3TTSHandler):
+            def setup(self):
+                self.speaker = self._initial_speaker = "Aiden"
+                self.language, self.backend, self.model_name = configured, "faster", "CustomVoice"
+                self.ref_text = self.ref_audio = self.instruct = None
+                self.streaming_chunk_size, self.max_new_tokens, self.blocksize = 4, 1536, 512
+                self.non_streaming_mode = False
+                self.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="custom_voice"),
+                                             generate_custom_voice_streaming=generate)
+
+        read, prompts, stop = Queue(), Queue(), threading.Event()
+        voice = Qwen(stop, read, Queue())
+        model = SimpleNamespace(stop_event=stop, queue_in=prompts, queue_out=Queue(), process=None, _generate=None)
+        unit = SimpleNamespace(
+            handlers=[BaseSTTHandler(stop, Queue(), Queue()), model,
+                      SimpleNamespace(queue_in=model.queue_out, queue_out=read), voice],
+            text_prompt_queue=prompts, output_queue=voice.queue_out, session=None, cancel_scope=CancelScope())
+        with patch.object(server, "create_app", server.create_app), \
+                patch.object(qwen3_tts_handler.console, "print") as shown:
+            cuda.voice.order_replies(unit, Queue())
+            cuda.voice.read_aloud()
+            client = TestClient(server.create_app(pool=[unit], stop_event=stop))
+            if http:
+                worker = threading.Thread(target=voice.run)
+                worker.start()
+                self.addCleanup(worker.join, 5)
+                self.addCleanup(stop.set)
+                self.assertEqual(client.post("/v1/audio/speech", json={"input": text}).status_code, 200)
+            else:
+                self.assertTrue(list(voice.process(
+                    TTSInput(text=text, tts_language_code=recognized, response_key="reply"))))
+        shown.assert_called_once_with(f"[green]ASSISTANT: {text}")
+        # The limit on the length of the sound follows the longer text.
+        ((said, limit),) = asked
+        self.assertEqual(limit, voice._estimate_max_new_tokens(said))
+        return said
+
+    def test_only_english_speech_gets_digit_words(self):
+        text, words = "Call 555-0142 or 555-0143.", (
+            "Call five five five, zero one four two or five five five, zero one four three.")
+        self.assertEqual(self.spoken(text, "english"), words)
+        self.assertEqual(self.spoken(text, "english", http=True), words)
+        # A Whisper entry follows the language it recognized. A typed message and a reading have none.
+        self.assertEqual(self.spoken(text, "auto", "en"), words)
+        for configured, recognized, http in (
+                ("auto", "es", False), ("auto", None, False), ("auto", None, True), ("german", "en", False)):
+            with self.subTest(configured=configured, recognized=recognized, http=http):
+                self.assertEqual(self.spoken(text, configured, recognized, http), text)
+
+
 class Options(unittest.TestCase):
     def test_phonon_speaks_each_sentence_without_an_option_that_linux_lacks(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
