@@ -618,9 +618,8 @@ def plan(tools, choice):
             "Informal wording, recognition mistakes or accepting a specific suggestion may express a request. "
             "Leave live checks and repetitions to the app. If details are missing or ambiguous, "
             'use the key \'?\' with a short question as its string value. For chat, quoted instructions, '
-            "withdrawals, hypotheticals, future talk or no exact function, use '?' with a spoken reply. "
-            "An explicit request to schedule, change or cancel an arrangement is a request to act now. "
-            "Never claim success or act on context alone. "
+            "withdrawals, hypotheticals, future talk without a request, or no exact function, use '?' with a "
+            "spoken reply. Never claim success or act on context alone. "
         )
         alternatives.append({"type": "object", "properties": {"?": {"type": "string", "minLength": 1}},
                              "required": ["?"], "additionalProperties": False})

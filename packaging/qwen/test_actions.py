@@ -738,6 +738,35 @@ class Decisions(unittest.TestCase):
             {"role": "assistant", "content": "Checking."}, {"role": "user", "content": context}, messages[-1]])
         self.assertEqual(json.dumps([items, messages]), before)
 
+    def test_required_and_named_prompts_stay_the_same(self):
+        rules = ("\n\nReturn a single JSON object. Its only key is the requested function name, its value the "
+                 "arguments object ({} for no arguments). Use the exact requested action and target. "
+                 "Available functions:\n[")
+        lookup = ('{"name":"lookup","description":"Look up an entry.","parameters":{"type":"object","properties":'
+                  '{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}')
+        talk = ('{"name":"talk","description":"Enable the speaker.","parameters":{"type":"object","properties":{},'
+                '"additionalProperties":false}}')
+        for choice, rows in (("required", lookup + "," + talk), (NAMED, talk)):
+            with self.subTest(choice=choice):
+                tools, forced = actions.effective(SimpleNamespace(tools=[LOOKUP, TALK], tool_choice=choice), {})
+                self.assertEqual(actions.plan(tools, forced)[0], rules + rows + "]")
+
+    def test_only_the_app_says_that_a_booking_request_means_act_now(self):
+        prompt = actions.plan([LOOKUP, TALK], "assisted")[0]
+        self.assertNotRegex(prompt.lower(), "schedul|book|appointment|arrangement|reserv")
+        self.assertIn("future talk without a request,", prompt)
+        rule = "An explicit request to book, change or cancel an appointment is a request to act now."
+        items = [{"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+                 for role, text in (("system", rule), ("user", "Book Tuesday at three."))]
+        model = SimpleNamespace(model_name="qwen", _extra_body=None, _reasoning_kwargs=dict)
+        sent = actions._private_request(model, items, [LOOKUP, TALK], "assisted")["input"]
+        self.assertEqual(sent[0]["content"][0]["text"], rule + prompt)
+        model.tokenizer = Mock()
+        messages = [{"role": item["role"], "content": item["content"][0]["text"]} for item in items]
+        model.tokenizer.apply_chat_template.side_effect = lambda messages, **_: messages[0]["content"]
+        self.assertEqual(actions.mlx_prompt(model, messages, [LOOKUP, TALK], "assisted"),
+                         rule + prompt + actions.MLX_PREFIX)
+
     def test_a_model_server_gets_a_system_message_as_an_mlx_model_does(self):
         chat = Chat(10)
         for item in (make_user_message("Hello"), make_assistant_message("Hi"), make_system_message("The bridge is shut.")):
