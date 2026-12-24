@@ -80,6 +80,8 @@ The decision model has limits:
 - **Expect a limit on long messages.** It reads at most 256 tokens of the player's latest words, a few of which BouBou uses itself. That is about 200 words of plain English or 170 Chinese characters, and fewer with names, numbers or technical terms. A longer typed or spoken turn fails without an action, and Link does not tell the app why. The next turn works as usual. Keep typed input shorter, or [choose an action or `"none"` for the turn](#choose-a-tool-for-one-turn), which skips the decision model.
 - **Offer a small set.** All offered actions share one scoring deadline of about five seconds. Windows scores on the CPU, so a long list can miss the deadline on a slow or busy PC. The turn then fails without an action.
 
+BouBou has no rule for your kind of app. If it books or changes appointments, say in its instructions or an action's description that such a request should be proposed now. For example: "An explicit request to book, change or cancel an appointment is a request to act now."
+
 | Hello | Host | Wire version and ready welcome |
 | --- | --- | --- |
 | v1 | v1 or v2 | v1, native choice, no new field |
