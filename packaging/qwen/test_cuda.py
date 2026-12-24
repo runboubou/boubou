@@ -1582,7 +1582,7 @@ class Context(Fixture):
         import asyncio
 
         self.wire.reset_mock()
-        raw = dict(type=kind, event_id="client", **fields)
+        raw = {"type": kind, "event_id": "client", **fields}
         async def dispatch():
             await self.route(self.unit, self.session, raw, self.wire)
             pending = asyncio.all_tasks() - {asyncio.current_task()}
@@ -3040,6 +3040,196 @@ class Context(Fixture):
                 answer, = (item for item in self.replies()[-1]["input"] if item["role"] == "assistant")
                 self.assertEqual(answer["content"][0]["text"], "reply one two three four")
 
+    def note_stops(self):
+        """Install what adds the note, as the runner does, until the test ends."""
+        from speech_to_speech.LLM import chat
+
+        for owner, name in ((chat, "_append_user_message"), (chat, "_append_user_input"),
+                            (chat.Chat, "_model_history_locked"), (chat.Chat, "copy")):
+            self.enterContext(patch.object(owner, name, getattr(owner, name)))
+        cuda.voice.preserve_qwen_user_turns()
+        cuda.voice.note_stopped_requests()
+
+    def noticing_stops(self, link=False):
+        """The sessions that connect in this context notice when their client stops a reply."""
+        from speech_to_speech.api.openai_realtime import websocket_router
+
+        return patch.object(websocket_router, "_dispatch_client_event", cuda.voice.trust_heard_position(
+            cuda.voice.notice_stops(websocket_router._dispatch_client_event, link=link)))
+
+    def ends_turns(self, silence):
+        self.accept("session.update", "session.updated", session={"type": "realtime", "audio": {"input": {
+            "turn_detection": {"type": "server_vad", "silence_duration_ms": silence}}}})
+
+    def start_speech(self, turn):
+        """The user starts to speak. The send loop then cancels the reply."""
+        from speech_to_speech.pipeline.events import SpeechStartedEvent
+
+        events = self.service.dispatch_pipeline_event(self.session, SpeechStartedEvent(turn_id=turn, turn_revision=0))
+        self.unit.cancel_scope.cancel()
+        return events
+
+    def end_speech(self, turn, text):
+        from speech_to_speech.pipeline.events import SpeechStoppedEvent, TranscriptionCompletedEvent
+
+        for event in (SpeechStoppedEvent(turn_id=turn, turn_revision=0),
+                      TranscriptionCompletedEvent(transcript=text, turn_id=turn, turn_revision=0)):
+            self.service.dispatch_pipeline_event(self.session, event)
+
+    def speak_reply(self, stop=False):
+        """Send two seconds of the queued reply to the client, which can stop it then. Return the ID of its item."""
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.pipeline.events import PipelineEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
+
+        for output in self.model.process(self.prompts.get_nowait()):
+            for event in self.processor.process(output):
+                if isinstance(event, PipelineEvent):
+                    self.service.dispatch_pipeline_event(self.session, event)
+                elif isinstance(event, EndOfResponse):
+                    list(self.speaker.process(event))
+                else:
+                    self.service.encode_audio_chunk(
+                        self.session, bytes(4 * response.PIPELINE_SAMPLE_RATE), event.response_key)
+                    if stop:
+                        self.send("response.cancel")
+                        stop = False
+        self.service.finish_response(self.session)
+        return list(self.state.assistant_audio_segments)[-1]
+
+    def asked_next(self, *messages):
+        """Ask for a reply to these messages. Return the text of every message that the model got."""
+        self.link_items(*messages)
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        return self.got()
+
+    def got(self):
+        self.prompted()
+        return [part["text"] for item in self.replies()[-1]["input"][1:] for part in item.get("content") or ()]
+
+    def test_the_model_is_told_which_request_the_user_stopped(self):
+        note, plain = cuda.voice.STOPPED_NOTE, {"tools": [], "tool_choice": "none"}
+        self.end_input_on_request()
+        self.note_stops()
+
+        def speech():
+            return self.start_speech("t2")
+
+        def marked():
+            return self.send("response.cancel", event_id=cuda.voice.STOPPED)
+
+        def cancel():
+            return self.send("response.cancel")
+
+        cases = [
+            # Link, how the request came, what ended the reply, whether the user stopped it.
+            (False, "typed", cancel, True), (False, "typed", marked, True), (False, "typed", speech, False),
+            (True, "typed", cancel, False), (True, "typed", marked, True),
+            # After a pause that server VAD took for the end of the turn, a cancel can mean that the user goes on.
+            (False, 500, cancel, False), (False, 500, speech, False), (False, 500, marked, True),
+            # A released key ends the request, so the next hold stops it.
+            (False, 30_000, cancel, True), (False, 30_000, speech, True), (False, 30_000, marked, True)]
+        for link, asked, stop, stopped in cases:
+            with self.subTest(link=link, asked=asked, stop=stop.__name__), self.noticing_stops(link):
+                self.connect("remembered", link=link, instructions="You are Mara.")
+                if asked == "typed":
+                    self.link_items("Open the gate.")
+                    self.accept("response.create", "response.created", response=plain)
+                else:
+                    self.ends_turns(asked)
+                    self.start_speech("t1")
+                    self.end_speech("t1", "Open the gate.")
+                events = [event.model_dump_json() for event in stop()]
+                if not self.prompts.empty():
+                    for end in self.model.process(self.prompts.get_nowait()):
+                        list(self.speaker.process(end))
+                self.assertNotIn("The user stopped", "".join(events))
+                if stop is speech:
+                    self.end_speech("t2", "Follow me.")
+                    sent = self.got()
+                else:
+                    sent = self.asked_next("Follow me.")
+                # Without a stop, the two still reach the model as one message.
+                self.assertEqual(sent, ["Open the gate.", note, "Follow me."] if stopped
+                                 else ["Open the gate.\nFollow me."])
+
+    def test_a_request_that_was_answered_or_heard_gets_no_note(self):
+        from speech_to_speech.api.openai_realtime.handlers import response
+
+        note, plain = cuda.voice.STOPPED_NOTE, {"tools": [], "tool_choice": "none"}
+        self.enterContext(patch.object(response, "_split_transcript", response._split_transcript))
+        self.enterContext(patch.object(response, "_log_heard", response._log_heard))
+        cuda.voice.keep_heard_wide_text()
+        self.note_stops()
+        self.enterContext(self.noticing_stops())
+
+        def begin():
+            self.connect("remembered", instructions="You are Mara.")
+            self.ends_turns(30_000)
+            self.link_items("Open the gate.")
+            self.accept("response.create", "response.created", response=plain)
+
+        # Audio was sent, before a cancel or whole. Only 0 ms says that nobody heard it.
+        for stop in (True, False):
+            for played, stopped in ((0, True), (1, False), (1000, False)):
+                with self.subTest(stop=stop, played=played):
+                    begin()
+                    item = self.speak_reply(stop)
+                    self.accept("conversation.item.truncate", None, item_id=item, content_index=0, audio_end_ms=played)
+                    sent = self.asked_next("Follow me.")
+                    self.assertEqual(note in sent, stopped, sent)
+        with self.subTest("an action"):
+            begin()
+            self.send("response.cancel")
+            self.link_items({"type": "function_call", "call_id": "c1", "name": "open", "arguments": "{}"},
+                            {"type": "function_call_output", "call_id": "c1", "output": "Done."})
+            self.assertNotIn(note, self.asked_next("Follow me."))
+        with self.subTest("a written reply that was read"):
+            self.connect("remembered", instructions="You are Mara.")
+            self.link_items("Open the gate.")
+            self.accept("response.create", "response.created", response={**plain, "output_modalities": ["text"]})
+            self.state.pending_text_outputs.append("Fine.")
+            self.assertIsNone(cuda.voice._running_request(self.state))
+            self.state.pending_text_outputs.clear()
+            self.assertIsNotNone(cuda.voice._running_request(self.state))
+
+    def test_each_stopped_request_keeps_one_note(self):
+        note, plain = cuda.voice.STOPPED_NOTE, {"tools": [], "tool_choice": "none"}
+        self.note_stops()
+        self.enterContext(self.noticing_stops())
+        self.connect("remembered", instructions="You are Mara.")
+        chat = self.state.runtime_config.chat
+
+        def stop(*items):
+            self.link_items(*items)
+            self.accept("response.create", "response.created", response=plain)
+            self.send("response.cancel")
+            self.send("response.cancel")  # Nothing runs any more.
+
+        stop("Open the gate.")
+        self.assertNotIn(note, str(chat.to_responses_api_chat()))
+        stop()  # The same request again.
+        state = f"{self.STATE} The gate is shut."
+        stop(state, "Close the gate.")
+        both = ["Open the gate.", note, state, "Close the gate.", note, "Follow me."]
+        self.assertEqual(self.asked_next("Follow me."), both)
+        # Later prompts start with this one, and both forms of the history agree.
+        self.assertEqual(self.asked_next("And now?")[:len(both)], both)
+        self.assertEqual([message["content"] for message in chat.to_transformers_chat()][:len(both)], both)
+        # The history has the user's own words only.
+        self.assertNotIn(note, str(chat.copy().buffer))
+        # A note goes with its request.
+        self.accept("conversation.item.delete", "conversation.item.deleted", item_id="i1")
+        self.assertEqual(self.asked_next("Go on.")[:4], both[2:])
+        # A request that is asked again is cancelled only if the user stops that reply too.
+        stop("Where is Tom?")
+        self.accept("response.create", "response.created", response=plain)
+        self.start_speech("t1")
+        for end in self.model.process(self.prompts.get_nowait()):
+            list(self.speaker.process(end))
+        self.end_speech("t1", "Or Ann?")
+        self.assertEqual(self.got()[-1], "Where is Tom?\nOr Ann?")
+
     def test_an_empty_chat_still_counts_instructions_and_tools(self):
         self.connect()
         config = self.state.runtime_config
@@ -4151,6 +4341,7 @@ class Context(Fixture):
 
         tool = {"type": "function", "name": "follow", "parameters": {
             "type": "object", "properties": {}, "additionalProperties": False}}
+        self.note_stops()
         for case in ("score", "count", "retry", "released", "replaced", "control"):
             with self.subTest(case=case):
                 decider = Mock(threshold=0.5)
@@ -4257,6 +4448,7 @@ class Context(Fixture):
                     self.assertIn("Fresh input", sent)
                     self.assertNotIn("Old input", sent)
                     self.assertNotIn("Retry input", sent)
+                    self.assertEqual(sent.count("The user stopped"), 1)
 
                 asyncio.run(scenario())
 
@@ -4566,6 +4758,7 @@ class Context(Fixture):
             "type": "object", "properties": {}, "additionalProperties": False}}
         text = {"output_modalities": ["text"]}
         detector = self.end_input_on_request()
+        self.note_stops()
         for case in ("commit", "committed", "decision", "long", "empty", "failed", "cancel", "disconnect"):
             with self.subTest(case=case):
                 decider = Mock(threshold=0.5)
@@ -4640,6 +4833,7 @@ class Context(Fixture):
                     body = json.dumps(self.posts(path)[-1]["input"])
                     self.assertIn("Earlier.", body)
                     self.assertEqual("New words." in body, case not in ("empty", "failed"), path)
+                    self.assertEqual(body.count("The user stopped"), case == "cancel", path)
 
     def test_a_reply_as_large_as_the_context_is_refused_by_name(self):
         self.connect()
@@ -4689,8 +4883,10 @@ class Context(Fixture):
                   patch.object(websocket_router, "create_app", websocket_router.create_app),
                   patch.object(websocket_router, "_dispatch_client_event", websocket_router._dispatch_client_event),
                   patch.object(cuda.voice, "link_speech"), patch.object(cuda.voice, "print_literally"),
+                  patch.object(cuda.voice, "notice_stops", wraps=cuda.voice.notice_stops) as stops,
                   patch.object(cuda.voice, "fit_context", wraps=cuda.voice.fit_context) as guard):
                 cuda.voice.wait_for_speech(b"a" * 64, link_key)
+            self.assertIs(stops.call_args.kwargs["link"], bool(link_key))
             self.assertEqual(guard.call_count, 0 if link_key else 1)
         # The macOS MLX model has no client. Windows has one that cannot count.
         prompts, dispatch = object(), AsyncMock()
