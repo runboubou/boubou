@@ -3695,8 +3695,11 @@ async def check_heard_position():
         return item
 
     async def stop(runner, item, ms):
+        """No event answers it, not even an error, as API.md says."""
+        before = len(wire)
         await runner.dispatch({"type": "conversation.item.truncate", "event_id": "heard", "item_id": item,
                                "content_index": 0, "audio_end_ms": ms})
+        assert len(wire) == before, wire[before:]
 
     def hear_speech(runner):
         """What the send loop does when the user starts to speak."""
@@ -3733,6 +3736,9 @@ async def check_heard_position():
             # Nothing of a reply was heard, though the runner thought so.
             await stop(runner, second, 0)
             assert history(runner) == [words, half], (done, first, history(runner))
+            # A position past the audio means that all of it was heard.
+            await stop(runner, item, 9000)
+            assert history(runner) == [words, words], (done, first, history(runner))
 
     # Two replies wait in the player.
     runner, state = connect()
@@ -3762,7 +3768,8 @@ async def check_heard_position():
         await runner.dispatch({"type": "conversation.item.truncate", "item_id": item, "content_index": 0, **position})
         await runner.dispatch({"type": "response.cancel"})
         assert history(runner) == [words, half], (position, history(runner))
-    assert [event.type for event in wire].count("error") == 1, wire
+    error, = (event.error for event in wire if event.type == "error")
+    assert error.type == "unknown_or_invalid_event", error
 
     # A late position for an older reply says nothing about the one that plays.
     runner, state = connect()

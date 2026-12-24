@@ -110,7 +110,7 @@
                         "max_turn_seconds": 60,
                         "min_input_ms": 32,
                         "item_retrieve": false,
-                        "item_truncate": false,
+                        "item_truncate": true,
                         "max_message_bytes": 65536
                       },
                       "queue": {
@@ -179,7 +179,7 @@
                         "max_turn_seconds": 60,
                         "min_input_ms": 32,
                         "item_retrieve": false,
-                        "item_truncate": false,
+                        "item_truncate": true,
                         "max_message_bytes": 65536
                       },
                       "queue": {
@@ -248,7 +248,7 @@
                         "max_turn_seconds": 60,
                         "min_input_ms": 32,
                         "item_retrieve": false,
-                        "item_truncate": false,
+                        "item_truncate": true,
                         "max_message_bytes": 65536
                       },
                       "queue": {
@@ -435,7 +435,7 @@
                         "max_turn_seconds": 60,
                         "min_input_ms": 32,
                         "item_retrieve": false,
-                        "item_truncate": false,
+                        "item_truncate": true,
                         "max_message_bytes": 65536
                       },
                       "queue": null
@@ -3495,7 +3495,8 @@
             "const": false
           },
           "item_truncate": {
-            "const": false
+            "const": true,
+            "description": "`conversation.item.truncate` sets how much of a spoken reply was heard. No event confirms it."
           },
           "max_message_bytes": {
             "const": 65536,
