@@ -718,10 +718,12 @@ completion before using an isolated answer.
 
 The handler requires a positive integer output count and treats a count
 at or above the token limit, or a full context, as `incomplete`, even if the
-server reports success. A failed, incomplete or interrupted turn commits no reply
-to history and discards pending calls. Calls also require a clean HTTP end
-and a single `response.completed` confirming the same calls at their original
-output indices.
+server reports success. A failed or incomplete turn commits no reply to history
+and discards pending calls. An interrupted one also discards them, but history
+keeps the words that were heard. The client can report where playback stopped
+with `conversation.item.truncate`. Without that, the runner estimates it. Calls
+also require a clean HTTP end and a single `response.completed` confirming the
+same calls at their original output indices.
 
 Before releasing any calls, the handler checks every function name against
 that request's `tools` and `tool_choice`. Each argument string must contain
@@ -787,7 +789,8 @@ hashes together, rebuild and repeat the relocated checks.
 Convert the [pinned Parakeet TDT 0.6B v3 archive](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo)
 once on the build machine. Use 64-bit Python 3.11 with CPU PyTorch 2.11.0,
 `nano-parakeet==0.2.1`, `safetensors==0.8.0` and `sentencepiece==0.2.2`.
-The handler and tests also need `speech-to-speech==1.1.0`.
+The handler and tests also need the speech-to-speech wheel that
+[requirements.lock](requirements.lock) names.
 
 ```sh
 win=packaging/qwen/windows

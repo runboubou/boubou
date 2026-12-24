@@ -21,7 +21,7 @@ bash .github/scripts/check_mac_packages.sh check "$work"
 bash .github/scripts/check_mac_packages.sh voices "$work"
 ```
 
-The Mac and Linux runners pin speech-to-speech at upstream `main` commit
+Every runner pins speech-to-speech at upstream `main` commit
 `358dbfe225c5d91e6887987d781054fe9070146d`, which PyPI does not publish. The
 wheel is built from that commit with only the version changed, so the build
 is reproducible, and is hosted beside the Linux runner on Hugging Face:
@@ -35,13 +35,13 @@ python3 -m venv "$work/tools"
 "$work/tools/bin/pip" install -q setuptools==80.9.0 wheel==0.45.1
 (cd "$work/src" && SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
   "$work/tools/bin/pip" wheel . --no-deps --no-build-isolation -w "$work/dist")
-shasum -a 256 "$work"/dist/*.whl # 88be44a9…, as both locks pin
+shasum -a 256 "$work"/dist/*.whl # 88be44a9…, as every lock pins
 hf upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1.0+g358dbfe-py3-none-any.whl
 ```
 
-`requirements-macos.lock` and `requirements-linux.lock` name the wheel by the URL
-of the commit that upload created. Never replace an uploaded wheel. The Windows
-runner keeps speech-to-speech 1.1.0 from PyPI.
+`requirements-macos.lock`, `requirements-linux.lock` and `windows/requirements.lock`
+name the wheel by the URL of the commit that upload created. Never replace an uploaded
+wheel.
 
 The runner archive holds the interpreter, native wheels, Silero, NLTK and
 phonemizer data. It is too large for npm, so the Release workflow publishes it

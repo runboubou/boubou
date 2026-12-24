@@ -426,7 +426,7 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.route = voice.keep_startup_voice(self.route)
         voice.name_refused_language(self.service)
-        # 1.1.0, which the Windows runner pins, does not.
+        # 1.1.0 does not.
         self.reads_interruption = hasattr(self.service, "session_min_interruption_words")
 
     def assert_unsupported(self, event, param, code="unsupported_parameter"):

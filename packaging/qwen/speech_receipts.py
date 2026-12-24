@@ -260,7 +260,7 @@ def check_realtime():
 
 
 def check_history(service, session, state, speech):
-    """The macOS and Linux pin keeps in history what the user heard, and can send the rest again."""
+    """speech-to-speech 358dbfe keeps in history what the user heard, and can send the rest again."""
     import asyncio
 
     from openai.types.realtime import ConversationItemTruncateEvent

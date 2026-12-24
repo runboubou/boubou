@@ -137,7 +137,7 @@ def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, lui
 
             unit = _unit(pipeline, vad_dir, create_model, stop_event, ledger)
             app = realtime.create_app(pool=[unit], stop_event=stop_event)
-            # 1.1.0 enables FastAPI's HTML documentation and schema by default.
+            # speech-to-speech enables FastAPI's HTML documentation and schema by default.
             # Keep only the private runner's API routes, even for an authenticated host.
             app.router.routes[:] = [route for route in app.routes if route.path.startswith("/v1/")]
             if server is None or server.process.poll() is not None:
@@ -146,7 +146,7 @@ def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, lui
             # A backend error may include a path, model input or HTTP details.
             raise RuntimeError("Could not start the Windows T1 voice pipeline") from None
         finally:
-            # 1.1.0 records each finished handler even when a later setup fails.
+            # speech-to-speech records each finished handler even when a later setup fails.
             # The Responses context owns its handler and closes before the server.
             for handler in ledger:
                 if handler is not model:

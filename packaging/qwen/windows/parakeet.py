@@ -82,7 +82,7 @@ def load_model(directory):
 
 
 def install(directory):
-    """Bind the Windows runner's speech-to-speech 1.1.0 handler before pipeline setup."""
+    """Bind the Windows runner's pinned speech-to-speech handler before pipeline setup."""
     import nano_parakeet
 
     directory = Path(directory).absolute()

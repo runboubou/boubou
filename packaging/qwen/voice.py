@@ -385,7 +385,7 @@ def keep_heard_wide_text():
 
     After an interruption upstream keeps only the words heard, counted between spaces, so a sentence
     without spaces was dropped whole and the model forgot what it had just begun to say. Upstream
-    1.1.0, which the Windows runner pins, keeps every reply whole and has nothing to change.
+    1.1.0 keeps every reply whole and has nothing to change.
     """
     from speech_to_speech.api.openai_realtime.handlers import response
 
@@ -583,7 +583,7 @@ def _voice_at_24k(voice):
     elif name == "chatTTS_handler":
         size = "chunk_size"
         _replace(module, "librosa", SimpleNamespace(resample=unchanged))
-        if hasattr(module, "PCMBlockBuffer"):  # The macOS and Linux pin.
+        if hasattr(module, "PCMBlockBuffer"):  # speech-to-speech 358dbfe.
             _replace(module, "soxr", SimpleNamespace(
                 ResampleStream=lambda *args, **options: SimpleNamespace(resample_chunk=unchanged)))
         else:
@@ -2294,8 +2294,8 @@ def fit_context(dispatch):
                 else:
                     for item in getattr(response, "input", None) or []:
                         add_supported_item(chat, item.model_copy(deep=True))
-                    # The runner refuses a reply that waits for tool results. The macOS and Linux pin answers a
-                    # new message first.
+                    # The runner refuses a reply that waits for tool results.
+                    # speech-to-speech 358dbfe answers a new message first.
                     if getattr(chat, "has_incomplete_tool_batch", chat.has_pending_tool_calls)():
                         return None
             instructions = (response.instructions if response is not None and response.instructions is not None
@@ -2404,7 +2404,7 @@ def fit_context(dispatch):
                     or getattr(cfg, "_boubou_handled", {}) != handled or cfg.session != settings
                     or current.init_chat_message != baseline.init_chat_message or current.buffer != baseline.buffer
                     or current._pending_tool_calls != baseline._pending_tool_calls
-                    # The macOS and Linux pin keeps no such list. The history above holds its calls.
+                    # speech-to-speech 358dbfe keeps no such list. The history above holds its calls.
                     or getattr(current, "_ordered_pending_calls", None) != getattr(
                         baseline, "_ordered_pending_calls", None)
                     or service.response_input_turn(session_id) != turn
@@ -2516,8 +2516,8 @@ def fit_context(dispatch):
                     and state.tool_followup_prefetch_request is None
                     and "decision_model" not in settings and "decision_model_confirmed" not in settings
                     and "decision_model_confirmed" not in raw):
-                # The macOS runner keeps an interrupted reply in case it heard no words. A new request ends it. Do that
-                # first, because it holds the model and ending it later would cancel this preparation.
+                # speech-to-speech 358dbfe keeps an interrupted reply in case it heard no words. A new request ends it.
+                # Do that first, because it holds the model and ending it later would cancel this preparation.
                 from speech_to_speech.api.openai_realtime import websocket_router
                 if drop := getattr(websocket_router, "_drop_suspended_reply", None):
                     drop(unit, session_id, "response.create")
@@ -2791,9 +2791,9 @@ def print_literally():
 def trust_heard_position(dispatch):
     """Drop the runner's own estimate of what still plays once the client tells where playback stopped.
 
-    At the next speech or cancel, the macOS and Linux pin would take that estimate off the client's position too.
+    At the next speech or cancel, speech-to-speech 358dbfe would take that estimate off the client's position too.
     It still needs the estimate if it did not apply that position, or if newer audio plays.
-    Upstream 1.1.0, which the Windows runner pins, keeps every reply whole."""
+    Upstream 1.1.0 keeps every reply whole."""
     from speech_to_speech.api.openai_realtime.handlers.response import ResponseHandler
 
     if not hasattr(ResponseHandler, "truncate_unplayed_audio"):
@@ -3333,10 +3333,9 @@ def end_input_on_request():
     def finish(vad, config):
         iterator, turns = vad.iterator, vad.speculative_turns
         if iterator.triggered:
-            # A chunk that counts as silence, with none left to wait for, ends the speech on each
-            # upstream version's own path; the Windows runner pins an older one. The input is over,
-            # so Smart Turn neither delays nor holds it. Apply the session's own settings first,
-            # so they cannot replace these.
+            # A chunk that counts as silence, with none left to wait for, ends the speech on
+            # upstream's own path. The input is over, so Smart Turn neither delays nor holds it.
+            # Apply the session's own settings first, so they cannot replace these.
             vad._apply_runtime_turn_detection(config)
             kept = iterator.threshold, iterator.min_silence_samples, vad.smart_turn_analyzer
             iterator.threshold, iterator.min_silence_samples, vad.smart_turn_analyzer = 2, 0, None
