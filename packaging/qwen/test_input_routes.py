@@ -3680,9 +3680,9 @@ async def check_heard_position():
         runner.transport.send_events = record
         return runner, state
 
-    async def speak(runner, state, key, *, done, text=words, out_of_band=False):
-        """Send two seconds of speech for ten words. Return the item."""
-        speech = np.full(2 * 24000, 1000, "<i2").tobytes()
+    async def speak(runner, state, key, *, done, text=words, seconds=2, out_of_band=False):
+        """Send the speech for some words. Return the item."""
+        speech = np.full(seconds * 24000, 1000, "<i2").tobytes()
         runner.service.dispatch_pipeline_event(runner.session, AssistantOutputEvent(text=text, response_key=key))
         await runner.transport.send_audio_chunk(runner.service, runner.session, speech, key)
         item = state.pending_assistant_item_id
@@ -3739,6 +3739,17 @@ async def check_heard_position():
             # A position past the audio means that all of it was heard.
             await stop(runner, item, 9000)
             assert history(runner) == [words, words], (done, first, history(runner))
+
+    # The first speech of a conversation, stopped after "three" and after "four" as measured on a Mac. The voice pauses
+    # at each comma, and it was still speaking the rest. The history is at most one number off.
+    count = "One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve."
+    for ms, kept in ((2040, "One, two, three,"), (3400, "One, two, three, four, five,")):
+        runner, state = connect()
+        item = await speak(runner, state, "count", done=False, text=count, seconds=4)
+        now += ms / 1000
+        await runner.dispatch({"type": "response.cancel"})
+        await stop(runner, item, ms)
+        assert history(runner) == [kept], (ms, history(runner))
 
     # Two replies wait in the player.
     runner, state = connect()
@@ -3797,6 +3808,7 @@ if __name__ == "__main__":
     voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
     voice["_send_at_24k"]()
+    voice["keep_heard_wide_text"]()
     subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"), sys.argv[1]], check=True)
     check_marked_items(voice)
     check_pocket_text(voice)

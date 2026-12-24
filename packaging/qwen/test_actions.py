@@ -1396,10 +1396,13 @@ class SpokenDigits(unittest.TestCase):
 
         for text, cuts in (
                 ("Call 555-0142 now, and then ask for Ann.", (
-                    ("Call five five", "Call"), ("Call five five five, zero one four two now,", "Call 555-0142 now,"))),
+                    ("Call five five", "Call"), ("Call five five five, zero one four tw", "Call"),
+                    ("Call five five five, zero one four two now,", "Call 555-0142 now,"))),
                 ("Call +1 212 555 0142 now.", (
                     ("Call plus one, two one", "Call +1"), ("Call plus one, two one two, five five", "Call +1 212"),
-                    ("Call plus one, two one two, five five five, zero one four", "Call +1 212 555"))),
+                    ("Call plus one, two one two, five five five, zero one four", "Call +1 212 555"),
+                    ("Call plus one, two one two, five five five, zero one four tw", "Call +1 212 555"))),
+                ("Call +1 212  555 0142 now.", (("Call plus one, two one two, five five", "Call +1 212"),)),
                 ("Call (020) 7946 0958 now.", (
                     ("Call zero two", "Call"), ("Call zero two zero, seven nine", "Call (020)"),
                     ("Call zero two zero, seven nine four six, zero", "Call (020) 7946")))):
@@ -1407,14 +1410,64 @@ class SpokenDigits(unittest.TestCase):
                 service = RealtimeService()
                 session = service.register()
                 service.response._record_audio_text(session, "item", text)
-                # The voice takes about as long for each character of what it says.
+                # The voice takes about as long for each character of what it says, and for two at a comma.
+                def length(said):
+                    return (len(said) + 2 * said.count(", ")) * 1000
+
                 spoken = voice.spell_digits(text)
                 segments = service._state(session).assistant_audio_segments["item"]
-                segments[0][1:] = [len(spoken) * 1000] * 2
+                segments[0][1:] = [length(spoken)] * 2
                 for said, heard in (*cuts, (spoken, text)):
-                    self.assertEqual(response._heard_transcript(segments, len(said) * 1000 + 500), heard)
+                    self.assertEqual(response._heard_transcript(segments, length(said) + 500), heard)
                 _, unheard = response._split_transcript(segments, 0)
                 self.assertEqual([part for part, *_ in unheard], [text])
+
+
+class HeardPauses(unittest.TestCase):
+    def test_a_pause_counts_only_where_a_voice_pauses(self):
+        # An underscore stands for one letter's time.
+        for text in (
+                "One, __two; __three: __four! __Five? __Six.",
+                "Okay. __Here it is.", 'Wait... __what?! __"Yes," __she (Ann) said.',
+                "It is **big**, __not small.",
+                "Go \u2014 __or stay\u2014__or wait - __now.", "Wait\u2026 __what?", "Apples\n__- Pears",
+                "Pay 1,000 at 09:30 for twenty-one or 10\u201315.", "Ask Dr. Lee of the U.S. Army, __e.g. today.",
+                "No. __I told Mrs. Smith so. __Prof. Lee has 12. __Go. __Now.",
+                "\u4ed6\u8bf4\uff1a_\u201c\u4f60\u597d\u201d\uff0c_\u6211\u6765\u4e86\u3002_\u597d\uff01",
+                "\u300c\u732b\u3002\u300d_\u79c1\u3001_\u732b\u3002", "\u6bd4\u5206 3\uff1a2\uff0c_\u5171 1\uff0c000\u3002"):
+            with self.subTest(text=text):
+                counted = voice.with_pauses(text.replace("_", ""))
+                self.assertEqual(counted.replace("\0", "_"), text)
+                self.assertEqual(voice.with_pauses(counted), counted)
+
+    def test_words_after_a_pause_are_kept_only_when_heard(self):
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+
+        # An underscore is a pause in the speech, as long as two letters, or as one Chinese character.
+        for texts, spoken, letters in (
+                (["One, two, three, four."], "One,_ two,_ three,_ four.", 2),
+                # Upstream joins texts that come before their speech.
+                (["Yes, I can.", "Well, go on."], "Yes,_ I can._ Well,_ go on.", 2),
+                # The long end without a pause shows whether a pause before it counts as much as a character.
+                (["\u4e00\uff0c\u4e8c\uff0c\u4e09\uff0c\u56db\uff0c\u4e94\uff0c\u516d\uff0c" + "\u732b" * 20],
+                 "\u4e00\uff0c_\u4e8c\uff0c_\u4e09\uff0c_\u56db\uff0c_\u4e94\uff0c_\u516d\uff0c_" + "\u732b" * 20, 1)):
+            written = " ".join(texts)
+            with self.subTest(text=written), heard_wide_text(response):
+                service = RealtimeService()
+                session = service.register()
+                for text in texts:
+                    service.response._record_audio_text(session, "item", text)
+                segment, = service._state(session).assistant_audio_segments["item"]
+                segment[1:] = [len(spoken.replace("_", "_" * letters)) * 1000] * 2
+                for said in (spoken[:at] for at in range(len(spoken)) if spoken[at] == "_"):
+                    position = len(said.replace("_", "_" * letters)) * 1000
+                    start = said.replace("_", "")
+                    # The same words at the start and near the end of the pause.
+                    for late in (500, letters * 1000 - 500):
+                        heard, unheard = response._split_transcript([segment], position + late)
+                        self.assertEqual((heard, "".join(text for text, *_ in unheard)),
+                                         (start, written[len(start):].lstrip()))
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")

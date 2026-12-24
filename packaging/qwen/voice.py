@@ -376,8 +376,32 @@ def preserve_qwen_user_turns():
 
 # Chinese and Japanese characters, kana and their punctuation, written without spaces between words.
 WIDE = "\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
-BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}])(?=[{WIDE}])")
+BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}])(\0*)(?=[{WIDE}])")
 SPACE_BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}]) (?=[{WIDE}])")
+# Where a voice pauses inside a text. "1,000", "09:30", "twenty-one", "Dr. Lee" and "U.S. Army" have no pause.
+CLOSERS = r"""["'”’)\]」』）》*_]*+"""
+PAUSE = re.compile(rf"""
+    (?: (?: [,;:!?] | (?<!\b[^\W\d])(?<!\b(?:Dr|Mr|Ms|St|vs))(?<!\bMrs)(?<!\bProf)\.
+          | (?<=\w\ )[-–] ) {CLOSERS} \s++
+      | (?: [—…、。；！？] | [，：](?!\d) ) {CLOSERS} \s*+
+      | \n\s*+ )
+    (?= [^\s\0—…、。，；！？] )
+""", re.VERBOSE)
+PAUSE_LENGTH = 2
+
+
+def with_pauses(text):
+    """Put a \\0 before the word after a pause for each letter that the voice could say in that time.
+
+    Two letters fit best for counts from one to thirty, on a Mac with Qwen3-TTS and on Linux with four voices.
+    More are better for a finished reply and worse while the voice still speaks. The other marks get the same as
+    a guess. A Chinese or Japanese character takes about as long as four letters, so one is the guess there.
+    """
+    def pause(match):
+        wide = max(match[0][0], text[match.end()]) >= "\u2e80"
+        return match[0] + "\0" * (1 if wide else PAUSE_LENGTH)
+
+    return PAUSE.sub(pause, text)
 
 
 def keep_heard_wide_text():
@@ -391,20 +415,25 @@ def keep_heard_wide_text():
     split = response._split_transcript
 
     # Upstream shares the time of a sentence between its characters and keeps whole words. Give each part of a number
-    # the length of what is said for it, with the comma.
+    # the length of what is said for it, with the commas and their pauses.
     record = response.ResponseHandler._record_audio_text
 
     def padded(number):
-        return re.sub(r"\S+", lambda part: part[0].ljust(len(digit_words(part[0]) + ","), "\0"), number)
+        parts = re.sub(r"\S+", lambda part: part[0].ljust(len(with_pauses(digit_words(part[0]) + ",")), "\0"), number)
+        return re.sub(" +", lambda gap: gap[0] + "\0" * PAUSE_LENGTH, parts)
 
     def record_with_time(handler, conn_id, item_id, text):
         record(handler, conn_id, item_id, spell_digits(text, padded))
+        # Upstream may have joined the text to the one before it. A pause at the very end stays uncounted.
+        segment = handler._audio_segments(conn_id, item_id)[-1]
+        segment[0] = with_pauses(segment[0])
 
     def written(text):
-        return SPACE_BETWEEN_WIDE.sub("", text).replace("\0", "")
+        return SPACE_BETWEEN_WIDE.sub("", text.replace("\0", ""))
 
     def by_character(segments, played_samples):
-        spaced = [[BETWEEN_WIDE.sub(" ", text), *rest] for text, *rest in segments]
+        # A character counts twice with its space, and so does a pause between two.
+        spaced = [[BETWEEN_WIDE.sub(r" \1\1", text), *rest] for text, *rest in segments]
         heard, unheard = split(spaced, played_samples)
         return written(heard), [(written(text), start, end) for text, start, end in unheard]
 
