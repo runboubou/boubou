@@ -548,7 +548,7 @@ class SpeechFields(unittest.TestCase):
 
 class KokoroText(unittest.TestCase):
     """The pinned Kokoro handler in the full service, up to the call into the model. The runner has no
-    Chinese or Japanese voice, and an English one says "Chinese letter" for each character."""
+    voice for Chinese, Japanese or Hindi, and an English one says "Chinese letter" for each character."""
 
     def setUp(self):
         from queue import Queue
@@ -613,9 +613,23 @@ class KokoroText(unittest.TestCase):
                 self.assertEqual(self.say("Hello again.", None, "next")[1], ["Hello again."])
         self.assertEqual(len(logs.output), 4)
         self.assertFalse(re.search(r"[\u3000-\u9fff]|Sure", str(logs.output)))
-        # Other scripts are not reduced to such a phrase.
-        for text in ("¿Qué tal? 12 €, αβγ.", "안녕하세요.", "Привет."):
-            self.assertEqual(self.say(text)[1], [text])
+
+    def test_a_conversation_leaves_out_every_script_that_the_voice_cannot_read(self):
+        for number, text in enumerate((
+                "안녕하세요.", "안녕하세요.", "Привет, мир!", "за\u0301мок и\u0306.", "مَرْحَبًا؟", "สวัสดีครับ ที่นี่", "नमस्ते, क्या हाल है?",
+                "Η Αθήνα είναι η πόλη.", "שָׁלוֹם", "Բարև", "გამარჯობა", "வணக்கம்", "か\u3099")):
+            with self.subTest(text=text), self.assertLogs(cuda.voice.__name__, "WARNING") as logs:
+                self.assertEqual(self.say(text, "ko", f"reply-{number}"), ([], []))
+                (spoken,) = self.say(f"Sure, 3 €. {text}", None, f"reply-{number}")[1]
+                self.assertRegex(spoken, r"^Sure, 3 €\. [\s.,!?؟]*$")
+                self.assertEqual(self.say("Hello again.", None, f"next-{number}")[1], ["Hello again."])
+            self.assertEqual(len(logs.output), 1)
+            self.assertNotRegex(str(logs.output), "Sure|[^\0-\x7f]")
+        # A single Greek letter is a symbol, which the voice names.
+        with self.assertNoLogs(cuda.voice.__name__, "WARNING"):
+            for text in ("¿Qué tal? 12 €, cafe\u0301, Łódź, 5 µm, 1ª, ½, x², Ⅳ, Ｂ２, ①.", "Good 👍🏽 ❤️ 👩‍💻 1️⃣!", "٣ or ३ ฿?",
+                         "The value of π is 3.14.", "Δx is 2 Ω and α is 5°.", "Turn 5 μΩ by Δθ, not π.", "12."):
+                self.assertEqual(self.say(text)[1], [text])
 
     def test_an_exact_line_fails(self):
         from speech_to_speech.api.openai_realtime.service import RealtimeService
@@ -624,7 +638,7 @@ class KokoroText(unittest.TestCase):
 
         service = RealtimeService(text_prompt_queue=self.unit.text_prompt_queue)
         config = service._state(service.register()).runtime_config
-        for number, line in enumerate(("你好，请开门。", "Open the door, 小明, and come in.")):
+        for number, line in enumerate(("你好，请开门。", "Open the door, 小明, and come in.", "Привет.", "Say नमस्ते to her.")):
             self.line.put(line)
             self.unit.text_prompt_queue.put(
                 GenerateResponseRequest(runtime_config=config, response=None, response_key=f"line-{number}"))
@@ -647,13 +661,13 @@ class KokoroText(unittest.TestCase):
             self.spoken.clear()
             return self.client.post("/v1/audio/speech", json={"input": text, "response_format": "pcm"})
 
-        for text in ("你好，请开门。", "こんにちは！"):
+        for text in ("你好，请开门。", "こんにちは！", "안녕하세요.", "Привет!", "नमस्ते।", "สวัสดี"):
             reply = post(text)
             self.assertEqual((reply.status_code, reply.json()["error"]["code"], reply.json()["error"]["param"]),
                              (400, "invalid_input", "input"))
             self.assertFalse(self.spoken)
             # Nothing says what a reading leaves out, so one with a few such words is read as it is.
-            for text in ("Say 你好 to greet a friend.", "Hello again."):
+            for text in ("Say 你好 to greet a friend.", "Say Привет to greet a friend.", "π", "Hello again."):
                 self.assertEqual(post(text).status_code, 200)
                 self.assertEqual(self.spoken, [("af_heart", text)])
 
@@ -2900,15 +2914,18 @@ class Context(Fixture):
                     texts = [item["content"][0]["text"] for item in generation["input"] if item.get("role") == "user"]
                     self.assertEqual(texts.count(""), 0 if any(texts) else 1)
 
-    def keep_prompt_rules(self):
+    def keep_prompt_rules(self, rule="Always reply in English.", *, kokoro=False):
         """Install the prompt rules as the runner does, until the test ends."""
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm, text_prompt, voice_prompt
+        from speech_to_speech.LLM.chat import Chat
 
+        for name in ("to_responses_api_chat", "to_transformers_chat"):
+            self.enterContext(patch.object(Chat, name, getattr(Chat, name)))
         builders = [(module, name, getattr(module, name)) for module, name in (
             (text_prompt, "build_text_system_prompt"), (voice_prompt, "build_voice_system_prompt"))]
         for module, name, build in builders:
             self.enterContext(patch.object(module, name, build))
-        cuda.voice.set_reply_language("Always reply in English.")
+        cuda.voice.set_reply_language(rule, kokoro=kokoro)
         for module, name, _ in builders:
             self.enterContext(patch.object(llm, name, getattr(module, name)))
 
@@ -2965,6 +2982,104 @@ class Context(Fixture):
             self.session = self.unit.session.session_id = self.service.register()
             self.state = self.service._state(self.session)
             self.assertEqual(system(ask), before[-1])
+
+    def test_a_message_that_no_kokoro_voice_can_read_asks_for_english_in_its_own_turn(self):
+        rule, korean = cuda.voice.KOKORO_RULE, "한국의 수도에 대해 두 문장으로 알려 주세요."
+        text = {"output_modalities": ["text"]}
+        self.keep_prompt_rules(rule, kokoro=True)
+        from speech_to_speech.LLM import chat
+        for name in ("_append_user_message", "_append_user_input"):
+            self.enterContext(patch.object(chat, name, getattr(chat, name)))
+        cuda.voice.preserve_qwen_user_turns()
+
+        def users():
+            """Every user message of the last request, which was also the one counted."""
+            return [part["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"
+                    for part in item["content"]]
+
+        def ask(*messages, **response):
+            for message in messages:
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(message))
+            self.accept("response.create", "response.created", response=response)
+            self.assertIn(rule, system := self.prompted())
+            systems.add(system)
+            return users()
+
+        for link in (False, True):
+            systems = set()
+            self.connect("remembered", link=link, instructions="You are Mara.")
+            self.assertEqual(ask("Hola, ¿qué tal?"), ["Hola, ¿qué tal?"])
+            self.assertEqual(ask(korean), ["Hola, ¿qué tal?", f"{korean}\n\nReply in English."])
+            # The next turn starts from the plain history, and the system message never changes.
+            self.assertEqual(ask("And its river?"), ["Hola, ¿qué tal?", korean, "And its river?"])
+            self.assertEqual(len(systems), 1)
+            self.assertNotIn("Reply in English.", self.state.runtime_config.chat.to_responses_api_chat().__repr__())
+            # What the app adds is not the user's message, in either order.
+            context, event = f"{self.STATE} {korean}", f"{self.EVENT} The door opened."
+            self.assertEqual(ask(korean, event, context)[-3:], [f"{korean}\n\nReply in English.", event, context])
+            self.assertEqual(ask("Open it.", context)[-2:], ["Open it.", context])
+            # A written reply follows the same rule, and so does an isolated one about its own input.
+            self.assertEqual(ask(korean, **text)[-1], f"{korean}\n\nReply in English.")
+            isolated = {"conversation": "none", **text}
+            self.assertEqual(ask(**isolated, input=[self.user("Notes")]), ["Notes"])
+            self.assertEqual(ask(**isolated, input=[self.user("Привет!")]), ["Привет!\n\nReply in English."])
+            # Exact instructions leave out both rules.
+            receipt, = self.send("session.update", session={"type": "realtime", "exact_instructions": True})
+            self.assertIs(receipt.exact_instructions_confirmed, True)
+            self.accept("response.create", "response.created", response={**isolated, "input": [self.user(korean)]})
+            self.assertEqual(self.prompted(), "You are Mara.")
+            self.assertEqual(users(), [korean])
+        self.connect("remembered", instructions="You are Mara.")
+        for spoken, other in (
+                (korean, True), ("Τι είναι αυτό;", True), ("สวัสดีครับ", True), ("كيف حالك؟", True), ("VS Code 설치 방법을 알려줘", True),
+                ("Kubernetes 설치해줘", True), ("iPhone 15 Pro Max 가격 알려줘", True), ("Visual Studio Code 설치해줘", True),
+                ("https://example.com/watch?v=a-b 이 영상 요약해줘", True), ("Что такое machine learning?", True),
+                ("ما هو Kubernetes؟", True), ("Machine learning คืออะไร", True), ("大谷翔平 선수 소개해줘", True),
+                ("Hola, me llamo Александр Петров.", False), ("请问안녕하세요是什么意思？", False),
+                ("What does 안녕하세요 mean?", False), ("What is π?", False), ("π?", False), ("12 + 30 = ?", False),
+                ("Was kann ich in Berlin sehen?", False), ("你好，请介绍一下北京。", False), ("東京はどこですか。", False),
+                ("नमस्ते, आप कैसे हैं?", False), ("Cafe\u0301, naïve, Łódź?", False)):
+            with self.subTest(spoken=spoken):
+                self.automatic(spoken)  # Recognized speech.
+                self.prompted()
+                self.assertEqual(users()[-1], f"{spoken}\n\nReply in English." if other else spoken)
+
+    def test_a_reply_to_a_tool_result_repeats_the_kokoro_rule_beside_the_users_message(self):
+        self.keep_prompt_rules(cuda.voice.KOKORO_RULE, kokoro=True)
+        self.connect("action", instructions="You are Mara.")
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [self.NOTE]})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("따라와 주세요."))
+        self.accept("response.create", "response.created", response={"tool_choice": "required"})
+        call, = (event for event in self.events() if event.type == "response.function_call_arguments.done")
+        self.assertIn("따라와 주세요.\\n\\nReply in English.", json.dumps(self.replies()[-1], ensure_ascii=False))
+        self.accept("conversation.item.create", "conversation.item.created", item={
+            "type": "function_call_output", "call_id": call.call_id, "output": "완료"})
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        self.prompted()
+        sent = [item["content"][0]["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"]
+        self.assertEqual(sent[0], "따라와 주세요.\n\nReply in English.")
+        self.assertEqual(sum("Reply in English." in text for text in sent), 1)
+
+    def test_only_a_rule_that_asks_kokoro_for_english_is_repeated(self):
+        """The default profile, the only one here, always asks for English."""
+        english = "Always reply in English."
+        for rule, kokoro, repeated in (
+                (english, False, False), ("Reply in the language of the user's latest message.", False, False),
+                ("Always reply in Korean.", True, False), (english, True, True)):
+            with self.subTest(rule=rule, kokoro=kokoro):
+                self.keep_prompt_rules(rule, kokoro=kokoro)
+                self.connect(instructions="You are Mara.")
+                self.automatic("안녕하세요.")
+                self.prompted()
+                self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"],
+                                 "안녕하세요.\n\nReply in English." if repeated else "안녕하세요.")
+        # The app's own exact instructions are not the runner's rule.
+        self.connect(instructions=english)
+        self.send("session.update", session={"type": "realtime", "exact_instructions": True})
+        self.accept("response.create", "response.created", response={
+            "conversation": "none", "output_modalities": ["text"], "input": [self.user("안녕하세요.")]})
+        self.assertEqual(self.prompted(), english)
+        self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"], "안녕하세요.")
 
     def test_link_keeps_the_settings_of_one_app_from_the_next(self):
         self.keep_prompt_rules()
