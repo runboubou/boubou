@@ -3847,7 +3847,10 @@ def speech_finder():
         import torch
 
         if model is None:
+            # Importing Silero limits Torch to one thread, which would slow down recognition from then on.
+            threads = torch.get_num_threads()
             model, (timestamps, *_) = torch.hub.load(str(RUNNER / "silero"), "silero_vad", source="local")
+            torch.set_num_threads(threads)
         return [(found["start"], found["end"])
                 for found in timestamps(torch.from_numpy(samples.astype("float32")), model, speech_pad_ms=0)]
 
@@ -3860,7 +3863,7 @@ def add_skipped_speech(samples, text, words, find_speech, read):
     Parakeet can skip whole sentences. Only speech between two sentences counts. Within one, Parakeet
     leaves out "um", and reading that again would break the sentence.
     """
-    # Without the exact place of every word, nothing can be added.
+    # Without the exact place of every word, nothing can be added. An unknown token has this effect too.
     if " ".join(word for word, _, _ in words) != text:
         return text
     # 0.7 seconds is longer than most hesitations and shorter than most sentences.

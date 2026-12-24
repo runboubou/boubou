@@ -717,13 +717,22 @@ class FullServiceTranscription(unittest.TestCase):
 
         model = object()
         timestamps = Mock(return_value=[{"start": 512, "end": 1024}])
+        threads = [2]
+
+        def load(*args, **options):
+            # Silero does this when it is imported.
+            threads[0] = 1
+            return model, (timestamps, None)
+
         torch = types.SimpleNamespace(from_numpy=lambda samples: samples, Tensor=type("Tensor", (), {}),
-                                      hub=Mock(load=Mock(return_value=(model, (timestamps, None)))))
+                                      hub=Mock(load=Mock(side_effect=load)), get_num_threads=lambda: threads[0],
+                                      set_num_threads=lambda count: threads.__setitem__(0, count))
         with patch.dict(sys.modules, {"torch": torch}):
             find = voice.speech_finder()
             torch.hub.load.assert_not_called()
             for _ in range(2):
                 self.assertEqual(find(np.zeros(1600, np.float32)), [(512, 1024)])
+                self.assertEqual(threads, [2])
             torch.hub.load.assert_called_once_with(str(voice.RUNNER / "silero"), "silero_vad", source="local")
             self.assertIs(timestamps.call_args.args[1], model)
 
