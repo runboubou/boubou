@@ -4496,7 +4496,10 @@ def read_aloud(*, whisper_model=None):
 
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
                         wait_for_idle=lambda: wait_for_idle(unit), readable=readable)
-        register_idle(app, lambda: wait_for_idle(unit, speaking=lambda: mouth.unfinished is not None))
+        # On a stop, the workers end before they release the last conversation or reading, but the server
+        # waits for this answer. Boubou would kill the runner first.
+        register_idle(app, lambda: wait_for_idle(unit, options["stop_event"],
+                                                 speaking=lambda: mouth.unfinished is not None))
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 

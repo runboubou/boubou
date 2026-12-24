@@ -632,6 +632,42 @@ class KokoroText(unittest.TestCase):
             cuda.voice.read_aloud()
             self.client = TestClient(server.create_app(pool=[self.unit], stop_event=stop))
 
+    def test_a_stop_right_after_a_conversation_ends_the_question_whether_it_is_over(self):
+        """The gateway asks as soon as the client leaves. The server cannot end before that answer."""
+        from concurrent.futures import ThreadPoolExecutor
+        from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+
+        ending, release = threading.Event(), threading.Event()
+
+        def end_session():
+            ending.set()
+            release.wait(5)
+
+        # Kokoro takes about half a second to end a session. The other workers are not needed here.
+        self.voice.on_session_end = end_session
+        signal = OutputSignal()
+        self.unit.output_queue = self.voice.queue_out = NotifyingQueue(signal=signal)
+        self.unit.__dict__.update(
+            index=0, input_queue=self.voice.queue_in, text_output_queue=NotifyingQueue(signal=signal),
+            output_signal=signal, response_playing=threading.Event(), should_listen=threading.Event(),
+            service=RealtimeService(text_prompt_queue=self.unit.text_prompt_queue))
+        worker = threading.Thread(target=self.voice.run)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(self.voice.stop_event.set)
+        self.addCleanup(release.set)
+        with self.client, ThreadPoolExecutor(1) as gateway:
+            with self.client.websocket_connect("/v1/realtime") as conversation:
+                self.assertEqual(conversation.receive_json()["type"], "session.created")
+            self.assertTrue(ending.wait(5))
+            answer = gateway.submit(self.client.get, "/private/idle")
+            time.sleep(0.2)
+            self.assertFalse(answer.done())
+            self.voice.stop_event.set()
+            release.set()
+            self.assertEqual(answer.result(timeout=2).status_code, 503)
+
     def say(self, text, language=None, key="reply", **fields):
         from speech_to_speech.pipeline.messages import TTSInput
 
