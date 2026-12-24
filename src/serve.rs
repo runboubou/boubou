@@ -52,7 +52,7 @@ mod names;
 mod share;
 mod upload;
 
-pub(crate) use share::Share;
+pub(crate) use share::{Share, Temporary};
 
 const PAGE: &str = include_str!("serve.html");
 /// The layers of the character the page animates, drawn for Boubou, packed into one picture.

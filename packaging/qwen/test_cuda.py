@@ -952,7 +952,12 @@ class SharedVoice(unittest.TestCase):
 
     def load(self, path):
         self.assertEqual(path, "base weights")
+        self.encoder = SimpleNamespace(encoder_cache=["empty"],
+                                       encoder_transformer=SimpleNamespace(make_cache=lambda: ["empty"]))
+        self.decoder = SimpleNamespace(state=None)
+        self.decoder.reset_streaming_state = lambda: setattr(self.decoder, "state", None)
         self.base = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"), _icl_cache={},
+                                    speech_tokenizer=SimpleNamespace(encoder_model=self.encoder, decoder=self.decoder),
                                     generate=self.clone, sample_rate=24000)
         return self.base
 
@@ -963,6 +968,7 @@ class SharedVoice(unittest.TestCase):
 
     def clone(self, text, ref_audio, ref_text, lang_code, **options):
         self.base._icl_cache[ref_audio] = ref_text
+        self.encoder.encoder_cache, self.decoder.state = ["recording"], "speech"
         self.assertEqual(Path(ref_audio).stat().st_mode & 0o777, 0o600)
         return self.speak(text, "clone", Path(ref_audio).read_bytes(), ref_text, lang_code)
 
@@ -1044,7 +1050,9 @@ class SharedVoice(unittest.TestCase):
         self.assertEqual((self.voice.speaker, self.voice.language), ("Aiden", "english"))
         self.assertEqual((self.voice.ref_audio, self.voice.ref_text, self.voice._mlx_ref_audio_cache),
                          (None, None, {}))
-        self.assertEqual(getattr(getattr(self, "base", None), "_icl_cache", {}), {})
+        if hasattr(self, "base"):
+            self.assertEqual((self.base._icl_cache, self.encoder.encoder_cache, self.decoder.state),
+                             ({}, ["empty"], None))
 
     def test_it_reads_in_its_language_and_leaves_nothing_behind(self):
         self.start()

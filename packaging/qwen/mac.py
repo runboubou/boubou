@@ -249,8 +249,13 @@ def configure_server(*, whisper_model=None):
             reader._mlx_ref_audio_cache.pop(str(shared.copy), None)
             try:
                 if not isinstance(weights.get("base", ""), str):
-                    # MLX Audio keeps the codes of each recording and its words.
+                    # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
+                    # heard until the next recording, and its decoder what an unfinished reading said.
                     weights["base"]._icl_cache.clear()
+                    tokenizer = weights["base"].speech_tokenizer
+                    encoder = tokenizer.encoder_model
+                    encoder.encoder_cache = encoder.encoder_transformer.make_cache()
+                    tokenizer.decoder.reset_streaming_state()
                 import mlx.core as mx
 
                 mx.clear_cache()

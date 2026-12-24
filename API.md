@@ -132,8 +132,8 @@ Use the clone's lowercase name and any `qwen3-tts` model. The first start with a
 - Requests with the key find one more entry at the end of `GET /audio/voices`: a random ID such as `shared-7f3a91c2`, the name `Shared voice` and the voice's language. The ID changes at every start, so do not save it. The list never shows the voice's own name.
 - Anyone with the key can have the voice read any text with `POST /audio/speech`, until `boubou serve` stops. Realtime, the phone page and other requests cannot use it.
 - Without the key, also for local apps and approved robots, the ID behaves exactly like an unknown one.
-- The recording, its words and its name stay on the Mac. During a reading, the voice runner keeps a copy that only the owner's account can open. It deletes this copy afterwards.
-- If either file of the voice changes, sharing ends. A reading that has not started then returns `409 voice_unavailable`. A streamed reading stops before its next sentence and ends without its last chunk. To share the voice again, restart `boubou serve`.
+- The recording, its words and its name stay on the Mac. During a reading, the voice runner keeps a copy that only the owner's account can open. It deletes this copy afterwards. If the runner crashes, Boubou deletes the copy. Only if Boubou itself is killed or the Mac loses power during a reading can the copy stay in the temporary folder.
+- If either file of the voice changes, sharing ends. A change of its permissions or Finder tags counts too. A reading that has not started then returns `409 voice_unavailable`. A streamed reading stops before its next sentence and ends without its last chunk. The voice list keeps showing the ID until `boubou serve` stops. To share the voice again, restart `boubou serve`.
 
 #### Inspect a local voice
 
@@ -606,7 +606,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 401 `invalid_api_key` | Use the key from `serve`. It prints the key or, as a service, the path of its key file. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. On other models, `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
-| 409 `voice_unavailable` | The files of the [shared voice](#share-a-local-voice) changed, so it is no longer available. Choose another ID from [the current voice list](#voice-access), or ask the owner to restart `boubou serve`. |
+| 409 `voice_unavailable` | The files of the [shared voice](#share-a-local-voice) changed, so it is no longer available. The voice list still shows its ID. Choose another one from [the list](#voice-access), or ask the owner to restart `boubou serve`. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
 | 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
 | 413 `file_too_large` | Send a recording file of at most 25 MiB. |

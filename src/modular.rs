@@ -2108,6 +2108,12 @@ pub(crate) fn run_with(
         None
     };
     let public_id = if pipeline.is_empty() { id } else { "custom" };
+    // Declared before the server, so it is deleted only after the last runner has stopped.
+    let temporary = voices
+        .share
+        .as_ref()
+        .map(|_| crate::serve::Temporary::new());
+    let temporary = temporary.transpose()?;
     // Prepared once. A replacement starts from the same files.
     let command = || {
         let mut command = chat::Server::command(installed.join("bin/python3"));
@@ -2125,6 +2131,9 @@ pub(crate) fn run_with(
             .env_remove("BOUBOU_DECISION_MODEL");
         if let Some(dir) = &decision {
             command.env("BOUBOU_DECISION_MODEL", dir);
+        }
+        if let Some(temporary) = &temporary {
+            command.env("TMPDIR", &temporary.0);
         }
         command
     };
@@ -2167,7 +2176,13 @@ pub(crate) fn run_with(
                 &door,
                 &mut server,
                 stopped,
-                Server::stop,
+                |server| {
+                    let stopped = server.stop();
+                    if let Some(temporary) = &temporary {
+                        temporary.clear()?;
+                    }
+                    stopped
+                },
                 launch,
                 service,
                 |server| chat::from_browser(server, &door, stopped),
@@ -3608,6 +3623,103 @@ while True:
         );
         result.unwrap();
         assert_eq!(launches, 3);
+    }
+
+    #[test]
+    fn a_killed_runner_leaves_no_copy_of_the_shared_voice() {
+        use clap::Parser;
+        let root = env::temp_dir().join(format!("boubou-copy-{}", std::process::id()));
+        let library = root.join("voices");
+        library::keep(&library, "granny", "en");
+        let id = "qwen3-tts:0.6b-customvoice";
+        let model = profiles::Model::Modular(id);
+        let voice = library::read(Some(library), "granny").unwrap();
+        let voices = Voices::serve(model, None, None, &[], &root);
+        let voices = voices.share(id, &voice).unwrap();
+        // Keeps a copy until it is killed, as during a reading, and notes the copies it can find.
+        let runner = r#"
+import glob, os, sys, tempfile
+folder = os.path.dirname(os.path.abspath(__file__))
+sys.argv = ["runner", folder, "rr"]
+work = tempfile.mkdtemp(prefix="boubou-qwen-")
+with open(work + "/shared.wav", "w") as copy:
+    copy.write("private")
+with open(folder + "/copies", "a") as copies:
+    print(tempfile.gettempdir(), oct(os.stat(tempfile.gettempdir()).st_mode & 0o777),
+          len(glob.glob(tempfile.gettempdir() + "/*/shared.wav")), file=copies)
+"#;
+        fs::write(root.join("mac.py"), format!("{runner}\n{FAKE_RUNNER}")).unwrap();
+        let digest = "a".repeat(64);
+        let runtime =
+            json!({"size": 1, "sha256": digest, "tree_sha256": digest, "min_macos": "15"});
+        fs::write(root.join("runtime.json"), runtime.to_string()).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        let python = "#!/bin/sh\nexec python3 \"$@\"\n";
+        crate::test_support::write_program(&root.join("bin/python3"), python);
+        // A test build offers only the Liquid models on the command line.
+        let line = [
+            "boubou",
+            "serve",
+            profiles::DEFAULT.id,
+            "--headless",
+            "--port",
+            "0",
+        ];
+        let cli = crate::Cli::try_parse_from(line).unwrap();
+        let Some(crate::Action::Serve { door, .. }) = cli.command else {
+            unreachable!()
+        };
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let lines = |name: &str| -> Vec<String> {
+            let text = fs::read_to_string(root.join(name)).unwrap_or_default();
+            text.lines().map(Into::into).collect()
+        };
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let started = |count| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    let talked = |pid: &String| root.join(format!("talks-{pid}")).exists();
+                    while lines("starts").iter().filter(|pid| talked(pid)).count() < count {
+                        if std::time::Instant::now() > deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                started(1);
+                if let Some(pid) = lines("starts").last() {
+                    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+                    started(2);
+                }
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            run_with(
+                id,
+                &root.join("cache"),
+                true,
+                Some(&door),
+                false,
+                false,
+                &voices,
+                false,
+                &[],
+                None,
+                None,
+                &stopped,
+                || Ok((root.clone(), root.clone())),
+                |_, _| unreachable!(),
+            )
+        });
+        assert!(result.is_err_and(|error| error.is::<crate::Cancelled>()));
+        // Both runners used the same private folder, and the second found only its own copy.
+        let copies = lines("copies");
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0], copies[1]);
+        let (folder, rest) = copies[0].split_once(' ').unwrap();
+        assert_eq!(rest, "0o700 1");
+        assert_ne!(Path::new(folder), env::temp_dir());
+        assert!(!Path::new(folder).exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
