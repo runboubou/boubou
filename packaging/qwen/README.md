@@ -216,6 +216,74 @@ or is cancelled leaves no file. If a Liquid model answers a turn without speech,
 fails but the other replies are still saved. Add `--offline` for a model that is already
 prepared. Put these options before any pipeline options.
 
+## Letters that a Kokoro voice cannot read
+
+A Kokoro voice skips letters it cannot read, such as Korean ones. Their words stay in the
+transcript. To check this on macOS or Linux, start a packaged service and wait for `Ready`:
+
+```sh
+boubou serve kokoro:82m --local
+```
+
+It prints the path of its API key file. Save this script as `letters.py`:
+
+```python
+import asyncio, base64, json, sys, wave
+import websockets
+
+ASK = "Repeat the text exactly, with every letter as written. Say nothing else: "
+TEXTS = {"mixed": "The Korean word 안녕하세요 means hello.", "unread": "안녕하세요"}
+
+
+async def main(url, key):
+    for name, text in TEXTS.items():
+        async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {key}"}) as server:
+            for event in (
+                {"type": "session.update", "session": {"type": "realtime", "audio": {
+                    "output": {"format": {"type": "audio/pcm", "rate": 24000}}}}},
+                {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": ASK + text}]}},
+                {"type": "response.create"},
+            ):
+                await server.send(json.dumps(event))
+            audio, transcript = b"", ""
+            async for message in server:
+                event = json.loads(message)
+                if event["type"] == "response.output_audio.delta":
+                    audio += base64.b64decode(event["delta"])
+                elif event["type"] == "response.output_audio_transcript.done":
+                    transcript += event["transcript"]
+                elif event["type"] in ("error", "response.done"):
+                    break
+        with wave.open(f"{name}.wav", "wb") as file:
+            file.setparams((1, 2, 24000, 0, "NONE", ""))
+            file.writeframes(audio)
+        status = event["response"]["status"] if event["type"] == "response.done" else event
+        print(f"{name}: {status}, {transcript!r}, {len(audio) / 48000:.1f} s of audio")
+
+
+asyncio.run(main("ws://127.0.0.1:2682/v1/realtime", open(sys.argv[1]).read().strip()))
+```
+
+Run it with the key file and listen to `mixed.wav`:
+
+```sh
+python3 -m pip install websockets
+python3 letters.py KEY_FILE
+```
+
+| Reply | Status | Transcript | Audio |
+| --- | --- | --- | --- |
+| `mixed` | `completed` | The whole sentence, with the Korean word | “The Korean word means hello.” |
+| `unread` | `completed` | `안녕하세요` | None, 0.0 s |
+
+If a transcript differs from its text, the model did not repeat it. Run the script again.
+
+**The service shows no warning, and that is correct.** The voice runner writes one internal
+line for such a reply, `Kokoro's voice cannot read some of the letters in a reply.` The host
+discards the runner's output once the service is ready, also with `--headless`, because it
+could contain private text. Only the runner's own tests check that line.
+
 ## Other English TTS families
 
 These entries use Parakeet TDT v3 and Qwen3.5-4B-4bit and require explicit
