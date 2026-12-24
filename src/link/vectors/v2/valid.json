@@ -85,6 +85,6 @@
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "voice_id": "bf_emma"},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 12, "field": "reply", "rule": "a reply has too many characters", "maximum": 4096},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 3, "rule": "a message has only the fields of its type, with the right types"},
-  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "turn": "b1", "field": "context_budget.total_tokens", "rule": "a turn and its reply fit the context budget", "maximum": 8192},
+  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "turn": "b1", "field": "context_budget.total_tokens", "rule": "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens", "maximum": 8192},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 9, "field": "max_output_tokens", "rule": "max_output_tokens is below the context budget", "minimum": 1, "maximum": 8191}
 ]

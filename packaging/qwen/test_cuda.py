@@ -1893,6 +1893,24 @@ class Context(Fixture):
         self.assertNotIn("Old words", self.link_reply(max_output_tokens=6000))
         self.assertEqual(self.replies()[-1]["max_output_tokens"], 6000)
 
+    def test_link_recovers_from_a_limit_that_leaves_no_room_for_a_prompt(self):
+        self.connect("limited", link=True)
+        receipt, = self.send("session.update", session={"type": "realtime", "max_output_tokens": 8191})
+        self.assertIs(receipt.max_output_tokens_confirmed, True)
+        ask = {"conversation": "none", "output_modalities": ["text"], "input": [self.user("Hi")]}
+        for fields in ({}, ask):
+            with self.subTest(fields=fields):
+                # Only the reply with its own limit fits. The next one uses the session's limit again.
+                for own, status in ((None, "input_too_long"), (60, "incomplete"), (None, "input_too_long")):
+                    before = self.link_history()
+                    if not fields:
+                        self.link_items("Hi")
+                    self.link_reply(status, **fields, **({"max_output_tokens": own} if own else {}))
+                    if own:
+                        self.assertEqual(self.replies()[-1]["max_output_tokens"], own)
+                    else:
+                        self.assertEqual(self.link_history(), before)
+
     def test_link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(self):
         from unittest.mock import Mock
 
