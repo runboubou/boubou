@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The runner that this build downloads. The release workflow sets all four, or none.
+/// The runner that this build downloads, if all four are set. No workflow sets them yet.
 const RELEASE: Option<Release<'static>> = match Release::read(
     option_env!("BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL"),
     option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_URL"),

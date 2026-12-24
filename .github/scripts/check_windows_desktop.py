@@ -70,6 +70,7 @@ NO_CARD = ["BouBou found no NVIDIA graphics card.",
            "If you have one, install its driver, then try again.", "Try again"]
 OLD_DRIVER = ["The NVIDIA driver is too old.", "Install version 616.92 or later, then try again.",
               "Try again"]
+DAMAGED = ["BouBou's files need repair.", "Repair downloads only what is damaged.", "Repair"]
 CHAT_ONLY = ["BouBou\tConnected", "Chat only. BouBou could not get its action files.",
              "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
@@ -912,13 +913,26 @@ def check_setup(exe, data, env, pair):
         (folder / "loading").unlink()
         owner, window = launch(exe, carded)
         says(exe, env, owner, READY)
-        close(owner, window)
         if len(site.asked) != asked or (folder / "loading").exists():
             raise AssertionError("A launch with a complete runner must neither download nor test it")
 
-        # A damaged file is replaced, and the runner tried again.
+        # A file that is damaged later is found when a game needs the runner. Repair replaces only
+        # that file, and tries the runner again.
         damaged = folder / "runner/py/boubou_runner.py"
         whole = damaged.read_bytes()
+        damaged.write_bytes(b"damaged")
+        with Game(mailbox, "d3f7g2hj", app).playing():
+            explained(exe, env, owner, DAMAGED)
+        choose(exe, env, owner, "Repair")
+        wait((folder / "loading").exists, "the repaired runner to load", 60)
+        says(exe, env, owner, READY, 60)
+        close(owner, window)
+        if damaged.read_bytes() != whole or len(site.asked) != asked + 1:
+            raise AssertionError(f"Repair must fetch one damaged file, not {site.asked[asked:]}")
+
+        # A launch does the same by itself.
+        asked = len(site.asked)
+        (folder / "loading").unlink()
         damaged.write_bytes(b"damaged")
         owner, window = launch(exe, carded)
         says(exe, env, owner, READY, 60)

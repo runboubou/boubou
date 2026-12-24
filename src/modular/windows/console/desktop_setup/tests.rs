@@ -1,7 +1,17 @@
 use super::*;
-use crate::windows::{adapter::Unfit, turn::Script, verify::NoSpace};
+use crate::windows::{
+    adapter::Unfit,
+    turn::Script,
+    verify::{
+        NoSpace,
+        install::{Release, install},
+        runner_until,
+    },
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -309,7 +319,7 @@ fn quit_ends_a_download_and_a_test_soon() {
 #[test]
 fn each_failure_waits_for_the_person_and_says_why() {
     let desk = Desk::new();
-    let failures = Mutex::new(vec!["panic", "lost", "full"]);
+    let failures = Mutex::new(vec!["panic", "damaged", "refused", "full"]);
     let silent = AtomicBool::new(true);
     let mut seen = Vec::new();
     let folder = desk.run(
@@ -318,7 +328,11 @@ fn each_failure_waits_for_the_person_and_says_why() {
             let failure = failures.lock().unwrap().pop();
             match failure {
                 Some("full") => Err(anyhow::Error::msg(NoSpace(5_000_000))),
-                Some("lost") => Err(anyhow!(r"C:\Users\Mara\runner")),
+                Some("refused") => Err(anyhow!(r"C:\Users\Mara\runner")),
+                Some("damaged") => {
+                    let absent = Path::new("absent");
+                    runner_until(absent, absent, &"0".repeat(64), || Ok(())).map(|_| ())
+                }
                 Some(_) => panic!("expected by this test"),
                 None => Ok(()),
             }
@@ -339,11 +353,74 @@ fn each_failure_waits_for_the_person_and_says_why() {
         seen,
         [
             Trouble::Space(NoSpace(5_000_000)),
-            Trouble::Download,
+            Trouble::Prepare,
+            // The app can repair what it downloaded.
+            Trouble::Damaged,
             Trouble::Failed,
             Trouble::Reply
         ]
     );
+}
+
+#[test]
+fn only_a_failed_connection_blames_the_internet() {
+    // Answers each try, and then closes the connection.
+    let serve = |answer: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/runner", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request = BufReader::new(&stream).lines();
+                request.map_while(Result::ok).find(String::is_empty);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        address
+    };
+    let cut = serve("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{");
+    let down = serve("HTTP/1.1 503 Down\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let gone = serve("");
+    let desk = Desk::new();
+    let file = desk.home.join("file");
+    fs::write(&file, "").unwrap();
+    for (home, address, expected) in [
+        (&desk.home, &gone, Trouble::Download),
+        (&desk.home, &cut, Trouble::Download),
+        (&desk.home, &down, Trouble::Prepare),
+        (&file.join("runner"), &gone, Trouble::Prepare),
+    ] {
+        let release = Release {
+            archive_url: address,
+            index_url: address,
+            index_size: 100,
+            index_sha256: &"0".repeat(64),
+        };
+        let work = Work {
+            cancelled: Arc::default(),
+            step: Mutex::new(Setup::Checking),
+        };
+        let error = work
+            .prepare(
+                home,
+                PIN,
+                |_| Ok(()),
+                |check, progress| install(home, &release, check, progress),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert_eq!(Trouble::from(error), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_small_repair_has_a_size() {
+    let small = Setup::Downloading {
+        done: 100_000,
+        total: 300_000,
+    };
+    assert_eq!(small.line().unwrap(), "Downloading: 0 of 1 MB");
 }
 
 #[test]

@@ -49,7 +49,8 @@ impl Setup {
     pub(crate) fn line(self) -> Option<String> {
         match self {
             Self::Downloading { done, total } => {
-                let (done, total) = (done / 1_000_000, total / 1_000_000);
+                // Rounded up, so that a small repair is not "0 of 0 MB".
+                let (done, total) = (done / 1_000_000, total.div_ceil(1_000_000));
                 Some(format!("Downloading: {done} of {total} MB"))
             }
             Self::Paused => Some("Your progress is saved.".into()),

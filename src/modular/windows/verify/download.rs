@@ -64,14 +64,16 @@ fn strong(tag: &HeaderValue) -> bool {
     (2..=256).contains(&bytes.len()) && bytes.starts_with(b"\"") && bytes.ends_with(b"\"")
 }
 
-// A full or failing drive does not recover by itself. An interrupted body is an `io::Error` as
-// well, but that one holds reqwest's error.
-fn drive_failed(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<io::Error>().is_some_and(|error| {
-        error
-            .get_ref()
-            .is_none_or(|cause| !cause.is::<reqwest::Error>())
-    })
+/// Whether the connection failed, and not the server, the drive or anything else. An interrupted
+/// body is an `io::Error` that holds reqwest's error.
+pub(crate) fn disconnected(error: &Error) -> bool {
+    let cause = error.downcast_ref().and_then(io::Error::get_ref);
+    error.is::<reqwest::Error>() || cause.is_some_and(|cause| cause.is::<reqwest::Error>())
+}
+
+// A full or failing drive does not recover by itself.
+fn drive_failed(error: &Error) -> bool {
+    error.is::<io::Error>() && !disconnected(error)
 }
 
 /// The bytes `range` of a file with `size` bytes. `name` is also the working file's name.

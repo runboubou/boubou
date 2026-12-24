@@ -186,7 +186,7 @@ building, or none:
 
 A wrong value fails the build. Both addresses must use HTTPS, except in a debug
 build. Without the variables, an ordinary launch prepares nothing and answers no
-game.
+game. No workflow sets them yet, so this includes the signed installer.
 
 The app checks the PC first and requests nothing if BouBou cannot run on it. It
 then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a

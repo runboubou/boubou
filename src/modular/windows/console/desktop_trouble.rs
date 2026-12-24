@@ -6,7 +6,7 @@ use crate::windows::{
     adapter::Unfit,
     exit::ModelStopped,
     playback::PlaybackError,
-    verify::{NoSpace, Unverified},
+    verify::{NoSpace, Unverified, download::disconnected},
 };
 use std::borrow::Cow;
 
@@ -25,8 +25,10 @@ pub(crate) enum Trouble {
     Damaged,
     /// The drive lacks space for the runner.
     Space(NoSpace),
-    /// The runner's files could not be downloaded.
+    /// The connection failed while the runner was downloaded.
     Download,
+    /// The runner could not be prepared for another reason, as when Windows refuses its folder.
+    Prepare,
     /// The downloaded runner did not complete its first reply.
     Reply,
     /// Windows is older than Windows 11, or the processor is not x64.
@@ -57,6 +59,7 @@ impl Trouble {
             Self::Damaged => "BouBou's files need repair.",
             Self::Space(_) => "The drive is too full.",
             Self::Download => "BouBou could not get its files.",
+            Self::Prepare => "BouBou could not prepare its files.",
             Self::Reply => "BouBou could not complete a local reply.",
             Self::Windows => "BouBou cannot run on this version of Windows.",
             Self::Card => "BouBou found no NVIDIA graphics card.",
@@ -85,7 +88,9 @@ impl Trouble {
             Self::OldCard | Self::Memory => "It needs an NVIDIA RTX card with 8 GB or more.",
             Self::Driver => "Install version 616.92 or later, then try again.",
             Self::Sound => "Check your speakers or headset, then try again.",
-            Self::Model | Self::Failed => "Try again, or quit BouBou and start it again.",
+            Self::Prepare | Self::Model | Self::Failed => {
+                "Try again, or quit BouBou and start it again."
+            }
         };
         advice.into()
     }
@@ -129,7 +134,8 @@ impl From<anyhow::Error> for Trouble {
             Self::Space(*space)
         } else if let Some(failed) = error.downcast_ref() {
             match failed {
-                desktop_setup::Failed::Download => Self::Download,
+                desktop_setup::Failed::Download if disconnected(&error) => Self::Download,
+                desktop_setup::Failed::Download => Self::Prepare,
                 desktop_setup::Failed::Reply => Self::Reply,
             }
         } else {
@@ -208,7 +214,7 @@ mod tests {
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 16] = [
+    const TROUBLES: [Trouble; 17] = [
         Trouble::Options,
         Trouble::VoiceProgram,
         Trouble::Occupied,
@@ -216,6 +222,7 @@ mod tests {
         Trouble::Damaged,
         Trouble::Space(NoSpace(u64::MAX)),
         Trouble::Download,
+        Trouble::Prepare,
         Trouble::Reply,
         Trouble::Windows,
         Trouble::Card,
@@ -312,8 +319,8 @@ mod tests {
                 Trouble::Space(NoSpace(1)),
             ),
             (
-                anyhow!("Offline.").context(desktop_setup::Failed::Download),
-                Trouble::Download,
+                anyhow!("Refused.").context(desktop_setup::Failed::Download),
+                Trouble::Prepare,
             ),
             (
                 anyhow!("Silent.").context(desktop_setup::Failed::Reply),
