@@ -2962,7 +2962,7 @@ impl Epoch {
         let matches_id = response.id.as_deref() == Some(id?);
         if kind == "response.done" {
             let status = event["response"]["status"].as_str().unwrap_or_default();
-            // Both pins echo the request on response.done. If response.created
+            // The runners echo the request on response.done. If response.created
             // was lost, settle readings and failures without accepting unseen model output.
             let confirmed = response.id.is_none()
                 && request == Some(&response.request)

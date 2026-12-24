@@ -47,7 +47,7 @@ A modular profile returns `model: "boubou"`, the current speech components and t
     "ready": true, "sample_rate_hz": 24000, "default_sample_rate_hz": 16000,
     "tools": true, "decision_model": false,
     "turn_detection": ["server_vad", "manual"], "max_turn_seconds": 60, "min_input_ms": 32,
-    "item_retrieve": false, "item_truncate": false, "max_message_bytes": 65536
+    "item_retrieve": false, "item_truncate": true, "max_message_bytes": 65536
   },
   "queue": {"max_waiters": 8, "max_wait_seconds": 30}
 }
@@ -478,6 +478,16 @@ Stop playback. Send `response.cancel` once for an active reply and wait for its 
 On modular profiles, you can send the next `response.create` as soon as the cancelled reply ends. Generation waits for the previous model and speech workers to finish, even for text-only requests outside the conversation. You can cancel a waiting reply the same way.
 
 If cleanup takes more than 10 seconds, the runner stops and the connection closes. Discard pending requests. Boubou starts a new runner, so open a fresh session once `/v1/capabilities` reports `idle` again.
+
+After an interruption, the conversation keeps only the words that were heard, by the runner's estimate. If `realtime.item_truncate` is `true` in the [capabilities](#discover-before-recording), your app can tell it where playback stopped. Send this after any `response.cancel`:
+
+```json
+{"type": "conversation.item.truncate", "item_id": "item_123", "content_index": 0, "audio_end_ms": 1500}
+```
+
+- Take `item_id` from the reply's `response.output_audio.delta` events. `audio_end_ms` counts the milliseconds of that item's audio that played. If more items waited in your player, send one event for each, with 0 for those that nobody heard.
+- The conversation keeps the words that fit in that time, which is an estimate too. With 0, the spoken text is removed. A position past the end of the audio keeps all the text that was spoken.
+- Unlike OpenAI, Boubou sends no `conversation.item.truncated`, and no `error` for an item that it does not know, that has no audio or whose reply is still active. It ignores those events. An event with a missing or malformed field returns `unknown_or_invalid_event` in `error.type`.
 
 ## Failed Realtime replies
 

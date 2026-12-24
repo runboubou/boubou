@@ -123,7 +123,7 @@ impl<'a> FileTurns<'a> {
 
 const NO_SPEECH: &str = "No speech was recognized in this recording";
 
-/// A live conversation stops a reply when the user talks over it, and the Mac runner then
+/// A live conversation stops a reply when the user talks over it, and the runner then
 /// forgets the part that cannot have played yet. Here replies arrive faster than they would
 /// play, so the next turn must not count as talking over the last reply.
 fn detection() -> Value {

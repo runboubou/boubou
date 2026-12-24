@@ -57,7 +57,7 @@ impl Hold {
 
 /// Marks the events that tell the runner how much of a stopped reply was heard. It may refuse one.
 pub(crate) const HEARD: &str = "boubou-heard";
-/// The macOS runner forgets the audio of older items too.
+/// The runner forgets the audio of older items too.
 const ITEMS_KEPT: usize = 32;
 
 /// The conversation items of the latest speech, each with its samples so far.

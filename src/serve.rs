@@ -505,7 +505,7 @@ impl Api {
                 "ready": ready, "sample_rate_hz": 24000, "default_sample_rate_hz": 16000,
                 "tools": self.profile.tools,
                 "decision_model": self.profile.decision_model, "turn_detection": ["server_vad"],
-                "item_retrieve": false, "item_truncate": false,
+                "item_retrieve": false, "item_truncate": true,
                 "max_message_bytes": MAX_MESSAGE
             });
             // Turns that the client ends are tested with the packaged pipelines only.
