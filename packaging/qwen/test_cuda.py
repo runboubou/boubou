@@ -85,7 +85,7 @@ class PrivateTranscription(unittest.TestCase):
             server.run.assert_called_once_with(sockets=[listener])
 
     @contextmanager
-    def recognizer(self, heard):
+    def recognizer(self, heard, find_speech=lambda samples: []):
         """Yield the service's recognizer around a model that answers a part with words and their seconds."""
         from unittest.mock import MagicMock
 
@@ -104,6 +104,7 @@ class PrivateTranscription(unittest.TestCase):
             source.write_bytes(b"fixture")
             with patch.dict(sys.modules, {"nano_parakeet": nano, "torch": torch, "uvicorn": MagicMock()}), \
                     patch.object(cuda.voice, "private_channel", return_value=(MagicMock(), "key")), \
+                    patch.object(cuda.voice, "speech_finder", return_value=find_speech), \
                     patch.object(cuda.voice, "_private_transcription_app") as private_app:
                 cuda.serve_transcription(cache, self.path)
                 yield private_app.call_args.args[1]
@@ -129,6 +130,33 @@ class PrivateTranscription(unittest.TestCase):
                     with self.assertRaises(cuda.voice.Abandoned):
                         recognize(samples, left)
                 self.assertEqual(len(parts), leaves_during)
+
+    def test_a_skipped_sentence_is_read_again_until_the_client_left(self):
+        import numpy as np
+
+        samples = np.ones(20 * 16000, np.float32)
+        for leaves in (False, True):
+            left, parts = threading.Event(), []
+
+            def heard(part):
+                parts.append(len(part))
+                if len(parts) == 2 and leaves:
+                    left.set()
+                return [("First.", 1), ("Last.", 18)] if len(parts) == 1 else [(f"{len(parts)}.", 0)]
+
+            def find_speech(audio):
+                # Seconds 5 to 6 and 10 to 12 of the file. The audio starts half a second before the pause does.
+                offset = round(1.4 * 16000) - 8000
+                return [(5 * 16000 - offset, 6 * 16000 - offset), (10 * 16000 - offset, 12 * 16000 - offset)]
+
+            with self.subTest(leaves=leaves), self.recognizer(heard, find_speech) as recognize:
+                if leaves:
+                    with self.assertRaises(cuda.voice.Abandoned):
+                        recognize(samples, left)
+                    self.assertEqual(parts, [len(samples), 24000])
+                else:
+                    self.assertEqual(recognize(samples, left), ("First. 2. 3. Last.", None))
+                    self.assertEqual(parts, [len(samples), 24000, 40000])
 
     def test_loading_memory_is_given_back_before_serving(self):
         from unittest.mock import MagicMock
