@@ -1,5 +1,5 @@
-# CPython 3.11, x86-64 Linux with glibc 2.39, CUDA 13.0. Pinned distributions for the speech-to-speech[chattts,kitten,kokoro,omnivoice,phonon,pocket,supertonic] 1.1.0 runner with Pocket TTS 4.0.1.
-# Versions shared with macOS keep its pins. qwentts.cpp uses its CUDA 13.0 build, matching torch.
+# CPython 3.11, x86-64 Linux with glibc 2.39, CUDA 13.0. Pinned distributions for the speech-to-speech[chattts,kitten,kokoro,omnivoice,phonon,pocket,supertonic] runner at upstream main 358dbfe with Pocket TTS 4.0.1.
+# qwentts.cpp uses its CUDA 13.0 build, matching torch.
 accelerate==1.12.0 --hash=sha256:3e2091cd341423207e2f084a6654b1efcd250dc326f2a37d6dde446e07cabb11
 addict==2.4.0 --hash=sha256:249bb56bbfd3cdc2a004ea0ff4c2b6ddc84d53bc2194761636eb314d5cfa5dfc
 aiofiles==25.1.0 --hash=sha256:abe311e527c862958650f9438e859c1fa7568a141b22abcd015e120e86a85695
@@ -58,7 +58,9 @@ gradio==3.18.0 --hash=sha256:de608f310584d1b16c9554015352adfa4804e6319d20a6b66e2
 h11==0.16.0 --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
 hf-xet==1.8.0 --hash=sha256:29dab7c904cd1914a0439c6e1306c12c7497c8bd32290fbe563ebf51ca4b6d6d
 httpcore==1.0.9 --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+httpcore2==2.16.0 --hash=sha256:5c4358319f2602d984ad93182c9fee5160f22e9da7babdda870a5e7c4e2dc34f
 httpx==0.28.1 --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
+httpx2==2.16.0 --hash=sha256:fd2c5d7909e8d86fe92d53020c310ca0e4e431b838c207c5754b9bbf0308d49a
 huggingface-hub==1.33.0 --hash=sha256:04e434b06e100eddbce9a6e817d72693a7884b10a79bd67ab48080d5c07eb899
 hydra-core==0.11.3 --hash=sha256:43ef27b4a32a70cbf566b10bd198def5c5d03cab212d4ea49e744aeb0c14a6b7
 identify==2.6.20 --hash=sha256:6a16b69b93187244e0548cbfd25b3e4a6f9a7a2ad784625c3bec2b8d27b81aaa
@@ -95,7 +97,7 @@ murmurhash==1.0.16 --hash=sha256:afe43938c7de9d5390fa5f278b67adcbf24810deb188585
 nano-parakeet==0.2.1 --hash=sha256:f5a379882769239d18127da0d2cdf13e25665da72c4240a6e9f0b49cb2bdbba5
 narwhals==2.28.0 --hash=sha256:1f69d6385ec30e2fa6e1fdeb37c562ecabd0f713f6f3e3b58a668c5c9df9567f
 networkx==3.6.1 --hash=sha256:d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762
-nltk==3.10.3 --hash=sha256:ff9598a8e20518ee0d557745890cc4435b9578489e2dcbc69c4f81fa060caf7c
+nltk==3.10.4 --hash=sha256:769ba5413f265b7d3e87cd163cc28efa01e29eeef8bb6080bc907949d9fcfb51
 nodeenv==1.12.0 --hash=sha256:80644d65c10cc2be12e3e4b54b3367ff288c7ad24ae75c2dcc65454fc7449d4d
 num2words==0.5.6 --hash=sha256:529017394eef84daf63bb57e837fe2fb81363d1b06f6114e86608dae7ceb11ee
 numba==0.68.1 --hash=sha256:58fe7a3810261cf13797d8aa94c018cfe91e1e8adf634df60eb60ef834f9367b
@@ -119,7 +121,7 @@ omegaconf==1.4.1 --hash=sha256:01c9f93c3578dce7d42ce06f3d1305437322234ccc1accfc7
 omnivoice==0.2.1 --hash=sha256:23f113ef51116a16308b55c4c2ac9c08efca7dfb594802f5c8adfb7523313ccc
 onnx==1.23.2 --hash=sha256:c03ecf6b835d136108eeaeeafbd0026fc7b3cf98661409fbc6b63d5a29361348
 onnxruntime==1.31.1 --hash=sha256:5752bd508126ae7c49894d3b9d2e83f0c3d487319246d04c444b393308d7ad7f
-openai==2.28.0 --hash=sha256:79aa5c45dba7fef84085701c235cf13ba88485e1ef4f8dfcedc44fc2a698fc1d
+openai==3.48.0 --hash=sha256:1a798238712133c237712907cc68a059c10b264ca284b9d7f1c253212db67802
 opentelemetry-api==1.45.2 --hash=sha256:2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34
 orjson==3.13.0 --hash=sha256:89bcf2d4bc6c9a7e1763c8cf534f38712e66b76a0fefda7fb7785462f0d635e4
 packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
@@ -148,6 +150,7 @@ pyparsing==3.3.3 --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f
 python-dateutil==4.0.0 --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c
 python-discovery==1.9.4 --hash=sha256:b468f365040b40f4cb39918b0766d3e5a2f340968e07df752fbc96f1bb4641ab
 python-multipart==0.0.32 --hash=sha256:ff6d3f776f16878c894e52e107296ffc890e913c611b1a4ec6c44e2821fe2e23
+pywebrtc-audio==0.2.0 --hash=sha256:721db1728981c65df4079cb799fd508c784f2a96393dd099d80582a87599aae9
 pyyaml==6.0.3 --hash=sha256:b8bb0864c5a28024fac8a632c443c87c5aa6f215c0b126c449ae1a150412f31d
 qwen-tts-hf==0.1.1.post1 --hash=sha256:ed5b7aae64cf795243369fb5226173f459a45689ea86db1c6d3eb14fc0c2c01d
 rdflib==7.6.0 --hash=sha256:30c0a3ebf4c0e09215f066be7246794b6492e054e782d7ac2a34c9f70a15e0dd
@@ -177,7 +180,6 @@ spacy==3.8.18 --hash=sha256:c076d6caab1aae5b3c0fd5ecba9f1265ad1e1824ced3e0352193
 spacy-curated-transformers==0.3.1 --hash=sha256:503559b6a1d6e44ec2c978e18ed871ce5c3d56871dc9216c0e1523428204e610
 spacy-legacy==3.0.12 --hash=sha256:476e3bd0d05f8c339ed60f40986c07387c0a71479245d6d0f4298dbd52cda55f
 spacy-loggers==1.0.5 --hash=sha256:196284c9c446cc0cdb944005384270d775fdeaf4f494d8e269466cfa497ef645
-speech-to-speech==1.1.0 --hash=sha256:6db4d3e2a6879d9fd8b5bd59b89eced9939451669c8b4d6f4c049eb9b403b372
 srsly==2.5.6 --hash=sha256:07e0019934deb4395535ec83b3946ee65dd023a1a88b97a41303d23fe78d1f72
 starlette==1.10.0 --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4
 supertonic==1.3.1 --hash=sha256:0079c9d4166008b8a6eeae95f20c092148786b7232192dd3dd9f358960c6c077
@@ -192,6 +194,7 @@ torchaudio==2.11.0 --hash=sha256:1a07ec72fd6f26a588c39b5f029e0130d16bb40bc422163
 tqdm==4.70.1 --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73
 transformers==5.18.0 --hash=sha256:d79e5a515a572ee3deb33eb0d578be47d91e70c75d54cf21bf6eede6edef14a9
 triton==3.6.0 --hash=sha256:e8e323d608e3a9bfcc2d9efcc90ceefb764a82b99dea12a86d643c72539ad5d3
+truststore==0.10.5 --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c
 typer==0.27.3 --hash=sha256:e50022f28b82a86313e54501317a1db64bf8f8d036ff8cfe5ca7e47675454aff
 typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
 typing-inspection==0.4.4 --hash=sha256:65b8397ba37ccbce054456aaccddfc91e6e3083c92824df348d96ca832f3f147
@@ -211,3 +214,4 @@ yarl==1.25.1 --hash=sha256:d5add7b4ca7afeea91d52e4d4e4db3b1fe9885b71f07054560d8c
 zipp==4.1.2 --hash=sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d
 en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl --hash=sha256:1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85
 qwentts-cpp-python @ https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/resolve/c7d8345b0ec4773a64976f322bcd0947d81a205a/whl/cu130/qwentts_cpp_python-0.5.0%2Bcu130-py3-none-manylinux_2_39_x86_64.whl --hash=sha256:2d698300739c3792d1d19aa0b466df89fc8f7ab8cf6df4d8fcd41a99b5b3aa5e
+speech-to-speech @ https://huggingface.co/runboubou/runtimes/resolve/6471aedc460f0323c5fbc9c4ff4f1b818a8b9faf/qwen/wheels/speech_to_speech-1.1.0%2Bg358dbfe-py3-none-any.whl --hash=sha256:88be44a9736ad0ea3b83d78faf2b3ad059dfb49566617518b18ec60dfaf18eb5

@@ -385,7 +385,7 @@ def keep_heard_wide_text():
 
     After an interruption upstream keeps only the words heard, counted between spaces, so a sentence
     without spaces was dropped whole and the model forgot what it had just begun to say. Upstream
-    1.1.0, which the Linux runner pins, keeps every reply whole and has nothing to change.
+    1.1.0, which the Windows runner pins, keeps every reply whole and has nothing to change.
     """
     from speech_to_speech.api.openai_realtime.handlers import response
 
@@ -520,7 +520,7 @@ def _send_at_24k():
 
     audio.StreamingPcm16Resampler, audio.AudioHandler.encode_audio_chunk = resampler, encode_audio_chunk
     if not hasattr(response.ResponseHandler, "record_audio_samples"):
-        return  # Only the macOS pin counts the samples it sent, to keep what the user heard.
+        return  # 1.1.0 does not count the samples it sent, to keep what the user heard.
     from speech_to_speech.api.openai_realtime import false_interruption, transports, websocket_router
 
     # The router uses its rate for a log line, and for WebRTC input, which Boubou does not package.
@@ -583,7 +583,7 @@ def _voice_at_24k(voice):
     elif name == "chatTTS_handler":
         size = "chunk_size"
         _replace(module, "librosa", SimpleNamespace(resample=unchanged))
-        if hasattr(module, "PCMBlockBuffer"):  # The macOS pin.
+        if hasattr(module, "PCMBlockBuffer"):  # The macOS and Linux pin.
             _replace(module, "soxr", SimpleNamespace(
                 ResampleStream=lambda *args, **options: SimpleNamespace(resample_chunk=unchanged)))
         else:
@@ -2183,7 +2183,8 @@ def fit_context(dispatch):
                 else:
                     for item in getattr(response, "input", None) or []:
                         add_supported_item(chat, item.model_copy(deep=True))
-                    # The runner refuses a reply that waits for tool results. The Mac pin answers a new message first.
+                    # The runner refuses a reply that waits for tool results. The macOS and Linux pin answers a
+                    # new message first.
                     if getattr(chat, "has_incomplete_tool_batch", chat.has_pending_tool_calls)():
                         return None
             instructions = (response.instructions if response is not None and response.instructions is not None
@@ -2292,7 +2293,7 @@ def fit_context(dispatch):
                     or getattr(cfg, "_boubou_handled", {}) != handled or cfg.session != settings
                     or current.init_chat_message != baseline.init_chat_message or current.buffer != baseline.buffer
                     or current._pending_tool_calls != baseline._pending_tool_calls
-                    # The macOS pin keeps no such list. The history above holds its calls.
+                    # The macOS and Linux pin keeps no such list. The history above holds its calls.
                     or getattr(current, "_ordered_pending_calls", None) != getattr(
                         baseline, "_ordered_pending_calls", None)
                     or service.response_input_turn(session_id) != turn
@@ -2679,9 +2680,9 @@ def print_literally():
 def trust_heard_position(dispatch):
     """Drop the runner's own estimate of what still plays once the client tells where playback stopped.
 
-    At the next speech or cancel, the macOS pin would take that estimate off the client's position too.
+    At the next speech or cancel, the macOS and Linux pin would take that estimate off the client's position too.
     It still needs the estimate if it did not apply that position, or if newer audio plays.
-    Upstream 1.1.0, which the Linux runner pins, keeps every reply whole."""
+    Upstream 1.1.0, which the Windows runner pins, keeps every reply whole."""
     from speech_to_speech.api.openai_realtime.handlers.response import ResponseHandler
 
     if not hasattr(ResponseHandler, "truncate_unplayed_audio"):
@@ -3222,7 +3223,7 @@ def end_input_on_request():
         iterator, turns = vad.iterator, vad.speculative_turns
         if iterator.triggered:
             # A chunk that counts as silence, with none left to wait for, ends the speech on each
-            # upstream version's own path; the Linux runner pins an older one. The input is over,
+            # upstream version's own path; the Windows runner pins an older one. The input is over,
             # so Smart Turn neither delays nor holds it. Apply the session's own settings first,
             # so they cannot replace these.
             vad._apply_runtime_turn_detection(config)

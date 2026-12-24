@@ -731,6 +731,7 @@ class QwenNumbers(unittest.TestCase):
         from queue import Queue
         from speech_to_speech.api.openai_realtime import server
         from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.console import console
         from speech_to_speech.pipeline.messages import TTSInput
         from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
         from speech_to_speech.TTS import qwen3_tts_handler
@@ -760,7 +761,7 @@ class QwenNumbers(unittest.TestCase):
                       SimpleNamespace(queue_in=model.queue_out, queue_out=read), voice],
             text_prompt_queue=prompts, output_queue=voice.queue_out, session=None, cancel_scope=CancelScope())
         with patch.object(server, "create_app", server.create_app), \
-                patch.object(qwen3_tts_handler.console, "print") as shown:
+                patch.object(console, "print") as shown:
             cuda.voice.order_replies(unit, Queue())
             cuda.voice.read_aloud()
             client = TestClient(server.create_app(pool=[unit], stop_event=stop))
@@ -793,7 +794,7 @@ class QwenNumbers(unittest.TestCase):
 
 
 class Options(unittest.TestCase):
-    def test_phonon_speaks_each_sentence_without_an_option_that_linux_lacks(self):
+    def test_phonon_speaks_each_sentence_with_a_short_silence_after_it(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
             root = Path(folder)
             (root / "work").mkdir()
@@ -802,9 +803,7 @@ class Options(unittest.TestCase):
                 for repo, name in ((cuda.LLM, "model.gguf"), ("models--gradium--phonon-31m-en", "config.json"))]))
             options, _ = cuda.arguments("phonon:31m-en", root / "cache", root / "models.json", root / "work")
         self.assertEqual(options[options.index("--stream_batch_sentences") + 1], "1")
-        self.assertIn("--phonon_tts_language", options)
-        self.assertNotIn("--phonon_tts_max_trailing_silence_ms", options)
-        self.assertIn("--phonon_tts_max_trailing_silence_ms", cuda.voice.TTS["phonon"]("weights"))
+        self.assertEqual(options[options.index("--phonon_tts_max_trailing_silence_ms") + 1], "120")
 
 
 class ModelMetadata(unittest.TestCase):
@@ -1121,6 +1120,16 @@ class Handler(BaseHTTPRequestHandler):
             message = {"type": "message", "role": "assistant", "id": "m", "status": "completed",
                        "content": [{"type": "output_text", "text": text, "annotations": []}]}
             result = {"status": "completed", "output": [message]}
+        if record.name in ("cut-warmup", "filtered-warmup", "empty-warmup"):
+            # Newer servers than b11960 also report a Responses reply that they stopped at its limit.
+            reason = ("content_filter",) * 2 if record.name == "filtered-warmup" else ("max_output_tokens", "length")
+            if "choices" in result:
+                result["choices"][0]["finish_reason"] = reason[1]
+            else:
+                result.update(status="incomplete", incomplete_details={"reason": reason[0]})
+                message["status"] = "incomplete"
+            if record.name == "empty-warmup":
+                message["content"] = "" if "choices" in result else []
         if record.name == "missing-output":
             del message["content"]
         if record.name == "conflicting-error":
@@ -1147,6 +1156,8 @@ class Fixture(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, TMPDIR=str(long), CUDA_VISIBLE_DEVICES="0",
                                      LLAMA_ARG_HOST="PRIVATE", BOUBOU_LINK_KEY="PRIVATE", BOUBOU_RUNNER_FD="PRIVATE",
                                      OPENAI_API_KEY="PRIVATE", OPENAI_ORG_ID="PRIVATE", OPENAI_PROJECT_ID="PRIVATE",
+                                     OPENAI_ADMIN_KEY="PRIVATE",
+                                     OPENAI_CUSTOM_HEADERS="Authorization: PRIVATE\nX-Provider-Key: PRIVATE",
                                      OPENAI_BASE_URL="https://PRIVATE.invalid", HTTPS_PROXY="http://PRIVATE.invalid"))
 
     def child(self, name):
@@ -1256,10 +1267,10 @@ class Pipeline(Fixture):
     def test_in_flight_connection_cannot_send_to_the_next_launch(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
-        import httpcore
-        import httpx
+        import httpcore2
+        import httpx2
 
-        connect = httpcore.SyncBackend.connect_unix_socket
+        connect = httpcore2.SyncBackend.connect_unix_socket
         paused, resume = Event(), Event()
 
         def delayed(backend, path, **kwargs):
@@ -1268,13 +1279,13 @@ class Pipeline(Fixture):
             # Force descriptor reuse even when other threads opened files.
             return connect(backend, new, **kwargs)
 
-        with ThreadPoolExecutor(1) as pool, patch.object(httpcore.SyncBackend, "connect_unix_socket", delayed):
+        with ThreadPoolExecutor(1) as pool, patch.object(httpcore2.SyncBackend, "connect_unix_socket", delayed):
             with cuda.llama_server(self.dir / "old") as (http, _):
                 late = pool.submit(http.post, "http://localhost/v1/responses", json={"input": "Late request"})
                 self.assertTrue(paused.wait(5))
             with cuda.model_socket(self.dir / "new") as (new, _):
                 resume.set()
-                with self.assertRaises(httpx.ConnectError):
+                with self.assertRaises(httpx2.ConnectError):
                     late.result(5)
         self.assertNotIn("Late request", (self.dir / "new").read_text())
 
@@ -1291,12 +1302,16 @@ class Pipeline(Fixture):
                 base_url=cuda.MODEL_URL, api_key="PRIVATE", model_name="qwen", compact_history=True, stream=False))
 
         for cls in (ResponsesApiModelHandler, ChatCompletionsApiModelHandler):
-            for mode in ("bad-warmup", "post-redirect", "failed-warmup", "missing-output", "conflicting-error"):
+            for mode in ("bad-warmup", "post-redirect", "failed-warmup", "missing-output", "conflicting-error",
+                         "filtered-warmup", "empty-warmup"):
                 with self.subTest(handler=cls.__name__, mode=mode), self.assertLogs(level="DEBUG") as logs:
                     with self.assertRaises(cuda.ModelError) as error, cuda.local_model(self.dir / mode):
                         handler(cls)
                     self.assertNotIn("PRIVATE", str(error.exception) + "\n".join(logs.output))
                     self.assertEqual(len((self.dir / mode).read_text().splitlines()), 2)
+            # A greeting that reaches the 64 tokens of the pinned warm-up is still one.
+            with self.subTest(handler=cls.__name__, mode="cut-warmup"), cuda.local_model(self.dir / "cut-warmup"):
+                handler(cls).cleanup()
         with cuda.local_model(self.dir / "pool"):
             first = handler()
             with patch.object(OpenAI, "request", return_value=None), self.assertRaises(cuda.ModelError):
@@ -1304,7 +1319,8 @@ class Pipeline(Fixture):
             first.cleanup()
         with cuda.local_model(self.dir / "unused"):
             with patch.object(cuda, "llama_server", side_effect=AssertionError):
-                custom = llm.OpenAI(api_key="explicit", base_url="http://localhost:1/v1")
+                custom = llm.OpenAI(api_key="explicit", base_url="http://localhost:1/v1",
+                                    http_client=llm.DefaultHttpx2Client())
                 self.assertIs(type(custom), OpenAI)
                 self.assertEqual(custom.api_key, "explicit")
                 self.assertEqual(str(custom.base_url), "http://localhost:1/v1/")
@@ -1316,6 +1332,7 @@ class Pipeline(Fixture):
                 model._request([{"role": "user", "content": "Private text"}], {})
                 summary = model.compactor([{"role": "user", "content": "Private history"}])
                 self.assertEqual(summary.user_summary, "asked")
+                self.assertEqual(model.client.with_options(max_retries=0).admin_api_key, "")
                 model.cleanup()
             for value in ("Private text", "Private history", "/proc/self/fd/", "http://localhost", "PRIVATE"):
                 self.assertNotIn(value, "\n".join(logs.output))
@@ -1325,6 +1342,116 @@ class Pipeline(Fixture):
             self.assertEqual([json.loads(line)[0] for line in lines], [path] * 3)
             self.assertNotIn("PRIVATE", "".join(lines))
             self.assertIn("Private text", lines[1])
+
+    def test_a_changed_runner_is_named_before_the_model_starts(self):
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+
+        handler = llm.BaseOpenAICompatibleHandler
+        for owner, name in ((llm, "_StreamInterrupted"), (handler, "_turn_is_cancelled"),
+                            (handler, "_streaming_client"), (handler, "_iter_stream_chunks_interruptibly"),
+                            (handler, "_send_warmup")):
+            with self.subTest(name), patch.object(owner, name), patch.object(cuda, "llama_server") as start:
+                delattr(owner, name)
+                with self.assertRaisesRegex(cuda.ModelError, f"^The runner's {name} changed.$"):
+                    self.enterContext(cuda.local_model(self.dir / "unused"))
+                start.assert_not_called()
+
+    def test_a_stopped_stream_never_looks_complete(self):
+        from contextlib import nullcontext
+        from threading import Event
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+
+        with cuda.local_model(self.dir / "unused"):
+            for reason in ("shutdown", "cancel", "abandoned"):
+                for read in (0, 1, 2):  # Before the request, between two events and after the last one.
+                    with self.subTest(reason=reason, read=read):
+                        model = object.__new__(ResponsesApiModelHandler)
+                        model.stop_event, model.cancel_scope, abandoned = Event(), CancelScope(), Event()
+                        turn = SimpleNamespace(prefetch_transaction=None, gen=model.cancel_scope.generation)
+                        requests, events = [], []
+
+                        def request():
+                            requests.append(True)
+                            return nullcontext(iter(("first", "last")))
+
+                        def stop():
+                            {"shutdown": model.stop_event.set, "cancel": model.cancel_scope.cancel,
+                             "abandoned": abandoned.set}[reason]()
+
+                        stream = model._iter_stream_chunks_interruptibly(request, turn, abandoned=abandoned.is_set)
+                        for _ in range(read):
+                            events.append(next(stream))
+                        stop()
+                        with self.assertRaises(llm._StreamInterrupted):
+                            next(stream)
+                        self.assertEqual((events, len(requests)), (["first", "last"][:read], min(read, 1)))
+
+    def test_another_provider_streams_and_stops(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, GenerateResponseRequest
+
+        scope, keys, ended = CancelScope(), [], []
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                keys.append(self.headers["Authorization"])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if body.get("stream") else "application/json")
+                self.end_headers()
+                if not body.get("stream"):
+                    return self.wfile.write(b'{"status":"completed","output":[]}')
+                if "Cancel this" in str(body):
+                    scope.cancel()
+                self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n')
+                self.wfile.write(b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+
+        os.environ.pop("OPENAI_CUSTOM_HEADERS")  # The SDK sends these to the user's own provider.
+        server = HTTPServer(("127.0.0.1", 0), Provider)
+        self.addCleanup(server.server_close)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        prompts, generated, sentences = Queue(), Queue(), Queue()
+        service = RealtimeService(text_prompt_queue=prompts)
+        config = service._state(service.register()).runtime_config
+        with cuda.local_model(self.dir / "unused"), patch.object(cuda, "llama_server", side_effect=AssertionError):
+            model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
+                base_url=f"http://127.0.0.1:{server.server_port}/v1", api_key="", model_name="other",
+                cancel_scope=scope))
+            self.addCleanup(model.cleanup)
+            stream = model._iter_stream_events
+
+            def events(response):
+                yield from stream(response)
+                ended.append(True)
+
+            model._iter_stream_events = events
+            speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+            cuda.voice.order_replies(SimpleNamespace(
+                handlers=[model, SimpleNamespace(queue_in=generated, queue_out=sentences), speaker],
+                text_prompt_queue=prompts, cancel_scope=scope))
+            for instructions, words, complete in (
+                    ("Say hi", ["Hi"], 1), ("Cancel this", [], 1), ("Say hi", ["Hi"], 2)):
+                scope.new_response()
+                prompts.put(GenerateResponseRequest(runtime_config=config, response={
+                    "instructions": instructions, "output_modalities": ["text"]}))
+                *chunks, end = model.process(prompts.get_nowait())
+                list(speaker.process(end))
+                self.assertIsNone(end.error)
+                self.assertEqual(([chunk.text for chunk in chunks], len(ended)), (words, complete))
+        self.assertEqual(keys, ["Bearer none"] * 4)
 
     def test_isolated_stream_and_cancelled_retry(self):
         from queue import Queue
@@ -1372,8 +1499,9 @@ class Pipeline(Fixture):
                 retry.assert_called_once()
             self.assertIsNone(run("Next reply", **isolated))
             model.cleanup()
-        self.assertNotIn("Private notes", "\n".join(logs.output))
-        self.assertNotIn("PRIVATE", "\n".join(logs.output))
+        for value in ("Private notes", "Normal reply", "broken chunk", "Next reply", "/proc/self/fd/",
+                      "http://localhost", "PRIVATE"):
+            self.assertNotIn(value, "\n".join(logs.output))
         lines = record.read_text().splitlines()[1:]
         self.assertEqual(len(lines), 7)  # Warm-up and one POST per turn.
         self.assertNotIn("PRIVATE", "".join(lines))
@@ -1546,7 +1674,6 @@ class Context(Fixture):
         before = self.state.runtime_config.session.model_dump()
         for field, value in (
                 ("turn_detection.type", {"type": "semantic_vad"}), ("noise_reduction", {"type": "near_field"}),
-                ("turn_detection.min_interruption_words", {"type": "server_vad", "min_interruption_words": 2}),
                 ("transcription.language", {"language": "xx"})):
             refuse("session.update", "session.audio.input." + field,
                    {"type": "realtime", "instructions": "Changed.", "audio": {"input": {field.split(".")[0]: value}}})
@@ -1563,6 +1690,15 @@ class Context(Fixture):
                          (*("conversation_already_has_active_response",) * 2, "client"))
         self.assertTrue(self.state.in_response or self.state.response_pending)
         self.reply()
+
+    def test_a_session_chooses_how_many_words_interrupt_a_reply(self):
+        self.connect()
+        chosen = {"type": "server_vad", "min_interruption_words": 2, "false_interruption_timeout_ms": 900}
+        (updated,) = self.send("session.update", session={
+            "type": "realtime", "audio": {"input": {"turn_detection": chosen}}})
+        detection = updated.session.audio.input.turn_detection.model_dump()
+        self.assertEqual({key: detection[key] for key in chosen}, chosen)
+        self.assertEqual(self.service.session_min_interruption_words(self.session), 2)
 
     def test_link_checks_the_selected_request_and_recovers_after_an_overflow(self):
         self.connect(link=True)
@@ -1850,7 +1986,7 @@ class Context(Fixture):
         from queue import Queue
         from threading import Event
         from unittest.mock import Mock
-        import httpx
+        import httpx2
         from speech_to_speech.api.openai_realtime.service import RealtimeService
         from speech_to_speech.LLM.chat import make_user_message
 
@@ -1860,7 +1996,7 @@ class Context(Fixture):
                 service = RealtimeService(text_prompt_queue=queues[0], chat_size=30)
                 model, processor, voice = (
                     Mock(queue_in=q, queue_out=out, stream=countable, checks_call_stream=True, stop_event=Event(),
-                         request_timeout=httpx.Timeout(1)) for q, out in zip(queues, (*queues[1:], Queue())))
+                         request_timeout=httpx2.Timeout(1)) for q, out in zip(queues, (*queues[1:], Queue())))
                 cuda.voice.order_replies(
                     SimpleNamespace(handlers=[model, processor, voice], service=service, cancel_scope=Mock(),
                                     text_prompt_queue=queues[0]), Mock() if link else None)
@@ -2264,12 +2400,12 @@ class Context(Fixture):
             self.assertLess(self.stop_silent_reply(stop), 1)
 
     def test_a_cancel_while_the_model_connects_sends_no_prompt(self):
-        import httpcore
+        import httpcore2
 
         self.connect(link=True)
         self.model.client.context_tokens()  # Read once.
         self.link_items("Hello")
-        connect = httpcore.SyncBackend.connect_unix_socket
+        connect = httpcore2.SyncBackend.connect_unix_socket
 
         def cancelled(*args, **kwargs):
             stream = connect(*args, **kwargs)
@@ -2278,7 +2414,7 @@ class Context(Fixture):
             return stream
 
         self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
-        with patch.object(httpcore.SyncBackend, "connect_unix_socket", cancelled):
+        with patch.object(httpcore2.SyncBackend, "connect_unix_socket", cancelled):
             end, = self.model.process(self.prompts.get_nowait())
         self.assertIsNone(end.error)
         self.assertEqual(self.replies(), [])
@@ -2326,6 +2462,60 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 20})
         self.automatic("Hello")
         self.finished("incomplete", 20)
+
+    def test_a_cut_reply_that_resumes_after_noise_is_still_incomplete(self):
+        from speech_to_speech.pipeline.events import PipelineEvent, SpeechStartedEvent, SpeechStoppedEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
+
+        self.connect("limited")
+        self.accept("session.update", "session.updated", session={"type": "realtime", "audio": {"input": {
+            "turn_detection": {"type": "server_vad", "min_interruption_words": 2}}}})
+        for limit, status in ((20, "incomplete"), (301, "completed")):
+            with self.subTest(limit=limit):
+                self.accept("response.create", "response.created", response={
+                    "input": [self.user("Hello")], "output_modalities": ["audio"], "max_output_tokens": limit})
+                for output in self.model.process(self.prompts.get_nowait()):
+                    for event in self.processor.process(output):
+                        if isinstance(event, PipelineEvent):
+                            self.service.dispatch_pipeline_event(self.session, event)
+                        elif isinstance(event, EndOfResponse):
+                            terminal = event
+                        else:
+                            self.service.encode_audio_chunk(self.session, bytes(3200), event.response_key)
+                # The model is done, but its last sound is not.
+                started = self.service.dispatch_pipeline_event(
+                    self.session, SpeechStartedEvent(turn_id="noise", interrupt_response=True))
+                self.assertEqual([event.response.status for event in started if event.type == "response.done"],
+                                 ["cancelled"])
+                self.assertFalse(self.service.response.note_interrupting_event(
+                    self.session, SpeechStoppedEvent(turn_id="noise", discarded=True)))
+                self.assertIsNotNone(self.service.response.resume_suspended(self.session))
+                list(self.speaker.process(terminal))
+                *_, done = self.service.finish_response(self.session, response_key=terminal.response_key)
+                self.assertEqual(done.response.status, status)
+                if status == "incomplete":
+                    self.assertEqual(done.response.status_details.reason, "max_output_tokens")
+
+    def test_a_reply_waits_for_open_calls_only_right_after_another_result(self):
+        from openai.types.realtime import RealtimeConversationItemFunctionCall
+
+        self.connect("remembered")
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Look both up."))
+        for call in ("one", "two"):  # As a reply that makes both calls leaves them.
+            self.state.runtime_config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+                type="function_call", call_id=call, name="lookup", arguments="{}"))
+        self.accept("response.create", "response.created", response={"conversation": "auto"})
+        self.unit.cancel_scope.cancel()
+        self.service.finish_response(self.session, status="cancelled")
+        self.prompts.get_nowait()
+        self.accept("conversation.item.create", "conversation.item.created", item={
+            "type": "function_call_output", "call_id": "one", "output": "Done."})
+        (refused,) = self.send("response.create")
+        self.assertEqual(refused.error.type, "function_call_output_pending")
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("And now?"))
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        self.events()
+        self.assertIn("Still running: lookup({})", json.dumps(self.posts("/v1/responses")[-1]))
 
     def test_a_reply_cut_inside_a_tag_is_incomplete(self):
         for link in (False, True):
@@ -2807,28 +2997,48 @@ class Context(Fixture):
         self.assertEqual(self.state.runtime_config.session.instructions, None)
         self.accept("conversation.item.delete", "conversation.item.deleted", item_id="s1")
 
-    def test_a_heard_position_changes_nothing(self):
-        from unittest.mock import AsyncMock
+    def test_a_stopped_reply_ends_in_history_where_it_was_heard(self):
+        from speech_to_speech.api.openai_realtime import websocket_router
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.pipeline.events import PipelineEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
 
-        dispatch = AsyncMock()
-        self.assertIs(cuda.voice.trust_heard_position(dispatch), dispatch)
+        self.enterContext(patch.object(response, "_split_transcript", response._split_transcript))
+        self.enterContext(patch.object(response, "_log_heard", response._log_heard))
+        cuda.voice.keep_heard_wide_text()
+        speech = bytes(2 * 2 * response.PIPELINE_SAMPLE_RATE)  # Two seconds. Another test can change the rate.
+        self.enterContext(patch.object(websocket_router, "_dispatch_client_event", cuda.voice.trust_heard_position(
+            websocket_router._dispatch_client_event)))
         for link in (False, True):
             with self.subTest(link=link):
-                self.connect(link=link)
+                self.connect("remembered", link=link)
+                self.link_items("words one two three four five six seven eight nine")
+                self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+                for output in self.model.process(self.prompts.get_nowait()):
+                    for event in self.processor.process(output):
+                        if isinstance(event, PipelineEvent):
+                            self.service.dispatch_pipeline_event(self.session, event)
+                        elif isinstance(event, EndOfResponse):
+                            list(self.speaker.process(event))
+                        else:
+                            self.service.encode_audio_chunk(self.session, speech, event.response_key)
+                self.service.finish_response(self.session)
                 chat = self.state.runtime_config.chat
-                said = {"type": "message", "role": "assistant", "id": "said",
-                        "content": [{"type": "output_text", "text": "One two three."}]}
-                for item in (self.user("Count."), said, self.user("Go on.")):
-                    self.accept("conversation.item.create", "conversation.item.created", item=item)
+                *_, said = chat.copy().buffer
+                self.assertEqual(said.content[0].text, "reply one two three four five six seven eight nine")
                 before = chat.to_responses_api_chat()
-                self.assertIn("One two three.", json.dumps(before))
-                self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
-                for replying in (True, False):  # Also while the next reply is generated.
-                    for item in ("said", "unknown"):
-                        self.accept("conversation.item.truncate", None, item_id=item, content_index=0, audio_end_ms=0)
-                    self.assertEqual(chat.to_responses_api_chat(), before)
-                    if replying:
-                        self.reply()
+                self.accept("conversation.item.truncate", None, item_id="unknown", content_index=0, audio_end_ms=0)
+                self.assertEqual(chat.to_responses_api_chat(), before)
+                with self.assertLogs(level="DEBUG") as logs:
+                    self.accept("conversation.item.truncate", None, item_id=said.id, content_index=0,
+                                audio_end_ms=1000)
+                self.assertIn("kept in history", "\n".join(logs.output))
+                self.assertNotIn("one two", "\n".join(logs.output))
+                self.link_items("Go on.")
+                self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+                self.prompted()
+                answer, = (item for item in self.replies()[-1]["input"] if item["role"] == "assistant")
+                self.assertEqual(answer["content"][0]["text"], "reply one two three four")
 
     def test_an_empty_chat_still_counts_instructions_and_tools(self):
         self.connect()
@@ -2887,13 +3097,6 @@ class Context(Fixture):
         note = {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "The bridge is shut."}]}
         for link in (False, True):
             self.connect("remembered", link=link, instructions="Guide the user.")
-            serialize = self.model._serialize
-
-            def in_place(chat):
-                """speech-to-speech 1.1.0 moves the message to the prompt. Leave it where 358dbfe does."""
-                *before, last = serialize(chat)
-                return [*before, note, last]
-
             def ask(text):
                 self.accept("conversation.item.create", "conversation.item.created", item=self.user(text))
                 self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
@@ -2902,12 +3105,10 @@ class Context(Fixture):
 
             ask("Hello")
             self.accept("conversation.item.create", "conversation.item.created", item=note)
-            with self.subTest(link=link, serializer="pinned"):
-                self.assertIn("The bridge is shut.", json.dumps(ask("Can I cross?")))
-            with self.subTest(link=link, serializer="358dbfe"), patch.object(self.model, "_serialize", in_place):
-                *_, marked, last = ask("Which way, then?")
+            with self.subTest(link=link):
+                *_, marked, last = ask("Can I cross?")
                 self.assertEqual((marked, last), (
-                    self.user("[System message]\nThe bridge is shut.\n[/System message]"), self.user("Which way, then?")))
+                    self.user("[System message]\nThe bridge is shut.\n[/System message]"), self.user("Can I cross?")))
 
     def test_each_sentence_is_spoken_on_its_own_and_before_a_call(self):
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm
