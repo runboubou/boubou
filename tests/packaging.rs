@@ -1328,6 +1328,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         handlers.__path__ = []
         replies = types.ModuleType("speech_to_speech.api.openai_realtime.handlers.response")
         class ResponseHandler:
+            _record_audio_text = None
             def maybe_start_tool_followup_prefetch(self, conn_id):
                 return True
         replies.ResponseHandler = ResponseHandler

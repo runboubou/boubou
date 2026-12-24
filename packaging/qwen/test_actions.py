@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -40,6 +40,16 @@ TALK = {"type": "function", "name": "talk", "description": "Enable the speaker."
 NAMED = {"type": "function", "name": "talk"}
 CONTEXT = "[context, not said by the user]"
 EVENT = "[event, not said by the user]"
+
+
+@contextmanager
+def heard_wide_text(response):
+    """Apply keep_heard_wide_text() to the runner's response handler for one test."""
+    handler = response.ResponseHandler
+    with patch.multiple(response, _split_transcript=response._split_transcript, _log_heard=response._log_heard), \
+            patch.object(handler, "_record_audio_text", handler._record_audio_text):
+        voice.keep_heard_wide_text()
+        yield
 
 
 class Controls(unittest.IsolatedAsyncioTestCase):
@@ -614,8 +624,7 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.pipeline import transcript_logging
 
-        with patch.multiple(response, _split_transcript=response._split_transcript, _log_heard=response._log_heard):
-            voice.keep_heard_wide_text()
+        with heard_wide_text(response):
             for shown in (False, True):
                 with (self.subTest(log_transcripts=shown), patch.object(transcript_logging, "_log_transcripts", shown),
                       self.assertLogs(response.logger, "DEBUG") as logs):
@@ -1356,6 +1365,26 @@ class SpokenDigits(unittest.TestCase):
         with patch.dict(sys.modules, num2words=SimpleNamespace(num2words=lambda number: f"<{number}>")):
             self.assertEqual(voice.spell_numbers("Call 555-0142 at 5% off."),
                              "Call five five five, zero one four two at <5> percent off.")
+
+    @mlx_pin
+    def test_an_interrupted_reply_keeps_the_words_heard_and_the_written_number(self):
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+
+        text = "Call 555-0142 now, and then ask for Ann."
+        with heard_wide_text(response):
+            service = RealtimeService()
+            session = service.register()
+            service.response._record_audio_text(session, "item", text)
+            # The voice takes about as long for each character of what it says.
+            spoken = voice.spell_digits(text)
+            segments = service._state(session).assistant_audio_segments["item"]
+            segments[0][1:] = [len(spoken) * 1000] * 2
+            for said, heard in (("Call five five", "Call"), ("Call five five five, zero one four two now,", text[:18]),
+                                (spoken, text)):
+                self.assertEqual(response._heard_transcript(segments, len(said) * 1000 + 500), heard)
+            _, unheard = response._split_transcript(segments, 0)
+            self.assertEqual([part for part, *_ in unheard], [text])
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")

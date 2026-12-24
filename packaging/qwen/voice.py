@@ -127,7 +127,7 @@ def digit_words(number):
     return "plus " * (number[0] == "+") + ", ".join(groups)
 
 
-def spell_digits(text):
+def spell_digits(text, spell=digit_words):
     """Write phone numbers and codes as English digit words: 555-0142 is "five five five, zero one four two".
 
     Small voices garble such digits. Call this only for the voice, never for text that a person or app gets.
@@ -135,7 +135,7 @@ def spell_digits(text):
     letters = [character for character in text if character.isalpha()]
     if 2 * len(re.findall("[A-Za-z\u00c0-\u024f]", text)) < len(letters):
         return text
-    return NUMBER.sub(lambda match: digit_words(match[0]) if read_by_digit(match[0]) else match[0], text)
+    return NUMBER.sub(lambda match: spell(match[0]) if read_by_digit(match[0]) else match[0], text)
 
 
 def spell_numbers(text):
@@ -381,11 +381,20 @@ def keep_heard_wide_text():
     if split is None:
         return
 
+    # Upstream shares the time of a sentence between its characters. Give a number the length of its spoken words.
+    record = response.ResponseHandler._record_audio_text
+
+    def record_with_time(handler, conn_id, item_id, text):
+        record(handler, conn_id, item_id, spell_digits(
+            text, lambda number: number.ljust(len(digit_words(number)), "\0")))
+
+    def written(text):
+        return SPACE_BETWEEN_WIDE.sub("", text).replace("\0", "")
+
     def by_character(segments, played_samples):
         spaced = [[BETWEEN_WIDE.sub(" ", text), *rest] for text, *rest in segments]
         heard, unheard = split(spaced, played_samples)
-        return (SPACE_BETWEEN_WIDE.sub("", heard),
-                [(SPACE_BETWEEN_WIDE.sub("", text), start, end) for text, start, end in unheard])
+        return written(heard), [(written(text), start, end) for text, start, end in unheard]
 
     def log_heard(item_id, segments, heard, source):
         """Upstream writes these words to the debug log even without --log_transcripts."""
@@ -395,6 +404,7 @@ def keep_heard_wide_text():
             "Interrupted reply %s kept in history (%s): %s", item_id, source, transcript_for_log(heard))
 
     response._split_transcript, response._log_heard = by_character, log_heard
+    response.ResponseHandler._record_audio_text = record_with_time
 
 
 def disable_tool_prefetch():
