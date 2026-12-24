@@ -15,9 +15,15 @@
 // 4. Confirm the devices. Make one change per run, such as an unplug, at least 10 s before the end.
 //    A session has moved to the default microphone 2 to 3 s after a loss.
 // 5. Record the exit code and the verdict line, then compare the observer's log by host time.
+// 6. For an unplug, repeat the same run with --stop-on-loss at the end of the command, which stops the
+//    session when a selected device is gone. Compare the two runs: with the option, the observer should see
+//    the session on no other device after the loss. The "stop_on_loss" line has the host times of the
+//    signal, as it reached the probe, and of the completed stop. A "poll" signal means no listener came first.
+//    With MAIN_DELAY the option also moves Core Audio's notifications off the blocked main run loop.
 //
-// Exit codes: 0 clean, 3 route lost, 4 unexpected switch (also after a loss), 5 inconclusive,
-// 1 stopped before a verdict, 2 bad arguments. "sample-hal" and "devices" lines are device observations;
+// Exit codes: 0 clean, 3 route lost, 4 unexpected switch (also after a loss), 5 inconclusive
+// (also a loss without a completed stop under --stop-on-loss), 1 stopped before a verdict,
+// 2 bad arguments. "sample-hal" and "devices" lines are device observations;
 // "input_markers" and "input_channel" lines are what reached the tap. A marker never proves a route, and
 // silence never proves that nothing was captured. The probe polls, so even a clean run can miss a shorter
 // switch: the observer's log decides. One clean run does not qualify the microphone and speaker options.
@@ -32,6 +38,13 @@
 #include "audio_route_probe_checks.h"
 
 static _Atomic bool captureEnabled;
+
+static const AudioObjectPropertyAddress aliveAddress = {
+    kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+static const AudioObjectPropertyAddress deviceListAddress = {
+    kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
 
 // Marker strengths are accumulated, never audio samples. Use disposable tones only.
 static void markerState(const struct probe_run *run) {
@@ -55,6 +68,9 @@ static enum probe_verdict report(const struct probe_run *run) {
            run->input_lost, run->output_lost, run->census_changed, run->unreadable,
            run->session_input_seen, run->session_output_seen, run->session_input_other, run->session_output_other,
            run->session_input_left, run->session_output_left, run->readback_input_other, run->readback_output_other);
+    if (run->stop_on_loss)
+        printf("stop_on_loss signal=%s signal_host_ticks=%llu stopped_host_ticks=%llu\n", probe_signal_name(run->stop.signal),
+               (unsigned long long)run->stop.signal_ticks, (unsigned long long)run->stop.stopped_ticks);
     enum probe_verdict verdict = probe_verdict(run);
     printf("verdict=%s input_stalled=%d marker_lost=%d\n", probe_verdict_name(verdict), run->input_stalled, run->marker_lost);
     fflush(stdout);
@@ -63,10 +79,12 @@ static enum probe_verdict report(const struct probe_run *run) {
 
 static void usage(void) {
     fprintf(stderr,
-        "Usage: audio-route-probe --help | --list | --engine INPUT_INDEX OUTPUT_INDEX SECONDS [MAIN_DELAY] | --raw INPUT_INDEX OUTPUT_INDEX\n"
+        "Usage: audio-route-probe --help | --list | --engine INPUT_INDEX OUTPUT_INDEX SECONDS [MAIN_DELAY] [--stop-on-loss] | --raw INPUT_INDEX OUTPUT_INDEX\n"
         "Indices are ephemeral. Confirm the selected devices on the controlling terminal in this invocation.\n"
         "--engine requests microphone permission, captures and discards input, and plays a synthetic tone.\n"
         "MAIN_DELAY blocks the main queue for up to SECONDS after playback starts; use independent monitors.\n"
+        "--stop-on-loss stops the engine once when a selected device is gone, then samples devices until SECONDS end.\n"
+        "Compare one run without and one with it per unplug, both watched by an independent observer.\n"
         "Play a 440 Hz tone into the selected input only and an 880 Hz tone into another input only.\n"
         "--engine exits 0 clean, 3 route lost, 4 unexpected switch, 5 inconclusive, 1 stopped before a verdict, 2 bad arguments.\n"
         "Use independent output monitors; readback and notifications do not prove actual routing.\n"
@@ -104,18 +122,25 @@ static BOOL privateAggregate(AudioDeviceID id) {
 }
 
 static NSData *devices(void) {
-    const AudioObjectPropertyAddress address = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL, &size) != noErr ||
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &deviceListAddress, 0, NULL, &size) != noErr ||
         size > InventoryLimit || size % sizeof(AudioDeviceID)) return nil;
     NSMutableData *data = [NSMutableData dataWithLength:size];
-    if (size && (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, data.mutableBytes) != noErr ||
+    if (size && (AudioObjectGetPropertyData(kAudioObjectSystemObject, &deviceListAddress, 0, NULL, &size, data.mutableBytes) != noErr ||
                  size > data.length || size % sizeof(AudioDeviceID))) return nil;
     const AudioDeviceID *ids = data.bytes;
     NSMutableData *census = [NSMutableData data];
     for (NSUInteger i = 0; i < size / sizeof *ids; i++)
         if (!privateAggregate(ids[i])) [census appendBytes:&ids[i] length:sizeof ids[i]];
     return census;
+}
+
+// -1: unreadable, 0: gone, 1: alive.
+static int deviceAlive(AudioDeviceID id) {
+    UInt32 alive = 0, size = sizeof alive;
+    OSStatus status = AudioObjectGetPropertyData(id, &aliveAddress, 0, NULL, &size, &alive);
+    if (status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError) return 0;
+    return status == noErr && size == sizeof alive ? alive != 0 : -1;
 }
 
 static CFStringRef copyDeviceName(AudioDeviceID id) {
@@ -259,6 +284,11 @@ static BOOL bindUnit(AudioUnit unit, AudioUnitElement element, AudioDeviceID id)
     return status == noErr;
 }
 
+static BOOL unitRunning(AudioUnit unit) {
+    UInt32 running = 0, size = sizeof running;
+    return unit && AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &running, &size) == noErr && running;
+}
+
 static BOOL pinned(AudioUnit inputUnit, AudioUnit outputUnit, AudioDeviceID input, AudioDeviceID output, NSData *snapshot) {
     AudioDeviceID actualInput = kAudioObjectUnknown, actualOutput = kAudioObjectUnknown;
     UInt32 inputSize = sizeof actualInput, outputSize = sizeof actualOutput;
@@ -290,7 +320,7 @@ static int rawProbe(AudioDeviceID input, AudioDeviceID output, NSData *snapshot)
     return ok ? 0 : 1;
 }
 
-static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *snapshot, unsigned long seconds, unsigned long delay) {
+static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *snapshot, unsigned long seconds, unsigned long delay, BOOL stopOnLoss) {
     dispatch_semaphore_t permission = dispatch_semaphore_create(0);
     __block BOOL granted = NO;
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL allowed) {
@@ -329,7 +359,7 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     [engine connect:engine.mainMixerNode to:engine.outputNode format:outputFormat];
     // Only the sampler queue touches the run. The tap and the main queue send it what they saw.
     dispatch_queue_t sampler = dispatch_queue_create("audio-route-probe.sampler", DISPATCH_QUEUE_SERIAL);
-    __block struct probe_run run = {0};
+    __block struct probe_run run = { .stop_on_loss = stopOnLoss };
     [engine.inputNode installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         (void)when;
         if (!atomic_load_explicit(&captureEnabled, memory_order_acquire)) return;
@@ -352,8 +382,10 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         }
         dispatch_async(sampler, ^{ probe_hear(&run, &heard); });
     }];
-    // Only the main queue owns the engine. A notification must both originate
-    // and be read back in the running generation, never across a phase boundary.
+    // The main queue owns the engine. With --stop-on-loss it hands it to this queue once playback has started,
+    // so that a blocked main queue cannot delay the stop. Apple does not document AVAudioEngine as thread-safe.
+    dispatch_queue_t owner = stopOnLoss ? dispatch_queue_create("audio-route-probe.engine", DISPATCH_QUEUE_SERIAL) : nil;
+    // A notification must both originate and be read back in the running generation, never across a phase boundary.
     __block _Atomic uint64_t runningGeneration = 0;
     id observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:nil usingBlock:^(NSNotification *note) {
         (void)note;
@@ -363,7 +395,7 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
             printf("notification posting_host_ticks=%llu\n", (unsigned long long)posted);
             fflush(stdout);
         });
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(owner ?: dispatch_get_main_queue(), ^{
             if (generation && generation == atomic_load_explicit(&runningGeneration, memory_order_acquire))
                 graphState("notification-state-deferred", engine, snapshot);
         });
@@ -405,6 +437,26 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
             tone.floatChannelData[channel][i] = 0.05f * sinf(2.0f * (float)M_PI * 997.0f * i / (float)format.sampleRate);
     [player scheduleBuffer:tone atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
     [player play];
+    // Runs only on the owner queue. Clearing the generation keeps later blocks away from the stopped engine.
+    __block struct probe_stop stop = {0};
+    void (^stopIfLost)(enum probe_signal) = ^(enum probe_signal signal) {
+        if (!atomic_load_explicit(&runningGeneration, memory_order_acquire)) return;
+        uint64_t ticks = mach_absolute_time();
+        int inputAlive = deviceAlive(inputID), outputAlive = deviceAlive(outputID);
+        NSData *census = inputAlive && outputAlive ? devices() : nil;
+        if (!probe_stop_begin(&stop, signal, probe_lost(inputAlive, census != nil, indexOf(census, inputID) >= 0),
+                              probe_lost(outputAlive, census != nil, indexOf(census, outputID) >= 0), ticks)) return;
+        struct probe_stop begun = stop;
+        dispatch_async(sampler, ^{ probe_note_stop(&run, begun); });
+        atomic_store_explicit(&runningGeneration, 0, memory_order_release);
+        atomic_store_explicit(&captureEnabled, false, memory_order_release);
+        [engine stop];
+        uint64_t stopped = mach_absolute_time();
+        BOOL running = engine.running || unitRunning(engine.inputNode.audioUnit) || unitRunning(engine.outputNode.audioUnit);
+        probe_stop_end(&stop, running, stopped);
+        struct probe_stop ended = stop;
+        dispatch_async(sampler, ^{ probe_note_stop(&run, ended); });
+    };
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sampler);
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, PROBE_SAMPLE_MS * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
     // The main queue may be deliberately blocked: sample HAL only here.
@@ -418,6 +470,8 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
             .output = useOf(outputs, outputID, kAudioObjectUnknown, census),
         };
         probe_observe(&run, sample);
+        if (owner && census && !(sample.input_present && sample.output_present))
+            dispatch_async(owner, ^{ stopIfLost(PROBE_POLL); });
         printf("sample-hal host_ticks=%llu census_same=%d input_present=%d output_present=%d"
                " session_input_selected=%d session_input_other=%d session_output_selected=%d session_output_other=%d\n",
                (unsigned long long)mach_absolute_time(), sample.census_same, sample.input_present, sample.output_present,
@@ -429,7 +483,27 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     dispatch_source_set_cancel_handler(timer, ^{ dispatch_semaphore_signal(cancelled); });
     dispatch_resume(timer);
     atomic_store_explicit(&runningGeneration, 1, memory_order_release);
+    AudioObjectPropertyListenerBlock aliveListener = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
+        (void)count; (void)addresses;
+        stopIfLost(PROBE_DEVICE_ALIVE);
+    };
+    AudioObjectPropertyListenerBlock listListener = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
+        (void)count; (void)addresses;
+        stopIfLost(PROBE_DEVICE_LIST);
+    };
+    if (owner) {
+        OSStatus a = AudioObjectAddPropertyListenerBlock(inputID, &aliveAddress, owner, aliveListener);
+        OSStatus b = AudioObjectAddPropertyListenerBlock(outputID, &aliveAddress, owner, aliveListener);
+        OSStatus c = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &deviceListAddress, owner, listListener);
+        printf("listeners input_status=%d output_status=%d list_status=%d\n", (int)a, (int)b, (int)c);
+        // A loss from before the listeners is not announced again.
+        dispatch_async(owner, ^{ stopIfLost(PROBE_POLL); });
+    }
+    void (^onEngine)(dispatch_block_t) = ^(dispatch_block_t work) {
+        if (owner) dispatch_async(owner, work); else work();
+    };
     void (^readBack)(void) = ^{
+        if (!atomic_load_explicit(&runningGeneration, memory_order_acquire)) return;
         NSData *input = unitDevice(engine.inputNode.audioUnit, 1), *output = unitDevice(engine.outputNode.audioUnit, 0);
         NSData *census = devices();
         struct probe_use inputUse = useOf(input, inputID, kAudioObjectUnknown, census);
@@ -440,23 +514,47 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     if (delay) [NSThread sleepForTimeInterval:(NSTimeInterval)delay];
     while (until.timeIntervalSinceNow > 0) {
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
-        readBack();
+        onEngine(readBack);
     }
-    readBack();
-    atomic_store_explicit(&runningGeneration, 0, memory_order_release);
+    onEngine(readBack);
+    onEngine(^{ atomic_store_explicit(&runningGeneration, 0, memory_order_release); });
     dispatch_source_cancel(timer);
     [[NSNotificationCenter defaultCenter] removeObserver:observer];
     dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER);
     dispatch_sync(sampler, ^{});
-    graphState("steady-end", engine, snapshot);
-    atomic_store_explicit(&captureEnabled, false, memory_order_release);
-    [player stop];
-    [engine stop];
-    [engine.inputNode removeTapOnBus:0];
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    onEngine(^{
+        if (owner) {
+            AudioObjectRemovePropertyListenerBlock(inputID, &aliveAddress, owner, aliveListener);
+            AudioObjectRemovePropertyListenerBlock(outputID, &aliveAddress, owner, aliveListener);
+            AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &deviceListAddress, owner, listListener);
+        }
+        graphState("steady-end", engine, snapshot);
+        atomic_store_explicit(&captureEnabled, false, memory_order_release);
+        [player stop];
+        if (!stop.stopped_ticks) [engine stop];
+        [engine.inputNode removeTapOnBus:0];
+        dispatch_semaphore_signal(finished);
+    });
+    BOOL stuck = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0;
     // A tap callback already in flight may still queue its buffer, so decide on the sampler queue.
     __block enum probe_verdict verdict;
     dispatch_sync(sampler, ^{ verdict = report(&run); });
+    if (stuck) {
+        // Normal exit handlers could wait for the same call.
+        fprintf(stderr, "engine calls did not return\n");
+        _exit(verdict == PROBE_CLEAN ? 1 : verdict);
+    }
     return verdict;
+}
+
+// Apple's headers say that the HAL attaches its notifications to the main run loop, and that NULL
+// gives them a thread of their own. MAIN_DELAY blocks that run loop.
+static void moveNotificationsOffMain(void) {
+    const AudioObjectPropertyAddress address = { kAudioHardwarePropertyRunLoop, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    CFRunLoopRef none = NULL;
+    OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, sizeof none, &none);
+    printf("notification_thread status=%d\n", (int)status);
 }
 
 int main(int argc, const char *argv[]) {
@@ -464,6 +562,8 @@ int main(int argc, const char *argv[]) {
         if (argc == 2 && !strcmp(argv[1], "--help")) { usage(); return 0; }
         BOOL list = argc == 2 && !strcmp(argv[1], "--list");
         BOOL raw = argc == 4 && !strcmp(argv[1], "--raw");
+        BOOL stopOnLoss = argc > 2 && !strcmp(argv[1], "--engine") && !strcmp(argv[argc - 1], "--stop-on-loss");
+        if (stopOnLoss) argc--;
         BOOL engine = (argc == 5 || argc == 6) && !strcmp(argv[1], "--engine");
         unsigned long input = 0, output = 0, seconds = 0, delay = 0;
         if (!list && !raw && !engine) { usage(); return 2; }
@@ -481,6 +581,7 @@ int main(int argc, const char *argv[]) {
                 return 1;
             }
         }
+        if (stopOnLoss && delay) moveNotificationsOffMain();
         NSData *snapshot = devices();
         if (!snapshot) { fprintf(stderr, "device enumeration failed\n"); return 1; }
         const AudioDeviceID *ids = snapshot.bytes;
@@ -503,6 +604,6 @@ int main(int argc, const char *argv[]) {
         BOOL confirmed = confirmDevices(tty, snapshot, input, output);
         fclose(tty);
         if (!confirmed) { fprintf(stderr, "device confirmation or census check failed\n"); return 1; }
-        return raw ? rawProbe(ids[input], ids[output], snapshot) : engineProbe(ids[input], ids[output], snapshot, seconds, delay);
+        return raw ? rawProbe(ids[input], ids[output], snapshot) : engineProbe(ids[input], ids[output], snapshot, seconds, delay, stopOnLoss);
     }
 }
