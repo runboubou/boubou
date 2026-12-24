@@ -186,6 +186,22 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(encoder.options(data, case)[0], encoder.TALK)
         self.assertEqual(encoder.target(dict(offered=["one", "two"], expect=["talk", "two"])), [0.5, 0, 0.5])
 
+    def test_seed_and_scored_set_come_from_the_command_line(self):
+        for mode, options, seed, scored in (("train", [], 1, None), ("train", ["--seed", "3"], 3, None),
+                                            ("evaluate", [], 1, "b"), ("evaluate", ["--set", "reports"], 1, "reports")):
+            torch = MagicMock()
+            with patch.dict(sys.modules, {"torch": torch}), patch.object(encoder, "Encoder"), \
+                    patch.object(encoder, "digest", return_value=encoder.BASE), \
+                    patch.object(encoder.random, "seed") as python, \
+                    patch.object(encoder, "train") as train, patch.object(encoder, "evaluate") as evaluate, \
+                    patch.object(sys, "argv", ["encoder.py", mode, "model", "out", *options]):
+                encoder.main()
+            python.assert_called_once_with(seed)
+            torch.manual_seed.assert_called_once_with(seed)
+            self.assertEqual((train.call_count, evaluate.call_count), (mode == "train", mode == "evaluate"))
+            if scored:
+                self.assertEqual(evaluate.call_args.args[-1], scored)
+
     def test_selection_does_not_need_b(self):
         cases = [dict(kind="chat"), dict(kind="request", expect=["pick"])]
         self.assertEqual(encoder.threshold(cases, [(0.1, "pick"), (0.13, "pick")]), 0.13)
