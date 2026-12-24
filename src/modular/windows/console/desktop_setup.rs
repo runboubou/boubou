@@ -20,8 +20,9 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// How far the setup is, for the menu and the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setup {
-    /// Checks the PC or the files.
+    /// Checks the PC.
     Checking,
+    CheckingFiles,
     Downloading {
         done: u64,
         total: u64,
@@ -37,7 +38,7 @@ impl Setup {
     /// Beside BouBou's name.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Checking => "Checking",
+            Self::Checking | Self::CheckingFiles => "Checking",
             Self::Downloading { .. } => "Preparing",
             Self::Testing => "Testing",
             Self::Paused => "Paused",
@@ -58,11 +59,6 @@ impl Setup {
         }
     }
 
-    /// Whether the menu offers **Pause**.
-    pub(crate) fn can_pause(self) -> bool {
-        !matches!(self, Self::Paused | Self::Ready)
-    }
-
     /// What the person can do about it, in the menu and in the window.
     pub(crate) fn action(self) -> Option<(Action, &'static str)> {
         match self {
@@ -75,6 +71,7 @@ impl Setup {
     fn heading(self) -> &'static str {
         match self {
             Self::Checking => "Checking your computer",
+            Self::CheckingFiles => "Checking files",
             Self::Downloading { .. } => "Getting ready",
             Self::Testing => "Trying a local reply",
             Self::Paused => "Paused",
@@ -88,6 +85,15 @@ pub(crate) enum Action {
     Pause,
     Resume,
     TryAgain,
+}
+
+#[allow(dead_code)] // Called only by the desktop app.
+impl Action {
+    /// Whether this choice leaves the setup paused, also if it is already. One that ended before
+    /// the choice must not start paused the next time.
+    pub(crate) fn pauses(self, setup: Option<Setup>) -> bool {
+        self == Self::Pause && setup.is_some_and(|setup| setup != Setup::Ready)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,7 +137,7 @@ impl Page {
             ..Self::default()
         };
         match setup {
-            Setup::Checking | Setup::Testing => {}
+            Setup::Checking | Setup::CheckingFiles | Setup::Testing => {}
             Setup::Downloading { done, total } => {
                 let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
                 page.bar = Bar::Percent(percent);
@@ -182,7 +188,7 @@ impl Controls {
     pub(crate) fn unfinished(&self) -> bool {
         match *lock(self.menu) {
             None | Some(Setup::Ready) => false,
-            Some(Setup::Checking) => !self.complete.load(Ordering::Acquire),
+            Some(Setup::Checking | Setup::CheckingFiles) => !self.complete.load(Ordering::Acquire),
             Some(_) => true,
         }
     }
@@ -238,6 +244,7 @@ impl Work {
     ) -> Result<PathBuf> {
         let check = || self.check();
         select(&check)?;
+        self.show(Setup::CheckingFiles);
         // Holds the index digest of the runner that has replied.
         let proof = home.join("tested");
         let folder = download(&check, &|done, total| {
@@ -246,7 +253,7 @@ impl Work {
             self.show(if done < total {
                 Setup::Downloading { done, total }
             } else {
-                Setup::Checking
+                Setup::CheckingFiles
             });
         })
         .context(Failed::Download)?;

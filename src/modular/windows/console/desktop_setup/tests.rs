@@ -161,10 +161,8 @@ fn the_menu_follows_each_step_and_games_only_have_to_wait() {
             }
             seen.push(menu);
             match menu {
-                Setup::Checking => {
-                    // The second time, the PC has been checked.
-                    let _ = selected.send(());
-                }
+                Setup::Checking => selected.send(()).unwrap(),
+                Setup::CheckingFiles => {}
                 Setup::Downloading { .. } => downloaded.send(()).unwrap(),
                 Setup::Testing => replied.send(()).unwrap(),
                 Setup::Paused => panic!("nobody paused"),
@@ -173,10 +171,8 @@ fn the_menu_follows_each_step_and_games_only_have_to_wait() {
         },
     );
     assert_eq!(folder, Some(desk.home.join("runner")));
-    // The last check of the files can be too short to see.
-    if seen.get(2) == Some(&Setup::Checking) {
-        seen.remove(2);
-    }
+    // Each check of the files can be too short to see.
+    seen.retain(|&step| step != Setup::CheckingFiles);
     assert_eq!(seen, [Setup::Checking, part, Setup::Testing, Setup::Ready]);
     assert_eq!(desk.counts(), (1, 1));
 }
@@ -494,6 +490,14 @@ fn the_window_says_what_the_menu_says() {
             pause,
         ),
         (
+            Setup::CheckingFiles,
+            "Checking files",
+            keep,
+            Bar::Busy,
+            "",
+            pause,
+        ),
+        (
             half,
             "Getting ready",
             keep,
@@ -547,6 +551,19 @@ fn the_window_says_what_the_menu_says() {
             };
             assert_eq!(Page::new(Some(trouble), setup), page);
         }
+    }
+}
+
+#[test]
+fn a_second_click_on_pause_keeps_the_pause() {
+    for (action, setup, paused) in [
+        (Action::Pause, Some(Setup::Testing), true),
+        (Action::Pause, Some(Setup::Paused), true),
+        (Action::Pause, Some(Setup::Ready), false),
+        (Action::Pause, None, false),
+        (Action::Resume, Some(Setup::Paused), false),
+    ] {
+        assert_eq!(action.pauses(setup), paused, "{action:?} {setup:?}");
     }
 }
 

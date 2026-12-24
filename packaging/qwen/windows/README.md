@@ -199,10 +199,10 @@ why and offers **Try again**, or **Repair** for damaged files. Each launch check
 the files and replaces damaged ones.
 
 Until the runner is ready, a small window shows the same with a progress bar. It
-opens when a person starts the app, but not when Windows does, which passes
-`--background`. **Run in background**, Esc and closing hide it, and the setup goes
-on. Start the app again or choose **Show setup** in the menu to bring it back. It
-closes by itself once BouBou is ready.
+opens when a person starts the app, but not when Windows or a silent Setup does,
+which pass `--background`. **Run in background**, Esc and closing hide it, and
+the setup goes on. Start the app again or choose **Show setup** in the menu to
+bring it back. It closes by itself once BouBou is ready.
 
 An ordinary launch offers typing and spoken replies, but
 [no voice](#answer-games-from-the-desktop-app).

@@ -86,7 +86,8 @@ pub(crate) fn main() -> ExitCode {
     // SAFETY: this only sets flags of this process, which the programs it starts inherit.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let silent = has("--silent");
-    let result = match Setup::new() {
+    let background = silent || has(startup::BACKGROUND);
+    let result = match Setup::new(background) {
         Ok(setup) if has(RECOVER) => setup.recover(),
         Ok(setup) => setup.install().inspect(|()| {
             if !silent {
@@ -113,16 +114,19 @@ struct Setup {
     app: PathBuf,
     data: PathBuf,
     previous: PathBuf,
+    /// Whether nobody asked for BouBou, so its window stays closed.
+    background: bool,
 }
 
 impl Setup {
-    fn new() -> io::Result<Self> {
+    fn new(background: bool) -> io::Result<Self> {
         let local = dirs::data_local_dir().ok_or(ErrorKind::NotFound)?;
         let data = data_folder()?;
         Ok(Self {
             app: local.join(PACKAGE),
             previous: data.join(PREVIOUS),
             data,
+            background,
         })
     }
 
@@ -214,7 +218,7 @@ impl Setup {
         let mut copy = File::create(&path)?;
         copy.write_all(&fs::read(env::current_exe()?)?)?;
         copy.sync_all()?;
-        let command = format!("\"{}\" {RECOVER}", path.display());
+        let command = format!("\"{}\" {RECOVER} {}", path.display(), startup::BACKGROUND);
         if command.encode_utf16().count() > RUN_LIMIT {
             return Err(ErrorKind::InvalidFilename.into());
         }
@@ -297,7 +301,9 @@ impl Setup {
     }
 
     fn open(&self) {
-        let _ = Command::new(self.app.join(APP)).spawn();
+        let _ = Command::new(self.app.join(APP))
+            .args(self.background.then_some(startup::BACKGROUND))
+            .spawn();
     }
 }
 
@@ -375,6 +381,7 @@ mod tests {
             app: folder.join(PACKAGE),
             data: folder.join("BouBou"),
             previous: folder.join("BouBou").join(PREVIOUS),
+            background: true,
         };
         let write = |root: &Path, version: &str| {
             fs::create_dir_all(root.join("current")).unwrap();

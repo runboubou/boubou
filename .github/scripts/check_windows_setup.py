@@ -1,6 +1,7 @@
 """Install, update and recover the Windows desktop with BouBou Setup: it leaves a game alone, goes
 back when a version does not start, and finishes at the next sign-in after it was cut off."""
 
+import ctypes
 import os
 from pathlib import Path
 import shutil
@@ -62,9 +63,17 @@ class Machine:
                   file=sys.stderr)
         require(code == expected, f"{path.name} ended with {code}, not {expected}")
 
-    def settled(self, version, what):
-        """Version `version` runs, is what Windows lists, and nothing of a switch is left."""
-        smoke.wait(self.owner, f"BouBou to run {what}")
+    def settled(self, version, what, background=True):
+        """Version `version` runs, is what Windows lists, and nothing of a switch is left. It shows no
+        window of its own in the `background`, as when a person did not ask for it."""
+        window = smoke.wait(self.owner, f"BouBou to run {what}")
+        pid = smoke.wintypes.DWORD()
+        smoke.user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        query = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid.value}').CommandLine"
+        command = subprocess.run(["powershell", "-NoProfile", "-Command", query], check=True,
+                                 capture_output=True, text=True, timeout=60).stdout.strip()
+        require(APP in command and command.endswith("--background") == background,
+                f"BouBou was started as {command} {what}")
         require(self.installed() == version, f"{self.installed()} is installed {what}, not {version}")
         listed = smoke.value(UNINSTALL, "DisplayVersion")
         require(listed and listed[0] == version.split("-")[0], f"Windows lists {listed} {what}")
@@ -138,13 +147,13 @@ def check(machine, a, b, broken, game_folder):
     require(smoke.start(machine.exe, machine.env).wait(timeout=20) == 0, "The new version must step aside")
     smoke.wait(lambda: not machine.previous.exists(), "BouBou to finish the switch", 60)
     smoke.wait(lambda: smoke.value(smoke.RUN, RECOVERY) is None, "the recovery to end")
-    machine.settled(new, "after a cut with the new version there")
+    machine.settled(new, "after a cut with the new version there", background=False)
 
     # Cut off after the switch, and BouBou itself started first at the next sign-in.
     window = machine.owner()
     smoke.restore(smoke.RUN, RECOVERY, (command, winreg.REG_SZ))
     require(subprocess.run([a, "--recover"], env=machine.env, timeout=60).returncode == 0, "Recovery failed")
-    machine.settled(new, "after a cut that came after the switch")
+    machine.settled(new, "after a cut that came after the switch", background=False)
     require(machine.owner() == window, "Recovery restarted BouBou")
     machine.quit()
 

@@ -23,7 +23,7 @@ use windows_sys::Win32::{
 
 /// The value name in `Run` and in Startup apps' approvals.
 const NAME: &str = "BouBou";
-/// Windows starts BouBou with this alone. No window opens then.
+/// Windows starts BouBou with this alone, and so does Setup if nobody asked. No window opens then.
 pub(super) const BACKGROUND: &str = "--background";
 /// Set once the first launch has turned Start with Windows on.
 const OFFERED: &str = "StartWithWindowsOffered";

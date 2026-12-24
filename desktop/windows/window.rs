@@ -18,7 +18,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
             COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DeleteObject, FW_SEMIBOLD, GetDC,
             GetSysColor, GetSysColorBrush, GetTextMetricsW, HDC, HFONT, ReleaseDC, SelectObject,
@@ -48,9 +48,9 @@ use windows_sys::{
                 SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
                 SetDlgItemTextW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
                 ShowWindow, SystemParametersInfoW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-                WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_SETFOCUS,
-                WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP,
-                WS_VISIBLE,
+                WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETDPISCALEDSIZE,
+                WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_SYSMENU,
+                WS_TABSTOP, WS_VISIBLE,
             },
         },
     },
@@ -196,8 +196,9 @@ fn create() -> HWND {
                 add(window, class, id, style);
             }
             SetDlgItemTextW(window, BACKGROUND, wide("Run in background").as_ptr());
-            use_fonts(window);
-            center(window);
+            let dpi = GetDpiForWindow(window);
+            use_fonts(window, dpi);
+            center(window, dpi);
             place(window, false);
         }
         SetThreadDpiAwarenessContext(before);
@@ -226,11 +227,10 @@ unsafe fn add(window: HWND, class: PCWSTR, id: i32, style: u32) {
     }
 }
 
-/// Gives the controls the font of message boxes at the window's scale, larger for the heading.
-unsafe fn use_fonts(window: HWND) {
-    static FONTS: [AtomicPtr<c_void>; 2] = [const { AtomicPtr::new(ptr::null_mut()) }; 2];
-    // SAFETY: the structures are plain data of their declared sizes. A font is deleted only after
-    // every control has another one.
+/// The font of message boxes at this scale, and a larger one for the heading. The caller deletes
+/// both.
+fn fonts(dpi: u32) -> [HFONT; 2] {
+    // SAFETY: the structures are plain data of their declared sizes and outlive the calls.
     unsafe {
         let mut metrics: NONCLIENTMETRICSW = mem::zeroed();
         metrics.cbSize = mem::size_of::<NONCLIENTMETRICSW>() as u32;
@@ -239,13 +239,21 @@ unsafe fn use_fonts(window: HWND) {
             metrics.cbSize,
             (&raw mut metrics).cast(),
             0,
-            GetDpiForWindow(window),
+            dpi,
         );
         let mut font = metrics.lfMessageFont;
         let plain = CreateFontIndirectW(&font);
         font.lfHeight = font.lfHeight * 3 / 2;
         font.lfWeight = FW_SEMIBOLD as i32;
-        let large = CreateFontIndirectW(&font);
+        [plain, CreateFontIndirectW(&font)]
+    }
+}
+
+unsafe fn use_fonts(window: HWND, dpi: u32) {
+    static FONTS: [AtomicPtr<c_void>; 2] = [const { AtomicPtr::new(ptr::null_mut()) }; 2];
+    let [plain, large] = fonts(dpi);
+    // SAFETY: the window is alive. A font is deleted only after every control has another one.
+    unsafe {
         for id in [HEADING, DETAIL, AMOUNT, ACTION, BACKGROUND] {
             let font = if id == HEADING { large } else { plain };
             SendMessageW(GetDlgItem(window, id), WM_SETFONT, font as usize, 1);
@@ -313,21 +321,27 @@ unsafe fn set_place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
     unsafe { SetWindowPos(window, ptr::null_mut(), x, y, width, height, flags) };
 }
 
+/// The size of the window around its content.
+fn outer(line: i32, dpi: u32) -> (i32, i32) {
+    let (right, bottom) = size(line);
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right,
+        bottom,
+    };
+    // SAFETY: the rectangle is writable and outlives the call.
+    unsafe { AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, dpi) };
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+
 /// Gives the window the size for its content, in the middle of the main screen.
-unsafe fn center(window: HWND) {
-    // SAFETY: both rectangles are writable and outlive the calls.
+unsafe fn center(window: HWND, dpi: u32) {
+    // SAFETY: the rectangle is writable and outlives the call.
     unsafe {
         let mut screen: RECT = mem::zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut screen).cast(), 0);
-        let (right, bottom) = size(LINE.load(Ordering::Relaxed));
-        let mut frame = RECT {
-            left: 0,
-            top: 0,
-            right,
-            bottom,
-        };
-        AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, GetDpiForWindow(window));
-        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+        let (width, height) = outer(LINE.load(Ordering::Relaxed), dpi);
         let x = screen.left + (screen.right - screen.left - width) / 2;
         let y = screen.top + (screen.bottom - screen.top - height) / 2;
         set_place(window, x.max(screen.left), y.max(screen.top), width, height);
@@ -409,7 +423,13 @@ unsafe fn open(window: HWND, front: bool) {
     WAITING.store(false, Ordering::Relaxed);
     // SAFETY: the window belongs to this thread.
     unsafe {
-        update(window, page());
+        let page = page();
+        let closes = page.closes;
+        update(window, page);
+        if closes {
+            // Hiding it ended this timer, and there may be nothing to update.
+            SetTimer(window, CLOSE, CLOSE_AFTER, None);
+        }
         SetTimer(window, LOOK, LOOK_EVERY, None);
         ShowWindow(
             window,
@@ -442,7 +462,7 @@ unsafe fn look(window: HWND) {
         } else if CONTROLS.unfinished() {
             // The person may be in another window by now.
             open(window, false);
-        } else if page() != Page::new(None, Setup::Checking) {
+        } else if page().bar == Bar::Hidden {
             // The runner is ready, or the menu says what is wrong.
             WAITING.store(false, Ordering::Relaxed);
             KillTimer(window, LOOK);
@@ -491,11 +511,22 @@ unsafe extern "system" fn procedure(
                 SetBkColor(context, GetSysColor(COLOR_WINDOW));
                 return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
             }
+            // By itself, Windows would size the window as if fonts grew evenly with the scale.
+            WM_GETDPISCALEDSIZE => {
+                let dpi = wparam as u32;
+                let fonts = fonts(dpi);
+                let (cx, cy) = outer(line(window, fonts[0]), dpi);
+                for font in fonts {
+                    DeleteObject(font);
+                }
+                *(lparam as *mut SIZE) = SIZE { cx, cy };
+                return 1;
+            }
             WM_DPICHANGED => {
                 let to = *(lparam as *const RECT);
                 let (width, height) = (to.right - to.left, to.bottom - to.top);
                 set_place(window, to.left, to.top, width, height);
-                use_fonts(window);
+                use_fonts(window, (wparam & 0xffff) as u32);
                 let bar = shown().as_ref().is_some_and(|page| page.bar != Bar::Hidden);
                 place(window, bar);
             }
@@ -516,7 +547,7 @@ mod tests {
     use crate::windows::console::Trouble;
     use windows_sys::Win32::{
         Graphics::Gdi::{DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DrawTextW},
-        UI::WindowsAndMessaging::{GetWindowRect, GetWindowTextW},
+        UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, GetWindowTextW},
     };
 
     #[test]
@@ -629,9 +660,31 @@ mod tests {
                 }
             }
         }
-        // SAFETY: as above.
+        // SAFETY: as above, and the structures outlive the messages.
         unsafe {
-            ShowWindow(window, SW_SHOWNOACTIVATE);
+            // As Windows sends them when the window moves to a monitor with another scale.
+            for dpi in [120, 144, 192, 96] {
+                let mut to: RECT = mem::zeroed();
+                GetWindowRect(window, &mut to);
+                let mut size_there = SIZE { cx: 0, cy: 0 };
+                let wanted = (&raw mut size_there) as LPARAM;
+                assert_eq!(SendMessageW(window, WM_GETDPISCALEDSIZE, dpi, wanted), 1);
+                to.right = to.left + size_there.cx;
+                to.bottom = to.top + size_there.cy;
+                let both = dpi << 16 | dpi;
+                SendMessageW(window, WM_DPICHANGED, both, (&raw const to) as LPARAM);
+                let mut content: RECT = mem::zeroed();
+                GetClientRect(window, &mut content);
+                let (width, height) = size(LINE.load(Ordering::Relaxed));
+                assert!(content.right >= width && content.bottom >= height, "{dpi}");
+            }
+            // Opened again with nothing new to say, it still closes by itself.
+            *CONTROLS.menu.lock().unwrap() = Some(Setup::Ready);
+            open(window, false);
+            hide(window);
+            open(window, false);
+            assert_ne!(KillTimer(window, CLOSE), 0);
+            *CONTROLS.menu.lock().unwrap() = None;
             for (message, wparam) in [
                 (WM_CLOSE, 0),
                 (WM_COMMAND, BACKGROUND as usize),

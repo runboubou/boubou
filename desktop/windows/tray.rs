@@ -471,9 +471,7 @@ pub(super) fn act(action: SetupAction) {
         *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         return;
     }
-    // A setup that ended before the choice must not start paused the next time.
-    let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
-    let pause = action == SetupAction::Pause && setup.is_some_and(Setup::can_pause);
+    let pause = action.pauses(*SETUP.lock().unwrap_or_else(PoisonError::into_inner));
     PAUSED.store(pause, Ordering::Release);
     // If Windows does not keep the choice, it still holds until BouBou ends.
     let _ = pause::store(&Keys::user(), pause);

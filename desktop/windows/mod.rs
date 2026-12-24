@@ -101,6 +101,7 @@ pub fn main() -> ExitCode {
     if folder.join(owner::PREVIOUS).exists()
         && Command::new(folder.join(owner::SETUP))
             .arg(owner::RECOVER)
+            .args(background.then_some(startup::BACKGROUND))
             .spawn()
             .is_ok()
     {
