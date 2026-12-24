@@ -158,7 +158,7 @@ struct Runner {
     index: PathBuf,
     pin: String,
     game_folders: Vec<PathBuf>,
-    /// Whether games get held speech. False in an ordinary launch (#695).
+    /// Whether games get held speech. Only a developer's launch sets this (#695).
     held_speech: bool,
     approved: Approved,
 }
