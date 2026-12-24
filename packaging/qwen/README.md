@@ -254,9 +254,9 @@ Choose a Whisper entry explicitly for Chinese or Chinese/English conversations:
 | Kokoro | `kokoro:82m` | `kokoro:82m-whisper` |
 
 Whisper entries detect the input language and reply in that language. The Kokoro
-entry tells the model to reply in English when Kokoro does not speak that language,
-and repeats this beside a message in a script that Kokoro does not read, such as
-Korean. Qwen3-TTS
+entry tells the model to reply in English when Kokoro does not speak that language.
+Both Kokoro entries, and the one on Linux, ask for English again beside a message
+that is mostly in a script that Kokoro does not read, such as Korean. Qwen3-TTS
 uses automatic synthesis language and the `Vivian` voice in these entries;
 its default entries keep English with `Aiden`. `--language` names one of
 Qwen3-TTS's ten languages for any speaker: `--voice ryan --language de` starts

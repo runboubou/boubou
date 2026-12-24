@@ -960,7 +960,7 @@ async def check_kokoro_rule(voice):
                         to_responses_api_chat=Chat.to_responses_api_chat):
         for module, name in ((text_prompt, "build_text_system_prompt"), (voice_prompt, "build_voice_system_prompt")):
             setattr(module, name, runpy.run_path(module.__file__)[name])
-        voice["set_reply_language"](rule)
+        voice["set_reply_language"](rule, kokoro=True)
         with patch.multiple(language_model, build_text_system_prompt=text_prompt.build_text_system_prompt,
                             build_voice_system_prompt=voice_prompt.build_voice_system_prompt):
             runner = Runner()

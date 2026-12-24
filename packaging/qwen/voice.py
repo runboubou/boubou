@@ -786,6 +786,8 @@ LATIN = ("\0-\u036f\u1d00-\u1eff\u2000-\u2bff\u2c60-\u2c7f\u3200-\u33ff\ua720-\u
          "\ufb00-\ufb06\uff21-\uff5a\U0001d400-\U0001d7ff\U0001f000-\U0001faff")
 # What a Kokoro language reads besides Latin letters. The Chinese voice garbles kana.
 KOKORO_SCRIPTS = {"h": DEVANAGARI, "j": HAN + KANA, "z": HAN}
+# Thai, Lao, Burmese and Khmer have no spaces between words. A word has about four letters.
+UNSPACED = "\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff"
 
 
 def kokoro_text(codes, text):
@@ -793,10 +795,10 @@ def kokoro_text(codes, text):
     "Chinese letter" for each Han character, or mumble them. Digits, punctuation and symbols stay.
 
     A Greek letter on its own stays too: it is a symbol such as π, and the voice says its name. Text with
-    a Greek word, which is two letters in a row, loses all its Greek.
+    a Greek word, which is three letters in a row, loses all its Greek. Two can be a unit such as μΩ.
     """
     own = LATIN + "".join(KOKORO_SCRIPTS.get(code, "") for code in codes)
-    if not re.search(f"[{GREEK}]{{2}}", text):
+    if not re.search(f"[{GREEK}]{{3}}", text):
         own += GREEK
     other = re.compile(rf"(?![{own}])[^\W\d_]")
     left, unread = [], False
@@ -810,6 +812,19 @@ def kokoro_text(codes, text):
         elif not after:
             left.append(" ")
     return "".join(left)
+
+
+def needs_english(text):
+    """Whether most words of a message are in a script that no Kokoro voice reads, such as Korean.
+
+    Names in Latin letters are common in such messages, so "Visual Studio Code" and a link each count as one
+    word. A tie needs English: a reply that no voice can read would be silent.
+    """
+    unread = sum(len(re.findall(f"[{UNSPACED}]{{1,4}}", word)) or 1 for word in text.split()
+                 if kokoro_text(KOKORO_SCRIPTS, word) != word)
+    read = re.findall(rf"[{HAN}{KANA}]{{1,2}}|[{DEVANAGARI}]+", text)
+    read += re.findall(r"[A-Z]\S*(?:\s+[A-Z\d]\S*)*|[a-z\u00c0-\u024f]\S*", text)
+    return unread > 0 and unread >= len(read)
 
 
 def kokoro_language(voice, text, language, japanese=False):
@@ -2665,7 +2680,7 @@ def set_spoken_rules():
     )
 
 
-def set_reply_language(rule):
+def set_reply_language(rule, *, kokoro=False):
     """Install before the handlers import the builders. An opt-in speech recognition
     hint supplies the rule for that turn. Text and unrecognized speech use the profile."""
     from speech_to_speech.LLM import text_prompt, voice_prompt
@@ -2689,26 +2704,23 @@ def set_reply_language(rule):
 
     voice_prompt.build_voice_system_prompt = with_language(voice_prompt.build_voice_system_prompt, spoken=True)
     text_prompt.build_text_system_prompt = with_language(text_prompt.build_text_system_prompt)
-    if rule == KOKORO_RULE:
-        repeat_kokoro_rule()
+    if kokoro and rule in (KOKORO_RULE, "Always reply in English."):
+        repeat_kokoro_rule(rule)
 
 
-def repeat_kokoro_rule():
+def repeat_kokoro_rule(rule):
     """Ask for English right after a message in a script that no Kokoro voice reads, such as Korean. The
-    model can miss KOKORO_RULE, which comes before the whole conversation.
+    model can miss `rule`, which comes before the whole conversation.
 
     Only the prompt of a reply gets this, with both pins and for speech and text alike. The history keeps the
     message as it was. The system message does not change, so the model server can reuse all before the message.
     """
     from speech_to_speech.LLM.chat import Chat
 
-    def letters(text):
-        return sum(map(str.isalpha, text))
-
     def with_rule(serialize):
         def messages(chat, *args, **kwargs):
             system = chat.init_chat_message
-            if not system or not any(KOKORO_RULE in (part.text or "") for part in system.content):
+            if not system or not any(f"- {rule}" in (part.text or "") for part in system.content):
                 return serialize(chat, *args, **kwargs)
             chat = chat.copy()
             for i, item in reversed(list(enumerate(chat.buffer))):
@@ -2718,7 +2730,7 @@ def repeat_kokoro_rule():
                 text = " ".join(item.content[n].text for n in words)
                 if not text.strip() or text.startswith((CONTEXT_MARK, EVENT_MARK)):
                     continue
-                if letters(kokoro_text(KOKORO_SCRIPTS, text)) * 2 < letters(text):
+                if needs_english(text):
                     content = list(item.content)
                     last = content[words[-1]]
                     content[words[-1]] = last.model_copy(update={"text": f"{last.text}\n\nReply in English."})
@@ -4077,7 +4089,8 @@ def run(command, model, cache, manifest, *extra, prepare=None):
             options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
-        set_reply_language(reply_rule(model, options, extra))
+        set_reply_language(reply_rule(model, options, extra),
+                           kokoro=(option(extra, "--tts") or option(options, "--tts")) == "kokoro")
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         # That import points PyTorch's cache at the installed package. Correct it before the calls below:
         # they import modules that create the folder at once, and the runner would fail its integrity check.

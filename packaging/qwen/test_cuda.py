@@ -628,7 +628,7 @@ class KokoroText(unittest.TestCase):
         # A single Greek letter is a symbol, which the voice names.
         with self.assertNoLogs(cuda.voice.__name__, "WARNING"):
             for text in ("¿Qué tal? 12 €, cafe\u0301, Łódź, 5 µm, 1ª, ½, x², Ⅳ, Ｂ２, ①.", "Good 👍🏽 ❤️ 👩‍💻 1️⃣!", "٣ or ३ ฿?",
-                         "The value of π is 3.14.", "Δx is 2 Ω and α is 5°.", "12."):
+                         "The value of π is 3.14.", "Δx is 2 Ω and α is 5°.", "Turn 5 μΩ by Δθ, not π.", "12."):
                 self.assertEqual(self.say(text)[1], [text])
 
     def test_an_exact_line_fails(self):
@@ -2914,7 +2914,7 @@ class Context(Fixture):
                     texts = [item["content"][0]["text"] for item in generation["input"] if item.get("role") == "user"]
                     self.assertEqual(texts.count(""), 0 if any(texts) else 1)
 
-    def keep_prompt_rules(self, rule="Always reply in English."):
+    def keep_prompt_rules(self, rule="Always reply in English.", *, kokoro=False):
         """Install the prompt rules as the runner does, until the test ends."""
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm, text_prompt, voice_prompt
         from speech_to_speech.LLM.chat import Chat
@@ -2925,7 +2925,7 @@ class Context(Fixture):
             (text_prompt, "build_text_system_prompt"), (voice_prompt, "build_voice_system_prompt"))]
         for module, name, build in builders:
             self.enterContext(patch.object(module, name, build))
-        cuda.voice.set_reply_language(rule)
+        cuda.voice.set_reply_language(rule, kokoro=kokoro)
         for module, name, _ in builders:
             self.enterContext(patch.object(llm, name, getattr(module, name)))
 
@@ -2986,7 +2986,7 @@ class Context(Fixture):
     def test_a_message_that_no_kokoro_voice_can_read_asks_for_english_in_its_own_turn(self):
         rule, korean = cuda.voice.KOKORO_RULE, "한국의 수도에 대해 두 문장으로 알려 주세요."
         text = {"output_modalities": ["text"]}
-        self.keep_prompt_rules(rule)
+        self.keep_prompt_rules(rule, kokoro=True)
         from speech_to_speech.LLM import chat
         for name in ("_append_user_message", "_append_user_input"):
             self.enterContext(patch.object(chat, name, getattr(chat, name)))
@@ -3032,6 +3032,10 @@ class Context(Fixture):
         self.connect("remembered", instructions="You are Mara.")
         for spoken, other in (
                 (korean, True), ("Τι είναι αυτό;", True), ("สวัสดีครับ", True), ("كيف حالك؟", True), ("VS Code 설치 방법을 알려줘", True),
+                ("Kubernetes 설치해줘", True), ("iPhone 15 Pro Max 가격 알려줘", True), ("Visual Studio Code 설치해줘", True),
+                ("https://example.com/watch?v=a-b 이 영상 요약해줘", True), ("Что такое machine learning?", True),
+                ("ما هو Kubernetes؟", True), ("Machine learning คืออะไร", True), ("大谷翔平 선수 소개해줘", True),
+                ("Hola, me llamo Александр Петров.", False), ("请问안녕하세요是什么意思？", False),
                 ("What does 안녕하세요 mean?", False), ("What is π?", False), ("π?", False), ("12 + 30 = ?", False),
                 ("Was kann ich in Berlin sehen?", False), ("你好，请介绍一下北京。", False), ("東京はどこですか。", False),
                 ("नमस्ते, आप कैसे हैं?", False), ("Cafe\u0301, naïve, Łódź?", False)):
@@ -3041,7 +3045,7 @@ class Context(Fixture):
                 self.assertEqual(users()[-1], f"{spoken}\n\nReply in English." if other else spoken)
 
     def test_a_reply_to_a_tool_result_repeats_the_kokoro_rule_beside_the_users_message(self):
-        self.keep_prompt_rules(cuda.voice.KOKORO_RULE)
+        self.keep_prompt_rules(cuda.voice.KOKORO_RULE, kokoro=True)
         self.connect("action", instructions="You are Mara.")
         self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [self.NOTE]})
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("따라와 주세요."))
@@ -3056,13 +3060,26 @@ class Context(Fixture):
         self.assertEqual(sent[0], "따라와 주세요.\n\nReply in English.")
         self.assertEqual(sum("Reply in English." in text for text in sent), 1)
 
-    def test_another_reply_rule_stays_only_in_the_system_message(self):
-        for rule in ("Always reply in English.", "Reply in the language of the user's latest message."):
-            self.keep_prompt_rules(rule)
-            self.connect(instructions="You are Mara.")
-            self.automatic("안녕하세요.")
-            self.prompted()
-            self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"], "안녕하세요.")
+    def test_only_a_rule_that_asks_kokoro_for_english_is_repeated(self):
+        """The default profile, the only one here, always asks for English."""
+        english = "Always reply in English."
+        for rule, kokoro, repeated in (
+                (english, False, False), ("Reply in the language of the user's latest message.", False, False),
+                ("Always reply in Korean.", True, False), (english, True, True)):
+            with self.subTest(rule=rule, kokoro=kokoro):
+                self.keep_prompt_rules(rule, kokoro=kokoro)
+                self.connect(instructions="You are Mara.")
+                self.automatic("안녕하세요.")
+                self.prompted()
+                self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"],
+                                 "안녕하세요.\n\nReply in English." if repeated else "안녕하세요.")
+        # The app's own exact instructions are not the runner's rule.
+        self.connect(instructions=english)
+        self.send("session.update", session={"type": "realtime", "exact_instructions": True})
+        self.accept("response.create", "response.created", response={
+            "conversation": "none", "output_modalities": ["text"], "input": [self.user("안녕하세요.")]})
+        self.assertEqual(self.prompted(), english)
+        self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"], "안녕하세요.")
 
     def test_link_keeps_the_settings_of_one_app_from_the_next(self):
         self.keep_prompt_rules()

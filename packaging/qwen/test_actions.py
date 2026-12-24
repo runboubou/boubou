@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import Future
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -1302,6 +1303,25 @@ voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready())
         done = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(Path(__file__).parent), platform],
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(done.stderr.splitlines()[-1:], ["ready"], done.stderr[-4000:])
+
+    def test_only_the_selected_kokoro_voice_asks_for_english_again(self):
+        class Installed(Exception):
+            pass
+
+        for profile, extra, rule, kokoro in (
+                ("kokoro", (), "Always reply in English.", True),
+                ("kokoro", ("--tts", "pocket"), "Always reply in English.", False),
+                ("pocket", ("--tts=kokoro",), "Always reply in English.", True),
+                ("kokoro", ("--kokoro-lang-code", "auto"), voice.KOKORO_RULE, True)):
+            with self.subTest(profile=profile, extra=extra), patch.dict(os.environ), \
+                    patch.object(sys, "pycache_prefix", sys.pycache_prefix), \
+                    patch.object(voice, "private_channel", lambda: (nullcontext(), "a" * 64)), \
+                    patch.object(voice, "set_reply_language", side_effect=Installed) as install:
+                os.environ.pop("BOUBOU_REPLY_LANGUAGE", None)
+                with self.assertRaises(Installed):
+                    voice.run("serve", "test", "cache", "manifest", *extra,
+                              prepare=lambda *_: (["--tts", profile], nullcontext()))
+                install.assert_called_once_with(rule, kokoro=kokoro)
 
 
 if __name__ == "__main__":
