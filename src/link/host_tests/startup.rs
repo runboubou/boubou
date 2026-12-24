@@ -27,11 +27,17 @@ const EPOCH: &str = "k3h9x0qa";
 
 /// Loads until the file `loaded` appears, then passes each connection on to the test's own port.
 /// The file `end` holds its exit status, or nothing to go on, and an event of up to 125 bytes to
-/// send before that.
+/// send before that. If the file `stubborn` exists at its start, it only closes its connection
+/// then, and ignores SIGTERM. It fails to start while another one runs.
 const RUNNER: &str = r#"
-import os, pathlib, socket, sys, threading, time
+import fcntl, os, pathlib, signal, socket, sys, threading, time
 folder = pathlib.Path(__file__).parent
 assert os.environ["BOUBOU_LINK_KEY"]
+alone = open(folder / "alone", "w")
+fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+stubborn = (folder / "stubborn").exists()
+if stubborn:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 while not (folder / "loaded").exists():
     time.sleep(0.01)
 def pump(source, target):
@@ -48,7 +54,9 @@ def end():
     if event:
         client.sendall(b"\x81" + bytes([len(event)]) + event)
         time.sleep(0.6)
-    if status:
+    if stubborn:
+        client.shutdown(socket.SHUT_RDWR)
+    elif status:
         os._exit(int(status))
 threading.Thread(target=end, daemon=True).start()
 listener = socket.socket(fileno=int(os.environ["BOUBOU_RUNNER_SOCKET"]))
@@ -550,6 +558,7 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
             move |m: &Value| m["error"]["code"] == "not_ready" && m["error"]["fix"] == fix
         };
         let failed = "Open BouBou to see what went wrong, then choose Retry.";
+        let paused = "Open BouBou and choose Resume to finish the setup.";
         let reader = home.add(READER);
         let mut reading = App::hello(&reader, 2, READER, EPOCH);
         let first = reading.until(EPOCH, told(GETTING_READY));
@@ -558,13 +567,15 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
         reading.until(EPOCH, told(failed));
         assert_eq!(*window.lock().unwrap(), [SECRET]);
         assert!(!json!(reader.host()).to_string().contains("mara"));
-        act(Action::Start);
-        reading.until(EPOCH, told(GETTING_READY));
-        act(Action::Pause);
-        reading.until(
-            EPOCH,
-            told("Open BouBou and choose Resume to finish the setup."),
-        );
+        // The person can choose Pause just before the window shows the failure.
+        for retry in [false, true] {
+            if retry {
+                act(Action::Start);
+                reading.until(EPOCH, told(GETTING_READY));
+            }
+            act(Action::Pause);
+            reading.until(EPOCH, told(paused));
+        }
         prepare.send(Ok(())).unwrap();
         act(Action::Start);
         reading.until(EPOCH, told(GETTING_READY));
@@ -589,6 +600,8 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
         assert_eq!(window.lock().unwrap().len(), 2);
 
         fs::remove_file(&end).unwrap();
+        let stubborn = package.folder.0.join("stubborn");
+        fs::write(&stubborn, "").unwrap();
         act(Action::Start);
         reading.until(EPOCH, told(GETTING_READY));
         prepare.send(Ok(())).unwrap();
@@ -596,6 +609,24 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
         assert_eq!(again["b"], first["b"]);
         assert!(again["s"].as_u64() > lost["s"].as_u64());
         assert_eq!(reading.answer(EPOCH, 3, "Hi.")["text"], "Hello.");
+
+        // This runner takes ten seconds to go. The app and the window hear of it at once, and
+        // the next runner waits.
+        fs::write(end.with_extension("partial"), "\n").unwrap();
+        fs::rename(end.with_extension("partial"), &end).unwrap();
+        let since = Instant::now();
+        reading.until(EPOCH, told(failed));
+        reading.heartbeats(EPOCH);
+        assert_eq!(window.lock().unwrap().len(), 3);
+        fs::remove_file(&end).unwrap();
+        fs::remove_file(&stubborn).unwrap();
+        prepare.send(Ok(())).unwrap();
+        act(Action::Start);
+        reading.until(EPOCH, told(GETTING_READY));
+        assert!(since.elapsed() < Duration::from_secs(8));
+        reading.until(EPOCH, welcomed(EPOCH));
+        assert!(since.elapsed() > Duration::from_secs(9));
+        assert_eq!(reading.answer(EPOCH, 4, "Hi.")["text"], "Hello.");
         drop(quit);
         app_loop.join().unwrap().unwrap();
     });

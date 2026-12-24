@@ -297,8 +297,6 @@ impl Game {
             && epoch.talking
         {
             epoch.lose_runner(&mut link.out, now);
-            // The app hears of it even if the runner takes a moment to go.
-            publish_current(&self.writer, link, now);
         }
         link.out.runner.clear();
     }

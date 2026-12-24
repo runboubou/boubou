@@ -359,6 +359,8 @@ pub(crate) fn answer(
         let mut download: Option<thread::ScopedJoinHandle<'_, Result<()>>> = None;
         let mut assistance = Assistance::Waiting;
         let mut running = None;
+        // A runner can take over ten seconds to go. The apps still need answers meanwhile.
+        let mut stopping: Option<thread::ScopedJoinHandle<'_, ()>> = None;
         let mut selected: Option<(usize, String)> = None;
         let mut previous = None;
         let mut ready = false;
@@ -367,6 +369,7 @@ pub(crate) fn answer(
         let mut setting_up = false;
         let mut failed = false;
         loop {
+            let mut unused: Option<(Server, Session)> = None;
             for action in actions.try_iter() {
                 match action {
                     Action::Quit => return Ok(()),
@@ -387,6 +390,7 @@ pub(crate) fn answer(
                     Action::Pause if !ready => {
                         stop.store(true, Ordering::Release);
                         paused = true;
+                        failed = false;
                         requested = false;
                         show(Status::Paused);
                     }
@@ -397,6 +401,10 @@ pub(crate) fn answer(
                         paused = false;
                         failed = false;
                         requested = !ready;
+                        if requested {
+                            // The setup itself can still have to wait for the last runner to go.
+                            show(Status::Checking);
+                        }
                     }
                     Action::Remove
                         if ready
@@ -405,6 +413,9 @@ pub(crate) fn answer(
                             && download.is_none()
                             && games.iter().all(|game| game.reserved().is_none()) =>
                     {
+                        if let Some(task) = stopping.take() {
+                            task.join().expect("runner stop");
+                        }
                         install.remove()?;
                         show(Status::Removed);
                         return Ok(());
@@ -458,7 +469,7 @@ pub(crate) fn answer(
                 games[*index].runner_lost(Instant::now());
                 cancel.store(true, Ordering::Release);
                 assistance = Assistance::Waiting;
-                running = None;
+                unused = running.take();
                 ready = false;
                 failed = true;
                 show(Status::Attention(error.to_string()));
@@ -471,7 +482,7 @@ pub(crate) fn answer(
                 if !setting_up {
                     stop.store(true, Ordering::Release);
                 }
-                running = None;
+                unused = unused.or(running.take());
                 selected = None;
             }
             if download.as_ref().is_some_and(|t| t.is_finished()) {
@@ -487,24 +498,30 @@ pub(crate) fn answer(
             if job.as_ref().is_some_and(|task| task.is_finished()) {
                 setting_up = false;
                 let result = job.take().unwrap().join().expect("desktop worker");
-                if !stop.load(Ordering::Acquire) {
-                    match result {
-                        Ok((server, session, key)) => {
+                let wanted = !stop.load(Ordering::Acquire);
+                match result {
+                    Ok((server, session, key)) => {
+                        unused = Some((server, session));
+                        if wanted {
                             ready = true;
                             previous = None;
                             if let Some((index, _)) = &selected {
                                 // Game::tick opens a fresh conversation before sending any app input.
                                 games[*index].runner_key = key;
-                                running = Some((server, session));
+                                running = unused.take();
                             }
                         }
-                        Err(error) => {
-                            failed = true;
-                            ready = false;
-                            show(Status::Attention(error.to_string()));
-                        }
                     }
+                    Err(error) if wanted => {
+                        failed = true;
+                        ready = false;
+                        show(Status::Attention(error.to_string()));
+                    }
+                    Err(_) => {}
                 }
+            }
+            if let Some(runner) = unused {
+                stopping = Some(scope.spawn(move || drop(runner)));
             }
             if selected.is_none() && (job.is_none() || setting_up) {
                 selected = games.iter().enumerate().find_map(|(index, game)| {
@@ -522,7 +539,9 @@ pub(crate) fn answer(
             let eligible = selected
                 .as_ref()
                 .filter(|(index, _)| games[*index].eligible());
-            if job.is_none() && running.is_none() && (requested || eligible.is_some()) {
+            // Two runners at once could need more memory than the Mac has.
+            let stopped = stopping.as_ref().is_none_or(|task| task.is_finished());
+            if job.is_none() && running.is_none() && stopped && (requested || eligible.is_some()) {
                 let stop = &stop;
                 stop.store(false, Ordering::Release);
                 let show = &show;
