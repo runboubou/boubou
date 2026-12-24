@@ -387,16 +387,15 @@ PAUSE = re.compile(rf"""
       | \n\s*+ )
     (?= [^\s\0—…、。，；！？] )
 """, re.VERBOSE)
-PAUSE_LENGTH = 4
+PAUSE_LENGTH = 2
 
 
 def with_pauses(text):
     """Put a \\0 before the word after a pause for each letter that the voice could say in that time.
 
-    A test on a Mac stopped "One, two, three, four, five" 3.4 s after its start, before "five". At 12 letters a
-    second that fits 3.3 to 6.2 letters for each comma. This is one voice at one pace, so the kept words can
-    still be a few off. The other marks get the same as a guess. A Chinese or Japanese character takes about
-    as long as four letters, so one is the guess there.
+    Two letters fit best for counts from one to thirty, on a Mac with Qwen3-TTS and on Linux with four voices.
+    More are better for a finished reply and worse while the voice still speaks. The other marks get the same as
+    a guess. A Chinese or Japanese character takes about as long as four letters, so one is the guess there.
     """
     def pause(match):
         wide = max(match[0][0], text[match.end()]) >= "\u2e80"

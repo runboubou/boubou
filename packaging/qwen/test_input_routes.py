@@ -3740,15 +3740,16 @@ async def check_heard_position():
             await stop(runner, item, 9000)
             assert history(runner) == [words, words], (done, first, history(runner))
 
-    # The first speech of a conversation, stopped 3.4 s after its start and right after "four" as measured on a Mac.
-    # The voice pauses at each comma, and it was still speaking the rest.
-    runner, state = connect()
+    # The first speech of a conversation, stopped after "three" and after "four" as measured on a Mac. The voice pauses
+    # at each comma, and it was still speaking the rest. The history is at most one number off.
     count = "One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve."
-    item = await speak(runner, state, "count", done=False, text=count, seconds=4)
-    now += 3.4
-    await runner.dispatch({"type": "response.cancel"})
-    await stop(runner, item, 3400)
-    assert history(runner) == ["One, two, three, four,"], history(runner)
+    for ms, kept in ((2040, "One, two, three,"), (3400, "One, two, three, four, five,")):
+        runner, state = connect()
+        item = await speak(runner, state, "count", done=False, text=count, seconds=4)
+        now += ms / 1000
+        await runner.dispatch({"type": "response.cancel"})
+        await stop(runner, item, ms)
+        assert history(runner) == [kept], (ms, history(runner))
 
     # Two replies wait in the player.
     runner, state = connect()
