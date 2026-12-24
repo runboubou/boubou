@@ -5,7 +5,6 @@ use super::{desktop_setup, mic::MicError};
 use crate::windows::{
     adapter::Unfit,
     exit::ModelStopped,
-    playback::PlaybackError,
     verify::{NoSpace, Unverified, download::disconnected},
 };
 use std::borrow::Cow;
@@ -41,8 +40,6 @@ pub(crate) enum Trouble {
     Memory,
     /// The card's driver is too old.
     Driver,
-    /// The sound output was lost during a game.
-    Sound,
     /// The local model's process ended by itself.
     Model,
     /// Anything else: the runner, lock file, game folder, mailbox or playback failed.
@@ -66,7 +63,6 @@ impl Trouble {
             Self::OldCard => "BouBou cannot run on this graphics card.",
             Self::Memory => "This graphics card has too little memory.",
             Self::Driver => "The NVIDIA driver is too old.",
-            Self::Sound => "The sound output stopped or changed.",
             Self::Model => "The local model stopped.",
             Self::Failed => "BouBou stopped answering games.",
         }
@@ -87,7 +83,6 @@ impl Trouble {
             Self::Card => "If you have one, install its driver, then try again.",
             Self::OldCard | Self::Memory => "It needs an NVIDIA RTX card with 8 GB or more.",
             Self::Driver => "Install version 616.92 or later, then try again.",
-            Self::Sound => "Check your speakers or headset, then try again.",
             Self::Prepare | Self::Model | Self::Failed => {
                 "Try again, or quit BouBou and start it again."
             }
@@ -128,8 +123,6 @@ impl From<anyhow::Error> for Trouble {
                 Unfit::Memory => Self::Memory,
                 Unfit::Driver => Self::Driver,
             }
-        } else if let Some(PlaybackError::OutputLost) = error.downcast_ref() {
-            Self::Sound
         } else if let Some(space) = error.downcast_ref() {
             Self::Space(*space)
         } else if let Some(failed) = error.downcast_ref() {
@@ -207,14 +200,16 @@ impl From<MicError> for VoiceOff {
 
 #[cfg(test)]
 mod tests {
+    use super::super::desktop_state::SILENT;
     use super::*;
     use crate::windows::{
-        adapter::select_card, exit::unclean, turn::playback, verify::runner_until,
+        adapter::select_card, exit::unclean, playback::PlaybackError, turn::playback,
+        verify::runner_until,
     };
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 17] = [
+    const TROUBLES: [Trouble; 16] = [
         Trouble::Options,
         Trouble::VoiceProgram,
         Trouble::Occupied,
@@ -229,7 +224,6 @@ mod tests {
         Trouble::OldCard,
         Trouble::Memory,
         Trouble::Driver,
-        Trouble::Sound,
         Trouble::Model,
         Trouble::Failed,
     ];
@@ -247,6 +241,7 @@ mod tests {
     fn every_reason_is_a_short_cause_and_a_short_action() {
         let mut reasons = TROUBLES.map(|why| (why.cause(), why.advice())).to_vec();
         reasons.extend(VOICE_OFF.map(|why| (why.cause(), why.advice().into())));
+        reasons.push((SILENT[0], SILENT[1].into()));
         for (cause, advice) in &reasons {
             for line in [*cause, &**advice] {
                 assert!(line.ends_with('.') && line.len() <= 60, "{line}");
@@ -335,8 +330,6 @@ mod tests {
                 unclean(71).context(desktop_setup::Failed::Reply),
                 Trouble::Model,
             ),
-            (playback(PlaybackError::OutputLost), Trouble::Sound),
-            (playback(PlaybackError::OutputUnavailable), Trouble::Failed),
             (playback(PlaybackError::QueueFull), Trouble::Failed),
             (playback(PlaybackError::Storage), Trouble::Failed),
         ] {
