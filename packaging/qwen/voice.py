@@ -963,6 +963,97 @@ def kokoro_language(voice, text, language, japanese=False):
     return "en" if language == "ko" else language
 
 
+class _Cancelled(RuntimeError):
+    """The reply was stopped. What the model has read is still right."""
+
+
+class KeptPrompt:
+    """What the MLX model has read of the active conversation, so that a reply reads only what is new.
+
+    Qwen3.5 mixes attention with recurrent layers. Attention can be cut back to any token, but a recurrent
+    state cannot. So keep a few of those, each from the start of a message, and cut attention back to one."""
+
+    def __init__(self):
+        self.chat = self.layers = None
+        self.tokens, self.saved, self.apart = [], [], False
+
+    def clear(self):
+        """Any thread can do this between two replies. Only the model's own thread can read the cache."""
+        if self.layers is not None:
+            import mlx.core as mx
+            self.__init__()
+            mx.clear_cache()
+
+    def _go_back(self, model, tokens):
+        """Return to the last saved place that this prompt shares. Give its number of tokens."""
+        from mlx_lm.models.cache import make_prompt_cache
+
+        same = len(os.path.commonprefix([self.tokens, tokens[:-1]]))
+        self.saved = [saved for saved in self.saved if saved[0] <= same]
+        done, states = self.saved[-1] if self.saved else (0, [])
+        self.tokens = tokens[:done]
+        if not self.saved:
+            self.layers = make_prompt_cache(model)
+        for layer, state in zip(self.layers, states):
+            if layer.is_trimmable():
+                layer.trim(layer.offset - done)
+            else:
+                layer.state = list(state)
+        return done
+
+    def read(self, generate, chat, once, model, tokenizer, prompt, **options):
+        """Generate like stream_generate. Without a chat the request is private. `once` marks a reply with its own
+        settings."""
+        import mlx.core as mx
+        from mlx_lm.generate import generate_step, generation_stream, wired_limit
+        from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
+
+        # As in stream_generate, the template can have written this token already.
+        written = tokenizer.bos_token is not None and prompt.startswith(tokenizer.bos_token)
+        tokens = tokenizer.encode(prompt, add_special_tokens=not written)
+        if chat is not None:
+            if chat is not self.chat:
+                self.clear()
+            # Other instructions or tools share nothing. After one such reply the conversation usually goes on
+            # as before, so leave its cache alone. An app that sends its own every time gets it with the second.
+            first = self.saved[0][0] if self.saved else 0
+            self.apart = once and not self.apart and tokens[:first] != self.tokens[:first]
+        try:
+            # Other cache types cannot go back safely. A sliding window, for example, forgets old tokens.
+            if chat is None or self.apart or not all(
+                    type(layer) in (ArraysCache, KVCache) for layer in self.layers or make_prompt_cache(model)):
+                # This needs a second cache. Never hold two of a long conversation: the next reply reads it again.
+                if len(tokens) > MLX_CONTEXT_TOKENS // 2:
+                    self.clear()
+                yield from generate(model, tokenizer, prompt, **options)
+                return
+            self.chat = chat
+            message = tokenizer.convert_tokens_to_ids("<|im_start|>")
+            starts = [at for at, token in enumerate(tokens) if token == message]
+            done = self._go_back(model, tokens)
+            with wired_limit(model, [generation_stream]):
+                # After the instructions, and before the last message. That can be the status of a running call,
+                # which moves to the end of every prompt.
+                for start in sorted({*starts[1:2], *starts[-2:-1]}):
+                    if start <= done:
+                        continue
+                    for _ in generate_step(mx.array(tokens[done:start]), model, prompt_cache=self.layers,
+                                           **{**options, "max_tokens": 0}):
+                        pass
+                    # The layers replace these arrays and never write into them.
+                    states = [None if layer.is_trimmable() else list(layer.state) for layer in self.layers]
+                    mx.eval(states)
+                    self.saved.append((start, states))
+                    del self.saved[1:-2]
+                    self.tokens, done = tokens[:start], start
+            yield from generate(model, tokenizer, tokens[done:], prompt_cache=self.layers, **options)
+        except _Cancelled:
+            raise
+        except Exception:
+            self.clear()
+            raise
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import logging
@@ -1012,6 +1103,7 @@ def order_replies(unit, link_line=None):
     mlx_overflow = None
     fill_context = False
     chosen_budget = None
+    kept, conversation, once = KeptPrompt(), None, False
     mlx = getattr(model, "backend", None) == "mlx"
     # Only speech-to-speech 358dbfe can resume a reply. Only MLX uses the budgets.
     keep_budget = None
@@ -1195,6 +1287,7 @@ def order_replies(unit, link_line=None):
         if session is None or session.released_at is not None or not acquire(key, generation):
             raise RuntimeError("History compaction was interrupted.")
         try:
+            kept.clear()  # The summary replaces what it holds, and needs memory of its own.
             result = compact(snapshot)
             summary = result.user_summary
             return result
@@ -1403,7 +1496,7 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
-        nonlocal link_turn, fill_context, reading, chosen_budget
+        nonlocal link_turn, fill_context, reading, chosen_budget, conversation, once
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -1440,6 +1533,10 @@ def order_replies(unit, link_line=None):
         token = _prompt_flags.set(request._boubou_prompt_flags)
         try:
             runtime = request.runtime_config
+            conversation = None if is_out_of_band(request.response) else runtime.chat
+            once = (any(getattr(request.response, field, None) is not None
+                        for field in ("tools", "tool_choice", "instructions", "output_modalities"))
+                    or "boubou_correction" in (getattr(request.response, "metadata", None) or {}))
             handoff = getattr(request, "_boubou_prepared", None)
             session = getattr(request, "_boubou_automatic_session", None)
             automatic = session is not None
@@ -1507,7 +1604,7 @@ def order_replies(unit, link_line=None):
             finish_reason = None
             if isolated:
                 provider.max_retries = retries
-            policy = prepared = live_chat = link_turn = chosen_budget = None
+            policy = prepared = live_chat = link_turn = chosen_budget = conversation = None
             automatic = fill_context = False
             mlx_overflow = None
             model_thread = None
@@ -1683,15 +1780,24 @@ def order_replies(unit, link_line=None):
 
         def stop_if_cancelled(done, total):
             if cancelled():
-                raise RuntimeError("The response was cancelled.")
+                raise _Cancelled("The response was cancelled.")
 
         def read_in_steps(*args, **kwargs):
             if threading.current_thread() is not model_thread:
                 return read(*args, **kwargs)  # Another unit's reply. Each unit wraps this function.
             # A step of mlx-lm's default 2,048 tokens can take 5 seconds on an M2 Pro. A cancelled
             # prompt that is read to its end can outlast the cleanup timer, which stops the runner.
-            return read(*args, prompt_progress_callback=stop_if_cancelled, prefill_step_size=512, **kwargs)
+            # A forced or selected function has a prompt of its own.
+            return kept.read(read, None if "logits_processors" in kwargs else conversation, once, *args,
+                             prompt_progress_callback=stop_if_cancelled, prefill_step_size=512, **kwargs)
 
+        end_session = model.on_session_end
+
+        def forget_session():
+            kept.clear()
+            end_session()
+
+        model.on_session_end = forget_session
         language_model.mlx_stream_generate = read_in_steps
         actions.read_text_calls(language_model)
     provider = None
