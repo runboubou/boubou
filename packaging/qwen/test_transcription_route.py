@@ -452,7 +452,7 @@ class FullServiceTranscription(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.object(server, "create_app", lambda **kwargs: FastAPI()), \
                 patch.object(voice, "sys", Mock(wraps=sys, platform=platform)):
             voice.read_aloud(whisper_model="tiny")
-            app = server.create_app(pool=[unit])
+            app = server.create_app(pool=[unit], stop_event=threading.Event())
             with TestClient(app) as client:
                 yield client, ears
 
