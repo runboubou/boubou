@@ -2554,15 +2554,16 @@ async def check_public_budget(*args):
 
 
 async def check_mlx_picture(*args):
-    """What happens today, not a promise: a picture is accepted, and the text model gets only its placeholder.
-    The messages are those of the Reachy Mini conversation app in test_cuda.py."""
+    """What happens today, not a promise: a small picture is accepted, and the text model gets only its placeholder.
+    The Reachy Mini app's own 1280x720 picture is over 64 KiB, so `boubou serve` closes the session with code 1009
+    before the picture gets here. The messages are the app's, shortened as in test_cuda.py."""
     link = PublicSession(*args)
-    text = link.template
+    text, picture = link.template, "<|vision_start|><|image_pad|><|vision_end|>"
 
     def template(messages, tokenize, **options):
         """Write a picture as the template of the pinned Qwen3.5 does."""
         return text([{**message, "content": message["content"] if isinstance(message["content"], str) else "".join(
-            "<|image_pad|>" if "image_url" in part else part["text"] for part in message["content"])}
+            picture if "image_url" in part else part["text"] for part in message["content"])}
             for message in messages], tokenize, **options)
 
     link.model.tokenizer.apply_chat_template = template
@@ -2573,7 +2574,7 @@ async def check_mlx_picture(*args):
     await link.add({"type": "message", "role": "user", "content": [
         {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}]})
     prompt = await link.reply()  # Completes without an error.
-    assert prompt.endswith("<user><|image_pad|><assistant>") and "/9j/" not in prompt, prompt
+    assert prompt.endswith(f"<user>{picture}<assistant>") and "/9j/" not in prompt, prompt
 
 
 async def check_mlx_call_usage(*args):

@@ -1698,8 +1698,9 @@ class Pipeline(Fixture):
 
 
 # Messages of the Reachy Mini conversation app 1.3.1, recorded with its simulated robot. Prompts, tools and the picture
-# are shortened. From _get_session_config() and its callers in src/reachy_mini_conversation_app/huggingface_realtime.py
-# of https://github.com/pollen-robotics/reachy_mini_conversation_app at 2679150eefca398121e6d8685977dd139aee73b0,
+# are shortened; the app's own picture is over the event limit of `boubou serve`. From _get_session_config() and its
+# callers in src/reachy_mini_conversation_app/huggingface_realtime.py of
+# https://github.com/pollen-robotics/reachy_mini_conversation_app at 2679150eefca398121e6d8685977dd139aee73b0,
 # Apache License 2.0.
 REACHY_MINI = {
     "setup": {"kind": "session.update", "session": {
@@ -2602,30 +2603,38 @@ class Context(Fixture):
         """Send these messages of REACHY_MINI in order. Return all events sent back."""
         return [event for kind in kinds for event in self.send(**{**REACHY_MINI[kind], **changes})]
 
-    def test_a_refused_voice_of_the_reachy_mini_app_also_loses_its_instructions_and_tools(self):
-        for voice, replies in ("Aiden", "error"), (None, "session.updated"):
-            with self.subTest(voice):
+    def test_a_refused_voice_or_language_of_the_reachy_mini_app_also_loses_its_instructions_and_tools(self):
+        for voice, language, refused in (("Aiden", "auto", "session.audio.output.voice"), (None, "auto", None),
+                                         (None, "fr", "session.audio.input.transcription.language")):
+            with self.subTest(voice=voice, language=language):
                 self.connect(instructions="You are Boubou.")
+                # As with Parakeet, which takes no language code.
+                self.service.stt_supported_languages = set()
+                cuda.voice.name_refused_language(self.service)
                 setup = json.loads(json.dumps(REACHY_MINI["setup"]))
+                setup["session"]["audio"]["input"]["transcription"]["language"] = language
                 if voice is None:
                     del setup["session"]["audio"]["output"]["voice"]
                 # The app does not wait for an answer to its setup.
                 setup = self.send(**setup)
                 rest = self.reachy_mini("greeting", "reply")
                 self.assertEqual([event.type for event in setup + rest],
-                                 [replies, "conversation.item.created", "response.created"])
+                                 ["error" if refused else "session.updated", "conversation.item.created",
+                                  "response.created"])
                 self.assertEqual(self.events()[-1].response.status, "completed")
                 request = self.replies()[-1]
                 self.assertIn("Start the conversation now", str(request))
-                self.assertEqual("You are Reachy Mini." in str(request), voice is None)
+                self.assertEqual("You are Reachy Mini." in str(request), refused is None)
                 self.assertEqual([tool["name"] for tool in request.get("tools") or []],
-                                 ["camera"] if voice is None else [])
-                if voice:
-                    self.assertEqual(setup[0].error.param, "session.audio.output.voice")
+                                 [] if refused else ["camera"])
+                if refused:
+                    self.assertEqual(setup[0].error.param, refused)
                     self.assertIn("You are Boubou.", str(request))
 
-    def test_a_picture_from_the_reachy_mini_app_fails_every_later_reply(self):
-        """What happens today, not a promise: nothing refuses the picture, and it stays in the conversation."""
+    def test_a_small_picture_for_the_reachy_mini_app_fails_every_later_reply(self):
+        """What happens today, not a promise: nothing refuses the picture, and it stays in the conversation.
+        This holds only for an event of at most 64 KiB. The app's own 1280x720 picture is larger, so `boubou serve`
+        closes the session with code 1009 and the picture never gets here."""
         from openai.types.realtime import RealtimeConversationItemFunctionCall
 
         self.connect()
