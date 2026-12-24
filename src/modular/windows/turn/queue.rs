@@ -2,8 +2,9 @@
 //! `Speaker::refill` in `src/live.rs`, which the Windows binary cannot include.
 
 use super::{Sink, playback};
-use crate::gaps::{self, Chunks, Hold};
+use crate::gaps::{self, Chunks, Hold, Items};
 use anyhow::Result;
+use serde_json::Value;
 use std::time::Instant;
 
 /// At most five seconds wait in the speaker queue. The rest stays in the chunks
@@ -17,6 +18,7 @@ pub(super) const CHUNK: usize = 2_400;
 #[derive(Default)]
 pub(in crate::windows) struct Queue {
     chunks: Chunks,
+    items: Items,
     hold: Hold,
     /// Samples of the first chunk that the speaker already has.
     offset: usize,
@@ -25,7 +27,11 @@ pub(in crate::windows) struct Queue {
 }
 
 impl Queue {
-    pub(in crate::windows) fn push(&mut self, pcm: Vec<i16>) {
+    /// `item` is the conversation item that the speech belongs to.
+    pub(in crate::windows) fn push(&mut self, pcm: Vec<i16>, item: Option<&str>) {
+        if let Some(item) = item {
+            self.items.push(item, pcm.len());
+        }
         self.chunks.push_back(Some(pcm));
     }
 
@@ -40,15 +46,19 @@ impl Queue {
             && sink.pending_samples().map_err(playback)? == 0)
     }
 
-    /// Drops everything that has not played. Returns whether there was any.
-    pub(in crate::windows) fn clear(&mut self, sink: &mut impl Sink) -> Result<bool> {
-        let cut = !self.idle(sink)?;
+    /// Drops everything that has not played. Returns what the runner has to know about it, once it
+    /// knows of the cancel: how much was heard. No events without an output device.
+    pub(in crate::windows) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Value>> {
+        let waiting = self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset;
+        let items = std::mem::take(&mut self.items);
         self.chunks.clear();
         self.hold = Hold::default();
         self.offset = 0;
         sink.clear().map_err(playback)?;
+        // Also what the talk key has cleared just before this.
+        let dropped = sink.take_dropped();
         gaps::report(|| sink.take_stats());
-        Ok(cut)
+        Ok(dropped.map_or_else(Vec::new, |dropped| items.heard(waiting + dropped)))
     }
 
     /// Tops up the speaker. Returns whether it played or dropped anything since

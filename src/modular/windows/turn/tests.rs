@@ -1,5 +1,6 @@
 use super::queue::{AHEAD, CHUNK};
 use super::*;
+use crate::gaps::HEARD;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 fn created(id: &str) -> Value {
@@ -164,7 +165,7 @@ fn the_end_waits_for_queued_and_unqueued_audio() {
     let mut talk = Conversation::new(now);
     let mut sink = FakeSink::default();
     run(&mut talk, &mut sink, &[created("a")], now);
-    talk.queue.push(vec![3; 6 * 24_000]);
+    talk.queue.push(vec![3; 6 * 24_000], None);
     // The end arrives while the speaker is empty and audio still waits here.
     run(&mut talk, &mut sink, &[done("a", "completed")], now);
     assert!(!talk.idle(&sink).unwrap());
@@ -1118,7 +1119,7 @@ fn an_end_marker_is_no_unplayed_audio() {
     let mut sink = FakeSink::default();
     queue.finish();
     assert!(queue.idle(&sink).unwrap());
-    assert!(!queue.clear(&mut sink).unwrap());
+    assert!(queue.clear(&mut sink).unwrap().is_empty());
 }
 
 #[test]
@@ -1158,4 +1159,122 @@ fn a_reply_waits_for_a_reserve_its_end_or_half_a_second_without_speech() {
     assert_eq!(sink.pending, 0);
     run(&mut talk, &mut sink, &[done("b", "completed")], at(1_700));
     assert_eq!(sink.pending, 100);
+}
+
+/// Reply speech that belongs to a conversation item, as the runner sends it.
+fn said(id: &str, item: &str, samples: usize) -> Value {
+    let mut event = audio(id, &vec![1; samples]);
+    event["item_id"] = json!(item);
+    event
+}
+
+/// What tells the runner how much of an item was heard.
+fn cut_at(item: &str, ms: usize) -> Value {
+    json!({"type":"conversation.item.truncate","event_id":HEARD,"item_id":item,
+        "content_index":0,"audio_end_ms":ms})
+}
+
+#[test]
+fn a_press_tells_the_runner_what_was_heard_after_any_cancel() {
+    let now = Instant::now();
+    const MS: usize = 24;
+    // The speech of each item, how much of all of it plays before the press, and what was heard
+    // of the items that did not play whole.
+    type Case<'a> = (&'a [(&'a str, usize)], usize, &'a [(&'a str, usize)]);
+    let cases: &[Case] = &[
+        (&[("a", 2_000)], 700, &[("a", 700)]),
+        (&[("a", 2_000)], 0, &[("a", 0)]),
+        (&[("a", 2_000)], 2_000, &[]),
+        // Too short to start before more of it comes.
+        (&[("a", 100)], 0, &[("a", 0)]),
+        // Two items of one reply.
+        (&[("a", 1_000), ("b", 1_000)], 400, &[("a", 400), ("b", 0)]),
+        (&[("a", 1_000), ("b", 1_000)], 1_500, &[("b", 500)]),
+        // The speaker has no room for the last two seconds.
+        (&[("a", 7_000)], 1_000, &[("a", 1_000)]),
+        (&[], 0, &[]),
+    ];
+    for (speech, plays, expected) in cases {
+        for ended in [false, true] {
+            let mut talk = Conversation::new(now);
+            let mut sink = FakeSink::default();
+            let mut runner = Script::default();
+            // An older reply that played whole.
+            let old = [
+                created("r0"),
+                said("r0", "old", 4_800),
+                done("r0", "completed"),
+            ];
+            run(&mut talk, &mut sink, &old, now);
+            sink.pending = 0;
+            run(&mut talk, &mut sink, &[created("r1")], now);
+            for (item, ms) in *speech {
+                run(&mut talk, &mut sink, &[said("r1", item, ms * MS)], now);
+            }
+            if ended {
+                run(&mut talk, &mut sink, &[done("r1", "completed")], now);
+            }
+            sink.pending -= plays * MS;
+            talk.press(&mut runner, &mut sink).unwrap();
+            let cancel = (!ended).then(Reply::cancel_event);
+            let positions = expected.iter().map(|(item, ms)| cut_at(item, *ms));
+            let expected: Vec<_> = cancel.into_iter().chain(positions).collect();
+            assert_eq!(runner.sent, expected, "{speech:?} {ended}");
+
+            // Late speech of that reply is not heard, and the next one starts anew.
+            talk.release();
+            let late = [said("r1", "a", 2_400), done("r1", "cancelled")];
+            run(&mut talk, &mut sink, &late[usize::from(ended)..], now);
+            run(
+                &mut talk,
+                &mut sink,
+                &[created("r2"), said("r2", "c", 4_800)],
+                now,
+            );
+            sink.pending -= 2_400;
+            runner.sent.clear();
+            talk.press(&mut runner, &mut sink).unwrap();
+            assert_eq!(runner.sent, [Reply::cancel_event(), cut_at("c", 100)]);
+        }
+    }
+}
+
+#[test]
+fn speech_that_the_runner_heard_itself_tells_it_what_was_heard() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    run(
+        &mut talk,
+        &mut sink,
+        &[created("r1"), said("r1", "a", 4_800)],
+        now,
+    );
+    sink.pending -= 2_400;
+    // The runner may refuse the position, and the conversation goes on.
+    let refused = json!({"type":"error","error":{"event_id":HEARD,"message":"No such item."}});
+    runner.events = [speech(), refused].map(Ok).into();
+    let output = talk.poll(&mut runner, &mut sink, now).unwrap();
+    assert_eq!(output, Some(Output::Interrupted));
+    // It has cancelled the reply itself.
+    assert_eq!(runner.sent, [cut_at("a", 100)]);
+    assert_eq!(talk.poll(&mut runner, &mut sink, now).unwrap(), None);
+    assert_eq!(runner.sent.len(), 1, "it is told once");
+}
+
+#[test]
+fn without_an_output_device_no_position_is_sent() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = None::<FakeSink>;
+    let mut runner = Script::default();
+    // The second piece waits for more speech, so it is still here.
+    let events = [created("r1"), said("r1", "a", 4_800), said("r1", "a", 240)];
+    for event in events {
+        talk.step(Some(&event), &mut sink, now).unwrap();
+    }
+    assert!(!talk.idle(&sink).unwrap());
+    talk.press(&mut runner, &mut sink).unwrap();
+    assert_eq!(runner.sent, [Reply::cancel_event()]);
 }

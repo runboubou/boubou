@@ -48,7 +48,11 @@ pub(in crate::windows) trait Sink {
     fn finish(&mut self) -> Result<(), PlaybackError>;
     /// What the replies' playback was like, one thing at a time.
     fn take_stats(&mut self) -> Option<Stats>;
+    /// Drops what has not played, for `take_dropped`.
     fn clear(&mut self) -> Result<(), PlaybackError>;
+    /// How many samples `clear` has dropped since speech was last queued, however often it was
+    /// called. Tells it once. `None` without an output device, where nothing was heard at all.
+    fn take_dropped(&mut self) -> Option<usize>;
     fn pending_samples(&self) -> Result<usize, PlaybackError>;
     fn check(&self) -> Result<(), PlaybackError>;
 }
@@ -76,6 +80,10 @@ impl Sink for super::playback::Speaker {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         Self::clear(self)
+    }
+
+    fn take_dropped(&mut self) -> Option<usize> {
+        Self::take_dropped(self)
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
@@ -125,6 +133,10 @@ impl<S: Device> Sink for Option<S> {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         self.as_mut().map_or(Ok(()), |sink| sink.clear())
+    }
+
+    fn take_dropped(&mut self) -> Option<usize> {
+        self.as_mut().and_then(|sink| sink.take_dropped())
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
@@ -377,6 +389,8 @@ pub(in crate::windows) struct Conversation {
     superseded: bool,
     /// A reply must be cancelled once the current event has been applied.
     cancel_due: bool,
+    /// What the runner must then know about speech that the event stopped.
+    heard: Vec<Value>,
 }
 
 impl Conversation {
@@ -390,6 +404,7 @@ impl Conversation {
             last_progress: now,
             superseded: false,
             cancel_due: false,
+            heard: Vec::new(),
         }
     }
 
@@ -431,7 +446,11 @@ impl Conversation {
         if cancel {
             runner.send_event(Reply::cancel_event())?;
         }
-        let cut = self.queue.clear(sink)? || cancel;
+        let cut = cancel || !self.queue.idle(sink)?;
+        // The runner has to know of the cancel before.
+        for event in self.queue.clear(sink)? {
+            runner.send_event(event)?;
+        }
         self.reply.set_held(true);
         self.superseded |= self.awaiting;
         Ok(cut)
@@ -449,7 +468,8 @@ impl Conversation {
         self.reply.set_held(false);
     }
 
-    /// Reads at most one runner event, applies it, and sends any cancel it made due.
+    /// Reads at most one runner event, applies it, and sends any cancel it made due, then how much
+    /// was heard of speech that it stopped.
     pub(in crate::windows) fn poll(
         &mut self,
         runner: &mut impl Runner,
@@ -461,10 +481,13 @@ impl Conversation {
         if std::mem::take(&mut self.cancel_due) {
             runner.send_event(Reply::cancel_event())?;
         }
+        for event in self.heard.drain(..) {
+            runner.send_event(event)?;
+        }
         Ok(output)
     }
 
-    /// Applies one polled event, or none, then refills the speaker. A cancel it
+    /// Applies one polled event, or none, then refills the speaker. What it
     /// makes due is sent by `poll`.
     pub(in crate::windows) fn step(
         &mut self,
@@ -522,11 +545,12 @@ impl Conversation {
         Ok(match processed {
             Some(ReplyEvent::Text(text)) => Some(Output::Text(text)),
             Some(ReplyEvent::Audio(pcm)) => {
-                self.queue.push(pcm);
+                self.queue.push(pcm, event["item_id"].as_str());
                 None
             }
             Some(ReplyEvent::SpeechStarted) => {
-                let cut = self.queue.clear(sink)? || !self.open.is_empty();
+                let cut = !self.open.is_empty() || !self.queue.idle(sink)?;
+                self.heard = self.queue.clear(sink)?;
                 cut.then_some(Output::Interrupted)
             }
             Some(ReplyEvent::Heard(text)) => Some(Output::Heard(text)),
@@ -570,6 +594,7 @@ pub(in crate::windows) struct FakeSink {
     pub(in crate::windows) played: Vec<i16>,
     pub(in crate::windows) writes: Vec<usize>,
     pub(in crate::windows) pending: usize,
+    pub(in crate::windows) dropped: usize,
     pub(in crate::windows) instant: bool,
     pub(in crate::windows) lost: bool,
     /// Hears audio as it plays: at once if `instant`, or when the test plays it.
@@ -589,6 +614,7 @@ impl Sink for FakeSink {
         self.check()?;
         self.played.extend_from_slice(pcm);
         self.writes.push(pcm.len());
+        self.dropped = 0;
         self.meter.push(pcm);
         if self.instant {
             self.meter.played(pcm.len(), 0);
@@ -608,9 +634,13 @@ impl Sink for FakeSink {
     }
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
-        self.pending = 0;
+        self.dropped += std::mem::take(&mut self.pending);
         self.meter.clear();
         Ok(())
+    }
+
+    fn take_dropped(&mut self) -> Option<usize> {
+        Some(std::mem::take(&mut self.dropped))
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
