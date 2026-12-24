@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -40,6 +40,16 @@ TALK = {"type": "function", "name": "talk", "description": "Enable the speaker."
 NAMED = {"type": "function", "name": "talk"}
 CONTEXT = "[context, not said by the user]"
 EVENT = "[event, not said by the user]"
+
+
+@contextmanager
+def heard_wide_text(response):
+    """Apply keep_heard_wide_text() to the runner's response handler for one test."""
+    handler = response.ResponseHandler
+    with patch.multiple(response, _split_transcript=response._split_transcript, _log_heard=response._log_heard), \
+            patch.object(handler, "_record_audio_text", handler._record_audio_text):
+        voice.keep_heard_wide_text()
+        yield
 
 
 class Controls(unittest.IsolatedAsyncioTestCase):
@@ -614,8 +624,7 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.pipeline import transcript_logging
 
-        with patch.multiple(response, _split_transcript=response._split_transcript, _log_heard=response._log_heard):
-            voice.keep_heard_wide_text()
+        with heard_wide_text(response):
             for shown in (False, True):
                 with (self.subTest(log_transcripts=shown), patch.object(transcript_logging, "_log_transcripts", shown),
                       self.assertLogs(response.logger, "DEBUG") as logs):
@@ -1311,6 +1320,89 @@ class SpeechPieces(unittest.TestCase):
         chat.infer("Okay. Here it is.")
         chat.infer("Okay. Here it is.", stream=True, split_text=True)
         self.assertEqual([call[1:] for call in calls], [(True, False), (False, True), (True, True)])
+
+
+class SpokenDigits(unittest.TestCase):
+    def test_phone_numbers_and_codes_become_words(self):
+        for text, spoken in (
+                ("Call 555-0142.", "Call five five five, zero one four two."),
+                ("Call 555\u20110142, or 555\u20132368!", "Call five five five, zero one four two, or "
+                 "five five five, two three six eight!"),
+                ("It is 212-555-0142.", "It is two one two, five five five, zero one four two."),
+                ("Is it (212) 555-0142?", "Is it two one two, five five five, zero one four two?"),
+                ("Call +1 212 555 0142 now.", "Call plus one, two one two, five five five, zero one four two now."),
+                ("Call 020 7946 0958.", "Call zero two zero, seven nine four six, zero nine five eight."),
+                ("Call (020) 7946 0958 or (0161) 496 0123.", "Call zero two zero, seven nine four six, zero nine five "
+                 "eight or zero one six one, four nine six, zero one two three."),
+                ("Call 044 668 18 00.", "Call zero four four, six six eight, one eight, zero zero."),
+                ("Call 089 123 45 67.", "Call zero eight nine, one two three, four five, six seven."),
+                ("Call 020-7946 0958.", "Call zero two zero, seven nine four six, zero nine five eight."),
+                ("Call 0800 123 4567 24 hours a day.", "Call zero eight zero zero, one two three, "
+                 "four five six seven 24 hours a day."),
+                ("Call (212)-555-0142.", "Call two one two, five five five, zero one four two."),
+                ("Call 212.555.0142.", "Call two one two, five five five, zero one four two."),
+                ("Call +1.212.555.0142.", "Call plus one, two one two, five five five, zero one four two."),
+                ("Enter 0142, then 40-0817.", "Enter zero one four two, then four zero, zero eight one seven."),
+                ("Agent 007 is here.", "Agent zero zero seven is here."),
+                ("The ZIP code 90210 is **4400123**.", "The ZIP code nine zero two one zero is "
+                 "**four four zero zero one two three**.")):
+            with self.subTest(text=text):
+                self.assertEqual(voice.spell_digits(text), spoken)
+
+    def test_other_numbers_stay(self):
+        for text in (
+                "In 1984 and 2026, 4817 came.", "On 2026-12-24, 12/24/2026, 12-24-2026 or 05/06.", "On May 05 2026.",
+                "At 09:30 or 7:05, open 10:30-11:00.", "From 10-15, 90-110, 250-1200 or 2024-2025.", "In 1914-18.",
+                "It is $12345, € 12345, 12345 € or USD 12345.", "Pay 12345 dollars.",
+                "It costs 48213 yen, 48213 euro, 12345 rupees or CHF 48213.", "Pay 48213 US dollars.", "Up 12345% or 12345 percent.",
+                "Add 0.5, .05, .005 or 12345.67.", "Use 1.0.10 at 192.168.001.001.", "It has 1,000 of 1,000,000.",
+                "It has 10 000 of 1 500 000.", "We won 3-2 and ate 1/2.", "An RTX 5090, B12, USB3, KB5005112, B-0142.",
+                "It is -5 or -12345.", "About 12000, 12500 or 1500000 people.", "Call 1-800-FLOWERS.",
+                # This has the form of a range.
+                "The plate is 40-817.",
+                # The numbers of a sentence in another script are not read in English.
+                "\u8bf7\u62e8\u6253 555-0142\u3002", "\u041a\u043e\u0434 0142."):
+            with self.subTest(text=text):
+                self.assertEqual(voice.spell_digits(text), text)
+
+    def test_streamed_text_keeps_a_number_whole(self):
+        for number in ("(212) 555-0142", "+1 212 555 0142", "212.555.0142", "044 668 18 00", "0142"):
+            text = f"The number to call is {number}. Then ask for the harbor office."
+            for end in range(1, len(text) + 1):
+                *ready, _ = actions.speech_pieces(text[:end])
+                self.assertIn(ready, ([], [f"The number to call is {number}."]))
+
+    def test_chattts_keeps_the_zero(self):
+        with patch.dict(sys.modules, num2words=SimpleNamespace(num2words=lambda number: f"<{number}>")):
+            self.assertEqual(voice.spell_numbers("Call 555-0142 at 5% off."),
+                             "Call five five five, zero one four two at <5> percent off.")
+
+    @mlx_pin
+    def test_an_interrupted_reply_keeps_the_words_heard_and_the_written_number(self):
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+
+        for text, cuts in (
+                ("Call 555-0142 now, and then ask for Ann.", (
+                    ("Call five five", "Call"), ("Call five five five, zero one four two now,", "Call 555-0142 now,"))),
+                ("Call +1 212 555 0142 now.", (
+                    ("Call plus one, two one", "Call +1"), ("Call plus one, two one two, five five", "Call +1 212"),
+                    ("Call plus one, two one two, five five five, zero one four", "Call +1 212 555"))),
+                ("Call (020) 7946 0958 now.", (
+                    ("Call zero two", "Call"), ("Call zero two zero, seven nine", "Call (020)"),
+                    ("Call zero two zero, seven nine four six, zero", "Call (020) 7946")))):
+            with self.subTest(text=text), heard_wide_text(response):
+                service = RealtimeService()
+                session = service.register()
+                service.response._record_audio_text(session, "item", text)
+                # The voice takes about as long for each character of what it says.
+                spoken = voice.spell_digits(text)
+                segments = service._state(session).assistant_audio_segments["item"]
+                segments[0][1:] = [len(spoken) * 1000] * 2
+                for said, heard in (*cuts, (spoken, text)):
+                    self.assertEqual(response._heard_transcript(segments, len(said) * 1000 + 500), heard)
+                _, unheard = response._split_transcript(segments, 0)
+                self.assertEqual([part for part, *_ in unheard], [text])
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")

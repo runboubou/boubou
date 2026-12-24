@@ -84,6 +84,8 @@ def pcm_source(model, state, voice):
     lease, stop = threading.Lock(), threading.Event()
 
     class Adapter:
+        language = LANGUAGE
+
         def __init__(self):
             self.model = model
 

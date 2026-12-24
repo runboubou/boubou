@@ -12,6 +12,8 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import patch
 
+# Python does not add this folder with -I, as in CI.
+sys.path.insert(0, str(Path(__file__).parent))
 import pocket_speech
 
 voice = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("voice.py"))))
@@ -128,6 +130,30 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
         model.allow_producer.set()
         self.assertTrue(await asyncio.to_thread(wait_for_idle))
         self.assertEqual(spoken, ["one"])
+
+    async def test_only_an_english_voice_gets_digit_words(self):
+        spoken = []
+
+        class Reader(Model):
+            def generate_audio_stream(self, state, text, *, stop):
+                spoken.append(text)
+                return super().generate_audio_stream(state, "text", stop=stop)
+
+        model = Reader()
+        model.allow_producer.set()
+        pcm, _ = pocket_speech.pcm_source(model, None, voice)
+        self.assertEqual(len([x async for x in pcm("Call 555-0142.", None)]), 1)
+        self.assertEqual(spoken, ["Call five five five, zero one four two."])
+        for language, said in (("french_24l", "Call 555-0142."), ("english", "Call five five five, zero one four two.")):
+            model = Reader()
+            model.allow_producer.set()
+            speaker = SimpleNamespace(model=model, language=language)
+            speaker.process = lambda item: speaker.model.generate_audio_stream(None, item.text)
+            voice.finish_pocket_streams(speaker, threading.Event(), None)
+            item = SimpleNamespace(text="Call 555-0142.", response_key=None)
+            spoken.clear()
+            self.assertEqual(len(list(speaker.process(item))), 1)
+            self.assertEqual((spoken, item.text), ([said], "Call 555-0142."))
 
     async def test_pcm_and_first_error(self):
         model = Model()

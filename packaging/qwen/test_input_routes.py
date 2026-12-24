@@ -1496,6 +1496,14 @@ def check_kokoro_languages(voice):
     assert say("In Hindi, नमस्ते means hello and is the usual greeting.")[1] == [
         (*english, "In Hindi,   means hello and is the usual greeting.")]
     assert say("नमस्ते दोस्त, привет।")[1] == [(*hindi, "नमस्ते दोस्त,  ।")]
+    # Only an English voice gets a phone number as English words. The item keeps its digits.
+    number, words = "Call 555-0142.", "Call five five five, zero one four two."
+    for backend in ("mlx", "kokoro"):
+        say, exact = kokoro_unit(voice, backend)
+        assert say(number)[1] == exact(number)[1] == say(number, "en")[1] == [(*english, words)], backend
+        assert say(number, key="speech-0")[1] == [(*english, words)], backend
+    say, exact = kokoro_unit(voice, "mlx", "e")
+    assert say(number)[1] == say(number, key="speech-0")[1] == [(*spanish, number)]
     # An HTTP reading keeps the startup voice.
     say, exact = kokoro_unit(voice, "mlx")
     assert say("Hello 你好，请开门。", key="speech-0")[1][0][:2] == english
