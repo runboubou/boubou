@@ -143,9 +143,10 @@ In Windows Terminal, the key also works while another tab of the same window is
 selected. Shortcuts with Right Ctrl count as talking, so use the left one for
 those.
 
-If a hold of half a second or longer sends nothing, or no words are heard in it,
-the command says so in one line. A shorter press stays silent, and so does a
-hold that a newer press replaces.
+If a hold of half a second or longer sends nothing, or no words are recognized in
+it, the command says so in one line. A shorter press stays silent. So does a hold
+that a newer press replaces, or whose key can no longer be read within its first
+half second, as when you switch to another window.
 
 A game can take the conversation over through its [mailbox](../../../docs/link.md).
 The command watches the usual game folders and the

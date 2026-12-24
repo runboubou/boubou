@@ -669,7 +669,7 @@ fn every_take_without_a_turn_traces_one_reason() {
     let first = || Some(speech_in("first"));
     let take = || Some(speech_in("take"));
     let one = || Some(heard_in("first", "One."));
-    let cases: [(Steps, Duration, &[&str]); 11] = [
+    let cases: [(Steps, Duration, &[&str]); 13] = [
         (vec![None], SPEECH_WAIT, &["NoSpeech"]),
         (vec![None], Duration::ZERO, &["Interrupted"]),
         (vec![None, take()], SPEECH_WAIT, &["Interrupted"]),
@@ -684,7 +684,18 @@ fn every_take_without_a_turn_traces_one_reason() {
             ANSWER_WAIT,
             &["Failed"],
         ),
-        (vec![None, first(), one()], ANSWER_WAIT, &[]),
+        (vec![None, first(), one()], SPEECH_WAIT, &[]),
+        (vec![None, first(), one()], ANSWER_WAIT, &["NoReply"]),
+        (
+            vec![
+                None,
+                first(),
+                one(),
+                Some(json!({"type":"response.created","response":{"id":"r1"}})),
+            ],
+            ANSWER_WAIT,
+            &[],
+        ),
         (vec![None, None], SPEECH_WAIT, &["NoSpeech", "NoSpeech"]),
         // One of two takes had no speech.
         (

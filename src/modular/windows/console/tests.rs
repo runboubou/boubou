@@ -616,7 +616,7 @@ fn a_take_the_runner_ignores_does_not_hold_the_end_of_input_forever() {
 #[test]
 fn a_long_hold_that_comes_to_nothing_prints_one_line() {
     let unsent = "Nothing was sent. Hold the key and say that again.\n";
-    let unheard = "I heard no words.\n";
+    let unheard = "No words were recognized. Hold the key and say that again.\n";
     let empty = || vec![speech_started(), heard("")];
     let cases = [
         (600, true, vec![], unheard),

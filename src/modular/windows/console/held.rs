@@ -363,7 +363,7 @@ pub(in crate::windows) struct Held<H> {
     muted: bool,
     /// The accepted press, until its hold is over.
     pressed: Option<Instant>,
-    /// When its key went up.
+    /// When its key went up or was lost.
     released: Option<Instant>,
     /// The newest press, while it may not talk. An earlier recording still finishes.
     waiting: Option<Waiting>,
@@ -465,7 +465,6 @@ impl<H: Hands> Held<H> {
                     None => self.release(talk, at),
                 },
                 Edge::Lost => {
-                    self.tell_waiting(talk, now);
                     let waiting = self.drop_waiting("Lost");
                     if self.hands.close_on_loss() {
                         self.refused = true;
@@ -521,7 +520,6 @@ impl<H: Hands> Held<H> {
         };
         let covered = waiting.covered(now, waiting.release.or(through));
         if waiting.expired(now) {
-            self.tell_waiting(talk, now);
             if covered && !self.hands.close_on_loss() {
                 self.drop_waiting("Late");
                 self.refused = false;
@@ -558,26 +556,15 @@ impl<H: Hands> Held<H> {
         self.refused |= self.drop_waiting(UNSEEN);
     }
 
-    /// Tells the person that the press that waits is given up.
-    fn tell_waiting(&self, talk: &mut impl Talk, now: Instant) {
-        if let Some(waiting) = &self.waiting {
-            let end = waiting.release.unwrap_or(now);
-            end_hold(talk, waiting.press, end, Some(self.unsent_line()));
-        }
-    }
-
     /// Tells the person that the accepted press ends without a hold.
     fn tell_unopened(&mut self, talk: &mut impl Talk, end: Instant) {
         if let Some(start) = self.pressed.take() {
-            end_hold(talk, start, end, Some(self.unsent_line()));
-        }
-    }
-
-    fn unsent_line(&self) -> &'static str {
-        if self.hands.stopped() {
-            STOPPED
-        } else {
-            UNSENT
+            let line = if self.hands.stopped() {
+                STOPPED
+            } else {
+                UNSENT
+            };
+            end_hold(talk, start, end, Some(line));
         }
     }
 
@@ -657,6 +644,8 @@ impl<H: Hands> Held<H> {
         match &self.state {
             State::Holding(permit) | State::Released(permit) => {
                 self.hold.input_lost(permit.press());
+                // No release may follow.
+                self.released.get_or_insert(now);
             }
             State::Limited(press) => {
                 self.rearm(*press, now);
@@ -737,11 +726,16 @@ impl<H: Hands> Held<H> {
             // A tap, digital silence, lost input or invalid timing sends nothing.
             permit.revoke();
         }
+        let end = self.released.unwrap_or(now);
+        let stopped = self.hands.stopped();
+        // A gap can end a hold early while the key is down. Then its release tells the person.
+        let over = |start: &mut Instant| {
+            self.released.is_some() || stopped || end.saturating_duration_since(*start) >= LONG
+        };
         // A microphone that stopped has its own notice.
-        if let Some(start) = self.pressed.take()
-            && (sent || !self.hands.stopped())
+        if let Some(start) = self.pressed.take_if(over)
+            && (sent || !stopped)
         {
-            let end = self.released.unwrap_or(now);
             end_hold(talk, start, end, (!sent).then_some(UNSENT));
         }
         self.state = if limited {

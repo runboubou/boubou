@@ -816,26 +816,39 @@ fn only_a_long_hold_that_sends_nothing_tells_the_person() {
 }
 
 #[test]
-fn a_long_press_that_the_console_sees_too_late_tells_the_person() {
-    // It is given up after a second, or when the input is lost.
-    for (lost, at) in [(false, 1_000), (true, 500)] {
-        let mut rig = rig();
-        rig.held.waiting = Some(Waiting {
-            press: rig.base,
-            earliest: None,
-            previous: None,
-            release: None,
-            required: None,
-            refusal: None,
-        });
-        if lost {
+fn a_gap_early_in_a_long_hold_tells_the_person_once() {
+    /// Ends the press that began at 0 at this time.
+    type End = fn(&mut Rig, u64);
+    let ends: [End; 2] = [
+        |rig, at| rig.release(at),
+        |rig, at| {
+            rig.tick(at - 20);
             rig.lose();
+        },
+    ];
+    for end in ends {
+        for gap in [200, 700] {
+            for (length, long) in [(480, false), (500, true), (2_000, true)] {
+                if length <= gap {
+                    continue;
+                }
+                let mut rig = rig();
+                rig.press(0);
+                rig.capture(0, &speech(samples(ms(gap))));
+                rig.capture(gap + 60, &speech(samples(ms(2_000))));
+                let mut told = Vec::new();
+                for at in (0..=3_000).step_by(20) {
+                    if at == length {
+                        end(&mut rig, at);
+                    }
+                    rig.tick(at);
+                    told.extend(rig.talk.notice());
+                }
+                let expected: &[&str] = if long { &[UNSENT] } else { &[] };
+                assert_eq!(told, expected, "{gap} {length}");
+                assert!(rig.runner.recordings.is_empty());
+            }
         }
-        rig.tick(at);
-        assert_eq!(rig.talk.notice(), Some(UNSENT));
-        rig.release(1_100);
-        rig.tick(1_100);
-        assert_eq!(rig.talk.notice(), None);
     }
 }
 

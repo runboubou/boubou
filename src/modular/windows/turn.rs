@@ -31,7 +31,7 @@ const SPEECH_WAIT: Duration = Duration::from_secs(5);
 /// that never gets a reply does not end the session.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// Tells the person that a long hold was sent, but gave no turn.
-const NO_WORDS: &str = "I heard no words.";
+const NO_WORDS: &str = "No words were recognized. Hold the key and say that again.";
 
 /// Where reply audio goes: the Windows speaker, or a recorder in tests.
 pub(in crate::windows) trait Sink {
@@ -429,7 +429,9 @@ impl Takes {
             for _ in self.items.drain(..) {
                 trace_unheard("NoTranscript");
             }
-            self.owed = 0;
+            for _ in 0..std::mem::take(&mut self.owed) {
+                trace_unheard("NoReply");
+            }
         }
     }
 }
