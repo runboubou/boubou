@@ -5,13 +5,13 @@
 use crate::{
     Output,
     audio::CaptureFrame,
-    gaps::HEARD,
+    gaps::{self, HEARD},
     live,
     voice::{FRAME, MAX_TURN_SAMPLES, Segment},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
@@ -746,7 +746,7 @@ impl Session {
             // Speech held before the pause must not join the next turn.
             self.end_input()?;
         }
-        self.interrupt().map(drop)
+        self.interrupt(true).map(drop)
     }
 
     pub(crate) fn push_to_talk(&self) -> bool {
@@ -790,8 +790,9 @@ impl Session {
         self.send_event(audio_boundary())
     }
 
-    /// Cancels the reply being generated, if any. Playback is cleared by the caller.
-    pub(crate) fn interrupt(&mut self) -> Result<bool> {
+    /// Cancels the reply being generated, if any. Playback is cleared by the caller. `stopped`
+    /// is as in `gaps::cancel`.
+    pub(crate) fn interrupt(&mut self, stopped: bool) -> Result<bool> {
         let Some(id) = self.response.clone() else {
             return Ok(false);
         };
@@ -799,7 +800,7 @@ impl Session {
             return Ok(false);
         }
         self.muted = Some(id);
-        self.send_event(json!({"type":"response.cancel"}))?;
+        self.send_event(gaps::cancel(stopped))?;
         Ok(true)
     }
 
@@ -840,7 +841,7 @@ impl Session {
             "response.created" => {
                 self.response = id.map(str::to_owned);
                 if self.held {
-                    self.interrupt()?;
+                    self.interrupt(true)?;
                 }
                 None
             }
@@ -936,6 +937,7 @@ pub(super) fn from_browser(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::ErrorKind;
     use std::sync::{Arc, atomic::Ordering};
     use tungstenite::{Message, WebSocket};
@@ -1807,7 +1809,7 @@ time.sleep(20)
         assert_eq!(next(&mut session), Output::Audio(vec![1, -2]));
         assert_eq!(next(&mut session), Output::Done);
         assert!(
-            !session.interrupt().unwrap(),
+            !session.interrupt(false).unwrap(),
             "A finished reply cannot be cancelled"
         );
         server.join().unwrap();
@@ -1833,9 +1835,9 @@ time.sleep(20)
             }
         });
         assert_eq!(next(&mut session), Output::Audio(vec![1]));
-        assert!(session.interrupt().unwrap());
+        assert!(session.interrupt(false).unwrap());
         assert!(
-            !session.interrupt().unwrap(),
+            !session.interrupt(false).unwrap(),
             "Cancel is sent once per reply"
         );
         assert_eq!(next(&mut session), Output::Audio(vec![3]));
@@ -1930,6 +1932,10 @@ time.sleep(20)
                         if event["type"] == "conversation.item.truncate" {
                             assert_eq!(event["item_id"], "said");
                             assert_eq!(event["audio_end_ms"], 100);
+                        } else {
+                            // Speech can also mean that the user goes on after a pause.
+                            let stopped = intent == Some(Intent::Pause);
+                            assert_eq!(event["event_id"] == "boubou-stopped", stopped);
                         }
                         events.push(event["type"].clone());
                     }

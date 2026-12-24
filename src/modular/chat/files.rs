@@ -156,7 +156,7 @@ impl Conversation for FileTurns<'_> {
     }
 
     fn interrupt(&mut self) -> Result<bool> {
-        self.session.interrupt()
+        self.session.interrupt(false)
     }
 
     fn poll(&mut self) -> Result<Option<Output>> {
