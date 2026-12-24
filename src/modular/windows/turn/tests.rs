@@ -647,6 +647,73 @@ fn heard_in(item: &str, transcript: &str) -> Value {
 }
 
 #[test]
+fn every_take_without_a_turn_traces_one_reason() {
+    let start = Instant::now();
+    /// `None` delivers a take.
+    type Steps = Vec<Option<Value>>;
+    let run = |steps: Steps, wait: Duration| {
+        crate::trace::traced(|| {
+            let mut talk = Conversation::new(start);
+            let mut sink = instant();
+            for step in &steps {
+                match step {
+                    None => talk.take_sent(start),
+                    event => drop(talk.step(event.as_ref(), &mut sink, start).unwrap()),
+                }
+            }
+            for _ in 0..2 {
+                talk.step(None, &mut sink, start + wait).unwrap();
+            }
+        })
+    };
+    let first = || Some(speech_in("first"));
+    let take = || Some(speech_in("take"));
+    let one = || Some(heard_in("first", "One."));
+    let cases: [(Steps, Duration, &[&str]); 11] = [
+        (vec![None], SPEECH_WAIT, &["NoSpeech"]),
+        (vec![None], Duration::ZERO, &["Interrupted"]),
+        (vec![None, take()], SPEECH_WAIT, &["Interrupted"]),
+        (vec![None, take()], ANSWER_WAIT, &["NoTranscript"]),
+        (
+            vec![None, take(), Some(heard(" "))],
+            ANSWER_WAIT,
+            &["NoWords"],
+        ),
+        (
+            vec![None, take(), Some(failed("take"))],
+            ANSWER_WAIT,
+            &["Failed"],
+        ),
+        (vec![None, first(), one()], ANSWER_WAIT, &[]),
+        (vec![None, None], SPEECH_WAIT, &["NoSpeech", "NoSpeech"]),
+        // One of two takes had no speech.
+        (
+            vec![None, None, first(), one()],
+            SPEECH_WAIT,
+            &["NoSpeechOrJoined"],
+        ),
+        // Or the runner joined it to the other one.
+        (
+            vec![None, first(), None, one()],
+            SPEECH_WAIT,
+            &["NoSpeechOrJoined"],
+        ),
+        (
+            vec![None, first(), None, take(), one()],
+            SPEECH_WAIT,
+            &["Interrupted"],
+        ),
+    ];
+    for (steps, wait, reasons) in cases {
+        let expected: Vec<_> = reasons
+            .iter()
+            .map(|reason| format!("hold.unheard reason={reason}"))
+            .collect();
+        assert_eq!(run(steps.clone(), wait), expected, "{steps:?}");
+    }
+}
+
+#[test]
 fn a_take_transcribed_after_the_next_one_began_is_answered_too() {
     let now = Instant::now();
     let mut talk = Conversation::new(now);

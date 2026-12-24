@@ -320,9 +320,21 @@ struct Takes {
     owed: usize,
     /// The wait for `items` and `owed` ends here.
     until: Option<Instant>,
+    /// Takes without reported speech, for the trace: when to give each up, and its reason then.
+    quiet: Vec<(Instant, &'static str)>,
+}
+
+/// Traces why a delivered take gave no turn.
+fn trace_unheard(reason: &str) {
+    crate::trace("hold.unheard", format_args!("reason={reason}"));
 }
 
 impl Takes {
+    fn sent(&mut self, now: Instant) {
+        self.unheard = Some(now + SPEECH_WAIT);
+        self.quiet.push((now + SPEECH_WAIT, "NoSpeech"));
+    }
+
     fn waiting(&self) -> bool {
         self.unheard.is_some() || !self.items.is_empty() || self.owed > 0
     }
@@ -333,6 +345,8 @@ impl Takes {
         match (event["type"].as_str().unwrap_or_default(), item) {
             ("input_audio_buffer.speech_started", Some(item)) => {
                 self.unheard = None;
+                // The runner reports speech soon, so this is most likely the last take.
+                self.quiet.pop();
                 self.items.push(item.to_owned());
                 // New speech cancels every reply the runner was preparing. An
                 // item still being transcribed keeps its turn.
@@ -342,12 +356,24 @@ impl Takes {
                 let words = event["transcript"]
                     .as_str()
                     .is_some_and(|text| !text.trim().is_empty());
-                if self.end(item) && words {
-                    self.owed += 1;
+                if words {
+                    // The runner joins a take to an unanswered one without reporting its speech.
+                    for (_, reason) in &mut self.quiet {
+                        *reason = "NoSpeechOrJoined";
+                    }
+                }
+                if self.end(item) {
+                    if words {
+                        self.owed += 1;
+                    } else {
+                        trace_unheard("NoWords");
+                    }
                 }
             }
             ("conversation.item.input_audio_transcription.failed", Some(item)) => {
-                self.end(item);
+                if self.end(item) {
+                    trace_unheard("Failed");
+                }
             }
             ("response.created", _) if !asked => self.owed = self.owed.saturating_sub(1),
             // A cancel also drops the replies not created yet, without an event.
@@ -366,9 +392,23 @@ impl Takes {
 
     fn expire(&mut self, now: Instant) {
         self.unheard.take_if(|until| *until <= now);
+        for (_, reason) in self.quiet.extract_if(.., |(until, _)| *until <= now) {
+            trace_unheard(reason);
+        }
         if self.until.take_if(|until| *until <= now).is_some() {
-            self.items.clear();
+            for _ in self.items.drain(..) {
+                trace_unheard("NoTranscript");
+            }
             self.owed = 0;
+        }
+    }
+}
+
+/// The session is over, as when a game takes the runner.
+impl Drop for Takes {
+    fn drop(&mut self) {
+        for _ in 0..self.quiet.len() + self.items.len() {
+            trace_unheard("Interrupted");
         }
     }
 }
@@ -459,7 +499,7 @@ impl Conversation {
     /// A recording was delivered. The runner answers it unasked, unless it hears
     /// no words.
     pub(in crate::windows) fn take_sent(&mut self, now: Instant) {
-        self.takes.unheard = Some(now + SPEECH_WAIT);
+        self.takes.sent(now);
         self.last_progress = now;
     }
 
