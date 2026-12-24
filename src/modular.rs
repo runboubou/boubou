@@ -2125,6 +2125,7 @@ pub(crate) fn run_with(
                 error
             }
         })?;
+    let serving = door.is_some();
     let result = match (door, recordings) {
         (Some(options), _) => {
             // Starting proved the runner ready; its one conversation goes to whoever visits.
@@ -2159,7 +2160,11 @@ pub(crate) fn run_with(
         (None, None) => microphone(crate::live::Model::Modular(&mut server, &mut session), game),
     };
     crate::check_cancel(stopped)?;
-    result
+    // Explaining can take a moment. Ctrl+C then ends the wait and keeps the error.
+    result.map_err(|error| match serving {
+        true => error,
+        false => server.explain(error, stopped),
+    })
 }
 
 impl Voices {

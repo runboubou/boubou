@@ -1,6 +1,6 @@
 //! The turns of `run --input`: each recording is sent at once, and its end ends the turn.
 
-use super::{Server, Session};
+use super::{ReplyFailed, Server, Session};
 use crate::{Conversation, Output, voice::MAX_TURN_SAMPLES};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -107,7 +107,7 @@ impl<'a> FileTurns<'a> {
                 let status = event["response"]["status"].as_str().unwrap_or_default();
                 ensure!(
                     status == "completed",
-                    "The reply did not finish (status: {status})"
+                    ReplyFailed(format!("The reply did not finish (status: {status})"))
                 );
                 ensure!(
                     matches!(self.state, State::Answering { audio: true }),

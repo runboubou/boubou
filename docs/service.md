@@ -46,6 +46,8 @@ Stop it with `launchctl bootout gui/$(id -u)/com.runboubou.boubou`. `bootout` un
 
 The service keeps running, and capabilities report `unavailable`. The Realtime session or request that was active ends, and new ones get `503 runner_unavailable`. Boubou ends what is left of the old runner, starts one replacement and takes requests again once it is ready. The log names each step.
 
+On Linux, the language model runs in a process of its own, `llama-server`. If only that process ends, the runner ends itself within a second or two, the log says `The local model stopped. Starting it again.`, and Boubou replaces the runner in the same way.
+
 If the old runner's processes do not exit, or the replacement does not become ready, the service stays `unavailable` and the log gives the reason. The service manager does not restart it, because Boubou is still running. Restart the service to try again.
 
 Boubou also replaces a runner that does not finish after its request or session ended, for example because the client left. How long that takes depends on the runner:
@@ -57,7 +59,7 @@ The replacement then has to load the models before the service takes requests ag
 
 A transcription ends with `504 runner_timeout` after 300 seconds, even if its client still waits, so a recognition that hangs also leads to a new runner.
 
-On Linux, systemd acts first if the kernel kills the runner to free memory: it stops the whole service and starts it again after 10 seconds. Keep that default for the full service. Boubou does not notice when only the language model's own process is killed.
+On Linux, systemd acts first if the kernel kills the runner to free memory: it stops the whole service and starts it again after 10 seconds. Keep that default for the full service.
 
 With `--apis speech` or `--apis speech,transcription`, Boubou replaces no runner. If one exits, Boubou exits with status 1 and the service manager starts it again. If one gets stuck, restart the service.
 
