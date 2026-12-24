@@ -204,9 +204,13 @@ TTS = {
 
 # Kokoro's language codes. A voice's name starts with the code of its language.
 KOKORO_LANGUAGES = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": "it", "j": "ja", "p": "pt", "z": "zh"}
+# For a voice that follows the user's language. The app decides, so its choice comes first. Both prompts, for
+# speech and for text, have the app's instructions under the title "Session Prompt:".
+FOLLOW_RULE = ("If the session prompt asks for one reply language, always use it. If not, reply in the language of "
+               "the user's latest message.")
 # No voice reads any other language.
-KOKORO_RULE = ("Reply in the language of the user's latest message if it is English, Spanish, French, Italian, "
-               "Portuguese, Hindi, Japanese or Chinese. Otherwise reply in English.")
+KOKORO_RULE = (f"{FOLLOW_RULE[:-1]} if it is English, Spanish, French, Italian, Portuguese, Hindi, Japanese or "
+               "Chinese. Otherwise reply in English.")
 # Names no language, since a short Japanese message can look Chinese. An app can ask for one language, and so can
 # the user, in this message or an earlier one.
 SAME_LANGUAGE = ("Reply in the language of the message above, unless the user or your instructions have asked for "
@@ -230,7 +234,7 @@ def option(args, name):
 
 
 def reply_rule(model_id, options, extra=()):
-    follow = "Reply in the language of the user's latest message."
+    follow = FOLLOW_RULE
     language = os.environ.get("BOUBOU_REPLY_LANGUAGE")
     # Pipeline options come after the profile and --voice/--language. Only the active
     # synthesizer's options count: upstream also accepts flags for inactive backends.
@@ -260,6 +264,7 @@ def reply_rule(model_id, options, extra=()):
             language = config.split("_")[0].capitalize()
         else:
             language = "English"
+    # The voice reads every reply as this language, so this rule does not give way to the app.
     return f"Always reply in {language}."
 
 

@@ -857,13 +857,16 @@ async def check_prompts(voice):
     assert reply("supertonic:3", options, extra) == "Always reply in German."
     kokoro = reply("kokoro:82m-whisper", ["--tts", "kokoro"], ["--kokoro_lang_code", "e"])
     assert kokoro == voice["KOKORO_RULE"] and kokoro.endswith(" Otherwise reply in English."), kokoro
+    # An app's own language comes first in each rule that follows the user.
+    first = "If the session prompt asks for one reply language, always use it. If not, reply in the language of "
+    assert kokoro.startswith(f"{first}the user's latest message if it is English, "), kokoro
     from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
     from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES
     assert set(voice["KOKORO_LANGUAGES"].values()) == KOKORO_NATIVE_LANGUAGES
     for language, name in WHISPER_LANGUAGE_TO_LLM_LANGUAGE.items():
         assert (name.capitalize() in kokoro) == (language in KOKORO_NATIVE_LANGUAGES), name
     assert reply("kokoro:82m", ["--tts", "kokoro"]) == "Always reply in English."
-    assert reply("chattts:whisper", ["--tts", "chatTTS"]) == "Reply in the language of the user's latest message."
+    assert reply("chattts:whisper", ["--tts", "chatTTS"]) == f"{first}the user's latest message."
     voice["set_reply_language"](rule)
     from speech_to_speech.LLM.text_prompt import build_text_system_prompt
     from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
@@ -994,8 +997,12 @@ async def check_kokoro_rule(voice):
             # After English replies, a Chinese message needs the rule again. The next turn has the plain message.
             assert (await typed(chinese))[-1] == same
             assert (await typed("And in summer?"))[-2:] == [chinese, "And in summer?"]
-            assert (await typed(chinese, instructions="Always answer in English. You are Mara."))[-1] == same
-            assert "Always answer in English." in model.system["content"]
+            app = "Always answer in English. You are Mara."
+            for channel in ({}, {"output_modalities": ["text"]}):
+                assert (await typed(chinese, instructions=app, **channel))[-1] == same
+                # The rule names the title of the app's instructions, and comes after them.
+                before, title, after = model.system["content"].partition(f"Session Prompt:\n{app}\n")
+                assert title and rule not in before and after.endswith(f"\n- {rule}\n"), model.system
             for text, other in ((korean, True), ("Привет!", True), ("What does 안녕하세요 mean?", False)):
                 runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(transcript=text))
                 assert reply()[-1] == (f"{text}\n\nReply in English." if other else text), text

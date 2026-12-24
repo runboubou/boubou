@@ -3190,8 +3190,12 @@ class Context(Fixture):
             self.connect("remembered", link=link, instructions="Always answer in English.")
             system, sent = ask("What is Seoul like?")
             self.assertEqual(sent, ["What is Seoul like?"])
-            # The app's instructions keep their place, and the rule gives way to them.
-            self.assertIn("Always answer in English.", system)
+            # The rule comes after the app's instructions and gives way to a language that they ask for.
+            self.assertIn("\nSession Prompt:\nAlways answer in English.\n", system)
+            self.assertTrue(system.endswith(
+                "\n- If the session prompt asks for one reply language, always use it. If not, reply in the language of "
+                "the user's latest message if it is English, Spanish, French, Italian, Portuguese, Hindi, Japanese or "
+                "Chinese. Otherwise reply in English.\n"), system)
             self.assertEqual(ask(chinese), (system, [*sent, f"{chinese}\n\n{same}"]))
             self.assertEqual(ask("And its river?"), (system, [*sent, chinese, "And its river?"]))
             self.assertNotIn(same, str(self.state.runtime_config.chat.to_responses_api_chat()))
@@ -3251,7 +3255,7 @@ class Context(Fixture):
         """The default profile, the only one here, always asks for English."""
         english = "Always reply in English."
         for rule, kokoro, repeated in (
-                (english, False, False), ("Reply in the language of the user's latest message.", False, False),
+                (english, False, False), (cuda.voice.FOLLOW_RULE, False, False),
                 ("Always reply in Korean.", True, False), (english, True, True)):
             with self.subTest(rule=rule, kokoro=kokoro):
                 self.keep_prompt_rules(rule, kokoro=kokoro)
