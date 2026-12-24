@@ -3173,7 +3173,8 @@ class Context(Fixture):
                 self.assertEqual(users()[-1], f"{spoken}\n\nReply in English." if other else spoken)
 
     def test_a_message_whose_script_shows_its_language_asks_for_it_in_its_own_turn(self):
-        same = "Reply in the language of the message above, unless it or your instructions ask for another language."
+        same = ("Reply in the language of the message above, unless the user or your instructions have "
+                "asked for another language.")
         chinese = "北京的冬天冷吗？"
         self.keep_prompt_rules(cuda.voice.KOKORO_RULE, kokoro=True)
 
@@ -3211,9 +3212,18 @@ class Context(Fixture):
                 ("请把 hello 翻译成英文", True), ("如何安装 Visual Studio Code？", True), ("iPhone 15 怎么样？", True),
                 ("VS Code कैसे इंस्टॉल करें?", True), ("hello 是什么意思？", True), ("用Python写一个程序", True),
                 ("https://example.com/a-b 总结一下", True), ("请问안녕하세요是什么意思？", True),
+                ("react native 和 flutter 哪个更适合新手学习？", True), ("npm install 报错怎么办", True),
+                ("sudo apt install 是什么意思，为什么会报错", True), ("deep learning とは何ですか？", True),
+                ("machine learning क्या है? मुझे हिंदी में समझाइए", True), ("is 和 are 有什么区别？", True),
+                ("请把 what is this 翻译成中文", True), ("WHO 是什么组织？", True),
+                ("https://example.com/what-is-ai 总结一下", True),
                 ("What does 你好 mean?", False), ("What does “我今天很高兴认识你，我们去公园吧” mean?", False),
                 ("¿Qué significa 我今天很高兴认识你?", False), ("Translate this into English: 我今天很高兴认识你。", False),
-                ("How do I say नमस्ते दोस्त आप कैसे हैं आज यहाँ?", False), ("Hello 你好", False), ("12 + 30 = ?", False)):
+                ("How do I say नमस्ते दोस्त आप कैसे हैं आज यहाँ?", False), ("Hello 你好", False),
+                ("Does 我今天很高兴认识你 sound natural?", False), ("Is “我今天很高兴认识你” correct Chinese?", False),
+                ("What's 我今天很高兴认识你?", False), ("Explain 我今天很高兴认识你", False),
+                ("I think 我今天很高兴认识你 is wrong.", False), ("Traduce 我今天很高兴认识你 al español", False),
+                ("12 + 30 = ?", False)):
             with self.subTest(spoken=spoken):
                 self.automatic(spoken)
                 self.prompted()

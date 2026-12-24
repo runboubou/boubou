@@ -208,9 +208,13 @@ KOKORO_LANGUAGES = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": 
 KOKORO_RULE = ("Reply in the language of the user's latest message if it is English, Spanish, French, Italian, "
                "Portuguese, Hindi, Japanese or Chinese. Otherwise reply in English.")
 # Names no language, since a short Japanese message can look Chinese. An app can ask for one language, and so can
-# the user, as in a request to translate.
-SAME_LANGUAGE = ("Reply in the language of the message above, unless it or your instructions ask for "
+# the user, in this message or an earlier one.
+SAME_LANGUAGE = ("Reply in the language of the message above, unless the user or your instructions have asked for "
                  "another language.")
+# Words that begin a question or request about a text in another script, in the languages in Latin letters that
+# Kokoro reads. Left out are words that are also technical names, such as "do" and "can".
+ASKING = ("what|how|why|is|are|does|explain|translate|say|define|pronounce|please|me|my|you|(?-i:I)|"
+          "qu[eé]|significa|dice|dit|traduce|traduci|traduis|traduisez|traduza")
 
 
 def multilingual_profile(model_id):
@@ -919,13 +923,20 @@ def count_words(text):
 
 
 def shows_language(text):
-    """Whether a message is in a language that Kokoro on a Mac reads and that its script shows, such as Chinese.
+    """Whether a message is mostly in Chinese, Japanese or Hindi characters. Other languages in Devanagari, such
+    as Marathi, look the same.
 
-    A question in English about a long Chinese text can have more Chinese words. It is told by its start, two
-    words such as "What does", where the second has no capital letter as in a name.
+    A question in English about a long Chinese text can have more Chinese words. It has one of the `ASKING` words
+    before that text. But a message with more Latin words later that ends in Chinese, such as "is 和 are
+    有什么区别？", is Chinese.
     """
     own, latin = count_words(text)
-    return own > latin and not re.match(r"\W*[A-Za-z\u00c0-\u024f'’]+,?\s+[a-z\u00c0-\u024f]", text)
+    if own <= latin:
+        return False
+    start, *later = re.split(f"[{HAN}{KANA}{DEVANAGARI}]+", text)
+    letters = [bool(re.search("[A-Za-z\u00c0-\u024f]", part)) for part in later]
+    asks = re.search(rf"(?<![\w./?=-])(?:{ASKING})(?![\w/=-])", start, re.IGNORECASE)  # Not in a web address.
+    return not (asks and (letters[-1] or not any(letters)))
 
 
 def kokoro_language(voice, text, language, japanese=False):
