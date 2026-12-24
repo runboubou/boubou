@@ -87,6 +87,7 @@ def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
     pipeline.set_log_transcripts(False)
     boubou_voice.set_reply_language("Always reply in English.")
     boubou_voice.preserve_qwen_user_turns()
+    boubou_voice.note_stopped_requests()
     boubou_voice.keep_heard_wide_text()
     boubou_voice.disable_tool_prefetch()
     boubou_voice.drop_failure_text()

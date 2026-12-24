@@ -18,7 +18,7 @@ mod terminal;
 mod tests;
 mod writer;
 
-use crate::gaps::HEARD;
+use crate::gaps::{self, HEARD};
 #[cfg(windows)]
 use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
@@ -860,7 +860,7 @@ impl Link {
         match message.body {
             Body::Status(status) => {
                 let r#gen = status.r#gen.unwrap_or_default();
-                epoch.see(r#gen, out, now);
+                epoch.see(r#gen, false, out, now);
                 epoch.heard = now;
                 let ack = if status.ack < epoch.next_s {
                     status.ack
@@ -923,10 +923,10 @@ impl Link {
                     }
                 }
             }
-            Body::Cancel(cancel) => epoch.see(cancel.r#gen, out, now),
+            Body::Cancel(cancel) => epoch.see(cancel.r#gen, true, out, now),
             Body::Turn(turn) => epoch.turn(message.s, turn, out, now),
             Body::Event(event) => {
-                epoch.see(event.r#gen, out, now);
+                epoch.see(event.r#gen, false, out, now);
                 let facts = epoch.context(&event.facts);
                 let input = format!("[{}] {facts}", event.kind);
                 out.shown.push(Shown::Input(input.clone()));
@@ -1487,7 +1487,7 @@ impl Epoch {
         }
         if matches!(self.response.as_ref().map(|r| &r.target), Some(Target::Reply(reply)) if !reply.tools.is_empty())
         {
-            self.interrupt(out, now);
+            self.interrupt(false, out, now);
             out.silence = true;
         }
         self.next
@@ -1957,8 +1957,8 @@ impl Epoch {
     }
 
     /// Keeps the highest generation seen; a higher one cancels the active response and stops
-    /// playback.
-    fn see(&mut self, r#gen: u64, out: &mut Out, now: Instant) {
+    /// playback. `stopped` is as in `gaps::cancel`.
+    fn see(&mut self, r#gen: u64, stopped: bool, out: &mut Out, now: Instant) {
         if r#gen > self.r#gen {
             #[cfg(any(windows, test))]
             if self.guarded_promotion {
@@ -1966,7 +1966,7 @@ impl Epoch {
             }
             self.r#gen = r#gen;
             out.silence = true;
-            self.cancel(out, now);
+            self.cancel(stopped, out, now);
         }
     }
 
@@ -2002,13 +2002,14 @@ impl Epoch {
     }
 
     /// Cancel once, even before response.created. Retain the request to match its terminal
-    /// event, but detach its recipient so that no later output can reach the app.
-    fn interrupt(&mut self, out: &mut Out, now: Instant) -> Option<Target> {
+    /// event, but detach its recipient so that no later output can reach the app. `stopped` is as
+    /// in `gaps::cancel`.
+    fn interrupt(&mut self, stopped: bool, out: &mut Out, now: Instant) -> Option<Target> {
         let response = self.response.as_mut()?;
         if matches!(response.target, Target::Cancelled { .. }) {
             return None;
         }
-        out.runner.push(json!({"type": "response.cancel"}));
+        out.runner.push(gaps::cancel(stopped));
         response.deadline = now + ACK_LIMIT;
         let settle_calls = matches!(response.target, Target::Reply(_));
         Some(std::mem::replace(
@@ -2017,14 +2018,14 @@ impl Epoch {
         ))
     }
 
-    fn cancel(&mut self, out: &mut Out, now: Instant) {
+    fn cancel(&mut self, stopped: bool, out: &mut Out, now: Instant) {
         self.deliver(Some(DeliveryStatus::Interrupted));
         self.expire_ask(out, now);
         self.take_speech();
         if let Some((ask, _)) = self.ask.take() {
             self.queue(Body::Answer(Answer::Cancelled { id: ask.id }));
         }
-        match self.interrupt(out, now) {
+        match self.interrupt(stopped, out, now) {
             Some(Target::Ask(id)) => self.queue(Body::Answer(Answer::Cancelled { id })),
             Some(Target::Reply(reply)) if self.welcome.decision_turns.is_some() => {
                 self.end(
@@ -2145,7 +2146,7 @@ impl Epoch {
         }
         // Consume the generation even if the chosen name is absent from this session.
         // A repeated turn without the invalid choice must not reopen automatic selection.
-        self.see(turn.r#gen, out, now);
+        self.see(turn.r#gen, false, out, now);
         let next = self.answer(
             turn.id.clone(),
             turn.r#gen,
@@ -2212,7 +2213,7 @@ impl Epoch {
         out.silence = true;
         // A cancelled reply reports no end of its own.
         out.shown.push(Shown::ReplyDone);
-        self.cancel(out, now);
+        self.cancel(true, out, now);
         // Interrupt app replies even when their events are still queued.
         // Keep ordinary events whose input has not reached the runner.
         self.next
@@ -2757,7 +2758,7 @@ impl Epoch {
             .response
             .as_ref()
             .is_some_and(|r| matches!(r.target, Target::Ask(_)) && now >= r.deadline)
-            && let Some(Target::Ask(id)) = self.interrupt(out, now)
+            && let Some(Target::Ask(id)) = self.interrupt(false, out, now)
         {
             id
         } else {
@@ -2808,7 +2809,7 @@ impl Epoch {
         {
             out.silence |= response.audio_started;
             self.deliver(Some(DeliveryStatus::Failed));
-            if let Some(Target::Reply(reply)) = self.interrupt(out, now) {
+            if let Some(Target::Reply(reply)) = self.interrupt(false, out, now) {
                 out.note(format!("The reply to {} timed out", reply.turn));
                 self.fail(reply, out);
             }

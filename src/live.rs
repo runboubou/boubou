@@ -63,11 +63,12 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn interrupt(&mut self, playing: bool) -> Result<bool> {
+    /// `stopped` is as in `gaps::cancel`.
+    fn interrupt(&mut self, playing: bool, stopped: bool) -> Result<bool> {
         match self {
             Self::Liquid(chat, _) if chat.busy() || playing => chat.interrupt(),
             Self::Liquid(..) => Ok(false),
-            Self::Modular(_, session) => session.interrupt(),
+            Self::Modular(_, session) => session.interrupt(stopped),
         }
     }
 
@@ -613,7 +614,7 @@ fn take_turns(
             match output {
                 Output::ContextCleared => panel.note(Note::ContextCleared),
                 _ if listening.is_none() => {
-                    model.interrupt(false)?;
+                    model.interrupt(false, true)?;
                 }
                 Output::Heard(text) => panel.heard(&text),
                 Output::Text(text) => panel.reply(label, &text),
@@ -686,7 +687,7 @@ fn begin_turn(
         return Ok(false);
     }
     let playing = speaker.playing(audio);
-    if model.interrupt(playing)? || playing {
+    if model.interrupt(playing, false)? || playing {
         let heard = speaker.clear(audio, panel)?;
         model.stopped(heard)?;
         panel.note(Note::Interrupted);

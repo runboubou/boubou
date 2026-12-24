@@ -95,6 +95,17 @@ impl Items {
     }
 }
 
+/// Cancels the reply. `stopped` means that the user did it. If they heard nothing yet, the runner
+/// then tells the model that the request is cancelled. It is false if the user may only have paused,
+/// or if the reply failed or was replaced.
+pub(crate) fn cancel(stopped: bool) -> Value {
+    let mut event = json!({"type": "response.cancel"});
+    if stopped {
+        event["event_id"] = "boubou-stopped".into();
+    }
+    event
+}
+
 /// What a player found since it was last asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stats {

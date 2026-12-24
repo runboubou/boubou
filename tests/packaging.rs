@@ -1230,6 +1230,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert realtime.websocket_router._dispatch_client_event.__name__ == "dispatch_route"
             # Every runner keeps its voice at 24 kHz.
             assert pipeline._build_pipeline_unit.__name__ == "with_voice_at_24k"
+            # The model is told which requests the user stopped.
+            assert chat.Chat.copy.__name__ == "with_stops"
             # The server must start with speculative tool follow-ups disabled.
             assert replies.ResponseHandler().maybe_start_tool_followup_prefetch("session") is False
             # A failed reply must not send upstream's English apology.
@@ -1282,7 +1284,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 messages.append(UserMessage(content))
         chat.TransformersUserMessage = UserMessage
         chat._append_user_message = append_user_message
-        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None)
+        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None, _model_history_locked=None, copy=None)
+        chat.make_user_message = None
         def append_user_input(messages, content):
             if messages and messages[-1]["role"] == "user":
                 messages[-1]["content"].extend(content)

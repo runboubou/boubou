@@ -374,6 +374,147 @@ def preserve_qwen_user_turns():
     chat._append_user_input = append_user_input
 
 
+# The event ID of a `response.cancel` with which Boubou's own clients say that the user stopped the reply.
+STOPPED = "boubou-stopped"
+STOPPED_NOTE = (f"{CONTEXT_MARK} The user stopped the reply to the message above before any of it was said. "
+                "That request is cancelled, and nothing was said or done for it.")
+
+
+def note_stopped_requests():
+    """Tell the model which requests the user stopped before they heard a word of the reply.
+
+    Without this, it can answer the old request together with the next one. The history only remembers the
+    message's ID. The note is added wherever the history is read for the reply model, so it is counted,
+    summarized and removed with its message, and no client sees it. The decision model gets the plain request.
+    """
+    from speech_to_speech.LLM.chat import Chat, make_user_message
+
+    read, copy = Chat._model_history_locked, Chat.copy
+
+    def with_notes(chat, items, **options):
+        shown = read(chat, items, **options)
+        unanswered = {item.id for at, item in enumerate(chat.buffer) if item.id in _stopped(chat)
+                      and _nothing_came(chat.buffer[at + 1:], _stopped(chat)[item.id])}
+        for at in reversed([at for at, item in enumerate(shown) if item.id in unanswered]):
+            note = make_user_message(STOPPED_NOTE)
+            note.id = f"{shown[at].id}_stopped"
+            shown.insert(at + 1, note)
+        return shown
+
+    def with_stops(chat, **options):
+        clone = copy(chat, **options)
+        clone._boubou_stopped = _stopped(chat)
+        return clone
+
+    Chat._model_history_locked, Chat.copy = with_notes, with_stops
+
+
+def _stopped(chat):
+    """The IDs of the stopped requests, each with the IDs of the calls that were made before it."""
+    return getattr(chat, "_boubou_stopped", {})
+
+
+def _nothing_came(after, earlier):
+    """Whether these items after a stopped request show that nothing came of it: no heard word and no call.
+    The result of an earlier call only arrives after what the reply left. The newest message does not count: it
+    is only read again to answer it after all, or for something else."""
+    first = _first_input(after)
+    return getattr(first, "role", None) == "user" or getattr(first, "call_id", None) in earlier
+
+
+def _starts_with(item, mark):
+    return "".join(getattr(part, "text", None) or "" for part in item.content).startswith(mark)
+
+
+def _first_input(items):
+    """The first of these items that is not the app's context."""
+    def context(item):
+        role = getattr(item, "role", None)
+        return role == "system" or role == "user" and _starts_with(item, CONTEXT_MARK)
+
+    return next((item for item in items if not context(item)), None)
+
+
+def _request(chat):
+    """The ID of the user's message at the end of the conversation, if nothing has answered it yet."""
+    newest = _first_input(reversed(chat.copy().buffer))
+    if getattr(newest, "role", None) != "user" or _starts_with(newest, EVENT_MARK):
+        return None
+    return newest.id
+
+
+def _set_stopped(chat, request, stopped=True):
+    if request is None:
+        return
+    now = chat.copy()
+    ids = [item.id for item in now.buffer]
+    kept = {item: calls for item, calls in _stopped(chat).items() if item in ids and item != request}
+    if stopped and request in ids:
+        def calls(items):
+            return {item.call_id for item in items if item.type == "function_call"}
+
+        # A call that the client added is only in the history once it has returned.
+        kept[request] = (calls(now.buffer) | set(now._pending_tool_calls)) - calls(now.buffer[ids.index(request):])
+    chat._boubou_stopped = kept
+
+
+def _running_request(state):
+    """The ID of the message that the current reply answers, if the client got nothing of it to read."""
+    from speech_to_speech.utils.utils import response_wants_audio
+
+    key, request, _ = getattr(state.runtime_config, "_boubou_asked", (None, None, ()))
+    if key is None or key != state.current_response_key and key not in state.pending_response_keys:
+        return None
+    if state.pending_text_outputs and not response_wants_audio(state.current_response_params):
+        return None
+    return request
+
+
+def _client_ends_turns(config):
+    """Whether the user's pauses never end a turn, only a commit or a released key. Then every request is
+    complete. A turn in Boubou's own hold-to-talk sessions lasts at most the 30 seconds they set here."""
+    if _manual_input(config):
+        return True
+    detection = config.session.audio.input.turn_detection
+    if hasattr(detection, "model_dump"):
+        detection = detection.model_dump()
+    return (_number((detection or {}).get("silence_duration_ms")) or 0) >= 30_000
+
+
+def _is_stop(cancel, state, request):
+    """Whether this public cancel or truncate means that the user stopped the request. After a pause in
+    speech that server VAD took for the end of the turn, clients also cancel because the user goes on speaking.
+    Unless the client says so, the two look the same."""
+    return cancel.get("event_id") == STOPPED or _client_ends_turns(state.runtime_config) or (
+        request not in state.input_turn_by_item_id and not state.input_items)  # Typed, with no speech since.
+
+
+def notice_stops(dispatch, link=False):
+    """Remember the request when the client stops its reply. A Link host also cancels for other reasons, so
+    there only a marked cancel counts."""
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        state = unit.service._state(session_id)
+        chat, kind = state.runtime_config.chat, raw.get("type")
+        if kind == "response.cancel":
+            request = _running_request(state)
+            if raw.get("event_id") == STOPPED if link else _is_stop(raw, state, request):
+                _set_stopped(chat, request)
+        before = _request(chat) if kind == "conversation.item.truncate" else None
+        result = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        if kind == "conversation.item.truncate" and raw.get("item_id") in state.assistant_audio_segments:
+            request, heard = _request(chat), _number(raw.get("audio_end_ms"))
+            _, asked, older = getattr(state.runtime_config, "_boubou_asked", (None, None, ()))
+            if heard:
+                if request == asked and raw["item_id"] not in older:
+                    _set_stopped(chat, request, False)  # They heard a little, even if it was no whole word.
+            elif heard == 0 and before is None and not link and _is_stop(raw, state, request):
+                _set_stopped(chat, request)  # The whole reply still waited in the player.
+        return result
+
+    return route
+
+
 # Chinese and Japanese characters, kana and their punctuation, written without spaces between words.
 WIDE = "\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}])(\0*)(?=[{WIDE}])")
@@ -1143,6 +1284,13 @@ def order_replies(unit, link_line=None):
                                 response_key=item.response_key, cancel_generation=scope.generation)
             else:
                 item._queued_generation = scope.generation
+                if not is_out_of_band(item.response):
+                    request = _request(item.runtime_config.chat)
+                    # The client can still play these replies, which answered something else.
+                    older = {reply for state in getattr(getattr(unit, "service", None), "_conns", {}).values()
+                             if state.runtime_config is item.runtime_config for reply in state.assistant_audio_segments}
+                    item.runtime_config._boubou_asked = item.response_key, request, older
+                    _set_stopped(item.runtime_config.chat, request, False)  # It is answered after all.
                 # Count and generate the same prompt, even if the session changes while this waits.
                 item._boubou_prompt_flags = flags_for_prompt(item.runtime_config.session, item.response)
                 item._boubou_context_budget = actions.context_budget(item.runtime_config, None)
@@ -2127,7 +2275,12 @@ def _order_preparations(dispatch):
                     if reservation is not None and (reservation.admitted or cancel.response_id is None):
                         if isinstance(reservation, _Preparation):
                             reservation.abandoned.set()
+                            request = _request(entry.state.runtime_config.chat)
+                            if _is_stop(raw, entry.state, request):
+                                _set_stopped(entry.state.runtime_config.chat, request)
                         else:
+                            if _awaits_transcript(entry.state, reservation.raw):
+                                entry.state._boubou_withdrawn = entry.state._boubou_untranscribed
                             reservation.withdrawn = True
                         entry.reservation = None
                     if entry.state.in_response or entry.state.response_pending:
@@ -2825,7 +2978,8 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         return local_module("boubou_decision").Decider(decision_dir, device, gate=gate)
 
     websocket_router._dispatch_client_event = actions.negotiate(
-        trust_heard_position(websocket_router._dispatch_client_event), load_decider, link=bool(link_key)
+        trust_heard_position(notice_stops(websocket_router._dispatch_client_event, link=bool(link_key))),
+        load_decider, link=bool(link_key)
     )
     link_line = None
     if link_key:
@@ -3190,8 +3344,15 @@ def end_input_on_request():
         item = state.input_items.get(item_id)
         if getattr(event, "_boubou_commit_end", False):
             state._boubou_untranscribed -= 1
+            withdrawn = getattr(state, "_boubou_withdrawn", 0)
+            state._boubou_withdrawn = max(0, withdrawn - 1)
             if item is None:
+                if withdrawn == 1:  # The words of a request that was stopped before they were known.
+                    _set_stopped(state.runtime_config.chat, _request(state.runtime_config.chat))
                 return []  # The transcript already closed this turn.
+        if (isinstance(event, SpeechStartedEvent) and event.interrupt_response and not event.reopened
+                and state.runtime_config.interrupt_response_enabled and _client_ends_turns(state.runtime_config)):
+            _set_stopped(state.runtime_config.chat, _running_request(state))  # A new hold ends the last reply.
         if isinstance(event, (TranscriptionCompletedEvent, AudioInputCompletedEvent)) and getattr(
                 item, "_boubou_manual_commit", False):
             token = completing_manual.set(state.runtime_config)
@@ -4471,6 +4632,7 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         # they import modules that create the folder at once, and the runner would fail its integrity check.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
         preserve_qwen_user_turns()
+        note_stopped_requests()
         keep_heard_wide_text()
         disable_tool_prefetch()
         drop_failure_text()
