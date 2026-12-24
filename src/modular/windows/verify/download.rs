@@ -1,6 +1,6 @@
 //! Fetch a pinned file, or a range of it, into a working file that a later job can resume.
 use super::{NoSpace, open_file};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Error, Result, ensure};
 use reqwest::{
     StatusCode,
     blocking::{Client, Response},
@@ -22,10 +22,15 @@ mod stream;
 /// A connection that sends nothing for this long is lost.
 pub(super) const STALL: Duration = Duration::from_secs(30);
 
-// Seconds before each new try.
-const WAITS: [u32; 5] = [2, 4, 8, 16, 32];
 // Tests do not wait.
 const STEP: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 100 });
+
+type Retries = array::IntoIter<u32, 5>;
+
+/// The seconds to wait before each new try.
+pub(super) fn retries() -> Retries {
+    [2, 4, 8, 16, 32].into_iter()
+}
 
 // Never truncate or append to a pre-existing file before checking it for
 // links, aliases and non-local attributes just as we do for installed files.
@@ -71,7 +76,7 @@ pub(super) struct Transfer<'a> {
     /// Holds the working files.
     staging: &'a Path,
     check: &'a dyn Fn() -> Result<()>,
-    waits: array::IntoIter<u32, 5>,
+    waits: Retries,
 }
 
 impl<'a> Transfer<'a> {
@@ -90,8 +95,13 @@ impl<'a> Transfer<'a> {
             client: client.https_only(!cfg!(test)).build()?,
             staging,
             check,
-            waits: WAITS.into_iter(),
+            waits: retries(),
         })
+    }
+
+    /// Allows the next file as many new tries as the first.
+    pub(super) fn renew(&mut self) {
+        self.waits = retries();
     }
 
     /// Completes the working file `part`, unless it is `valid` already. False means that the
@@ -112,12 +122,11 @@ impl<'a> Transfer<'a> {
             progress(bytes);
             Ok(())
         }) {
-            if full(&error) {
-                // Something else has used the space since the job began.
+            if drive_failed(&error) {
                 let needed = needed - part.metadata()?.len().min(item.len());
-                bail!(lacking(self.staging, needed));
+                return Err(explain(error, self.staging, needed));
             }
-            let Some(seconds) = self.waits.next().filter(|_| !drive_failed(&error)) else {
+            let Some(seconds) = self.waits.next() else {
                 return Err(error);
             };
             pause(seconds, self.check)?;
@@ -166,7 +175,7 @@ impl<'a> Transfer<'a> {
         }
         ensure!(
             whole || partial,
-            "The server of {} does not send ranges",
+            "The server of {} does not send ranges.",
             item.name
         );
         observe(offset)?;
@@ -185,7 +194,7 @@ impl<'a> Transfer<'a> {
 }
 
 /// Waits in short steps, so that a cancelled job ends soon.
-fn pause(seconds: u32, check: &dyn Fn() -> Result<()>) -> Result<()> {
+pub(super) fn pause(seconds: u32, check: &dyn Fn() -> Result<()>) -> Result<()> {
     for _ in 0..seconds * 10 {
         thread::sleep(STEP);
         check()?;
@@ -193,14 +202,15 @@ fn pause(seconds: u32, check: &dyn Fn() -> Result<()>) -> Result<()> {
     Ok(())
 }
 
-fn full(error: &anyhow::Error) -> bool {
-    error
+/// Says how much space is missing if the drive has just refused some of the `needed` bytes. The
+/// job found enough when it began, so something else has used it since.
+pub(super) fn explain(error: Error, folder: &Path, needed: u64) -> Error {
+    if !error
         .downcast_ref::<io::Error>()
         .is_some_and(|error| error.kind() == ErrorKind::StorageFull)
-}
-
-/// How much space is missing on a drive that has just refused some of these bytes.
-fn lacking(folder: &Path, needed: u64) -> NoSpace {
+    {
+        return error;
+    }
     let free = fs2::available_space(folder).unwrap_or(0);
-    NoSpace(needed.saturating_sub(free).max(1))
+    Error::msg(NoSpace(needed.saturating_sub(free).max(1)))
 }
