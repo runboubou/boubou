@@ -1649,7 +1649,7 @@ impl Epoch {
                 maximum: self.context_tokens,
                 ..Fault::at(
                     "context_budget.total_tokens",
-                    "a turn and its reply fit the context budget",
+                    "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens",
                 )
             }
         };

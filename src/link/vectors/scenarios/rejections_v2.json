@@ -156,7 +156,7 @@
       "file": "to_game.json",
       "why": "The rejection has the budget. Then the turn ends as usual, here with a fallback line.",
       "replace": [
-        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "rejected", "message": 9, "field": "context_budget.total_tokens", "rule": "a turn and its reply fit the context budget", "maximum": 8192},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "rejected", "message": 9, "field": "context_budget.total_tokens", "rule": "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens", "maximum": 8192},
         {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "say", "turn": "g2", "gen": 2, "text": "Say that again?", "final": true}
       ]
     },
