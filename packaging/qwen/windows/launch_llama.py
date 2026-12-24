@@ -202,7 +202,13 @@ def launch(server_dir, model_dir, *, luid, node, _supervision: Supervision | Non
             cleanup.callback(_supervision.note_exit)
             cleanup.callback(_supervision.closing.set)
         try:
-            port = workers.submit(_startup_port, process.stdout).result(timeout=STARTUP_TIMEOUT)
+            try:
+                port = workers.submit(_startup_port, process.stdout).result(timeout=STARTUP_TIMEOUT)
+            except RuntimeError:
+                # The output of a process that ends can close shortly before its exit shows.
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1)
+                raise
             workers.submit(_drain, process.stdout)
             if not _ready(process, port, key, workers) or process.poll() is not None:
                 raise RuntimeError("Windows T1 server failed the authenticated startup check")
