@@ -45,7 +45,7 @@ def _spoken_message(message, text):
     from openai.types.responses import ResponseOutputText
     from speech_to_speech.LLM.base_openai_compatible_language_model import AssistantMessage
 
-    # 1.1.0 replays response_item on the next POST, not the local content.
+    # The pinned handler replays response_item on the next POST, not the local content.
     reply = AssistantMessage(content=[{"type": "output_text", "text": text}])
     if message is not None:
         reply.id = message.id
@@ -55,7 +55,7 @@ def _spoken_message(message, text):
 
 
 def _speech_items(events):
-    """Keep overlapping messages separate before 1.1.0 drops the delta indices."""
+    """Keep overlapping messages separate before the pinned handler drops the delta indices."""
     from openai.types.responses import (
         ResponseCompletedEvent, ResponseOutputItemDoneEvent, ResponseOutputMessage, ResponseTextDeltaEvent,
     )
@@ -158,7 +158,7 @@ def _bind(method, **bindings):
 
 
 def _check_warmup(response):
-    # 1.1.0 discards the return value, including failed responses with HTTP 200.
+    # The pinned handler discards the return value, including failed responses with HTTP 200.
     if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise RuntimeError("Expected a JSON response from Windows model warmup")
     response.read()
@@ -166,7 +166,10 @@ def _check_warmup(response):
         body = response.json()
     except (ValueError, RecursionError):
         body = None
-    if (not isinstance(body, dict) or body.get("object") != "response" or body.get("status") != "completed"
+    # It asks for a greeting of at most 64 tokens.
+    cut = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+    if (not isinstance(body, dict) or body.get("object") != "response"
+            or body.get("status") != "completed" and any(body.get(key) != value for key, value in cut.items())
             or not isinstance(body.get("output"), list) or body.get("error") is not None):
         raise RuntimeError("The Windows model server did not complete warmup")
 
@@ -202,19 +205,26 @@ def _check_usage(event):
 @contextmanager
 def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, speculative_turns=None):
     """Warm up and yield the streaming handler inside launch_llama.launch()."""
-    import httpx
-    from openai import APIError, OpenAI
+    import httpx2
+    from openai import APIError, APITimeoutError, OpenAI
     from openai._streaming import SSEDecoder
-    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall, Usage
+    from speech_to_speech.LLM import base_openai_compatible_language_model as llm
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+
+    for owner, name in ((llm, "_StreamInterrupted"), (llm, "DefaultHttpx2Client"),
+                        *((ResponsesApiModelHandler, name) for name in (
+                            "_consume_events", "_iter_stream_chunks_interruptibly", "_send_warmup",
+                            "_streaming_client", "_turn_is_cancelled"))):
+        if not hasattr(owner, name):
+            raise RuntimeError(f"The runner's {name} changed.")
 
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", server.base_url)
     if not match or int(match[1]) > 65535 or not re.fullmatch(r"[!-~]+", server.api_key):
         raise ValueError("Invalid Windows model server")
     # Load and exercise the bundled validator before the first tool turn.
     _validate_parameters({}, {})
-    endpoint = httpx.URL(server.base_url + "/responses")
-    count_endpoint = httpx.URL(server.base_url + "/responses/input_tokens")
+    endpoint = httpx2.URL(server.base_url + "/responses")
+    count_endpoint = httpx2.URL(server.base_url + "/responses/input_tokens")
     warming_up = True
 
     def check_child():
@@ -224,7 +234,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
 
     def trace(connected, event, info):
         follow_connection(connected, event, info)
-        # httpcore 1.0.9 emits this after connecting, before writing any bytes.
+        # httpcore2 2.16.0 emits this after connecting, before writing any bytes.
         # A new listener may have taken the child's port during connect().
         if event == "http11.send_request_headers.started":
             check_child()
@@ -232,7 +242,9 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
 
     def prepare(request):
         if (request.method != "POST" or request.url not in (endpoint, count_endpoint) or "target" in request.extensions
-                or "Authorization" in request.headers or json.loads(request.content).get("model") != "qwen"):
+                or json.loads(request.content).get("model") != "qwen"
+                # The SDK refuses an empty key. The placeholder never leaves this process.
+                or request.headers.pop("Authorization", None) != "Bearer none"):
             raise ValueError("Expected a local Qwen Responses request")
         check_child()
         # A server may close an idle connection just as the next turn starts.
@@ -249,24 +261,28 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         if warming_up:
             _check_warmup(response)
 
-    class ModelClient(httpx.Client):
+    class ModelClient(httpx2.Client):
         def send(self, request, **kwargs):
-            # HTTPX can include the server's raw status or chunk line in the
+            # HTTPX2 can include the server's raw status or chunk line in the
             # exception chained to a failed request, even before warmup returns.
             try:
                 return super().send(request, **kwargs)
-            except httpx.RemoteProtocolError:
-                raise httpx.RemoteProtocolError("Invalid Windows model response") from None
+            except httpx2.RemoteProtocolError:
+                raise httpx2.RemoteProtocolError("Invalid Windows model response") from None
 
     class ModelDecoder(SSEDecoder):
+        unfinished = False
+
         def decode(self, line):
             if self._event is not None and line.partition(":")[0] == "event":
                 raise ValueError("Duplicate stream event name")
-            return super().decode(line)
+            event = super().decode(line)
+            self.unfinished = bool(self._event or self._data)
+            return event
 
         def iter_bytes(self, chunks):
-            # OpenAI 2.28.0 stops at [DONE] even if the transfer is cut or
-            # another result follows. Let HTTPX check the rest of the body.
+            # OpenAI 3.48.0 stops at [DONE] even if the transfer is cut or
+            # another result follows. Let HTTPX2 check the rest of the body.
             done = False
             for event in super().iter_bytes(chunks):
                 if done:
@@ -289,38 +305,59 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 if kind == "response.completed":
                     _check_usage(data)
                 yield event
-            # A final event without its blank line stays in the SDK decoder.
-            if self._event or self._data:
+            # The SDK silently drops a final event without its blank line.
+            if self.unfinished:
                 raise ValueError("Unfinished stream event")
 
     hooks = {"request": [prepare], "response": [check_response]}
     with ModelClient(trust_env=False, follow_redirects=False, event_hooks=hooks) as http:
         def client(**kwargs):
-            api = OpenAI(**kwargs, http_client=http, max_retries=0, organization="", project="", webhook_secret="")
+            api = OpenAI(**kwargs, max_retries=0, admin_api_key="", organization="", project="", webhook_secret="")
+            api._custom_headers = {}  # From OPENAI_CUSTOM_HEADERS. They can hold a key for another provider.
             api._make_sse_decoder = ModelDecoder
             return api
 
-        # 1.1.0 constructs its own client in setup and requests six retries in
-        # warmup. Bind only these two methods, leaving other handlers untouched.
-        warm_up = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
-
         class WindowsResponses(ResponsesApiModelHandler):
             checks_call_stream = True
-            setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
+            # The pinned handler constructs its own clients in setup. Bind only
+            # this method, leaving other handlers untouched.
+            setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client, DefaultHttpx2Client=lambda **_: http)
 
             def warmup(self):
                 timeout, self.request_timeout = self.request_timeout, _WARMUP_TIMEOUT
-                warm_up(self)
+                super().warmup()
                 self.request_timeout = timeout
+
+            # The pinned handler streams and warms up through a second, asynchronous client. The key,
+            # the checks and the cancel belong to the one above, so use that for everything.
+            def _streaming_client(self):
+                return self.client
+
+            def _send_warmup(self, send):
+                send(self.client)  # Without the pinned handler's six retries.
+
+            def _iter_stream_chunks_interruptibly(self, request, turn, *, abandoned=None):
+                self._check_running(turn)
+                return request()
+
+            def _check_running(self, turn):
+                if self.stop_event.is_set() or self._turn_is_cancelled(turn):
+                    raise llm._StreamInterrupted
+
+            def _until_stopped(self, events, turn):
+                # A stream that only ended here would look like a complete reply.
+                for event in events:
+                    self._check_running(turn)
+                    yield event
+                self._check_running(turn)
 
             def context_tokens(self):
                 return server.context_tokens
 
             def link_context(self, request, turn, options, choice, reserve):
                 # Count through the same authenticated child connection policy as generation.
-                client = self.client.with_options(timeout=5, max_retries=0)
-                client._prepare_request = self.client._prepare_request  # A cancel ends this request too.
-                tokens = client.responses.input_tokens.count(**request).input_tokens
+                # A copy from with_options() would read OPENAI_CUSTOM_HEADERS again and miss a cancel.
+                tokens = self.client.responses.input_tokens.count(**request, timeout=5).input_tokens
                 if type(tokens) is not int or tokens < 0:
                     raise ValueError("Invalid Windows model token count")
                 capacity = context_budget(turn.runtime_config, server.context_tokens)
@@ -330,25 +367,24 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 return (tokens, capacity), reserve
 
             def _generate(self, active_chat, original_chat, turn, optional_kwargs, **kwargs):
-                # 1.1.0 resolves tools and tool_choice here but drops the token
+                # The pinned handler resolves tools and tool_choice here but drops the token
                 # limit. Direct audio input has its own Chat Completions hooks.
                 if "request_fn" not in kwargs:
                     if "max_output_tokens" not in optional_kwargs:  # The Link check has not set it.
                         if (limit := _output_limit(turn, optional_kwargs)) is not None:
                             optional_kwargs["max_output_tokens"] = limit
-                    if turn.wants_audio:
-                        kwargs["event_iterator_fn"] = lambda stream: self._iter_stream_events(stream, speech=True)
+                    kwargs["event_iterator_fn"] = lambda stream: self._iter_stream_events(stream, turn)
                 return super()._generate(active_chat, original_chat, turn, optional_kwargs, **kwargs)
 
-            def _consume_streaming(self, events, state, turn):
+            def _consume_events(self, events, state, turn):
                 if turn.wants_audio:
                     events = _spoken_events(events)
-                    # Use 1.1.0's verbatim delta path to avoid batching the sentences
+                    # Use the pinned handler's verbatim delta path to avoid batching the sentences
                     # again. The original response still selects audio for TTS.
                     turn = turn.model_copy(update={"wants_audio": False})
-                return super()._consume_streaming(events, state, turn)
+                return super()._consume_events(events, state, turn)
 
-            def _iter_stream_events(self, api_response, *, speech=False):
+            def _iter_stream_events(self, api_response, turn=None):
                 # Keep the handler's local call IDs, history order and usage.
                 # Only calls and their trailing usage wait for confirmation.
                 pending = []
@@ -356,16 +392,18 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 try:
                     request = json.loads(api_response.response.request.content, parse_float=_decimal)
                     limit = request.get("max_output_tokens")
-                    events = _checked_stream(api_response, limit)
-                    parsed = super()._iter_stream_events(_speech_items(events) if speech else events)
+                    events = _checked_stream(
+                        api_response if turn is None else self._until_stopped(api_response, turn), limit)
+                    parsed = super()._iter_stream_events(
+                        _speech_items(events) if turn is not None and turn.wants_audio else events)
                     for event in _speech_deltas(_mark_cut(parsed, limit, self.context_tokens)):
-                        if isinstance(event, ToolCall):
+                        if isinstance(event, llm.ToolCall):
                             pending.append(event)
                             continue
-                        if isinstance(event, Usage):
+                        if isinstance(event, llm.Usage):
                             usage = event
                             continue
-                        if isinstance(event, ProviderResponseEnd):
+                        if isinstance(event, llm.ProviderResponseEnd):
                             if event.status == "completed":
                                 # Check the whole batch against this POST before releasing the first call.
                                 for call in pending:
@@ -373,16 +411,16 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                                 yield from pending
                             if usage is not None:
                                 yield usage
-                            # 1.1.0 copies provider errors into the voice response.
+                            # The pinned handler copies provider errors into the voice response.
                             event.error = None
                         yield event
-                except httpx.RemoteProtocolError:
-                    raise httpx.RemoteProtocolError("Invalid Windows model stream") from None
+                except APITimeoutError:
+                    raise  # The pinned handler reports it. It holds no server text.
                 except (APIError, ValueError):
                     raise RuntimeError("The Windows model stream failed") from None
 
         model = WindowsResponses(stop_event, queue_in, queue_out, setup_kwargs={
-            "base_url": server.base_url, "api_key": "", "model_name": "qwen", "stream": True,
+            "base_url": server.base_url, "api_key": "none", "model_name": "qwen", "stream": True,
             "cancel_scope": cancel_scope, "speculative_turns": speculative_turns,
         })
         try:

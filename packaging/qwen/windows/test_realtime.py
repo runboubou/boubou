@@ -54,7 +54,8 @@ class RealtimeTest(unittest.TestCase):
 
         work = Path(self.enterContext(TemporaryDirectory()))
         env = dict(os.environ, OPENAI_LOG="debug", OPENAI_API_KEY="ambient-key", AZURE_OPENAI_AD_TOKEN="ambient-ad",
-                   OPENAI_BASE_URL="https://unused.invalid", BOUBOU_REPLY_LANGUAGE="French",
+                   OPENAI_BASE_URL="https://unused.invalid", OPENAI_ADMIN_KEY="ambient-admin",
+                   OPENAI_CUSTOM_HEADERS="X-Extra: ambient-key", BOUBOU_REPLY_LANGUAGE="French",
                    FASTAPI_OTEL_AUTO_CONFIGURE="true", OTEL_PROPAGATORS="tracecontext,baggage,b3",
                    OTEL_PYTHON_TRACER_PROVIDER="sdk_tracer_provider",
                    BOUBOU_LINK_KEY="a" * 32, DEBUG_MIMI="1", FIRST_CHUNK_LENGTH_SECONDS="invalid",
@@ -84,7 +85,7 @@ class RealtimeTest(unittest.TestCase):
             self.assertFalse("ambient-key" in str(headers))
         if case == "service":
             self.assertEqual([path for path, _, _ in http.requests],
-                             [responses] + [responses + "/input_tokens", responses] * 4)
+                             [responses] + [responses + "/input_tokens", responses] * 5)
             for (_, _, count), (_, _, sent) in zip(http.requests[1::2], http.requests[2::2]):
                 self.assertEqual(count, {k: v for k, v in sent.items() if k not in ("stream", "max_output_tokens")})
             return [body for _, _, body in http.requests[::2]]
@@ -120,13 +121,15 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(len(self.run_case("exited")), 1)
 
     def test_private_service(self):
-        warmup, turn, spoken, followup, exact = self.run_case("service")
+        warmup, turn, spoken, followup, heard, exact = self.run_case("service")
         self.assertFalse(warmup.get("stream"))
         self.assertTrue(turn["stream"])
         self.assertEqual(turn["input"][-1]["content"][0]["text"], "private-fixture")
         self.assertEqual([item["role"] for item in spoken["input"]], ["system", "user"])
         self.assertEqual(followup["input"][-1]["content"][0]["text"], SPOKEN_REPLY)
-        # The last three share a session with exact instructions. Only the isolated one is without rules.
+        # The host said that playback stopped after the first of two sentences.
+        self.assertEqual(heard["input"][2]["content"][0]["text"], f"Look up. {LITERAL_READING}")
+        # The last four share a session with exact instructions. Only the isolated one is without rules.
         for body, rules in ((turn, "Text Rules"), (spoken, "Voice Rules"), (followup, "Text Rules")):
             system = body["input"][0]["content"][0]["text"]
             self.assertIn(rules, system)
@@ -196,11 +199,14 @@ def check_channel(address, key, link):
         with connect(url + path, proxy=None, additional_headers=[header]) as busy:
             assert json.loads(busy.recv(5))["error"]["type"] == "session_limit_reached"
 
+        said = []
+
         def answer(request, kind=None, *, readings=0):
             ws.send(json.dumps(request))
             assert json.loads(ws.recv(5))["type"] == "response.created"
             deltas = []
             captions = []
+            said.clear()
             pcm_bytes = 0
             while True:
                 event = json.loads(ws.recv(5))
@@ -210,6 +216,7 @@ def check_channel(address, key, link):
                     pcm_bytes += len(base64.b64decode(event["delta"]))
                 if event["type"] == "response.output_audio_transcript.done":
                     captions.append(event["transcript"])
+                    said.append(event["item_id"])
                 if event["type"] == "response.done":
                     assert event["response"]["status"] == "completed"
                     assert pcm_bytes == readings * 1536 * 2
@@ -233,7 +240,11 @@ def check_channel(address, key, link):
         assert receipt["app_reply_length_confirmed"] is True
         spoken = {"type": "response.create", "response": {"input": [message], "output_modalities": ["audio"]}}
         assert "".join(answer(spoken, "response.output_audio_transcript.delta", readings=2)) == SPOKEN_REPLY
+        item, = said
         followup = {"type": "response.create", "response": {"output_modalities": ["text"]}}
+        assert "".join(answer(followup, "response.output_text.delta")) == RAW_REPLY
+        ws.send(json.dumps({"type": "conversation.item.truncate", "item_id": item, "content_index": 0,
+                            "audio_end_ms": 64}))
         assert "".join(answer(followup, "response.output_text.delta")) == RAW_REPLY
         ask["response"]["instructions"] = EXACT
         assert "".join(answer(ask, "response.output_text.delta")) == RAW_REPLY
@@ -415,6 +426,7 @@ def check_application(runner, key, link):
     unit = runner.unit
     vad, stt, notifier, model, processor, tts = unit.handlers
     assert openai.azure_ad_token is None
+    assert not [name for name in os.environ if name.startswith("OPENAI_")]
     assert "FASTAPI_OTEL_AUTO_CONFIGURE" not in os.environ
     assert "BOUBOU_DECISION_MODEL" not in os.environ
     assert torch.get_num_threads() == 1
@@ -448,7 +460,7 @@ def check_application(runner, key, link):
         for path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"):
             assert client.get(path).status_code == 403
             assert client.get(path, headers=[header]).status_code == 404
-        # 1.1.0 mounts both proxy routes even when forwarding is disabled.
+        # speech-to-speech mounts both proxy routes even when forwarding is disabled.
         assert client.post("/v1/responses", headers=[header]).status_code == 501
         try:
             with client.websocket_connect("/v1/realtime", headers={"boubou-runner-key": link or "wrong"}):
@@ -522,6 +534,37 @@ def check_application(runner, key, link):
                 *_, end = model.process(model.queue_in.get_nowait())
                 assert end.status == "completed" and not end.error
                 assert list(tts.process(end)) == [AUDIO_RESPONSE_DONE]
+            check_settings(ws, unit.service, session)
+            check_running_call(ws)
+
+
+def check_settings(ws, service, session):
+    def update(**settings):
+        ws.send_json({"type": "session.update", "session": {"type": "realtime", "audio": {"input": settings}}})
+        return ws.receive_json()
+
+    def interruption():
+        return service.session_min_interruption_words(session), service.session_false_interruption_timeout_s(session)
+
+    assert interruption() == (0, 2)
+    chosen = {"type": "server_vad", "min_interruption_words": 2, "false_interruption_timeout_ms": 900}
+    event = update(turn_detection=chosen)
+    assert event["type"] == "session.updated", event
+    detection = event["session"]["audio"]["input"]["turn_detection"]
+    assert {name: detection[name] for name in chosen} == chosen
+    assert interruption() == (2, 0.9)
+    # Parakeet covers English, but it does not follow the choice of a language.
+    error = update(transcription={"language": "en"})["error"]
+    assert (error["code"], error["param"]) == ("unsupported_parameter", "session.audio.input.transcription.language")
+
+
+def check_running_call(ws):
+    for item in ({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Look it up."}]},
+                 {"type": "function_call", "name": "lookup", "call_id": "running", "arguments": "{}"}):
+        ws.send_json({"type": "conversation.item.create", "item": item})
+        assert ws.receive_json()["type"] == "conversation.item.created"
+    ws.send_json({"type": "response.create"})  # The call holds back no reply.
+    assert ws.receive_json()["type"] == "response.created"
 
 
 def exercise(case, port):
@@ -645,6 +688,9 @@ def exercise(case, port):
         verify.assert_called_once_with(root / "tts")
         load.assert_called_once_with(root / "stt")
         analyzer.assert_called_once_with(model_path=str(graph), threshold=0.5, cpu_count=1)
+        # The root logger is at DEBUG here. These would log model inputs and private HTTP details.
+        for name in ("openai", "httpx2", "httpcore2"):
+            check.assertEqual(logging.getLogger(name).getEffectiveLevel(), logging.WARNING, name)
 
 
 if __name__ == "__main__":

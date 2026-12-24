@@ -36,8 +36,8 @@ ARCHIVES = {
 }
 # Whole import packages only. Some pure wheels still open files relative to __file__.
 ZIP_PACKAGES = {
-    "accelerate", "anyio", "einops", "fastapi", "filelock", "h11", "httpcore", "httpx", "idna",
-    "mpmath", "narwhals", "openai", "packaging", "pydantic", "pygments", "rich", "starlette",
+    "accelerate", "anyio", "einops", "fastapi", "filelock", "h11", "httpcore", "httpcore2", "httpx",
+    "httpx2", "idna", "mpmath", "narwhals", "openai", "packaging", "pydantic", "pygments", "rich", "starlette",
     "tzdata", "uvicorn",
 }
 # PyTorch's C++ headers are for compiling extensions. These also hold licenses or
@@ -54,7 +54,7 @@ OTHER_CPUS = {
       for cpu in ("32bit", "arm64") for asio in ("", "-asio")),
     *(f"setuptools/{kind}{cpu}.exe" for kind in ("cli", "gui") for cpu in ("", "-32", "-arm64")),
 }
-DEPS_SHA256 = "ae3b559d01825b84cf5a4db3e3a026e6a375c39db2202478ff1d03649868ec70"
+DEPS_SHA256 = "870dbf6e122be75a9cf84acc83569c1a1cf7c893b7182600ba73625f68ffe850"
 
 
 def download(url, expected, path):

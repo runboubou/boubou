@@ -103,7 +103,7 @@ def prepare(*, pocket_dir=None, vad_dir=None):
     # The SDK reads OPENAI_LOG at import. A debug root logger can also
     # expose model inputs and private HTTP details through inherited levels.
     os.environ.pop("OPENAI_LOG", None)
-    for name in ("openai", "httpx", "httpcore"):
+    for name in ("openai", "httpx2", "httpcore2"):
         logging.getLogger(name).setLevel(logging.WARNING)
     import nltk
 
@@ -112,7 +112,7 @@ def prepare(*, pocket_dir=None, vad_dir=None):
     nltk.download = _missing
     from speech_to_speech import s2s_pipeline
 
-    # 1.1.0 redirects the compiler cache into site-packages on import.
+    # speech-to-speech redirects the compiler cache into site-packages on import.
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = _compiler_cache().name
     if pocket_dir is not None:
         pocket.install(pocket_dir)

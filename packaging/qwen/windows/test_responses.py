@@ -160,7 +160,7 @@ class ResponsesTest(unittest.TestCase):
         return boubou_responses.handler(self.server, Event(), Queue(), Queue(), **context)
 
     def test_warmup_and_stream(self):
-        import httpx
+        import httpx2
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
         from speech_to_speech.pipeline.cancel_scope import CancelScope
         from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -170,9 +170,10 @@ class ResponsesTest(unittest.TestCase):
         with (
             patch.dict(os.environ, OPENAI_BASE_URL=proxy + "/other", OPENAI_API_KEY="ambient-key",
                        OPENAI_ORG_ID="ambient-org", OPENAI_PROJECT_ID="ambient-project",
-                       OPENAI_CUSTOM_HEADERS="X-Extra: ambient-header", BOUBOU_LINK_KEY="voice-key",
+                       OPENAI_ADMIN_KEY="ambient-admin", BOUBOU_LINK_KEY="voice-key",
+                       OPENAI_CUSTOM_HEADERS="Authorization: ambient\nX-Extra: ambient-header",
                        HTTP_PROXY=proxy, ALL_PROXY=proxy, NO_PROXY="", SSL_CERT_FILE="missing.pem"),
-            patch("httpx.Client.send", autospec=True, side_effect=httpx.Client.send) as send,
+            patch("httpx2.Client.send", autospec=True, side_effect=httpx2.Client.send) as send,
             self.handler(cancel_scope=scope, speculative_turns=turns) as model,
         ):
             self.assertIsInstance(model, ResponsesApiModelHandler)
@@ -189,6 +190,7 @@ class ResponsesTest(unittest.TestCase):
             self.assertNotIn(self.server.api_key, repr(vars(model)))
             self.assertNotIn(self.server.api_key, os.environ.values())
         self.assertTrue(client.is_closed())
+        self.assertEqual(client.admin_api_key, "")
         # Only the warm-up may wait for the driver to compile GPU code.
         self.assertEqual([call.args[1].extensions["timeout"]["read"] for call in send.call_args_list], [300, 20])
         warmup, turn = self.http.requests
@@ -206,6 +208,7 @@ class ResponsesTest(unittest.TestCase):
     def test_selected_request_count_uses_the_same_local_model_and_actual_reply_limit(self):
         from boubou_actions import preview
 
+        self.enterContext(patch.dict(os.environ, OPENAI_CUSTOM_HEADERS="X-Extra: ambient-header"))
         with self.handler() as model:
             self.http.mode = b'{"object":"response.input_tokens","input_tokens":8120}'
             request = turn(tools=[TOOL], max_output_tokens=96, output_modalities=["audio"])
@@ -218,6 +221,7 @@ class ResponsesTest(unittest.TestCase):
             path, headers, sent = self.http.requests[-1]
             self.assertEqual(path, "/v1/responses/input_tokens")
             self.assertEqual(headers["Authorization"], "Bearer " + self.server.api_key)
+            self.assertNotIn("X-Extra", headers)
             self.assertEqual(sent["input"], body["input"])
             self.assertEqual(sent["tools"][0]["name"], TOOL["name"])
             self.assertNotIn("max_output_tokens", sent)
@@ -300,7 +304,7 @@ class ResponsesTest(unittest.TestCase):
     @contextmanager
     def speech(self, *, link):
         """The handler behind the runner's reply queue, with a read timeout of one second."""
-        import httpx
+        import httpx2
         import voice
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
         from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -308,7 +312,7 @@ class ResponsesTest(unittest.TestCase):
         prompts, generated, scope, config = Queue(), Queue(), CancelScope(), RuntimeConfig()
         self.http.resume.set()
         with boubou_responses.handler(self.server, Event(), prompts, generated, cancel_scope=scope) as model:
-            model.request_timeout = httpx.Timeout(1)
+            model.request_timeout = httpx2.Timeout(1)
             speaker = Mock(queue_in=Queue(), process=lambda item: iter((item,)))
             unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
                         text_prompt_queue=prompts, cancel_scope=scope)
@@ -374,6 +378,7 @@ class ResponsesTest(unittest.TestCase):
 
     def test_a_system_message_after_some_turns_is_sent_as_a_marked_user_message(self):
         from boubou_actions import preview
+        from openai.types.realtime import RealtimeConversationItemSystemMessage
         from speech_to_speech.LLM.chat import make_user_message
 
         def item(role, text):
@@ -381,14 +386,12 @@ class ResponsesTest(unittest.TestCase):
 
         for link in (True, False):
             with self.subTest(link=link), self.speech(link=link) as (model, _, reply):
-                serialize, chat = model._serialize, reply.config.chat
+                chat = reply.config.chat
                 self.http.mode = deltas("OK"), terminal()
                 chat.add_item(make_user_message("Can I cross?"))
-                # speech-to-speech 1.1.0 moves the message to the prompt. Leave it where 358dbfe does.
-                with patch.object(model, "_serialize",
-                                  lambda chat: [*serialize(chat), item("system", "The bridge is shut.")]):
-                    counted, _ = preview(model, chat.copy(), reply.config, None, False, selected=([], "none"))
-                    self.assertIsNone(reply(tools=[])[-1].error)
+                chat.add_item(RealtimeConversationItemSystemMessage(**item("system", "The bridge is shut.")))
+                counted, _ = preview(model, chat.copy(), reply.config, None, False, selected=([], "none"))
+                self.assertIsNone(reply(tools=[])[-1].error)
                 expected = [item("user", "Can I cross?"),
                             item("user", "[System message]\nThe bridge is shut.\n[/System message]")]
                 self.assertEqual(counted["input"], expected)
@@ -496,7 +499,7 @@ class ResponsesTest(unittest.TestCase):
             self.http.mode = "lost"  # A connection that really fails is still a failure.
             self.assertEqual(reply(**ASK)[-1].error, "Language model generation failed: Connection error.")
         with self.speech(link=False) as (_, _, reply):
-            self.assertEqual(reply(**ASK)[-1].error, "Language model generation failed: Request timed out.")
+            self.assertEqual(reply(**ASK)[-1].error, "Language model generation timed out after 20.0s.")
             self.assertEqual(len(self.sent()), 1)
 
     def test_a_stop_ends_a_silent_request(self):
@@ -540,7 +543,7 @@ class ResponsesTest(unittest.TestCase):
         config = RuntimeConfig(session={"type": "realtime", "instructions": "fixture", "tools": [TOOL]})
         with self.handler() as model:
             warmup, = self.http.requests
-            self.assertNotIn("max_output_tokens", warmup[2])
+            self.assertEqual(warmup[2]["max_output_tokens"], 64)
             self.http.mode = terminal()
 
             def check(request, limit):
@@ -851,13 +854,15 @@ class ResponsesTest(unittest.TestCase):
 
         for mode in (429, 503, 307, "drop", "html", "bad-status", "bad-chunk",
                      b'{"object":"response","status":"failed","output":[]}',
-                     b'{"object":"response","status":"incomplete","output":[]}', b'{"error":{}}', b"junk"):
+                     b'{"object":"response","status":"incomplete","output":[]}',
+                     b'{"object":"response","status":"incomplete","output":[],'
+                     b'"incomplete_details":{"reason":"content_filter"}}', b'{"error":{}}', b"junk"):
             with self.subTest(mode=mode):
                 self.http.mode = mode
                 self.http.requests.clear()
                 with (
                     patch.object(openai, "OpenAI", wraps=openai.OpenAI) as create,
-                    self.assertRaises(openai.APIConnectionError) as error,
+                    self.assertRaises((openai.APIConnectionError, RuntimeError)) as error,
                 ):
                     with self.handler():
                         self.fail("Accepted a failed warmup")
@@ -865,15 +870,68 @@ class ResponsesTest(unittest.TestCase):
                 self.assertTrue(create.call_args.kwargs["http_client"].is_closed)
                 self.assertNotIn(self.server.api_key, "".join(traceback.format_exception(error.exception)))
 
+    def test_a_greeting_cut_at_its_limit_is_a_warmup(self):
+        self.http.mode = (b'{"object":"response","status":"incomplete","output":[],'
+                          b'"incomplete_details":{"reason":"max_output_tokens"}}')
+        with self.handler():
+            self.assertEqual(len(self.http.requests), 1)
+
+    def test_a_changed_runner_is_named_before_any_request(self):
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+
+        base = llm.BaseOpenAICompatibleHandler
+        for owner, name in ((llm, "_StreamInterrupted"), (llm, "DefaultHttpx2Client"), (base, "_consume_events"),
+                            (base, "_iter_stream_chunks_interruptibly"), (base, "_send_warmup"),
+                            (base, "_streaming_client"), (base, "_turn_is_cancelled")):
+            with self.subTest(name), patch.object(owner, name):
+                delattr(owner, name)
+                with self.assertRaisesRegex(RuntimeError, f"^The runner's {name} changed.$"), self.handler():
+                    self.fail("Accepted a changed runner")
+        self.assertEqual(self.http.requests, [])
+
+    def test_a_stopped_stream_never_looks_complete(self):
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+
+        for wants_audio in (False, True):
+            for reason in ("shutdown", "cancel"):
+                for read in (0, 1, 3, 4):  # Before the request, at two of the three events and after the last one.
+                    self.http.mode, scope = 200, CancelScope()
+                    with (self.subTest(wants_audio=wants_audio, reason=reason, read=read),
+                          self.handler(cancel_scope=scope) as model, self.assertRaises(llm._StreamInterrupted)):
+                        self.http.requests.clear()
+                        self.http.mode = event("response.created", response={}) + deltas("OK") + terminal()
+                        seen = []
+                        current = Mock(gen=scope.generation, prefetch_transaction=None, wants_audio=wants_audio)
+
+                        def stop():
+                            model.stop_event.set() if reason == "shutdown" else scope.cancel()
+
+                        def stop_later(events):
+                            for item in events:
+                                seen.append(item.type)
+                                if len(seen) == read:
+                                    stop()
+                                yield item
+                            stop()
+
+                        if not read:
+                            stop()
+                        stream = model._iter_stream_chunks_interruptibly(
+                            lambda: model._request("one turn", {}), current)
+                        stream._iterator = stop_later(stream._iterator)
+                        for item in model._iter_stream_events(stream, current):
+                            self.assertNotIsInstance(item, llm.ProviderResponseEnd)
+                    self.assertEqual((len(seen), len(self.http.requests)), (min(read, 3), int(read > 0)))
+
     def test_stream_failures_never_replay(self):
-        import httpx
         import openai
 
         with self.handler() as model:
             for mode in (503, 307, "drop", "partial"):
                 self.http.mode = mode
                 self.http.requests.clear()
-                error = httpx.RemoteProtocolError if mode == "partial" else openai.APIConnectionError
+                error = openai.APIConnectionError if mode == "drop" else RuntimeError
                 with self.subTest(mode=mode), self.assertRaises(error):
                     list(model._iter_events(model._request("one turn", {})))
                 self.assertEqual([body["input"] for _, _, body in self.http.requests], ["one turn"])
@@ -904,7 +962,6 @@ class ResponsesTest(unittest.TestCase):
         return chunks
 
     def assert_rejected(self, model, data, status=None, *, cut=False):
-        import httpx
         from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall
 
         self.http.requests.clear()
@@ -917,7 +974,7 @@ class ResponsesTest(unittest.TestCase):
                 self.assertEqual((end.status, end.error), (status, None))
             else:
                 events = []
-                with self.assertRaises(httpx.RemoteProtocolError if cut else RuntimeError):
+                with self.assertRaises(RuntimeError):
                     events.extend(model._iter_events(stream))
                 self.assertFalse(any(isinstance(e, (ToolCall, ProviderResponseEnd)) for e in events))
         self.assertEqual(len(self.http.requests), 1)
@@ -1441,35 +1498,29 @@ class ResponsesTest(unittest.TestCase):
                     self.assertEqual(len(self.http.requests), 1)
 
     def test_only_the_launch_endpoint_and_model(self):
-        import openai
-
         url = self.server.base_url
         for other in (url.replace("127.0.0.1", "localhost"), url + "/", url + "?x", "http://127.0.0.1:0/v1"):
             with self.assertRaises(ValueError), boubou_responses.handler(replace(self.server, base_url=other),
                                                                         Event(), Queue(), Queue()):
                 self.fail("Accepted a different server")
         with self.handler() as model:
-            with self.assertRaises(openai.APIConnectionError):
+            with self.assertRaises(ValueError):
                 model.client.models.list()
-            with self.assertRaises(openai.APIConnectionError):
+            with self.assertRaises(ValueError):
                 model.client.responses.create(model="other", input="wrong model")
-            with self.assertRaises(openai.APIConnectionError):
+            with self.assertRaises(ValueError):
                 model.client.with_options(base_url=url + "/extra").responses.create(model="qwen", input="wrong route")
         self.assertEqual(len(self.http.requests), 1)
 
     def test_dead_child_prevents_connect(self):
-        import openai
-
         with self.handler() as model, patch("socket.create_connection", side_effect=AssertionError) as connect:
             self.server.process.poll.return_value = 0
-            with self.assertRaises(openai.APIConnectionError):
+            with self.assertRaises(RuntimeError):
                 model._request("late", {})
             connect.assert_not_called()
             self.assertTrue(model.client.is_closed())
 
     def test_exit_during_connect_sends_no_http(self):
-        import openai
-
         connect = socket.create_connection
 
         def replaced(*args, **kwargs):
@@ -1482,7 +1533,7 @@ class ResponsesTest(unittest.TestCase):
             patch("socket.create_connection", replaced),
             patch.object(socket.socket, "send", side_effect=AssertionError) as send,
         ):
-            with self.assertRaises(openai.APIConnectionError):
+            with self.assertRaises(RuntimeError):
                 model._request("late", {})
             send.assert_not_called()
             self.assertTrue(model.client.is_closed())

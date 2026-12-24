@@ -43,7 +43,7 @@ def verify(directory):
 
 
 def install(silero, graph):
-    """Bind only VADHandler.setup from speech-to-speech 1.1.0 to the verified inputs."""
+    """Bind only the pinned VADHandler.setup to the verified inputs."""
     # 1DS checks the environment on import. Windows TraceLogging needs the API.
     os.environ["ORT_DISABLE_TELEMETRY"] = "1"
     import onnxruntime
@@ -58,7 +58,7 @@ def install(silero, graph):
         # Torch 2.11 on Windows cannot open all Unicode paths. Each iterator needs its own state.
         return torch.jit.load(io.BytesIO(silero), map_location="cpu").eval(), None
 
-    # In 1.1.0 setup uses torch only for this Hub call. Give that method a private
+    # The pinned setup uses torch only for this Hub call. Give that method a private
     # binding, leaving torch.hub and the handler's streaming methods untouched.
     setup = unwrap(VADHandler.setup)
     parameters = signature(setup)

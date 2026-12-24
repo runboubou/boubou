@@ -77,7 +77,7 @@ def install(directory):
 
     @wraps(setup)
     def local_setup(self, should_listen, device="cpu", voice="alba", language=LANGUAGE, **kwargs):
-        # 1.1.0 can bypass Pocket's resolver for other models and audio prompts.
+        # The pinned handler can bypass Pocket's resolver for other models and audio prompts.
         if (device != "cpu" or voice != "alba" or language not in ("english", LANGUAGE)
                 or kwargs.get("model_name") is not None):
             raise ValueError("Windows T1 requires English Pocket TTS with alba on CPU")

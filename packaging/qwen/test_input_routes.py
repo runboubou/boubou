@@ -1752,7 +1752,7 @@ async def check_mlx_context(voice, handler, lookup):
         await fits(await room({"tools": [lookup]}), {"tools": [lookup]})
         assert generated[-1] == (7168, 1024)
         config.session.decision_turns = False
-        # The Mac runner answers a new message while an earlier call has no result.
+        # speech-to-speech 358dbfe answers a new message while an earlier call has no result.
         config.chat.add_item(RealtimeConversationItemFunctionCall(
             type="function_call", call_id="open", name="lookup", arguments="{}"))
         await fits(await room({}), {})
@@ -2002,7 +2002,8 @@ async def check_mlx_context(voice, handler, lookup):
         await send("conversation.item.create", item={
             "type": "function_call_output", "call_id": call.call_id, "output": "Done."})
 
-        # The Mac runner keeps an interrupted reply until it knows that it heard words. A new request ends it at once.
+        # speech-to-speech 358dbfe keeps an interrupted reply until it knows that it heard words.
+        # A new request ends it at once.
         decider.score.return_value = 0.1, 0
         service.min_interruption_words = 2
         heard("Tell me a story.")
@@ -2310,7 +2311,7 @@ async def link_keeps_a_call_with_its_result(link):
 
 
 async def link_answers_past_a_call_without_a_result(link):
-    """Only the Mac runner answers a new message while an earlier call is still running."""
+    """speech-to-speech 358dbfe answers a new message while an earlier call is still running. 1.1.0 does not."""
     old, asked = await link.ask_for_call()
     call = link.call
     words = await link.add(f"{link.STATE} newer " + "n" * 2000, "Newer words")
