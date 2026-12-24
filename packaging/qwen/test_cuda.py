@@ -3114,6 +3114,7 @@ class Context(Fixture):
 
     def test_a_message_that_no_kokoro_voice_can_read_asks_for_english_in_its_own_turn(self):
         rule, korean = cuda.voice.KOKORO_RULE, "한국의 수도에 대해 두 문장으로 알려 주세요."
+        english = "Reply in English, unless the session prompt asks for another reply language."
         text = {"output_modalities": ["text"]}
         self.keep_prompt_rules(rule, kokoro=True)
         from speech_to_speech.LLM import chat
@@ -3138,20 +3139,20 @@ class Context(Fixture):
             systems = set()
             self.connect("remembered", link=link, instructions="You are Mara.")
             self.assertEqual(ask("Hola, ¿qué tal?"), ["Hola, ¿qué tal?"])
-            self.assertEqual(ask(korean), ["Hola, ¿qué tal?", f"{korean}\n\nReply in English."])
+            self.assertEqual(ask(korean), ["Hola, ¿qué tal?", f"{korean}\n\n{english}"])
             # The next turn starts from the plain history, and the system message never changes.
             self.assertEqual(ask("And its river?"), ["Hola, ¿qué tal?", korean, "And its river?"])
             self.assertEqual(len(systems), 1)
-            self.assertNotIn("Reply in English.", self.state.runtime_config.chat.to_responses_api_chat().__repr__())
+            self.assertNotIn(english, self.state.runtime_config.chat.to_responses_api_chat().__repr__())
             # What the app adds is not the user's message, in either order.
             context, event = f"{self.STATE} {korean}", f"{self.EVENT} The door opened."
-            self.assertEqual(ask(korean, event, context)[-3:], [f"{korean}\n\nReply in English.", event, context])
+            self.assertEqual(ask(korean, event, context)[-3:], [f"{korean}\n\n{english}", event, context])
             self.assertEqual(ask("Open it.", context)[-2:], ["Open it.", context])
             # A written reply follows the same rule, and so does an isolated one about its own input.
-            self.assertEqual(ask(korean, **text)[-1], f"{korean}\n\nReply in English.")
+            self.assertEqual(ask(korean, **text)[-1], f"{korean}\n\n{english}")
             isolated = {"conversation": "none", **text}
             self.assertEqual(ask(**isolated, input=[self.user("Notes")]), ["Notes"])
-            self.assertEqual(ask(**isolated, input=[self.user("Привет!")]), ["Привет!\n\nReply in English."])
+            self.assertEqual(ask(**isolated, input=[self.user("Привет!")]), [f"Привет!\n\n{english}"])
             # Exact instructions leave out both rules.
             receipt, = self.send("session.update", session={"type": "realtime", "exact_instructions": True})
             self.assertIs(receipt.exact_instructions_confirmed, True)
@@ -3170,7 +3171,7 @@ class Context(Fixture):
             with self.subTest(spoken=spoken):
                 self.automatic(spoken)  # Recognized speech.
                 self.prompted()
-                self.assertEqual(users()[-1], f"{spoken}\n\nReply in English." if other else spoken)
+                self.assertEqual(users()[-1], f"{spoken}\n\n{english}" if other else spoken)
 
     def test_a_message_whose_script_shows_its_language_asks_for_it_in_its_own_turn(self):
         same = ("Reply in the language of the message above, unless the user or your instructions have "
@@ -3236,7 +3237,7 @@ class Context(Fixture):
 
     def test_a_reply_to_a_tool_result_repeats_the_kokoro_rule_beside_the_users_message(self):
         self.keep_prompt_rules(cuda.voice.KOKORO_RULE, kokoro=True)
-        for message, line in (("따라와 주세요.", "Reply in English."), ("请跟我来。", cuda.voice.SAME_LANGUAGE)):
+        for message, line in (("따라와 주세요.", cuda.voice.ENGLISH_BY_DEFAULT), ("请跟我来。", cuda.voice.SAME_LANGUAGE)):
             self.connect("action", instructions="You are Mara.")
             self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [self.NOTE]})
             self.accept("conversation.item.create", "conversation.item.created", item=self.user(message))

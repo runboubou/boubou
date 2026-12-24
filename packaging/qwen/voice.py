@@ -211,6 +211,8 @@ FOLLOW_RULE = ("If the session prompt asks for one reply language, always use it
 # No voice reads any other language.
 KOKORO_RULE = (f"{FOLLOW_RULE[:-1]} if it is English, Spanish, French, Italian, Portuguese, Hindi, Japanese or "
                "Chinese. Otherwise reply in English.")
+# After KOKORO_RULE, for a message in a script that no Kokoro voice reads. A voice can still speak the app's language.
+ENGLISH_BY_DEFAULT = "Reply in English, unless the session prompt asks for another reply language."
 # Names no language, since a short Japanese message can look Chinese. An app can ask for one language, and so can
 # the user, in this message or an earlier one.
 SAME_LANGUAGE = ("Reply in the language of the message above, unless the user or your instructions have asked for "
@@ -2854,8 +2856,12 @@ def repeat_kokoro_rule(rule):
                 text = " ".join(item.content[n].text for n in words)
                 if not text.strip() or text.startswith((CONTEXT_MARK, EVENT_MARK)):
                     continue
-                line = ("Reply in English." if needs_english(text) else
-                        SAME_LANGUAGE if rule == KOKORO_RULE and shows_language(text) else None)
+                follows = rule == KOKORO_RULE
+                line = None
+                if needs_english(text):
+                    line = ENGLISH_BY_DEFAULT if follows else "Reply in English."
+                elif follows and shows_language(text):
+                    line = SAME_LANGUAGE
                 if line:
                     content = list(item.content)
                     last = content[words[-1]]

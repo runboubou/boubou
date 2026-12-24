@@ -946,7 +946,8 @@ async def check_kokoro_rule(voice):
     from speech_to_speech.LLM import language_model, text_prompt, voice_prompt
 
     rule, korean = voice["KOKORO_RULE"], "한국의 수도에 대해 두 문장으로 알려 주세요."
-    asked, chinese = f"{korean}\n\nReply in English.", "北京的冬天冷吗？"
+    english = "Reply in English, unless the session prompt asks for another reply language."
+    asked, chinese = f"{korean}\n\n{english}", "北京的冬天冷吗？"
     same = f"{chinese}\n\n{voice['SAME_LANGUAGE']}"
 
     class PromptRecorder(language_model.BaseLanguageModelHandler):
@@ -1005,7 +1006,7 @@ async def check_kokoro_rule(voice):
                 assert title and rule not in before and after.endswith(f"\n- {rule}\n"), model.system
             for text, other in ((korean, True), ("Привет!", True), ("What does 안녕하세요 mean?", False)):
                 runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(transcript=text))
-                assert reply()[-1] == (f"{text}\n\nReply in English." if other else text), text
+                assert reply()[-1] == (f"{text}\n\n{english}" if other else text), text
             # Recognized speech gets it too, unless the prompt already names the language that was heard.
             heard = TranscriptionCompletedEvent(transcript=chinese, language_code="zh")
             runner.service.dispatch_pipeline_event(runner.session, heard)
