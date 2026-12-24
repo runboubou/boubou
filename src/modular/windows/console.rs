@@ -430,9 +430,9 @@ pub(crate) fn serve(
         return Err(Trouble::Occupied);
     };
     use super::{
-        exit,
+        adapter, exit,
         playback::Speaker,
-        runner::{Cancelled, Owner},
+        runner::{Cancelled, Owner, check_startup},
     };
     use crate::shared::link;
     use desktop_lifecycle::{Action, Lifecycle};
@@ -493,6 +493,9 @@ pub(crate) fn serve(
                 Ok(())
             },
             || {
+                // An unsupported PC reads no runner file (#181 §3.2). `start` checks again,
+                // because the card can change while the files are verified.
+                adapter::select(true, &|| check_startup(&cancel))?;
                 owner.start(root, index, pin, true, true, cancel.clone())?;
                 owner.connect(Duration::from_secs(300))
             },

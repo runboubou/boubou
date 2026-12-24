@@ -17,6 +17,8 @@ pub(crate) enum Trouble {
     Occupied,
     /// The installed runner failed its check.
     Files,
+    /// Windows is older than Windows 11, or the processor is not x64.
+    Windows,
     /// No NVIDIA card was found.
     Card,
     /// No card is new enough.
@@ -40,6 +42,7 @@ impl Trouble {
             Self::VoiceProgram => "BouBou cannot use a program given for voice.",
             Self::Occupied => "Another BouBou is answering games.",
             Self::Files => "BouBou could not verify its runner files.",
+            Self::Windows => "BouBou cannot run on this version of Windows.",
             Self::Card => "BouBou found no NVIDIA graphics card.",
             Self::OldCard => "BouBou cannot run on this graphics card.",
             Self::Memory => "This graphics card has too little memory.",
@@ -57,6 +60,7 @@ impl Trouble {
             Self::VoiceProgram => "Use --voice-program <APP ID>=<PATH TO EXE>, once per app.",
             Self::Occupied => "Quit the other copy, then try again.",
             Self::Files => "Reinstall them, then try again.",
+            Self::Windows => "It needs Windows 11 on an x64 PC.",
             Self::Card => "If you have one, install its driver, then try again.",
             Self::OldCard | Self::Memory => "It needs an NVIDIA RTX card with 8 GB or more.",
             Self::Driver => "Install version 616.92 or later, then try again.",
@@ -80,6 +84,7 @@ impl From<anyhow::Error> for Trouble {
             Self::Model
         } else if let Some(unfit) = error.downcast_ref() {
             match unfit {
+                Unfit::Windows => Self::Windows,
                 Unfit::Missing => Self::Card,
                 Unfit::TooOld => Self::OldCard,
                 Unfit::Memory => Self::Memory,
@@ -163,11 +168,12 @@ mod tests {
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 11] = [
+    const TROUBLES: [Trouble; 12] = [
         Trouble::Options,
         Trouble::VoiceProgram,
         Trouble::Occupied,
         Trouble::Files,
+        Trouble::Windows,
         Trouble::Card,
         Trouble::OldCard,
         Trouble::Memory,
@@ -241,6 +247,7 @@ mod tests {
             // A card may have come or gone meanwhile.
             (card(false, go), Trouble::Failed),
             (card(true, cancelled), Trouble::Failed),
+            (Unfit::Windows.into(), Trouble::Windows),
             (Unfit::TooOld.into(), Trouble::OldCard),
             (Unfit::Memory.into(), Trouble::Memory),
             (Unfit::Driver.into(), Trouble::Driver),
