@@ -3406,6 +3406,53 @@ pub(crate) trait Host {
     fn show(&mut self, shown: Shown);
 }
 
+/// There is no conversation to hand over yet. Keeps the notes to print.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Loading(Vec<String>);
+
+#[cfg(any(windows, test))]
+impl Host for Loading {
+    fn talking(&self) -> bool {
+        false
+    }
+
+    fn restart(&mut self, _linked: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn send_event(&mut self, _event: Value) -> Result<()> {
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
+    fn playing(&self) -> bool {
+        false
+    }
+
+    fn play(&mut self, _pcm: Vec<i16>, _item: Option<&str>) {}
+
+    fn finish(&mut self) {}
+
+    fn playback_outcome(&mut self) -> DeliveryStatus {
+        DeliveryStatus::Failed
+    }
+
+    fn silence(&mut self) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn show(&mut self, shown: Shown) {
+        // A game that waits has no turns.
+        if let Shown::Note(text) = shown {
+            self.0.push(text);
+        }
+    }
+}
+
 /// A game linked through the one of `mailboxes` whose `to_boubou.txt` changed last. Once it is
 /// reserved, it stays until its epoch ends. While an epoch talks, it holds the runner's one
 /// conversation, with push to talk.
@@ -3441,6 +3488,15 @@ impl Game {
             beat: Instant::now(),
             linked: None,
         })
+    }
+
+    /// One pass while the runner loads. A game that says hello is told to wait. Returns the notes
+    /// for the player.
+    #[cfg(any(windows, test))]
+    pub(crate) fn wait(&mut self) -> Result<Vec<String>> {
+        let mut loading = Loading::default();
+        self.tick_with(&mut loading, false)?;
+        Ok(loading.0)
     }
 
     /// The runner has loaded. Later apps link at once, and the one that was told to wait is
