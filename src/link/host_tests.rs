@@ -2299,6 +2299,56 @@ fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
     }
 }
 
+/// The Mac app keeps the epoch while it waits for the person.
+#[test]
+fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
+    use desktop::Waiting;
+    for (why, fix) in [
+        (
+            Waiting::Paused,
+            "Open BouBou and choose Resume to finish the setup.",
+        ),
+        (
+            Waiting::Failed,
+            "Open BouBou to see what went wrong, then choose Retry.",
+        ),
+    ] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        let told = |fix: &'static str| {
+            move |m: &Value| m["error"]["code"] == "not_ready" && m["error"]["fix"] == fix
+        };
+        app(&mailbox, 2, [hello("k3h9x0qa")]);
+        let first = until(&mut game, &mut host, &mailbox, told(GETTING_READY));
+        app(&mailbox, 2, [status("k3h9x0qa", 2, 1)]);
+        game.waits(why);
+        let halted = until(&mut game, &mut host, &mailbox, told(fix));
+        // Saying it again brings no new message.
+        game.waits(why);
+        let same = until(&mut game, &mut host, &mailbox, told(fix));
+        assert_eq!(same["s"], halted["s"]);
+        game.waits(Waiting::Loading);
+        let retried = until(&mut game, &mut host, &mailbox, told(GETTING_READY));
+        app(&mailbox, 2, [status("k3h9x0qa", 3, 1)]);
+        game.tick_with(&mut host, false).unwrap();
+        host.loading = false;
+        game.activate(Ready::t1(false));
+        let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        for (old, new) in [(&first, &halted), (&halted, &retried), (&retried, &ready)] {
+            assert_eq!((&old["e"], &old["b"]), (&new["e"], &new["b"]));
+            assert!(old["s"].as_u64() < new["s"].as_u64());
+        }
+
+        // An app that comes later hears it at once.
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        game.waits(why);
+        app(&mailbox, 2, [hello("k3h9x0qa")]);
+        let first = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+        assert!(told(fix)(&first) && first["s"] == 1);
+    }
+}
+
 /// The models have already loaded, so only the v2 session is left to set up. The welcome that ends
 /// this setup does not wait for a game that is paused or late with its status.
 #[test]

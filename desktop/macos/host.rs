@@ -4,7 +4,7 @@ use crate::{
     audio::Device,
     check_cancel,
     gaps::Stats,
-    link::{self, Game},
+    link::{self, Game, desktop::Waiting},
     live::Speaker,
     owner::MailboxWriter,
     talk::Panel,
@@ -378,7 +378,15 @@ pub fn run(
             link::desktop::find_games(&mut mailboxes, &mut games);
             for (index, game) in games.iter_mut().enumerate() {
                 let owns = selected.as_ref().is_some_and(|(i, _)| *i == index);
-                game.busy(selected.is_some() && !owns);
+                game.waits(if failed {
+                    Waiting::Failed
+                } else if paused {
+                    Waiting::Paused
+                } else if selected.is_some() && !owns {
+                    Waiting::Busy
+                } else {
+                    Waiting::Loading
+                });
                 let talk = running
                     .as_mut()
                     .filter(|_| owns)

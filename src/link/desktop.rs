@@ -3,6 +3,8 @@ use super::*;
 #[cfg(any(windows, test))]
 use crate::trace::Refusal;
 
+const IN_USE: &str = "BouBou is in use.";
+
 #[cfg(any(windows, test))]
 pub(super) mod key;
 
@@ -57,6 +59,31 @@ pub(crate) fn find_games(mailboxes: &mut Mailboxes, games: &mut Vec<Game>) {
     }
     for (game, watching) in games.iter_mut().zip(watching) {
         game.watch(watching);
+    }
+}
+
+/// What a desktop app without a runner tells an app that waits for one.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+pub(crate) enum Waiting {
+    Loading,
+    Busy,
+    /// The person paused the setup.
+    Paused,
+    /// The setup failed. Only the person can start another try.
+    Failed,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Waiting {
+    /// Never the error itself, which can name files and programs.
+    fn fix(self) -> &'static str {
+        match self {
+            Self::Loading => GETTING_READY,
+            Self::Busy => IN_USE,
+            Self::Paused => "Open BouBou and choose Resume to finish the setup.",
+            Self::Failed => "Open BouBou to see what went wrong, then choose Retry.",
+        }
     }
 }
 
@@ -237,20 +264,26 @@ impl Game {
             })
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn busy(&mut self, busy: bool) {
+        self.tell(if busy { IN_USE } else { GETTING_READY });
+    }
+
+    /// Tells the app that waits here, and any later one, why.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn waits(&mut self, why: Waiting) {
+        self.link.ready = Ready::Refuse(protocol::Refusal::new(Code::NotReady, why.fix()));
+        self.tell(why.fix());
+    }
+
+    fn tell(&mut self, fix: &str) {
         if let Some(epoch) = self.link.epoch.as_mut()
             && let Some(error) = epoch.welcome.error.as_mut()
             && error.code == Code::NotReady
+            && error.fix != fix
         {
-            let fix = if busy {
-                "BouBou is in use."
-            } else {
-                GETTING_READY
-            };
-            if error.fix != fix {
-                error.fix = fix.into();
-                epoch.queue(Body::Welcome(epoch.welcome.clone()));
-            }
+            error.fix = fix.into();
+            epoch.queue(Body::Welcome(epoch.welcome.clone()));
         }
     }
 
@@ -289,7 +322,7 @@ impl Game {
         current.confirm_talk_key(voice);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, unix)))]
     pub(crate) fn activate_text(&mut self, profile: &'static str) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
