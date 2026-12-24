@@ -1141,7 +1141,8 @@ fn the_menu_can_switch_voice_only_for_an_app_in_the_shared_folder() {
         } else {
             (Default::default(), approved.clone().into())
         };
-        let speech = denied(menu(), Arc::new(Approvals::new(options, stored)));
+        // As `serve` holds it.
+        let speech = Some(denied(menu(), Arc::new(Approvals::new(options, stored))));
         let switch = Switch {
             app_id: "com.example.reader".into(),
             on: true,
