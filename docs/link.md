@@ -429,7 +429,9 @@ Only heartbeats follow in that epoch. Start a new epoch with another value.
 
 Do not use `maximum` itself. BouBou accepts it, but it leaves one token for the whole prompt, and even the shortest question needs more once it is formatted for the model. Ask for no more than your longest reply needs.
 
-If a confirmed limit leaves too little room, a turn [does not fit](#content-limit). Send it again with a [smaller limit of its own](#set-another-limit-for-one-message), or start a new epoch with a smaller `max_output_tokens` in `hello`.
+If a confirmed limit leaves too little room, a turn [does not fit](#content-limit). Give later messages a [smaller limit of their own](#set-another-limit-for-one-message), or start a new epoch with a smaller `max_output_tokens` in `hello`.
+
+You can send a typed turn or an event again with a smaller limit, but only if BouBou sent no `act` for it. The follow-up after an action can also be what does not fit, and sending the turn again could then repeat the action. Never send held speech again. Put the smaller limit in the `status.review` of the next one.
 
 After the confirmation, BouBou marks each reply that reached the limit, even one without words:
 
