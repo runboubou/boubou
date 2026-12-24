@@ -1030,11 +1030,15 @@ class KeptPrompt:
             self.chat = chat
             message = tokenizer.convert_tokens_to_ids("<|im_start|>")
             starts = [at for at, token in enumerate(tokens) if token == message]
+            # Qwen3.5 opens every reply to the last user message with an empty thought, like the new reply. The next
+            # user message removes those. The history before that last message stays as it is.
+            history = next((start for start, reply in zip(starts, starts[1:])
+                            if tokens[reply:reply + len(tokens) - starts[-1]] == tokens[starts[-1]:]), 0)
             done = self._go_back(model, tokens)
             with wired_limit(model, [generation_stream]):
-                # After the instructions, and before the last message. That can be the status of a running call,
-                # which moves to the end of every prompt.
-                for start in sorted({*starts[1:2], *starts[-2:-1]}):
+                # After the instructions, after the history, and before the last message. That can be the status
+                # of a running call, which moves to the end of every prompt.
+                for start in sorted({*starts[1:2], history, *starts[-2:-1]}):
                     if start <= done:
                         continue
                     for _ in generate_step(mx.array(tokens[done:start]), model, prompt_cache=self.layers,
@@ -1044,7 +1048,8 @@ class KeptPrompt:
                     states = [None if layer.is_trimmable() else list(layer.state) for layer in self.layers]
                     mx.eval(states)
                     self.saved.append((start, states))
-                    del self.saved[1:-2]
+                    if len(self.saved) > 3:  # Keep the first, the last, and the newest within the history.
+                        del self.saved[2 if self.saved[2][0] > history else 1]
                     self.tokens, done = tokens[:start], start
             yield from generate(model, tokenizer, tokens[done:], prompt_cache=self.layers, **options)
         except _Cancelled:

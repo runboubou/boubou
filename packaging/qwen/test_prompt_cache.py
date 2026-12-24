@@ -24,8 +24,14 @@ voice = runpy.run_path(sys.argv.pop() if len(sys.argv) > 1 else str(Path(__file_
 KeptPrompt = voice["KeptPrompt"]
 stream_generate = language_model.mlx_stream_generate  # Before order_replies() wraps it.
 START = "<|im_start|>"
+# Like Qwen3.5's, it writes an empty thought into every reply since the last user message.
 TEMPLATE = (
-    "{{ bos_token }}{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}"
+    "{% set last = namespace(user=0) %}"
+    "{% for message in messages %}{% if message.role == 'user' %}{% set last.user = loop.index0 %}{% endif %}"
+    "{% endfor %}"
+    "{{ bos_token }}{% for message in messages %}<|im_start|>{{ 'user' if message.role == 'tool' else message.role }}\n"
+    "{% if message.role == 'assistant' and loop.index0 > last.user %}<think>\n\n</think>\n\n{% endif %}"
+    "{{ message.content }}"
     "{% for call in message.tool_calls or [] %}{{ call.function }}{% endfor %}<|im_end|>\n{% endfor %}"
     "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n\n</think>\n\n{% endif %}")
 LOOKUP = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
@@ -298,6 +304,20 @@ class KeptCache(unittest.IsolatedAsyncioTestCase):
         await session.result(call, "Open.")
         await session.turn()
         await self.next(session, "And now?")
+
+    async def test_a_chain_of_calls_does_not_hide_the_history(self):
+        session = await self.talk()
+        session.written = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+        await self.next(session, "Look it up.")
+        start = session.message(-2)
+        for words in (session.written, "Hello."):
+            session.written = words
+            await session.result(session.call, "Open.")
+            await self.next(session)
+        await session.turn("And now?")
+        # The opened thoughts are gone, so what follows the question is read again.
+        self.assertEqual(session.generated[0].count("</think>"), 1)
+        self.read_from(session, start)
 
     async def test_two_long_caches_never_exist_together(self):
         for response in ({"tools": [LOOKUP], "tool_choice": "required"}, {"tools": [], "tool_choice": "none"}):
