@@ -14,6 +14,7 @@ import mlx.core as mx
 from mlx_lm.models import olmo3, qwen3_5
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from speech_to_speech.LLM import language_model
+from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
@@ -22,6 +23,7 @@ from test_input_routes import PublicSession
 
 voice = runpy.run_path(sys.argv.pop() if len(sys.argv) > 1 else str(Path(__file__).with_name("voice.py")))
 KeptPrompt = voice["KeptPrompt"]
+set_log_transcripts(True)  # Otherwise a failed reply logs only the type of its error. Nothing here is private.
 stream_generate = language_model.mlx_stream_generate  # Before order_replies() wraps it.
 START = "<|im_start|>"
 # Like Qwen3.5's, it writes an empty thought into every reply since the last user message.
@@ -45,7 +47,8 @@ def qwen():
         "model_type": "qwen3_5_text", "num_hidden_layers": 4, "full_attention_interval": 4, "hidden_size": 64,
         "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 16,
         "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_num_value_heads": 4,
-        "linear_key_head_dim": 16, "linear_value_head_dim": 16, "max_position_embeddings": 262_144,
+        "linear_key_head_dim": 32,  # The Metal kernel takes no less.
+        "linear_value_head_dim": 16, "max_position_embeddings": 262_144,
         "rms_norm_eps": 1e-6, "tie_word_embeddings": True, "vocab_size": 260, "rope_parameters": {
             "mrope_interleaved": True, "mrope_section": [11, 11, 10], "rope_type": "default",
             "rope_theta": 10_000_000, "partial_rotary_factor": 0.25}}}))
