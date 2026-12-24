@@ -5,7 +5,9 @@ runner, the menu says how far a game is, a runner that fails can be replaced, a 
 for action assistance gets it once its files are verified, apps in the shared folder link one after
 the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
 executable is beside this one, both name a model that stopped. An app that knows a release downloads
-it from a server on this machine, but only for a PC that can run it, and then links the waiting game."""
+it from a server on this machine, but only for a PC that can run it, and then links the waiting game.
+Its setup window opens for a person but not with Windows, pauses, resumes and hides without stopping
+the download, and goes away once BouBou is ready."""
 
 import ctypes
 import hashlib
@@ -45,6 +47,13 @@ VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_DOWN = 0x28
 MENU_CLASS = "#32768"
+# desktop/windows/tray.rs
+ICON_EVENT = 0x8001
+WM_CONTEXTMENU = 0x007B
+# desktop/windows/window.rs
+SETUP_CLASS = "BouBou.Setup"
+HEADING, DETAIL, AMOUNT, BAR, ACTION, BACKGROUND = 101, 102, 103, 104, 105, 2
+BM_CLICK = 0x00F5
 DIALOG_CLASS = "#32770"
 MF_GRAYED = 0x0001
 MF_CHECKED = 0x0008
@@ -58,8 +67,9 @@ PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
 SILENT = [] if ctypes.WinDLL("winmm").waveOutGetNumDevs() else [
     "BouBou cannot open a sound output.", "Check your speakers or headset. Typing goes on."]
 CONNECTED = ["BouBou\tConnected", *SILENT, *QUIET[1:]]
-PAUSED = ["BouBou\tPaused", "Your progress is saved.", "Resume", *QUIET[1:]]
-TESTING = ["BouBou\tTesting", "Pause", *QUIET[1:]]
+SHOW = "Show setup"
+PAUSED = ["BouBou\tPaused", "Your progress is saved.", "Resume", SHOW, *QUIET[1:]]
+TESTING = ["BouBou\tTesting", "Pause", SHOW, *QUIET[1:]]
 READY = ["BouBou\tReady", *QUIET[1:]]
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
@@ -96,6 +106,8 @@ user32.GetMenuStringW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR
 user32.GetMenuStringW.restype = ctypes.c_int
 user32.GetMenuState.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
 user32.GetMenuState.restype = wintypes.UINT
+user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetDlgItem.restype = wintypes.HWND
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
@@ -107,6 +119,7 @@ user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
 user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
 DPI_AWARENESS_SYSTEM_AWARE = 1
+DPI_AWARENESS_PER_MONITOR_AWARE = 2
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 NIM_MODIFY, NIM_DELETE = 1, 2
@@ -250,12 +263,15 @@ def dismiss(owner, menu):
 
 
 def open_menu(exe, env, owner):
-    """Open the owner's menu with a second launch."""
+    """Open the owner's menu with a second launch, or at its icon if it prepares a runner, because a
+    second launch then shows an unfinished setup."""
     if menu_of(owner.pid):
         raise AssertionError("The menu must stay closed until someone asks for it")
-    if start(exe, env).wait(timeout=20) != 0:
+    if "BOUBOU_TEST_RELEASE" in env:
+        user32.PostMessageW(user32.FindWindowW(CLASS, None), ICON_EVENT, 0, WM_CONTEXTMENU)
+    elif start(exe, env).wait(timeout=20) != 0:
         raise AssertionError("A second launch must exit successfully")
-    return wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
+    return wait(lambda: menu_of(owner.pid), "the menu")
 
 
 def opened(exe, env, owner):
@@ -324,6 +340,42 @@ def notice(owner):
     if said:
         user32.PostMessageW(box, WM_CLOSE, 0, 0)
     return said
+
+
+def setup_window():
+    """The setup window, if it is visible."""
+    window = user32.FindWindowW(SETUP_CLASS, None)
+    return window if window and user32.IsWindowVisible(window) else None
+
+
+def page(control):
+    """The text of a visible control in the setup window, or nothing."""
+    window = setup_window()
+    item = window and user32.GetDlgItem(window, control)
+    if not item or not user32.IsWindowVisible(item):
+        return None
+    text = ctypes.create_unicode_buffer(512)
+    user32.SendMessageW(item, WM_GETTEXT, len(text), ctypes.addressof(text))
+    return text.value
+
+
+def shows(heading, action, seconds=20):
+    """Wait until the setup window has this heading and this button."""
+    wait(lambda: (page(HEADING), page(ACTION)) == (heading, action),
+         f"the setup window to say {heading!r} and offer {action!r}", seconds)
+
+
+def click(control):
+    user32.PostMessageW(user32.GetDlgItem(setup_window(), control), BM_CLICK, 0, 0)
+
+
+def show_setup(exe, env, owner):
+    """A second launch shows the window of an unfinished setup, and no menu."""
+    if start(exe, env).wait(timeout=20) != 0:
+        raise AssertionError("A second launch must exit successfully")
+    wait(setup_window, "the setup window a second launch shows")
+    if menu_of(owner.pid):
+        raise AssertionError("A second launch must not open the menu over the setup window")
 
 
 def check_assistance(exe, env):
@@ -820,7 +872,7 @@ class Site:
         try:
             for start in range(0, len(body), step):
                 if self.slow.is_set():
-                    time.sleep(0.1)
+                    time.sleep(0.2)
                 request.wfile.write(body[start:start + step])
                 self.sent += step
         except OSError:
@@ -855,15 +907,46 @@ def check_setup(exe, data, env, pair):
             raise AssertionError(f"The menu must say how far the download is, not {said}")
         return site.asked[-1]
 
+    def goes_on(site, how):
+        wait(lambda: not setup_window(), f"{how} to hide the setup window")
+        before = site.sent
+        wait(lambda: site.sent > before + (32 << 10), f"the download after {how}")
+        if owner.poll() is not None:
+            raise AssertionError(f"{how} must not quit BouBou")
+
     with Site(pair) as site:
         release.write_text(site.release(pin))
         owner, window = launch(exe, env)
-        explained(exe, env, owner, NO_CARD)
+        shows("Needs attention", "Try again")
+        if page(DETAIL) != "\n".join(NO_CARD[:2]) or page(BAR) is not None:
+            raise AssertionError(f"The window must say what the menu says, not {page(DETAIL)}")
+        awareness = user32.GetAwarenessFromDpiAwarenessContext(
+            user32.GetWindowDpiAwarenessContext(setup_window()))
+        if awareness != DPI_AWARENESS_PER_MONITOR_AWARE:
+            raise AssertionError(f"The setup window must follow its monitor, not {awareness}")
+        explained(exe, env, owner, [*NO_CARD, SHOW])
+        close(owner, window)
+        if user32.FindWindowW(SETUP_CLASS, None):
+            raise AssertionError("Quit must close the setup window")
+
+        # Start with Windows opens nothing, also if BouBou already runs. The person can.
+        owner, window = launch(exe, env, "--background")
+        explained(exe, env, owner, [*NO_CARD, SHOW])
+        if start(exe, env, "--background").wait(timeout=20) != 0:
+            raise AssertionError("A second launch must exit successfully")
+        time.sleep(1)
+        if setup_window() or menu_of(owner.pid):
+            raise AssertionError("A background launch must open nothing")
+        choose(exe, env, owner, SHOW)
+        shows("Needs attention", "Try again")
+        user32.PostMessageW(setup_window(), WM_KEYDOWN, VK_ESCAPE, 0)
+        wait(lambda: not setup_window(), "Escape to hide the setup window")
+        show_setup(exe, env, owner)
         close(owner, window)
 
         driver.write_text("61691")
         owner, window = launch(exe, carded)
-        explained(exe, env, owner, OLD_DRIVER)
+        explained(exe, env, owner, [*OLD_DRIVER, SHOW])
         with Game(mailbox, "q2w8e5rt", app).playing() as game:
             told(game, "see why")
             if site.asked:
@@ -871,11 +954,15 @@ def check_setup(exe, data, env, pair):
             # Corrected, the setup goes on, until the person pauses it.
             driver.write_text("61692")
             site.slow.set()
-            try_again(exe, env, owner)
+            click(ACTION)
             told(game, "Wait for BouBou")
             asks(site)
+            shows("Getting ready", "Pause")
+            if not page(AMOUNT).startswith("Downloading: ") or page(BAR) is None:
+                raise AssertionError(f"The window must say how far the download is, not {page(AMOUNT)}")
             choose(exe, env, owner, "Pause")
             says(exe, env, owner, PAUSED)
+            shows("Paused", "Resume")
             told(game, "paused")
         asked = len(site.asked)
         close(owner, window)
@@ -886,10 +973,32 @@ def check_setup(exe, data, env, pair):
         time.sleep(2)
         if len(site.asked) != asked or value(OWN, PAUSE) != (1, winreg.REG_DWORD):
             raise AssertionError("A paused setup must stay paused and ask for nothing")
+        shows("Paused", "Resume")
         choose(exe, env, owner, "Resume")
         path, part = asks(site)
         if path != "/runner.tar.gz" or not part or part.startswith("bytes=0-"):
             raise AssertionError(f"Resume must fetch only the rest, not {part}")
+        # The window's button does the same as the menu.
+        shows("Getting ready", "Pause")
+        click(ACTION)
+        shows("Paused", "Resume")
+        if value(OWN, PAUSE) != (1, winreg.REG_DWORD):
+            raise AssertionError("A pause in the window must be stored")
+        time.sleep(1)
+        asked = len(site.asked)
+        time.sleep(1)
+        if len(site.asked) != asked:
+            raise AssertionError("A pause in the window must end the download")
+        click(ACTION)
+        asks(site)
+        shows("Getting ready", "Pause")
+        # Neither button nor X stops the download, and the window comes back.
+        click(BACKGROUND)
+        goes_on(site, "Run in background")
+        show_setup(exe, env, owner)
+        user32.PostMessageW(setup_window(), WM_CLOSE, 0, 0)
+        goes_on(site, "closing")
+        show_setup(exe, env, owner)
         # Quit does not wait for the download. The next launch goes on with it.
         began = time.monotonic()
         close(owner, window)
@@ -899,9 +1008,12 @@ def check_setup(exe, data, env, pair):
         owner, window = launch(exe, carded)
         with Game(mailbox, "u6i1o9pa", app, version=2, talk_key=True).playing() as game:
             says(exe, env, owner, TESTING, 60)
+            shows("Trying a local reply", "Pause")
             told(game, "Wait for BouBou")
             (folder / "stopped").touch()
             (folder / "loaded").touch()
+            shows("BouBou is ready.", None, 60)
+            wait(lambda: not setup_window(), "the setup window to go away by itself")
             # The runner starts twice, for the test and for the game.
             says(exe, env, owner, [CONNECTED[0], app, *CONNECTED[1:]], 60)
             welcome = game.welcome()
@@ -918,6 +1030,12 @@ def check_setup(exe, data, env, pair):
         says(exe, env, owner, READY)
         if len(site.asked) != asked or (folder / "loading").exists():
             raise AssertionError("A launch with a complete runner must neither download nor test it")
+        # Then a second launch opens the menu, as in any other app.
+        if start(exe, env).wait(timeout=20) != 0:
+            raise AssertionError("A second launch must exit successfully")
+        dismiss(owner, wait(lambda: menu_of(owner.pid), "the menu a second launch opens"))
+        if setup_window():
+            raise AssertionError("A complete runner must open no setup window")
 
         # A file that is damaged later is found when a game needs the runner. Repair replaces only
         # that file, and tries the runner again.
@@ -1048,7 +1166,8 @@ def main():
           " answer, tried again when asked, remembered the choice about action assistance,"
           " gave a game assistance with verified files, linked apps in the shared folder one after"
           " the other, approved a program for voice in one of them, downloaded a runner only for a"
-          " PC that can run it, paused, resumed and repaired that, and quit when closed.")
+          " PC that can run it, paused, resumed and repaired that, showed it in a window that only a"
+          " person's launch opened, and quit when closed.")
 
 
 if __name__ == "__main__":
