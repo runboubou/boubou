@@ -1,4 +1,4 @@
-mod stream;
+pub(crate) mod stream;
 
 use crate::{
     profiles::{Download, Profile},
@@ -334,7 +334,7 @@ pub(crate) fn fetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<Pa
     fetch_observed(spec, dir, offline, &|_| Ok(()))
 }
 
-/// The writer reports the resumable prefix. Returning an error keeps that prefix for next time.
+/// The writer reports the resumable prefix, but only once it is connected. Returning an error keeps that prefix for next time.
 pub(crate) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
@@ -520,7 +520,6 @@ fn download_ranges(
         .truncate(offset == 0)
         .open(partial)?;
     progress.advance(offset);
-    observe(offset)?;
     let state = Mutex::new(Chunks::default());
     let changed = Condvar::new();
     let next = AtomicUsize::new(0);
@@ -977,6 +976,7 @@ pub(crate) mod tests {
         const FAILED: &str =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         const RECEIVED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nConnection: close\r\n\r\nabcdef";
+        const DROPPED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nConnection: close\r\n\r\nabc";
         let dir = TestDir::new();
         let client = Client::builder().no_proxy().build().unwrap();
         let hash = sha256(&b"abcdef"[..], None).unwrap();
@@ -996,20 +996,23 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 2);
 
-        let (url, worker) = serve_sequence(&[FAILED, FAILED, FAILED]);
-        let error = download_ranges(
-            &client,
-            &spec(&url, &hash),
-            &partial,
-            0,
-            &progress,
-            (6, 1),
-            &|_| Ok(()),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("run again to resume"));
-        assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
-        assert_eq!(fs::read(&partial).unwrap(), b"");
+        for (answer, dropped) in [(FAILED, false), (DROPPED, true)] {
+            let (url, worker) = serve_sequence(&[answer; 3]);
+            let error = download_ranges(
+                &client,
+                &spec(&url, &hash),
+                &partial,
+                0,
+                &progress,
+                (6, 1),
+                &|_| panic!("nothing arrived"),
+            )
+            .unwrap_err();
+            assert_eq!(stream::disconnected(&error), dropped);
+            assert!(error.to_string().contains("run again to resume"));
+            assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
+            assert_eq!(fs::read(&partial).unwrap(), b"");
+        }
     }
 
     #[test]
@@ -1240,9 +1243,24 @@ pub(crate) mod tests {
         let hash = sha256(&b"abcdef"[..], None).unwrap();
         let (url, worker) =
             serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc");
-        assert!(fetch(&spec(&url, &hash), &dir.0, false).is_err());
+        let error = fetch(&spec(&url, &hash), &dir.0, false).unwrap_err();
+        assert!(stream::disconnected(&error));
         assert_eq!(fs::read(dir.0.join("weights.part")).unwrap(), b"abc");
         assert!(!dir.0.join("weights").exists());
+        worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_drive_is_not_a_lost_connection() {
+        let dir = TestDir::new();
+        std::os::unix::fs::symlink("/dev/full", dir.0.join("weights.part")).unwrap();
+        let (url, worker) =
+            serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef");
+        let error = fetch(&spec(&url, ""), &dir.0, false).unwrap_err();
+        let kind = error.downcast_ref::<std::io::Error>().unwrap().kind();
+        assert_eq!(kind, std::io::ErrorKind::StorageFull);
+        assert!(!stream::disconnected(&error));
         worker.join().unwrap();
     }
 
