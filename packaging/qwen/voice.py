@@ -1224,7 +1224,7 @@ def order_replies(unit, link_line=None):
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
-        AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TTSInput,
+        AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TokenUsage, TTSInput,
     )
     from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
     from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
@@ -1258,6 +1258,7 @@ def order_replies(unit, link_line=None):
     policy = prepared = live_chat = None
     link_turn = summary = None
     finish_reason = None
+    mlx_context = None  # What the MLX handler counted and wrote for this reply.
     automatic = False
     mlx_overflow = None
     fill_context = False
@@ -1574,7 +1575,7 @@ def order_replies(unit, link_line=None):
         return active_chat, counted
 
     def generate_if_current(*args, **kwargs):
-        nonlocal finish_reason
+        nonlocal finish_reason, mlx_context
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
@@ -1610,6 +1611,7 @@ def order_replies(unit, link_line=None):
         if policy is not None:
             tools, choice = policy
             if mlx:
+                mlx_context = args[3]
                 if fill_context:
                     turn = SimpleNamespace(runtime_config=args[-2], response=args[-1])
                     if (counted := count_request(args[0], turn, None)) is None:
@@ -1659,7 +1661,7 @@ def order_replies(unit, link_line=None):
         return not (record.levelno == logging.ERROR and threading.current_thread() is model_thread and cancelled())
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
+        nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow, mlx_context
         nonlocal link_turn, fill_context, reading, chosen_budget, conversation, once
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
@@ -1745,6 +1747,12 @@ def order_replies(unit, link_line=None):
                             end.error = mlx_overflow
                             end._boubou_app_error = _ContextOverflow.app_error
                         start_cleanup(key)
+                        if written := getattr(mlx_context, "raw_generated_text", ""):
+                            # The pinned MLX handler reports the counts only of a reply that succeeds.
+                            yield TokenUsage(input_tokens=mlx_context.input_tokens,
+                                             output_tokens=len(model.tokenizer.encode(written)),
+                                             turn_id=request.turn_id, turn_revision=request.turn_revision,
+                                             cancel_generation=generation, response_key=key)
                 else:
                     if isinstance(output, LLMResponseChunk):
                         # The output processor stores the detected reply language on the live session.
@@ -1770,7 +1778,7 @@ def order_replies(unit, link_line=None):
                 provider.max_retries = retries
             policy = prepared = live_chat = link_turn = chosen_budget = conversation = None
             automatic = fill_context = False
-            mlx_overflow = None
+            mlx_overflow = mlx_context = None
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():

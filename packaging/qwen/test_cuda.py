@@ -2587,7 +2587,8 @@ class Context(Fixture):
         "type": "object", "properties": {"note": {"type": "string"}}, "additionalProperties": False}}
 
     def called(self, status, limit):
-        """End the queued private reply, whose request must carry `limit`. Only a completed one gives its call."""
+        """End the queued private reply, whose request must carry `limit`. Only a completed one gives its call,
+        and each reports exactly what the server counted for it."""
         events = self.events()
         sent = self.posts("/v1/responses")[-1]
         self.assertIn("json_schema", sent)
@@ -2598,6 +2599,43 @@ class Context(Fixture):
                  if event.type == "response.function_call_arguments.done"]
         self.assertEqual(calls, [{"note": "a" * 600}] if status == "completed" else [])
         self.assertEqual(sum(item.type == "function_call" for item in done.output), len(calls))
+        settings = ("stream", "temperature", "max_output_tokens")
+        prompt = {key: value for key, value in sent.items() if key not in settings}
+        tokens = len(json.dumps(prompt, ensure_ascii=False, sort_keys=True))
+        self.assertEqual((done.usage.input_tokens, done.usage.output_tokens),
+                         (tokens, min(600, limit or 8192, 8192 - tokens)))
+
+    def test_a_call_without_counts_reports_none(self):
+        self.connect("remembered")
+        self.accept("response.create", "response.created", response={
+            "input": [self.user("Follow me")], "tools": [self.NOTE], "tool_choice": "required"})
+        done = self.events()[-1].response
+        self.assertEqual((done.status, done.usage.input_tokens, done.usage.output_tokens), ("failed", 0, 0))
+
+    def test_a_cancel_after_the_counts_keeps_them_out_of_the_next_reply(self):
+        self.connect("limited")
+        total = self.service.total_usage
+        response = {"input": [self.user("Follow me")], "tools": [self.NOTE], "tool_choice": "required",
+                    "output_modalities": ["text"]}
+        cancelled = []
+
+        def cancel(*_):
+            cancelled.extend(self.send("response.cancel"))
+            raise ValueError("Incomplete tool decision")
+
+        self.accept("response.create", "response.created", response={**response, "max_output_tokens": 100})
+        with patch.object(cuda.voice.actions, "cut_answer", cancel):
+            *outputs, end = self.model.process(self.prompts.get_nowait())
+        self.assertIsNone(end.error)
+        late = [event for output in outputs for item in self.processor.process(output)
+                for event in self.service.dispatch_pipeline_event(self.session, item)]
+        list(self.speaker.process(end))
+        self.assertEqual([event.response.status for event in cancelled if event.type == "response.done"], ["cancelled"])
+        self.assertEqual(late, [])
+        self.assertEqual(total.output_tokens, 100)
+        self.accept("response.create", "response.created", response={**response, "max_output_tokens": 2000})
+        self.called("completed", 2000)
+        self.assertEqual(total.output_tokens, 700)
 
     def test_a_function_uses_exactly_the_requested_limit(self):
         from unittest.mock import Mock
