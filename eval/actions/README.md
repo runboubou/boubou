@@ -27,7 +27,7 @@ The system frame uses the [speech-to-speech 1.1.0 voice template](https://github
 
 All corpora are synthetic. `train.json` contains 6,950 English cases across 24 invented apps. Skip 16 with no offers. Use the 1,130 cases from drone controller, strategy advisor, camera and lab arm for epoch selection. Train on the remaining 5,804. Set A has 420 cases for threshold selection. Set B has 500 cases in three other apps. B was already used in development. Reserve `paired.json` and [`reports.json`](#words-after-a-report) for acceptance.
 
-The recipe has produced two checkpoints. [`decision-model.json`](../../packaging/qwen/decision-model.json) pins the package that the runner uses.
+The recipe has produced two checkpoints. The runner uses R2-S1, pinned in [`decision-model.json`](../../packaging/qwen/decision-model.json), and rejects any other checkpoint name. The R3-S3 weights are not published.
 
 | Checkpoint | Cases in `train.json` | Epoch selection / training | Seed | Threshold | Weights SHA-256 |
 | --- | --- | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ HF_HUB_OFFLINE=1 python3 "$out/r2/encoder.py" train "$out/base" "$out/trained-r2
 - Put current words first, followed by earlier turns and compact sorted JSON state. The research recipe keeps the first 256 context tokens and 64 per option, followed by a separator. Pool only the option tokens and separator. Softmax over the private speech option at index zero and all offered options. The app can use names such as `talk` and `other`.
 - In FP32 on A, select the threshold on 0.05 through 0.99 in steps of 0.01 minimizing (misses + wrong functions) / requests + calls / negatives. Break ties by closeness to 0.5, then by lower threshold. Route when one minus the speech probability reaches the threshold. Score B once with that threshold. Report wrong functions divided by requests **with calls** for the release check.
 - For R3, seeds 1, 2 and 3 were trained. Each got its own threshold on A, and the seed with the lowest cost on A was taken. The costs were 0.1641, 0.1937 and 0.1632, so seeds 1 and 3 differ by less than one case. These scores came from the [runner's own scorer](../../packaging/qwen/boubou_decision.py) in CUDA FP16, not from `encoder.py evaluate`.
-- A retraining run can yield different weights, even with the same seed, and needs its own calibration. Use the archived weights to reproduce reference routing results. Always report the actual digest.
+- A retraining run can yield different weights, even with the same seed, and needs its own calibration. To reproduce the R2-S1 routing results, use its published weights. Always report the actual digest.
 
 ## Score a runner or app
 
@@ -103,9 +103,10 @@ For proposals, use the commands in [Compare two runners](#compare-two-runners) w
 | `situation` | The latest words |
 | --- | --- |
 | `words` | ask for words only, such as a translation |
-| `talk`, `closing` | are small talk, or end the exchange |
+| `talk` | are small talk, or ask for an action that is not offered (the nine `unavailable` cases) |
+| `closing` | answer an open question such as “Anything else?”, or accept an offered joke, story or fact (nine cases). Only `test1-102` asks for an action |
 | `fresh` | ask for something new |
-| `offer-yes`, `offer-no` | accept or decline what the assistant offered |
+| `offer-yes`, `offer-no` | accept an action that the assistant offered, or decline or postpone it |
 | `failed-retry`, `failed-talk` | ask to try again after a failure, or only comment on it |
 | `repeat` | ask for the same action again |
 | `answer` | give a detail that the assistant asked for |
