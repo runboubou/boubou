@@ -124,7 +124,7 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-fn check_startup(cancelled: &AtomicBool) -> Result<()> {
+pub(in crate::windows) fn check_startup(cancelled: &AtomicBool) -> Result<()> {
     ensure!(
         !cancelled.load(Ordering::Acquire),
         Cancelled("T1 startup cancelled.")
@@ -162,7 +162,7 @@ impl Owner {
 
     /// Verify and send one handoff. The same cancellation flag covers hashing
     /// and model startup without installing a terminal or process-wide handler.
-    /// `floors` refuses a card with too little memory or an old driver.
+    /// `floors` refuses an unsupported Windows, a card with too little memory or an old driver.
     pub(crate) fn start(
         &mut self,
         root: &Path,

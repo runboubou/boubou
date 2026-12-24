@@ -435,7 +435,7 @@ class ParakeetFolders(unittest.TestCase):
             (linked_lock / "lock").symlink_to(target / "lock")
             crashed = self.folder("crashed", lock=True)
             (crashed / "out").symlink_to(target)
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
             self.assertEqual(self.folders(), {link, file, linked_lock})
             self.assertTrue(other.is_dir())
             self.assertEqual({path.name for path in target.iterdir()}, {"keep", "lock"})
@@ -452,20 +452,98 @@ class ParakeetFolders(unittest.TestCase):
                 cuda.parakeet_folder(self.root) as work:
             flock.assert_called_once()
             self.assertFalse(Path(work, "lock").exists())
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
             self.assertEqual(self.folders(), {Path(work)})
 
     def test_another_start_never_finds_a_new_folder_free(self):
         rename = os.rename
 
         def interrupted(*names):
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
             rename(*names)
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
 
         with patch("os.rename", interrupted), cuda.parakeet_folder(self.root) as work:
             self.assertEqual(self.folders(), {Path(work)})
             self.assertEqual([path.name for path in Path(work).iterdir()], ["lock"])
+
+
+# Stand-ins for the libraries that a Kokoro runner imports before its models load. The last one waits.
+STARTING = {
+    "espeakng_loader.py": "def get_data_path(): return '/espeak-ng-data'\n",
+    "misaki/espeak.py": "class EspeakWrapper:\n    set_data_path = print\n",
+    "phonemizer/backend/espeak/api.py": "import shutil, tempfile\n",
+    "speech_to_speech/__init__.py": """
+import sys, weakref
+from phonemizer.backend.espeak import api
+
+class Espeak: pass
+
+library = Espeak()
+copy = api.tempfile.mkdtemp()
+weakref.finalize(library, lambda: api.shutil.rmtree(copy))
+print("starting", flush=True)
+sys.stdin.readline()
+sys.exit("over")
+""",
+}
+
+
+class RunnerFolders(unittest.TestCase):
+    """The real Linux entry in its own process, up to its first import from the pipeline."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.temporary = self.root / "tmp"
+        self.temporary.mkdir()
+        for name, source in STARTING.items():
+            file = self.root / "libraries" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(source)
+        (self.root / "models.json").write_text(json.dumps([
+            {"path": f"hub/{repo}/snapshots/1/{name}", "profiles": ["kokoro:82m"]}
+            for repo, name in ((cuda.LLM, "model.gguf"), ("models--kokoro", "config.json"))]))
+
+    def start(self):
+        """Start a runner and return it with the folders that are new."""
+        before = set(self.temporary.iterdir())
+        key, write = os.pipe()
+        os.write(write, b"a" * 64)
+        os.close(write)
+        with os.fdopen(key), socket.create_server(("127.0.0.1", 0)) as listener:
+            runner = self.enterContext(subprocess.Popen(
+                [sys.executable, "-B", cuda.__file__, "kokoro:82m", str(self.root), str(self.root / "models.json")],
+                env={**os.environ, "PYTHONPATH": str(self.root / "libraries"), "TMPDIR": str(self.temporary),
+                     "BOUBOU_RUNNER_FD": str(key), "BOUBOU_RUNNER_SOCKET": str(listener.fileno())},
+                pass_fds=(key, listener.fileno()), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True))
+        self.addCleanup(runner.kill)
+        while line := runner.stdout.readline():
+            if line == "starting\n":
+                return runner, set(self.temporary.iterdir()) - before
+        self.fail(runner.stderr.read())
+
+    def test_a_start_removes_what_a_stopped_or_killed_start_left_and_keeps_others(self):
+        # An older version made it, so nothing tells whether its runner still works.
+        unknown = self.temporary / "boubou-qwen-unknown"
+        unknown.mkdir()
+        os.utime(unknown, (0, 0))
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(number=number):
+                killed, left = self.start()
+                killed.send_signal(number)
+                killed.wait(timeout=10)
+                # The copy of the espeak library is in the runner's folder too.
+                self.assertEqual(len(left), 1)
+                self.assertEqual(set(self.temporary.iterdir()), {unknown} | left)
+                live, kept = self.start()
+                self.assertEqual(set(self.temporary.iterdir()), {unknown} | kept)
+                second, own = self.start()
+                self.assertEqual(set(self.temporary.iterdir()), {unknown} | kept | own)
+                for runner in (second, live):
+                    _, errors = runner.communicate("\n", timeout=30)
+                    self.assertEqual(errors, "over\n")
+                self.assertEqual(set(self.temporary.iterdir()), {unknown})
 
 
 # Stands in for a library. SIGTERM arrives during its import, which swallows the exception as NumPy's does.
@@ -631,6 +709,42 @@ class KokoroText(unittest.TestCase):
             cuda.voice.order_replies(self.unit, self.line)
             cuda.voice.read_aloud()
             self.client = TestClient(server.create_app(pool=[self.unit], stop_event=stop))
+
+    def test_a_stop_right_after_a_conversation_ends_the_question_whether_it_is_over(self):
+        """The gateway asks as soon as the client leaves. The server cannot end before that answer."""
+        from concurrent.futures import ThreadPoolExecutor
+        from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+
+        ending, release = threading.Event(), threading.Event()
+
+        def end_session():
+            ending.set()
+            release.wait(5)
+
+        # Kokoro takes about half a second to end a session. The other workers are not needed here.
+        self.voice.on_session_end = end_session
+        signal = OutputSignal()
+        self.unit.output_queue = self.voice.queue_out = NotifyingQueue(signal=signal)
+        self.unit.__dict__.update(
+            index=0, input_queue=self.voice.queue_in, text_output_queue=NotifyingQueue(signal=signal),
+            output_signal=signal, response_playing=threading.Event(), should_listen=threading.Event(),
+            service=RealtimeService(text_prompt_queue=self.unit.text_prompt_queue))
+        worker = threading.Thread(target=self.voice.run)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(self.voice.stop_event.set)
+        self.addCleanup(release.set)
+        with self.client, ThreadPoolExecutor(1) as gateway:
+            with self.client.websocket_connect("/v1/realtime") as conversation:
+                self.assertEqual(conversation.receive_json()["type"], "session.created")
+            self.assertTrue(ending.wait(5))
+            answer = gateway.submit(self.client.get, "/private/idle")
+            time.sleep(0.2)
+            self.assertFalse(answer.done())
+            self.voice.stop_event.set()
+            release.set()
+            self.assertEqual(answer.result(timeout=2).status_code, 503)
 
     def say(self, text, language=None, key="reply", **fields):
         from speech_to_speech.pipeline.messages import TTSInput

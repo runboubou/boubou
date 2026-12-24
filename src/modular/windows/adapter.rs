@@ -1,4 +1,4 @@
-//! Select one physical NVIDIA GPU from a fresh DXGI inventory.
+//! Check Windows and select one physical NVIDIA GPU from a fresh DXGI inventory.
 
 use anyhow::{Result, ensure};
 use std::cmp::Reverse;
@@ -14,9 +14,14 @@ const LEAST_MEMORY: u64 = 7_680 << 20;
 /// 616.92, the oldest Windows driver that T1 has run on (#554).
 const OLDEST_DRIVER: u32 = 61_692;
 
-/// Why T1 cannot use this computer's graphics card.
+/// The first build of Windows 11, which T1 needs on x64 (#181 §3.8).
+const OLDEST_WINDOWS: u32 = 22_000;
+
+/// Why T1 cannot run on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unfit {
+    /// Windows is older than Windows 11, or the processor is not x64.
+    Windows,
     /// Windows lists no NVIDIA adapter. A card without a working driver looks the same.
     Missing,
     /// Every NVIDIA card is older than RTX 20. No driver helps.
@@ -28,6 +33,7 @@ pub(super) enum Unfit {
 impl std::fmt::Display for Unfit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Windows => "T1 needs Windows 11 on an x64 PC.",
             Self::Missing => "No eligible NVIDIA hardware for T1.",
             Self::TooOld => "T1 needs an RTX 20 or newer NVIDIA card.",
             Self::Memory => "T1 needs an NVIDIA card with 8 GB of video memory.",
@@ -66,6 +72,11 @@ impl Descriptor {
         ensure!(self.driver >= OLDEST_DRIVER, Unfit::Driver);
         Ok(())
     }
+}
+
+fn check_windows(build: u32, x64: bool) -> Result<()> {
+    ensure!(build >= OLDEST_WINDOWS && x64, Unfit::Windows);
+    Ok(())
 }
 
 /// Windows calls NVIDIA's 616.92 "32.0.16.1692": its last five digits are the version.
@@ -234,16 +245,55 @@ mod native {
         Ok(count.Count)
     }
 
-    /// `floors` also requires enough video memory and a new enough driver.
+    /// The build of Windows, and whether the processor is x64. An Arm PC can also run this program.
+    fn system() -> Result<(u32, bool)> {
+        use windows_sys::{
+            Wdk::System::SystemServices::RtlGetVersion,
+            Win32::System::{
+                SystemInformation::{IMAGE_FILE_MACHINE_AMD64, OSVERSIONINFOW},
+                Threading::{GetCurrentProcess, IsWow64Process2},
+            },
+        };
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        let (mut process, mut native) = (0, 0);
+        // SAFETY: every output is live, and the version names its own size.
+        let known = unsafe {
+            RtlGetVersion(&mut version) == 0
+                && IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) != 0
+        };
+        ensure!(known, "Cannot read the Windows version.");
+        Ok((version.dwBuildNumber, native == IMAGE_FILE_MACHINE_AMD64))
+    }
+
+    /// `floors` also requires a supported Windows, enough video memory and a new enough driver.
     pub(in crate::windows) fn select(
         floors: bool,
         check: &impl Fn() -> Result<()>,
     ) -> Result<Adapter> {
         check()?;
+        if floors {
+            let (build, x64) = system()?;
+            check_windows(build, x64)?;
+        }
         // Lets CI start a stand-in runner on a machine without an NVIDIA card.
+        // The named file holds the driver version of its card, which a test can correct.
         #[cfg(debug_assertions)]
-        if std::env::var_os("BOUBOU_TEST_CARD").is_some() {
-            return Adapter::new(1, 0);
+        if let Some(driver) = std::env::var_os("BOUBOU_TEST_CARD") {
+            let card = Descriptor {
+                luid: Luid(0, 1),
+                vendor: NVIDIA,
+                flags: 0,
+                dedicated_bytes: LEAST_MEMORY,
+                capability: Some(OLDEST),
+                driver: std::fs::read_to_string(driver)?.trim().parse()?,
+            };
+            if floors {
+                card.check_floors()?;
+            }
+            return Adapter::new(card.luid.unsigned(), 0);
         }
         let factory = factory()?;
         let mut snapshot = enumerate(|index| descriptor(&factory, index), check)?;
@@ -374,6 +424,13 @@ mod native {
             Graphics::Dxgi::{DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE},
         };
         use std::cell::Cell;
+
+        #[test]
+        fn reads_the_version_and_processor_of_this_pc() {
+            let (build, x64) = system().unwrap();
+            // Rust programs need Windows 10 or later. CI and the supported PCs are x64.
+            assert!(build >= 10_240 && x64, "{build} {x64}");
+        }
 
         #[test]
         fn enumerates_the_native_factory_without_an_nvidia_requirement() -> Result<()> {
@@ -520,6 +577,25 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_requires_windows_11_on_x64() {
+        for (build, x64, supported) in [
+            (19_045, true, false),
+            (21_999, true, false),
+            (22_000, true, true),
+            (26_200, true, true),
+            (26_200, false, false),
+        ] {
+            let why = check_windows(build, x64).map_err(|error| error.downcast::<Unfit>().unwrap());
+            let expected = if supported {
+                Ok(())
+            } else {
+                Err(Unfit::Windows)
+            };
+            assert_eq!(why, expected, "{build} {x64}");
+        }
+    }
+
+    #[test]
     fn the_desktop_requires_memory_before_a_driver() {
         let check = |mib: u64, driver| {
             let card = Descriptor {
@@ -536,6 +612,39 @@ mod tests {
         for driver in [0, 59_584, 61_691] {
             assert_eq!(check(8_188, driver), Err(Unfit::Driver));
         }
+    }
+
+    #[test]
+    fn a_larger_old_card_does_not_stand_in_for_an_eligible_one() {
+        let (old, eligible) = (1, 2);
+        let check = |capability, bytes, driver| {
+            let cards = [
+                Descriptor {
+                    capability: Some((7, 4)),
+                    driver: 61_714,
+                    ..nvidia(0, old, 11 << 30)
+                },
+                Descriptor {
+                    capability: Some(capability),
+                    driver,
+                    ..nvidia(0, eligible, bytes)
+                },
+            ];
+            let found = |cards: &[Descriptor]| {
+                select_card(cards, |_| Ok(1), || true, &|| Ok(()))
+                    .and_then(|card| card.check_floors().map(|()| card.luid.1))
+                    .map_err(|error| error.downcast::<Unfit>().unwrap())
+            };
+            let result = found(&cards);
+            assert_eq!(found(&[cards[1], cards[0]]), result);
+            result
+        };
+        let least = 8_053_063_680;
+        assert_eq!(check((7, 5), least, 61_691), Err(Unfit::Driver));
+        // The next try asks Windows again and finds the new driver.
+        assert_eq!(check((7, 5), least, 61_692), Ok(eligible));
+        assert_eq!(check((7, 5), least - 1, 61_692), Err(Unfit::Memory));
+        assert_eq!(check((7, 4), least, 61_692), Err(Unfit::TooOld));
     }
 
     #[test]

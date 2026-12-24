@@ -337,10 +337,18 @@ def arguments(model_id, cache, manifest, work):
 def link_espeak_data(work):
     # espeak-ng exits when its data path exceeds 159 bytes, as the installed runtime's does.
     # Phonemizer resolves the configured directory, so configure the short parent of a link.
+    import functools
+    import shutil
+    import tempfile
     import espeakng_loader
     from misaki import espeak
+    from phonemizer.backend.espeak import api
     (work / "espeak-ng-data").symlink_to(espeakng_loader.get_data_path(), target_is_directory=True)
     espeak.EspeakWrapper.set_data_path(str(work))
+    # Each wrapper loads a copy of the library from a folder of its own. Keep it in `work`, which can be gone
+    # when the wrapper deletes that folder at exit.
+    api.tempfile = SimpleNamespace(mkdtemp=functools.partial(tempfile.mkdtemp, dir=work))
+    api.shutil = SimpleNamespace(copy=shutil.copy, rmtree=functools.partial(shutil.rmtree, ignore_errors=True))
 
 
 CONTEXT_MARK = "[context, not said by the user]"
@@ -4496,7 +4504,10 @@ def read_aloud(*, whisper_model=None):
 
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
                         wait_for_idle=lambda: wait_for_idle(unit), readable=readable)
-        register_idle(app, lambda: wait_for_idle(unit, speaking=lambda: mouth.unfinished is not None))
+        # On a stop, the workers end before they release the last conversation or reading, but the server
+        # waits for this answer. Boubou would kill the runner first.
+        register_idle(app, lambda: wait_for_idle(unit, options["stop_event"],
+                                                 speaking=lambda: mouth.unfinished is not None))
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 
@@ -4603,11 +4614,11 @@ def read_aloud(*, whisper_model=None):
     server.create_app = with_speech
 
 
-def run(command, model, cache, manifest, *extra, prepare=None):
+def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryDirectory):
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
-    with listener, TemporaryDirectory(prefix="boubou-qwen-") as work:
+    with listener, folder(prefix="boubou-qwen-") as work:
         work = Path(work)
         hub = work / "torch/hub"
         hub.mkdir(parents=True)
