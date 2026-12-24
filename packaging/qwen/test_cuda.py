@@ -1747,6 +1747,31 @@ class Context(Fixture):
                     chat.add_item(make_user_message(str(i)))
                 self.assertEqual(len(chat.buffer), kept)
 
+    def test_a_client_that_also_streams_is_wrapped_once(self):
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock
+
+        wrapped = []
+
+        class Client(SimpleNamespace):
+            def __setattr__(self, name, value):
+                wrapped.append((self.name, name))
+                super().__setattr__(name, value)
+
+        first, second = (Client(name=name, _prepare_request=Mock(), _sleep_for_retry=Mock())
+                         for name in ("first", "second"))
+        for streaming, expected in (first, ["first"]), (second, ["first", "second"]):
+            with self.subTest(streaming=streaming.name):
+                wrapped.clear()
+                queues = [Queue() for _ in range(4)]
+                model, processor, voice = (Mock(queue_in=q, queue_out=out, stream=True, stop_event=Event())
+                                           for q, out in zip(queues, queues[1:]))
+                model.client, model._streaming_client = first, lambda: streaming
+                cuda.voice.order_replies(SimpleNamespace(handlers=[model, processor, voice], cancel_scope=Mock(),
+                                                         text_prompt_queue=queues[0]))
+                self.assertEqual([client for client, name in wrapped if name == "_prepare_request"], expected)
+
     def test_link_drops_the_oldest_whole_turns_when_a_request_does_not_fit(self):
         for spoken in (False, True):  # Reviewed speech puts the words before the state.
             with self.subTest(spoken=spoken):
