@@ -34,12 +34,92 @@ const FOREIGN: &str = "The runner's folder is not one that BouBou made.";
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
 /// The pair that `build_archive.py` writes. Its server must support byte ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Release<'a> {
     pub archive_url: &'a str,
     pub index_url: &'a str,
     pub index_size: u64,
     /// In lower case. Everything else is checked against this index.
     pub index_sha256: &'a str,
+}
+
+impl<'a> Release<'a> {
+    /// Reads the four values of a build, which may set all or none. An empty one counts as not set.
+    /// Constant, so a wrong value ends the build.
+    #[allow(dead_code)] // Called only by the desktop app.
+    pub(crate) const fn read(
+        archive_url: Option<&'a str>,
+        index_url: Option<&'a str>,
+        index_size: Option<&str>,
+        index_sha256: Option<&'a str>,
+    ) -> Result<Option<Self>, &'static str> {
+        const fn value(value: Option<&str>) -> &str {
+            match value {
+                Some(value) => value,
+                None => "",
+            }
+        }
+        let (archive_url, index_url) = (value(archive_url), value(index_url));
+        let (index_size, index_sha256) = (value(index_size), value(index_sha256));
+        if archive_url.is_empty()
+            && index_url.is_empty()
+            && index_size.is_empty()
+            && index_sha256.is_empty()
+        {
+            return Ok(None);
+        }
+        if !web(archive_url) || !web(index_url) {
+            return Err("The runner's archive and index need https addresses.");
+        }
+        let index_size = match u64::from_str_radix(index_size, 10) {
+            Ok(size) if size > 0 && size <= MAX_INDEX => size,
+            _ => return Err("The size of the runner's index is wrong."),
+        };
+        if !lower_digest(index_sha256) {
+            return Err("The digest of the runner's index must be a SHA-256 in lower case.");
+        }
+        Ok(Some(Self {
+            archive_url,
+            index_url,
+            index_size,
+            index_sha256,
+        }))
+    }
+}
+
+/// An https address. A debug build also takes http, for a server on this machine.
+const fn web(url: &str) -> bool {
+    const fn starts(text: &[u8], start: &[u8]) -> bool {
+        let mut at = 0;
+        while at < start.len() {
+            if at >= text.len() || text[at] != start[at] {
+                return false;
+            }
+            at += 1;
+        }
+        text.len() > start.len()
+    }
+    let url = url.as_bytes();
+    let mut at = 0;
+    while at < url.len() {
+        if !url[at].is_ascii_graphic() {
+            return false;
+        }
+        at += 1;
+    }
+    starts(url, b"https://") || cfg!(debug_assertions) && starts(url, b"http://")
+}
+
+const fn lower_digest(text: &str) -> bool {
+    let text = text.as_bytes();
+    let mut at = 0;
+    while at < text.len() {
+        if !matches!(text[at], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        at += 1;
+    }
+    text.len() == 64
 }
 
 /// Returns the folder of the complete release in `home`, which only this app may use. Transfers

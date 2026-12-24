@@ -109,7 +109,10 @@ impl<'a> Transfer<'a> {
         #[cfg(test)]
         let client = client.no_proxy();
         Ok(Self {
-            client: client.https_only(!cfg!(test)).build()?,
+            // Tests of a debug build use a server on this machine.
+            client: client
+                .https_only(!cfg!(any(test, debug_assertions)))
+                .build()?,
             staging,
             check,
             waits: retries(),
