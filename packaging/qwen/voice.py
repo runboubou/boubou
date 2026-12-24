@@ -229,6 +229,12 @@ def option(args, name):
             return value if equals or i + 1 == len(args) else args[i + 1]
 
 
+def other_language_model(extra):
+    """Whether pipeline options replace the packaged language model."""
+    return any(option(extra, name) is not None for name in (
+        "--llm-backend", "--model-name", "--responses-api-base-url", "--llm-is-vlm"))
+
+
 def reply_rule(model_id, options, extra=()):
     follow = "Reply in the language of the user's latest message."
     language = os.environ.get("BOUBOU_REPLY_LANGUAGE")
@@ -2165,8 +2171,9 @@ RUNNER_RULES = (
 )
 
 
-def keep_startup_voice(dispatch):
-    """Reject public voice choices and unusable settings before the runner merges settings or queues a reply."""
+def keep_startup_voice(dispatch, pictures=False):
+    """Reject public voice choices, unusable settings and pictures before the runner merges settings, adds an item
+    or queues a reply. A language model that the owner chose may see `pictures`."""
     def requested(raw):
         kind = raw.get("type")
         if kind not in ("session.update", "response.create"):
@@ -2185,6 +2192,18 @@ def keep_startup_voice(dispatch):
             return field + ".audio.output.voice"
         if settings.get("voice") is not None:
             return field + ".voice"
+
+    def picture_field(raw):
+        """The first picture in a new item or in a reply's own input. No packaged language model can see one."""
+        items = {"item": raw.get("item")} if raw.get("type") == "conversation.item.create" else {}
+        field, settings = requested(raw)
+        if field == "response" and isinstance(settings.get("input"), list):
+            items = {f"response.input[{at}]": item for at, item in enumerate(settings["input"])}
+        for path, item in items.items():
+            content = item.get("content") if isinstance(item, dict) else None
+            for at, part in enumerate(content if isinstance(content, list) else ()):
+                if isinstance(part, dict) and part.get("type") == "input_image":
+                    return f"{path}.content[{at}].type"
 
     def refused_setting(raw):
         field, settings = requested(raw)
@@ -2211,6 +2230,8 @@ def keep_startup_voice(dispatch):
             code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
         elif public and (refused := refused_setting(raw)):
             param, code, message, error_type = refused
+        elif public and not pictures and (param := picture_field(raw)):
+            code, message = "unsupported_parameter", "BouBou cannot see pictures. Send text instead."
         else:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         event = unit.service.make_error(message, error_type)
@@ -3037,7 +3058,7 @@ def trust_heard_position(dispatch):
     return route
 
 
-def wait_for_speech(runner_key, link_key=None, decision_dir=None):
+def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
 
@@ -3057,7 +3078,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     else:
         # Refuse voice fields first, then count before tool negotiation can load a decision model.
         websocket_router._dispatch_client_event = keep_startup_voice(
-            fit_context(websocket_router._dispatch_client_event))
+            fit_context(websocket_router._dispatch_client_event), pictures)
         print_literally()
 
     ordered = False
@@ -4711,7 +4732,8 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         drop_failure_text()
         speak_by_sentence()
         use_listener(listener)
-        wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
+        wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None),
+                        pictures=other_language_model(extra))
         set_spoken_rules()
         end_input_on_request()
         speak_at_24k()

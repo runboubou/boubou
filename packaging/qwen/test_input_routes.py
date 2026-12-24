@@ -2554,27 +2554,33 @@ async def check_public_budget(*args):
 
 
 async def check_mlx_picture(*args):
-    """What happens today, not a promise: a small picture is accepted, and the text model gets only its placeholder.
-    The Reachy Mini app's own 1280x720 picture is over 64 KiB, so `boubou serve` closes the session with code 1009
-    before the picture gets here. The messages are the app's, shortened as in test_cuda.py."""
+    """A picture is refused, and later replies work. The messages are those of the Reachy Mini app, shortened as in
+    test_cuda.py. Its own 1280x720 picture is over 64 KiB, so `boubou serve` closes the session with code 1009."""
     link = PublicSession(*args)
-    text, picture = link.template, "<|vision_start|><|image_pad|><|vision_end|>"
-
-    def template(messages, tokenize, **options):
-        """Write a picture as the template of the pinned Qwen3.5 does."""
-        return text([{**message, "content": message["content"] if isinstance(message["content"], str) else "".join(
-            picture if "image_url" in part else part["text"] for part in message["content"])}
-            for message in messages], tokenize, **options)
-
-    link.model.tokenizer.apply_chat_template = template
     await link.add("What do you see?")
     link.config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
         type="function_call", call_id="call_1", name="camera", arguments='{"question": "What do you see?"}'))
     await link.result("call_1", '{"image_attached": true}')
-    await link.add({"type": "message", "role": "user", "content": [
-        {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}]})
-    prompt = await link.reply()  # Completes without an error.
-    assert prompt.endswith(f"<user>{picture}<assistant>") and "/9j/" not in prompt, prompt
+    text = {"type": "input_text", "text": "What is this?"}
+    picture = {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}
+    before = link.history()
+
+    async def refuse(kind, param, **fields):
+        await link.send(kind, "error", **fields)
+        (event,), = link.wire.send_events.await_args.args
+        assert (event.error.code, event.error.param) == ("unsupported_parameter", param), event
+        assert event.error.message == "BouBou cannot see pictures. Send text instead."
+        assert link.history() == before and link.prompts.empty()
+
+    for content in ([picture], [text, picture]):
+        item, at = {"type": "message", "role": "user", "content": content}, len(content) - 1
+        await refuse("conversation.item.create", f"item.content[{at}].type", item=item)
+        await refuse("response.create", f"response.input[0].content[{at}].type",
+                     response={"conversation": "none", "input": [item]})
+    assert "image_attached" in await link.reply()
+    for response in ({}, {"conversation": "none"}, {}):
+        await link.add("Thank you.")
+        assert "Thank you." in await link.reply(**response)
 
 
 async def check_mlx_call_usage(*args):
