@@ -1,7 +1,8 @@
 //! Counts the silence inside a reply while it plays. Every player has a `Meter`. The session
 //! loop takes what it found and prints it with `BOUBOU_TRACE=1`, as numbers only.
-//! `Hold` prevents short gaps.
+//! `Hold` prevents short gaps. `Items` knows how much of a stopped reply was heard.
 
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -51,6 +52,46 @@ impl Hold {
             || now.saturating_duration_since(since) >= PATIENCE;
         self.waiting = (!self.released).then_some((waiting, since));
         !self.released
+    }
+}
+
+/// Marks the events that tell the runner how much of a stopped reply was heard. It may refuse one.
+pub(crate) const HEARD: &str = "boubou-heard";
+/// The macOS runner forgets the audio of older items too.
+const ITEMS_KEPT: usize = 32;
+
+/// The conversation items of the latest speech, each with its samples so far.
+#[derive(Default)]
+pub(crate) struct Items(VecDeque<(String, usize)>);
+
+impl Items {
+    pub(crate) fn push(&mut self, item: &str, samples: usize) {
+        if self.0.back().is_none_or(|(last, _)| last != item) {
+            if self.0.len() == ITEMS_KEPT {
+                self.0.pop_front();
+            }
+            self.0.push_back((item.to_owned(), 0));
+        }
+        self.0.back_mut().expect("the item of this speech").1 += samples;
+    }
+
+    /// What the runner has to know about a stop that left the last `unplayed` samples unheard:
+    /// how much of each item that did not play whole was heard. No item means that all was.
+    pub(crate) fn heard(self, mut unplayed: usize) -> Vec<Value> {
+        let mut heard = Vec::new();
+        for (item, samples) in self.0.into_iter().rev() {
+            if unplayed == 0 {
+                break;
+            }
+            let cut = samples.min(unplayed);
+            unplayed -= cut;
+            heard.push(json!({
+                "type": "conversation.item.truncate", "event_id": HEARD, "item_id": item,
+                "content_index": 0, "audio_end_ms": (samples - cut) / MS
+            }));
+        }
+        heard.reverse();
+        heard
     }
 }
 
@@ -318,6 +359,44 @@ mod tests {
                 Stats::Reply(reply) => reply.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stop_cuts_the_newest_items_first() {
+        // The samples of each item, how many of all were not heard, and what was of each cut item.
+        type Case<'a> = (&'a [(&'a str, usize)], usize, &'a [(&'a str, usize)]);
+        let cases: &[Case] = &[
+            (&[("a", 2_400)], 0, &[]),
+            (&[("a", 2_400)], 1, &[("a", 99)]),
+            (&[("a", 2_400)], 2_400, &[("a", 0)]),
+            (&[("a", 1_200), ("a", 1_200)], 1_800, &[("a", 25)]),
+            (&[("a", 2_400), ("b", 240)], 240, &[("b", 0)]),
+            (&[("a", 2_400), ("b", 240)], 1_440, &[("a", 50), ("b", 0)]),
+            // Speech without an item is dropped too.
+            (&[("a", 240)], 9_999, &[("a", 0)]),
+            (&[], 240, &[]),
+        ];
+        for (speech, unplayed, expected) in cases {
+            let mut items = Items::default();
+            for (item, samples) in *speech {
+                items.push(item, *samples);
+            }
+            let expected: Vec<_> = (expected.iter())
+                .map(|(item, ms)| {
+                    json!({"type": "conversation.item.truncate", "event_id": HEARD,
+                        "item_id": item, "content_index": 0, "audio_end_ms": ms})
+                })
+                .collect();
+            assert_eq!(items.heard(*unplayed), expected, "{speech:?} {unplayed}");
+        }
+
+        let mut items = Items::default();
+        (0..=ITEMS_KEPT).for_each(|item| items.push(&item.to_string(), 1));
+        let heard = items.heard(usize::MAX);
+        assert_eq!(
+            (heard.len(), &heard[0]["item_id"]),
+            (ITEMS_KEPT, &json!("1"))
+        );
     }
 
     #[test]

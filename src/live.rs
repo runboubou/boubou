@@ -5,8 +5,8 @@
 use crate::{
     Conversation, Output, Terminal,
     audio::{Audio, CaptureFrame, CapturedAudio, Device, Route},
-    gaps::{self, Chunks, Hold},
-    link::{Game, HEARD},
+    gaps::{self, Chunks, Hold, Items},
+    link::Game,
     modular::{Server, Session},
     next_event, progress,
     talk::{Note, Panel},
@@ -15,9 +15,8 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
-    collections::VecDeque,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -226,14 +225,11 @@ impl Input {
 const PLAYBACK_AHEAD: usize = 5 * 24_000;
 /// Native playback is acknowledged per buffer. Refill before the speaker runs dry.
 const PLAYBACK_CHUNK: usize = 2_400;
-/// The macOS runner forgets the audio of older items too.
-const ITEMS_KEPT: usize = 32;
 
 pub(crate) struct Speaker {
     /// Speech that the device has no room for yet. `None` is the end of a reply.
     chunks: Chunks,
-    /// The conversation items of the latest speech, each with its samples so far.
-    items: VecDeque<(String, usize)>,
+    items: Items,
     hold: Hold,
     offset: usize,
     scheduled: usize,
@@ -244,7 +240,7 @@ impl Speaker {
     pub(crate) fn new() -> Self {
         Self {
             chunks: Chunks::new(),
-            items: VecDeque::new(),
+            items: Items::default(),
             hold: Hold::default(),
             offset: 0,
             scheduled: 0,
@@ -258,13 +254,7 @@ impl Speaker {
 
     pub(crate) fn push(&mut self, pcm: Vec<i16>, item: Option<&str>) {
         if let Some(item) = item {
-            if self.items.back().is_none_or(|(last, _)| last != item) {
-                if self.items.len() == ITEMS_KEPT {
-                    self.items.pop_front();
-                }
-                self.items.push_back((item.to_owned(), 0));
-            }
-            self.items.back_mut().expect("the item of this speech").1 += pcm.len();
+            self.items.push(item, pcm.len());
         }
         self.chunks.push_back(Some(pcm));
     }
@@ -277,13 +267,12 @@ impl Speaker {
     /// Drops what the device has no room for yet.
     pub(crate) fn forget(&mut self) {
         self.chunks.clear();
-        self.items.clear();
+        self.items = Items::default();
         self.hold = Hold::default();
         self.offset = 0;
     }
 
-    /// Stops the speech. Returns what the runner has to know about it, once it knows of the cancel:
-    /// how much of each item that did not play whole was heard. No item means that all was.
+    /// Stops the speech. Returns what the runner has to know about it, once it knows of the cancel.
     pub(crate) fn clear(
         &mut self,
         audio: &mut dyn Device,
@@ -292,23 +281,10 @@ impl Speaker {
         let waiting = self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset;
         let items = std::mem::take(&mut self.items);
         self.forget();
-        let mut unplayed = waiting + audio.clear()?;
+        let unplayed = waiting + audio.clear()?;
         gaps::report(|| audio.take_stats());
         panel.silenced();
-        let mut heard = Vec::new();
-        for (item, samples) in items.into_iter().rev() {
-            if unplayed == 0 {
-                break;
-            }
-            let cut = samples.min(unplayed);
-            unplayed -= cut;
-            heard.push(json!({
-                "type": "conversation.item.truncate", "event_id": HEARD, "item_id": item,
-                "content_index": 0, "audio_end_ms": (samples - cut) / 24
-            }));
-        }
-        heard.reverse();
-        Ok(heard)
+        Ok(items.heard(unplayed))
     }
 
     pub(crate) fn refill(
