@@ -124,7 +124,7 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-fn check_startup(cancelled: &AtomicBool) -> Result<()> {
+pub(in crate::windows) fn check_startup(cancelled: &AtomicBool) -> Result<()> {
     ensure!(
         !cancelled.load(Ordering::Acquire),
         Cancelled("T1 startup cancelled.")

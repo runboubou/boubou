@@ -279,9 +279,21 @@ mod native {
             check_windows(build, x64)?;
         }
         // Lets CI start a stand-in runner on a machine without an NVIDIA card.
+        // The named file holds the driver version of its card, which a test can correct.
         #[cfg(debug_assertions)]
-        if std::env::var_os("BOUBOU_TEST_CARD").is_some() {
-            return Adapter::new(1, 0);
+        if let Some(driver) = std::env::var_os("BOUBOU_TEST_CARD") {
+            let card = Descriptor {
+                luid: Luid(0, 1),
+                vendor: NVIDIA,
+                flags: 0,
+                dedicated_bytes: LEAST_MEMORY,
+                capability: Some(OLDEST),
+                driver: std::fs::read_to_string(driver)?.trim().parse()?,
+            };
+            if floors {
+                card.check_floors()?;
+            }
+            return Adapter::new(card.luid.unsigned(), 0);
         }
         let factory = factory()?;
         let mut snapshot = enumerate(|index| descriptor(&factory, index), check)?;

@@ -408,10 +408,12 @@ The selected LUID and node zero go through the private handoff. Startup
 stops on an invalid candidate, a linked adapter, or a stale inventory.
 The desktop app also requires Windows 11 (build 22000) on an x64 PC, and 7,680 MiB
 of video memory and driver 616.92 on the chosen card. Its menu says which one is
-missing. `boubou run` does not require them.
+missing. `boubou run` does not require them. The app checks the PC before it
+reads any runner file, and again at the launch.
 
-Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
-the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)
+Debug builds skip the search for a card when `BOUBOU_TEST_CARD` names a file with
+the driver version of a stand-in card, such as `61692`. The
+[desktop check](../../../.github/scripts/check_windows_desktop.py)
 uses that to start a [stand-in service](../../../.github/scripts/stand_in_realtime.py)
 without an NVIDIA card. Debug builds also take the shared folder from
 `BOUBOU_TEST_APPS` if it is set, so the check uses one of its own. With
