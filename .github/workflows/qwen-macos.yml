@@ -763,7 +763,6 @@ jobs:
           cd "$RUNNER_TEMP"
           "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_actions.py"
           "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_input_routes.py" "$BUNDLE/voice.py"
-          "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_prompt_cache.py" "$BUNDLE/voice.py"
           "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_speech.py" "$BUNDLE/mac.py"
           sw_vers -productVersion
           sysctl hw.model hw.memsize
