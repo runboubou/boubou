@@ -3805,6 +3805,97 @@ def split_at_pauses(samples, longest=30 * 16000, search=5 * 16000, pause=4800):
     yield samples
 
 
+def read_parakeet(model, samples):
+    """Return Parakeet's text for the samples and its words, each with the samples where it starts and ends."""
+    if hasattr(model, "decode_chunk"):
+        import mlx.core as mx
+
+        result = model.decode_chunk(mx.array(samples, dtype=mx.float32), verbose=False)
+        text = result.text.strip()
+        tokens = [(token.text, round(token.start * 16000), round(token.end * 16000))
+                  for sentence in result.sentences for token in sentence.tokens]
+    else:
+        import torch
+
+        # Its transcribe() fails on a CPU when asked for times. On CUDA this returns a third value.
+        ids, frames = model.transcribe_audio(torch.from_numpy(samples.astype("float32")), return_timestamps=True)[:2]
+        text = model.sp.DecodeIds(ids).strip()
+        # One step of the decoder is 80 ms.
+        tokens = [(model.sp.IdToPiece(token).replace("\u2581", " "), start * 1280, end * 1280)
+                  for token, (start, end) in zip(ids, frames)]
+    words = []
+    for piece, start, end in tokens:
+        if piece.startswith(" ") or not words:
+            words.append([piece.strip(), start, end])
+        else:
+            words[-1][0] += piece
+            # A full stop can come later, in the pause.
+            if re.search(r"\w", piece):
+                words[-1][2] = end
+    return text, [word for word in words if word[0]]
+
+
+def speech_finder():
+    """Return a function that lists where speech starts and ends in samples.
+
+    It loads its own copy of the packaged voice detector at the first use: a live turn keeps state in its copy.
+    """
+    model = timestamps = None
+
+    def find(samples):
+        nonlocal model, timestamps
+        import torch
+
+        if model is None:
+            # Importing Silero limits Torch to one thread, which would slow down recognition from then on.
+            threads = torch.get_num_threads()
+            model, (timestamps, *_) = torch.hub.load(str(RUNNER / "silero"), "silero_vad", source="local")
+            torch.set_num_threads(threads)
+        return [(found["start"], found["end"])
+                for found in timestamps(torch.from_numpy(samples.astype("float32")), model, speech_pad_ms=0)]
+
+    return find
+
+
+def add_skipped_speech(samples, text, words, find_speech, read):
+    """Read again the speech that Parakeet passed over in a part, and return the text with it.
+
+    Parakeet can skip whole sentences. Only speech between two sentences counts. Within one, Parakeet
+    leaves out "um", and reading that again would break the sentence.
+    """
+    # Without the exact place of every word, nothing can be added. An unknown token has this effect too.
+    if " ".join(word for word, _, _ in words) != text:
+        return text
+    # 0.7 seconds is longer than most hesitations and shorter than most sentences.
+    least, reads, pieces = 11200, 8, []
+    for index in range(len(words) + 1):
+        # A word's times are exact to one step of 80 ms.
+        start = words[index - 1][2] + 1280 if index else 0
+        end = words[index][1] - 1280 if index < len(words) else len(samples)
+        stretches = []
+        if (end - start >= least and samples[start:end].any()
+                and (not index or re.search(r"[.!?\u2026]\W*$", words[index - 1][0]))):
+            # Half a second of each neighbor shows which speech belongs to its words.
+            before = max(0, start - 8000)
+            for first, last in find_speech(samples[before:end + 8000]):
+                first, last = before + first, before + last
+                if first < start or last > end:
+                    continue
+                if stretches and first - stretches[-1][1] < 16000:
+                    stretches[-1][1:] = last, stretches[-1][2] + last - first
+                else:
+                    stretches.append([first, last, last - first])
+        for first, last, spoken in stretches:
+            if spoken >= least and reads:
+                reads -= 1
+                skipped = read(samples[max(start, first - 4000):min(end, last + 4000)])
+                if re.search(r"\w", skipped):
+                    pieces.append(skipped)
+        if index < len(words):
+            pieces.append(words[index][0])
+    return " ".join(pieces)
+
+
 def read_aloud(*, whisper_model=None):
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -3898,6 +3989,14 @@ def read_aloud(*, whisper_model=None):
             reader = copy(ears)
             reader.enable_live_transcription = False
             reader.streaming_handler = None
+            words, find_speech = [], speech_finder()
+
+            def read_words(samples):
+                nonlocal words
+                text, words = read_parakeet(reader.model, samples)
+                return text
+
+            reader._process_mlx = reader._process_nano_parakeet = read_words
         if isinstance(ears, MLXAudioWhisperSTTHandler):
             def detected(result, forced, **options):
                 # Replaces the handler's own choice, which turns a missing detection or a language
@@ -4153,6 +4252,29 @@ def read_aloud(*, whisper_model=None):
                 # A copy keeps the hint out of the next file. `detected` reports no language for it.
                 told = copy(reader)
                 told.start_language = hint
+
+            def hear(part, codes):
+                nonlocal failed_log
+                failed_log = False
+                with console.capture():
+                    heard = list(told.process(VADAudio(audio=part, mode="final")))
+                if parakeet and backend == "mlx":
+                    import mlx.core as mx
+
+                    # MLX keeps freed buffers by size, so every new length would add to them.
+                    mx.clear_cache()
+                if left.is_set():
+                    raise Abandoned
+                failed = any(isinstance(said, TranscriptionFailure) for said in heard)
+                heard = [said for said in heard if isinstance(said, Transcription)]
+                text = heard[-1].text.strip() if heard else ""
+                if failed or ((tiny or parakeet) and not heard) or (failed_log and not text):
+                    raise RuntimeError("Recognition failed.")
+                # whisper-tiny is told the language and detects none.
+                if not tiny and heard and (text or not parakeet):
+                    codes.append((heard[-1].language_code or "").removesuffix("-auto"))
+                return text
+
             log.addHandler(listener)
             try:
                 if tiny:
@@ -4172,26 +4294,14 @@ def read_aloud(*, whisper_model=None):
                         raise Abandoned
                     if _silent(part):
                         continue
-                    failed_log = False
-                    with console.capture():
-                        heard = list(told.process(VADAudio(audio=part, mode="final")))
-                    if parakeet and backend == "mlx":
-                        import mlx.core as mx
-
-                        # MLX keeps freed buffers by size, so every new length would add to them.
-                        mx.clear_cache()
-                    if left.is_set():
-                        raise Abandoned
-                    failed = any(isinstance(said, TranscriptionFailure) for said in heard)
-                    heard = [said for said in heard if isinstance(said, Transcription)]
-                    text = heard[-1].text.strip() if heard else ""
-                    if failed or ((tiny or parakeet) and not heard) or (failed_log and not text):
-                        raise RuntimeError("Recognition failed.")
+                    codes = []
+                    text = hear(part, codes)
+                    if parakeet:
+                        text = add_skipped_speech(part, text, words, find_speech, lambda skipped: hear(skipped, codes))
                     if text:
                         texts.append(text)
-                    # whisper-tiny is told the language and detects none.
-                    if not tiny and heard and (text or not parakeet):
-                        languages.append((heard[-1].language_code or "").removesuffix("-auto"))
+                    # The language of a part is that of its first words, not of a short sentence added later.
+                    languages.extend(codes[:1])
                 text = " ".join(texts)
             except Abandoned:
                 raise

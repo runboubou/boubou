@@ -7,7 +7,7 @@ import logging
 import sys
 import threading
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import unittest
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -464,8 +464,29 @@ class FullServiceTranscription(unittest.TestCase):
         sdk = import_module("speech_to_speech.STT.parakeet_tdt_handler")
 
         class Model:
+            sp = types.SimpleNamespace(IdToPiece=lambda piece: piece,
+                                       DecodeIds=lambda pieces: "".join(pieces).replace("\u2581", " "))
+
             def __init__(self):
                 self.calls, self.outcomes = [], []
+
+            def tokens(self, audio):
+                """An outcome is a text, or words with the seconds where each starts and ends."""
+                heard = self.transcribe(audio)
+                if isinstance(heard, str):
+                    heard = [(word, 0, 0) for word in heard.split()]
+                return [("\u2581" + word, round(start / 0.08), round(end / 0.08)) for word, start, end in heard]
+
+            def transcribe_audio(self, audio, return_timestamps):
+                tokens = self.tokens(audio)
+                # As on CUDA. On a CPU there are two values.
+                return [piece for piece, _, _ in tokens], [(start, end) for _, start, end in tokens], 0
+
+            def chunk(self, audio, verbose):
+                tokens = [types.SimpleNamespace(text=piece.replace("\u2581", " "), start=start * 0.08, end=end * 0.08)
+                          for piece, start, end in self.tokens(audio)]
+                return types.SimpleNamespace(text="".join(token.text for token in tokens),
+                                             sentences=[types.SimpleNamespace(tokens=tokens)] if tokens else [])
 
             def transcribe(self, audio):
                 self.calls.append(audio.copy())
@@ -489,7 +510,23 @@ class FullServiceTranscription(unittest.TestCase):
                 setup_kwargs={"device": "cpu", "enable_live_transcription": True})
         model.calls.clear()
         ears._detect_language_from_text = Mock(return_value="en")
-        yield ears, model
+        # The recognizer leaves out no speech unless a test says so.
+        # SciPy looks for the class.
+        torch = types.SimpleNamespace(from_numpy=lambda samples: samples, Tensor=type("Tensor", (), {}))
+        with patch.object(voice, "speech_finder", return_value=lambda samples: []) as finder, \
+                patch.dict(sys.modules, {"torch": torch}):
+            model.finder = finder
+            yield ears, model
+
+    @staticmethod
+    @contextmanager
+    def mlx(ears):
+        mlx = types.ModuleType("mlx")
+        mlx.core = Mock(array=lambda samples, dtype: samples)
+        ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
+        ears.model.decode_chunk = ears.model.chunk
+        with patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
+            yield mlx
 
     @staticmethod
     def post(client, samples, fmt="json", rate=16000):
@@ -582,11 +619,7 @@ class FullServiceTranscription(unittest.TestCase):
         import numpy as np
 
         samples = np.full(50 * 16000, 0.125, np.float32)
-        mlx = types.ModuleType("mlx")
-        mlx.core = Mock()
-        with self.parakeet() as (ears, model), patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
-            ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
-            ears._process_mlx = model.transcribe
+        with self.parakeet() as (ears, model), self.mlx(ears) as mlx:
             ears.streaming_handler.fixed_sentences = ["live words"]
             with self.service(recognizer=ears, platform="darwin") as (client, _):
                 response = self.post(client, samples)
@@ -594,6 +627,159 @@ class FullServiceTranscription(unittest.TestCase):
             np.testing.assert_array_equal(np.concatenate(model.calls), samples)
             self.assertEqual(mlx.core.clear_cache.call_count, 2)
             self.assertEqual(ears.streaming_handler.fixed_sentences, ["live words"])
+
+    # Five sentences of a 30-second part, each spoken for 1.5 seconds. The recognizer passed over the fourth.
+    SPOKEN = [(1, 2.5), (6, 7.5), (11, 12.5), (17, 18.5), (24, 25.5)]
+    HEARD = [("One", 1, 1.5), ("begins.", 1.6, 2.4), ("Two", 6, 6.5), ("goes.", 6.6, 7.4),
+             ("Three", 11, 11.5), ("stays.", 11.6, 12.4), ("Five", 24, 24.5), ("ends.", 24.6, 25.4)]
+
+    @staticmethod
+    def part(spoken, seconds=30):
+        """A recording with a level for each sentence, over noise, and what finds those levels."""
+        import numpy as np
+
+        samples = np.full(round(seconds * 16000), 1 / 64, np.float32)
+        for index, (start, end) in enumerate(spoken, 2):
+            samples[round(start * 16000):round(end * 16000)] = index / 16
+
+        def find(audio):
+            loud = np.flatnonzero(np.diff(np.concatenate([[False], audio > 0.1, [False]]).astype(int)))
+            return [(int(start), int(end)) for start, end in loud.reshape(-1, 2)]
+
+        return samples, find
+
+    def test_parakeet_reads_a_skipped_sentence_again(self):
+        import numpy as np
+
+        samples, find = self.part(self.SPOKEN)
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), self.parakeet() as (ears, model), \
+                    (self.mlx(ears) if platform == "darwin" else nullcontext()) as mlx:
+                model.finder.return_value = find
+                with self.service(recognizer=ears, platform=platform) as (client, _):
+                    model.outcomes[:] = [self.HEARD, "Four is back."]
+                    ears._detect_language_from_text.side_effect = ["en", "nl"]
+                    self.assertEqual(self.post(client, samples, "verbose_json").json(), {
+                        "task": "transcribe", "language": "en", "duration": 30.0,
+                        "text": "One begins. Two goes. Three stays. Four is back. Five ends."})
+                    whole, again = model.calls
+                    np.testing.assert_array_equal(whole, samples)
+                    # The sentence with a quarter of a second on each side.
+                    np.testing.assert_array_equal(again, samples[round(16.75 * 16000):round(18.75 * 16000)])
+                    if mlx:
+                        self.assertEqual(mlx.core.clear_cache.call_count, 2)
+                    # A text of its own gives an otherwise empty part its language.
+                    model.outcomes[:] = ["", "Alone."]
+                    ears._detect_language_from_text.side_effect = ["fr"]
+                    alone, _ = self.part([(3, 4.5)], 8)
+                    result = self.post(client, alone, "verbose_json").json()
+                    self.assertEqual((result["text"], result["language"]), ("Alone.", "fr"))
+
+    def test_parakeet_reads_nothing_again_without_skipped_speech(self):
+        dense = [(f"word{index}", index * 0.4, index * 0.4 + 0.3) for index in range(75)]
+        unfinished = [("Three", 11, 11.5), ("stays", 11.6, 12.4)]
+        cases = {
+            "every sentence heard": (self.SPOKEN, [*self.HEARD[:6], ("Four.", 17, 18), *self.HEARD[6:]]),
+            "no pause to look at": (self.SPOKEN, dense),
+            "a hesitation within a sentence": (self.SPOKEN, [*self.HEARD[:4], *unfinished, *self.HEARD[6:]]),
+            "a short sound": ([(1, 2.5), (6, 7.5), (11, 12.5), (17, 17.6), (24, 25.5)], self.HEARD),
+            "noise without speech": (self.SPOKEN[:3] + self.SPOKEN[4:], self.HEARD),
+            "the end of a word": ([(1, 2.5), (6, 7.5), (11, 14), (24, 25.5)], self.HEARD),
+        }
+        for name, (spoken, heard) in cases.items():
+            samples, find = self.part(spoken)
+            finder = Mock(side_effect=find)
+            with self.subTest(name), self.parakeet() as (ears, model):
+                model.finder.return_value = finder
+                with self.service(recognizer=ears) as (client, _):
+                    model.outcomes[:] = [heard]
+                    self.assertEqual(self.post(client, samples).json(), {"text": " ".join(word[0] for word in heard)})
+                    self.assertEqual(len(model.calls), 1)
+                    self.assertEqual(finder.called, name != "no pause to look at")
+
+    def test_parakeet_words_have_the_times_of_their_letters(self):
+        import numpy as np
+
+        # The full stop comes a second late.
+        tokens = [("\u2581Lu", 1, 2), ("cy", 3, 3), (".", 15, 16), ("\u2581reads", 20, 22)]
+        with self.parakeet() as (_, model):
+            model.tokens = lambda audio: tokens
+            expected = "Lucy. reads", [["Lucy.", 1280, 3840], ["reads", 25600, 28160]]
+            self.assertEqual(voice.read_parakeet(model, np.zeros(16000, np.float32)), expected)
+            # Text that these words do not spell stays as it is.
+            find = Mock(return_value=[(6400, 24000)])
+            self.assertEqual(voice.add_skipped_speech(np.ones(32000), "Lucy  reads", expected[1], find, None),
+                             "Lucy  reads")
+            find.assert_not_called()
+
+    def test_speech_finder_loads_its_own_packaged_detector_at_the_first_use(self):
+        import numpy as np
+
+        model = object()
+        timestamps = Mock(return_value=[{"start": 512, "end": 1024}])
+        threads = [2]
+
+        def load(*args, **options):
+            # Silero does this when it is imported.
+            threads[0] = 1
+            return model, (timestamps, None)
+
+        torch = types.SimpleNamespace(from_numpy=lambda samples: samples, Tensor=type("Tensor", (), {}),
+                                      hub=Mock(load=Mock(side_effect=load)), get_num_threads=lambda: threads[0],
+                                      set_num_threads=lambda count: threads.__setitem__(0, count))
+        with patch.dict(sys.modules, {"torch": torch}):
+            find = voice.speech_finder()
+            torch.hub.load.assert_not_called()
+            for _ in range(2):
+                self.assertEqual(find(np.zeros(1600, np.float32)), [(512, 1024)])
+                self.assertEqual(threads, [2])
+            torch.hub.load.assert_called_once_with(str(voice.RUNNER / "silero"), "silero_vad", source="local")
+            self.assertIs(timestamps.call_args.args[1], model)
+
+    def test_parakeet_rereads_are_bounded_and_ignore_empty_ones(self):
+        import numpy as np
+
+        # Two sentences less than a second apart are one stretch. Of the ten that remain, eight are read.
+        spoken = [(0.5, 1.5), (1.8, 2.8), *((start, start + 1) for start in np.arange(5, 30, 2.5))]
+        samples, find = self.part(spoken)
+        with self.parakeet() as (ears, model):
+            model.finder.return_value = find
+            with self.service(recognizer=ears) as (client, _):
+                model.outcomes[:] = ["", "a", ".", "", "b", "c", "d", "e", "f"]
+                self.assertEqual(self.post(client, samples).json(), {"text": "a b c d e f"})
+                self.assertEqual(len(model.calls), 9)
+                self.assertEqual(len(model.calls[1]), round(2.8 * 16000))
+                self.assertLess(sum(map(len, model.calls[1:])), len(samples))
+
+    def test_parakeet_failed_reread_is_atomic_and_departure_stops_rereads(self):
+        import soundfile
+
+        samples, find = self.part(self.SPOKEN)
+        with self.parakeet() as (ears, model):
+            model.finder.return_value = find
+            with self.service(recognizer=ears) as (client, _), patch.object(voice, "IDLE_PATIENCE", 0):
+                model.outcomes[:] = [self.HEARD, RuntimeError("private diagnostic")]
+                result = self.post(client, samples)
+                self.assertEqual((result.status_code, result.json()["error"]["code"]), (500, "inference_failed"))
+                self.assertNotIn("begins", result.text)
+                self.assertNotIn("private", result.text)
+                model.calls.clear()
+                entered, release = threading.Event(), threading.Event()
+
+                def blocked():
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test timed out")
+                    return "abandoned"
+
+                # All five sentences are to be read again. The client leaves during the first.
+                model.outcomes[:] = ["", blocked]
+                audio = io.BytesIO()
+                soundfile.write(audio, samples, 16000, format="WAV", subtype="PCM_16")
+                body = (b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                        b'Content-Type: audio/wav\r\n\r\n' + audio.getvalue() + b'\r\n--boundary--\r\n')
+                self.assert_abandoned(client, body, entered, release)
+                self.assertEqual(len(model.calls), 2)
 
     def test_parakeet_language_and_empty_results(self):
         import numpy as np

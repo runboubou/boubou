@@ -517,12 +517,19 @@ def serve_transcription(cache, relative):
 
             give_back_load_memory()
 
+            find_speech = voice.speech_finder()
+
             def recognize(samples, left):
-                texts = []
-                for part in voice.split_at_pauses(samples):
+                def read(part):
                     if left.is_set():
                         raise voice.Abandoned
-                    texts.append(model.transcribe(part).strip())
+                    return voice.read_parakeet(model, part)
+
+                texts = []
+                for part in voice.split_at_pauses(samples):
+                    text, words = read(part)
+                    texts.append(voice.add_skipped_speech(
+                        part, text, words, find_speech, lambda skipped: read(skipped)[0]))
                 return " ".join(filter(None, texts)), None
 
             with voice.exit_on_term():
