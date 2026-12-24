@@ -171,9 +171,39 @@ second Ctrl+C ends everything at once and may leave the directory behind. So
 may signing out, shutting down, or a window that Windows closes before the
 runner has stopped.
 
+### Prepare the runner in the desktop app
+
+A desktop build that knows where the runner is prepares it by itself on an
+ordinary launch, also when it starts with Windows. Set all four variables when
+building, or none:
+
+| Variable | Value |
+| --- | --- |
+| `BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL` | Address of `runner.tar.gz`, on a server that supports byte ranges |
+| `BOUBOU_WINDOWS_RUNNER_INDEX_URL` | Address of its `index.json` |
+| `BOUBOU_WINDOWS_RUNNER_INDEX_SIZE` | Size of `index.json` in bytes |
+| `BOUBOU_WINDOWS_RUNNER_INDEX_SHA256` | SHA-256 of `index.json`, in lower case |
+
+A wrong value fails the build. Both addresses must use HTTPS, except in a debug
+build. Without the variables, an ordinary launch prepares nothing and answers no
+game.
+
+The app checks the PC first and requests nothing if BouBou cannot run on it. It
+then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a
+download, tries one reply without a microphone or sound. Games that say hello
+meanwhile are told to wait and link afterwards. The app opens no window and shows
+no notification. Its menu says **Checking**, **Preparing** with the size of the
+download, **Testing** or **Ready**, and offers **Pause** and **Resume**. A pause
+lasts until **Resume**, also after a restart. If something fails, the menu says
+why and offers **Try again**, or **Repair** for damaged files. Each launch checks
+the files and replaces damaged ones.
+
+An ordinary launch offers typing and spoken replies, but
+[no voice](#answer-games-from-the-desktop-app).
+
 ### Answer games from the desktop app
 
-The desktop app can answer games with the same runner:
+The desktop app can answer games with a runner that you installed by hand:
 
 ```powershell
 .\target\x86_64-pc-windows-msvc\debug\boubou-desktop.exe --runner .\runner --index .\t1\index.json --index-sha256 $pin
@@ -185,8 +215,8 @@ wait while the runner loads, then links. Replies play on the default output.
 The app watches the same folders as `boubou run`, with the
 [shared folder](../../../docs/link.md#the-shared-folder), and `--game-folder <FOLDER>`
 adds one here too. It answers one app at a time. Another one is told that BouBou
-is in use, and links after the first has left. The ordinary tray launch without
-these runner arguments has no game host.
+is in use, and links after the first has left. These arguments win over a runner
+that the build can [prepare itself](#prepare-the-runner-in-the-desktop-app).
 
 Open the app's menu to see how far a game is. It says **Preparing** while the
 runner loads and the game links, then **Connected** until the game leaves, even
@@ -292,7 +322,7 @@ A running game links again by itself. Wrong options need a new launch, and so
 does a wrong path or digest. The menu usually shows those as runner files that
 it could not verify. `boubou run` with the same arguments shows the details.
 Quit stops the runner, which can take a few seconds after the icon goes. Start
-with Windows starts the app without a runner.
+with Windows starts the app without these arguments.
 
 ### Let an app in the shared folder use voice
 

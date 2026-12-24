@@ -41,7 +41,7 @@ With the request you can omit `fallback`. An older host ignores a greeting witho
 
 `welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum`, `too_long` or, only for an app that sent [`context_budget`](#choose-the-context-budget) or [`max_output_tokens`](#limit-the-length-of-replies), `unsupported_setting`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows developer desktop offers voice after it has seen the app's own program in front and negotiated v2 `talk_key`. It knows that program for the apps that [mailboxes.json](../src/link/mailboxes.json) names. For an app in the [shared folder](#the-shared-folder), the person [approves one program](../packaging/qwen/windows/README.md#let-an-app-in-the-shared-folder-use-voice) for its app ID, in BouBou's menu while the app is connected or when they start BouBou. They can withdraw that in the menu at any time. Nothing that an app writes in the shared folder can name or change its program. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the person withdraws the approval, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
 
-`boubou run` with a modular model answers from its start, also while it downloads and loads the model. `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
+`boubou run` with a modular model answers from its start, also while it downloads and loads the model. So does the Windows app while it prepares its runner. If the person paused that or it failed, the `fix` says so. `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
 
 ### Decision turns
 
@@ -123,7 +123,7 @@ There is no `rejected` for a message of a stale generation, a repeated message o
 
 ### When two apps are running
 
-BouBou talks to one app at a time. In `boubou run` and the Windows developer command, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because BouBou waits only two seconds for it. After that, a write in another mailbox can take the conversation. A pause does not release it, but an error other than `not_ready` does.
+BouBou talks to one app at a time. In `boubou run` and the Windows app, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because BouBou waits only two seconds for it. After that, a write in another mailbox can take the conversation. A pause does not release it, but an error other than `not_ready` does.
 
 A second app gets no answer meanwhile. It keeps repeating its `hello` and links after the first has sent no `status` for five seconds. The desktop apps answer it with `not_ready` and the fix "BouBou is in use." instead.
 
@@ -268,7 +268,7 @@ The name must be in `hello.tools` and the original offers. A function offered wi
 
 ### Report the talk key
 
-BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. An ordinary launch never confirms it or offers voice, and has no game host yet. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
+BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. An ordinary launch never confirms it or offers voice. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
 
 Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
 
