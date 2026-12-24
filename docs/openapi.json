@@ -2562,7 +2562,11 @@
       "get": {
         "operationId": "connectRealtime",
         "summary": "Start a Realtime conversation over WebSocket",
-        "description": "HTTP/1.1 GET with a WebSocket upgrade, over WS on loopback or WSS. The documented responses cover the handshake only; events follow docs/link.md. Robot approval: only when `boubou serve` runs at a terminal (not `--headless`) without `--require-key`, and both the peer and the listening address are private IPv4, a client may connect over WS or WSS with no `Authorization` or with `Authorization: Bearer DUMMY` (exact bytes) and wait up to 60 seconds for approval at the terminal. An `Origin`, `Sec-Fetch-*`, forwarding or `Proxy-*` header, a `key` query parameter, a key offer or a second credential rules it out. A headless service never asks: the same robot gets 403 `tls_required` over plaintext or 401 `invalid_api_key` over WSS. Browsers hide handshake statuses; check the key with `GET /models`.",
+        "description": "HTTP/1.1 GET with a WebSocket upgrade, over WS on loopback or WSS. The documented responses cover the handshake only; API.md and docs/link.md explain the events, and docs/realtime-examples.json has example conversations. Robot approval: only when `boubou serve` runs at a terminal (not `--headless`) without `--require-key`, and both the peer and the listening address are private IPv4, a client may connect over WS or WSS with no `Authorization` or with `Authorization: Bearer DUMMY` (exact bytes) and wait up to 60 seconds for approval at the terminal. An `Origin`, `Sec-Fetch-*`, forwarding or `Proxy-*` header, a `key` query parameter, a key offer or a second credential rules it out. A headless service never asks: the same robot gets 403 `tls_required` over plaintext or 401 `invalid_api_key` over WSS. Browsers hide handshake statuses; check the key with `GET /models`.",
+        "externalDocs": {
+          "description": "Example messages of Realtime conversations",
+          "url": "realtime-examples.json"
+        },
         "tags": [
           "Realtime"
         ],

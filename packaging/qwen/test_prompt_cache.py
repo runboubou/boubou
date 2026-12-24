@@ -3,6 +3,7 @@
     <runner>/bin/python3 -I -B test_prompt_cache.py path/to/voice.py
 """
 
+import gc
 import logging
 import runpy
 import sys
@@ -118,6 +119,7 @@ class Session(PublicSession):
         self.model.model, self.model.tokenizer = Counted(model), byte_tokenizer(bos)
         self.keep, self.on_word, self.difference = self.generate, None, 0
         self.generate = self.compare
+        gc.collect()  # An earlier session that goes only later would count as less than nothing.
         self.empty = mx.get_active_memory()
 
     def held(self):
@@ -225,6 +227,11 @@ class KeptCache(unittest.IsolatedAsyncioTestCase):
         with patch.object(KeptPrompt, "_go_back", attention_only):
             await session.turn("And now?")
         self.assertGreater(session.difference, 0.1)
+
+    async def test_a_reply_right_after_a_reply_keeps_the_history(self):
+        session = await self.talk()
+        for words in ((), (), ("And now?",)):
+            await self.next(session, *words)
 
     async def test_changed_instructions_are_read_once(self):
         session = await self.talk()
@@ -352,6 +359,7 @@ class KeptCache(unittest.IsolatedAsyncioTestCase):
             await session.update(**SETTINGS)
             await session.turn("Hello.")
             self.read_from(session, 0)
+            del session
 
     async def test_a_history_summary_frees_the_cache_first(self):
         session = await self.talk()

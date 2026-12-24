@@ -1129,10 +1129,11 @@ class Handler(BaseHTTPRequestHandler):
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
         # Like the pinned model's template, refuse a conversation without a user message or with a
-        # later system message.
+        # later system message. Also refuse one that ends with a reply, which llama-server would continue.
         items = body.get("input", body.get("messages"))
         if not isinstance(items, str) and (not any(item.get("role") == "user" for item in items)
-                                           or any(item.get("role") == "system" for item in items[1:])):
+                                           or any(item.get("role") == "system" for item in items[1:])
+                                           or items[-1].get("role") == "assistant"):
             return self.reply({"error": {"message": "PRIVATE"}}, 500)
         if self.path == "/v1/responses/input_tokens":
             if record.name == "count-error":
@@ -1210,6 +1211,23 @@ class Handler(BaseHTTPRequestHandler):
                         event["type"] = "response.incomplete"
                         event["response"].update(status="incomplete",
                                                  incomplete_details={"reason": "max_output_tokens"})
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+            elif record.name == "examples":
+                # What docs/realtime-examples.json lets the model write.
+                script = json.loads(record.with_suffix(".json").read_text())
+                if call := script.get("call"):
+                    item = {"type": "function_call", "id": "f", "call_id": "call_1", "status": "completed",
+                            "name": call["name"], "arguments": json.dumps(call["arguments"])}
+                else:
+                    item = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": script["text"], "annotations": []}]}
+                    delta = {"type": "response.output_text.delta", "delta": script["text"]}
+                    self.wfile.write(("data: " + json.dumps(delta) + "\n\n").encode())
+                if script.get("unfinished"):
+                    select.select([self.connection], [], [], 5)
+                    return
+                for event in ({"type": "response.output_item.done", "output_index": 0, "item": item},
+                              {"type": "response.completed", "response": {"status": "completed", "output": [item]}}):
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             elif record.name == "remembered":
                 # Name the words that this reply answers.
@@ -3698,6 +3716,39 @@ class Context(Fixture):
                 self.assertEqual(sent, history + added)
                 self.assertEqual(chat.to_responses_api_chat(), history)
 
+    def test_a_reply_right_after_a_reply_is_a_new_one(self):
+        from unittest.mock import Mock
+
+        follow = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        text = {"output_modalities": ["text"]}
+        replies = (
+            ({"tool_choice": "none"}, False), ({"tool_choice": "auto"}, False),
+            ({"conversation": "none", "instructions": "Name everyone.", "tools": [], "tool_choice": "none"}, False),
+            ({"tool_choice": "required"}, True), ({"tool_choice": {"type": "function", "name": "follow"}}, True))
+        for assisted, status in ((False, "completed"), (False, "incomplete"), (True, "completed")):
+            self.connect("action", load=Mock(return_value=Mock()), instructions="You are Mara.")
+            if assisted:
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled"})
+            self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [follow]})
+            said = {"type": "message", "role": "assistant", "status": status,
+                    "content": [{"type": "output_text", "text": "I am Mara, and"}]}
+            for item in (self.user("Who are you?"), said):
+                self.accept("conversation.item.create", "conversation.item.created", item=item)
+            history = self.state.runtime_config.chat.to_responses_api_chat()
+            for response, called in replies:
+                with self.subTest(assisted=assisted, status=status, response=response):
+                    self.accept("response.create", "response.created", response={**text, **response})
+                    done = self.events()[-1].response
+                    self.assertEqual((done.status, [item.type for item in done.output]),
+                                     ("completed", ["function_call" if called else "message"]))
+                    generated = self.posts("/v1/responses")[-1]
+                    self.assertEqual(generated["input"][1:], history + [self.user("")])
+                    self.assertEqual(self.posts("/v1/responses/input_tokens")[-1]["input"], generated["input"])
+                    if called:
+                        self.accept("conversation.item.delete", "conversation.item.deleted", item_id=done.output[0].id)
+
     def test_a_reply_to_speech_keeps_its_own_prompt(self):
         from unittest.mock import Mock
 
@@ -5033,6 +5084,11 @@ class Context(Fixture):
     def test_speech_keeps_its_pitch_length_and_treble(self):
         checked = subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"),
                                   cuda.voice.__file__], capture_output=True, text=True, timeout=120)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_the_published_example_messages_are_what_a_session_sends(self):
+        checked = subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("realtime_examples.py"),
+                                  cuda.__file__], capture_output=True, text=True, timeout=120)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_a_session_reports_the_audio_settings_in_use(self):
