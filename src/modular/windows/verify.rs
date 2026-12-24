@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::Read,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -52,7 +52,7 @@ impl std::fmt::Display for Unverified {
     }
 }
 
-/// The drive lacks this many bytes for the decision files. Prints as what to do about it. The
+/// The drive lacks this many bytes for the files. Prints as what to do about it. The
 /// desktop app can tell this cause by the type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NoSpace(pub(super) u64);
@@ -295,25 +295,36 @@ fn open_file(path: &Path, writable: bool) -> Result<File> {
 }
 
 fn matches_file(
-    mut file: File,
+    file: File,
     size: u64,
     sha256: &str,
     buffer: &mut [u8],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<bool> {
-    if file.metadata()?.len() != size {
-        return Ok(false);
-    }
+    Ok(file.metadata()?.len() == size
+        && copy_matching(file, &mut io::sink(), size, sha256, buffer, check)?)
+}
+
+/// Copies everything. False means that it was not the expected data.
+fn copy_matching(
+    mut from: impl Read,
+    to: &mut dyn Write,
+    size: u64,
+    sha256: &str,
+    buffer: &mut [u8],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
     let mut hash = Sha256::new();
     let mut remaining = size;
     loop {
         check()?;
-        let read = file.read(buffer)?;
+        let read = from.read(buffer)?;
         if read == 0 {
             break;
         }
         remaining = remaining.checked_sub(read as u64).context("File grew")?;
         hash.update(&buffer[..read]);
+        to.write_all(&buffer[..read])?;
     }
     Ok(remaining == 0 && hex(&hash.finalize()) == sha256)
 }
@@ -327,6 +338,7 @@ const STRAYS: [&str; 2] = ["desktop.ini", "Thumbs.db"];
 const THREADS: usize = 4;
 
 struct Listed<'a> {
+    name: &'a str,
     path: PathBuf,
     size: u64,
     sha256: &'a str,
@@ -364,13 +376,15 @@ fn list<'a>(
             {
                 continue;
             }
-            let Some((size, sha256)) =
-                tree.remove(relative.as_str()).context("Unexpected entry")?
-            else {
+            let (name, file) = tree
+                .remove_entry(relative.as_str())
+                .context("Unexpected entry")?;
+            let Some((size, sha256)) = file else {
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
             files.push(Listed {
+                name,
                 path: item.path(),
                 size,
                 sha256,
@@ -390,18 +404,25 @@ fn list<'a>(
 }
 
 fn hash(files: &[Listed], check: &(impl Fn() -> Result<()> + Sync)) -> Result<()> {
+    hash_each(files, check, &|_, sound| {
+        ensure!(sound?);
+        Ok(())
+    })
+}
+
+/// Tells `judge` about every file whether it holds the expected data.
+fn hash_each<'a>(
+    files: &[Listed<'a>],
+    check: &(impl Fn() -> Result<()> + Sync),
+    judge: &(dyn Fn(&Listed<'a>, Result<bool>) -> Result<()> + Sync),
+) -> Result<()> {
     let next = AtomicUsize::new(0);
     let work = || -> Result<()> {
         let mut buffer = vec![0; 1024 * 1024];
         while let Some(item) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let file = open(&item.path)?;
-            ensure!(matches_file(
-                file,
-                item.size,
-                item.sha256,
-                &mut buffer,
-                check
-            )?);
+            let sound = open(&item.path)
+                .and_then(|file| matches_file(file, item.size, item.sha256, &mut buffer, check));
+            judge(item, sound)?;
         }
         Ok(())
     };
@@ -419,6 +440,9 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
     decision_until(root, &super::decision::package(), || Ok(()))
 }
 
+mod download;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod install;
 mod prepare;
 
 /// A Link launch may name its own empty local folder before the download.
@@ -458,7 +482,7 @@ impl DecisionTarget {
                 verified?;
             } else {
                 let url = super::decision::url;
-                prepare::install(&root, package, &check, progress, url, prepare::STALL)?;
+                prepare::install(&root, package, &check, progress, url, download::STALL)?;
                 decision_until(&root, package, check)?;
             }
             active()?.store(true, Ordering::Release);
@@ -646,21 +670,10 @@ pub(super) fn speech_transcription_until(
     )
 }
 
-fn verify_until(
-    root: &Path,
-    index: &Path,
-    pin: &str,
-    check: impl Fn() -> Result<()> + Sync,
-    profile: IndexProfile,
-    launch: bool,
-) -> Result<usize> {
-    check()?;
-    ensure!(
-        pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Expected a SHA-256 index digest."
-    );
-    // Bound the untrusted read before parsing. The T1 index is about 11 MiB.
-    const MAX_INDEX: u64 = 32 * 1024 * 1024;
+/// Bounds the untrusted read before parsing. The T1 index is about 11 MiB.
+const MAX_INDEX: u64 = 32 * 1024 * 1024;
+
+fn read_index(index: &Path, pin: &str) -> Result<Index> {
     #[cfg(windows)]
     local(index).context(Unverified("Expected a local T1 index."))?;
     let mut bytes = Vec::new();
@@ -677,9 +690,24 @@ fn verify_until(
         hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(pin),
         Unverified("The T1 index does not match the trusted digest.")
     );
+    serde_json::from_slice(&bytes).context(Unverified("Cannot parse the T1 index."))
+}
+
+fn verify_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()> + Sync,
+    profile: IndexProfile,
+    launch: bool,
+) -> Result<usize> {
     check()?;
-    let index: Index =
-        serde_json::from_slice(&bytes).context(Unverified("Cannot parse the T1 index."))?;
+    ensure!(
+        pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected a SHA-256 index digest."
+    );
+    let index = read_index(index, pin)?;
+    check()?;
     let tree = match profile {
         IndexProfile::T1 => expected(&index).context(Unverified("Invalid T1 index."))?,
         IndexProfile::Speech => {

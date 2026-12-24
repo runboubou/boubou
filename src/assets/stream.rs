@@ -1,4 +1,4 @@
-//! Resume one pinned file. The caller owns the destination and verifies the digest.
+//! Resume one pinned file or a range of it. The caller owns the destination and verifies the digest.
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     StatusCode,
@@ -8,26 +8,30 @@ use reqwest::{
 use std::{
     fs::File,
     io::{Read, Write},
+    ops::Range,
 };
 
+/// Returns the response and where in the file its body starts. A server may ignore the range and
+/// answer 200 with the whole file.
 pub(crate) fn open(
     request: RequestBuilder,
     name: &str,
     size: u64,
-    offset: u64,
+    range: Range<u64>,
 ) -> Result<(Response, u64)> {
     let mut request = request.header(header::ACCEPT_ENCODING, "identity");
-    if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
+    let bytes = format!("{}-{}", range.start, range.end.saturating_sub(1));
+    if range != (0..size) {
+        request = request.header(header::RANGE, format!("bytes={bytes}"));
     }
     let response = request
         .send()
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("Cannot download {}", name))?;
-    let start = match response.status() {
-        StatusCode::OK => 0,
+    let (start, end) = match response.status() {
+        StatusCode::OK => (0, size),
         StatusCode::PARTIAL_CONTENT => {
-            let expected = format!("bytes {offset}-{}/{}", size - 1, size);
+            let expected = format!("bytes {bytes}/{size}");
             ensure!(
                 response
                     .headers()
@@ -37,13 +41,13 @@ pub(crate) fn open(
                 "{} returned an inconsistent Content-Range; partial download preserved",
                 name
             );
-            offset
+            (range.start, range.end)
         }
         status => bail!("Download of {} failed: HTTP {status}", name),
     };
     if let Some(length) = response.content_length() {
         ensure!(
-            length == size - start,
+            length == end - start,
             "{} returned an unexpected download size; partial download preserved",
             name
         );
