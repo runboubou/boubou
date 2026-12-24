@@ -8,6 +8,7 @@ import subprocess  # Before the stubs: finding msvcrt makes it expect Windows.
 import sys
 import tempfile
 import unittest
+from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, patch
 
 # The check loads these at import, and only Windows has them.
@@ -82,6 +83,22 @@ class PlayingTests(unittest.TestCase):
             self.game.play()
         self.assertEqual([(message["t"], message["gen"]) for message in self.sent()[1:]],
                          [("status", 0), ("turn", 1), ("status", 1)])
+
+
+class SiteTests(unittest.TestCase):
+    def test_it_sends_ranges_and_keeps_every_request(self):
+        with tempfile.TemporaryDirectory() as pair:
+            Path(pair, "runner.tar.gz").write_bytes(b"archive")
+            Path(pair, "index.json").write_bytes(b"{}")
+            with desktop.Site(Path(pair)) as site:
+                archive, index, size, pin = site.release("0a").splitlines()
+                self.assertEqual((size, pin, site.asked), ("2", "0a", []))
+                with urlopen(index) as answer:
+                    self.assertEqual((answer.status, answer.read()), (200, b"{}"))
+                with urlopen(Request(archive, headers={"Range": "bytes=2-4"})) as answer:
+                    self.assertEqual((answer.status, answer.headers["Content-Range"], answer.read()),
+                                     (206, "bytes 2-4/7", b"chi"))
+                self.assertEqual(site.asked, [("/index.json", None), ("/runner.tar.gz", "bytes=2-4")])
 
 
 class WriterLockTests(unittest.TestCase):

@@ -6,6 +6,8 @@ mod clock;
 mod desktop_assistance;
 #[cfg(any(windows, test))]
 mod desktop_lifecycle;
+#[cfg(any(windows, test))]
+mod desktop_setup;
 mod desktop_speech;
 #[cfg(any(windows, test))]
 pub(in crate::windows) mod desktop_state;
@@ -27,6 +29,9 @@ use anyhow::{Result, bail, ensure};
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
 pub(crate) use desktop_assistance::{Actions, ActionsOff, Status};
+#[cfg(windows)]
+#[allow(unused_imports)] // Used only by the desktop app.
+pub(crate) use desktop_setup::{Controls, Setup};
 #[cfg(windows)]
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
@@ -399,12 +404,69 @@ pub(crate) fn run(
 #[cfg(windows)]
 pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
 
+/// The runner that `serve` answers games with.
+#[cfg(windows)]
+#[allow(dead_code)] // Made only by the desktop app.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Source {
+    /// Installed by hand: its folder, its index and the digest of that.
+    Installed(std::path::PathBuf, std::path::PathBuf, String),
+    /// Prepared in this folder, which only the desktop app uses.
+    Download(std::path::PathBuf, super::verify::install::Release<'static>),
+}
+
+#[cfg(windows)]
+impl Source {
+    /// Where the runner and its index are, and the digest of that, once the runner is complete.
+    /// `None` once `stop` is set. Meanwhile the games in `group` are told to wait.
+    fn prepare(
+        &self,
+        controls: &Controls,
+        stop: &AtomicBool,
+        group: &mut crate::shared::link::desktop::DesktopGroup,
+    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf, String)>> {
+        use super::{adapter, exit, runner::Owner, verify::install};
+
+        let (home, release) = match self {
+            Self::Installed(root, index, pin) => {
+                return Ok(Some((root.clone(), index.clone(), pin.clone())));
+            }
+            Self::Download(home, release) => (home.clone(), *release),
+        };
+        let pin = release.index_sha256;
+        let work = move |work: &desktop_setup::Work| {
+            work.prepare(
+                &home,
+                pin,
+                |check| adapter::select(true, &check).map(|_| ()),
+                |check, progress| install::install(&home, &release, check, progress),
+                |folder| {
+                    let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));
+                    let mut owner = Owner::default();
+                    owner.start(&root, &index, pin, false, true, work.cancelled.clone())?;
+                    owner.connect(Duration::from_secs(300))?;
+                    let replied = desktop_setup::reply(&mut owner);
+                    exit::settle(replied, owner.stop())
+                },
+            )
+        };
+        let folder = desktop_setup::run(controls, stop, work, |fix| {
+            group.wait(fix, |game| game::wait(game, &mut io::sink()))
+        })?;
+        Ok(folder.map(|folder| {
+            let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));
+            (root, index, pin.to_owned())
+        }))
+    }
+}
+
 /// Answers games for this user from the desktop app, with no console. The runner starts for a
 /// live game, and a game that says hello while it loads is told to wait. The player types in the
 /// game or, if it was offered voice, holds Right Ctrl in it. The first press opens the microphone,
 /// which closes with the runner session (#181 §3.6). Replies play on the output device when there
 /// is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
 /// Otherwise the error says why games get no answer, as when another BouBou already answers them.
+/// `source` is prepared first, and `controls` are for that.
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
 /// with the runner has come. `actions` gives a game that asks for it action assistance. Only
 /// `approvals` gives an app in the shared folder voice, and it can change any time.
@@ -415,9 +477,8 @@ pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
 #[allow(dead_code)] // Called only by the desktop app.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    pin: &str,
+    source: &Source,
+    controls: &Controls,
     game_folders: Vec<std::path::PathBuf>,
     held_speech: bool,
     approvals: &std::sync::Arc<Approvals>,
@@ -441,11 +502,17 @@ pub(crate) fn serve(
     use crate::shared::link;
     use desktop_lifecycle::{Action, Lifecycle};
 
+    let mut group = Box::new(link::desktop::DesktopGroup::new(
+        link::Mailboxes::new(game_folders),
+        key::front::win::running(approvals.clone()),
+    ));
+    // No game holds BouBou before its runner is ready, so Setup may replace it.
+    RESERVED.store(false, Ordering::Release);
+    let Some((root, index, pin)) = source.prepare(controls, &stop, &mut group)? else {
+        return Ok(());
+    };
     let mut game = game::Games::Desktop {
-        group: Box::new(link::desktop::DesktopGroup::new(
-            link::Mailboxes::new(game_folders),
-            key::front::win::running(approvals.clone()),
-        )),
+        group,
         lease: None,
         stop: stop.clone(),
         actions,
@@ -500,7 +567,7 @@ pub(crate) fn serve(
                 // An unsupported PC reads no runner file (#181 §3.2). `start` checks again,
                 // because the card can change while the files are verified.
                 adapter::select(true, &|| check_startup(&cancel))?;
-                owner.start(root, index, pin, true, true, cancel.clone())?;
+                owner.start(&root, &index, &pin, true, true, cancel.clone())?;
                 owner.connect(Duration::from_secs(300))
             },
         );
