@@ -477,6 +477,72 @@ fn repair_fetches_only_what_is_damaged_or_missing() {
 }
 
 #[test]
+fn other_files_in_the_folder_do_not_stop_a_repair() {
+    let f = Fixture::new();
+    f.complete(&files());
+    for name in ["desktop.ini", "notes.txt"] {
+        fs::write(f.installed().join(name), name).unwrap();
+    }
+    fs::remove_file(f.installed().join(RUNNER).join("py/python.exe")).unwrap();
+    f.complete(&files());
+    assert_eq!(f.log(), [f.asked("py/python.exe")]);
+    for name in ["desktop.ini", "notes.txt"] {
+        assert_eq!(fs::read_to_string(f.installed().join(name)).unwrap(), name);
+    }
+}
+
+#[test]
+fn a_damaged_file_is_gone_before_its_replacement_needs_space() {
+    let f = Fixture::new();
+    f.complete(&files());
+    let runner = f.installed().join(RUNNER);
+    fs::write(runner.join("model/qwen.gguf"), b"damaged").unwrap();
+    f.install_with(&f.pin(), &|| Ok(()), &|_, _| assert!(!runner.exists()))
+        .unwrap();
+    f.complete(&files());
+}
+
+#[test]
+fn an_update_reuses_an_unfinished_download() {
+    let f = Fixture::new();
+    f.complete(&files());
+    let ended = f.staging();
+    fs::rename(f.installed(), &ended).unwrap();
+    fs::remove_file(ended.join(RUNNER).join("tts/alba.safetensors")).unwrap();
+    fs::write(ended.join("runner.tar.gz.0"), b"piece").unwrap();
+    let mut new = files();
+    new.insert("vad/smart-turn.onnx", b"another detector".to_vec());
+    f.site().publish(&new, regular);
+    f.complete(&new);
+    let (start, _) = f.site().entry("tts/alba.safetensors");
+    let last = f.site().archive.len() - 1;
+    assert_eq!(
+        f.log(),
+        [
+            "/index".to_owned(),
+            format!("/archive bytes={start}-{last}")
+        ]
+    );
+    assert!(!ended.exists());
+}
+
+#[test]
+fn a_second_setup_is_refused_while_one_runs() {
+    let f = Fixture::new();
+    f.install_with(&f.pin(), &|| Ok(()), &|_, _| {
+        let release = Release {
+            archive_url: "",
+            index_url: "",
+            index_size: 0,
+            index_sha256: &"0".repeat(64),
+        };
+        let error = install(&f.home, &release, &|| Ok(()), &|_, _| ()).unwrap_err();
+        assert_eq!(error.to_string(), "Another setup is still stopping.");
+    })
+    .unwrap();
+}
+
+#[test]
 fn an_update_reuses_the_older_runner_and_keeps_it_until_the_next_call() {
     let f = Fixture::new();
     f.complete(&files());

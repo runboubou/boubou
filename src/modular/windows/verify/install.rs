@@ -1,11 +1,12 @@
 //! Download, repair and switch in the complete T1 runner that a pinned index describes.
 //!
 //! The app's folder holds one folder for each release, named after its index. While that folder is
-//! prepared, its name ends in `.partial`, so a crash never leaves half a runner under the final
-//! name, and the next call continues.
+//! prepared, its name ends in `.partial`, and the next call continues after a crash. The complete
+//! runner gets its final name in one step. While a damaged one is repaired, that name can still
+//! hold remains of it, so only [`install`] tells whether a release is complete.
 use super::{
     Entry, Listed, MAX_INDEX, NoSpace, Tree, copy_matching, digest,
-    download::{Item, STALL, Transfer, explain, pause, retries, work_file},
+    download::{Item, STALL, Transfer, explain, lock, pause, retries, work_file},
     expected, hash_each, hex, matches_file, open, ordinary, read_index, runner_until,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,7 +29,7 @@ pub(crate) const INDEX: &str = "index.json";
 /// archive lies on the drive at a time.
 const BATCH: u64 = 64 << 20;
 
-const FOREIGN: &str = "The runner's folder holds something that BouBou did not put there.";
+const FOREIGN: &str = "The runner's folder is not one that BouBou made.";
 
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
@@ -43,8 +44,8 @@ pub(crate) struct Release<'a> {
 
 /// Returns the folder of the complete release in `home`, which only this app may use. Transfers
 /// nothing if the release is complete already. Otherwise fetches only the files that no runner in
-/// `home` has, and reports the received and the total bytes to `progress`. An error from `check`
-/// ends the job, and a later call continues it.
+/// `home` has, complete or not, and reports the received and the total bytes to `progress`. An
+/// error from `check` ends the job, and a later call continues it.
 ///
 /// An older release stays until a call finds this one complete. No runner in `home` may be in use
 /// during a call.
@@ -60,9 +61,7 @@ pub(crate) fn install(
     fs::create_dir_all(home)?;
     #[cfg(windows)]
     super::local(home).context("Expected a local folder for the runner.")?;
-    let lock = work_file(&home.join("lock"))?;
-    lock.try_lock()
-        .context("Another setup is still stopping.")?;
+    let _lock = lock(&home.join("lock"), "Another setup is still stopping.")?;
 
     // Python and its packages need short paths.
     let id = &pin[..16];
@@ -72,15 +71,28 @@ pub(crate) fn install(
         |folder: &Path| runner_until(&folder.join(RUNNER), &folder.join(INDEX), pin, check);
     let complete = verify(&installed).is_ok();
     check()?;
-    let older = tidy(home, id, complete)?;
+    let (mut useless, older) = tidy(home, id, complete)?;
     if complete {
         return Ok(installed);
     }
+    // It may not exist.
+    ensure!(is_folder(&installed).unwrap_or(true), FOREIGN);
     ensure_folder(&staging)?;
-    assemble(home, &installed, &staging, &older, release, check, progress)?;
+    useless.push(installed.clone());
+    assemble(
+        &installed, &staging, &useless, &older, release, check, progress,
+    )?;
     verify(&staging)?;
     // From here on, a call finds everything in `staging` and transfers nothing.
     discard(&installed)?;
+    if let Ok(rest) = fs::read_dir(&installed) {
+        // Explorer's `desktop.ini`, for example. It stays beside the runner.
+        for item in rest {
+            let item = item?;
+            fs::rename(item.path(), staging.join(item.file_name()))?;
+        }
+        fs::remove_dir(&installed)?;
+    }
     // Windows refuses this while a virus scanner still reads one of the new files.
     let mut waits = retries();
     while let Err(error) = fs::rename(&staging, &installed) {
@@ -93,11 +105,12 @@ pub(crate) fn install(
     Ok(installed)
 }
 
-/// Gathers the runner's files in `staging`.
+/// Gathers the runner's files in `staging`. Empties the `useless` releases, and leaves the `older`
+/// ones as they are.
 fn assemble(
-    home: &Path,
     installed: &Path,
     staging: &Path,
+    useless: &[PathBuf],
     older: &[PathBuf],
     release: &Release,
     check: Check,
@@ -113,14 +126,16 @@ fn assemble(
     for file in sound(&root, &missing, check, &remove)? {
         missing.remove(file.name);
     }
-    // The damaged runner is of no use any more, so its sound files move.
-    for file in reusable(installed, &missing, check)? {
-        let target = root.join(file.name);
-        fs::create_dir_all(target.parent().context("Missing folder")?)?;
-        fs::rename(file.path, target)?;
-        missing.remove(file.name);
+    for folder in useless {
+        for file in reusable(folder, &missing, check)? {
+            let target = root.join(file.name);
+            fs::create_dir_all(target.parent().context("Missing folder")?)?;
+            fs::rename(file.path, target)?;
+            missing.remove(file.name);
+        }
+        // This frees space for the download. A file in use can stay for now.
+        let _ = discard(folder);
     }
-    // An older runner stays as it is.
     let mut copies = Vec::new();
     for folder in older {
         for file in reusable(folder, &missing, check)? {
@@ -152,7 +167,7 @@ fn assemble(
             .min(packed(batch)),
         _ => 0,
     };
-    let lacking = needed.saturating_sub(received + fs2::available_space(home)?);
+    let lacking = needed.saturating_sub(received + fs2::available_space(staging)?);
     ensure!(lacking == 0, NoSpace(lacking));
 
     let mut buffer = vec![0; 1024 * 1024];
@@ -160,7 +175,7 @@ fn assemble(
         let from = open(&file.path)?;
         let target = root.join(file.name);
         store(from, &target, file.size, file.sha256, &mut buffer, check)
-            .map_err(|error| explain(error, home, needed))?;
+            .map_err(|error| explain(error, staging, needed))?;
         needed -= file.size;
     }
     if total > 0 {
@@ -186,7 +201,7 @@ fn assemble(
             "The downloaded runner files failed verification."
         );
         unpack(batch, &mut part, &root, &mut buffer, check)
-            .map_err(|error| explain(error, home, needed - packed(batch)))?;
+            .map_err(|error| explain(error, staging, needed - packed(batch)))?;
         drop(part);
         clear_working(staging, None)?;
         received += packed(batch);
@@ -402,10 +417,10 @@ fn is_folder(path: &Path) -> io::Result<bool> {
     Ok(ordinary(&info) && info.is_dir())
 }
 
-/// Removes what an ended job of another release left, and the other releases too once this one is
-/// `complete`. Returns the other releases that stay. Leaves alone what this module did not make.
-fn tidy(home: &Path, id: &str, complete: bool) -> Result<Vec<PathBuf>> {
-    let mut older = Vec::new();
+/// Returns what ended jobs of other releases left, and the complete other releases. Removes them
+/// all instead once this one is `complete`. Leaves alone what this module did not make.
+fn tidy(home: &Path, id: &str, complete: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut ended, mut older) = (Vec::new(), Vec::new());
     for item in fs::read_dir(home)? {
         let path = item?.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -418,14 +433,16 @@ fn tidy(home: &Path, id: &str, complete: bool) -> Result<Vec<PathBuf>> {
         if (release == id && !(partial && complete)) || !named_after_index(&path, release) {
             continue;
         }
-        if partial || complete {
+        if complete {
             // A file in use can stay until the next call.
             let _ = discard(&path);
+        } else if partial {
+            ended.push(path);
         } else {
             older.push(path);
         }
     }
-    Ok(older)
+    Ok((ended, older))
 }
 
 fn named_after_index(folder: &Path, release: &str) -> bool {
@@ -440,7 +457,7 @@ fn named_after_index(folder: &Path, release: &str) -> bool {
     release.len() == 16 && digest().is_ok_and(|digest| digest.starts_with(release))
 }
 
-/// Removes a release's folder, but not if it holds anything that this module did not put there.
+/// Removes a release's folder. If it holds anything that this module did not put there, that stays.
 fn discard(folder: &Path) -> Result<()> {
     if folder.symlink_metadata().is_err() {
         return Ok(());
@@ -450,7 +467,8 @@ fn discard(folder: &Path) -> Result<()> {
     clear_working(folder, None)?;
     // This marks the folder as ours, so it goes last.
     remove(&folder.join(INDEX))?;
-    fs::remove_dir(folder).context(FOREIGN)
+    let _ = fs::remove_dir(folder);
+    Ok(())
 }
 
 /// Removes the pieces of downloads, except for the one that starts with `keep`.

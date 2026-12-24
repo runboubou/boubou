@@ -1,11 +1,11 @@
 //! Repair the selected, pinned decision package outside the base T1 tree.
 use super::{
     NoSpace,
-    download::{Item, Transfer, work_file},
+    download::{Item, Transfer, lock, work_file},
     matches_file, open,
 };
 use crate::windows::decision::Package;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Seek},
@@ -60,9 +60,7 @@ pub(super) fn install(
     }
     #[cfg(windows)]
     super::local(&staging)?;
-    let lock = work_file(&staging.join("lock"))?;
-    lock.try_lock()
-        .context("Another transfer is still stopping.")?;
+    let _lock = lock(&staging.join("lock"), "Another transfer is still stopping.")?;
 
     // What an earlier job left behind counts as received.
     let mut received = 0;

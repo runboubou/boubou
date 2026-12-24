@@ -1,6 +1,6 @@
 //! Fetch a pinned file, or a range of it, into a working file that a later job can resume.
 use super::{NoSpace, open_file};
-use anyhow::{Error, Result, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use reqwest::{
     StatusCode,
     blocking::{Client, Response},
@@ -40,6 +40,23 @@ pub(super) fn work_file(path: &Path) -> Result<File> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => open_file(path, true),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Locks the file `path` until the returned handle closes. `busy` says that another job has it.
+pub(super) fn lock(path: &Path, busy: &'static str) -> Result<File> {
+    let file = work_file(path).map_err(|error| {
+        // Windows already refuses to open it: ERROR_SHARING_VIOLATION.
+        let code = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error);
+        if cfg!(windows) && code == Some(32) {
+            error.context(busy)
+        } else {
+            error
+        }
+    })?;
+    file.try_lock().context(busy)?;
+    Ok(file)
 }
 
 fn strong(tag: &HeaderValue) -> bool {
