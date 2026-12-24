@@ -45,6 +45,8 @@ TTS = {
 MODEL_URL = "boubou://model/v1"
 # On cards older than RTX 30, the driver compiles GPU code during the first start.
 START_TIMEOUT = 300
+# The runner's exit status when its model ends by itself. Boubou knows it.
+MODEL_STOPPED = 71
 # The model server's context with its one slot. Realtime events that would overflow it are refused.
 CONTEXT_TOKENS = 32768
 
@@ -69,6 +71,21 @@ def stop_model(server):
         server.wait(timeout=5)
     except subprocess.TimeoutExpired:
         raise ModelError("The packaged language model did not stop.") from None
+
+
+def watch_model(server, stopping, work=None):
+    """End the runner, after removing its temporary folder `work`, if the model ends before `stopping`."""
+    while not stopping.wait(0.1):
+        if server.poll() is None:
+            continue
+        # Boubou stops the whole process group at once. The model can be gone before this runner knows.
+        if stopping.wait(0.5):
+            return
+        with suppress(OSError):
+            os.write(2, b"The packaged language model stopped.\n")
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        os._exit(MODEL_STOPPED)
 
 
 def model_peer(sock, server):
@@ -218,7 +235,7 @@ def private_request():
 
 
 @contextmanager
-def local_model(model):
+def local_model(model, work=None):
     """Bind the LLM client before the handler captures it for summaries and warm-up."""
     from unittest.mock import patch
 
@@ -350,8 +367,17 @@ def local_model(model):
         def warm_up(model, send):
             send(model.client.with_options(max_retries=llm.WARMUP_MAX_RETRIES))
 
+        run_handler = handler.run
+
+        def run(model):
+            # The pipeline runs its handlers once all of them are ready. It sets stop_event before it lets the
+            # model go, so a failed start or a normal end is not taken for a lost model.
+            if server is not None:
+                threading.Thread(target=watch_model, args=(server, model.stop_event, work), daemon=True).start()
+            run_handler(model)
+
         with patch.object(llm, "OpenAI", client), \
-                patch.multiple(handler, _streaming_client=lambda model: model.client,
+                patch.multiple(handler, run=run, _streaming_client=lambda model: model.client,
                                _iter_stream_chunks_interruptibly=stream_chunks, _send_warmup=warm_up):
             yield
 
@@ -412,7 +438,7 @@ def arguments(model_id, cache, manifest, work):
         "--responses_api_base_url", MODEL_URL, "--responses_api_api_key", "",
         "--stream_batch_sentences", "1",
         *TTS[family](tts),
-    ], local_models(model, cache)
+    ], local_models(model, cache, work)
 
 
 run = partial(voice.run, prepare=arguments)
@@ -493,8 +519,8 @@ def parakeet_in_cache(root):
 
 
 @contextmanager
-def local_models(model, root):
-    with parakeet_in_cache(root), local_model(model):
+def local_models(model, root, work):
+    with parakeet_in_cache(root), local_model(model, work):
         yield
 
 

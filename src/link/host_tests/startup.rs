@@ -11,6 +11,7 @@ use crate::{
 };
 use std::{
     net::TcpListener,
+    sync::mpsc::{SyncSender, sync_channel},
     thread::{self, Scope, ScopedJoinHandle},
 };
 use tungstenite::Message as Frame;
@@ -18,6 +19,8 @@ use tungstenite::Message as Frame;
 const EPOCH: &str = "k3h9x0qa";
 
 /// Loads until the file `loaded` appears, then passes each connection on to the test's own port.
+/// The file `end` holds its exit status, or nothing to go on, and an event of up to 125 bytes to
+/// send before that.
 const RUNNER: &str = r#"
 import os, pathlib, socket, sys, threading, time
 folder = pathlib.Path(__file__).parent
@@ -31,6 +34,16 @@ def pump(source, target):
         target.shutdown(socket.SHUT_WR)
     except OSError:
         pass
+def end():
+    while not (folder / "end").exists():
+        time.sleep(0.01)
+    status, event = (folder / "end").read_bytes().split(b"\n")
+    if event:
+        client.sendall(b"\x81" + bytes([len(event)]) + event)
+        time.sleep(0.6)
+    if status:
+        os._exit(int(status))
+threading.Thread(target=end, daemon=True).start()
 listener = socket.socket(fileno=int(os.environ["BOUBOU_RUNNER_SOCKET"]))
 listener.listen()
 while True:
@@ -156,7 +169,7 @@ fn run(
 /// devices open, once the test says so. A test that fails ends it too.
 struct Run<'a> {
     prepare: Sender<Result<()>>,
-    open: Sender<()>,
+    open: SyncSender<()>,
     stopped: &'a AtomicBool,
     thread: Option<ScopedJoinHandle<'a, Result<()>>>,
 }
@@ -168,7 +181,8 @@ impl<'a> Run<'a> {
         package: &'a Package,
         stopped: &'a AtomicBool,
     ) -> Self {
-        let ((prepare, prepared), (open, opened)) = (channel(), channel());
+        // The devices open only once the runner is ready, and `open` waits for that.
+        let ((prepare, prepared), (open, opened)) = (channel(), sync_channel(0));
         let thread = scope.spawn(move || run(home, package, stopped, prepared, opened));
         Self {
             prepare,
@@ -353,6 +367,36 @@ fn a_start_that_fails_or_is_cancelled_stops_answering() {
             app(&reader, 2, [status(EPOCH, reading.s + 1, 1)]);
             thread::sleep(2 * HEARTBEAT);
             assert_eq!(reader.host(), last);
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_runner_that_lost_its_model_says_so_also_after_the_reply_that_failed_for_it() {
+    const LOST: &str = "The local model stopped. Start Boubou again.";
+    const FAILED: &str = "The modular runtime could not answer (status: failed)";
+    let reply = r#"{"type":"response.done","response":{"id":"r","status":"failed"}}"#;
+    for (status, event, expected) in [
+        ("71", "", LOST),
+        ("71", reply, LOST),
+        ("1", reply, FAILED),
+        ("", reply, FAILED),
+    ] {
+        let (home, package) = (Home::new(), Package::new());
+        package.serve();
+        package.loaded();
+        let stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let run = Run::start(scope, &home, &package, &stopped);
+            run.prepare.send(Ok(())).unwrap();
+            run.open.send(()).unwrap();
+            let folder = &package.folder.0;
+            fs::write(folder.join("end-partial"), format!("{status}\n{event}")).unwrap();
+            fs::rename(folder.join("end-partial"), folder.join("end")).unwrap();
+            let since = Instant::now();
+            assert_eq!(format!("{:#}", run.end()), expected);
+            assert!(since.elapsed() < Duration::from_secs(4));
         });
     }
 }
