@@ -841,6 +841,13 @@ def _prompt(model, chat, choice):
     """The input of chat's next request. The model's template refuses it without a user message, as when
     the assistant speaks first. Add a blank one to this prompt only. Never alter live history."""
     items = model._serialize(chat)
+    for i, item in enumerate(items):
+        if i and item.get("role") == "system":
+            # speech-to-speech 358dbfe keeps this message in its place, which the template also refuses.
+            # Send the text that 358dbfe itself gives an MLX model.
+            text = " ".join(part["text"] for part in item["content"])
+            items[i] = {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": f"[System message]\n{text}\n[/System message]"}]}
     if choice == "none":
         items = _app_data(items)
     if not any(item.get("role") == "user" for item in items):

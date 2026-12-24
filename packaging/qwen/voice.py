@@ -1588,7 +1588,8 @@ def order_replies(unit, link_line=None):
         provider._sleep_for_retry = current_request(provider._sleep_for_retry)
         if model.stream and hasattr(model, "_streaming_client"):
             provider = model._streaming_client()
-            provider._prepare_request = follow_request(provider._prepare_request)
+            if provider is not model.client:
+                provider._prepare_request = follow_request(provider._prepare_request)
         logging.getLogger("speech_to_speech.LLM.base_openai_compatible_language_model").addFilter(report_failure)
         if link_line is not None and local:
             # The Link host gives every reply a deadline and cancels it then. History summaries keep the

@@ -372,6 +372,32 @@ class ResponsesTest(unittest.TestCase):
                             self.assertEqual(body["max_output_tokens"],
                                              8192 - counted if requested == "inf" else needed)
 
+    def test_a_system_message_after_some_turns_is_sent_as_a_marked_user_message(self):
+        from boubou_actions import preview
+        from speech_to_speech.LLM.chat import make_user_message
+
+        def item(role, text):
+            return {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+
+        for link in (True, False):
+            with self.subTest(link=link), self.speech(link=link) as (model, _, reply):
+                serialize, chat = model._serialize, reply.config.chat
+                self.http.mode = deltas("OK"), terminal()
+                chat.add_item(make_user_message("Can I cross?"))
+                # speech-to-speech 1.1.0 moves the message to the prompt. Leave it where 358dbfe does.
+                with patch.object(model, "_serialize",
+                                  lambda chat: [*serialize(chat), item("system", "The bridge is shut.")]):
+                    counted, _ = preview(model, chat.copy(), reply.config, None, False, selected=([], "none"))
+                    self.assertIsNone(reply(tools=[])[-1].error)
+                expected = [item("user", "Can I cross?"),
+                            item("user", "[System message]\nThe bridge is shut.\n[/System message]")]
+                self.assertEqual(counted["input"], expected)
+                # Only Link counts each request before it generates.
+                self.assertEqual([path for path, _, _ in self.http.requests],
+                                 ["/v1/responses/input_tokens"] * link + ["/v1/responses"])
+                for _, _, body in self.http.requests:
+                    self.assertEqual(body["input"][1:], expected)
+
     def test_a_function_uses_exactly_the_requested_limit(self):
         from speech_to_speech.LLM.chat import make_user_message
 

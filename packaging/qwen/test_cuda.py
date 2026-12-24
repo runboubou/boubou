@@ -895,9 +895,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
-        # Like the pinned model's template, refuse a conversation without a user message.
+        # Like the pinned model's template, refuse a conversation without a user message or with a
+        # later system message.
         items = body.get("input", body.get("messages"))
-        if not isinstance(items, str) and not any(item.get("role") == "user" for item in items):
+        if not isinstance(items, str) and (not any(item.get("role") == "user" for item in items)
+                                           or any(item.get("role") == "system" for item in items[1:])):
             return self.reply({"error": {"message": "PRIVATE"}}, 500)
         if self.path == "/v1/responses/input_tokens":
             if record.name == "count-error":
@@ -1310,12 +1312,12 @@ class Context(Fixture):
         self.unit = SimpleNamespace(index=0, service=self.service, text_prompt_queue=prompts, cancel_scope=scope,
                                     handlers=[self.model, self.processor, self.speaker], input_queue=Queue(),
                                     output_queue=Queue(), text_output_queue=Queue(), response_playing=Event(),
-                                    should_listen=Event())
+                                    should_listen=Event(), output_signal=Mock())
         cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
         self.session = self.service.register()
         self.state = self.service._state(self.session)
         self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
-        self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock())
+        self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock(return_value=0))
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None,
                                             pending_output_item=None, pending_text_output_items=[])
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock(), link=link)
@@ -1746,6 +1748,31 @@ class Context(Fixture):
                 for i in range(61):
                     chat.add_item(make_user_message(str(i)))
                 self.assertEqual(len(chat.buffer), kept)
+
+    def test_a_client_that_also_streams_is_wrapped_once(self):
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock
+
+        wrapped = []
+
+        class Client(SimpleNamespace):
+            def __setattr__(self, name, value):
+                wrapped.append((self.name, name))
+                super().__setattr__(name, value)
+
+        first, second = (Client(name=name, _prepare_request=Mock(), _sleep_for_retry=Mock())
+                         for name in ("first", "second"))
+        for streaming, expected in (first, ["first"]), (second, ["first", "second"]):
+            with self.subTest(streaming=streaming.name):
+                wrapped.clear()
+                queues = [Queue() for _ in range(4)]
+                model, processor, voice = (Mock(queue_in=q, queue_out=out, stream=True, stop_event=Event())
+                                           for q, out in zip(queues, queues[1:]))
+                model.client, model._streaming_client = first, lambda: streaming
+                cuda.voice.order_replies(SimpleNamespace(handlers=[model, processor, voice], cancel_scope=Mock(),
+                                                         text_prompt_queue=queues[0]))
+                self.assertEqual([client for client, name in wrapped if name == "_prepare_request"], expected)
 
     def test_link_drops_the_oldest_whole_turns_when_a_request_does_not_fit(self):
         for spoken in (False, True):  # Reviewed speech puts the words before the state.
@@ -2476,7 +2503,7 @@ class Context(Fixture):
         self.connect()
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.automatic("Hello")
         request = self.prompts.get_nowait()
         entered, release = Event(), Event()
@@ -2519,7 +2546,7 @@ class Context(Fixture):
         self.connect(load=Mock(return_value=decider))
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "decision_model": "enabled"})
         tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
@@ -2735,6 +2762,32 @@ class Context(Fixture):
         count = self.posts("/v1/responses/input_tokens")[-1]
         self.reply()
         self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
+
+    def test_a_system_message_after_some_turns_reaches_the_model(self):
+        note = {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "The bridge is shut."}]}
+        for link in (False, True):
+            self.connect("remembered", link=link, instructions="Guide the user.")
+            serialize = self.model._serialize
+
+            def in_place(chat):
+                """speech-to-speech 1.1.0 moves the message to the prompt. Leave it where 358dbfe does."""
+                *before, last = serialize(chat)
+                return [*before, note, last]
+
+            def ask(text):
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(text))
+                self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+                self.prompted()  # The model gets the request that was counted.
+                return self.replies()[-1]["input"]
+
+            ask("Hello")
+            self.accept("conversation.item.create", "conversation.item.created", item=note)
+            with self.subTest(link=link, serializer="pinned"):
+                self.assertIn("The bridge is shut.", json.dumps(ask("Can I cross?")))
+            with self.subTest(link=link, serializer="358dbfe"), patch.object(self.model, "_serialize", in_place):
+                *_, marked, last = ask("Which way, then?")
+                self.assertEqual((marked, last), (
+                    self.user("[System message]\nThe bridge is shut.\n[/System message]"), self.user("Which way, then?")))
 
     def test_each_sentence_is_spoken_on_its_own_and_before_a_call(self):
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm
@@ -3637,7 +3690,7 @@ class Context(Fixture):
         self.connect("action", load=Mock(return_value=decider))
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "decision_model": "enabled"})
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow", "u1"))
@@ -3834,7 +3887,7 @@ class Context(Fixture):
         self.connect("action", load=Mock(return_value=decider))
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "decision_model": "enabled"})
         tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
