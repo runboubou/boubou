@@ -1129,10 +1129,11 @@ class Handler(BaseHTTPRequestHandler):
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
         # Like the pinned model's template, refuse a conversation without a user message or with a
-        # later system message.
+        # later system message. Also refuse one that ends with a reply, which llama-server would continue.
         items = body.get("input", body.get("messages"))
         if not isinstance(items, str) and (not any(item.get("role") == "user" for item in items)
-                                           or any(item.get("role") == "system" for item in items[1:])):
+                                           or any(item.get("role") == "system" for item in items[1:])
+                                           or items[-1].get("role") == "assistant"):
             return self.reply({"error": {"message": "PRIVATE"}}, 500)
         if self.path == "/v1/responses/input_tokens":
             if record.name == "count-error":
@@ -3714,6 +3715,39 @@ class Context(Fixture):
                 self.assertIn("Greet the player.", system["content"][0]["text"])
                 self.assertEqual(sent, history + added)
                 self.assertEqual(chat.to_responses_api_chat(), history)
+
+    def test_a_reply_right_after_a_reply_is_a_new_one(self):
+        from unittest.mock import Mock
+
+        follow = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        text = {"output_modalities": ["text"]}
+        replies = (
+            ({"tool_choice": "none"}, False), ({"tool_choice": "auto"}, False),
+            ({"conversation": "none", "instructions": "Name everyone.", "tools": [], "tool_choice": "none"}, False),
+            ({"tool_choice": "required"}, True), ({"tool_choice": {"type": "function", "name": "follow"}}, True))
+        for assisted, status in ((False, "completed"), (False, "incomplete"), (True, "completed")):
+            self.connect("action", load=Mock(return_value=Mock()), instructions="You are Mara.")
+            if assisted:
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled"})
+            self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [follow]})
+            said = {"type": "message", "role": "assistant", "status": status,
+                    "content": [{"type": "output_text", "text": "I am Mara, and"}]}
+            for item in (self.user("Who are you?"), said):
+                self.accept("conversation.item.create", "conversation.item.created", item=item)
+            history = self.state.runtime_config.chat.to_responses_api_chat()
+            for response, called in replies:
+                with self.subTest(assisted=assisted, status=status, response=response):
+                    self.accept("response.create", "response.created", response={**text, **response})
+                    done = self.events()[-1].response
+                    self.assertEqual((done.status, [item.type for item in done.output]),
+                                     ("completed", ["function_call" if called else "message"]))
+                    generated = self.posts("/v1/responses")[-1]
+                    self.assertEqual(generated["input"][1:], history + [self.user("")])
+                    self.assertEqual(self.posts("/v1/responses/input_tokens")[-1]["input"], generated["input"])
+                    if called:
+                        self.accept("conversation.item.delete", "conversation.item.deleted", item_id=done.output[0].id)
 
     def test_a_reply_to_speech_keeps_its_own_prompt(self):
         from unittest.mock import Mock

@@ -34,6 +34,8 @@ pub enum Action {
 pub enum Status {
     Checking,
     Download(u64, u64),
+    /// The connection was lost. The setup goes on by itself.
+    Waiting,
     Testing,
     Paused,
     Ready,
@@ -98,31 +100,16 @@ impl Setup for Installation {
         // The desktop owner serializes optional writes separately. A retiring
         // transfer cannot hold the next app's base installation lock.
         let _lock = assets::preparation_lock(&self.root)?;
-        self.install(&files, stop, offline, &|done, total| {
-            show(Status::Download(done, total))
-        })
+        self.install(&files, stop, offline, u32::MAX, show)
     }
 
     fn prepare_actions(&self, cancel: &AtomicBool, progress: &Mutex<(u64, u64)>) -> Result<()> {
         let (_, files) = decision_files();
-        let fetch = || {
-            self.install(&files, cancel, false, &|done, total| {
+        self.install(&files, cancel, false, 1, &|status| {
+            if let Status::Download(done, total) = status {
                 *progress.lock().unwrap() = (done, total);
-            })
-        };
-        match fetch() {
-            // One resumable retry for a dropped connection. A bad digest, insufficient
-            // space or a rejected model needs attention, not another automatic download.
-            Err(error) if error.is::<reqwest::Error>() => {
-                for _ in 0..30 {
-                    check_cancel(cancel)?;
-                    thread::sleep(Duration::from_millis(100));
-                }
-                check_cancel(cancel)?;
-                fetch()
             }
-            result => result,
-        }
+        })
     }
 
     fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
@@ -157,13 +144,19 @@ impl Setup for Installation {
     }
 }
 
+// Tests wait a tenth of the time.
+const STEP: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 100 });
+
 impl Installation {
+    /// After a lost connection, tries again up to `retries` times without a new byte. A bad
+    /// digest, a full drive or a refusal needs the person, not another automatic download.
     fn install(
         &self,
         files: &[ModelFile],
         stop: &AtomicBool,
         offline: bool,
-        progress: &impl Fn(u64, u64),
+        retries: u32,
+        show: &impl Fn(Status),
     ) -> Result<()> {
         let root = &self.root;
         let mut specs = Vec::new();
@@ -183,7 +176,7 @@ impl Installation {
         );
         let total = transfer_size(&missing, fs2::available_space(root)?)?;
         if total != 0 {
-            progress(0, total);
+            show(Status::Download(0, total));
         }
         let cache = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
         let mut done = 0;
@@ -205,12 +198,33 @@ impl Installation {
                 }
             }
             check_cancel(stop)?;
-            assets::fetch_observed(spec, folder, offline, &|bytes| {
+            let mut tries = 0;
+            let mut kept = None;
+            while let Err(error) = assets::fetch_observed(spec, folder, offline, &|bytes| {
                 check_cancel(stop)?;
-                progress(done + bytes, total);
+                if let Some(bytes) = bytes {
+                    show(Status::Download(done + bytes, total));
+                }
                 Ok(())
-            })
-            .context("Could not finish the download. Check your connection and retry.")?;
+            }) {
+                check_cancel(stop)?;
+                let size = Some(fs::metadata(&partial).map_or(0, |meta| meta.len()));
+                if size > kept {
+                    (tries, kept) = (0, size);
+                }
+                if tries == retries || !assets::stream::disconnected(&error) {
+                    return Err(error.context(
+                        "Could not finish the download. Check your connection and free space, then retry.",
+                    ));
+                }
+                show(Status::Waiting);
+                // 2, 4, 8, 16 and then always 32 seconds.
+                for _ in 0..20 << tries.min(4) {
+                    thread::sleep(STEP);
+                    check_cancel(stop)?;
+                }
+                tries += 1;
+            }
             done += spec.size;
         }
         check_cancel(stop)?;
@@ -218,6 +232,20 @@ impl Installation {
         integrity::model_snapshots(root, &paths, &paths)?;
         Ok(())
     }
+}
+
+/// Downloads a test's files the way `prepare` and `prepare_actions` download theirs.
+#[cfg(test)]
+pub(crate) fn fetch_files(
+    root: &Path,
+    files: serde_json::Value,
+    stop: &AtomicBool,
+    retries: u32,
+    show: &impl Fn(Status),
+) -> Result<()> {
+    let files: Vec<ModelFile> = serde_json::from_value(files)?;
+    let (contents, root) = (PathBuf::new(), root.to_owned());
+    Installation { contents, root }.install(&files, stop, false, retries, show)
 }
 
 /// Starts a test's runner script the way `launch` starts the packaged one.
@@ -401,6 +429,10 @@ pub(crate) fn answer(
                         paused = false;
                         failed = false;
                         requested = !ready;
+                        if setting_up {
+                            // It can be waiting for a connection. A new setup tries at once.
+                            stop.store(true, Ordering::Release);
+                        }
                         if requested {
                             // The setup itself can still have to wait for the last runner to go.
                             show(Status::Checking);

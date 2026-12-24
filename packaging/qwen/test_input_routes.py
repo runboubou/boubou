@@ -1229,9 +1229,10 @@ def check_provider(voice):
             assert parts[0].text == "Hello." and not end.error
             assert sent[-1][-1] == {"role": "user", "content": last}
             assert [message["role"] for message in sent[-1]].count("user") == 1
-        # An earlier user message is enough.
-        *_, end = run(conversation="none", input=[notes, hello])
-        assert [m["content"] for m in sent[-1] if m["role"] == "user"] == ["West wing."]
+        # One also follows a reply. After a call's result, an earlier user message is enough.
+        for items, words in (([notes, hello], ["West wing.", ""]), ([notes, call, result], ["West wing."])):
+            *_, end = run(conversation="none", input=items)
+            assert not end.error and [m["content"] for m in sent[-1] if m["role"] == "user"] == words
         # The fakes cannot finish a forced call. Its prompt is still recorded.
         lookup = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
         sent.clear()

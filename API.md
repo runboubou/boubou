@@ -379,7 +379,11 @@ A value that is not accepted returns an `error` with `invalid_value` in `error.c
 
 ## Letting the assistant speak first
 
-A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. This has not been tried on Windows yet.
+A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`.
+
+A `response.create` right after a reply, without a new message, gives another reply. Say in its `instructions` what it is for.
+
+None of this has been tried on Windows yet.
 
 ## Requesting a reply to committed speech
 

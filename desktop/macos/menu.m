@@ -30,7 +30,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     NSWindow *_window;
     NSTextField *_title, *_detail, *_amount, *_percent;
     NSProgressIndicator *_progress;
-    NSButton *_preference, *_action;
+    NSButton *_preference, *_retry, *_action;
     NSString *_state, *_app;
     BOOL _initial, _installed, _started;
 }
@@ -117,10 +117,11 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _amount.textColor = _percent.textColor = NSColor.secondaryLabelColor;
     NSStackView *numbers = [NSStackView stackViewWithViews:@[_amount, [NSView new], _percent]];
     _preference = [NSButton checkboxWithTitle:@"Open at Login" target:self action:@selector(login:)];
+    _retry = [NSButton buttonWithTitle:@"Retry now" target:self action:@selector(retry:)];
     _action = [NSButton buttonWithTitle:@"Pause" target:self action:@selector(action:)];
     NSButton *background = [NSButton buttonWithTitle:@"Run in background" target:self action:@selector(hide:)];
     background.keyEquivalent = @"\r";
-    NSStackView *footer = [NSStackView stackViewWithViews:@[[NSView new], _action, background]];
+    NSStackView *footer = [NSStackView stackViewWithViews:@[[NSView new], _retry, _action, background]];
     NSStackView *stack = [NSStackView stackViewWithViews:@[hardware, _title, _detail, _progress,
                                                           numbers, _preference, footer]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -146,6 +147,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     BOOL changed = ![state isEqual:_state];
     _state = state;
     BOOL preparing = [state isEqual:@"Preparing"];
+    BOOL waiting = [state isEqual:@"Waiting"];
     BOOL ready = [state isEqual:@"Ready"];
     BOOL actions = [state isEqual:@"Preparing actions"];
     BOOL unavailable = [state isEqual:@"Chat only"];
@@ -155,7 +157,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     BOOL testing = [state isEqual:@"Testing"];
     _app = connected ? [[detail componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
                         componentsJoinedByString:@" "] : @"";
-    _title.stringValue = preparing ? @"Getting ready" : ready ? @"BouBou is ready" :
+    _title.stringValue = preparing ? @"Getting ready" : waiting ? @"Waiting for a connection" : ready ? @"BouBou is ready" :
         checking ? @"Checking this Mac" : testing ? @"Trying a local reply" : state;
     _detail.stringValue = actions ? @"You can keep chatting while BouBou prepares actions." :
         unavailable ? @"Chat still works. Check your connection and free space, then retry." :
@@ -174,8 +176,9 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
         if (!_progress.hidden) [_progress startAnimation:nil];
     }
     _preference.hidden = !_started;
-    _action.hidden = !(preparing || checking || actions || unavailable || paused || [state isEqual:@"Needs attention"] || !_started);
-    _action.title = !_started ? @"Quit" : actions ? @"Turn off" : paused ? @"Resume" : (preparing || checking) ? @"Pause" : @"Retry";
+    _retry.hidden = !waiting;
+    _action.hidden = !(preparing || waiting || checking || actions || unavailable || paused || [state isEqual:@"Needs attention"] || !_started);
+    _action.title = !_started ? @"Quit" : actions ? @"Turn off" : paused ? @"Resume" : (preparing || waiting || checking) ? @"Pause" : @"Retry";
     [self menuNeedsUpdate:_icon.menu];
     if (changed && ![state isEqual:@"Standby"]) {
         NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
@@ -231,9 +234,13 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 - (void)action:(id)sender {
     if (!_started) { [NSApp terminate:nil]; return; }
     if ([_state isEqual:@"Preparing actions"]) { [self assistance:sender]; return; }
-    BOOL pause = [_state isEqual:@"Preparing"] || [_state isEqual:@"Checking"];
+    BOOL pause = [_state isEqual:@"Preparing"] || [_state isEqual:@"Waiting"] || [_state isEqual:@"Checking"];
     [NSUserDefaults.standardUserDefaults setBool:pause forKey:@"Paused"];
     bou_action(pause ? 'p' : 's');
+}
+
+- (void)retry:(id)sender {
+    bou_action('s');
 }
 
 - (void)assistance:(id)sender {

@@ -18,6 +18,7 @@ use std::{
 
 #[path = "../../../assets/stream.rs"]
 mod stream;
+pub(crate) use stream::disconnected;
 
 /// A connection that sends nothing for this long is lost.
 pub(super) const STALL: Duration = Duration::from_secs(30);
@@ -62,13 +63,6 @@ pub(super) fn lock(path: &Path, busy: &'static str) -> Result<File> {
 fn strong(tag: &HeaderValue) -> bool {
     let bytes = tag.as_bytes();
     (2..=256).contains(&bytes.len()) && bytes.starts_with(b"\"") && bytes.ends_with(b"\"")
-}
-
-/// Whether the connection failed, and not the server, the drive or anything else. An interrupted
-/// body is an `io::Error` that holds reqwest's error.
-pub(crate) fn disconnected(error: &Error) -> bool {
-    let cause = error.downcast_ref().and_then(io::Error::get_ref);
-    error.is::<reqwest::Error>() || cause.is_some_and(|cause| cause.is::<reqwest::Error>())
 }
 
 // A full or failing drive does not recover by itself.

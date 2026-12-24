@@ -33,6 +33,7 @@ fn show(status: Status) {
     let (state, detail, done, total) = match status {
         Status::Checking => (c"Checking", "", 0, 0),
         Status::Download(done, total) => (c"Preparing", "", done, total),
+        Status::Waiting => (c"Waiting", "BouBou continues by itself.", 0, 0),
         Status::Testing => (c"Testing", "", 0, 0),
         Status::Paused => (c"Paused", "", 0, 0),
         Status::Ready => (c"Ready", "", 0, 0),

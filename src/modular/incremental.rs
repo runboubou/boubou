@@ -340,7 +340,14 @@ fn fetch_member(
     else {
         unreachable!()
     };
-    let Some(bytes) = assets::range(client, archive, *offset, offset + compressed_size, progress)?
+    let Some(bytes) = assets::range(
+        client,
+        archive,
+        *offset,
+        offset + compressed_size,
+        progress,
+        &|_| Ok(()),
+    )?
     else {
         return Ok(false);
     };
