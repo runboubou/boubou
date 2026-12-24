@@ -61,12 +61,12 @@ Report small talk, traps and unavailable requests both separately and pooled. Ke
 
 ### Compare two runners
 
-`replay.py --set paired` sends the paired cases over Realtime, with each app's own instructions, state and history. Start the server as [below](#words-after-an-unrelated-action), then run this once per server:
+`replay.py --set paired` sends the paired cases over Realtime, with each app's own instructions, state and history. Start the server as [below](#words-after-an-unrelated-action), then run this once per server. Set `side` and `build` for each one, for example `side=old` and then `side=new`:
 
 ```sh
-python3 replay.py "$out/paired.jsonl" --set paired --samples 5 --decision-model enabled \
-  --build "$build" --model "$model"
-python3 score.py proposal "$out/paired.jsonl" --samples 5 --set paired
+python3 replay.py "$out/${side:?}.jsonl" --set paired --samples 5 --decision-model enabled \
+  --build "$build" --model "$model" &&
+  python3 score.py proposal "$out/$side.jsonl" --samples 5 --set paired
 ```
 
 A rule that moves from the runner into the apps needs a fixture for each side. Run a copy of these scripts with the older `paired.json` against the older runner. Change only the apps' instructions between the two: the decision model reads names and descriptions, not instructions, so its input stays the same. Assisted decisions are generated without sampling, so five samples of a case are not five independent answers. Compare case by case.
