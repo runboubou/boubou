@@ -3164,30 +3164,78 @@ class Context(Fixture):
                 ("Kubernetes 설치해줘", True), ("iPhone 15 Pro Max 가격 알려줘", True), ("Visual Studio Code 설치해줘", True),
                 ("https://example.com/watch?v=a-b 이 영상 요약해줘", True), ("Что такое machine learning?", True),
                 ("ما هو Kubernetes؟", True), ("Machine learning คืออะไร", True), ("大谷翔平 선수 소개해줘", True),
-                ("Hola, me llamo Александр Петров.", False), ("请问안녕하세요是什么意思？", False),
+                ("Hola, me llamo Александр Петров.", False),
                 ("What does 안녕하세요 mean?", False), ("What is π?", False), ("π?", False), ("12 + 30 = ?", False),
-                ("Was kann ich in Berlin sehen?", False), ("你好，请介绍一下北京。", False), ("東京はどこですか。", False),
-                ("नमस्ते, आप कैसे हैं?", False), ("Cafe\u0301, naïve, Łódź?", False)):
+                ("Was kann ich in Berlin sehen?", False), ("Cafe\u0301, naïve, Łódź?", False)):
             with self.subTest(spoken=spoken):
                 self.automatic(spoken)  # Recognized speech.
                 self.prompted()
                 self.assertEqual(users()[-1], f"{spoken}\n\nReply in English." if other else spoken)
 
+    def test_a_message_whose_script_shows_its_language_asks_for_it_in_its_own_turn(self):
+        same = "Reply in the language of the message above, unless it or your instructions ask for another language."
+        chinese = "北京的冬天冷吗？"
+        self.keep_prompt_rules(cuda.voice.KOKORO_RULE, kokoro=True)
+
+        def ask(*items, **response):
+            for item in items:
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(item))
+            self.accept("response.create", "response.created", response=response)
+            system = self.prompted()
+            return system, [part["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"
+                            for part in item["content"]]
+
+        for link in (False, True):
+            self.connect("remembered", link=link, instructions="Always answer in English.")
+            system, sent = ask("What is Seoul like?")
+            self.assertEqual(sent, ["What is Seoul like?"])
+            # The app's instructions keep their place, and the rule gives way to them.
+            self.assertIn("Always answer in English.", system)
+            self.assertEqual(ask(chinese), (system, [*sent, f"{chinese}\n\n{same}"]))
+            self.assertEqual(ask("And its river?"), (system, [*sent, chinese, "And its river?"]))
+            self.assertNotIn(same, str(self.state.runtime_config.chat.to_responses_api_chat()))
+            # What the app adds is not the user's message.
+            context, event = f"{self.STATE} {chinese}", f"{self.EVENT} 门开了。"
+            self.assertEqual("\n".join(ask("Open it.", context, event)[1]).count(same), 0)
+            self.assertIn(f"{chinese}\n\n{same}", "\n".join(ask(chinese, event, context)[1]))
+            # One reply's own instructions replace the session's.
+            system, sent = ask(chinese, instructions="Rhyme in French.")
+            self.assertIn("Rhyme in French.", system)
+            self.assertEqual(sent[-1], f"{chinese}\n\n{same}")
+            self.send("session.update", session={"type": "realtime", "exact_instructions": True})
+            self.assertEqual(ask(conversation="none", output_modalities=["text"], input=[self.user(chinese)]),
+                             ("Always answer in English.", [chinese]))
+        self.connect("remembered", instructions="You are Mara.")
+        for spoken, shown in (
+                ("你好，请介绍一下北京。", True), ("東京はどこですか。", True), ("東京駅", True), ("नमस्ते, आप कैसे हैं?", True),
+                ("请把 hello 翻译成英文", True), ("如何安装 Visual Studio Code？", True), ("iPhone 15 怎么样？", True),
+                ("VS Code कैसे इंस्टॉल करें?", True), ("hello 是什么意思？", True), ("用Python写一个程序", True),
+                ("https://example.com/a-b 总结一下", True), ("请问안녕하세요是什么意思？", True),
+                ("What does 你好 mean?", False), ("What does “我今天很高兴认识你，我们去公园吧” mean?", False),
+                ("¿Qué significa 我今天很高兴认识你?", False), ("Translate this into English: 我今天很高兴认识你。", False),
+                ("How do I say नमस्ते दोस्त आप कैसे हैं आज यहाँ?", False), ("Hello 你好", False), ("12 + 30 = ?", False)):
+            with self.subTest(spoken=spoken):
+                self.automatic(spoken)
+                self.prompted()
+                self.assertEqual(self.replies()[-1]["input"][-1]["content"][-1]["text"],
+                                 f"{spoken}\n\n{same}" if shown else spoken)
+
     def test_a_reply_to_a_tool_result_repeats_the_kokoro_rule_beside_the_users_message(self):
         self.keep_prompt_rules(cuda.voice.KOKORO_RULE, kokoro=True)
-        self.connect("action", instructions="You are Mara.")
-        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [self.NOTE]})
-        self.accept("conversation.item.create", "conversation.item.created", item=self.user("따라와 주세요."))
-        self.accept("response.create", "response.created", response={"tool_choice": "required"})
-        call, = (event for event in self.events() if event.type == "response.function_call_arguments.done")
-        self.assertIn("따라와 주세요.\\n\\nReply in English.", json.dumps(self.replies()[-1], ensure_ascii=False))
-        self.accept("conversation.item.create", "conversation.item.created", item={
-            "type": "function_call_output", "call_id": call.call_id, "output": "완료"})
-        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
-        self.prompted()
-        sent = [item["content"][0]["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"]
-        self.assertEqual(sent[0], "따라와 주세요.\n\nReply in English.")
-        self.assertEqual(sum("Reply in English." in text for text in sent), 1)
+        for message, line in (("따라와 주세요.", "Reply in English."), ("请跟我来。", cuda.voice.SAME_LANGUAGE)):
+            self.connect("action", instructions="You are Mara.")
+            self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [self.NOTE]})
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user(message))
+            self.accept("response.create", "response.created", response={"tool_choice": "required"})
+            call, = (event for event in self.events() if event.type == "response.function_call_arguments.done")
+            self.assertIn(f"{message}\\n\\n{line}", json.dumps(self.replies()[-1], ensure_ascii=False))
+            self.accept("conversation.item.create", "conversation.item.created", item={
+                "type": "function_call_output", "call_id": call.call_id, "output": "완료"})
+            self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+            self.prompted()
+            sent = [item["content"][0]["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"]
+            self.assertEqual(sent[0], f"{message}\n\n{line}")
+            self.assertEqual(sum(line in text for text in sent), 1)
 
     def test_only_a_rule_that_asks_kokoro_for_english_is_repeated(self):
         """The default profile, the only one here, always asks for English."""
@@ -3202,6 +3250,11 @@ class Context(Fixture):
                 self.prompted()
                 self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"],
                                  "안녕하세요.\n\nReply in English." if repeated else "안녕하세요.")
+                # A fixed language stays, also the one of Linux, where Kokoro has no Chinese voice.
+                self.connect(instructions="You are Mara.")
+                self.automatic("你好。")
+                self.prompted()
+                self.assertEqual(self.replies()[-1]["input"][-1]["content"][0]["text"], "你好。")
         # The app's own exact instructions are not the runner's rule.
         self.connect(instructions=english)
         self.send("session.update", session={"type": "realtime", "exact_instructions": True})
