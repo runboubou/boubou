@@ -62,6 +62,8 @@ struct Queue {
     samples: VecDeque<i16>,
     /// How many of them still fade out a stopped reply.
     fading: usize,
+    /// How many samples the stops since the last `push` have dropped. Nobody heard them.
+    dropped: usize,
     /// When the device last asked for audio.
     asked: Option<Instant>,
     /// It cannot know when WASAPI got audio too late: cpal 0.18.2 does not report that.
@@ -75,6 +77,7 @@ impl Queue {
         Ok(Self {
             samples,
             fading: 0,
+            dropped: 0,
             asked: None,
             meter: Meter::default(),
         })
@@ -86,11 +89,13 @@ impl Queue {
             return Err(PlaybackError::QueueFull);
         }
         self.samples.extend(pcm);
+        self.dropped = 0;
         self.meter.push(pcm);
         Ok(())
     }
 
     fn clear(&mut self) {
+        self.dropped += self.samples.len() - self.fading;
         self.fading = fade(&mut self.samples);
         self.meter.clear();
     }
@@ -213,6 +218,12 @@ impl Speaker {
         Ok(())
     }
 
+    /// How much speech the stops since the last `enqueue` have discarded. The fade counts, but not
+    /// what WASAPI already had: a little more than 20 ms, which may still play.
+    pub(in crate::windows) fn take_dropped(&mut self) -> Option<usize> {
+        Some(std::mem::take(&mut self.lock().ok()?.dropped))
+    }
+
     /// Samples waiting for the device, excluding its current buffer.
     pub(in crate::windows) fn pending_samples(&self) -> Result<usize, PlaybackError> {
         let queue = self.lock()?;
@@ -282,6 +293,31 @@ mod tests {
             panic!("the next reply has ended");
         };
         assert_eq!((stats.len(), next.gaps, next.low), (2, 0, 100));
+    }
+
+    #[test]
+    fn a_stop_counts_what_the_device_never_got_and_the_fade_once() {
+        let mut queue = Queue::new().unwrap();
+        let start = Instant::now();
+        queue.push(&[1_000; 4_800]).unwrap();
+        queue.supply(&mut [0; 480], start);
+        queue.clear();
+        assert_eq!(queue.dropped, 4_320);
+        // A second stop comes before the fade has played, and then the fade is cut.
+        queue.supply(&mut [0; 100], start + Duration::from_millis(10));
+        queue.clear();
+        queue.supply(&mut [0; 100], start + Duration::from_millis(60));
+        queue.clear();
+        assert_eq!((queue.dropped, queue.samples.len()), (4_320, 0));
+        // What an unasked count was about is over once more speech plays.
+        queue.push(&[7; 100]).unwrap();
+        queue.clear();
+        assert_eq!(queue.dropped, 100);
+        // The device had all of it.
+        queue.push(&[7; 100]).unwrap();
+        queue.fill(&mut [0; 240]);
+        queue.clear();
+        assert_eq!(queue.dropped, 0);
     }
 
     #[test]

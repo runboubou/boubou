@@ -77,7 +77,7 @@ impl<R, S: Sink> Guest<R, S> for Visit {
             && let Some(pcm) = self.pcm.take()
         {
             queue.clear(sink)?;
-            queue.push(pcm);
+            queue.push(pcm, None);
             queue.finish();
         }
         Ok(floor)
@@ -123,6 +123,10 @@ impl Sink for Draining {
     fn clear(&mut self) -> Result<(), PlaybackError> {
         self.0.set(0);
         Ok(())
+    }
+
+    fn take_dropped(&mut self) -> Option<usize> {
+        None
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {

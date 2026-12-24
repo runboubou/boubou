@@ -1,5 +1,5 @@
 use super::super::super::playback::PlaybackError;
-use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
+use super::super::super::turn::{Conversation, FakeSink, Runner, Script, queue::Queue};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
 use super::super::key::raw::{Keyboard, Message, Reader, Report};
@@ -88,6 +88,10 @@ impl Sink for Speaker {
             action();
         }
         self.0.clear()
+    }
+
+    fn take_dropped(&mut self) -> Option<usize> {
+        self.0.take_dropped()
     }
 
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
@@ -407,6 +411,35 @@ fn a_reply_that_the_talker_leaves_playing_stops_before_the_microphone_opens() {
         assert_eq!(rig.mic.cleared.get(), cleared);
     }
     assert!(rig.mic.cut_first.get());
+}
+
+#[test]
+fn what_a_press_stops_before_the_microphone_opens_counts_as_not_heard() {
+    let mut rig = plain();
+    rig.sink.0.instant = false;
+    // More than the speaker takes at once, of which 100 ms play.
+    let mut queue = Queue::default();
+    queue.push(vec![1; 10 * 24_000], Some("said"));
+    let now = rig.at(0);
+    queue.refill(&mut rig.sink, now).unwrap();
+    rig.sink.0.pending -= 2_400;
+    rig.press(100);
+    let now = rig.at(100);
+    rig.voice
+        .tick(
+            &mut Listener::default(),
+            &mut rig.runner,
+            &mut rig.sink,
+            now,
+        )
+        .unwrap();
+    assert_eq!((rig.mic.opens.get(), rig.sink.0.pending), (1, 0));
+    // A linked game drops the rest after this tick.
+    let heard = queue.clear(&mut rig.sink).unwrap();
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0]["item_id"], "said");
+    assert_eq!(heard[0]["audio_end_ms"], 100);
+    assert!(queue.clear(&mut rig.sink).unwrap().is_empty());
 }
 
 #[test]

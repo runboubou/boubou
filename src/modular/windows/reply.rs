@@ -3,6 +3,7 @@
 //! a runner `error` is reported without its message, which can carry private
 //! details, and typed text turns also produce `response.output_text.delta`.
 
+use crate::gaps::HEARD;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -60,6 +61,8 @@ impl Reply {
             .or_else(|| event["response"]["id"].as_str());
         let muted = id.is_some() && id == self.muted.as_deref();
         Ok(match event["type"].as_str().unwrap_or_default() {
+            // The runner keeps its own account of what was heard.
+            "error" if event["error"]["event_id"] == HEARD => None,
             "error" => bail!("The modular voice runner reported an error"),
             "input_audio_buffer.speech_started" => {
                 if self.response.is_some() {
@@ -319,5 +322,18 @@ mod tests {
             json!({"type":"error","error":{"message":"private-fixture key C:\\Users\\Player"}});
         let message = format!("{:#}", reply.process(&error).unwrap_err());
         assert_eq!(message, "The modular voice runner reported an error");
+    }
+
+    #[test]
+    fn only_a_refused_position_does_not_end_the_conversation() {
+        let mut reply = Reply::default();
+        let mut error = |id: Value| {
+            reply
+                .process(&json!({"type":"error","error":{"message":"No such item.","event_id":id}}))
+        };
+        assert_eq!(error(json!(HEARD)).unwrap(), None);
+        for id in [json!(null), json!("event_1")] {
+            assert!(error(id).is_err());
+        }
     }
 }

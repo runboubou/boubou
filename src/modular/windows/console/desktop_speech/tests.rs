@@ -198,6 +198,9 @@ impl Sink for Speaker {
         }
         self.inner.clear()
     }
+    fn take_dropped(&mut self) -> Option<usize> {
+        self.inner.take_dropped()
+    }
     fn pending_samples(&self) -> Result<usize, PlaybackError> {
         self.inner.pending_samples()
     }

@@ -5,7 +5,7 @@
 use crate::{
     Output,
     audio::CaptureFrame,
-    link::HEARD,
+    gaps::HEARD,
     live,
     voice::{FRAME, MAX_TURN_SAMPLES, Segment},
 };

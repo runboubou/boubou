@@ -18,6 +18,7 @@ mod terminal;
 mod tests;
 mod writer;
 
+use crate::gaps::HEARD;
 #[cfg(windows)]
 use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
@@ -73,8 +74,6 @@ const EVENT_MARK: &str = "[event, not said by the user]";
 const UNCONFIRMED: &str = "send this only while the latest welcome confirms it";
 const SPEAK: &str = "boubou.link.speak";
 const HOLD: &str = "boubou.link.hold";
-/// Marks the events that tell the runner how much of a stopped reply was heard. It may refuse one.
-pub(crate) const HEARD: &str = "boubou-heard";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {

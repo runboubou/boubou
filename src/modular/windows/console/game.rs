@@ -254,18 +254,16 @@ impl<S: Sink> Host for Desk<'_, S> {
         }
     }
 
-    fn play(&mut self, pcm: Vec<i16>, _item: Option<&str>) {
-        self.queue.push(pcm);
+    fn play(&mut self, pcm: Vec<i16>, item: Option<&str>) {
+        self.queue.push(pcm, item);
     }
 
     fn finish(&mut self) {
         self.queue.finish();
     }
 
-    // This runner keeps every reply whole.
     fn silence(&mut self) -> Result<Vec<Value>> {
-        self.queue.clear(&mut *self.sink)?;
-        Ok(Vec::new())
+        self.queue.clear(&mut *self.sink)
     }
 
     fn show(&mut self, shown: Shown) {
@@ -513,7 +511,7 @@ mod tests {
             let mut sink = FakeSink::default();
             let mut queue = Queue::default();
             // More than the speaker takes at once.
-            queue.push(vec![1; 10 * 24_000]);
+            queue.push(vec![1; 10 * 24_000], Some("said"));
             queue.refill(&mut sink, Instant::now()).unwrap();
             let played = sink.played.len();
             assert!(played > 0 && !queue.idle(&sink).unwrap());
@@ -525,6 +523,19 @@ mod tests {
                 shown: Vec::new(),
             };
             tick_voice(&mut fixture.game, &mut desk, &mut Pressed, desktop).unwrap();
+            // The runner learns of it with the next events of the game.
+            let mut sent = Vec::new();
+            (fixture.game)
+                .speech_with(Instant::now(), |event| {
+                    sent.push(event);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(sent[0]["type"], "conversation.item.truncate");
+            assert_eq!(
+                (&sent[0]["item_id"], &sent[0]["audio_end_ms"]),
+                (&"said".into(), &0.into())
+            );
             queue.refill(&mut sink, Instant::now()).unwrap();
             assert_eq!((sink.played.len(), sink.pending), (played, 0));
         }
