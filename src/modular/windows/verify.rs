@@ -419,6 +419,7 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
     decision_until(root, &super::decision::package(), || Ok(()))
 }
 
+mod download;
 mod prepare;
 
 /// A Link launch may name its own empty local folder before the download.
@@ -458,7 +459,7 @@ impl DecisionTarget {
                 verified?;
             } else {
                 let url = super::decision::url;
-                prepare::install(&root, package, &check, progress, url, prepare::STALL)?;
+                prepare::install(&root, package, &check, progress, url, download::STALL)?;
                 decision_until(&root, package, check)?;
             }
             active()?.store(true, Ordering::Release);

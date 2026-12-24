@@ -620,7 +620,7 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
                     assert!(!seen.borrow().is_empty(), "no report before the request");
                     format!("http://{address}/{name}")
                 },
-                prepare::STALL,
+                download::STALL,
             )
         };
         let error = repair().unwrap_err().to_string();
@@ -721,7 +721,7 @@ fn a_transfer_that_cannot_recover_is_not_tried_again() -> Result<()> {
                 requests.set(requests.get() + 1);
                 format!("http://{address}/{name}")
             },
-            prepare::STALL,
+            download::STALL,
         )
         .unwrap_err();
         server.join().unwrap();
@@ -746,7 +746,7 @@ fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Resul
         &|| Ok(()),
         &|_, _| panic!("reported progress"),
         |_, _| panic!("sent a request"),
-        prepare::STALL,
+        download::STALL,
     )
     .unwrap_err();
     let free = size - error.downcast_ref::<NoSpace>().unwrap().0;
