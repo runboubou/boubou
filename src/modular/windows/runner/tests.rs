@@ -943,7 +943,15 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     } else {
         let spoken = talk.speak(owner, &mut speaker, "Count to two.");
         if name == "session-crash" {
-            failure(spoken.map(drop), "status 42", secrets);
+            // The first error stays, whether the read or the exit came first.
+            let error = spoken.map(drop).unwrap_err();
+            assert!(!error.to_string().contains("stop cleanly"), "{error}");
+            failure(Err(error), "runner", secrets);
+            return Ok(());
+        }
+        if name == "session-model" {
+            failure(spoken.map(drop), "reported an error", secrets);
+            assert!(owner.stop().unwrap_err().is::<exit::ModelStopped>());
             return Ok(());
         }
         assert_eq!(
@@ -1218,9 +1226,10 @@ fn owner_fixture() -> Result<()> {
         wait(&case.join("action"))?;
         match name {
             "plain" => drop(std::mem::take(&mut owner)),
-            "failure" | "crash" => {
+            "failure" | "model" | "crash" => {
                 assert!(checked.exists());
-                assert!(owner.check().is_err());
+                let error = owner.check().err().unwrap();
+                assert_eq!(error.is::<exit::ModelStopped>(), name == "model");
                 assert!(!checked.exists());
             }
             "cancel" => {
