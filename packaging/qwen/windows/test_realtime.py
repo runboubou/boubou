@@ -126,9 +126,11 @@ class RealtimeTest(unittest.TestCase):
         self.assertTrue(turn["stream"])
         self.assertEqual(turn["input"][-1]["content"][0]["text"], "private-fixture")
         self.assertEqual([item["role"] for item in spoken["input"]], ["system", "user"])
-        self.assertEqual(followup["input"][-1]["content"][0]["text"], SPOKEN_REPLY)
-        # The host said that playback stopped after the first of two sentences.
-        self.assertEqual(heard["input"][2]["content"][0]["text"], f"Look up. {LITERAL_READING}")
+        # A blank message follows the last reply. Without it, the model server would continue that reply.
+        # For the second one, the host said that playback stopped after the first of two sentences.
+        for body, reply in ((followup, SPOKEN_REPLY), (heard, f"Look up. {LITERAL_READING}")):
+            self.assertEqual([item["content"][0]["text"] for item in body["input"][2:3] + body["input"][-1:]],
+                             [reply, ""])
         # The last four share a session with exact instructions. Only the isolated one is without rules.
         for body, rules in ((turn, "Text Rules"), (spoken, "Voice Rules"), (followup, "Text Rules")):
             system = body["input"][0]["content"][0]["text"]

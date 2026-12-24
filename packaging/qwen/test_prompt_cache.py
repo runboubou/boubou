@@ -226,6 +226,11 @@ class KeptCache(unittest.IsolatedAsyncioTestCase):
             await session.turn("And now?")
         self.assertGreater(session.difference, 0.1)
 
+    async def test_a_reply_right_after_a_reply_keeps_the_history(self):
+        session = await self.talk()
+        for words in ((), (), ("And now?",)):
+            await self.next(session, *words)
+
     async def test_changed_instructions_are_read_once(self):
         session = await self.talk()
         await session.update(instructions="Open the gate.")
