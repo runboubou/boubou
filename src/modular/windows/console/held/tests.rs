@@ -585,6 +585,118 @@ fn the_trace_names_why_a_hold_sent_nothing() {
     }
 }
 
+/// The reasons of the holds that sent nothing.
+fn unsent_reasons(lines: &[String]) -> Vec<&str> {
+    let reasons = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("hold.unsent reason="));
+    reasons
+        .map(|line| line.split(' ').next().unwrap())
+        .collect()
+}
+
+#[test]
+fn every_hold_that_sends_nothing_traces_one_reason() {
+    type Script = fn(&mut Rig);
+    let ends: [(Script, u64, &[&str]); 11] = [
+        (|rig| rig.release(20), 200, &["DrainExpired"]),
+        (
+            |rig| {
+                rig.capture(0, &speech(samples(ms(200))));
+                rig.release(120);
+            },
+            200,
+            &["Tap"],
+        ),
+        (
+            |rig| {
+                rig.capture(0, &vec![0; samples(ms(600))]);
+                rig.release(600);
+            },
+            600,
+            &["Silence"],
+        ),
+        (|rig| rig.release(600), 800, &["DrainExpired"]),
+        (|rig| rig.lose(), 600, &["InputUnavailable"]),
+        (
+            |rig| {
+                rig.capture(0, &speech(samples(ms(600))));
+                rig.release(600);
+                rig.permit().revoke();
+            },
+            600,
+            &["Revoked"],
+        ),
+        (
+            |rig| {
+                rig.held.hands.unmapped = true;
+                rig.release(600);
+            },
+            600,
+            &["Cancelled"],
+        ),
+        (
+            |rig| {
+                rig.held.hands.unmapped = true;
+                rig.press(600);
+                rig.release(1_200);
+            },
+            1_200,
+            &["Superseded", "NoClockOrMicrophone"],
+        ),
+        (
+            |rig| {
+                rig.press(600);
+                rig.capture(600, &speech(samples(ms(200))));
+                rig.release(800);
+            },
+            800,
+            &["Superseded"],
+        ),
+        // The limit has sent the hold, and no release came before the next press.
+        (
+            |rig| {
+                rig.capture(0, &speech(samples(ms(30_000))));
+                rig.press(30_100);
+                rig.release(30_800);
+            },
+            30_800,
+            &["Refused"],
+        ),
+        // Nobody looked at the second press.
+        (
+            |rig| {
+                rig.press(100);
+                rig.release(200);
+                rig.held.discard(rig.base + ms(200));
+            },
+            200,
+            &["Interrupted", "Interrupted"],
+        ),
+    ];
+    for (index, (script, until, reasons)) in ends.into_iter().enumerate() {
+        let mut rig = rig();
+        rig.press(0);
+        let lines = trace::traced(|| {
+            rig.tick(0);
+            script(&mut rig);
+            for at in (20..=until).step_by(20) {
+                rig.tick(at);
+            }
+        });
+        assert_eq!(unsent_reasons(&lines), reasons, "{index}: {lines:?}");
+    }
+    let mut rig = rig();
+    rig.press(0);
+    rig.capture(0, &speech(samples(ms(600))));
+    rig.release(600);
+    let lines = trace::traced(|| {
+        rig.tick(600);
+    });
+    assert_eq!(rig.runner.recordings.len(), 1);
+    assert_eq!(lines, [""; 0]);
+}
+
 #[test]
 fn observed_equal_to_press_does_not_take_local_immediate_path() {
     let mut rig = rig();

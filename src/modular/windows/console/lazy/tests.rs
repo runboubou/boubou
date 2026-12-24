@@ -1519,6 +1519,67 @@ fn a_missed_press_traces_once_why_while_the_microphone_is_closed() {
 }
 
 #[test]
+fn a_press_that_opens_no_microphone_traces_one_reason() {
+    fn clearing(rig: &Rig, end: fn(&Link, Instant)) {
+        let (link, at) = (Rc::clone(&rig.link), rig.at(100));
+        *rig.mic.on_clear.borrow_mut() = Some(Box::new(move || end(&link, at)));
+    }
+    type End = fn(&mut Rig);
+    let ends: [(End, &str); 6] = [
+        // The key goes up, or its release is being checked, before the microphone opens.
+        (
+            |rig| {
+                clearing(rig, |link, at| {
+                    assert!(link.send(Key::Edge(Edge::Release(at))))
+                })
+            },
+            "Ended",
+        ),
+        (
+            |rig| clearing(rig, |link, at| assert!(link.send(Key::CheckingRelease(at)))),
+            "Unconfirmed",
+        ),
+        (|rig| rig.voice.open = Box::new(|| Ok(None)), "Withdrawn"),
+        (
+            |rig| rig.voice.open = Box::new(|| Err(MicError::NoDevice)),
+            "NoDevice",
+        ),
+        (
+            |rig| {
+                rig.mic.missing.set(true);
+                rig.voice.off = Some((VoiceOff::Missing, rig.at(0)));
+            },
+            "Off",
+        ),
+        (|rig| rig.voice.discard(rig.at(100)), "Interrupted"),
+    ];
+    for (end, reason) in ends {
+        let mut rig = plain();
+        rig.press(100);
+        let lines = trace::traced(|| {
+            end(&mut rig);
+            rig.tick(100);
+            rig.tick(110);
+            rig.voice.discard(rig.at(120));
+        });
+        let unsent = lines.iter().filter(|line| line.starts_with("hold.unsent"));
+        let reasons: Vec<_> = unsent.map(|line| line.split(' ').nth(1).unwrap()).collect();
+        assert_eq!(reasons, [format!("reason={reason}")], "{lines:?}");
+    }
+
+    // One that waited for its report has one line too.
+    let mut rig = plain();
+    let mut talk = Reports::default();
+    rig.press(100);
+    let lines = trace::traced(|| {
+        rig.tick_with(&mut talk, 100);
+        rig.voice.discard(rig.at(200));
+    });
+    let unsent = lines.iter().filter(|line| line.starts_with("hold.unsent"));
+    assert_eq!(unsent.count(), 1, "{lines:?}");
+}
+
+#[test]
 fn a_late_answer_opens_the_microphone_only_for_a_press_that_never_waited() {
     for waited in [true, false] {
         let mut rig = plain();

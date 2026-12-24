@@ -11,7 +11,7 @@
 use super::super::capture::hold::Hold;
 use super::super::turn::{Holds, Output, Requirement, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
-use super::held::{Held, INTERRUPTED, UNSEEN, Voice, Waiting, trace_unsent};
+use super::held::{Edge, Held, INTERRUPTED, UNSEEN, Voice, Waiting, trace_unsent};
 use super::key::Keys;
 use super::live::Live;
 use super::mic::{MicError, Microphone, hold_config};
@@ -93,9 +93,21 @@ where
         if let Some(waiting) = self.waiting.take() {
             trace_unsent(INTERRUPTED, Losses::default());
             waiting.trace_missed(INTERRUPTED);
+            if let Some(keys) = &mut self.cold {
+                keys.drop_press();
+            }
         }
+        let reason = if self.off.is_some() {
+            "Off"
+        } else {
+            INTERRUPTED
+        };
         if let Some(keys) = &mut self.cold {
-            while keys.edge(now).is_some() {}
+            while let Some(edge) = keys.edge(now) {
+                if let Edge::Press(_) = edge {
+                    trace_unsent(reason, Losses::default());
+                }
+            }
         }
     }
 
@@ -235,6 +247,7 @@ where
                 .is_some_and(|down| down.resumed && waiting.covered(now, down.through))
             {
                 if checked.is_some_and(|down| down.resumed) {
+                    trace_unsent("Unconfirmed", Losses::default());
                     keys.drop_press();
                 }
                 talk.release();
@@ -251,6 +264,7 @@ where
                     return Ok(cut.then_some(Output::Interrupted));
                 }
                 Ok(None) => {
+                    trace_unsent("Withdrawn", Losses::default());
                     talk.release();
                     return Ok(cut.then_some(Output::Interrupted));
                 }

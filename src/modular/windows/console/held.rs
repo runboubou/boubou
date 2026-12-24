@@ -324,7 +324,11 @@ impl<H: Hands> Voice for Held<H> {
     }
 
     fn discard(&mut self, now: Instant) {
-        while self.hands.edge(now).is_some() {}
+        while let Some(edge) = self.hands.edge(now) {
+            if let Edge::Press(_) = edge {
+                trace_unsent(INTERRUPTED, self.hands.losses());
+            }
+        }
         if let State::Limited(press) = self.state {
             self.rearm(press, now);
         }
@@ -570,6 +574,8 @@ impl<H: Hands> Held<H> {
         if let Some(permit) = runner.begin_hold(&mut self.hold, self.source, at, start, ceiling)? {
             self.trace_open("Superseded");
             self.state = State::Holding(permit);
+        } else {
+            trace_unsent("Refused", self.hands.losses());
         }
         Ok(())
     }
@@ -670,6 +676,8 @@ impl<H: Hands> Held<H> {
             // runner checks the permit's revocation itself.
             if runner.send_recording(recording, || Some(press))? == Delivery::Written {
                 talk.take_sent(now);
+            } else {
+                trace_unsent("Revoked", self.hands.losses());
             }
         } else {
             // A tap, digital silence, lost input or invalid timing sends nothing.
