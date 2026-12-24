@@ -46,6 +46,14 @@ pub enum Status {
     Removed,
 }
 
+/// What the loop needs of the installed app. A test puts a stand-in here.
+pub(crate) trait Setup: Sync {
+    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()>;
+    fn prepare_actions(&self, cancel: &AtomicBool, progress: &Mutex<(u64, u64)>) -> Result<()>;
+    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)>;
+    fn remove(&self) -> Result<()>;
+}
+
 struct Installation {
     contents: PathBuf,
     root: PathBuf,
@@ -70,7 +78,7 @@ fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
     Ok(total)
 }
 
-impl Installation {
+impl Setup for Installation {
     fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()> {
         if !offline {
             show(Status::Checking);
@@ -117,6 +125,39 @@ impl Installation {
         }
     }
 
+    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+        let runtime = self.contents.join("Helpers/BouBou Runtime.app/Contents");
+        let dir = self.contents.join("Resources/qwen");
+        let mut command = Server::command(runtime.join("MacOS/python3.11"));
+        // Only the sealed Python home and package scripts participate in imports.
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dirs::home_dir().context("No home directory.")?)
+            .env("TMPDIR", env::temp_dir())
+            .env("PYTHONHOME", runtime.join("Resources"))
+            .env("HF_HUB_OFFLINE", "1")
+            .env("BOUBOU_LINK_KEY", key)
+            // Only an acknowledged, locally verified session can ask the private
+            // runner to open this path. It may not exist when chat starts.
+            .env("BOUBOU_DECISION_MODEL", self.root.join(decision_files().0))
+            .args(["-s", "-P", "-B"])
+            .arg(dir.join("mac.py"))
+            .arg(PROFILE)
+            .arg(&self.root)
+            .arg(dir.join("models.json"));
+        Server::start(command, Duration::from_secs(300), true, stop)
+    }
+
+    fn remove(&self) -> Result<()> {
+        if self.root.exists() {
+            fs::remove_dir_all(&self.root)?;
+        }
+        Ok(())
+    }
+}
+
+impl Installation {
     fn install(
         &self,
         files: &[ModelFile],
@@ -177,30 +218,18 @@ impl Installation {
         integrity::model_snapshots(root, &paths, &paths)?;
         Ok(())
     }
+}
 
-    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
-        let runtime = self.contents.join("Helpers/BouBou Runtime.app/Contents");
-        let dir = self.contents.join("Resources/qwen");
-        let mut command = Server::command(runtime.join("MacOS/python3.11"));
-        // Only the sealed Python home and package scripts participate in imports.
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", dirs::home_dir().context("No home directory.")?)
-            .env("TMPDIR", env::temp_dir())
-            .env("PYTHONHOME", runtime.join("Resources"))
-            .env("HF_HUB_OFFLINE", "1")
-            .env("BOUBOU_LINK_KEY", key)
-            // Only an acknowledged, locally verified session can ask the private
-            // runner to open this path. It may not exist when chat starts.
-            .env("BOUBOU_DECISION_MODEL", self.root.join(decision_files().0))
-            .args(["-s", "-P", "-B"])
-            .arg(dir.join("mac.py"))
-            .arg(PROFILE)
-            .arg(&self.root)
-            .arg(dir.join("models.json"));
-        Server::start(command, Duration::from_secs(300), true, stop)
-    }
+/// Starts a test's runner script the way `launch` starts the packaged one.
+#[cfg(test)]
+pub(crate) fn launch_script(
+    script: &Path,
+    key: &str,
+    stop: &AtomicBool,
+) -> Result<(Server, Session)> {
+    let mut command = Server::command("python3");
+    command.env("BOUBOU_LINK_KEY", key).arg(script);
+    Server::start(command, Duration::from_secs(30), true, stop)
 }
 
 fn self_test(session: &mut Session, stop: &AtomicBool) -> Result<()> {
@@ -296,7 +325,19 @@ pub fn run(
             .to_owned(),
         root: data.join("desktop/qwen"),
     };
-    let mut mailboxes = link::Mailboxes::new(Vec::new());
+    let mailboxes = link::Mailboxes::new(Vec::new());
+    answer(&install, mailboxes, actions, retry, automatic, show)
+}
+
+/// Sets up, and answers the apps, also while there is no runner.
+pub(crate) fn answer(
+    install: &impl Setup,
+    mut mailboxes: link::Mailboxes,
+    actions: &Receiver<Action>,
+    retry: bool,
+    automatic: &mut bool,
+    show: impl Fn(Status) + Sync,
+) -> Result<()> {
     let mut games: Vec<Game> = Vec::new();
     let mut panel = Panel::new(true);
     let mut speaker = Speaker::new();
@@ -364,9 +405,7 @@ pub fn run(
                             && download.is_none()
                             && games.iter().all(|game| game.reserved().is_none()) =>
                     {
-                        if install.root.exists() {
-                            fs::remove_dir_all(&install.root)?;
-                        }
+                        install.remove()?;
                         show(Status::Removed);
                         return Ok(());
                     }
@@ -486,7 +525,6 @@ pub fn run(
             if job.is_none() && running.is_none() && (requested || eligible.is_some()) {
                 let stop = &stop;
                 stop.store(false, Ordering::Release);
-                let install = &install;
                 let show = &show;
                 let setup = requested;
                 setting_up = setup;
