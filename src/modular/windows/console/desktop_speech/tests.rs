@@ -286,7 +286,7 @@ fn rig_at(
                 before: base,
                 after: base,
             };
-            let read = move || (!failed.load(Ordering::SeqCst)).then(&idle);
+            let read = move || (!failed.load(Ordering::SeqCst)).then(idle);
             Ok(thread::spawn(move || {
                 watch(read, |_| thread::sleep(ms(1)), &link);
             }))
