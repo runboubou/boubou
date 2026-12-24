@@ -922,6 +922,8 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
                 terminal = event.response
         if terminal is None or not terminal.usage:
             raise ValueError("Incomplete tool decision")
+        # Report the counts first. A refused decision used these tokens too.
+        yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
         details = terminal.incomplete_details
         if terminal.status == "incomplete" and (details is None or details.reason != "max_output_tokens"):
             raise ValueError("Incomplete tool decision")
@@ -947,7 +949,6 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             yield AssistantMessage(id=reply.id, content=model._assistant_content(reply.content), response_item=reply)
         else:
             yield ToolCall(item=result, response_item=result)
-        yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
         yield ProviderResponseEnd(status="incomplete", reason="max_output_tokens") if cut else ProviderResponseEnd()
 
     def native_events(stream):
