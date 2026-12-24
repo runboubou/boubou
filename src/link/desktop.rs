@@ -145,6 +145,24 @@ impl DesktopGroup {
         Ok(output)
     }
 
+    /// Finds and answers the games while there is no runner for any of them. `fix` tells them, and
+    /// those that say hello later, what to do. Without one, they only have to wait.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn wait(
+        &mut self,
+        fix: Option<&str>,
+        mut tick: impl FnMut(&mut Game) -> Result<()>,
+    ) -> Result<()> {
+        let fix = fix.unwrap_or(GETTING_READY);
+        find_games(&mut self.mailboxes, &mut self.games);
+        for game in &mut self.games {
+            game.link.ready = Ready::Refuse(protocol::Refusal::new(Code::NotReady, fix));
+            game.tell(fix);
+            tick(game)?;
+        }
+        Ok(())
+    }
+
     /// The folder of the game that the runner is for, and whether that game may start one now.
     pub(crate) fn selected_lease(&self) -> Option<(&Path, bool)> {
         let index = match &self.selected {
@@ -238,19 +256,21 @@ impl Game {
     }
 
     pub(crate) fn busy(&mut self, busy: bool) {
+        self.tell(if busy {
+            "BouBou is in use."
+        } else {
+            GETTING_READY
+        });
+    }
+
+    fn tell(&mut self, fix: &str) {
         if let Some(epoch) = self.link.epoch.as_mut()
             && let Some(error) = epoch.welcome.error.as_mut()
             && error.code == Code::NotReady
+            && error.fix != fix
         {
-            let fix = if busy {
-                "BouBou is in use."
-            } else {
-                GETTING_READY
-            };
-            if error.fix != fix {
-                error.fix = fix.into();
-                epoch.queue(Body::Welcome(epoch.welcome.clone()));
-            }
+            error.fix = fix.into();
+            epoch.queue(Body::Welcome(epoch.welcome.clone()));
         }
     }
 
