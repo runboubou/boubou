@@ -257,26 +257,44 @@ impl<'a> App<'a> {
     fn until(&mut self, epoch: &str, wanted: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let mail = self.mailbox.host();
-            if let Some(last) = mail.iter().rfind(|m| m["e"] == epoch) {
-                self.ack = last["s"].as_u64().unwrap();
-            }
-            self.welcomed |= mail.iter().any(|m| m["text"] == true);
-            if let Some(found) = mail.into_iter().find(&wanted) {
+            if let Some(found) = self.read(epoch).into_iter().find(&wanted) {
                 return found;
             }
             assert!(Instant::now() < deadline, "{:?}", self.mailbox.host());
-            if self.ack > 0 && self.sent.elapsed() > HEARTBEAT / 2 {
-                self.s += 1;
-                app(
-                    self.mailbox,
-                    self.version,
-                    [status(epoch, self.s, self.ack)],
-                );
-                self.sent = Instant::now();
-            }
-            thread::sleep(Duration::from_millis(5));
+            self.beat(epoch);
         }
+    }
+
+    /// Stays alive until something other than its mailbox has changed.
+    fn wait(&mut self, epoch: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline);
+            self.read(epoch);
+            self.beat(epoch);
+        }
+    }
+
+    fn read(&mut self, epoch: &str) -> Vec<Value> {
+        let mail = self.mailbox.host();
+        if let Some(last) = mail.iter().rfind(|m| m["e"] == epoch) {
+            self.ack = last["s"].as_u64().unwrap();
+        }
+        self.welcomed |= mail.iter().any(|m| m["text"] == true);
+        mail
+    }
+
+    fn beat(&mut self, epoch: &str) {
+        if self.ack > 0 && self.sent.elapsed() > HEARTBEAT / 2 {
+            self.s += 1;
+            app(
+                self.mailbox,
+                self.version,
+                [status(epoch, self.s, self.ack)],
+            );
+            self.sent = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 
     /// Acknowledges what it has read and sends a typed turn.
@@ -686,11 +704,6 @@ impl Hub {
         self.asked.lock().unwrap().len()
     }
 
-    /// Waits for one more connection than `before`.
-    fn asked_after(&self, before: usize) {
-        until(|| self.asked() > before);
-    }
-
     fn files(&self, sha256: &str) -> Value {
         json!([{"path": MODEL, "url": format!("http://127.0.0.1:{}/model", self.port),
             "size": 6, "sha256": sha256}])
@@ -767,10 +780,10 @@ fn the_mac_setup_waits_for_a_connection_and_goes_on_where_it_stopped() {
         reading.until(EPOCH, told(GETTING_READY));
 
         // The loop answers while the pauses grow, and the window does not promise a download.
-        until(|| shows(Status::Waiting));
+        reading.wait(EPOCH, || shows(Status::Waiting));
         let since = window.lock().unwrap().len();
         reading.heartbeats(EPOCH);
-        hub.asked_after(4);
+        reading.wait(EPOCH, || hub.asked() > 4);
         let steps: Vec<_> = hub.asked.lock().unwrap().iter().map(|a| a.0).collect();
         // 0.2, 0.4, 0.8 and 1.6 seconds.
         assert!(steps[4] - steps[0] > Duration::from_secs(2));
@@ -793,12 +806,12 @@ fn the_mac_setup_waits_for_a_connection_and_goes_on_where_it_stopped() {
 
         // After the fourth try the pause is 1.6 seconds. Retry now ends it.
         let before = hub.asked();
-        hub.asked_after(before + 3);
-        until(|| shows(Status::Waiting));
+        reading.wait(EPOCH, || hub.asked() > before + 3);
+        reading.wait(EPOCH, || shows(Status::Waiting));
         let since = Instant::now();
         hub.lost.store(false, Ordering::SeqCst);
         act(Action::Start);
-        hub.asked_after(before + 4);
+        until(|| hub.asked() > before + 4);
         assert!(since.elapsed() < Duration::from_secs(1));
 
         reading.until(EPOCH, welcomed(EPOCH));
