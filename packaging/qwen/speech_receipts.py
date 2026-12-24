@@ -128,7 +128,7 @@ def check_voices(speak_at_24k):
             unit.handlers = [SimpleNamespace(), handler]
             assert s2s_pipeline._build_pipeline_unit() is unit
         speech = speak(voice)
-        if name != "chatTTS":  # The Linux pin filled up every chunk of ChatTTS with silence.
+        if name != "chatTTS":  # 1.1.0 filled up every chunk of ChatTTS with silence.
             assert abs(len(speech) * 2 / 3 - count) <= 1, (name, len(speech), count)
         assert 0 <= len(speech) - 2 * RATE < 768, (name, len(speech))
         for tone in TONES if native > 2 * max(TONES) else TONES[:1]:
@@ -260,7 +260,7 @@ def check_realtime():
 
 
 def check_history(service, session, state, speech):
-    """The macOS pin keeps in history what the user heard, and can send the rest again."""
+    """The macOS and Linux pin keeps in history what the user heard, and can send the rest again."""
     import asyncio
 
     from openai.types.realtime import ConversationItemTruncateEvent

@@ -278,14 +278,14 @@ Boubou refuses audio settings that it cannot apply. These are accepted, and so i
 | `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. G.711 is not supported | 16 kHz for the session. A response uses the session's rate |
 | `session.audio.input.turn_detection.type` | `server_vad`, required whenever you send `turn_detection` settings. For [turns you end yourself](#requesting-a-reply-to-committed-speech), send `turn_detection: null` | `server_vad` |
 | `session.audio.input.turn_detection.eagerness`, `idle_timeout_ms` | Only `null` | `null` |
-| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS applies them: a whole number of at least 0 words, and a whole number of milliseconds above 0. Linux and Windows accept only 0 words and a `null` timeout | 0 words. 2000 on macOS, `null` elsewhere |
+| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS and Linux apply them: a whole number of at least 0 words, and a whole number of milliseconds above 0. Windows accepts only 0 words and a `null` timeout | 0 words. 2000 on macOS and Linux, `null` on Windows |
 | `session.audio.input.noise_reduction` | Only `null` | `null` |
 | `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` | `null` |
 | `session.audio.output.speed`, `response.audio.output.speed` | 1 | 1 |
 
 Anything else returns an `error` with `unsupported_parameter` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are unsupported, the error names one. Correct it and retry on the same connection.
 
-Some mistakes are refused without `error.code` or `error.param`: an interruption value that macOS does not accept, a `create_response` or `interrupt_response` that cannot be read as a boolean, such as `"maybe"`, `turn_detection` settings without a `type`, and text or a number where an object belongs.
+Some mistakes are refused without `error.code` or `error.param`: an interruption value that macOS or Linux does not accept, a `create_response` or `interrupt_response` that cannot be read as a boolean, such as `"maybe"`, `turn_detection` settings without a `type`, and text or a number where an object belongs.
 
 Use 24 kHz, the rate that OpenAI clients expect: set `format` for both `input` and `output`, and check it in `session.updated` before you send audio. A session direction runs at 16 kHz while its `format` or `rate` is left out. To return to 16 kHz, send `"format": null` or `"rate": null`. A `format` without a `rate` keeps the earlier rate.
 
@@ -501,7 +501,7 @@ On every platform, a required or named function, or one that the decision model 
 
 On Linux and macOS, and for Link on Windows, Boubou keeps `max_output_tokens` free for such a call when it is a number, otherwise 256 tokens. Earlier versions gave these calls at most 256 tokens. A large session value now takes that much room from the prompt, so one that fitted before can get `input_too_long`. Set a smaller `max_output_tokens` in the session, or in the `response.create` that asks for the call.
 
-On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`. There is one exception, on macOS with `turn_detection.min_interruption_words` above 0: if such a spoken reply was interrupted and then carried on, its delivered text stays as an assistant message with status `incomplete`.
+On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`. There is one exception, on macOS and Linux with `turn_detection.min_interruption_words` above 0: if such a spoken reply was interrupted and then carried on, its delivered text stays as an assistant message with status `incomplete`.
 
 A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities`, `decision_model` or `context_budget`.
 
