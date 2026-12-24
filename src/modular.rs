@@ -497,6 +497,17 @@ fn transcription_command(
     )
 }
 
+/// Gives the runner the codes that discovery lists, so it takes a language hint exactly when
+/// discovery says so.
+fn allow_language_hint(command: &mut Command, whisper: bool) {
+    if whisper {
+        let codes = LANGUAGES.map(|(code, _)| code).join(" ");
+        command.env("BOUBOU_LANGUAGE_CODES", codes);
+    } else {
+        command.env_remove("BOUBOU_LANGUAGE_CODES");
+    }
+}
+
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
@@ -563,7 +574,9 @@ fn start_transcription(
     let (entry, cache) = (dir.join(host.entry()), cache.to_owned());
     // Prepared once. A replacement starts from the same files.
     let launch = move || {
-        let command = transcription_command(&installed, &entry, &cache, &paths);
+        let mut command = transcription_command(&installed, &entry, &cache, &paths);
+        let whisper = matches!(backend, crate::serve::TranscriptionBackend::Whisper);
+        allow_language_hint(&mut command, whisper);
         Server::start_transcription(command, Duration::from_secs(300), stopped)
     };
     Ok((launch()?, backend, launch))
@@ -673,6 +686,15 @@ fn combined_commands(
         "Incomplete speech and transcription inventory"
     );
     let (speech, transcription) = paths.split_at(POCKET_SPEECH_ASSET_COUNT);
+    let mut transcription = private_command(
+        installed,
+        transcription_entry,
+        cache,
+        transcription,
+        chat::PrivateApi::Transcription,
+    );
+    let whisper = matches!(backend, crate::serve::TranscriptionBackend::Whisper);
+    allow_language_hint(&mut transcription, whisper);
     Ok((
         private_command(
             installed,
@@ -681,13 +703,7 @@ fn combined_commands(
             speech,
             chat::PrivateApi::Speech,
         ),
-        private_command(
-            installed,
-            transcription_entry,
-            cache,
-            transcription,
-            chat::PrivateApi::Transcription,
-        ),
+        transcription,
     ))
 }
 
@@ -2023,6 +2039,7 @@ pub fn run(
     } else {
         None
     };
+    let public_id = if pipeline.is_empty() { id } else { "custom" };
     // Prepared once. A replacement starts from the same files.
     let command = || {
         let mut command = chat::Server::command(installed.join("bin/python3"));
@@ -2035,6 +2052,7 @@ pub fn run(
         // Later options replace earlier ones: the voice replaces the model's own speaker, and
         // pipeline options replace both.
         voices.configure(&mut command, id, cache, explicit_language);
+        allow_language_hint(&mut command, whisper(public_id));
         command
             .args(pipeline)
             .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" })
@@ -2071,7 +2089,7 @@ pub fn run(
             drop(session);
             let service = |server: &Server| {
                 let profile = crate::serve::Profile {
-                    id: if pipeline.is_empty() { id } else { "custom" },
+                    id: public_id,
                     tools: uses_packaged_llm(pipeline),
                     decision_model: decision.is_some(),
                     beside: options.beside(),
@@ -2325,6 +2343,13 @@ mod tests {
             &paths,
             crate::serve::TranscriptionBackend::Whisper,
         )?;
+        let hint = std::ffi::OsStr::new("BOUBOU_LANGUAGE_CODES");
+        let codes = LANGUAGES.map(|(code, _)| code).join(" ");
+        assert_eq!(speech.get_envs().find(|(name, _)| *name == hint), None);
+        assert_eq!(
+            transcription.get_envs().find(|(name, _)| *name == hint),
+            Some((hint, Some(codes.as_ref())))
+        );
         for (command, verb, selected) in [
             (speech, "serve-speech", &paths[..3]),
             (transcription, "serve-transcription", &paths[3..]),
@@ -2378,6 +2403,11 @@ mod tests {
         );
         assert!(stt_args.contains(&transcription_entry.as_os_str()));
         assert!(stt_args.ends_with(&[paths[3].as_os_str()]));
+        // Parakeet takes no hint, whatever the shell says.
+        assert_eq!(
+            transcription.get_envs().find(|(name, _)| *name == hint),
+            Some((hint, None))
+        );
         assert!(
             combined_commands(
                 installed,

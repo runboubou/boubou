@@ -554,6 +554,16 @@ class Tiny(WhisperSTTHandler):
         return audio
 
 
+def check_language_codes():
+    """The gateway's tests hold its list to the one in the API description. Here that is the pinned model's."""
+    from mlx_audio.stt.models.whisper.tokenizer import LANGUAGES
+
+    spec = json.loads((Path(__file__).resolve().parents[2] / "docs/openapi.json").read_text())
+    get = spec["paths"]["/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]
+    codes = get["examples"]["transcription_only"]["value"]["transcription"]["language_codes"]
+    assert sorted(codes) == sorted(LANGUAGES), set(codes) ^ set(LANGUAGES)
+
+
 async def check_languages(read_aloud):
     """A file reports only what the pinned Whisper handlers detected in it."""
     stop = Event()
@@ -1200,6 +1210,7 @@ if __name__ == "__main__":
         check_transcript()
         if "local_kokoro_voices" in entry:
             check_kokoro_voice(entry["local_kokoro_voices"], Path(directory, "kokoro"))
+            check_language_codes()
         asyncio.run(asyncio.wait_for(check_languages(entry["voice"].read_aloud), timeout=20))
 
         def launch(handler, names, *languages):

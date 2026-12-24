@@ -322,7 +322,16 @@
                           "verbose_json"
                         ],
                         "stream": false,
-                        "language_hint": false,
+                        "language_hint": true,
+                        "language_codes": [
+                          "en", "ja", "zh", "ko", "es", "fr", "de", "pt", "it", "ru", "nl", "hi", "ar", "my", "da",
+                          "fi", "el", "he", "id", "km", "lo", "ms", "no", "pl", "sw", "sv", "tl", "th", "tr", "vi",
+                          "ca", "uk", "cs", "ro", "hu", "ta", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk",
+                          "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk", "br", "eu", "is", "hy", "ne",
+                          "mn", "bs", "kk", "sq", "gl", "mr", "pa", "si", "sn", "yo", "so", "af", "oc", "ka", "be",
+                          "tg", "sd", "gu", "am", "yi", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "bo",
+                          "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue"
+                        ],
                         "max_file_bytes": 26214400,
                         "max_body_bytes": 27262976,
                         "max_seconds": 600
@@ -376,7 +385,16 @@
                           "verbose_json"
                         ],
                         "stream": false,
-                        "language_hint": false,
+                        "language_hint": true,
+                        "language_codes": [
+                          "en", "ja", "zh", "ko", "es", "fr", "de", "pt", "it", "ru", "nl", "hi", "ar", "my", "da",
+                          "fi", "el", "he", "id", "km", "lo", "ms", "no", "pl", "sw", "sv", "tl", "th", "tr", "vi",
+                          "ca", "uk", "cs", "ro", "hu", "ta", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk",
+                          "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk", "br", "eu", "is", "hy", "ne",
+                          "mn", "bs", "kk", "sq", "gl", "mr", "pa", "si", "sn", "yo", "so", "af", "oc", "ka", "be",
+                          "tg", "sd", "gu", "am", "yi", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "bo",
+                          "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue"
+                        ],
                         "max_file_bytes": 26214400,
                         "max_body_bytes": 27262976,
                         "max_seconds": 600
@@ -3396,7 +3414,16 @@
             "const": false
           },
           "language_hint": {
-            "const": false
+            "type": "boolean",
+            "description": "True when a transcription can name the language of its recording in `language`. Check it before you send one."
+          },
+          "language_codes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "The codes that `language` takes. Present only when `language_hint` is true. They say nothing about Realtime sessions."
           },
           "max_file_bytes": {
             "const": 26214400,
@@ -3715,7 +3742,7 @@
       },
       "TranscriptionRequest": {
         "type": "object",
-        "description": "Send one `file` part and each setting at most once, as text fields. Other fields are ignored. `timestamp_granularities`, `timestamp_granularities[]`, `include`, `include[]`, `chunking_strategy`, `known_speaker_names`, `known_speaker_names[]`, `known_speaker_references` and `known_speaker_references[]` get `unsupported_parameter`.",
+        "description": "Send one `file` part and each setting at most once, as text fields. Other fields are ignored. `timestamp_granularities`, `timestamp_granularities[]`, `include`, `include[]`, `chunking_strategy`, `known_speaker_names`, `known_speaker_names[]`, `known_speaker_references` and `known_speaker_references[]` get `unsupported_parameter`. So do `languages` and `languages[]` unless they are blank. With a nonblank `language` as well, they get `invalid_request`.",
         "required": [
           "file"
         ],
@@ -3740,8 +3767,7 @@
           },
           "language": {
             "type": "string",
-            "description": "Must be empty or whitespace. Other text gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
-            "pattern": "^\\s*$"
+            "description": "The language of the recording: one code from `transcription.language_codes` in `GET /capabilities`, in any case, with surrounding whitespace allowed. Any other text gets `unsupported_parameter`, and so does every nonblank value while `transcription.language_hint` is false. Blank means that no language is named."
           },
           "prompt": {
             "type": "string",
@@ -3790,7 +3816,8 @@
             "const": "transcribe"
           },
           "language": {
-            "type": "string"
+            "type": "string",
+            "description": "The language that the recognizer detected. Empty without a fresh, unambiguous detection, and always when the request named a `language`."
           },
           "duration": {
             "type": "number",

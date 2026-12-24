@@ -331,6 +331,16 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// Whisper Large V3 Turbo is the only packaged recognizer that can be told the language of a file.
+/// `modular::allow_language_hint` gives its runner the same codes.
+fn allow_language_hint(capabilities: &mut serde_json::Value) {
+    if capabilities["components"]["stt"] == "whisper-large-v3-turbo" {
+        let codes = crate::modular::LANGUAGES.map(|(code, _)| code);
+        capabilities["transcription"]["language_hint"] = true.into();
+        capabilities["transcription"]["language_codes"] = codes.as_slice().into();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum TranscriptionBackend {
     Whisper,
@@ -470,6 +480,7 @@ impl Api {
             "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
             "speech": null, "realtime": null
         });
+        allow_language_hint(&mut result);
         let beside = self.profile.beside;
         if !beside.transcription {
             result["transcription"] = serde_json::Value::Null;
@@ -531,6 +542,7 @@ impl Api {
         result["components"] = serde_json::json!({
             "stt": stt, "llm": null, "tts": null
         });
+        allow_language_hint(&mut result);
         result["speech"] = serde_json::Value::Null;
         result["realtime"] = serde_json::Value::Null;
         result
@@ -3735,7 +3747,9 @@ mod tests {
                     "transcription": {
                         "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
                         "formats": ["json", "text", "verbose_json"], "stream": false,
-                        "language_hint": false, "max_file_bytes": MAX_FILE_BYTES,
+                        "language_hint": true,
+                        "language_codes": crate::modular::LANGUAGES.map(|(code, _)| code).as_slice(),
+                        "max_file_bytes": MAX_FILE_BYTES,
                         "max_body_bytes": upload::MAX_TRANSCRIPTION_BODY, "max_seconds": MAX_SECONDS
                     },
                     "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
@@ -7281,6 +7295,64 @@ mod tests {
         assert!(unavailable["speech"].is_null());
         assert!(unavailable["realtime"].is_null());
         assert_eq!(unavailable["transcription"]["ready"], false);
+    }
+
+    #[test]
+    fn discovery_offers_a_language_hint_only_with_the_large_whisper() {
+        let api = |id: &'static str| {
+            let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+            api.profile.id = id;
+            api
+        };
+        let whisper = crate::modular::WHISPER_PROFILE;
+        let pocket = crate::modular::POCKET_SPEECH_PROFILE;
+        let (heard, parakeet) = (
+            TranscriptionBackend::Whisper,
+            TranscriptionBackend::Parakeet,
+        );
+        let tiny = crate::profiles::presets()
+            .iter()
+            .find(|preset| preset.stt == "whisper-tiny")
+            .unwrap()
+            .id;
+        let full = |id| api(id).capabilities("idle");
+        for (name, capabilities, hint) in [
+            // Linux runs Parakeet in every full service.
+            ("full", full(whisper), !cfg!(target_os = "linux")),
+            ("Parakeet", full("kokoro:82m"), false),
+            ("whisper-tiny", full(tiny), false),
+            ("pipeline options", full("custom"), false),
+            (
+                "transcription",
+                api(whisper).transcription_capabilities("idle", heard),
+                true,
+            ),
+            (
+                "both",
+                api(pocket).combined_capabilities(&api(whisper), "idle", heard),
+                true,
+            ),
+            (
+                "Linux transcription",
+                api(pocket).transcription_capabilities("idle", parakeet),
+                false,
+            ),
+            (
+                "Linux both",
+                api(pocket).combined_capabilities(&api(pocket), "idle", parakeet),
+                false,
+            ),
+        ] {
+            let offer = &capabilities["transcription"];
+            assert_eq!(offer["language_hint"], hint, "{name}");
+            let codes = crate::modular::LANGUAGES.map(|(code, _)| code);
+            let listed = hint.then(|| codes.as_slice().into());
+            assert_eq!(offer.get("language_codes"), listed.as_ref(), "{name}");
+        }
+        // An operation that is not offered stays null.
+        let mut api = api(whisper);
+        api.profile.beside.transcription = false;
+        assert!(api.capabilities("idle")["transcription"].is_null());
     }
 
     #[test]
