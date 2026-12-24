@@ -39,6 +39,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Wdk_Graphics_Direct3D",
 ] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",

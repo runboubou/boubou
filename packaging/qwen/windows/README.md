@@ -406,8 +406,9 @@ and confirms exactly one physical adapter per candidate through
 [the Windows physical adapter count query](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_kmtqueryadapterinfotype).
 The selected LUID and node zero go through the private handoff. Startup
 stops on an invalid candidate, a linked adapter, or a stale inventory.
-The desktop app also requires 7,680 MiB of video memory and driver 616.92 on
-the chosen card, and its menu says which one is missing. `boubou run` does not.
+The desktop app also requires Windows 11 (build 22000) on an x64 PC, and 7,680 MiB
+of video memory and driver 616.92 on the chosen card. Its menu says which one is
+missing. `boubou run` does not require them.
 
 Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
 the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)
