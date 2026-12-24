@@ -458,7 +458,12 @@ fn download_stream(
     observe: &dyn Fn(u64) -> Result<()>,
 ) -> Result<()> {
     progress.status(&format!("Connecting to download server for {}", spec.name));
-    let (response, start) = stream::open(client.get(spec.url), spec.name, spec.size, offset)?;
+    let (response, start) = stream::open(
+        client.get(spec.url),
+        spec.name,
+        spec.size,
+        offset..spec.size,
+    )?;
     progress.status(&format!("Receiving {}", spec.name));
 
     let mut file = OpenOptions::new()
