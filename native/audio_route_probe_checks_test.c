@@ -217,6 +217,74 @@ static void check_verdicts(void) {
     assert(probe_verdict(&run) == PROBE_INCONCLUSIVE);
 }
 
+static void check_stop(void) {
+    assert(probe_lost(0, false, false) && probe_lost(0, true, true));
+    assert(probe_lost(1, true, false) && probe_lost(-1, true, false));
+    assert(!probe_lost(1, true, true) && !probe_lost(1, false, false) && !probe_lost(-1, false, false));
+
+    // Only the first loss stops the session, and a signal without a loss does not use that up.
+    struct probe_stop stop = {0};
+    assert(!probe_stop_begin(&stop, PROBE_DEVICE_LIST, false, false, 90));
+    assert(!stop.signal);
+    assert(probe_stop_begin(&stop, PROBE_DEVICE_ALIVE, true, false, 100));
+    assert(!probe_stop_begin(&stop, PROBE_DEVICE_LIST, true, true, 110));
+    assert(stop.signal == PROBE_DEVICE_ALIVE && stop.input_lost && !stop.output_lost);
+    assert(stop.signal_ticks == 100 && !stop.stopped_ticks);
+    struct probe_stop begun = stop;
+    probe_stop_end(&stop, true, 0, 0, 120);
+    for (int unit = -1; unit <= 1; unit += 2) {
+        probe_stop_end(&stop, false, unit, 0, 120);
+        probe_stop_end(&stop, false, 0, unit, 120);
+    }
+    assert(!stop.stopped_ticks);
+    probe_stop_end(&stop, false, 0, 0, 130);
+    assert(stop.stopped_ticks == 130 && stop.signal_ticks == 100);
+
+    // Nothing was lost.
+    struct probe_run run = started();
+    run.stop_on_loss = true;
+    assert(probe_verdict(&run) == PROBE_CLEAN);
+
+    // The session stops and leaves its devices, although the poll never missed them.
+    struct probe_sample sample = steady();
+    sample.input = sample.output = idle;
+    for (int direction = 0; direction < 2; direction++) {
+        run = started();
+        run.stop_on_loss = true;
+        struct probe_stop lost = stop;
+        lost.input_lost = !direction;
+        lost.output_lost = direction;
+        probe_note_stop(&run, lost);
+        assert(run.input_lost == !direction && run.output_lost == direction);
+        for (int i = 0; i < 2 * PROBE_GAP_SAMPLES; i++) probe_observe(&run, sample);
+        assert(probe_verdict(&run) == PROBE_ROUTE_LOST);
+        // A later switch still counts.
+        sample.input = other;
+        probe_observe(&run, sample);
+        sample.input = idle;
+        probe_observe(&run, sample);
+        assert(probe_verdict(&run) == PROBE_UNEXPECTED_SWITCH);
+    }
+
+    // The loss came, but no stop, or one that did not end. A switch still counts.
+    sample = steady();
+    sample.input_present = sample.census_same = false;
+    for (int signalled = 0; signalled < 2; signalled++) {
+        run = started();
+        run.stop_on_loss = true;
+        if (signalled) probe_note_stop(&run, begun);
+        probe_observe(&run, sample);
+        assert(probe_verdict(&run) == PROBE_INCONCLUSIVE);
+        probe_read_back(&run, other, selected);
+        assert(probe_verdict(&run) == PROBE_UNEXPECTED_SWITCH);
+    }
+
+    assert(!strcmp(probe_signal_name(PROBE_NO_SIGNAL), "none"));
+    assert(!strcmp(probe_signal_name(PROBE_DEVICE_ALIVE), "device-alive"));
+    assert(!strcmp(probe_signal_name(PROBE_DEVICE_LIST), "device-list"));
+    assert(!strcmp(probe_signal_name(PROBE_POLL), "poll"));
+}
+
 static void check_names(void) {
     // Tests of a run rely on these numbers. 1 and 2 belong to setup failures and bad arguments.
     assert(PROBE_CLEAN == 0 && PROBE_ROUTE_LOST == 3 && PROBE_UNEXPECTED_SWITCH == 4 && PROBE_INCONCLUSIVE == 5);
@@ -242,6 +310,7 @@ int main(void) {
     check_markers();
     check_devices();
     check_verdicts();
+    check_stop();
     check_names();
     return 0;
 }
