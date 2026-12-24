@@ -142,9 +142,12 @@ impl Speech {
 /// An echo canceller needs about a second of reply to find the echo path. Until two seconds of
 /// audible reply have played, speech counts only after half a second without playback. Even then,
 /// echo can leak through briefly as a reply starts or resumes, so speech over it must be clear.
+/// Speech that began before the playback may go on for a moment, so that it can open its turn.
 struct Gate {
     audible: u32,
     quiet: u32,
+    /// For how many more microphone frames that speech counts.
+    finishing: u32,
 }
 
 impl Gate {
@@ -154,6 +157,8 @@ impl Gate {
     /// Speech probabilities; echo leaks in a real room scored up to 0.75, people over 0.8.
     const SPEECH: f32 = 0.5;
     const OVER_REPLY: f32 = 0.8;
+    /// In 20 ms microphone frames: as long as speech takes to open a turn.
+    const FINISH: u32 = crate::voice::START_FRAMES as u32;
 
     /// Counts one 10 ms playback chunk.
     fn render(&mut self, audible: bool) {
@@ -165,12 +170,17 @@ impl Gate {
         }
     }
 
-    fn near_end(&self, score: f32) -> bool {
-        if self.quiet >= Self::SETTLED {
-            score >= Self::SPEECH
+    /// Decides on one microphone frame. The first one refused ends the speech.
+    fn near_end(&mut self, score: f32) -> bool {
+        let finishing = if score < Self::SPEECH {
+            0
+        } else if self.quiet >= Self::SETTLED {
+            Self::FINISH + 1
         } else {
-            self.audible >= Self::CONVERGED && score >= Self::OVER_REPLY
-        }
+            self.finishing
+        };
+        self.finishing = finishing.saturating_sub(1);
+        finishing > 0 || self.audible >= Self::CONVERGED && score >= Self::OVER_REPLY
     }
 }
 
@@ -179,6 +189,7 @@ impl Default for Gate {
         Self {
             audible: 0,
             quiet: Self::SETTLED,
+            finishing: 0,
         }
     }
 }
@@ -274,6 +285,7 @@ impl NativeCapture {
         }
         if flags & SPEECH_UNAVAILABLE == 0 {
             self.speech = None;
+            self.gate.finishing = 0;
             return flags & SPEECH_PRESENT != 0;
         }
         let score = self.speech.get_or_insert_with(Speech::default).push(pcm);
@@ -885,6 +897,7 @@ mod tests {
             gate.near_end(0.6),
             "a turn may start once playback has stopped"
         );
+        assert!(!gate.near_end(0.4));
         for _ in 0..Gate::CONVERGED {
             gate.render(true);
         }
@@ -899,6 +912,53 @@ mod tests {
     }
 
     #[test]
+    fn only_speech_from_before_the_playback_goes_on_and_not_for_long() {
+        // Whether each frame counts, for these scores after the first sound.
+        let heard = |before: &[f32], after: &[f32]| {
+            let mut gate = Gate::default();
+            for &score in before {
+                gate.near_end(score);
+            }
+            (after.iter())
+                .map(|&score| {
+                    gate.render(true);
+                    gate.render(true);
+                    gate.near_end(score)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            heard(&[0.6], &[0.6; 7]),
+            [true, true, true, true, true, false, false]
+        );
+        assert_eq!(heard(&[0.6], &[0.5, 0.4, 0.9]), [true, false, false]);
+        assert_eq!(heard(&[0.6, 0.4], &[0.9; 2]), [false; 2]);
+        assert_eq!(heard(&[], &[0.9; 2]), [false; 2]);
+    }
+
+    #[test]
+    fn speech_that_began_before_the_reply_opens_its_turn() {
+        use crate::voice::{FRAME, START_FRAMES, Segment, Voice};
+        // Speech without a pause, of which so many frames come before the first sound.
+        for before in 0..START_FRAMES {
+            let (mut gate, mut voice) = (Gate::default(), Voice::new());
+            let mut opened = None;
+            for frame in 0..50 {
+                if frame >= before {
+                    gate.render(true);
+                    gate.render(true);
+                }
+                let pcm = vec![frame as i16; FRAME];
+                if let Some(Segment::Start(pcm)) = voice.push(pcm, gate.near_end(0.9)).unwrap() {
+                    opened = Some((frame + 1, pcm[0], pcm.len()));
+                }
+            }
+            let whole = (START_FRAMES, 0, START_FRAMES * FRAME);
+            assert_eq!(opened, (before > 0).then_some(whole), "{before}");
+        }
+    }
+
+    #[test]
     fn unavailable_system_vad_uses_echo_gated_pcm_instead() {
         let mut capture = NativeCapture::default();
         let silence = [0; 320];
@@ -906,6 +966,13 @@ mod tests {
             capture.near_end(1, &silence),
             "a system decision takes precedence"
         );
+        assert!(capture.gate.near_end(0.6));
+        assert!(capture.near_end(5, &silence));
+        assert!(
+            !capture.gate.near_end(0.9),
+            "a system decision ends the speech that the fallback heard"
+        );
+        capture = NativeCapture::default();
         assert!(
             !capture.near_end(3, &silence),
             "a stale system speech flag must not turn silent fallback PCM into speech"
