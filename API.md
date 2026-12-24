@@ -383,6 +383,8 @@ A number that is not accepted returns an `error` with `invalid_value` in `error.
 
 A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. This has not been tried on Windows yet.
 
+A `response.create` right after a reply, without a new message, gives another reply. Say in its `instructions` what it is for.
+
 ## Requesting a reply to committed speech
 
 Your app can end each turn itself, for example with a push-to-talk button, if `realtime.turn_detection` in [capabilities](#discover-before-recording) lists `manual`. That is only the name in capabilities, not a value to send:
