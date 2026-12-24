@@ -1,0 +1,358 @@
+//! `boubou run` with a slow runner, from its first line to a typed turn. Only the model files and
+//! the audio devices are not real.
+use super::{shared_folder::*, *};
+use crate::{
+    audio::CaptureFrame,
+    link::Answering,
+    live::{Controls, Intent, Model, drive, tests::DeviceQueue},
+    modular::{Voices, run_with},
+    talk::Panel,
+    test_support::write_program,
+};
+use std::{
+    net::TcpListener,
+    thread::{self, Scope, ScopedJoinHandle},
+};
+use tungstenite::Message as Frame;
+
+const EPOCH: &str = "k3h9x0qa";
+
+/// Loads until the file `loaded` appears, then passes each connection on to the test's own port.
+const RUNNER: &str = r#"
+import os, pathlib, socket, sys, threading, time
+folder = pathlib.Path(__file__).parent
+assert os.environ["BOUBOU_LINK_KEY"]
+while not (folder / "loaded").exists():
+    time.sleep(0.01)
+def pump(source, target):
+    try:
+        while data := source.recv(65536):
+            target.sendall(data)
+        target.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+listener = socket.socket(fileno=int(os.environ["BOUBOU_RUNNER_SOCKET"]))
+listener.listen()
+while True:
+    client = listener.accept()[0]
+    server = socket.create_connection(("127.0.0.1", int((folder / "port").read_text())))
+    for pair in ((client, server), (server, client)):
+        threading.Thread(target=pump, args=pair, daemon=True).start()
+"#;
+
+/// The packaged runner and the installed runtime.
+struct Package {
+    folder: Mailbox,
+    listener: TcpListener,
+}
+
+impl Package {
+    fn new() -> Self {
+        let folder = Mailbox::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(folder.0.join("port"), port.to_string()).unwrap();
+        fs::write(folder.0.join("mac.py"), RUNNER).unwrap();
+        let digest = "a".repeat(64);
+        let runtime =
+            json!({"size": 1, "sha256": digest, "tree_sha256": digest, "min_macos": "15"});
+        fs::write(folder.0.join("runtime.json"), runtime.to_string()).unwrap();
+        fs::create_dir(folder.0.join("bin")).unwrap();
+        write_program(
+            &folder.0.join("bin/python3"),
+            "#!/bin/sh\nexec python3 \"$@\"\n",
+        );
+        Self { folder, listener }
+    }
+
+    fn loaded(&self) {
+        fs::write(self.folder.0.join("loaded"), "").unwrap();
+    }
+
+    /// Answers each conversation of the runner as `Scripted` does.
+    fn serve(&self) {
+        let listener = self.listener.try_clone().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = tungstenite::accept(stream.unwrap()) else {
+                    continue;
+                };
+                let mut host = Scripted::default();
+                let mut events = vec![json!({"type": "session.created",
+                    "session": {"id": "session", "type": "realtime"}})];
+                loop {
+                    for event in events.drain(..) {
+                        let _ = socket.send(Frame::Text(event.to_string().into()));
+                    }
+                    match socket.read() {
+                        Ok(Frame::Text(text)) => {
+                            host.send_event(serde_json::from_str(&text).unwrap())
+                                .unwrap();
+                            events.extend(host.events.drain(..));
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+    }
+}
+
+struct NoKeys;
+
+impl Controls for NoKeys {
+    fn next(&mut self, _panel: &mut Panel) -> Result<Option<Intent>> {
+        thread::sleep(Duration::from_millis(5));
+        Ok(None)
+    }
+}
+
+fn run(
+    home: &Home,
+    package: &Package,
+    stopped: &AtomicBool,
+    prepared: Receiver<Result<()>>,
+    opened: Receiver<()>,
+) -> Result<()> {
+    let folder = &package.folder.0;
+    run_with(
+        "kokoro:82m",
+        &folder.join("cache"),
+        true,
+        None,
+        false,
+        false,
+        &Voices::default(),
+        false,
+        &[],
+        Some(home.watch(&[])),
+        None,
+        stopped,
+        || {
+            prepared.recv().unwrap()?;
+            Ok((folder.clone(), folder.clone()))
+        },
+        |model: Model, game: Option<Answering>| {
+            opened.recv().unwrap();
+            let (_microphone, captured) = channel::<CaptureFrame>();
+            let mut game = game.map(Answering::finish).transpose()?;
+            let mut device = DeviceQueue::default();
+            drive(
+                model,
+                &mut device,
+                &captured,
+                stopped,
+                false,
+                game.as_mut(),
+                &mut NoKeys,
+            )
+        },
+    )
+    .inspect_err(|error| eprintln!("The run ended: {error:#}"))
+}
+
+/// `boubou run kokoro:82m` on a thread of its own. The model files are ready, and the audio
+/// devices open, once the test says so. A test that fails ends it too.
+struct Run<'a> {
+    prepare: Sender<Result<()>>,
+    open: Sender<()>,
+    stopped: &'a AtomicBool,
+    thread: Option<ScopedJoinHandle<'a, Result<()>>>,
+}
+
+impl<'a> Run<'a> {
+    fn start<'env>(
+        scope: &'a Scope<'a, 'env>,
+        home: &'a Home,
+        package: &'a Package,
+        stopped: &'a AtomicBool,
+    ) -> Self {
+        let ((prepare, prepared), (open, opened)) = (channel(), channel());
+        let thread = scope.spawn(move || run(home, package, stopped, prepared, opened));
+        Self {
+            prepare,
+            open,
+            stopped,
+            thread: Some(thread),
+        }
+    }
+
+    fn end(mut self) -> anyhow::Error {
+        self.thread.take().unwrap().join().unwrap().unwrap_err()
+    }
+
+    fn stop(self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let end = self.end();
+        assert!(end.is::<crate::Cancelled>(), "{end:#}");
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// An app that says hello and then sends its status, as a running one does.
+struct App<'a> {
+    mailbox: &'a Mailbox,
+    version: u64,
+    s: u64,
+    ack: u64,
+    /// Whether it ever got a successful welcome.
+    welcomed: bool,
+    sent: Instant,
+}
+
+impl<'a> App<'a> {
+    fn hello(mailbox: &'a Mailbox, version: u64, game: &str, epoch: &str) -> Self {
+        app(mailbox, version, [hello_as(game, epoch)]);
+        Self {
+            mailbox,
+            version,
+            s: 1,
+            ack: 0,
+            welcomed: false,
+            sent: Instant::now(),
+        }
+    }
+
+    fn until(&mut self, epoch: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mail = self.mailbox.host();
+            if let Some(last) = mail.iter().rfind(|m| m["e"] == epoch) {
+                self.ack = last["s"].as_u64().unwrap();
+            }
+            self.welcomed |= mail.iter().any(|m| m["text"] == true);
+            if let Some(found) = mail.into_iter().find(&wanted) {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "{:?}", self.mailbox.host());
+            if self.ack > 0 && self.sent.elapsed() > HEARTBEAT / 2 {
+                self.s += 1;
+                app(
+                    self.mailbox,
+                    self.version,
+                    [status(epoch, self.s, self.ack)],
+                );
+                self.sent = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for two more heartbeats, and returns the last.
+    fn heartbeats(&mut self, epoch: &str) -> u64 {
+        let mut last = 0;
+        for _ in 0..3 {
+            let beat = self.until(epoch, |m| {
+                m["t"] == "status" && m["s"].as_u64() > Some(last)
+            });
+            last = beat["s"].as_u64().unwrap();
+        }
+        last
+    }
+}
+
+fn code(epoch: &str, code: &str) -> impl Fn(&Value) -> bool {
+    move |m| m["t"] == "welcome" && m["e"] == epoch && m["error"]["code"] == code
+}
+
+#[test]
+fn an_app_waits_through_a_slow_start_and_then_completes_a_typed_turn() {
+    for version in [1, 2] {
+        let (home, package) = (Home::new(), Package::new());
+        package.serve();
+        let stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let run = Run::start(scope, &home, &package, &stopped);
+            let reader = home.add(READER);
+            let began = Instant::now();
+            let mut reading = App::hello(&reader, version, READER, EPOCH);
+            let waiting = reading.until(EPOCH, code(EPOCH, "not_ready"));
+            assert!(began.elapsed() < 4 * HEARTBEAT);
+            // While the files are prepared, the runner loads and the audio devices open.
+            reading.heartbeats(EPOCH);
+            run.prepare.send(Ok(())).unwrap();
+            reading.heartbeats(EPOCH);
+            package.loaded();
+            let last = reading.heartbeats(EPOCH);
+            assert!(!reading.welcomed);
+
+            run.open.send(()).unwrap();
+            let welcome = reading.until(EPOCH, welcomed(EPOCH));
+            assert_eq!(welcome["b"], waiting["b"]);
+            assert!(welcome["s"].as_u64().unwrap() > last);
+            let ack = welcome["s"].as_u64().unwrap();
+            let s = reading.s + 1;
+            app(&reader, version, [status(EPOCH, s, ack), turn(s + 1)]);
+            reading.s = s + 1;
+            let say = reading.until(EPOCH, |m| m["t"] == "say" && m["final"] == true);
+            assert_eq!(
+                (&say["turn"], &say["text"]),
+                (&json!("g1"), &json!("Hello."))
+            );
+            run.stop();
+        });
+    }
+}
+
+#[test]
+fn an_app_with_another_id_is_refused_through_a_slow_start_and_after_it() {
+    let (home, package) = (Home::new(), Package::new());
+    package.serve();
+    let stopped = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let run = Run::start(scope, &home, &package, &stopped);
+        let reader = home.add(READER);
+        let mut other = App::hello(&reader, 2, "com.example.other", EPOCH);
+        let refused = other.until(EPOCH, code(EPOCH, "update_mod"));
+        assert!(refused["error"]["fix"].as_str().unwrap().contains(READER));
+        run.prepare.send(Ok(())).unwrap();
+        package.loaded();
+        run.open.send(()).unwrap();
+        // Longer than a waiting app needs for its welcome.
+        other.heartbeats(EPOCH);
+        other.heartbeats(EPOCH);
+        assert!(!other.welcomed);
+
+        let mut fixed = App::hello(&reader, 2, READER, "m4j0y1rb");
+        let welcome = fixed.until("m4j0y1rb", welcomed("m4j0y1rb"));
+        assert_eq!(welcome["b"], refused["b"]);
+        run.stop();
+    });
+}
+
+#[test]
+fn a_start_that_fails_or_is_cancelled_stops_answering() {
+    for cancelled in [false, true] {
+        let (home, package) = (Home::new(), Package::new());
+        let stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let run = Run::start(scope, &home, &package, &stopped);
+            let reader = home.add(READER);
+            let mut reading = App::hello(&reader, 2, READER, EPOCH);
+            reading.until(EPOCH, code(EPOCH, "not_ready"));
+            if cancelled {
+                run.prepare.send(Ok(())).unwrap();
+                reading.heartbeats(EPOCH);
+                stopped.store(true, Ordering::SeqCst);
+            } else {
+                run.prepare
+                    .send(Err(anyhow::anyhow!("No model files")))
+                    .unwrap();
+            }
+            let end = run.end();
+            assert_eq!(end.is::<crate::Cancelled>(), cancelled, "{end:#}");
+            // Nothing answers any more.
+            let last = reader.host();
+            assert!(!last.is_empty() && !reading.welcomed);
+            app(&reader, 2, [status(EPOCH, reading.s + 1, 1)]);
+            thread::sleep(2 * HEARTBEAT);
+            assert_eq!(reader.host(), last);
+        });
+    }
+}
