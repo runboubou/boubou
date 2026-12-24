@@ -325,7 +325,7 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 | --- | --- |
 | `done` | `text`, the complete model text, unchanged |
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
-| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure, or an answer cut off by its token limit or a full context). With a [deadline of your own](#set-the-deadline-of-a-request) it can also be `invalid`, and with a [token limit of your own](#limit-the-length-of-replies) `max_output_tokens`. |
+| `failed` | `reason` is `busy` (another request is pending), [`too_long`](#content-limit), `timeout` or `error` (runner failure, or an answer cut off by its token limit or a full context). With a [deadline of your own](#set-the-deadline-of-a-request) it can also be `invalid`, and with a [token limit of your own](#limit-the-length-of-replies) `max_output_tokens`. |
 
 The deadline is 30 seconds unless you [set another](#set-the-deadline-of-a-request). It starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
 
@@ -369,9 +369,9 @@ Linked llama.cpp runners count the selected request at the local server before g
 
 BouBou keeps every turn of the epoch word for word while it fits, however many there are. It never summarizes them. When a turn does not fit, BouBou removes enough of the oldest whole turns from the conversation history to make room. One turn is an event, or the state and the user's words, plus the replies, calls and results that followed. The instructions and the current turn always stay. A turn with an action result that may still need a reply goes last. Put lasting facts in `instructions` or repeat them in `state`. An app that wants a summary can request one with [`ask`](#isolated-text), giving it the text to summarize, and put the answer in `state` or `instructions`.
 
-If the current turn does not fit even alone, its reply fails without proposing an action. BouBou forgets that turn only, so a smaller one can work next. Reduce the state, the input or the offers.
+If the current turn does not fit even alone, its reply fails without proposing an action. BouBou forgets that turn only, so a smaller one can work next. Reduce the state, the input or the offers. If the reply limit takes most of the budget, lower `max_output_tokens` instead, [for one message](#set-another-limit-for-one-message) or, in a new epoch, [for every reply](#limit-the-length-of-replies).
 
-An `ask` never changes the history. If it does not fit, it fails with `too_long`. A failed count is a runtime error. It does not mean the request was too long and removes nothing.
+An `ask` never changes the history. If it does not fit, it fails with `too_long`. Shorten it or lower its reply limit in the same way. A failed count is a runtime error. It does not mean the request was too long and removes nothing.
 
 ### Choose the context budget
 
@@ -426,6 +426,10 @@ The limit must be below the [context budget](#choose-the-context-budget) in effe
 ```
 
 Only heartbeats follow in that epoch. Start a new epoch with another value.
+
+Do not use `maximum` itself. BouBou accepts it, but it leaves one token for the whole prompt, and even the shortest question needs more once it is formatted for the model. Ask for no more than your longest reply needs.
+
+If a confirmed limit leaves too little room, a turn [does not fit](#content-limit). Send it again with a [smaller limit of its own](#set-another-limit-for-one-message), or start a new epoch with a smaller `max_output_tokens` in `hello`.
 
 After the confirmation, BouBou marks each reply that reached the limit, even one without words:
 
