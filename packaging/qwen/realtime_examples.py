@@ -37,6 +37,7 @@ def linux_model(cuda, stack):
     server.parent.mkdir()
     server.write_text(f"#!{sys.executable} -IBS\n" + SERVER)
     server.chmod(0o700)
+    stack.enter_context(patch.dict("os.environ", CUDA_VISIBLE_DEVICES="0"))  # SERVER expects it.
     stack.enter_context(cuda.local_model(folder / "examples"))
 
     def connect(stop, prompts, replies, **shared):

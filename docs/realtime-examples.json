@@ -137,7 +137,7 @@
     },
     {
       "name": "truncate",
-      "about": "The user stops your player after 0.2 seconds of a reply that Boubou has already sent. No event answers a truncate: the next event answers the next message.",
+      "about": "The user stops your player after 0.2 seconds of a reply that Boubou has already sent. The conversation then keeps only the words that were heard. No event answers a truncate: the next event answers the next message.",
       "steps": [
         {"client": [
           {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What can I see?"}]}}
@@ -249,7 +249,7 @@
     },
     {
       "name": "refusals",
-      "about": "An error names the wrong field and your event_id. The whole event is refused: no setting changes, no reply starts and the connection stays open. The instructions sent with a wrong temperature never apply.",
+      "about": "An error has your event_id and names the wrong field in `param`. For the truncate without a position, `code` and `param` are null, so go by `type`. The whole event is refused: no setting changes, no reply starts and the connection stays open. The instructions sent with a wrong temperature never apply.",
       "steps": [
         {"client": [
           {"type": "session.update", "session": {"type": "realtime", "instructions": "You are a museum guide."}}
@@ -271,16 +271,16 @@
           {"type": "session.update", "session": {"type": "realtime", "max_output_tokens": 200}}
         ]},
         {"server": [
-          {"type": "error", "error": {"code": "unsupported_parameter", "param": "session.audio.input.format.type", "event_id": "g711"}},
-          {"type": "error", "error": {"code": "unsupported_parameter", "param": "session.audio.input.turn_detection.type", "event_id": "semantic"}},
-          {"type": "error", "error": {"code": "invalid_value", "param": "session.audio.input.turn_detection.type", "event_id": "no-type"}},
-          {"type": "error", "error": {"code": "invalid_value", "param": "session.audio.input.turn_detection.threshold", "event_id": "threshold"}},
-          {"type": "error", "error": {"code": "unsupported_parameter", "param": "session.audio.output.speed", "event_id": "speed"}},
-          {"type": "error", "error": {"code": "unsupported_parameter", "param": "session.temperature", "event_id": "temperature"}},
-          {"type": "error", "error": {"code": "invalid_value", "param": "session.max_output_tokens", "event_id": "limit"}},
-          {"type": "error", "error": {"code": "invalid_value", "param": "session.exact_instructions", "event_id": "exact"}},
-          {"type": "error", "error": {"code": "unsupported_parameter", "param": "response.temperature", "event_id": "reply"}},
-          {"type": "error", "error": {"type": "unknown_or_invalid_event", "event_id": "no-position"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "unsupported_parameter", "param": "session.audio.input.format.type", "event_id": "g711"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "unsupported_parameter", "param": "session.audio.input.turn_detection.type", "event_id": "semantic"}},
+          {"type": "error", "error": {"type": "unknown_or_invalid_event", "code": "invalid_value", "param": "session.audio.input.turn_detection.type", "event_id": "no-type"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value", "param": "session.audio.input.turn_detection.threshold", "event_id": "threshold"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "unsupported_parameter", "param": "session.audio.output.speed", "event_id": "speed"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "unsupported_parameter", "param": "session.temperature", "event_id": "temperature"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value", "param": "session.max_output_tokens", "event_id": "limit"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value", "param": "session.exact_instructions", "event_id": "exact"}},
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "unsupported_parameter", "param": "response.temperature", "event_id": "reply"}},
+          {"type": "error", "error": {"type": "unknown_or_invalid_event", "code": null, "param": null, "event_id": "no-position"}},
           {"type": "session.updated", "session": {"instructions": "You are a museum guide.", "max_output_tokens": 200}}
         ]}
       ]
