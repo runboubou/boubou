@@ -2,6 +2,7 @@ use super::*;
 use crate::gaps::Stats;
 use crate::windows::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use crate::windows::playback::PlaybackError;
+use crate::windows::turn::device::{DefaultDevice, LOOK, only};
 use crate::windows::turn::{FakeSink, Runner, Script, Talk, queue::Queue, request};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cpal::StreamInstant;
@@ -261,7 +262,7 @@ fn replies_show_as_text_without_a_speaker() {
     runner.events.extend(reply("b", &["Yes."], &[-1; 10]));
     let (result, out) = talk(
         &mut runner,
-        &mut None::<FakeSink>,
+        &mut only(None),
         &typed(&["Count to two.", "Again."]),
     );
     result.unwrap();
@@ -891,7 +892,7 @@ fn a_press_is_dropped_while_the_desktop_waits_for_a_game() {
 }
 
 #[test]
-fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
+fn a_games_speech_is_bounded_and_a_stuck_speaker_ends_the_run() {
     use super::desktop_trouble::Trouble;
 
     let run = |sink: &mut FakeSink, pcm: Option<Vec<i16>>| {
@@ -914,18 +915,110 @@ fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
     // A stall can also follow sleep, so the desktop does not blame the sound output.
     assert_eq!(trouble, Trouble::Failed);
     assert_eq!(stuck.writes, [2_400, 2_400, 200]);
-    // Silence is no stall, but a lost speaker ends even a silent game.
+    // Silence is no stall.
     assert_eq!(run(&mut FakeSink::default(), None).0, "end");
-    let mut lost = FakeSink {
-        lost: true,
-        ..FakeSink::default()
-    };
-    let (text, trouble) = run(&mut lost, None);
+}
+
+/// A linked game whose every pass is `F`.
+struct Passes<F>(F);
+
+impl<R, S, F: FnMut(&mut S, &mut Queue) -> Result<Floor>> Guest<R, S> for Passes<F> {
+    fn tick(
+        &mut self,
+        _: &mut R,
+        sink: &mut S,
+        queue: &mut Queue,
+        _: &mut impl Voice,
+        _: &mut Console<'_, impl Write>,
+    ) -> Result<Floor> {
+        (self.0)(sink, queue)
+    }
+}
+
+/// Runs a linked game on `sink` until `pass` returns none, with a clock that stands still.
+/// Returns what the runner was sent and what the console printed.
+fn linked<S: Sink>(
+    sink: &mut S,
+    mut pass: impl FnMut(&mut S, &mut Queue) -> Option<()>,
+) -> (Vec<Value>, String) {
+    let (mut runner, mut out) = (Script::default(), Vec::new());
+    let at = Instant::now();
+    converse(
+        &mut Passes(|sink: &mut S, queue: &mut Queue| {
+            Ok(pass(sink, queue).map_or(Floor::Release, |()| Floor::Game))
+        }),
+        &mut runner,
+        sink,
+        &mut None::<Held<Scripted>>,
+        &typed(&[]),
+        &mut out,
+        || at,
+    )
+    .unwrap();
+    (runner.sent, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn a_linked_game_goes_on_when_the_sound_output_changes_during_a_reply() {
+    let mut sink = DefaultDevice::new(|| Ok(FakeSink::default()));
+    sink.reopen(Instant::now() - LOOK).unwrap();
+    let (began, mut step) = (Instant::now(), 0);
+    let (sent, out) = linked(&mut sink, |sink, queue| {
+        step += 1;
+        match step {
+            1 => queue.push(vec![1; 4_800], Some("a")),
+            2 => {
+                sink.device().pending -= 2_400;
+                sink.device().lost = true;
+            }
+            // Until the new device is there.
+            _ if !sink.available() => {
+                assert!(began.elapsed() < Duration::from_secs(10), "no new device");
+                step = 2;
+            }
+            3 => queue.push(vec![1; 4_800], Some("a")),
+            4 => queue.finish(),
+            5 => {
+                assert!(sink.device().played.is_empty());
+                queue.push(vec![2; 4_800], Some("b"));
+                queue.finish();
+            }
+            6 => assert_eq!(sink.device().played, [2; 4_800]),
+            _ => return None,
+        }
+        Some(())
+    });
+    let heard = json!({"type":"conversation.item.truncate","event_id":crate::gaps::HEARD,
+        "item_id":"a","content_index":0,"audio_end_ms":100});
+    assert_eq!(sent, [heard]);
+    // One device after another is nothing to tell.
+    assert_eq!(out, "");
+}
+
+#[test]
+fn a_linked_game_goes_on_when_the_only_sound_output_is_lost_and_later_comes_back() {
+    let mut sink = only(Some(FakeSink::default()));
+    sink.device().lost = true;
+    let mut quiet = 0;
+    let (sent, out) = linked(&mut sink, |sink, queue| {
+        quiet += 1;
+        queue.push(vec![1; 4_800], Some("a"));
+        queue.finish();
+        match quiet {
+            0..50 => {}
+            // Something else found it.
+            50 => *sink = only(Some(FakeSink::default())),
+            _ => return None,
+        }
+        Some(())
+    });
     assert_eq!(
-        text,
-        "The Windows audio output was lost. Check the output device and restart."
+        out,
+        format!("{NO_SOUND}\nThere is a sound output now. The next reply plays on it.\n")
     );
-    assert_eq!(trouble, Trouble::Sound);
+    // The first reply was lost with the device. Nobody expected to hear the others.
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["audio_end_ms"], 0);
 }
 
 #[test]
@@ -940,7 +1033,7 @@ fn a_games_speech_without_a_speaker_neither_stalls_nor_ends_the_run() {
     let runner = &mut Takes::default();
     let error = visited(
         guest,
-        &mut None::<FakeSink>,
+        &mut only(None),
         none,
         runner,
         Instant::now(),
@@ -952,24 +1045,25 @@ fn a_games_speech_without_a_speaker_neither_stalls_nor_ends_the_run() {
 
 #[test]
 fn each_link_of_the_desktop_takes_the_output_that_is_the_default_then() {
-    let lost = FakeSink {
-        lost: true,
-        ..FakeSink::default()
-    };
     // The output changed, or the first one was connected, while no game was linked.
-    for mut sink in [Some(lost), None] {
+    for lost in [true, false] {
+        let mut sink = DefaultDevice::new(|| Ok(FakeSink::default()));
+        if lost {
+            sink.reopen(Instant::now()).unwrap();
+            sink.device().lost = true;
+        }
         let guest = Visit::new([Floor::Waiting, Floor::Game, Floor::Release], &[1; 100]);
         let none = &mut None::<Held<Scripted>>;
         let runner = &mut Takes::default();
         visited(guest, &mut sink, none, runner, Instant::now(), ms(10)).unwrap();
-        assert_eq!(sink.unwrap().played, [1; 100]);
+        assert_eq!(sink.device().played, [1; 100]);
     }
-    let mut sink = Some(FakeSink::default());
+    let mut sink = only(Some(FakeSink::default()));
     let guest = Visit::new([Floor::Game, Floor::Waiting, Floor::Release], &[]);
     let none = &mut None::<Held<Scripted>>;
     let runner = &mut Takes::default();
     visited(guest, &mut sink, none, runner, Instant::now(), ms(10)).unwrap();
-    assert!(sink.is_none(), "closed while no game is linked");
+    assert!(!sink.available(), "closed while no game is linked");
 }
 
 /// No game would hear of the failure, and none has to wait for the person to try again.

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+pub(in crate::windows) mod device;
 pub(in crate::windows) mod queue;
 
 use queue::Queue;
@@ -37,11 +38,20 @@ const NO_WORDS: &str = "No words were recognized. Hold the key and say that agai
 pub(in crate::windows) trait Sink {
     /// Lets go of the device while no game is linked, if `reopen` can take one again.
     fn close(&mut self) {}
-    fn reopen(&mut self) -> Result<(), PlaybackError> {
+    fn reopen(&mut self, _now: Instant) -> Result<(), PlaybackError> {
         Ok(())
     }
-
-    #[cfg(windows)]
+    /// Lets go of a lost device. `look` then finds another one.
+    fn release(&mut self) {}
+    /// Looks for a device from time to time while there is none, without waiting for it. Returns
+    /// whether one has just come.
+    fn look(&mut self, _now: Instant) -> bool {
+        false
+    }
+    /// A device may come at any moment, so speech should wait for it.
+    fn opening(&self) -> bool {
+        false
+    }
     fn available(&self) -> bool {
         true
     }
@@ -57,13 +67,6 @@ pub(in crate::windows) trait Sink {
     fn take_dropped(&mut self) -> Option<usize>;
     fn pending_samples(&self) -> Result<usize, PlaybackError>;
     fn check(&self) -> Result<(), PlaybackError>;
-}
-
-#[cfg(windows)]
-impl Device for super::playback::Speaker {
-    fn open() -> Result<Self, PlaybackError> {
-        Self::open()
-    }
 }
 
 #[cfg(windows)]
@@ -94,59 +97,6 @@ impl Sink for super::playback::Speaker {
 
     fn check(&self) -> Result<(), PlaybackError> {
         Self::check(self)
-    }
-}
-
-/// Opens the output device that is the default by then.
-pub(in crate::windows) trait Device: Sink + Sized {
-    fn open() -> Result<Self, PlaybackError>;
-}
-
-/// No output device: reply audio is dropped as it arrives, and only its text shows.
-impl<S: Device> Sink for Option<S> {
-    fn close(&mut self) {
-        *self = None;
-    }
-
-    fn reopen(&mut self) -> Result<(), PlaybackError> {
-        *self = match S::open() {
-            Err(PlaybackError::OutputUnavailable) => None,
-            device => Some(device?),
-        };
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn available(&self) -> bool {
-        self.as_ref().is_some_and(Sink::available)
-    }
-
-    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
-        self.as_mut().map_or(Ok(()), |sink| sink.enqueue(pcm))
-    }
-
-    fn finish(&mut self) -> Result<(), PlaybackError> {
-        self.as_mut().map_or(Ok(()), |sink| sink.finish())
-    }
-
-    fn take_stats(&mut self) -> Option<Stats> {
-        self.as_mut().and_then(|sink| sink.take_stats())
-    }
-
-    fn clear(&mut self) -> Result<(), PlaybackError> {
-        self.as_mut().map_or(Ok(()), |sink| sink.clear())
-    }
-
-    fn take_dropped(&mut self) -> Option<usize> {
-        self.as_mut().and_then(|sink| sink.take_dropped())
-    }
-
-    fn pending_samples(&self) -> Result<usize, PlaybackError> {
-        self.as_ref().map_or(Ok(0), |sink| sink.pending_samples())
-    }
-
-    fn check(&self) -> Result<(), PlaybackError> {
-        self.as_ref().map_or(Ok(()), |sink| sink.check())
     }
 }
 
@@ -461,7 +411,7 @@ pub(in crate::windows) struct Conversation {
     superseded: bool,
     /// A reply must be cancelled once the current event has been applied.
     cancel_due: bool,
-    /// What the runner must then know about speech that the event stopped.
+    /// What the runner must then know about speech that stopped.
     heard: Vec<Value>,
 }
 
@@ -547,7 +497,7 @@ impl Conversation {
     }
 
     /// Reads at most one runner event, applies it, and sends any cancel it made due, then how much
-    /// was heard of speech that it stopped.
+    /// was heard of speech that it or the loss of the output device stopped.
     pub(in crate::windows) fn poll(
         &mut self,
         runner: &mut impl Runner,
@@ -573,7 +523,6 @@ impl Conversation {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>> {
-        sink.check().map_err(playback)?;
         let mut output = None;
         if let Some(event) = event {
             self.last_progress = now;
@@ -583,6 +532,7 @@ impl Conversation {
         if self.queue.refill(sink, now)? {
             self.last_progress = now;
         }
+        self.heard.append(&mut self.queue.take_due());
         // An idle session may wait for the player as long as it likes.
         if self.idle(sink)? {
             self.last_progress = now;
@@ -628,7 +578,7 @@ impl Conversation {
             }
             Some(ReplyEvent::SpeechStarted) => {
                 let cut = !self.open.is_empty() || !self.queue.idle(sink)?;
-                self.heard = self.queue.clear(sink)?;
+                self.heard.append(&mut self.queue.clear(sink)?);
                 cut.then_some(Output::Interrupted)
             }
             Some(ReplyEvent::Heard(text)) => Some(Output::Heard(text)),
@@ -677,13 +627,6 @@ pub(in crate::windows) struct FakeSink {
     pub(in crate::windows) lost: bool,
     /// Hears audio as it plays: at once if `instant`, or when the test plays it.
     pub(in crate::windows) meter: Meter,
-}
-
-#[cfg(test)]
-impl Device for FakeSink {
-    fn open() -> Result<Self, PlaybackError> {
-        Ok(Self::default())
-    }
 }
 
 #[cfg(test)]

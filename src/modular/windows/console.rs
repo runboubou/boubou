@@ -23,6 +23,8 @@ pub(in crate::windows) mod live;
 pub(in crate::windows) mod mic;
 pub(in crate::windows) mod packets;
 
+#[cfg(windows)]
+use super::turn::device::DefaultDevice;
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
 use crate::gaps;
 use anyhow::{Result, bail, ensure};
@@ -139,6 +141,7 @@ fn take_turns<R: Holds, S: Sink>(
     let mut queue = Queue::default();
     let mut stuck = None;
     let mut closed = false;
+    let mut sound = sink.available();
     loop {
         // First, so nothing below uses a session that has just been replaced.
         match guest.tick(runner, sink, &mut queue, voice, &mut console)? {
@@ -152,12 +155,18 @@ fn take_turns<R: Holds, S: Sink>(
                     console.line(line)?;
                 }
                 if closed {
-                    sink.reopen().map_err(playback)?;
+                    sink.reopen(at).map_err(playback)?;
                     closed = false;
                 }
-                sink.check().map_err(playback)?;
-                if queue.refill(sink, at)? || queue.idle(sink)? {
+                let played = queue.refill(sink, at)?;
+                for event in queue.take_due() {
+                    runner.send_event(event)?;
+                }
+                if played || queue.idle(sink)? {
                     stuck = None;
+                }
+                if let Some(line) = sound_line(&mut sound, sink) {
+                    console.line(line)?;
                 }
                 ensure!(
                     at.saturating_duration_since(*stuck.get_or_insert(at)) < STALL,
@@ -210,8 +219,28 @@ fn take_turns<R: Holds, S: Sink>(
         // The runner waits briefly for an event, so this loop does not spin.
         let output = talk.poll(runner, sink, now())?;
         console.show(output)?;
+        if let Some(line) = sound_line(&mut sound, sink) {
+            console.line(line)?;
+        }
     }
 }
+
+/// What to tell the person once the sound output has gone or come back. A change from one device
+/// to another needs no words.
+fn sound_line(sound: &mut bool, sink: &impl Sink) -> Option<&'static str> {
+    if sink.opening() || sink.available() == *sound {
+        return None;
+    }
+    *sound = !*sound;
+    Some(if *sound {
+        "There is a sound output now. The next reply plays on it."
+    } else {
+        NO_SOUND
+    })
+}
+
+const NO_SOUND: &str =
+    "Cannot open a Windows sound output. Replies show as text only until there is one.";
 
 /// `text` on one line without control characters. Names and text from a game or the
 /// model could otherwise carry terminal commands, or fake a line of their own.
@@ -318,7 +347,7 @@ pub(in crate::windows) fn beside(
 
 /// Verifies and starts the installed runner, then talks with it until the
 /// typed input ends. Without a microphone the conversation is typed only, and
-/// without an output device replies show as text only. The
+/// without an output device replies show as text only until there is one. The
 /// job ends the runner tree if this process is killed. Ctrl+C stops the runner
 /// and returns `Cancelled`. A game that writes to a mailbox in its usual folder or
 /// in one of `game_folders` takes the conversation over until it stops. It can say
@@ -463,8 +492,8 @@ impl Source {
 /// Answers games for this user from the desktop app, with no console. The runner starts for a
 /// live game, and a game that says hello while it loads is told to wait. The player types in the
 /// game or, if it was offered voice, holds Right Ctrl in it. The first press opens the microphone,
-/// which closes with the runner session (#181 §3.6). Replies play on the output device when there
-/// is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
+/// which closes with the runner session (#181 §3.6). Replies play on the default output device while
+/// there is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
 /// Otherwise the error says why games get no answer, as when another BouBou already answers them.
 /// `source` is prepared first, and `controls` are for that.
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
@@ -599,8 +628,8 @@ pub(crate) fn serve(
             }
             return Err(error.into());
         }
-        let mut speaker = None::<Speaker>;
-        speaker.reopen().map_err(playback)?;
+        let mut speaker = DefaultDevice::new(Speaker::open);
+        speaker.reopen(Instant::now()).map_err(playback)?;
         let mut speech = desktop_speech::Speech::start(held_speech, voice_off, approvals.clone());
         let result = converse(
             &mut game,
@@ -685,13 +714,10 @@ fn host<W: Write>(
         owner.start(root, index, pin, linked, false, stop.clone())
     })?;
     // Look for the output device before the long model load.
-    let mut speaker = None::<Speaker>;
-    speaker.reopen().map_err(playback)?;
-    if speaker.is_none() {
-        let _ = writeln!(
-            status,
-            "Cannot open the Windows audio output. Replies will show as text only."
-        );
+    let mut speaker = DefaultDevice::new(Speaker::open);
+    speaker.reopen(Instant::now()).map_err(playback)?;
+    if !speaker.available() {
+        let _ = writeln!(status, "{NO_SOUND}");
     }
     beside(&stop, &mut answer, || {
         owner.connect(Duration::from_secs(300))

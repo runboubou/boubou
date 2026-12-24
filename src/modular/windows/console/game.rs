@@ -2,7 +2,10 @@
 //! typed, spoken and tool turns, and its replies play on the console's speaker.
 
 use super::super::runner::{Cancelled, Owner};
-use super::super::turn::{Requirement, Runner, Sink, Talk, queue::Queue};
+use super::super::turn::{
+    Requirement, Runner, Sink, Talk,
+    queue::{Outcome, Queue},
+};
 use super::{Actions, Approvals, Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::app::App;
 use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
@@ -195,16 +198,16 @@ impl<S: Sink> Host for Desk<'_, S> {
         self.runner.read()
     }
 
-    // The console loop checks the speaker after every pass and reports a lost one.
+    // The console loop replaces a lost speaker after every pass, and drops what it had left.
     fn playing(&self) -> bool {
         !self.queue.idle(&*self.sink).unwrap_or(false) || self.sink.check().is_err()
     }
 
     fn playback_outcome(&mut self) -> DeliveryStatus {
-        if self.sink.available() {
-            DeliveryStatus::Completed
-        } else {
-            DeliveryStatus::TextOnly
+        match self.queue.outcome() {
+            Outcome::Played => DeliveryStatus::Completed,
+            Outcome::Cut => DeliveryStatus::Interrupted,
+            Outcome::TextOnly => DeliveryStatus::TextOnly,
         }
     }
 
@@ -433,7 +436,7 @@ fn tick_game<S: Sink>(
 mod tests {
     use super::*;
     use crate::shared::link::DesktopKeyFixture;
-    use crate::windows::turn::{FakeSink, Holds, Script};
+    use crate::windows::turn::{FakeSink, Holds, Script, device::only};
 
     /// Presses once. Like `Lazy`, it clears the speaker but cannot reach the queue.
     struct Pressed;
@@ -492,6 +495,40 @@ mod tests {
             );
             queue.refill(&mut sink, Instant::now()).unwrap();
             assert_eq!((sink.played.len(), sink.pending), (played, 0));
+        }
+    }
+
+    #[test]
+    fn the_receipt_of_a_reply_says_what_became_of_its_audio() {
+        let now = Instant::now();
+        for (device, lost, status) in [
+            (true, false, DeliveryStatus::Completed),
+            (true, true, DeliveryStatus::Interrupted),
+            (false, false, DeliveryStatus::TextOnly),
+        ] {
+            let mut sink = only(device.then(FakeSink::default));
+            let mut queue = Queue::default();
+            queue.push(vec![1; 4_800], Some("said"));
+            queue.finish();
+            queue.refill(&mut sink, now).unwrap();
+            if device {
+                assert!(!queue.idle(&sink).unwrap());
+                if lost {
+                    sink.device().lost = true;
+                    queue.refill(&mut sink, now).unwrap();
+                } else {
+                    sink.device().pending = 0;
+                }
+            }
+            let mut desk = Desk {
+                runner: &mut Owner::default(),
+                sink: &mut sink,
+                queue: &mut queue,
+                desktop: true,
+                shown: Vec::new(),
+            };
+            assert!(!desk.playing());
+            assert_eq!(desk.playback_outcome(), status);
         }
     }
 
