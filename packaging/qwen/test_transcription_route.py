@@ -31,8 +31,9 @@ class TranscriptionRoute(unittest.TestCase):
                                            "param": param, "message": message}}, status_code=status,
                                 headers={"Cache-Control": "no-store"})
 
-        def transcribe(recording, response_format, left):
+        def transcribe(recording, response_format, left, hint):
             self.assertEqual(recording.read(), b"audio bytes")
+            self.assertEqual(hint, "")
             self.assertEqual(response_format, "json")
             self.assertFalse(left.is_set())
             return {"text": "Park Street."}
@@ -127,6 +128,40 @@ class PrivateTranscriptionApp(unittest.TestCase):
             self.assertEqual(len(recognize.call_args.args[0]), 160)
             for path in ("/v1/audio/speech", "/v1/realtime", "/docs", "/openapi.json", "/redoc"):
                 self.assertEqual(client.post(path, headers=headers).status_code, 404)
+
+    def test_language_hint_reaches_only_a_recognizer_with_codes(self):
+        def ask(client, *fields):
+            files = [("file", ("a.wav", self.recording())), *((name, (None, value)) for name, value in fields)]
+            response = client.post("/v1/audio/transcriptions", files=files,
+                                   headers={"boubou-runner-key": self.key.decode()})
+            error = response.json().get("error")
+            return (response.status_code, error["code"], error["param"]) if error else response.json()
+
+        several = [(("languages", "en"),), (("languages[]", "en"), ("languages[]", "de")),
+                   (("language", " "), ("languages", "en"))]
+        for codes in ((), ("fr", "th", "yue")):
+            recognize = Mock(return_value=("Bonjour.", "fr"))
+            with self.subTest(codes=codes), TestClient(voice._private_transcription_app(
+                    self.key, recognize, codes)) as client:
+                for value in ("xx", "auto", "th-TH", "thai", "fr,th", "fr th"):
+                    self.assertEqual(ask(client, ("language", value)), (400, "unsupported_parameter", "language"))
+                if not codes:
+                    self.assertEqual(ask(client, ("language", "fr")), (400, "unsupported_parameter", "language"))
+                self.assertEqual(ask(client, ("language", "fr"), ("language", "fr")),
+                                 (400, "invalid_request", "language"))
+                for fields in several:
+                    self.assertEqual(ask(client, *fields), (400, "unsupported_parameter", fields[-1][0]))
+                    self.assertEqual(ask(client, *fields[-1:], ("language", "fr")),
+                                     (400, "invalid_request", fields[-1][0]))
+                recognize.assert_not_called()
+                verbose = ("response_format", "verbose_json")
+                for value in ("fr", " TH ", "Yue\n") if codes else ():
+                    self.assertEqual(ask(client, ("language", value), verbose)["language"], "")
+                    self.assertEqual(recognize.call_args.kwargs, {"language": value.strip().lower()})
+                # The next file is detected afresh, and blank fields change nothing.
+                for fields in ((), (("language", " "), ("languages", ""), ("languages[]", " "), ("languages[]", ""))):
+                    self.assertEqual(ask(client, *fields, verbose)["language"], "fr")
+                    self.assertEqual(recognize.call_args.kwargs, {})
 
     def test_silence_has_no_words(self):
         recognize = Mock(return_value=("Thank you.", "en"))

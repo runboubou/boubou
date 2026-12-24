@@ -3337,7 +3337,13 @@ def register_idle(app, wait_for_idle):
         return Response(status_code=204 if await asyncio.to_thread(wait_for_idle) else 503)
 
 
-def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes):
+def language_codes():
+    """The languages a file may name, for a recognizer that can be told one. Boubou passes them exactly
+    when it lists them in capabilities."""
+    return os.environ.pop("BOUBOU_LANGUAGE_CODES", "").split()
+
+
+def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes, codes=()):
     import asyncio
     import math
     import threading
@@ -3368,11 +3374,13 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
         except (MultiPartException, StarletteHTTPException):
             return invalid(None, "Send valid multipart/form-data with one file part.")
         try:
-            fields = {}
+            fields, several = {}, None
             # A mapping would keep only one of each repeated field.
             for key, value in form.multi_items():
                 if key in unsupported:
                     return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+                if key in ("languages", "languages[]") and (not isinstance(value, str) or value.strip()):
+                    several = key
                 if key not in ("file", *settings):
                     continue
                 if key in fields:
@@ -3390,9 +3398,17 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
             if wanted not in ("json", "text", "verbose_json"):
                 return invalid("response_format", "Set response_format to json, text or verbose_json.",
                                "invalid_format")
-            for key in ("language", "prompt"):
-                if fields.get(key, "").strip():
-                    return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+            language = fields.get("language", "").strip().lower()
+            if several and language:
+                return invalid(several, f"Send language or {several}, not both.")
+            if several:
+                return invalid(several, f"Remove {several}. It is not supported.", "unsupported_parameter")
+            if language and language not in codes:
+                message = ("Set language to one of transcription.language_codes in GET /v1/capabilities, or omit it."
+                           if codes else "Remove language. It is not supported.")
+                return invalid("language", message, "unsupported_parameter")
+            if fields.get("prompt", "").strip():
+                return invalid("prompt", "Remove prompt. It is not supported.", "unsupported_parameter")
             try:
                 temperature = float(fields.get("temperature", "0"))
             except ValueError:
@@ -3418,7 +3434,7 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
             watcher = asyncio.create_task(watch())
             try:
                 # Native recognition of one part cannot be stopped; its worker keeps its turn until then.
-                return await asyncio.to_thread(transcribe, file.file, wanted, left)
+                return await asyncio.to_thread(transcribe, file.file, wanted, left, language)
             except Abandoned:
                 return departed()
             except asyncio.CancelledError:
@@ -3484,11 +3500,12 @@ def _silent(samples):
     return max(samples.max(), -samples.min()) < 1 / 32768
 
 
-def _private_transcription_app(key, recognize):
+def _private_transcription_app(key, recognize, codes=()):
     """Build an authenticated transcription-only ASGI app around a synchronous recognizer.
 
     `recognize` takes the samples and an event that is set once the client has left. One that works
-    in parts checks the event before each and raises Abandoned."""
+    in parts checks the event before each and raises Abandoned. One with `codes` also takes one of them
+    as `language`."""
     import threading
 
     import numpy as np
@@ -3508,7 +3525,7 @@ def _private_transcription_app(key, recognize):
     decode = _transcription_decoder(invalid, soundfile, soxr, np)
     turn = threading.Lock()
 
-    def transcribe(recording, response_format, left):
+    def transcribe(recording, response_format, left, hint=""):
         samples = decode(recording, left)
         if not isinstance(samples, np.ndarray):
             return samples
@@ -3516,7 +3533,8 @@ def _private_transcription_app(key, recognize):
             if left.is_set():
                 raise Abandoned
             try:
-                text, language = ("", None) if _silent(samples) else recognize(samples, left)
+                told = {"language": hint} if hint else {}
+                text, language = ("", None) if _silent(samples) else recognize(samples, left, **told)
                 if not isinstance(text, str) or not (language is None or isinstance(language, str)):
                     raise TypeError("Invalid recognizer result")
             except Abandoned:
@@ -3529,7 +3547,8 @@ def _private_transcription_app(key, recognize):
             return PlainTextResponse(text)
         if response_format == "json":
             return {"text": text}
-        return {"task": "transcribe", "language": (language or "").removesuffix("-auto"),
+        # A hint is not a detection.
+        return {"task": "transcribe", "language": "" if hint else (language or "").removesuffix("-auto"),
                 "duration": round(len(samples) / 16000, 3), "text": text}
 
     def wait_for_idle():
@@ -3540,7 +3559,8 @@ def _private_transcription_app(key, recognize):
         return idle
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024)
+    register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024,
+                            codes=codes)
     register_idle(app, wait_for_idle)
     return runner_access(key)(app)
 
@@ -3788,6 +3808,7 @@ def read_aloud(*, whisper_model=None):
     # gateway or public catalog and exercises only the startup speaker.
     catalog = os.environ.pop("BOUBOU_PUBLIC_VOICES", None)
     voices = {v["id"]: v["name"] for v in json.loads(catalog)["voices"]} if catalog else {"default": None}
+    offered = language_codes()
     # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
     MAX_FILE_BYTES = 25 * 1024 * 1024
 
@@ -3832,7 +3853,7 @@ def read_aloud(*, whisper_model=None):
         voice = next(handler for handler in unit.handlers
                      if getattr(handler, "queue_out", None) is unit.output_queue)
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
-        reader = ears
+        reader, codes = ears, ()
         tiny = parakeet = False
         backend = {"linux": "nano_parakeet", "darwin": "mlx"}.get(sys.platform)
         if backend:
@@ -3855,6 +3876,7 @@ def read_aloud(*, whisper_model=None):
             # A copy also keeps the languages of files out of conversations, and the reverse.
             reader = copy(ears)
             reader._resolve_language = detected
+            codes = offered
         if whisper_model is not None:
             from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 
@@ -4071,7 +4093,7 @@ def read_aloud(*, whisper_model=None):
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 
-        def transcribe(recording, response_format, left):
+        def transcribe(recording, response_format, left, hint=""):
             samples = decode(recording, left)
             if not isinstance(samples, np.ndarray):
                 return samples
@@ -4094,6 +4116,11 @@ def read_aloud(*, whisper_model=None):
             except Unsettled:
                 return unsettled()
             texts, languages = [], []
+            told = reader
+            if hint:
+                # A copy keeps the hint out of the next file. `detected` reports no language for it.
+                told = copy(reader)
+                told.start_language = hint
             log.addHandler(listener)
             try:
                 if tiny:
@@ -4115,7 +4142,7 @@ def read_aloud(*, whisper_model=None):
                         continue
                     failed_log = False
                     with console.capture():
-                        heard = list(reader.process(VADAudio(audio=part, mode="final")))
+                        heard = list(told.process(VADAudio(audio=part, mode="final")))
                     if parakeet and backend == "mlx":
                         import mlx.core as mx
 
@@ -4151,7 +4178,8 @@ def read_aloud(*, whisper_model=None):
             return {"task": "transcribe", "language": language,
                     "duration": round(len(samples) / 16000, 3), "text": text}
 
-        register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=MAX_FILE_BYTES)
+        register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=MAX_FILE_BYTES,
+                                codes=codes)
         return app
 
     server.create_app = with_speech

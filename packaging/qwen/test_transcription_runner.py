@@ -95,6 +95,10 @@ class TranscriptionRunner(unittest.TestCase):
                                            files={"file": ("sample.wav", self.recording(), "audio/wav")})
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.json(), {"text": "Hello"})
+                    hinted = client.post("/v1/audio/transcriptions", headers={"boubou-runner-key": key.decode()},
+                                         files={"file": ("sample.wav", self.recording(), "audio/wav")},
+                                         data={"language": "th", "response_format": "verbose_json"})
+                    self.assertEqual((hinted.status_code, hinted.json()["language"]), (200, ""))
 
             load_model = Mock(side_effect=load)
             generate = ModuleType("mlx_audio.stt.generate")
@@ -104,14 +108,14 @@ class TranscriptionRunner(unittest.TestCase):
             fake_uvicorn = SimpleNamespace(Config=config, Server=server)
             modules = {"mlx_audio": ModuleType("mlx_audio"), "mlx_audio.stt": ModuleType("mlx_audio.stt"),
                        "mlx_audio.stt.generate": generate, "uvicorn": fake_uvicorn}
-            with patch.dict(sys.modules, modules), patch.dict(os.environ), \
+            with patch.dict(sys.modules, modules), patch.dict(os.environ, BOUBOU_LANGUAGE_CODES="fr th"), \
                  patch.object(mac.voice, "private_channel", return_value=(listener, key)), \
                  patch("builtins.__import__", side_effect=guarded):
                 mac._serve_transcription(str(root), *paths)
             load_model.assert_called_once()
             self.assertEqual(config.call_args.kwargs, {"log_level": "warning"})
-            model.generate.assert_called_once()
-            self.assertEqual(model.generate.call_args.kwargs, {"verbose": False})
+            self.assertEqual([call.kwargs for call in model.generate.call_args_list],
+                             [{"verbose": False}, {"verbose": False, "language": "th"}])
             self.assertTrue(listener.closed)
             self.assertFalse(targets[0].exists())
 

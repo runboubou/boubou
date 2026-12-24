@@ -334,9 +334,9 @@ def _serve_transcription(cache, *paths):
         for source in sources:
             (whisper / source.name).symlink_to(source)
 
-        def recognize(samples, left):
+        def recognize(samples, left, **hint):
             # One call takes the whole recording, so it cannot stop once the client has left.
-            heard = model.generate(samples, verbose=False)
+            heard = model.generate(samples, verbose=False, **hint)
             return heard.text, getattr(heard, "language", None)
 
         with voice.exit_on_term(work):
@@ -344,7 +344,7 @@ def _serve_transcription(cache, *paths):
             import uvicorn
 
             model = load_model(str(whisper))
-            app = voice._private_transcription_app(key, recognize)
+            app = voice._private_transcription_app(key, recognize, voice.language_codes())
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 

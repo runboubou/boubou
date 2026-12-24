@@ -558,15 +558,19 @@ async def check_languages(read_aloud):
     """A file reports only what the pinned Whisper handlers detected in it."""
     stop = Event()
 
-    def serve(ears):
+    def serve(ears, codes=""):
         unit = pipeline(stop, ears, Kitten(stop, Queue(), Queue()), CancelScope())
-        with patch.object(server, "create_app", server.create_app):
+        with patch.object(server, "create_app", server.create_app), \
+                patch.dict(os.environ, BOUBOU_LANGUAGE_CODES=codes):
             read_aloud(whisper_model="tiny")
+            assert "BOUBOU_LANGUAGE_CODES" not in os.environ
             return server.create_app(pool=[unit], stop_event=stop)
 
-    async def transcribe(app):
-        head, content = await post_file(app, *multipart(("file", "a.wav", wav_bytes(1600)),
+    async def transcribe(app, hint="", size=1600):
+        head, content = await post_file(app, *multipart(("file", "a.wav", wav_bytes(size)), ("language", hint),
                                                         ("response_format", "verbose_json")))
+        if head["status"] == 400:
+            return json.loads(content)["error"]["code"]
         assert head["status"] == 200, content
         answer = json.loads(content)
         assert answer["text"] == "Park Street.", answer
@@ -619,6 +623,30 @@ async def check_languages(read_aloud):
     result.language = "de"
     assert await transcribe(app) == "de"
     assert converse("th") == converse(None) == "fr-auto"
+
+    # A hint reaches every call into the model for its own file, and nothing after it.
+    told = []
+    model.generate = lambda audio, **options: told.append((len(audio), options.get("language"))) or result
+    app = serve(ears, "de th")
+    for hint in ("th", " DE "):
+        assert await transcribe(app, hint, 95 * 16000) == ""
+        assert sum(size for size, _ in told) == 95 * 16000, told
+        assert {language for _, language in told} == {hint.strip().lower()}, told
+        told.clear()
+        result.language = "fr"
+        assert await transcribe(app) == "fr" and told == [(1600, None)], told
+        told.clear()
+        assert converse("de") == "de-auto" and converse("th") == "de-auto", "a hint reached a conversation"
+        assert [language for _, language in told] == [None, None], told
+        told.clear()
+    assert (ears.start_language, ears.last_language) == ("auto", "de")
+    # Without codes, and for another recognizer even with them, a hint is refused before recognition.
+    apps = (app, serve(whisper("auto")), serve(Tiny(stop, Queue(), Queue()), "de th"))
+    told.clear()  # Loading warms the model up.
+    for refusing in apps:
+        hint = "fr" if refusing is app else "th"
+        assert await transcribe(refusing, hint) == "unsupported_parameter"
+    assert not told, told
 
 
 async def confirmed(app, key=RUNNER_KEY):
