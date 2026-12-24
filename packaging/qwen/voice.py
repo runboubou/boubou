@@ -368,8 +368,31 @@ def preserve_qwen_user_turns():
 
 # Chinese and Japanese characters, kana and their punctuation, written without spaces between words.
 WIDE = "\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
-BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}])(?=[{WIDE}])")
+BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}])(\0*)(?=[{WIDE}])")
 SPACE_BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}]) (?=[{WIDE}])")
+# Where a voice pauses inside a text. "1,000", "09:30", "twenty-one", "Dr. Lee" and "U.S. Army" have no pause.
+CLOSERS = r"""["'”’)\]」』）》*_]*+"""
+PAUSE = re.compile(rf"""
+    (?: (?: [,;:!?] | (?<!\b\w)(?<!\b\w\w)\. | (?<=\w\ )[-–] ) {CLOSERS} \s++
+      | (?: [—…、。；！？] | [，：](?!\d) ) {CLOSERS} \s*+
+      | \n\s*+ )
+    (?= [^\s\0—…、。，；！？] )
+""", re.VERBOSE)
+PAUSE_LENGTH = 4
+
+
+def with_pauses(text):
+    """Put a \\0 before the word after a pause for each letter that the voice could say in that time.
+
+    A test on a Mac stopped "One, two, three, four, five" 3.4 s after its start, before "five". At 12 letters a
+    second that fits 3.3 to 6.2 letters for each comma. The other marks get the same as a guess. A Chinese
+    or Japanese character takes about as long as four letters, so one is the guess there.
+    """
+    def pause(match):
+        wide = max(match[0][0], text[match.end()]) >= "\u2e80"
+        return match[0] + "\0" * (1 if wide else PAUSE_LENGTH)
+
+    return PAUSE.sub(pause, text)
 
 
 def keep_heard_wide_text():
@@ -394,12 +417,16 @@ def keep_heard_wide_text():
 
     def record_with_time(handler, conn_id, item_id, text):
         record(handler, conn_id, item_id, spell_digits(text, padded))
+        # Upstream may have joined the text to the one before it. A pause at the very end stays uncounted.
+        segment = handler._audio_segments(conn_id, item_id)[-1]
+        segment[0] = with_pauses(segment[0])
 
     def written(text):
-        return SPACE_BETWEEN_WIDE.sub("", text).replace("\0", "")
+        return SPACE_BETWEEN_WIDE.sub("", text.replace("\0", ""))
 
     def by_character(segments, played_samples):
-        spaced = [[BETWEEN_WIDE.sub(" ", text), *rest] for text, *rest in segments]
+        # A character counts twice with its space, and so does a pause between two.
+        spaced = [[BETWEEN_WIDE.sub(r" \1\1", text), *rest] for text, *rest in segments]
         heard, unheard = split(spaced, played_samples)
         return written(heard), [(written(text), start, end) for text, start, end in unheard]
 
