@@ -553,6 +553,7 @@ def check_games(exe, data, env):
         quiet(exe, env, owner, "until the game starts over")
 
     with Game(mailbox, "e6y3u0lp").playing() as game:
+        says(exe, env, owner, CONNECTED)
         answered(game, "Before the model stops.")
         game.type("Lose the model.")
         explained(exe, env, owner, MODEL_STOPPED)
