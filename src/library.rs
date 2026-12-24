@@ -15,7 +15,7 @@ use std::{
 };
 
 mod inspect;
-pub use inspect::inspect;
+pub use inspect::{Pinned, inspect, read};
 
 /// The Qwen3-TTS entry the commands for a voice start, and whose size of Base weights reads
 /// cloned voices on this computer: see `model_for`.

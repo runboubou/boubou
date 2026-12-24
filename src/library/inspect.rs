@@ -169,7 +169,54 @@ fn check_recording(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
+/// One voice exactly as both of its files were when they were read. It keeps no audio and no words.
+pub struct Pinned {
+    pub language: (&'static str, &'static str),
+    pub reader: Reader,
+    entry_id: String,
+    revision: String,
+    /// The recording, then its words, each with its digest.
+    files: [(PathBuf, Version, String); 2],
+}
+
+impl Pinned {
+    pub fn reader_name(&self) -> &'static str {
+        reader_name(self.reader)
+    }
+
+    /// Both files as `Shared` in `packaging/qwen/voice.py` compares them. The device is left out:
+    /// Python can report another number for it on macOS, and a new mount changes it.
+    pub fn files(&self) -> Result<Value> {
+        let file = |(path, version, digest): &(PathBuf, Version, String)| {
+            let Version {
+                file: (_, inode, _),
+                length,
+                modified,
+                changed,
+            } = version;
+            let path = std::path::absolute(path)?;
+            let path = path
+                .to_str()
+                .context("Use a voice folder with a UTF-8 name.")?;
+            anyhow::Ok(json!({
+                "path": path, "sha256": digest,
+                "version": [inode, length, modified.0, modified.1, changed.0, changed.1],
+            }))
+        };
+        Ok(json!([file(&self.files[0])?, file(&self.files[1])?]))
+    }
+}
+
+fn reader_name(reader: Reader) -> &'static str {
+    match reader {
+        Reader::Qwen => "Qwen3-TTS",
+        Reader::VoxCpm => "VoxCPM2",
+        Reader::OmniVoice => "OmniVoice",
+    }
+}
+
+/// Reads and checks the voice `name` without changing the library.
+pub fn read(chosen: Option<PathBuf>, name: &str) -> Result<Pinned> {
     ensure!(
         named(name) && !built_in(name),
         "Choose a cloned voice by its lowercase library name."
@@ -211,21 +258,17 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         info.get("sha256").is_none_or(|saved| saved == &sum),
         "The recording and reference words do not match. Restore the matching pair."
     );
-    let (reader, terms) = match reader(voice.speaks()) {
-        Reader::Qwen => ("Qwen3-TTS", None),
-        Reader::VoxCpm => ("VoxCPM2", None),
-        Reader::OmniVoice => ("OmniVoice", Some(NOTICE)),
-    };
+    let reader = reader(voice.speaks());
     let entry_id = opaque(("entry", unsafe { libc::geteuid() }, name, audio.file))?;
     let revision = opaque((
         "revision",
         &entry_id,
         &audio,
         &words,
-        sum,
+        &sum,
         &voice.text,
         voice.language,
-        reader,
+        reader_name(reader),
     ))?;
     audio
         .verify(&wav, &bytes)
@@ -234,25 +277,40 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         .verify(&metadata, &raw)
         .context("Cannot confirm the reference words")?;
     check_names(&folder, name)?;
+    let pinned = (audio, words);
     ensure!(
-        select()? == (folder, setting) && versions()? == (audio, words),
+        select()? == (folder, setting) && versions()? == pinned,
         CHANGED
     );
+    let (audio, words) = pinned;
+    Ok(Pinned {
+        language: (voice.language, voice.speaks()),
+        reader,
+        entry_id,
+        revision,
+        files: [(wav, audio, sum), (metadata, words, digest(&raw))],
+    })
+}
+
+pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
+    let voice = read(chosen, name)?;
+    let (code, title) = voice.language;
+    let (reader, terms) = (
+        voice.reader_name(),
+        (voice.reader == Reader::OmniVoice).then_some(NOTICE),
+    );
+    let (entry_id, revision) = (voice.entry_id, voice.revision);
     if json {
         println!(
             "{}",
             json!({
-                "entry_id": entry_id, "revision": revision, "language": voice.language,
+                "entry_id": entry_id, "revision": revision, "language": code,
                 "reader": reader, "terms": terms, "grants_access": false,
                 "export_includes": ["recording", "reference_words"],
             })
         );
     } else {
-        println!(
-            "Language  {} ({})\nReader    {reader}",
-            voice.speaks(),
-            voice.language
-        );
+        println!("Language  {title} ({code})\nReader    {reader}");
         if let Some(terms) = terms {
             println!("Terms required before use\n{terms}");
         }
