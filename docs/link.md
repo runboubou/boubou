@@ -186,7 +186,7 @@ Use `reply` on a v2 `done` or `failed` result when the wording matters. A schedu
 {"v":2,"e":"k3x9m2p7","s":12,"t":"result","call":"c1","status":"done","reason":"Proposed 6 PM, awaiting confirmation.","reply":"Does 6 PM work for you?"}
 ```
 
-The app supplies one nonblank line of up to 256 Unicode characters, or [more on request](#supply-a-longer-exact-reply), without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. The tool result omits `reply`. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
+The app supplies one nonblank line of up to 256 Unicode characters, or [more on request](#supply-a-longer-exact-reply), without ASCII control characters or line separators. Choose text that is safe to read aloud. The voice reads [some numbers one digit at a time](../API.md#audio-posts), but not a plain `4817`: write `four eight one seven` or `4 8 1 7` for that. The normal reason rules still apply. The tool result omits `reply`. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
 
 This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
 
