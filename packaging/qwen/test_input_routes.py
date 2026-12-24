@@ -857,16 +857,20 @@ async def check_prompts(voice):
     assert reply("supertonic:3", options, extra) == "Always reply in German."
     kokoro = reply("kokoro:82m-whisper", ["--tts", "kokoro"], ["--kokoro_lang_code", "e"])
     assert kokoro == voice["KOKORO_RULE"] and kokoro.endswith(" Otherwise reply in English."), kokoro
-    # An app's own language comes first in each rule that follows the user.
-    first = "If the session prompt asks for one reply language, always use it. If not, reply in the language of "
-    assert kokoro.startswith(f"{first}the user's latest message if it is English, "), kokoro
+    # An app's own language comes first in each rule that follows the user. Kokoro's rules name only what it speaks.
+    assert kokoro.startswith("If the session prompt asks for replies in English, "), kokoro
+    beside = voice["ENGLISH_BY_DEFAULT"]
+    assert beside.startswith("Reply in English, unless the session prompt asks for replies in Spanish, "), beside
     from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
     from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES
     assert set(voice["KOKORO_LANGUAGES"].values()) == KOKORO_NATIVE_LANGUAGES
     for language, name in WHISPER_LANGUAGE_TO_LLM_LANGUAGE.items():
-        assert (name.capitalize() in kokoro) == (language in KOKORO_NATIVE_LANGUAGES), name
+        for text in (kokoro, beside):
+            assert (name.capitalize() in text) == (language in KOKORO_NATIVE_LANGUAGES), (name, text)
     assert reply("kokoro:82m", ["--tts", "kokoro"]) == "Always reply in English."
-    assert reply("chattts:whisper", ["--tts", "chatTTS"]) == f"{first}the user's latest message."
+    assert reply("chattts:whisper", ["--tts", "chatTTS"]) == (
+        "If the session prompt says which language to reply in, always do that. If not, reply in the language of the "
+        "user's latest message.")
     voice["set_reply_language"](rule)
     from speech_to_speech.LLM.text_prompt import build_text_system_prompt
     from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
@@ -946,7 +950,7 @@ async def check_kokoro_rule(voice):
     from speech_to_speech.LLM import language_model, text_prompt, voice_prompt
 
     rule, korean = voice["KOKORO_RULE"], "한국의 수도에 대해 두 문장으로 알려 주세요."
-    english = "Reply in English, unless the session prompt asks for another reply language."
+    english = voice["ENGLISH_BY_DEFAULT"]
     asked, chinese = f"{korean}\n\n{english}", "北京的冬天冷吗？"
     same = f"{chinese}\n\n{voice['SAME_LANGUAGE']}"
 

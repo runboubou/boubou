@@ -258,8 +258,9 @@ entry tells the model to reply in English when Kokoro does not speak that langua
 Both Kokoro entries, and the one on Linux, ask for English again beside a message
 that is mostly in a script that Kokoro does not read, such as Korean. The Whisper
 entry also repeats its language rule beside a message that is mostly in Chinese,
-Japanese or Hindi characters. In all Whisper entries, these rules give way to a reply
-language that an app's instructions ask for, even one that the voice cannot speak.
+Japanese or Hindi characters. In a Whisper entry, a reply language that an app's
+instructions ask for comes first, unless `--language` already names one. With Kokoro,
+it must be one of the eight languages that Kokoro speaks.
 Qwen3-TTS uses automatic synthesis language and the `Vivian` voice in these
 entries; its default entries keep English with `Aiden`. `--language` names one of
 Qwen3-TTS's ten languages for any speaker: `--voice ryan --language de` starts

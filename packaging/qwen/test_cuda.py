@@ -3114,7 +3114,7 @@ class Context(Fixture):
 
     def test_a_message_that_no_kokoro_voice_can_read_asks_for_english_in_its_own_turn(self):
         rule, korean = cuda.voice.KOKORO_RULE, "한국의 수도에 대해 두 문장으로 알려 주세요."
-        english = "Reply in English, unless the session prompt asks for another reply language."
+        english = cuda.voice.ENGLISH_BY_DEFAULT
         text = {"output_modalities": ["text"]}
         self.keep_prompt_rules(rule, kokoro=True)
         from speech_to_speech.LLM import chat
@@ -3194,9 +3194,9 @@ class Context(Fixture):
             # The rule comes after the app's instructions and gives way to a language that they ask for.
             self.assertIn("\nSession Prompt:\nAlways answer in English.\n", system)
             self.assertTrue(system.endswith(
-                "\n- If the session prompt asks for one reply language, always use it. If not, reply in the language of "
-                "the user's latest message if it is English, Spanish, French, Italian, Portuguese, Hindi, Japanese or "
-                "Chinese. Otherwise reply in English.\n"), system)
+                "\n- If the session prompt asks for replies in English, Spanish, French, Italian, Portuguese, Hindi, "
+                "Japanese or Chinese, always do that. If not, reply in the language of the user's latest message if it "
+                "is one of these. Otherwise reply in English.\n"), system)
             self.assertEqual(ask(chinese), (system, [*sent, f"{chinese}\n\n{same}"]))
             self.assertEqual(ask("And its river?"), (system, [*sent, chinese, "And its river?"]))
             self.assertNotIn(same, str(self.state.runtime_config.chat.to_responses_api_chat()))

@@ -206,13 +206,15 @@ TTS = {
 KOKORO_LANGUAGES = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": "it", "j": "ja", "p": "pt", "z": "zh"}
 # For a voice that follows the user's language. The app decides, so its choice comes first. Both prompts, for
 # speech and for text, have the app's instructions under the title "Session Prompt:".
-FOLLOW_RULE = ("If the session prompt asks for one reply language, always use it. If not, reply in the language of "
-               "the user's latest message.")
-# No voice reads any other language.
-KOKORO_RULE = (f"{FOLLOW_RULE[:-1]} if it is English, Spanish, French, Italian, Portuguese, Hindi, Japanese or "
-               "Chinese. Otherwise reply in English.")
-# After KOKORO_RULE, for a message in a script that no Kokoro voice reads. A voice can still speak the app's language.
-ENGLISH_BY_DEFAULT = "Reply in English, unless the session prompt asks for another reply language."
+FOLLOW_RULE = ("If the session prompt says which language to reply in, always do that. If not, reply in the language "
+               "of the user's latest message.")
+# No voice reads any other language, and a reply in one can be silent. So the app can only choose one of these.
+KOKORO_RULE = ("If the session prompt asks for replies in English, Spanish, French, Italian, Portuguese, Hindi, "
+               "Japanese or Chinese, always do that. If not, reply in the language of the user's latest message if it "
+               "is one of these. Otherwise reply in English.")
+# Beside a message in a script that no Kokoro voice reads, when KOKORO_RULE applies.
+ENGLISH_BY_DEFAULT = ("Reply in English, unless the session prompt asks for replies in Spanish, French, Italian, "
+                      "Portuguese, Hindi, Japanese or Chinese.")
 # Names no language, since a short Japanese message can look Chinese. An app can ask for one language, and so can
 # the user, in this message or an earlier one.
 SAME_LANGUAGE = ("Reply in the language of the message above, unless the user or your instructions have asked for "

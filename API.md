@@ -337,9 +337,12 @@ With `truncation: "auto"`, Boubou shortens a conversation by its number of user 
 
 ## Exact instructions
 
-Profiles that follow the user's language, such as `kokoro:82m-whisper`, tell the model to use the language that your instructions ask for, if any, such as `Always answer in English.` Every other modular profile asks for the language of its voice, whatever your instructions say.
+On modular profiles, Boubou adds rules of its own to every system message, such as the reply language:
 
-On modular profiles, Boubou adds rules of its own to every system message, such as the reply language. For a text reply outside the conversation you can turn that off, for example to get another language or only JSON:
+- Profiles that follow the user's language, such as `kokoro:82m-whisper`, tell the model to use the language that your instructions ask for, if any, such as `Always answer in English.` Kokoro accepts only the languages that it speaks: English, Spanish, French, Italian, Portuguese, Hindi, Japanese and Chinese. After the user speaks Spanish, French, Italian or Portuguese, that language's voice can still read an English reply.
+- Every other modular profile, and one started with `--language`, asks for the language of its voice, whatever your instructions say.
+
+For a text reply outside the conversation you can turn these rules off, for example to get another language or only JSON:
 
 ```json
 {"type":"session.update","session":{"type":"realtime","exact_instructions":true}}
