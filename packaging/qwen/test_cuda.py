@@ -1134,6 +1134,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(items, str) and (not any(item.get("role") == "user" for item in items)
                                            or any(item.get("role") == "system" for item in items[1:])):
             return self.reply({"error": {"message": "PRIVATE"}}, 500)
+        if "input_image" in str(body):
+            # The answer of b11960 to a picture, for a model without a vision part.
+            return self.reply({"error": {"code": 500, "type": "server_error", "message": "image input is not supported"
+                " - hint: if this is unexpected, you may need to provide the mmproj"}}, 500)
         if self.path == "/v1/responses/input_tokens":
             if record.name == "count-error":
                 return self.reply({"error": {"message": "PRIVATE"}}, 500)
@@ -1691,6 +1695,31 @@ class Pipeline(Fixture):
         lines = record.read_text().splitlines()[1:]
         self.assertEqual(len(lines), 7)  # Warm-up and one POST per turn.
         self.assertNotIn("PRIVATE", "".join(lines))
+
+
+# Messages of the Reachy Mini conversation app 1.3.1, recorded with its simulated robot. Prompts, tools and the picture
+# are shortened. From _get_session_config() and its callers in src/reachy_mini_conversation_app/huggingface_realtime.py
+# of https://github.com/pollen-robotics/reachy_mini_conversation_app at 2679150eefca398121e6d8685977dd139aee73b0,
+# Apache License 2.0.
+REACHY_MINI = {
+    "setup": {"kind": "session.update", "session": {
+        "type": "realtime", "instructions": "You are Reachy Mini.",
+        "audio": {"input": {"format": {"type": "audio/pcm", "rate": None},
+                            "transcription": {"model": "gpt-4o-transcribe", "language": "auto"},
+                            "turn_detection": {"type": "server_vad", "interrupt_response": True}},
+                  "output": {"format": {"type": "audio/pcm", "rate": None}, "voice": "Aiden"}},
+        "tools": [{"type": "function", "name": "camera", "description": "Take a picture.", "parameters": {
+            "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}}],
+        "tool_choice": "auto"}},
+    "greeting": {"kind": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "Start the conversation now with a brief greeting."}]}},
+    "tool result": {"kind": "conversation.item.create", "item": {
+        "type": "function_call_output", "call_id": "call_1", "output": '{"image_attached": true}'}},
+    "picture": {"kind": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+        {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}]}},
+    "reply": {"kind": "response.create"},
+    "stop": {"kind": "response.cancel"},
+}
 
 
 class Context(Fixture):
@@ -2568,6 +2597,72 @@ class Context(Fixture):
         self.assertEqual([event.error.message for event in events if event.type == "error"],
                          ["The packaged language model request failed."])
         self.assertEqual(len(self.replies()), 1)
+
+    def reachy_mini(self, *kinds, **changes):
+        """Send these messages of REACHY_MINI in order. Return all events sent back."""
+        return [event for kind in kinds for event in self.send(**{**REACHY_MINI[kind], **changes})]
+
+    def test_a_refused_voice_of_the_reachy_mini_app_also_loses_its_instructions_and_tools(self):
+        for voice, replies in ("Aiden", "error"), (None, "session.updated"):
+            with self.subTest(voice):
+                self.connect(instructions="You are Boubou.")
+                setup = json.loads(json.dumps(REACHY_MINI["setup"]))
+                if voice is None:
+                    del setup["session"]["audio"]["output"]["voice"]
+                # The app does not wait for an answer to its setup.
+                setup = self.send(**setup)
+                rest = self.reachy_mini("greeting", "reply")
+                self.assertEqual([event.type for event in setup + rest],
+                                 [replies, "conversation.item.created", "response.created"])
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                request = self.replies()[-1]
+                self.assertIn("Start the conversation now", str(request))
+                self.assertEqual("You are Reachy Mini." in str(request), voice is None)
+                self.assertEqual([tool["name"] for tool in request.get("tools") or []],
+                                 ["camera"] if voice is None else [])
+                if voice:
+                    self.assertEqual(setup[0].error.param, "session.audio.output.voice")
+                    self.assertIn("You are Boubou.", str(request))
+
+    def test_a_picture_from_the_reachy_mini_app_fails_every_later_reply(self):
+        """What happens today, not a promise: nothing refuses the picture, and it stays in the conversation."""
+        from openai.types.realtime import RealtimeConversationItemFunctionCall
+
+        self.connect()
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("What do you see?"))
+        self.state.runtime_config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+            type="function_call", call_id="call_1", name="camera", arguments='{"question": "What do you see?"}'))
+        self.assertEqual([event.type for event in self.reachy_mini("tool result", "picture", "reply")],
+                         ["conversation.item.created", "conversation.item.created", "response.created"])
+
+        def failure():
+            *_, error, done = [event for event in self.events() if event.type in ("error", "response.done")]
+            self.assertEqual((done.response.status, error.error.type), ("failed", "response_failed"))
+            return error.error.message
+
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(failure(), "The packaged language model request failed.")
+        sent = self.replies()
+        self.assertIn("input_image", str(sent[-1]))
+        for _ in range(2):
+            self.automatic("Thank you.")
+            self.assertEqual(failure(), "The language model did not finish.")
+        self.assertEqual(self.replies(), sent)  # Counting such a turn already fails.
+        self.state.runtime_config.chat.strip_images()
+        self.automatic("Thank you.")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+
+    def test_the_reachy_mini_app_stops_a_reply_by_its_id_and_asks_at_once(self):
+        self.connect()
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Tell me a story."))
+        created, = self.reachy_mini("reply")
+        cancelled = self.reachy_mini("stop", response_id=created.response.id)
+        self.assertEqual([(event.type, event.response.id, event.response.status) for event in cancelled],
+                         [("response.done", created.response.id, "cancelled")])
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("What is two plus two?"))
+        self.assertEqual([event.type for event in self.reachy_mini("reply")], ["response.created"])
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertIn("What is two plus two?", str(self.replies()[-1]))
 
     def stop_silent_reply(self, stop, *, counting=False):
         """Stop a reply that still waits for its count or the model's first byte.
