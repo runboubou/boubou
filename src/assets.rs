@@ -402,7 +402,9 @@ pub(crate) fn download_client() -> Result<&'static Client> {
     }
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(30 * 60))
+        // A connection that sends nothing for this long is lost. Not for a whole file: the wait for
+        // the headers and for each read starts anew.
+        .timeout(Duration::from_secs(30))
         .user_agent(concat!("boubou/", env!("CARGO_PKG_VERSION")));
     // Unit tests use local HTTP fixtures, independent of the developer's proxy.
     #[cfg(test)]
