@@ -609,6 +609,44 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cfg.session.model_dump(), before)
         self.assertEqual((await language("en")).type, "session.updated")
 
+    @mlx_pin
+    def test_heard_words_stay_out_of_the_debug_log(self):
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.pipeline import transcript_logging
+
+        with patch.multiple(response, _split_transcript=response._split_transcript, _log_heard=response._log_heard):
+            voice.keep_heard_wide_text()
+            for shown in (False, True):
+                with (self.subTest(log_transcripts=shown), patch.object(transcript_logging, "_log_transcripts", shown),
+                      self.assertLogs(response.logger, "DEBUG") as logs):
+                    response._log_heard("item", [["My secret plan.", 0, 1]], "My secret", "position")
+                    self.assertEqual("My secret" in logs.output[0], shown)
+
+    async def test_parakeet_takes_no_language_code(self):
+        from threading import Event
+        from speech_to_speech import s2s_pipeline
+        from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+
+        args = s2s_pipeline.parse_arguments([
+            "--stt", "parakeet-tdt", "--llm_backend", "responses-api", "--model_name", "qwen", "--tts", "kokoro"])
+        s2s_pipeline.prepare_all_args(args)
+        # The Linux runner leaves this name to the handler.
+        ears = SimpleNamespace(model_name="nvidia/parakeet-tdt-0.6b-v3")
+        handlers = [SimpleNamespace(), ears, *(SimpleNamespace() for _ in range(3)), object.__new__(KokoroTTSHandler)]
+        with patch.object(s2s_pipeline, "_build_handlers", return_value=handlers):
+            self.unit.service = service = s2s_pipeline._build_pipeline_unit(
+                index=0, stop_event=Event(), module_kwargs=args.module_kwargs,
+                vad_handler_kwargs=args.vad_handler_kwargs, stt_backend=args.stt_backend,
+                llm_backend=args.llm_backend, tts_backend=args.tts_backend).service
+        voice.name_refused_language(service)
+        self.session = service.register()
+        for code in ("en", "fr", "xx"):
+            with self.subTest(code):
+                event = await self.dispatch(audio={"input": {"transcription": {"language": code}}})
+                self.assert_unsupported(event, "session.audio.input.transcription.language")
+        event = await self.dispatch(audio={"input": {"transcription": {"language": "auto"}}})
+        self.assertEqual(event.type, "session.updated")
+
 
 class Decisions(unittest.TestCase):
     def decider(self):

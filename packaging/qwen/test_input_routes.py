@@ -3003,7 +3003,7 @@ async def check_exhausted_audio_replay(voice):
         signal, scope, prompts, listen = OutputSignal(), CancelScope(), Queue(), Event()
         output, text = NotifyingQueue(signal=signal), NotifyingQueue(signal=signal)
         service = RealtimeService(text_prompt_queue=prompts, min_interruption_words=2, should_listen=listen)
-        voice["_public_mlx_token_limits"](service)
+        voice["_public_token_limits"](service)
         session = service.register()
         wire = asyncio.Queue()
         # Hold the playback clock still so all 768 original samples are replayed.

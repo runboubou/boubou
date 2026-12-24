@@ -667,13 +667,13 @@ def finish_pocket_streams(voice, stop, on_failure):
     voice.process = speak
 
 
-def _public_mlx_token_limits(service):
+def _public_token_limits(service):
     """Keep token budgets across retries and token exhaustion across audio resumption."""
     response = service.response
     suspend, suspend_idle = response._suspended_reply, response.suspend_idle_reply
     reissue, resume = response.reissue_suspended, response.resume_suspended
     finish = response.finish_response
-    reissued = ContextVar("mlx_reissued_budget", default=None)
+    reissued = ContextVar("reissued_budget", default=None)
 
     def suspended_reply(conn_id, turn_id):
         reply = suspend(conn_id, turn_id)
@@ -751,7 +751,12 @@ ACTIVE_REPLY = "conversation_already_has_active_response"
 
 
 def name_refused_language(service):
-    """Add the code and field that the pinned handler leaves out when it cannot take transcription.language."""
+    """Refuse a transcription.language that does nothing, and name the code and field that the pinned handler
+    leaves out."""
+    recognizer = getattr(service, "stt_language_capabilities", None)
+    if recognizer is not None and not recognizer.supports_language_selection:
+        # speech-to-speech 358dbfe accepts any language that the recognizer covers, even if it ignores the choice.
+        service.stt_supported_languages = set()
     update = service.handle_session_update
 
     def handle(conn_id, event):
@@ -908,7 +913,10 @@ def order_replies(unit, link_line=None):
     fill_context = False
     chosen_budget = None
     mlx = getattr(model, "backend", None) == "mlx"
-    keep_budget = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
+    # Only speech-to-speech 358dbfe can resume a reply. Only MLX uses the budgets.
+    keep_budget = None
+    if link_line is None and hasattr(getattr(getattr(unit, "service", None), "response", None), "_suspended_reply"):
+        keep_budget = _public_token_limits(unit.service)
     local = (mlx or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
