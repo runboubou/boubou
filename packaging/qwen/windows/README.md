@@ -236,9 +236,9 @@ confirmation, so the first syllable can be lost.
 
 A confirmed press cannot prove continuous keyboard ownership. Steam can open
 and close entirely within one hold without BouBou noticing. This developer
-route can still record and send that hold. Public builds must leave this voice
-path off where continuous ownership cannot be verified. Typing and captions
-remain available.
+launch can still record and send that hold, so only it offers voice. An ordinary
+launch must not: it reads no key, opens no microphone and shows nothing about
+voice in its menu. Typing, captions and spoken replies do not need it.
 
 When a hold ends, its audio goes to the runner on this PC. All other sound
 passes through a two-second buffer in memory and is dropped. BouBou saves no
@@ -296,10 +296,10 @@ with Windows starts the app without a runner.
 
 ### Let an app in the shared folder use voice
 
-While an app that asks for voice is connected, BouBou's menu has a switch for it,
-such as **Voice in com.example.reader…**. Choose it, then choose the program that
-the app runs in. BouBou suggests none. Bring that program to the front, and
-the app can use voice in the same conversation. The choice belongs to that app
+In the developer launch, BouBou's menu has a switch for a connected app that asks
+for voice, such as **Voice in com.example.reader…**. Choose it, then choose the
+program that the app runs in. BouBou suggests none. Bring that program to the front,
+and the app can use voice in the same conversation. The choice belongs to that app
 ID and that path. BouBou remembers it for your Windows user, under
 `HKCU\Software\BouBou\VoicePrograms`. If you move the program, choose it
 again, after clearing the switch if it is still on.
@@ -406,11 +406,14 @@ and confirms exactly one physical adapter per candidate through
 [the Windows physical adapter count query](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_kmtqueryadapterinfotype).
 The selected LUID and node zero go through the private handoff. Startup
 stops on an invalid candidate, a linked adapter, or a stale inventory.
-The desktop app also requires 7,680 MiB of video memory and driver 616.92 on
-the chosen card, and its menu says which one is missing. `boubou run` does not.
+The desktop app also requires Windows 11 (build 22000) on an x64 PC, and 7,680 MiB
+of video memory and driver 616.92 on the chosen card. Its menu says which one is
+missing. `boubou run` does not require them. The app checks the PC before it
+reads any runner file, and again at the launch.
 
-Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
-the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)
+Debug builds skip the search for a card when `BOUBOU_TEST_CARD` names a file with
+the driver version of a stand-in card, such as `61692`. The
+[desktop check](../../../.github/scripts/check_windows_desktop.py)
 uses that to start a [stand-in service](../../../.github/scripts/stand_in_realtime.py)
 without an NVIDIA card. Debug builds also take the shared folder from
 `BOUBOU_TEST_APPS` if it is set, so the check uses one of its own. With

@@ -168,7 +168,7 @@ With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `eve
 
 A required argument must be present. An optional argument can still be omitted. BouBou never inserts a default. When the app fills in an omitted value, it must choose from the current offer. BouBou checks supplied values against the offer on both the initial call and the one correction.
 
-On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
+On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the developer desktop. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
@@ -268,7 +268,7 @@ The name must be in `hello.tools` and the original offers. A function offered wi
 
 ### Report the talk key
 
-BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. The ordinary tray launch has no game host. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
+BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. An ordinary launch never confirms it or offers voice, and has no game host yet. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
 
 Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
 

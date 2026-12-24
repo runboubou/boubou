@@ -158,6 +158,8 @@ struct Runner {
     index: PathBuf,
     pin: String,
     game_folders: Vec<PathBuf>,
+    /// Whether games get held speech. Only a developer's launch sets this (#695).
+    held_speech: bool,
     approved: Approved,
 }
 
@@ -196,6 +198,7 @@ impl Developer {
             index,
             pin,
             game_folders: self.game_folders,
+            held_speech: true,
             approved,
         }))
     }
@@ -230,6 +233,7 @@ impl GameLink {
                         &runner.index,
                         &runner.pin,
                         runner.game_folders.clone(),
+                        runner.held_speech,
                         approvals,
                         flag.clone(),
                         typed,
@@ -330,6 +334,7 @@ mod tests {
                 index: "i".into(),
                 pin: "d".into(),
                 game_folders: vec!["g1".into(), "g2".into()],
+                held_speech: true,
                 approved: Approved::new(),
             }))
         );

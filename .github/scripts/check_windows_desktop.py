@@ -62,6 +62,8 @@ WRONG_FILES = ["BouBou could not verify its runner files.", "Reinstall them, the
                "Try again"]
 NO_CARD = ["BouBou found no NVIDIA graphics card.",
            "If you have one, install its driver, then try again.", "Try again"]
+OLD_DRIVER = ["The NVIDIA driver is too old.", "Install version 616.92 or later, then try again.",
+              "Try again"]
 CHAT_ONLY = ["BouBou\tConnected", "Chat only. BouBou could not get its action files.",
              "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
@@ -450,6 +452,20 @@ class Game:
         return bool(boot) and boot != self.boot
 
 
+def start_over(exe, env, owner, game, epoch):
+    """Try again, and let the game start the new epoch that the next attempt asks for."""
+    # The game goes on in its old epoch until then.
+    game.play()
+    try_again(exe, env, owner, game)
+    # BouBou withdraws this welcome after five seconds, so look for it first.
+    wait(game.welcomed_again, "the next attempt to welcome the game again")
+    game.play()
+    quiet(exe, env, owner, "until the game starts over")
+    game = Game(game.mailbox, epoch)
+    game.play()
+    return game
+
+
 def check_troubles(exe, data, env):
     """What keeps games unanswered shows in the menu, which can try again and still quits."""
     owner, window = launch(exe, env, "--runner", data / "private")
@@ -472,8 +488,12 @@ def check_troubles(exe, data, env):
     mailbox = game / "Lua/Someone"
     mailbox.mkdir(parents=True)
     options = ["--runner", runner, "--index", index, "--game-folder", game, "--index-sha256"]
+    # CI has no NVIDIA card. Only debug builds read this driver version of a stand-in card.
+    driver = data / "driver"
+    driver.write_text("61692")
+    carded = dict(env, BOUBOU_TEST_CARD=str(driver))
     with another_boubou():
-        owner, window = launch(exe, env, *options, "malformed")
+        owner, window = launch(exe, carded, *options, "malformed")
         explained(exe, env, owner, OCCUPIED)
     # With the other copy gone, another attempt takes the lock and answers games.
     try_again(exe, env, owner)
@@ -489,23 +509,28 @@ def check_troubles(exe, data, env):
     explained(exe, env, owner, FAILED)
     close(owner, window)
 
-    # The app looks at its runner only for a game, so wrong files stay quiet until then.
-    owner, window = launch(exe, env, *options, hashlib.sha256(matching).hexdigest())
+    # The app looks at the PC and its runner only for a game, so both stay quiet until then. The
+    # files are wrong too, but a PC without a card never reads them.
+    options.append(hashlib.sha256(matching).hexdigest())
+    owner, window = launch(exe, env, *options)
     quiet(exe, env, owner, "until a game connects")
-    game = Game(mailbox, "m4j0y1rb")
+    Game(mailbox, "m4j0y1rb").play()
+    explained(exe, env, owner, NO_CARD)
+    close(owner, window)
+
+    # The same goes for an old driver. Once that is corrected, the files come next.
+    driver.write_text("61691")
+    owner, window = launch(exe, carded, *options)
+    game = Game(mailbox, "p8d2w6mf")
     game.play()
+    explained(exe, env, owner, OLD_DRIVER)
+    driver.write_text("61692")
+    game = start_over(exe, env, owner, game, "h2s9r4gc")
     explained(exe, env, owner, WRONG_FILES)
     index.write_bytes(matching)
-    # The game goes on in its old epoch. The next attempt only asks it to start a new one.
-    game.play()
-    try_again(exe, env, owner, game)
-    # BouBou withdraws this welcome after five seconds, so look for it first.
-    wait(game.welcomed_again, "the next attempt to welcome the game again")
-    game.play()
-    quiet(exe, env, owner, "until the game starts over")
-    Game(mailbox, "p8d2w6mf").play()
-    # The files pass now. CI has no NVIDIA card, so the next cause shows.
-    explained(exe, env, owner, NO_CARD)
+    start_over(exe, env, owner, game, "x5b7f0zt")
+    # The files pass now, but nothing in them can run.
+    explained(exe, env, owner, FAILED)
     close(owner, window)
 
 
@@ -529,7 +554,8 @@ def check_games(exe, data, env):
         {"path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
         for name, content in files.items()]}), encoding="utf-8")
     # Only debug builds read these. CI has no NVIDIA card and downloads no real decision files.
-    env = dict(env, BOUBOU_TEST_CARD="1", BOUBOU_TEST_DECISION=str(work / "decision.json"))
+    env = dict(env, BOUBOU_TEST_CARD=str(data / "driver"),
+               BOUBOU_TEST_DECISION=str(work / "decision.json"))
     options = ["--runner", work / "Moved 语音", "--index-sha256", pin,
                "--index", work / "pair/index.json"]
     owner, window = launch(exe, env, *options, "--game-folder", mailbox)
