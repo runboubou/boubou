@@ -18,6 +18,7 @@ use std::{
 
 #[path = "../../../assets/stream.rs"]
 mod stream;
+pub(crate) use stream::disconnected;
 
 /// A connection that sends nothing for this long is lost.
 pub(super) const STALL: Duration = Duration::from_secs(30);
@@ -66,7 +67,7 @@ fn strong(tag: &HeaderValue) -> bool {
 
 // A full or failing drive does not recover by itself.
 fn drive_failed(error: &Error) -> bool {
-    error.is::<io::Error>() && !stream::disconnected(error)
+    error.is::<io::Error>() && !disconnected(error)
 }
 
 /// The bytes `range` of a file with `size` bytes. `name` is also the working file's name.
@@ -104,7 +105,10 @@ impl<'a> Transfer<'a> {
         #[cfg(test)]
         let client = client.no_proxy();
         Ok(Self {
-            client: client.https_only(!cfg!(test)).build()?,
+            // Tests of a debug build use a server on this machine.
+            client: client
+                .https_only(!cfg!(any(test, debug_assertions)))
+                .build()?,
             staging,
             check,
             waits: retries(),

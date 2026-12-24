@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 # Upstream's default system prompt with Boubou's name, so the language model does not introduce
 # itself as the model it is.
@@ -2081,6 +2081,27 @@ def _only(*values):
     return lambda value: not isinstance(value, bool) and value in values
 
 
+def _reads_as(kind):
+    """Accept exactly what the runner's parser reads as this type, such as 1 or "yes" for a boolean."""
+    def accepts(value):
+        from pydantic import TypeAdapter
+
+        try:
+            TypeAdapter(kind).validate_python(value)
+        except ValueError:
+            return False
+        return True
+    return accepts
+
+
+def _json_integer(low):
+    return lambda value: isinstance(value, int) and not isinstance(value, bool) and value >= low
+
+
+def _object(value):
+    return isinstance(value, dict)
+
+
 def _blank(value):
     return isinstance(value, str) and not value.strip()
 
@@ -2119,6 +2140,30 @@ SETTING_RULES = (
     ("response.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
 )
 
+# Mistakes that the runner itself refuses without naming the field, in the order it finds them: the full path,
+# the test, what it accepts and the runner's error.type, which stays. Their code is invalid_value. They are
+# checked after SETTING_RULES. An absent or null setting passes, except a type within turn_detection.
+_DETECTION = "session.audio.input.turn_detection"
+RUNNER_RULES = (
+    *((path, _object, "an object", "unknown_or_invalid_event") for path in (
+        "session.audio", "session.audio.input", "session.audio.input.format", "session.audio.input.transcription",
+        _DETECTION, "session.audio.output", "session.audio.output.format",
+        "response.audio", "response.audio.output", "response.audio.output.format")),
+    *((f"session.audio.input.transcription.{field}", _reads_as(str), "a string", "unknown_or_invalid_event")
+      for field in ("model", "language")),
+    (_DETECTION + ".type", _only("server_vad"), '"server_vad", as in "turn_detection": {"type": "server_vad"}',
+     "unknown_or_invalid_event"),
+    *((f"{_DETECTION}.{field}", _reads_as(bool), "true or false", "unknown_or_invalid_event")
+      for field in ("create_response", "interrupt_response")),
+    *((f"{field}.max_output_tokens", _reads_as(int | Literal["inf"]),
+       'a whole number of at least 1, "inf" or omitted', "unknown_or_invalid_event")
+      for field in ("session", "response")),
+    (_DETECTION + ".min_interruption_words", _json_integer(0), "a JSON integer of at least 0",
+     "invalid_request_error"),
+    (_DETECTION + ".false_interruption_timeout_ms", _json_integer(1), "a JSON integer of at least 1",
+     "invalid_request_error"),
+)
+
 
 def keep_startup_voice(dispatch):
     """Reject public voice choices and unusable settings before the runner merges settings or queues a reply."""
@@ -2143,23 +2188,32 @@ def keep_startup_voice(dispatch):
 
     def refused_setting(raw):
         field, settings = requested(raw)
-        for param, accepts, expected, code in SETTING_RULES:
+
+        def read(param):
             root, *keys = param.split(".")
             value = settings if root == field else None
             for key in keys:
                 value = value.get(key) if isinstance(value, dict) else None
-            if value is not None and not accepts(value):
-                return param, code, f"{param} must be {expected}."
+            return value
+
+        for param, accepts, expected, code in SETTING_RULES:
+            if (value := read(param)) is not None and not accepts(value):
+                return param, code, f"{param} must be {expected}.", "invalid_request_error"
+        for param, accepts, expected, error_type in RUNNER_RULES:
+            value = read(param)
+            missing = value is None and param == _DETECTION + ".type" and read(_DETECTION) is not None
+            if missing or value is not None and not accepts(value):
+                return param, "invalid_value", f"{param} must be {expected}.", error_type
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
-        public = transport_kind == "websocket"
+        public, error_type = transport_kind == "websocket", "invalid_request_error"
         if public and (param := voice_field(raw)):
             code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
         elif public and (refused := refused_setting(raw)):
-            param, code, message = refused
+            param, code, message, error_type = refused
         else:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        event = unit.service.make_error(message, "invalid_request_error")
+        event = unit.service.make_error(message, error_type)
         event.error.code, event.error.param = code, param
         if isinstance(raw.get("event_id"), str):
             event.error.event_id = raw["event_id"]

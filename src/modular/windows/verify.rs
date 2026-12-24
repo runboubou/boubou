@@ -440,7 +440,7 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
     decision_until(root, &super::decision::package(), || Ok(()))
 }
 
-mod download;
+pub(super) mod download;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod install;
 mod prepare;

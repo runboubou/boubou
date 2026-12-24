@@ -1847,6 +1847,44 @@ class Context(Fixture):
         self.assertEqual([event.type for event in update(300)], ["session.updated"])
         self.assertGreater(len(self.posts("/v1/responses/input_tokens")), counted)
 
+    def test_a_setting_that_the_runner_cannot_read_is_named(self):
+        self.connect()
+        detection, unread = "session.audio.input.turn_detection", "unknown_or_invalid_event"
+
+        def update(**settings):
+            return self.send("session.update", session={"type": "realtime", "instructions": "Changed.", **settings})
+
+        def detect(**settings):
+            return update(audio={"input": {"turn_detection": settings}})
+
+        def refused(events, param, error_type):
+            (event,) = events
+            self.assertEqual(
+                (event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
+                ("error", error_type, "invalid_value", param, "client"))
+            self.assertEqual(self.state.runtime_config.session.model_dump(), before)
+            self.assertTrue(self.prompts.empty())
+
+        before = self.state.runtime_config.session.model_dump()
+        for field, wrong, error_type in (
+                ("create_response", "maybe", unread), ("interrupt_response", 2, unread),
+                ("min_interruption_words", -1, "invalid_request_error"),
+                ("false_interruption_timeout_ms", 0, "invalid_request_error")):
+            refused(detect(type="server_vad", **{field: wrong}), f"{detection}.{field}", error_type)
+        refused(detect(threshold=0.7), detection + ".type", unread)
+        refused(update(max_output_tokens=2.5), "session.max_output_tokens", unread)
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello."))
+        refused(self.send("response.create", response={"max_output_tokens": 2.5}), "response.max_output_tokens", unread)
+
+        for events in (
+                detect(type="server_vad", create_response="yes", interrupt_response=0, min_interruption_words=0,
+                       false_interruption_timeout_ms=1),
+                update(max_output_tokens="100")):
+            self.assertEqual([event.type for event in events], ["session.updated"])
+        self.assertEqual(self.state.runtime_config.session.max_output_tokens, 100)
+        self.accept("response.create", "response.created", response={"max_output_tokens": 60.0})
+        self.reply()
+
     def test_an_audio_setting_that_does_nothing_is_refused_and_a_reply_continues(self):
         self.connect()
         self.service.stt_supported_languages = {"en"}

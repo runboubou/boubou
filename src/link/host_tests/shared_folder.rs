@@ -928,6 +928,57 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
     }
 }
 
+#[test]
+fn an_app_hears_why_a_desktop_has_no_runner_yet_and_then_links_in_the_same_epoch() {
+    for version in [1, 2] {
+        let home = Home::new();
+        let mut host = Scripted::default();
+        let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+        let reader = home.add(READER);
+        app(&reader, version, [custom(READER, "k3h9x0qa", "alba")]);
+        let mut wait = |fix: Option<&str>, mailbox: &Mailbox| {
+            let told = fix.unwrap_or(GETTING_READY);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                group.mailboxes.expire();
+                group.wait(fix, |game| game.wait().map(drop)).unwrap();
+                let welcomes = mailbox.host().into_iter().filter(|m| m["t"] == "welcome");
+                if let Some(newest) = welcomes.max_by_key(|m| m["s"].as_u64())
+                    && newest["error"]["fix"] == told
+                {
+                    assert_eq!(newest["error"]["code"], "not_ready");
+                    return newest;
+                }
+                assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = wait(None, &reader);
+        app(&reader, version, [status("k3h9x0qa", 2, 1)]);
+        wait(Some("Paused."), &reader);
+        // One that comes later hears the same at once.
+        let writer = home.add("com.example.writer");
+        app(
+            &writer,
+            version,
+            [custom("com.example.writer", "m4j0y1rb", "marius")],
+        );
+        assert_eq!(wait(Some("Paused."), &writer)["s"], 1);
+        let last = wait(None, &reader);
+        // Nothing is said twice.
+        assert_eq!(wait(None, &reader)["s"], last["s"]);
+        wait(None, &writer);
+
+        app(
+            &reader,
+            version,
+            [status("k3h9x0qa", 3, last["s"].as_u64().unwrap())],
+        );
+        let ready = desktop_until(&mut group, &mut host, &reader, welcomed("k3h9x0qa"));
+        assert_eq!(ready["b"], first["b"]);
+    }
+}
+
 /// Linux cannot resolve a path beyond 4096 bytes, but short links still reach the folder.
 #[cfg(target_os = "linux")]
 #[test]

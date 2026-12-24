@@ -4,10 +4,13 @@
 use super::{
     assistance, icon,
     owner::{CLASS, LEAVE, LEAVING},
+    pause,
     startup::{self, Keys, Startup},
     voice,
 };
-use crate::windows::console::{Approvals, RESERVED, State, Status, Switch, Trouble, VoiceOff};
+use crate::windows::console::{
+    Approvals, Controls, RESERVED, Setup, State, Status, Switch, Trouble, VoiceOff,
+};
 use std::{
     io, mem, ptr,
     sync::{
@@ -58,6 +61,8 @@ const MICROPHONE_SETTINGS: usize = 4;
 const ACTION_ASSISTANCE: usize = 5;
 const TRY_ACTIONS_AGAIN: usize = 6;
 const VOICE: usize = 7;
+const PAUSE: usize = 8;
+const RESUME: usize = 9;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -72,6 +77,15 @@ pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
 pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 /// How far the game link is with a game, while it has a runner for one.
 pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// How far the setup of the runner is, in an app that downloads it.
+static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+/// Whether the person paused that setup.
+pub(super) static PAUSED: AtomicBool = AtomicBool::new(false);
+pub(super) const CONTROLS: Controls = Controls {
+    paused: &PAUSED,
+    menu: &SETUP,
+    trouble: &TROUBLE,
+};
 /// Whether the person allows action assistance. Off until the stored choice is read.
 pub(super) static ASSISTANCE: AtomicBool = AtomicBool::new(false);
 /// How far action assistance is for the connected game, or why it has none.
@@ -251,11 +265,13 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 
 /// The rows: the name and state, the connected game, what is wrong and what to do about it, the
 /// switches, then Quit. A connected app in the shared folder that asks for voice has a switch too.
-/// While games get no answer, `trouble` hides `state` and `voice_off`.
+/// While games get no answer, `trouble` hides `state` and `voice_off`. `setup` shows without both.
 /// `actions` shows only while a game is connected.
+#[allow(clippy::too_many_arguments)]
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
+    setup: Option<Setup>,
     state: Option<&State>,
     voice_off: Option<VoiceOff>,
     actions: Option<Status>,
@@ -265,12 +281,14 @@ unsafe fn fill(
     // SAFETY: each text is NUL-terminated, and Windows copies it.
     unsafe {
         // The state goes in the column right of the tab, where other menus show shortcut keys.
-        let name = wide(match (trouble, state) {
-            (Some(_), _) => "BouBou\tNeeds attention",
-            (None, Some(State::Preparing)) => "BouBou\tPreparing",
-            (None, Some(State::Connected(..))) => "BouBou\tConnected",
-            (None, None) => "BouBou",
-        });
+        let name = match (trouble, state, setup) {
+            (Some(_), ..) => "BouBou\tNeeds attention".into(),
+            (None, Some(State::Preparing), _) => "BouBou\tPreparing".into(),
+            (None, Some(State::Connected(..)), _) => "BouBou\tConnected".into(),
+            (None, None, Some(setup)) => format!("BouBou\t{}", setup.name()),
+            (None, None, None) => "BouBou".into(),
+        };
+        let name = wide(&name);
         let quit = wide("Quit BouBou");
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
         let say = |lines: &[&str]| {
@@ -280,11 +298,21 @@ unsafe fn fill(
             }
         };
         if let Some(trouble) = trouble {
-            say(&[trouble.cause(), trouble.advice()]);
-            if trouble.can_retry() {
-                AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide("Try again").as_ptr());
+            say(&[trouble.cause(), &trouble.advice()]);
+            if let Some(retry) = trouble.retry() {
+                AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide(retry).as_ptr());
             }
         } else {
+            if let (None, Some(setup)) = (state, setup) {
+                if let Some(line) = setup.line() {
+                    say(&[&line]);
+                }
+                if setup.can_pause() {
+                    AppendMenuW(menu, MF_STRING, PAUSE, wide("Pause").as_ptr());
+                } else if setup == Setup::Paused {
+                    AppendMenuW(menu, MF_STRING, RESUME, wide("Resume").as_ptr());
+                }
+            }
             if let Some(State::Connected(Some(game), _)) = state {
                 say(&[game]);
             }
@@ -332,6 +360,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             return;
         }
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
         // One dialog at a time.
         if let Some(State::Connected(_, Some(voice))) = &mut state {
@@ -346,6 +375,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         fill(
             menu,
             trouble,
+            setup,
             state.as_ref(),
             voice_off,
             actions,
@@ -369,6 +399,14 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         let chosen = chosen as usize;
         if chosen == TRY_AGAIN {
             *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        if chosen == PAUSE || chosen == RESUME {
+            // A setup that ended while the menu was open must not start paused the next time.
+            let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+            let pause = chosen == PAUSE && setup.is_some_and(Setup::can_pause);
+            PAUSED.store(pause, Ordering::Release);
+            // If Windows does not keep the choice, it still holds until BouBou ends.
+            let _ = pause::store(&keys, pause);
         }
         if chosen == TRY_ACTIONS_AGAIN {
             RETRY_ACTIONS.store(true, Ordering::Release);
@@ -559,6 +597,16 @@ mod tests {
         voice_off: Option<VoiceOff>,
         actions: Option<Status>,
     ) -> Vec<(String, usize)> {
+        rows_of(trouble, None, state, voice_off, actions)
+    }
+
+    fn rows_of(
+        trouble: Option<Trouble>,
+        setup: Option<Setup>,
+        state: Option<&State>,
+        voice_off: Option<VoiceOff>,
+        actions: Option<Status>,
+    ) -> Vec<(String, usize)> {
         // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
         unsafe {
             let menu = CreatePopupMenu();
@@ -566,6 +614,7 @@ mod tests {
             fill(
                 menu,
                 trouble,
+                setup,
                 state,
                 voice_off,
                 actions,
@@ -666,6 +715,68 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_says_how_far_the_setup_is_until_a_game_or_a_trouble_comes() {
+        let total = 4_300_000_000;
+        let done = 12_000_000;
+        for (setup, said) in [
+            (
+                Setup::Checking,
+                vec![row("BouBou\tChecking", 0), row("Pause", PAUSE)],
+            ),
+            (
+                Setup::Downloading { done, total },
+                vec![
+                    row("BouBou\tPreparing", 0),
+                    row("Downloading: 12 of 4300 MB", 0),
+                    row("Pause", PAUSE),
+                ],
+            ),
+            (
+                Setup::Testing,
+                vec![row("BouBou\tTesting", 0), row("Pause", PAUSE)],
+            ),
+            (
+                Setup::Paused,
+                vec![
+                    row("BouBou\tPaused", 0),
+                    row("Your progress is saved.", 0),
+                    row("Resume", RESUME),
+                ],
+            ),
+            (Setup::Ready, vec![row("BouBou\tReady", 0)]),
+        ] {
+            let mut expected = rows(None, None, None);
+            expected.splice(..1, said);
+            let setup = Some(setup);
+            assert_eq!(rows_of(None, setup, None, None, None), expected);
+            let state = Some(&State::Preparing);
+            assert_eq!(
+                rows_of(None, setup, state, None, None),
+                rows(None, state, None)
+            );
+            let trouble = Some(Trouble::Download);
+            assert_eq!(
+                rows_of(trouble, setup, None, None, None),
+                rows(trouble, None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_files_offer_a_repair_that_tries_again() {
+        let trouble = Trouble::Damaged;
+        assert_eq!(
+            rows(Some(trouble), None, None)[..4],
+            [
+                row("BouBou\tNeeds attention", 0),
+                row(trouble.cause(), 0),
+                row(&trouble.advice(), 0),
+                row("Repair", TRY_AGAIN),
+            ]
+        );
+    }
+
+    #[test]
     fn the_menu_says_how_far_actions_are_only_for_a_connected_game() {
         let connected = State::Connected(Some("Project Zomboid".into()), None);
         let connected = Some(&connected);
@@ -721,7 +832,16 @@ mod tests {
             unsafe {
                 let menu = CreatePopupMenu();
                 assert!(!menu.is_null());
-                fill(menu, None, Some(&state), None, None, Startup::Off, false);
+                fill(
+                    menu,
+                    None,
+                    None,
+                    Some(&state),
+                    None,
+                    None,
+                    Startup::Off,
+                    false,
+                );
                 let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
                 assert_eq!(state & MF_CHECKED != 0, on);
                 DestroyMenu(menu);
@@ -744,7 +864,7 @@ mod tests {
             unsafe {
                 let menu = CreatePopupMenu();
                 assert!(!menu.is_null());
-                fill(menu, None, None, None, None, startup, on);
+                fill(menu, None, None, None, None, None, startup, on);
                 let checked = |id| GetMenuState(menu, id as u32, MF_BYCOMMAND) & MF_CHECKED != 0;
                 assert_eq!(checked(START_WITH_WINDOWS), startup == Startup::On);
                 assert_eq!(checked(ACTION_ASSISTANCE), on);

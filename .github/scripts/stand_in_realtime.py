@@ -2,6 +2,7 @@
 game repeats all that the player has said since this runner started."""
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -53,10 +54,15 @@ async def converse(connection):
             await send("error", error={"message": "private-fixture"})
             await connection.wait_closed()
             os._exit(MODEL_STOPPED)
-        reply = {"id": request["event_id"], "metadata": request["response"]["metadata"]}
+        # Only a game's request has an ID. Setup and the console ask without one.
+        reply = {"id": request.get("event_id", "first"),
+                 "metadata": request["response"].get("metadata")}
         await send("response.created", response={**reply, "status": "in_progress"})
         await send("response.output_audio_transcript.delta", response_id=reply["id"],
                    item_id="said", output_index=0, content_index=0, delta=" ".join(heard))
+        if "event_id" not in request:
+            await send("response.output_audio.delta", response_id=reply["id"], item_id="said",
+                       output_index=0, content_index=0, delta=base64.b64encode(b"\1\0").decode())
         await send("response.done", response={**reply, "status": "completed"})
 
     try:
