@@ -8,7 +8,7 @@ import json
 import time
 import urllib.request
 
-from cases import offered, read
+from cases import offered, read, state_text
 from score import HISTORY_SETS
 
 TIMEOUT = 180
@@ -32,6 +32,24 @@ def carry_on(case, response, result):
     return said, results
 
 
+def before(case):
+    """The conversation before the line under test. A paired case lists turns and the app's state instead."""
+    if "prefix" in case:
+        return case["prefix"]
+    turns = [(turn["role"], turn["text"]) for turn in case.get("history", [])]
+    if case["state"]:
+        turns.append(("user", "[context, not said by the user] " + state_text(case)))
+    return [{"type": "message", "role": role, "content": [
+        {"type": "output_text" if role == "assistant" else "input_text", "text": text}]} for role, text in turns]
+
+
+def observed(output):
+    """The calls and words of a paired case, as the scorer reads them."""
+    return {"calls": [item for item in output if item["type"] == "function_call"],
+            "text": "".join(part["text"] for item in output if item["type"] == "message"
+                            for part in item["content"] if part["type"] == "output_text")}
+
+
 def trial(ws, data, turns, sample, decision_model):
     """Yield one result per turn. A fixed case is a single turn after its prefix."""
     deadline = time.monotonic() + TIMEOUT
@@ -53,13 +71,16 @@ def trial(ws, data, turns, sample, decision_model):
         session, reply = data["session"], {}
     else:
         session, reply = {"max_output_tokens": 128}, {"output_modalities": ["text"], "max_output_tokens": 128}
+    domain = data["domains"][turns[0]["domain"]]
+    if "instructions" in domain:
+        session["instructions"] = domain["instructions"]
     receive("session.created")
     updated = send({"type": "session.update", "session": {
         "type": "realtime", "tools": [], "tool_choice": "auto", **session,
         "decision_model": decision_model}}, "session.updated")
     if updated.get("decision_model_confirmed") is not True or updated["session"]["decision_model"] != decision_model:
         raise ValueError("The decision model setting was not confirmed")
-    prefix = turns[0]["prefix"]
+    prefix = before(turns[0])
     for item in prefix:
         send({"type": "conversation.item.create", "item": item}, "conversation.item.created")
     tools = [dict(type="function", **tool) for tool in offered(data, turns[0])]
@@ -96,6 +117,8 @@ def replay(connect, data, samples, decision_model):
                 results.append({"status": type(error).__name__, "error": str(error)})
             # Turns that a live conversation never reached have no row. The scorer counts them as missing.
             for case, result in zip(turns, results):
+                if "state" in case and "done" in result:
+                    result.update(observed(result["done"]["response"]["output"]))
                 yield {"id": case["id"], "sample": sample, "stage": "proposal", "decision_model": decision_model,
                        **result}
 
@@ -119,7 +142,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out")
-    parser.add_argument("--set", choices=HISTORY_SETS, required=True)
+    parser.add_argument("--set", choices=(*HISTORY_SETS, "paired"), required=True)
     parser.add_argument("--samples", type=int, required=True)
     parser.add_argument("--decision-model", choices=("enabled", "disabled"), required=True)
     parser.add_argument("--build", required=True, help="app and runner revision, platform and backend")

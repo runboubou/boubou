@@ -1,7 +1,7 @@
 {
   "domains": {
     "robot": {
-      "instructions": "You deliver parcels in an office. Ask which person if more than one matches. Never send now in place of a scheduled delivery.",
+      "instructions": "You deliver parcels in an office. Ask which person if more than one matches. Never send now in place of a scheduled delivery. An explicit request to schedule a delivery is a request to act now.",
       "tools": [
         {
           "name": "deliver",
@@ -89,7 +89,7 @@
       ]
     },
     "desktop": {
-      "instructions": "You manage voice chat, tabs and office deliveries. Ask for missing details. Do not infer orders from quotes.",
+      "instructions": "You manage voice chat, tabs and office deliveries. Ask for missing details. Do not infer orders from quotes. An explicit request to schedule a delivery is a request to act now.",
       "tools": [
         {
           "name": "talk",
