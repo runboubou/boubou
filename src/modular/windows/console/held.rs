@@ -297,6 +297,10 @@ impl<V: Voice> Voice for Option<V> {
         self.as_mut().is_some_and(|voice| voice.offers(app))
     }
 
+    fn switch(&self, app: App) -> Option<Switch> {
+        self.as_ref().and_then(|voice| voice.switch(app))
+    }
+
     fn offers_first(&mut self, app: App) -> bool {
         self.as_mut().is_some_and(|voice| voice.offers_first(app))
     }

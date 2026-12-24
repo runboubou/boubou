@@ -408,6 +408,9 @@ pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
 /// with the runner has come. `actions` gives a game that asks for it action assistance. Only
 /// `approvals` gives an app in the shared folder voice, and it can change any time.
+/// Without `held_speech`, games get typing and spoken replies but never voice, and the menu says
+/// nothing about it. Only a developer's launch may set it: nobody can tell yet whether the game
+/// had the key throughout a hold (#695).
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 #[allow(clippy::too_many_arguments)]
@@ -416,6 +419,7 @@ pub(crate) fn serve(
     index: &std::path::Path,
     pin: &str,
     game_folders: Vec<std::path::PathBuf>,
+    held_speech: bool,
     approvals: &std::sync::Arc<Approvals>,
     stop: std::sync::Arc<AtomicBool>,
     typed: Receiver<io::Result<String>>,
@@ -530,7 +534,7 @@ pub(crate) fn serve(
         }
         let mut speaker = None::<Speaker>;
         speaker.reopen().map_err(playback)?;
-        let mut speech = desktop_speech::Speech::start(voice_off, approvals.clone());
+        let mut speech = desktop_speech::Speech::start(held_speech, voice_off, approvals.clone());
         let result = converse(
             &mut game,
             &mut owner,
