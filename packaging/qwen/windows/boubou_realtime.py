@@ -28,6 +28,11 @@ _started = False
 SHUTDOWN_TIMEOUT = 10
 
 
+class ModelStopped(RuntimeError):
+    """The model process ended by itself. The app knows this exit status."""
+    exit_status = 71
+
+
 @dataclass(frozen=True, repr=False)
 class Realtime:
     app: "FastAPI"
@@ -238,6 +243,8 @@ def serve(sock: socket.socket, owner_stop: Event, **options):
             return
         try:
             _run(sock, owner_stop, options)
+        except ModelStopped:
+            raise ModelStopped("The Windows T1 model server exited") from None
         except (Exception, SystemExit):
             raise RuntimeError("The Windows T1 Realtime service failed") from None
 
@@ -281,9 +288,10 @@ def _run(sock, owner_stop, options):
         if not finished.wait(SHUTDOWN_TIMEOUT):
             try:
                 if supervision.process is not None:
+                    supervision.note_exit()
                     supervision.process.kill()
             finally:
-                os._exit(1)
+                os._exit(ModelStopped.exit_status if supervision.model_stopped else 1)
 
     monitor = Thread(target=watch)
     monitor.start()
@@ -320,3 +328,5 @@ def _run(sock, owner_stop, options):
         finished.set()
         closing.set()
         monitor.join()
+        if supervision.model_stopped:
+            raise ModelStopped

@@ -49,6 +49,12 @@ class Supervision:
     """Share the child with the service watchdog before startup finishes."""
     closing: Event
     process: subprocess.Popen | None = None
+    model_stopped: bool | None = None
+
+    def note_exit(self):
+        """Call before killing the model. The first call records whether it had ended by itself."""
+        if self.model_stopped is None:
+            self.model_stopped = self.process.poll() is not None
 
 
 def _startup_port(stream):
@@ -193,6 +199,7 @@ def launch(server_dir, model_dir, *, luid, node, _supervision: Supervision | Non
         cleanup.callback(process.kill)
         if _supervision is not None:
             _supervision.process = process
+            cleanup.callback(_supervision.note_exit)
             cleanup.callback(_supervision.closing.set)
         try:
             port = workers.submit(_startup_port, process.stdout).result(timeout=STARTUP_TIMEOUT)

@@ -153,6 +153,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except BaseException:
+    except BaseException as error:
         # The host needs only the exit status. Errors may contain paths or credentials.
-        raise SystemExit(1) from None
+        raise SystemExit(getattr(error, "exit_status", 1)) from None

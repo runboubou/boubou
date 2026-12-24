@@ -282,6 +282,7 @@ class LaunchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no worker"), launch:
                 self.fail("Exposed an unverified endpoint")
         self.assertTrue(supervision.closing.is_set())
+        self.assertIs(supervision.model_stopped, False)
         self.assert_reaped()
 
     def test_timeout_during_loading_and_slow_headers(self):
@@ -299,8 +300,10 @@ class LaunchTest(unittest.TestCase):
             with self.launch():
                 raise KeyboardInterrupt
         self.assert_reaped()
-        with self.launch() as server:
+        supervision = launch_llama.Supervision(Event())
+        with launch_llama.launch(self.server, self.model, luid=1234, node=2, _supervision=supervision) as server:
             self.child.kill()
             self.child.wait(timeout=5)
             self.assertIsNotNone(server.process.poll())
+        self.assertIs(supervision.model_stopped, True)
         self.assert_reaped()

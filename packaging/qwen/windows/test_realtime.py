@@ -43,7 +43,10 @@ class RealtimeTest(unittest.TestCase):
         if case == "service":
             http.mode = (deltas(RAW_REPLY), completed_calls(message(RAW_REPLY)))
         http.requests, http.cut, http.resume = [], False, Event()
-        http.resume.set()
+        if case == "reply":  # The model ends in the middle of this one.
+            http.mode = (deltas("OK"), completed_calls(message("OK")))
+        else:
+            http.resume.set()
         worker = Thread(target=http.serve_forever, args=(0.01,))
         worker.start()
         self.addCleanup(worker.join)
@@ -69,6 +72,8 @@ class RealtimeTest(unittest.TestCase):
         if case in ("stuck", "stuck_setup"):
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn(b"retiring model", result.stdout)
+        elif case == "stuck_child":
+            self.assertEqual(result.returncode, 71, result.stdout)
         else:
             self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn(b"private-fixture", result.stdout)
@@ -130,14 +135,14 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual([item["content"][0]["text"] for item in exact["input"]], [EXACT, "private-fixture"])
 
     def test_service_failures(self):
-        cases = ("child", "pipeline", "return", "raise", "partial", "lifespan",
-                 "listen", "lost", "shutdown", "stuck", "stuck_setup")
+        cases = ("child", "reply", "pipeline", "return", "raise", "partial", "lifespan",
+                 "listen", "lost", "shutdown", "stuck", "stuck_child", "stuck_setup")
         # Each case spends about ten seconds importing the runtime in an interpreter of its own.
         with ThreadPoolExecutor(4) as pool:
             results = [pool.submit(self.run_case, case) for case in cases]
         for case, result in zip(cases, results):
             with self.subTest(case=case):
-                self.assertEqual(len(result.result()), 1)
+                self.assertEqual(len(result.result()), 2 if case == "reply" else 1)
 
 
 def check_reservations():
@@ -301,7 +306,7 @@ def check_service(case, options):
                 await app(scope, receive, forward)
 
             runner = replace(runner, app=channel)
-            if case in ("return", "raise", "stuck"):
+            if case in ("return", "raise", "stuck", "stuck_child"):
                 def work():
                     release.wait()
                     if case == "raise":
@@ -350,7 +355,17 @@ def check_service(case, options):
                     assert json.loads(ws.recv(5))["type"] == "session.created"
                     if case in ("service", "shutdown", "stuck"):
                         owner.set()
-                    elif case == "child":
+                    elif case in ("child", "stuck_child"):
+                        runner.model_process.poll.return_value = 0
+                    elif case == "reply":
+                        ws.send(json.dumps({"type": "response.create", "response": {
+                            "output_modalities": ["text"], "input": [{
+                                "type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": "private-fixture"}]}]}}))
+                        while json.loads(ws.recv(5))["type"] != "response.output_text.delta":
+                            pass
+                        # The app can react to the broken reply before the watchdog sees the exit.
+                        owner.set()
                         runner.model_process.poll.return_value = 0
                     elif case == "pipeline":
                         runner.stop_event.set()
@@ -362,13 +377,16 @@ def check_service(case, options):
                     else:
                         release.set()
                     with check.assertRaises(ConnectionClosed):
-                        ws.recv(5)
+                        while ws.recv(5):
+                            assert case == "reply"
             if case == "service":
                 service.result(timeout=10)
             else:
                 with check.assertRaises(RuntimeError) as error:
                     service.result(timeout=STARTUP_TIMEOUT if startup_failure else 10)
                 assert "private-fixture" not in "".join(traceback.format_exception(error.exception))
+                status = getattr(error.exception, "exit_status", 1)
+                assert status == (71 if case in ("child", "reply") else 1), status
         finally:
             owner.set()
             release.set()
@@ -538,7 +556,7 @@ def exercise(case, port):
                     raise AssertionError("Invalid key accepted")
     process = Mock()
     process.poll.return_value = None
-    if case in ("stuck", "stuck_setup"):
+    if case.startswith("stuck"):
         boubou_realtime.SHUTDOWN_TIMEOUT = 2
         process.kill.side_effect = lambda: print("retiring model", flush=True)
     original = boubou_speech.prepare
@@ -599,6 +617,8 @@ def exercise(case, port):
                 if case == "stuck_setup":
                     # Pocket failed after warmup. Block cleanup before application() can yield.
                     Event().wait(8)
+                if _supervision is not None:
+                    _supervision.note_exit()
                 process.poll.return_value = 0
 
         patches.enter_context(patch.object(launch_llama, "launch", launch))
