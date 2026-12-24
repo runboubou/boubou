@@ -1253,6 +1253,7 @@ def check_provider(voice):
     for case in LINK_CASES:
         asyncio.run(check_mlx_link(case, voice, MLX, lookup))
     asyncio.run(check_public_budget(voice, MLX, lookup))
+    asyncio.run(check_mlx_call_usage(voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
 
@@ -2463,7 +2464,8 @@ class PublicSession(WideLink):
         for item in (SpeechStartedEvent(), SpeechStoppedEvent(), TranscriptionCompletedEvent(transcript=text)):
             self.service.dispatch_pipeline_event(self.session, item)
         events = self.answer()
-        assert events[-1].response.status == expected, events
+        self.done = events[-1].response
+        assert self.done.status == expected, events
         return self.generated[-1] if self.generated else None
 
 
@@ -2548,6 +2550,73 @@ async def check_public_budget(*args):
         list(link.speaker.process(end))
         link.service.finish_response(link.session, response_key=end.response_key)
         assert len(link.generated[-1]) + link.limit == before
+
+
+async def check_mlx_call_usage(*args):
+    """A call that fails on a Mac reports once what was counted for it. The next reply reports only its own."""
+    link = PublicSession(*args)
+    prepare, call = link.voice["_order_preparations"](link.route), 'lookup": {}}'
+
+    async def route(*args):
+        await prepare(*args)
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})  # A selected call is prepared in a task.
+
+    link.route = route
+
+    def check(written):
+        usage = link.done.usage
+        assert (usage.input_tokens, usage.output_tokens) == (len(link.generated[-1]), len(written)), link.done
+        assert (link.done.status == "completed") == bool(link.done.output), link.done
+
+    async def connect(choice, limit):
+        link.reconnect()
+        await link.update(decision_model="enabled" if choice == "auto" else "disabled")
+        if choice == "auto":
+            link.state._boubou_decider.configure_mock(threshold=0.5, score=lambda *args: (1.0, 0))
+        await link.update(tools=[link.lookup], tool_choice=choice, max_output_tokens=limit)
+        await link.add("Look it up.")
+
+    for choice, typed in product(("required", {"type": "function", "name": "lookup"}, "auto"), (True, False)):
+        for link.decision, limit, expected in (
+                (call, 5, "failed"), (call.replace("{}", "[]"), 100, "failed"), (call, 100, "completed")):
+            await connect(choice, limit)
+            if typed:
+                await link.reply(expected, tools=[link.lookup], tool_choice=choice)
+            else:
+                await link.heard("Look it up.", expected)
+            check('{"' + link.decision[:limit])
+            if expected == "failed":
+                await link.reply()
+                check(link.written)
+
+    # An ordinary reply can fail at its call too.
+    link.written = '<tool_call>{"name": "other", "arguments": {}}</tool_call>'
+    await connect("required", 100)
+    await link.reply("failed", tools=[link.lookup], tool_choice="auto")
+    check(link.written)
+    link.written = "Hello."
+    # A reply that fails before the model starts has no counts.
+    await link.send("response.create", "response.created", response={
+        "conversation": "none", "input": [{"type": "message", "role": "user", "content": []}]})
+    done = link.answer()[-1].response
+    assert (done.status, done.usage.total_tokens) == ("failed", 0), done
+
+    # The client has its response.done before the counts of a call that it cancels.
+    def cancel(*_):
+        link.scope.cancel()
+        cancelled.extend(link.service.handle_response_cancel(link.session))
+        raise ValueError("Incomplete tool decision")
+
+    cancelled = []
+    await connect("required", 5)
+    await link.send("response.create", "response.created", response={})
+    with patch.object(link.voice["actions"], "cut_answer", cancel), link.patched():
+        *outputs, end = link.model.process(link.prompts.get_nowait())
+    list(link.speaker.process(end))
+    assert [event.response.status for event in cancelled if event.type == "response.done"] == ["cancelled"]
+    assert not (outputs or end.error), (outputs, end)
+    await link.reply()
+    check(link.written)
 
 
 async def link_gives_each_session_exactly_its_own_budget(link):
@@ -2878,7 +2947,7 @@ def check_mlx_limits(voice, handler, lookup):
                 assert replies() == before + 1
             if mode == "overflow":
                 assert done.status_details.error.type == "input_too_long"
-                assert not done.output
+                assert not done.output and done.usage.total_tokens == 0
             calls = [(item.name, item.arguments) for item in done.output or [] if item.type == "function_call"]
             long = [("lookup", '{"note": "' + "a" * 600 + '"}')]
             assert calls == {"text tool": [("lookup", "{}")], "long call": long,
