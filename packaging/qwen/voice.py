@@ -384,8 +384,8 @@ def note_stopped_requests():
     """Tell the model which requests the user stopped before they heard a word of the reply.
 
     Without this, it can answer the old request together with the next one. The history only remembers the
-    message's ID. The note is added wherever the history is read for a model, so it is counted, summarized
-    and removed with its message, and no client sees it.
+    message's ID. The note is added wherever the history is read for the reply model, so it is counted,
+    summarized and removed with its message, and no client sees it. The decision model gets the plain request.
     """
     from speech_to_speech.LLM.chat import Chat, make_user_message
 
@@ -393,10 +393,8 @@ def note_stopped_requests():
 
     def with_notes(chat, items, **options):
         shown = read(chat, items, **options)
-        # A heard word, a function call or a result shows that something came of the request. The newest
-        # message needs no note: it is only read again to answer it after all, or for something else.
         unanswered = {item.id for at, item in enumerate(chat.buffer) if item.id in _stopped(chat)
-                      and getattr(_first_input(chat.buffer[at + 1:]), "role", None) == "user"}
+                      and _nothing_came(chat.buffer[at + 1:], _stopped(chat)[item.id])}
         for at in reversed([at for at, item in enumerate(shown) if item.id in unanswered]):
             note = make_user_message(STOPPED_NOTE)
             note.id = f"{shown[at].id}_stopped"
@@ -412,7 +410,16 @@ def note_stopped_requests():
 
 
 def _stopped(chat):
-    return getattr(chat, "_boubou_stopped", frozenset())
+    """The IDs of the stopped requests, each with the IDs of the calls that were made before it."""
+    return getattr(chat, "_boubou_stopped", {})
+
+
+def _nothing_came(after, earlier):
+    """Whether these items after a stopped request show that nothing came of it: no heard word and no call.
+    The result of an earlier call only arrives after what the reply left. The newest message does not count: it
+    is only read again to answer it after all, or for something else."""
+    first = _first_input(after)
+    return getattr(first, "role", None) == "user" or getattr(first, "call_id", None) in earlier
 
 
 def _starts_with(item, mark):
@@ -437,16 +444,25 @@ def _request(chat):
 
 
 def _set_stopped(chat, request, stopped=True):
-    if request is not None:
-        kept = _stopped(chat) & chat.item_ids() - {request}
-        chat._boubou_stopped = kept | {request} if stopped else kept
+    if request is None:
+        return
+    now = chat.copy()
+    ids = [item.id for item in now.buffer]
+    kept = {item: calls for item, calls in _stopped(chat).items() if item in ids and item != request}
+    if stopped and request in ids:
+        def calls(items):
+            return {item.call_id for item in items if item.type == "function_call"}
+
+        # A call that the client added is only in the history once it has returned.
+        kept[request] = (calls(now.buffer) | set(now._pending_tool_calls)) - calls(now.buffer[ids.index(request):])
+    chat._boubou_stopped = kept
 
 
 def _running_request(state):
     """The ID of the message that the current reply answers, if the client got nothing of it to read."""
     from speech_to_speech.utils.utils import response_wants_audio
 
-    key, request = getattr(state.runtime_config, "_boubou_asked", (None, None))
+    key, request, _ = getattr(state.runtime_config, "_boubou_asked", (None, None, ()))
     if key is None or key != state.current_response_key and key not in state.pending_response_keys:
         return None
     if state.pending_text_outputs and not response_wants_audio(state.current_response_params):
@@ -466,9 +482,9 @@ def _client_ends_turns(config):
 
 
 def _is_stop(cancel, state, request):
-    """Whether this public cancel of the request means that the user stopped it. After a pause in speech that
-    server VAD took for the end of the turn, clients also cancel because the user goes on speaking. Unless the
-    client says so, the two look the same."""
+    """Whether this public cancel or truncate means that the user stopped the request. After a pause in
+    speech that server VAD took for the end of the turn, clients also cancel because the user goes on speaking.
+    Unless the client says so, the two look the same."""
     return cancel.get("event_id") == STOPPED or _client_ends_turns(state.runtime_config) or (
         request not in state.input_turn_by_item_id and not state.input_items)  # Typed, with no speech since.
 
@@ -488,9 +504,11 @@ def notice_stops(dispatch, link=False):
         result = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         if kind == "conversation.item.truncate" and raw.get("item_id") in state.assistant_audio_segments:
             request, heard = _request(chat), _number(raw.get("audio_end_ms"))
+            _, asked, older = getattr(state.runtime_config, "_boubou_asked", (None, None, ()))
             if heard:
-                _set_stopped(chat, request, False)  # They heard a little, even if it was no whole word.
-            elif heard == 0 and before is None and not link and _client_ends_turns(state.runtime_config):
+                if request == asked and raw["item_id"] not in older:
+                    _set_stopped(chat, request, False)  # They heard a little, even if it was no whole word.
+            elif heard == 0 and before is None and not link and _is_stop(raw, state, request):
                 _set_stopped(chat, request)  # The whole reply still waited in the player.
         return result
 
@@ -1268,7 +1286,10 @@ def order_replies(unit, link_line=None):
                 item._queued_generation = scope.generation
                 if not is_out_of_band(item.response):
                     request = _request(item.runtime_config.chat)
-                    item.runtime_config._boubou_asked = item.response_key, request
+                    # The client can still play these replies, which answered something else.
+                    older = {reply for state in getattr(getattr(unit, "service", None), "_conns", {}).values()
+                             if state.runtime_config is item.runtime_config for reply in state.assistant_audio_segments}
+                    item.runtime_config._boubou_asked = item.response_key, request, older
                     _set_stopped(item.runtime_config.chat, request, False)  # It is answered after all.
                 # Count and generate the same prompt, even if the session changes while this waits.
                 item._boubou_prompt_flags = flags_for_prompt(item.runtime_config.session, item.response)

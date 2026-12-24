@@ -315,7 +315,7 @@ class ResponsesTest(unittest.TestCase):
             model.request_timeout = httpx2.Timeout(1)
             speaker = Mock(queue_in=Queue(), process=lambda item: iter((item,)))
             unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
-                        text_prompt_queue=prompts, cancel_scope=scope)
+                        service=Mock(_conns={}), text_prompt_queue=prompts, cancel_scope=scope)
             voice.order_replies(unit, Mock(get=lambda: None) if link else None)
             self.http.requests.clear()
             self.http.mode = "slow"

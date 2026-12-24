@@ -3184,6 +3184,26 @@ class Context(Fixture):
             self.link_items({"type": "function_call", "call_id": "c1", "name": "open", "arguments": "{}"},
                             {"type": "function_call_output", "call_id": "c1", "output": "Done."})
             self.assertNotIn(note, self.asked_next("Follow me."))
+        with self.subTest("a complete reply to a typed request, with pauses that end turns"):
+            begin()
+            self.ends_turns(500)
+            item = self.speak_reply()
+            self.accept("conversation.item.truncate", None, item_id=item, content_index=0, audio_end_ms=0)
+            self.assertIn(note, self.asked_next("Follow me."))
+        # Before the client reports a position, the runner can already have taken the older reply for unheard.
+        for played, removed in ((1, False), (1500, False), (1500, True)):
+            with self.subTest("an older reply still played", played=played, removed=removed):
+                begin()
+                item = self.speak_reply()
+                if removed:
+                    self.service.response._truncate_audio_item(self.session, item, 0, "estimate")
+                self.link_items("Tell a story.")
+                self.accept("response.create", "response.created", response=plain)
+                self.send("response.cancel")
+                self.accept("conversation.item.truncate", None, item_id=item, content_index=0, audio_end_ms=played)
+                sent = self.asked_next("Follow me.")
+                self.assertEqual(sent[-2:], [note, "Follow me."])
+                self.assertTrue(sent[-3].endswith("Tell a story."), sent)
         with self.subTest("a written reply that was read"):
             self.connect("remembered", instructions="You are Mara.")
             self.link_items("Open the gate.")
@@ -3229,6 +3249,38 @@ class Context(Fixture):
             list(self.speaker.process(end))
         self.end_speech("t1", "Or Ann?")
         self.assertEqual(self.got()[-1], "Where is Tom?\nOr Ann?")
+
+    def test_the_result_of_an_earlier_call_does_not_answer_a_stopped_request(self):
+        from speech_to_speech.LLM.chat import RealtimeConversationItemFunctionCall
+
+        note, plain = cuda.voice.STOPPED_NOTE, {"tools": [], "tool_choice": "none"}
+        self.note_stops()
+        self.enterContext(self.noticing_stops())
+
+        def call(call_id):
+            return {"type": "function_call", "call_id": call_id, "name": "look", "arguments": "{}"}
+
+        def called(call_id):
+            """The runner's own call, which the history has at once."""
+            self.state.runtime_config.chat.add_ordered_function_call(
+                RealtimeConversationItemFunctionCall(**call(call_id)))
+
+        for own in (False, True):
+            for acted in (False, True):
+                with self.subTest(own=own, acted=acted):
+                    self.connect("remembered", instructions="You are Mara.")
+                    self.link_items("Weather?")
+                    called("c1") if own else self.link_items(call("c1"))
+                    self.link_items("Open the gate.")
+                    self.accept("response.create", "response.created", response=plain)
+                    if acted:
+                        called("c2")
+                    self.send("response.cancel")
+                    for call_id in ("c1", "c2")[:1 + acted]:
+                        self.link_items({"type": "function_call_output", "call_id": call_id, "output": "Rain."})
+                    # The reply to the result, and the next one after it.
+                    for sent in (self.asked_next(), self.asked_next("Follow me.")):
+                        self.assertEqual(note in sent, not acted, sent)
 
     def test_an_empty_chat_still_counts_instructions_and_tools(self):
         self.connect()
