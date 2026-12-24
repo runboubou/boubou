@@ -69,7 +69,7 @@ impl Package {
         fs::write(self.folder.0.join("loaded"), "").unwrap();
     }
 
-    /// Answers each conversation of the runner as `Scripted` does.
+    /// Answers each conversation of the runner as `Scripted` does. The words "Fail." get no reply.
     fn serve(&self) {
         let listener = self.listener.try_clone().unwrap();
         thread::spawn(move || {
@@ -86,6 +86,9 @@ impl Package {
                     }
                     match socket.read() {
                         Ok(Frame::Text(text)) => {
+                            if text.contains("conversation.item.create") {
+                                host.fails = text.contains("Fail.");
+                            }
                             host.send_event(serde_json::from_str(&text).unwrap())
                                 .unwrap();
                             events.extend(host.events.drain(..));
@@ -355,4 +358,55 @@ fn a_start_that_fails_or_is_cancelled_stops_answering() {
             assert_eq!(reader.host(), last);
         });
     }
+}
+
+#[test]
+fn a_typed_turn_works_after_one_whose_reply_failed() {
+    // The terminal is told too. Its child ends as if the terminal had closed.
+    let test = "link::host_tests::startup::a_typed_turn_works_after_one_whose_reply_failed";
+    let shown = "The voice runner could not finish a reply for the game.";
+    crate::tests::hang_up(test, shown, || {
+        let (home, package) = (Home::new(), Package::new());
+        package.serve();
+        package.loaded();
+        let stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let run = Run::start(scope, &home, &package, &stopped);
+            run.prepare.send(Ok(())).unwrap();
+            run.open.send(()).unwrap();
+            let reader = home.add(READER);
+            let mut greeting = hello_as(READER, EPOCH);
+            greeting["silent_failure"] = json!(true);
+            app(&reader, 2, [greeting]);
+            let mut reading = App {
+                mailbox: &reader,
+                version: 2,
+                s: 1,
+                ack: 0,
+                welcomed: false,
+                sent: Instant::now(),
+            };
+            let welcome = reading.until(EPOCH, welcomed(EPOCH));
+            let ack = welcome["s"].as_u64().unwrap();
+            app(&reader, 2, [status(EPOCH, reading.s + 1, ack)]);
+            reading.s += 1;
+            for (id, r#gen, input, text) in [("g1", 1, "Fail.", ""), ("g2", 2, "Hi.", "Hello.")] {
+                reading.s += 1;
+                app(
+                    &reader,
+                    2,
+                    [
+                        json!({"e": EPOCH, "s": reading.s, "t": "turn", "id": id, "gen": r#gen,
+                        "input": input, "state": {}, "offered": []}),
+                    ],
+                );
+                let say = reading.until(EPOCH, |m| {
+                    m["t"] == "say" && m["turn"] == id && m["final"] == true
+                });
+                assert_eq!(say["text"], text);
+            }
+            run.stop();
+        });
+        anyhow::bail!("The terminal closed")
+    });
 }

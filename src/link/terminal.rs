@@ -45,7 +45,16 @@ impl Host for Terminal<'_> {
     }
 
     fn read(&mut self) -> Result<Option<Value>> {
-        self.session()?.read()
+        let event = self.session()?.read()?;
+        // The app decides what the player gets instead. The runner's message can quote the app.
+        if event.as_ref().is_some_and(|event| {
+            event["type"] == "response.done" && event["response"]["status"] == "failed"
+        }) {
+            self.panel.reply_close();
+            self.panel
+                .notice("The voice runner could not finish a reply for the game.");
+        }
+        Ok(event)
     }
 
     fn playing(&self) -> bool {
