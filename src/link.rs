@@ -1249,6 +1249,15 @@ impl Out {
         ));
     }
 
+    /// The player's reply is lost. The app decides what they get instead. The runner's own message
+    /// can quote the app, so it stays private.
+    fn reply_failed(&mut self) {
+        self.shown.push(Shown::ReplyDone);
+        self.shown.push(Shown::Note(
+            "The voice runner could not finish a reply for the game.".into(),
+        ));
+    }
+
     fn record(&mut self, turn: &str, input: String, now: Instant) {
         if self.turns.len() == TURNS_KEPT {
             self.turns.pop_front();
@@ -1335,22 +1344,43 @@ impl Epoch {
             "Cannot link with {} {}. {fix}",
             self.hello.game, self.hello.game_version
         )));
+        self.refuse(Refusal {
+            field: Some(field.into()),
+            minimum: Some(minimum),
+            maximum: Some(maximum),
+            ..Refusal::new(Code::UnsupportedSetting, fix)
+        });
+        true
+    }
+
+    /// Ends the session, and tells the app so in a new welcome on its epoch.
+    fn refuse(&mut self, refusal: Refusal) {
         self.talking = false;
         self.promoting = false;
         self.receipts.clear();
         self.welcome = Welcome {
             b: self.welcome.b.clone(),
             boubou: self.welcome.boubou.clone(),
-            error: Some(Refusal {
-                field: Some(field.into()),
-                minimum: Some(minimum),
-                maximum: Some(maximum),
-                ..Refusal::new(Code::UnsupportedSetting, fix)
-            }),
+            error: Some(refusal),
             ..Welcome::default()
         };
         self.queue(Body::Welcome(self.welcome.clone()));
-        true
+    }
+
+    /// The runner is gone. Fails the request that it was working on or that waited for it.
+    fn fail_ask(&mut self, out: &mut Out, now: Instant) {
+        self.deliver(Some(DeliveryStatus::Failed));
+        self.expire_ask(out, now);
+        let running = self
+            .response
+            .take_if(|response| matches!(response.target, Target::Ask(_)));
+        let id = match running.map(|response| response.target) {
+            Some(Target::Ask(id)) => Some(id),
+            _ => self.ask.take().map(|(ask, _)| ask.id),
+        };
+        if let Some(id) = id {
+            self.queue(Body::Answer(Answer::failed(id, Failure::Error)));
+        }
     }
 
     fn configuring(&self) -> bool {
@@ -2811,9 +2841,13 @@ impl Epoch {
         {
             out.silence |= response.audio_started;
             self.deliver(Some(DeliveryStatus::Failed));
-            if let Some(Target::Reply(reply)) = self.interrupt(false, out, now) {
-                out.note(format!("The reply to {} timed out", reply.turn));
-                self.fail(reply, out);
+            match self.interrupt(false, out, now) {
+                Some(Target::Reply(reply)) => {
+                    out.note(format!("The reply to {} timed out", reply.turn));
+                    self.fail(reply, out);
+                }
+                Some(Target::Reading) => out.reply_failed(),
+                _ => {}
             }
         }
     }
@@ -3107,6 +3141,9 @@ impl Epoch {
             out.silence |= response.audio_started;
         }
         if matches!(target, Target::Reading) {
+            if !matches!(status, "completed" | "cancelled") {
+                out.reply_failed();
+            }
             self.deliver(delivery);
             return;
         }
@@ -3243,7 +3280,7 @@ impl Epoch {
 
     /// A runner error or a reply that does not come fails the turn, not the link.
     fn fail(&mut self, response: ReplyTo, out: &mut Out) {
-        out.shown.push(Shown::ReplyDone);
+        out.reply_failed();
         self.unanswered(response, true);
     }
 }
@@ -3636,15 +3673,7 @@ impl Game {
         let dirty = pending.is_some() && !clear_due;
         let before = epoch.next_s;
         if let Some(now) = runner_failed {
-            epoch.deliver(Some(DeliveryStatus::Failed));
-            epoch.expire_ask(&mut self.link.out, now);
-            let id = match epoch.response.take().map(|response| response.target) {
-                Some(Target::Ask(id)) => Some(id),
-                _ => epoch.ask.take().map(|(ask, _)| ask.id),
-            };
-            if let Some(id) = id {
-                epoch.queue(Body::Answer(Answer::failed(id, Failure::Error)));
-            }
+            epoch.fail_ask(&mut self.link.out, now);
             // Admit messages under the usual pause, backlog and ordering rules.
             let _ = epoch.file(now);
         }

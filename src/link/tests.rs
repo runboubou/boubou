@@ -3296,7 +3296,7 @@ fn a_description_too_long_for_the_decision_model_is_named_to_the_author() {
     let mut game = Game::new(talk(), replies);
     game.status(0, false);
     notes(&mut game);
-    for (id, r#gen, expected) in [("g1", 1, vec![line.to_owned()]), ("g2", 2, vec![])] {
+    for (id, r#gen, expected) in [("g1", 1, vec![line, LOST]), ("g2", 2, vec![LOST])] {
         game.turn(id, r#gen, "Hello.");
         fail_reply(&mut game, "invalid_value", "response.tools", &message);
         assert_eq!(notes(&mut game), expected, "the screen gets it once");
@@ -3325,9 +3325,58 @@ fn a_description_too_long_for_the_decision_model_is_named_to_the_author() {
             "code":"invalid_value","param":"response.tools","message":message}}),
         game.now,
     );
-    assert_eq!(notes(&mut game), [line]);
+    assert_eq!(notes(&mut game), [line, LOST]);
     assert_eq!(game.says().len(), 1);
 }
+
+#[test]
+fn a_lost_reply_is_told_after_its_words_unless_the_player_moved_on() {
+    for (how, words, told) in [
+        ("failed", true, true),
+        ("rejected", false, true),
+        ("late", false, true),
+        ("cancelled", false, false),
+    ] {
+        let reply = Reply {
+            tools: ALL,
+            ..text_reply("Partial.")
+        };
+        let mut game = Game::new(talk(), vec![reply]);
+        game.status(0, false);
+        game.turn("g1", 1, "Hello.");
+        let mut events = std::mem::take(&mut game.runner.events);
+        let request = events[0]["response"]["metadata"]["boubou_request"].clone();
+        events.back_mut().unwrap()["response"]["status"] = json!("failed");
+        game.link.out.shown.clear();
+        match how {
+            "rejected" => {
+                events =
+                    [json!({"type":"error","error":{"event_id":request,"code":"input_too_long"}})]
+                        .into();
+            }
+            "late" => game.now += REPLY_LIMIT,
+            "cancelled" => game.send(json!({"t":"cancel","gen":2})),
+            _ => {}
+        }
+        for event in events {
+            game.link.runner_event(&event, game.now);
+        }
+        let shown: Vec<_> = (game.link.out.shown.drain(..))
+            .map(|shown| match shown {
+                Shown::Reply(_, text) | Shown::Note(text) => text,
+                Shown::ReplyDone => "[done]".into(),
+                Shown::Input(text) => panic!("{how}: {text}"),
+            })
+            .collect();
+        let mut expected = Vec::new();
+        expected.extend(words.then_some(["Part", "ial."]).into_iter().flatten());
+        expected.extend(told.then_some(["[done]", LOST]).into_iter().flatten());
+        assert_eq!(shown, expected, "{how}");
+    }
+}
+
+/// The line that says that a reply to the player is lost.
+const LOST: &str = "The voice runner could not finish a reply for the game.";
 
 #[test]
 fn other_runner_errors_stay_private() {
@@ -3379,7 +3428,7 @@ fn other_runner_errors_stay_private() {
         notes(&mut game);
         game.turn("g1", 1, "Hello.");
         fail_reply(&mut game, code, param, &message);
-        assert!(notes(&mut game).is_empty(), "{message}");
+        assert_eq!(notes(&mut game), [LOST], "{message}");
         let log = &game.link.out.log;
         assert!(
             log.iter()
@@ -3693,6 +3742,7 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
         "cancelled",
     ] {
         let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Fresh.")]);
+        notes(&mut game);
         game.ask("a");
         let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
         let error =
@@ -3751,6 +3801,7 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
         );
         assert_eq!(game.runner.asides.len(), 2);
         assert!(game.says().is_empty());
+        assert!(notes(&mut game).is_empty(), "the player asked nothing");
         assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
     }
 }
@@ -6194,6 +6245,7 @@ fn a_later_failure_without_audio_does_not_cut_off_the_previous_reading() {
     game.step(0);
     assert!(!game.link.out.silence);
     assert_eq!(game.runner.readings.len(), 2);
+    notes(&mut game);
     // The second synthesis fails before its first sample.
     game.runner.events.remove(1);
     game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
@@ -6201,6 +6253,7 @@ fn a_later_failure_without_audio_does_not_cut_off_the_previous_reading() {
     assert!(!game.link.out.silence);
     assert_eq!(game.runner.played, [vec![1, -2]]);
     assert_eq!(game.says().len(), 2);
+    assert_eq!(notes(&mut game), [LOST]);
 }
 
 #[test]
