@@ -4,7 +4,7 @@
 
 ## Before you install it
 
-1. Choose the service's command, for example `boubou serve kokoro:82m --headless --offline`. Add `--lan` to serve other computers on the network over HTTPS. Add `--port <port>` if 2682 is taken. Keep `--headless`: without it `serve` needs a terminal and refuses to start. Keep `--offline`, so the service never downloads or checks for updates.
+1. Choose the service's command, for example `boubou serve kokoro:82m --headless --offline`. Add `--lan` to serve other computers on the network over HTTPS. Add `--port <port>` if 2682 is taken. Keep `--headless`: without it `serve` needs a terminal and refuses to start. A service cannot [share a cloned voice](../API.md#share-a-local-voice), because it would share it again after every restart. Keep `--offline`, so the service never downloads or checks for updates.
 2. In a terminal, run that command once without `--offline`. It downloads everything the command needs, including voices, other languages and pipeline options, which `boubou pull` does not fetch. Wait for its `Ready.` line, then stop it with Ctrl+C.
 3. Find the paths the service needs. `command -v boubou` gives the npm launcher. The launcher is a node script, so the service also needs the directory of `command -v node` on its `PATH`.
 
