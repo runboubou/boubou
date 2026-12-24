@@ -397,7 +397,7 @@ BouBou uses the number exactly or refuses it. It refuses a value that is not an 
 
 Only heartbeats follow in that epoch. Start a new epoch with another value.
 
-The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a larger budget can still hit the 30-second reply limit. On a 16 GB M1 Pro, the first text took about 26 seconds with a prompt of 7,168 tokens, and a prompt of about 10,000 tokens timed out. A long conversation fills the budget, so choose a smaller one if replies become too slow.
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a larger budget can still hit the 30-second reply limit. On a 16 GB M1 Pro, the first text took about 26 seconds with a prompt of 7,168 tokens read in full, and one of about 10,000 tokens timed out. On macOS, an ordinary reply reads only what is new, but [some replies read the whole prompt](../API.md#choose-the-context-budget), and one that drops old turns reads the rest of the history again. A long conversation fills the budget, so choose a smaller one if replies become too slow.
 
 ### Limit the length of replies
 

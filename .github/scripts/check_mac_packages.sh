@@ -142,6 +142,7 @@ python() { (cd "$work" && "$(runtime)/installed/bin/python3" -I -B "$@"); }
 imports() { python3 -B packaging/qwen/build_runner.py --check "$(runtime)/installed"; }
 actions() { python "$root/packaging/qwen/test_actions.py"; }
 routes() { python "$root/packaging/qwen/test_input_routes.py" "$bundle/voice.py"; }
+prompts() { python "$root/packaging/qwen/test_prompt_cache.py" "$bundle/voice.py"; }
 speech() { python "$root/packaging/qwen/test_speech.py" "$bundle/mac.py"; }
 native() {
   local locks
@@ -156,7 +157,7 @@ check() {
   trap 'mv "$work/target" "$root/"' EXIT
   sw_vers -productVersion
   sysctl hw.model hw.memsize
-  together imports actions routes speech native
+  together imports actions routes prompts speech native
 }
 
 "$1"

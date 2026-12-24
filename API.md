@@ -553,7 +553,7 @@ Boubou uses the number exactly or refuses it. The smallest budget is one token m
 
 The budget applies to every later request. A reply that you already requested keeps the budget it was requested with. On Linux, a session that sets a budget has each request counted again just before generation. If that count fails, the reply fails.
 
-The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, but it drops old turns to make room.
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools, or after a [history summary](#realtime-reply-settings). In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, but it drops old turns to make room.
 
 ## Request errors
 

@@ -2179,15 +2179,10 @@ class MLXLink:
     async def result(self, call, output):
         return await self.add({"type": "function_call_output", "call_id": call, "output": output})
 
-    async def reply(self, expected="completed", counts=None, **response):
-        """Ask for a reply. Return the prompt that was generated, or None if there was none."""
+    def answer(self):
+        """Run the queued request to its end. Return what the client gets."""
         from speech_to_speech.pipeline.messages import EndOfResponse, TTSInput
 
-        self.counted.clear()
-        self.generated.clear()
-        self.scope.new_response()
-        await self.send("response.create", "response.created", response={
-            "tools": [], "tool_choice": "none", **response})
         events = []
         with self.patched():
             for output in self.model.process(self.prompts.get_nowait()):
@@ -2197,6 +2192,16 @@ class MLXLink:
                         events += self.service.finish_response(self.session, response_key=item.response_key)
                     elif not isinstance(item, TTSInput):
                         events += self.service.dispatch_pipeline_event(self.session, item)
+        return events
+
+    async def reply(self, expected="completed", counts=None, **response):
+        """Ask for a reply. Return the prompt that was generated, or None if there was none."""
+        self.counted.clear()
+        self.generated.clear()
+        self.scope.new_response()
+        await self.send("response.create", "response.created", response={
+            "tools": [], "tool_choice": "none", **response})
+        events = self.answer()
         done, = (event.response for event in events if event.type == "response.done")
         assert not (self.state.in_response or self.state.response_pending)
         if expected == "input_too_long":
@@ -2453,20 +2458,10 @@ class PublicSession(WideLink):
 
     async def heard(self, text, expected="completed"):
         """An automatic reply to speech. Return the prompt."""
-        from speech_to_speech.pipeline.messages import EndOfResponse, TTSInput
-
         self.generated.clear()
         for item in (SpeechStartedEvent(), SpeechStoppedEvent(), TranscriptionCompletedEvent(transcript=text)):
             self.service.dispatch_pipeline_event(self.session, item)
-        events = []
-        with self.patched():
-            for output in self.model.process(self.prompts.get_nowait()):
-                for item in self.processor.process(output):
-                    if isinstance(item, EndOfResponse):
-                        list(self.speaker.process(item))
-                        events += self.service.finish_response(self.session, response_key=item.response_key)
-                    elif not isinstance(item, TTSInput):
-                        events += self.service.dispatch_pipeline_event(self.session, item)
+        events = self.answer()
         assert events[-1].response.status == expected, events
         return self.generated[-1] if self.generated else None
 
@@ -3794,6 +3789,8 @@ async def check_heard_position():
 
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
+    # No model here can read a prompt. test_prompt_cache.py has one that can.
+    voice["KeptPrompt"].read = lambda kept, generate, chat, once, *args, **options: generate(*args, **options)
     voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
     voice["_send_at_24k"]()
