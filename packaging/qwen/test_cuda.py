@@ -1312,12 +1312,12 @@ class Context(Fixture):
         self.unit = SimpleNamespace(index=0, service=self.service, text_prompt_queue=prompts, cancel_scope=scope,
                                     handlers=[self.model, self.processor, self.speaker], input_queue=Queue(),
                                     output_queue=Queue(), text_output_queue=Queue(), response_playing=Event(),
-                                    should_listen=Event())
+                                    should_listen=Event(), output_signal=Mock())
         cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
         self.session = self.service.register()
         self.state = self.service._state(self.session)
         self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
-        self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock())
+        self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock(return_value=0))
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None,
                                             pending_output_item=None, pending_text_output_items=[])
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock(), link=link)
@@ -2503,7 +2503,7 @@ class Context(Fixture):
         self.connect()
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.automatic("Hello")
         request = self.prompts.get_nowait()
         entered, release = Event(), Event()
@@ -2546,7 +2546,7 @@ class Context(Fixture):
         self.connect(load=Mock(return_value=decider))
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "decision_model": "enabled"})
         tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
@@ -3690,7 +3690,7 @@ class Context(Fixture):
         self.connect("action", load=Mock(return_value=decider))
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "decision_model": "enabled"})
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow", "u1"))
@@ -3887,7 +3887,7 @@ class Context(Fixture):
         self.connect("action", load=Mock(return_value=decider))
         self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
         self.unit.response_playing = Event()
-        self.wire.discard_pending_audio = Mock()
+        self.wire.discard_pending_audio = Mock(return_value=0)
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "decision_model": "enabled"})
         tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
