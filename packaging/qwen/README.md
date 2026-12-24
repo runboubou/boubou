@@ -36,7 +36,7 @@ python3 -m venv "$work/tools"
 (cd "$work/src" && SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
   "$work/tools/bin/pip" wheel . --no-deps --no-build-isolation -w "$work/dist")
 shasum -a 256 "$work"/dist/*.whl # 88be44a9…, as both locks pin
-huggingface-cli upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1.0+g358dbfe-py3-none-any.whl
+hf upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1.0+g358dbfe-py3-none-any.whl
 ```
 
 `requirements-macos.lock` and `requirements-linux.lock` name the wheel by the URL
@@ -335,7 +335,7 @@ above, then upload it and record its commit-pinned URL:
 
 ```sh
 sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$out/runtime.json")
-huggingface-cli upload runboubou/runtimes "$out/runner.tar.gz" "qwen/linux-x64/$sha.tar.gz"
+hf upload runboubou/runtimes "$out/runner.tar.gz" "qwen/linux-x64/$sha.tar.gz"
 ```
 
 Copy `$out/runtime.json` to `packaging/qwen/runner-linux-x64.json` and set
