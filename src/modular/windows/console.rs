@@ -99,10 +99,10 @@ impl<R, S, G: Guest<R, S>> Guest<R, S> for Option<G> {
 /// Sends each typed line once the conversation is idle and no hold is open,
 /// unsent or unanswered, so lines typed during a reply or a hold wait in order.
 /// Prints reply text as it arrives. What the runner heard from a held recording
-/// prints on its own line, as does a notice from the voice. Ends once the input
-/// has closed, no hold is pending and the conversation is idle. While a game is
-/// linked, only the game talks: typed lines and the end of the input wait, and the
-/// talk key goes to the game.
+/// prints on its own line, as does a notice from the voice or about a hold that came
+/// to nothing. Ends once the input has closed, no hold is pending and the
+/// conversation is idle. While a game is linked, only the game talks: typed lines and
+/// the end of the input wait, and the talk key goes to the game.
 pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     guest: &mut impl Guest<R, S>,
     runner: &mut R,
@@ -183,7 +183,7 @@ fn take_turns<R: Holds, S: Sink>(
         // Key edges first, so a press cuts the reply before more of it is read.
         let output = voice.tick(&mut talk, runner, sink, now())?;
         console.show(output)?;
-        if let Some(line) = voice.notice() {
+        for line in [voice.notice(), talk.notice()].into_iter().flatten() {
             console.line(line)?;
         }
         if !voice.busy() && talk.idle(sink)? {

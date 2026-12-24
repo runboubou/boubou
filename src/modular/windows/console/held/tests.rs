@@ -698,6 +698,148 @@ fn every_hold_that_sends_nothing_traces_one_reason() {
 }
 
 #[test]
+fn only_a_long_hold_that_sends_nothing_tells_the_person() {
+    /// Ends the hold that began at 0, at about this time.
+    type Script = fn(&mut Rig, u64);
+    let ends: [(Script, bool); 9] = [
+        // No audio, digital silence and a revoked permit.
+        (|rig, at| rig.release(at), true),
+        (
+            |rig, at| {
+                rig.capture(0, &vec![0; samples(ms(at))]);
+                rig.release(at);
+            },
+            true,
+        ),
+        (
+            |rig, at| {
+                rig.capture(0, &speech(samples(ms(at))));
+                rig.release(at);
+                rig.permit().revoke();
+            },
+            true,
+        ),
+        // The clocks cannot be mapped at the release.
+        (
+            |rig, at| {
+                rig.release(at);
+                rig.held.hands.unmapped = true;
+            },
+            true,
+        ),
+        // Nor at a press, which then gets no hold.
+        (
+            |rig, at| {
+                rig.held.hands.unmapped = true;
+                rig.press(20);
+                rig.release(at + 20);
+            },
+            true,
+        ),
+        // A newer press replaces the hold and is sent.
+        (
+            |rig, at| {
+                rig.press(at);
+                rig.capture(at, &speech(samples(ms(600))));
+                rig.release(at + 600);
+            },
+            false,
+        ),
+        // The hold is sent.
+        (
+            |rig, at| {
+                rig.capture(0, &speech(samples(ms(at))));
+                rig.release(at);
+            },
+            false,
+        ),
+        // A game takes the runner, and the key goes up later.
+        (
+            |rig, at| {
+                rig.held.discard(rig.base + ms(at));
+                rig.release(at + 600);
+            },
+            false,
+        ),
+        // The limit sends the hold, and the next press comes without a release between.
+        (
+            |rig, at| {
+                rig.capture(0, &speech(samples(ms(30_000))));
+                rig.press(30_100);
+                rig.release(30_100 + at);
+            },
+            true,
+        ),
+    ];
+    for (index, (script, tells)) in ends.into_iter().enumerate() {
+        for (length, long) in [(100, false), (480, false), (500, true)] {
+            let mut rig = rig();
+            rig.press(0);
+            rig.tick(0);
+            script(&mut rig, length);
+            let mut told = Vec::new();
+            for at in (20..=31_000).step_by(20) {
+                rig.tick(at);
+                told.extend(rig.talk.notice());
+            }
+            let expected: &[&str] = if tells && long { &[UNSENT] } else { &[] };
+            assert_eq!(told, expected, "{index} {length}");
+        }
+    }
+    // Lost input ends a hold, or a press without one, and a late release adds nothing.
+    for unmapped in [false, true] {
+        for (length, long) in [(480, false), (500, true)] {
+            let mut rig = rig();
+            rig.held.hands.unmapped = unmapped;
+            rig.press(0);
+            rig.tick(0);
+            rig.lose();
+            rig.tick(length);
+            assert_eq!(rig.talk.notice(), long.then_some(UNSENT));
+            rig.release(length + 100);
+            rig.tick(length + 100);
+            assert_eq!(rig.talk.notice(), None);
+        }
+    }
+    // The same for a press that the limit refused.
+    let mut rig = rig();
+    rig.press(0);
+    rig.capture(0, &speech(samples(ms(30_000))));
+    for at in (0..=30_000).step_by(1_000) {
+        rig.tick(at);
+    }
+    rig.press(30_100);
+    rig.tick(30_100);
+    rig.lose();
+    rig.tick(30_600);
+    assert_eq!(rig.talk.notice(), Some(UNSENT));
+}
+
+#[test]
+fn a_long_press_that_the_console_sees_too_late_tells_the_person() {
+    // It is given up after a second, or when the input is lost.
+    for (lost, at) in [(false, 1_000), (true, 500)] {
+        let mut rig = rig();
+        rig.held.waiting = Some(Waiting {
+            press: rig.base,
+            earliest: None,
+            previous: None,
+            release: None,
+            required: None,
+            refusal: None,
+        });
+        if lost {
+            rig.lose();
+        }
+        rig.tick(at);
+        assert_eq!(rig.talk.notice(), Some(UNSENT));
+        rig.release(1_100);
+        rig.tick(1_100);
+        assert_eq!(rig.talk.notice(), None);
+    }
+}
+
+#[test]
 fn observed_equal_to_press_does_not_take_local_immediate_path() {
     let mut rig = rig();
     let at = rig.base + ms(140);

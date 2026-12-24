@@ -12,6 +12,10 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// What a console tells the player when the microphone fails.
+pub(super) const STOPPED: &str = "The microphone stopped or the default one changed. \
+     Restart boubou run to talk again. Typing still works.";
+
 pub(in crate::windows) struct Live {
     anchor: Anchor,
     capture: Arc<Capture>,
@@ -137,10 +141,7 @@ impl Hands for Live {
     }
 
     fn notice(&mut self) -> Option<&'static str> {
-        (self.lost && !mem::replace(&mut self.told, true)).then_some(
-            "The microphone stopped or the default one changed. \
-             Restart boubou run to talk again. Typing still works.",
-        )
+        (self.lost && !mem::replace(&mut self.told, true)).then_some(STOPPED)
     }
 
     fn stopped(&self) -> bool {

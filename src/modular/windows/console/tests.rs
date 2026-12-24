@@ -614,6 +614,43 @@ fn a_take_the_runner_ignores_does_not_hold_the_end_of_input_forever() {
 }
 
 #[test]
+fn a_long_hold_that_comes_to_nothing_prints_one_line() {
+    let unsent = "Nothing was sent. Hold the key and say that again.\n";
+    let unheard = "I heard no words.\n";
+    let empty = || vec![speech_started(), heard("")];
+    let cases = [
+        (600, true, vec![], unheard),
+        (600, true, empty(), unheard),
+        (600, false, vec![], unsent),
+        // A tap, and a hold too short for the line.
+        (100, true, vec![], ""),
+        (400, true, vec![], ""),
+        (400, true, empty(), ""),
+        (400, false, vec![], ""),
+    ];
+    for (length, speaks, after_take, expected) in cases {
+        let base = Instant::now();
+        let mut hands = Scripted::new(base);
+        hands.edges.push_back(Edge::Press(base));
+        hands.edges.push_back(Edge::Release(base + ms(length)));
+        if speaks {
+            hands.capture(ms(0), &spoken(0, length), 320);
+        }
+        let config =
+            SupportedStreamConfig::new(1, 16_000, SupportedBufferSize::Unknown, SampleFormat::I16);
+        let mut voice = Held::new(hands, Hold::new(SOURCE, &config).unwrap(), SOURCE);
+        let mut runner = Takes {
+            after_take,
+            ..Takes::default()
+        };
+        let (result, out) = hold_talk(&mut runner, &mut voice, base, &typed(&[]));
+        result.unwrap();
+        assert_eq!(out, expected, "{length} {speaks}");
+        assert!(runner.script.sent.is_empty());
+    }
+}
+
+#[test]
 fn a_notice_prints_once_on_its_own_line_during_a_reply() {
     let base = Instant::now();
     let mut hands = Scripted::new(base);

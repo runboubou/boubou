@@ -388,6 +388,22 @@ fn a_key_thread_gone_mid_hold_discards_it() {
 }
 
 #[test]
+fn a_long_hold_without_a_microphone_says_to_restart() {
+    let mut bench = Bench::new(ms(5));
+    bench.run(&Hand::hold(ms(100), ms(1_000)), ms(700));
+    bench.fail();
+    bench.run(&Hand::hold(ms(100), ms(1_000)), ms(1_100));
+    // This hold has the microphone's own notice.
+    assert_eq!(bench.held.notice(), Some(STOPPED));
+    assert_eq!(bench.talk.notice(), None);
+    bench.run(&Hand::hold(ms(1_200), ms(1_300)), ms(1_400));
+    assert_eq!(bench.talk.notice(), None);
+    bench.run(&Hand::hold(ms(1_500), ms(2_100)), ms(2_200));
+    assert_eq!(bench.talk.notice(), Some(STOPPED));
+    assert_eq!(bench.held.notice(), None);
+}
+
+#[test]
 fn a_failed_microphone_counts_as_stopped() {
     let mut bench = Bench::new(ms(0));
     assert!(!Voice::stopped(&bench.held));

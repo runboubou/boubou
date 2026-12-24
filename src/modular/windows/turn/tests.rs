@@ -714,6 +714,105 @@ fn every_take_without_a_turn_traces_one_reason() {
 }
 
 #[test]
+fn only_the_last_long_take_without_words_tells_the_person() {
+    enum Step {
+        Press,
+        Take,
+        Long,
+        Event(Value),
+    }
+    use Step::*;
+    let start = Instant::now();
+    let long = |event: Value| vec![Press, Long, Event(speech_in("take")), Event(event)];
+    let cases = [
+        (vec![Press, Long], true),
+        (vec![Press, Take], false),
+        (long(heard(" ")), true),
+        (long(failed("take")), true),
+        (long(heard("One.")), false),
+        (vec![Press, Long, Event(speech_in("take"))], true),
+        (
+            vec![Press, Take, Event(speech_in("take")), Event(heard(""))],
+            false,
+        ),
+        // A newer press replaces it, before or after its speech was reported.
+        (vec![Press, Long, Press], false),
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("take")),
+                Press,
+                Event(heard("")),
+            ],
+            false,
+        ),
+        // The empty transcript is that of the earlier take, and the last one has words.
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("first")),
+                Press,
+                Long,
+                Event(heard_in("first", "")),
+                Event(speech_in("take")),
+                Event(heard("Two.")),
+            ],
+            false,
+        ),
+        // The words are those of the earlier take, and the last one has none.
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("first")),
+                Press,
+                Long,
+                Event(speech_in("take")),
+                Event(heard_in("first", "One.")),
+                Event(heard("")),
+            ],
+            true,
+        ),
+        // The runner may have joined the last take to the earlier one.
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("first")),
+                Press,
+                Long,
+                Event(heard_in("first", "One. Two.")),
+            ],
+            false,
+        ),
+    ];
+    for (index, (steps, tells)) in cases.into_iter().enumerate() {
+        let mut talk = Conversation::new(start);
+        let mut sink = instant();
+        for step in steps {
+            match step {
+                Press => drop(talk.press(&mut Script::default(), &mut sink).unwrap()),
+                Take => talk.take_sent(start),
+                Long => {
+                    talk.take_sent(start);
+                    talk.long_hold(None);
+                }
+                Event(event) => drop(talk.step(Some(&event), &mut sink, start).unwrap()),
+            }
+        }
+        let mut told = Vec::new();
+        for wait in [Duration::ZERO, SPEECH_WAIT, ANSWER_WAIT, ANSWER_WAIT * 2] {
+            talk.step(None, &mut sink, start + wait).unwrap();
+            told.extend(talk.notice());
+        }
+        let expected: &[&str] = if tells { &[NO_WORDS] } else { &[] };
+        assert_eq!(told, expected, "{index}");
+    }
+}
+
+#[test]
 fn a_take_transcribed_after_the_next_one_began_is_answered_too() {
     let now = Instant::now();
     let mut talk = Conversation::new(now);

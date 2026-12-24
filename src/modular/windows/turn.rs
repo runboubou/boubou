@@ -30,6 +30,8 @@ const SPEECH_WAIT: Duration = Duration::from_secs(5);
 /// announces the reply with its first audio. Shorter than `STALL`, so a take
 /// that never gets a reply does not end the session.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
+/// Tells the person that a long hold was sent, but gave no turn.
+const NO_WORDS: &str = "I heard no words.";
 
 /// Where reply audio goes: the Windows speaker, or a recorder in tests.
 pub(in crate::windows) trait Sink {
@@ -241,6 +243,9 @@ pub(in crate::windows) trait Talk {
     fn opening(&mut self) {}
     /// The recording was delivered. `now` is from before the write. `release` follows.
     fn take_sent(&mut self, now: Instant);
+    /// A hold long enough for words is over, and no newer press replaced it. `unsent` is what to
+    /// tell the person if nothing was sent. A game shows its own text.
+    fn long_hold(&mut self, _unsent: Option<&'static str>) {}
     /// The press is over, with or without a recording. Can come twice for one press.
     fn release(&mut self);
     /// The game that takes held speech now, and until when without a newer status. `None`
@@ -266,6 +271,13 @@ impl Talk for Conversation {
 
     fn take_sent(&mut self, now: Instant) {
         Self::take_sent(self, now);
+    }
+
+    fn long_hold(&mut self, unsent: Option<&'static str>) {
+        match unsent {
+            None => self.takes.long = true,
+            line => self.takes.notice = line,
+        }
     }
 
     fn release(&mut self) {
@@ -322,6 +334,10 @@ struct Takes {
     until: Option<Instant>,
     /// Takes without reported speech, for the trace: when to give each up, and its reason then.
     quiet: Vec<(Instant, &'static str)>,
+    /// The last press gave a long take, and nothing is known of its words yet.
+    long: bool,
+    /// A line for the person, reported once.
+    notice: Option<&'static str>,
 }
 
 /// Traces why a delivered take gave no turn.
@@ -342,6 +358,8 @@ impl Takes {
     /// `asked` means that a typed request still waits for its own reply.
     fn follow(&mut self, event: &Value, asked: bool, now: Instant) {
         let item = event["item_id"].as_str();
+        // The item of the last take, once its speech was reported.
+        let last = self.unheard.is_none() && self.items.last().map(String::as_str) == item;
         match (event["type"].as_str().unwrap_or_default(), item) {
             ("input_audio_buffer.speech_started", Some(item)) => {
                 self.unheard = None;
@@ -358,6 +376,7 @@ impl Takes {
                     .is_some_and(|text| !text.trim().is_empty());
                 if words {
                     // The runner joins a take to an unanswered one without reporting its speech.
+                    self.long &= !last && self.unheard.is_none();
                     for (_, reason) in &mut self.quiet {
                         *reason = "NoSpeechOrJoined";
                     }
@@ -367,12 +386,14 @@ impl Takes {
                         self.owed += 1;
                     } else {
                         trace_unheard("NoWords");
+                        self.no_words(last);
                     }
                 }
             }
             ("conversation.item.input_audio_transcription.failed", Some(item)) => {
                 if self.end(item) {
                     trace_unheard("Failed");
+                    self.no_words(last);
                 }
             }
             ("response.created", _) if !asked => self.owed = self.owed.saturating_sub(1),
@@ -383,6 +404,13 @@ impl Takes {
         self.until = Some(now + ANSWER_WAIT);
     }
 
+    /// Tells the person once, if this was the last take and a long one.
+    fn no_words(&mut self, last: bool) {
+        if last && std::mem::take(&mut self.long) {
+            self.notice = Some(NO_WORDS);
+        }
+    }
+
     /// Whether the item was still being transcribed.
     fn end(&mut self, item: &str) -> bool {
         let before = self.items.len();
@@ -391,11 +419,13 @@ impl Takes {
     }
 
     fn expire(&mut self, now: Instant) {
-        self.unheard.take_if(|until| *until <= now);
+        let quiet = self.unheard.take_if(|until| *until <= now).is_some();
+        self.no_words(quiet);
         for (_, reason) in self.quiet.extract_if(.., |(until, _)| *until <= now) {
             trace_unheard(reason);
         }
         if self.until.take_if(|until| *until <= now).is_some() {
+            self.no_words(self.unheard.is_none() && !self.items.is_empty());
             for _ in self.items.drain(..) {
                 trace_unheard("NoTranscript");
             }
@@ -493,7 +523,13 @@ impl Conversation {
         }
         self.reply.set_held(true);
         self.superseded |= self.awaiting;
+        self.takes.long = false;
         Ok(cut)
+    }
+
+    /// A line for the person about a hold that came to nothing, reported once.
+    pub(in crate::windows) fn notice(&mut self) -> Option<&'static str> {
+        self.takes.notice.take()
     }
 
     /// A recording was delivered. The runner answers it unasked, unless it hears
