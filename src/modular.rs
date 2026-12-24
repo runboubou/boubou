@@ -487,14 +487,13 @@ fn transcription_command(
     entry: &Path,
     cache: &Path,
     paths: &[PathBuf],
+    backend: crate::serve::TranscriptionBackend,
 ) -> Command {
-    private_command(
-        installed,
-        entry,
-        cache,
-        paths,
-        chat::PrivateApi::Transcription,
-    )
+    let api = chat::PrivateApi::Transcription;
+    let mut command = private_command(installed, entry, cache, paths, api);
+    let whisper = matches!(backend, crate::serve::TranscriptionBackend::Whisper);
+    allow_language_hint(&mut command, whisper);
+    command
 }
 
 /// Gives the runner the codes that discovery lists, so it takes a language hint exactly when
@@ -574,9 +573,7 @@ fn start_transcription(
     let (entry, cache) = (dir.join(host.entry()), cache.to_owned());
     // Prepared once. A replacement starts from the same files.
     let launch = move || {
-        let mut command = transcription_command(&installed, &entry, &cache, &paths);
-        let whisper = matches!(backend, crate::serve::TranscriptionBackend::Whisper);
-        allow_language_hint(&mut command, whisper);
+        let command = transcription_command(&installed, &entry, &cache, &paths, backend);
         Server::start_transcription(command, Duration::from_secs(300), stopped)
     };
     Ok((launch()?, backend, launch))
@@ -686,15 +683,6 @@ fn combined_commands(
         "Incomplete speech and transcription inventory"
     );
     let (speech, transcription) = paths.split_at(POCKET_SPEECH_ASSET_COUNT);
-    let mut transcription = private_command(
-        installed,
-        transcription_entry,
-        cache,
-        transcription,
-        chat::PrivateApi::Transcription,
-    );
-    let whisper = matches!(backend, crate::serve::TranscriptionBackend::Whisper);
-    allow_language_hint(&mut transcription, whisper);
     Ok((
         private_command(
             installed,
@@ -703,7 +691,13 @@ fn combined_commands(
             speech,
             chat::PrivateApi::Speech,
         ),
-        transcription,
+        transcription_command(
+            installed,
+            transcription_entry,
+            cache,
+            transcription,
+            backend,
+        ),
     ))
 }
 
@@ -2051,10 +2045,8 @@ pub fn run(
             .arg(dir.join("models.json"));
         // Later options replace earlier ones: the voice replaces the model's own speaker, and
         // pipeline options replace both.
-        voices.configure(&mut command, id, cache, explicit_language);
-        allow_language_hint(&mut command, whisper(public_id));
+        voices.configure(&mut command, id, cache, explicit_language, pipeline);
         command
-            .args(pipeline)
             .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" })
             .env_remove("BOUBOU_DECISION_MODEL");
         if let Some(dir) = &decision {
@@ -2133,7 +2125,14 @@ pub fn run(
 }
 
 impl Voices {
-    fn configure(&self, command: &mut Command, id: &str, cache: &Path, explicit_language: bool) {
+    fn configure(
+        &self,
+        command: &mut Command,
+        id: &str,
+        cache: &Path,
+        explicit_language: bool,
+        pipeline: &[String],
+    ) {
         // Never inherit a library, a reader, a default or a private Link from the shell.
         for key in [
             "BOUBOU_LINK_KEY",
@@ -2168,6 +2167,9 @@ impl Voices {
                 command.env("BOUBOU_REPLY_LANGUAGE", language);
             }
         }
+        command.args(pipeline);
+        // Pipeline options may replace the recognizer.
+        allow_language_hint(command, pipeline.is_empty() && whisper(id));
     }
 }
 
@@ -2281,6 +2283,12 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The codes `command` gives its runner. `Some(None)` keeps out those of the shell.
+    fn language_codes(command: &Command) -> Option<Option<&std::ffi::OsStr>> {
+        let mut envs = command.get_envs();
+        envs.find_map(|(name, codes)| (name == "BOUBOU_LANGUAGE_CODES").then_some(codes))
+    }
+
     #[test]
     fn transcription_command_preserves_prepared_paths_and_is_offline() {
         let installed = Path::new("/installed runtime");
@@ -2289,7 +2297,10 @@ mod tests {
         let paths: Vec<PathBuf> = (0..10)
             .map(|index| PathBuf::from(format!("hub/snapshot/file-{index}")))
             .collect();
-        let command = transcription_command(installed, entry, cache, &paths);
+        let backend = crate::serve::TranscriptionBackend::Whisper;
+        let command = transcription_command(installed, entry, cache, &paths, backend);
+        let codes = LANGUAGES.map(|(code, _)| code).join(" ");
+        assert_eq!(language_codes(&command), Some(Some(codes.as_ref())));
         let args: Vec<_> = command.get_args().collect();
         let mut expected = vec![
             installed.join("bin/python3").into_os_string(),
@@ -2343,13 +2354,9 @@ mod tests {
             &paths,
             crate::serve::TranscriptionBackend::Whisper,
         )?;
-        let hint = std::ffi::OsStr::new("BOUBOU_LANGUAGE_CODES");
         let codes = LANGUAGES.map(|(code, _)| code).join(" ");
-        assert_eq!(speech.get_envs().find(|(name, _)| *name == hint), None);
-        assert_eq!(
-            transcription.get_envs().find(|(name, _)| *name == hint),
-            Some((hint, Some(codes.as_ref())))
-        );
+        assert_eq!(language_codes(&speech), None);
+        assert_eq!(language_codes(&transcription), Some(Some(codes.as_ref())));
         for (command, verb, selected) in [
             (speech, "serve-speech", &paths[..3]),
             (transcription, "serve-transcription", &paths[3..]),
@@ -2404,10 +2411,7 @@ mod tests {
         assert!(stt_args.contains(&transcription_entry.as_os_str()));
         assert!(stt_args.ends_with(&[paths[3].as_os_str()]));
         // Parakeet takes no hint, whatever the shell says.
-        assert_eq!(
-            transcription.get_envs().find(|(name, _)| *name == hint),
-            Some((hint, None))
-        );
+        assert_eq!(language_codes(&transcription), Some(None));
         assert!(
             combined_commands(
                 installed,
@@ -3088,7 +3092,9 @@ except (TimeoutError, OSError):
             &Path::new("/package").join(linux.entry()),
             Path::new("/cache"),
             &[PathBuf::from(PARAKEET_ASSET)],
+            crate::serve::TranscriptionBackend::Parakeet,
         );
+        assert_eq!(language_codes(&command), Some(None));
         let args: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -4106,7 +4112,7 @@ while True:
             let setup = Voices::serve(model, selected.clone(), language, &args, &cache);
             assert_eq!(setup.selected, selected);
             let mut worker = Command::new("python3");
-            setup.configure(&mut worker, model.id(), &cache, language.is_some());
+            setup.configure(&mut worker, model.id(), &cache, language.is_some(), &args);
             let listed = setup.public.unwrap();
             assert!(worker.get_envs().any(|(key, value)| {
                 key == "BOUBOU_PUBLIC_VOICES" && value == Some(listed.as_ref())
@@ -4324,7 +4330,7 @@ assert local["cloned"](local["OWN"]) == expected
             ])
             .arg(&folder)
             .arg(serde_json::to_string(&profiles::VOICES.map(|(name, _)| name)).unwrap());
-        local.configure(&mut command, whisper.id(), &cache, false);
+        local.configure(&mut command, whisper.id(), &cache, false, &[]);
         let output = command.output().unwrap();
         assert_eq!(
             output.status.code(),
@@ -4361,11 +4367,19 @@ assert local["cloned"](local["OWN"]) == expected
                 "BOUBOU_CLONER",
                 "BOUBOU_VOXCPM",
                 "BOUBOU_OMNIVOICE",
+                "BOUBOU_LANGUAGE_CODES",
             ] {
                 worker.env(name, "sample");
             }
-            setup.configure(&mut worker, model.id(), &cache, false);
+            setup.configure(&mut worker, model.id(), &cache, false, &[]);
             let mut env = worker.get_envs().filter_map(|(k, v)| Some((k, v?)));
+            if super::whisper(model.id()) {
+                let codes = LANGUAGES.map(|(code, _)| code).join(" ");
+                assert_eq!(
+                    env.next(),
+                    Some(("BOUBOU_LANGUAGE_CODES".as_ref(), codes.as_ref()))
+                );
+            }
             let args = worker.get_args().collect::<Vec<_>>();
             if let Some(list) = &setup.public {
                 assert_eq!(
@@ -4377,6 +4391,11 @@ assert local["cloned"](local["OWN"]) == expected
                 assert!(args.is_empty());
             }
             assert!(env.next().is_none());
+            // Pipeline options make it a custom service, which takes no hint.
+            let pipeline = ["--stt".into(), "parakeet-tdt".into()];
+            setup.configure(&mut worker, model.id(), &cache, false, &pipeline);
+            assert_eq!(language_codes(&worker), Some(None));
+            assert!(worker.get_args().any(|arg| arg == "parakeet-tdt"));
         }
         fs::remove_dir_all(cache).unwrap();
     }
@@ -4437,7 +4456,7 @@ print(script["kind"](script["cloned"](script["OWN"])), *options)
                         "packaging/qwen/mac.py",
                     ])
                     .arg(&cache);
-                voices.configure(&mut command, id, &cache, false);
+                voices.configure(&mut command, id, &cache, false, &[]);
                 command.output().unwrap()
             };
             let output = start(vec![(reader, profile)]);
