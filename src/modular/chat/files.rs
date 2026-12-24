@@ -42,6 +42,7 @@ impl<'a> FileTurns<'a> {
         session: &'a mut Session,
         stopped: &'a AtomicBool,
     ) -> Result<Self> {
+        session.ends_on_failure = true;
         let mut turns = Self {
             server,
             session,
