@@ -22,6 +22,9 @@ on:
     paths:
       - '.github/workflows/qwen-macos.yml'
       - '.github/scripts/reuse_runner.py'
+      - '.github/scripts/release_archives.sh'
+      - '.github/scripts/check_release_notes.sh'
+      - 'packaging/release-notes.md'
   workflow_dispatch:
     inputs:
       native:
@@ -72,6 +75,13 @@ on:
         description: Reuse the newest published runner while its sources are unchanged
         type: boolean
         default: false
+    outputs:
+      darwin-arm64-sha256:
+        description: Digest of the Mac command-line archive in boubou-native-cli
+        value: ${{ jobs.candidate.outputs.darwin-arm64-sha256 }}
+      linux-x64-sha256:
+        description: Digest of the Linux command-line archive in boubou-native-cli
+        value: ${{ jobs.candidate.outputs.linux-x64-sha256 }}
 
 permissions:
   contents: read
@@ -328,37 +338,32 @@ jobs:
       - name: Build the candidate
         id: pack
         env:
-          # Reusable workflows inherit the caller's event; Release calls this on a tag push.
-          FORMAT: ${{ inputs.native == true && 'native' || (github.event_name == 'push' && github.ref != 'refs/heads/main') && 'npm' || 'both' }}
+          FORMAT: ${{ inputs.native == true && 'native' || 'both' }}
         run: |
           set -euo pipefail
           [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           echo "format=$FORMAT" >> "$GITHUB_OUTPUT"
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "$FORMAT" != npm ]; then
-            locks() {
-              printf '%s-locks=%s\n' "$1" "$(shasum -a 256 "$2/runtime.json" "$2/models.json" | awk '{print $1}' | paste -sd ' ' -)"
-            }
-            {
-              locks darwin-arm64 "$RUNNER_TEMP/qwen"
-              locks linux-x64 "$RUNNER_TEMP/linux/qwen"
-            } >> "$GITHUB_OUTPUT"
-          fi
+          locks() {
+            printf '%s-locks=%s\n' "$1" "$(shasum -a 256 "$2/runtime.json" "$2/models.json" | awk '{print $1}' | paste -sd ' ' -)"
+          }
+          {
+            locks darwin-arm64 "$RUNNER_TEMP/qwen"
+            locks linux-x64 "$RUNNER_TEMP/linux/qwen"
+          } >> "$GITHUB_OUTPUT"
           cargo fetch --locked
           python -B packaging/build-macos.py --format "$FORMAT" --qwen "$RUNNER_TEMP/qwen" --linux "$RUNNER_TEMP/linux"
           if [ "$FORMAT" != native ]; then
             tar -tzf "$(find target/dist -name "boubou-linux-x64-$version.tgz")" | grep -Fx "package/qwen/cuda.py"
           fi
-          if [ "$FORMAT" != npm ]; then
-            native="target/dist/$(git rev-parse HEAD | cut -c1-7)/native"
-            for target in darwin-arm64 linux-x64; do
-              archive="$native/boubou-$version-$target.tar.gz"
-              test -f "$archive" && test -f "$archive.sha256" || exit 1
-              echo "$target-sha256=$(shasum -a 256 "$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-            done
-            echo "native-dir=$native" >> "$GITHUB_OUTPUT"
-          fi
+          native="target/dist/$(git rev-parse HEAD | cut -c1-7)/native"
+          for target in darwin-arm64 linux-x64; do
+            archive="$native/boubou-$version-$target.tar.gz"
+            test -f "$archive" && test -f "$archive.sha256" || exit 1
+            echo "$target-sha256=$(shasum -a 256 "$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          done
+          echo "native-dir=$native" >> "$GITHUB_OUTPUT"
       - name: Check the installed package without loading models
         if: steps.pack.outputs.format != 'native'
         run: |
@@ -384,7 +389,6 @@ jobs:
             ${{ runner.temp }}/qwen/runner.tar.gz
             target/dist/**/*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.pack.outputs.format != 'npm'
         id: native-upload
         with:
           name: boubou-native-cli
@@ -413,7 +417,6 @@ jobs:
 
   native_cli:
     needs: [candidate, linux]
-    if: needs.candidate.outputs.format != 'npm'
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' && 60 || inputs.deny_npm == true && 15 || 5 }}
     strategy:
@@ -442,6 +445,13 @@ jobs:
         with:
           name: boubou-native-cli
           path: ${{ runner.temp }}/native
+      # A release runs the same script on the same files before it attaches them.
+      - name: Check the archives' names and digests
+        env:
+          VERSION: ${{ needs.candidate.outputs.version }}
+          MAC_ARCHIVE: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
+          LINUX_ARCHIVE: ${{ needs.candidate.outputs.linux-x64-sha256 }}
+        run: bash .github/scripts/release_archives.sh "$RUNNER_TEMP/native" "$VERSION" "$MAC_ARCHIVE" "$LINUX_ARCHIVE"
       - name: Check native CLI without Node before and after relocation
         id: native
         env:
@@ -480,6 +490,11 @@ jobs:
               python3 -c 'import json; r=json.load(open("packaging/qwen/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Install it as the release notes say
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: bash .github/scripts/check_release_notes.sh "$PLATFORM" "$VERSION" "$RUNNER_TEMP/native"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && inputs.deny_npm == true }}
         with:
@@ -775,7 +790,7 @@ jobs:
           exit "$status"
       - name: Check native Pocket speech and offline restart with the same warm cache
         id: pocket
-        if: needs.candidate.outputs.format != 'npm' && contains(matrix.profiles, 'pocket-tts:english_2026-10')
+        if: contains(matrix.profiles, 'pocket-tts:english_2026-10')
         env:
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
           VERSION: ${{ needs.candidate.outputs.version }}
