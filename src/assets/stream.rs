@@ -1,5 +1,5 @@
 //! Resume one pinned file or a range of it. The caller owns the destination and verifies the digest.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use reqwest::{
     StatusCode,
     blocking::{RequestBuilder, Response},
@@ -7,9 +7,19 @@ use reqwest::{
 };
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     ops::Range,
 };
+
+/// Whether the connection failed, and not the drive or the server's answer. The error of an
+/// interrupted body is an `io::Error` that holds reqwest's error.
+pub(crate) fn disconnected(error: &Error) -> bool {
+    error.is::<reqwest::Error>()
+        || error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|cause| cause.is::<reqwest::Error>())
+}
 
 /// Returns the response and where in the file its body starts. A server may ignore the range and
 /// answer 200 with the whole file.
