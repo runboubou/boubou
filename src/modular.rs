@@ -1992,8 +1992,8 @@ fn uses_packaged_llm(pipeline: &[String]) -> bool {
 }
 
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
-/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link. `stopped`
-/// ends it, and its owner decides what sets it.
+/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link, and gets
+/// answers from the start. `stopped` ends it, and its owner decides what sets it.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     id: &'static str,
@@ -2010,6 +2010,57 @@ pub fn run(
     route: &crate::audio::Route,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
+    run_with(
+        id,
+        cache,
+        offline,
+        door,
+        manual,
+        decision_model,
+        &voices,
+        explicit_language,
+        pipeline,
+        mailboxes,
+        recordings,
+        stopped,
+        || Ok((prepare(id, &voices, cache, offline)?, release_dir()?)),
+        |model, game| {
+            crate::live::microphone(
+                cache,
+                model,
+                stopped,
+                manual,
+                route,
+                voices
+                    .selected
+                    .as_ref()
+                    .map_or_else(|| language(id), |(_, language)| (*language).into())
+                    .trim_end_matches(" (Whisper)"),
+                || game.map(crate::link::Answering::finish).transpose(),
+            )
+        },
+    )
+}
+
+/// `run`, with what a test cannot use passed in: `prepare` returns the installed runtime and the
+/// folder of the packaged runner, and `microphone` talks through the audio devices.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with(
+    id: &'static str,
+    cache: &Path,
+    offline: bool,
+    door: Option<&crate::serve::Options>,
+    manual: bool,
+    decision_model: bool,
+    voices: &Voices,
+    explicit_language: bool,
+    pipeline: &[String],
+    mailboxes: Option<crate::link::Mailboxes>,
+    recordings: Option<&crate::Recordings>,
+    stopped: &std::sync::atomic::AtomicBool,
+    prepare: impl FnOnce() -> Result<(PathBuf, PathBuf)>,
+    microphone: impl FnOnce(crate::live::Model, Option<crate::link::Answering>) -> Result<()>,
+) -> Result<()> {
     if decision_model {
         ensure!(
             uses_packaged_llm(pipeline),
@@ -2020,8 +2071,14 @@ pub fn run(
             "--decision-model requires a Realtime voice."
         );
     }
-    let installed = prepare(id, &voices, cache, offline)?;
-    let dir = release_dir()?;
+    let game = mailboxes
+        .filter(|_| door.is_none())
+        .map(|mailboxes| {
+            let voices = voices.for_apps(id, explicit_language, pipeline);
+            crate::link::Answering::start(mailboxes, crate::link::Ready::modular(id, voices))
+        })
+        .transpose()?;
+    let (installed, dir) = prepare()?;
     let entry = dir.join(runner(&dir)?.host.entry());
     // Pipeline options may name any model, so only they let the runner reach the Hub.
     let hub = !(offline || pipeline.is_empty());
@@ -2057,16 +2114,9 @@ pub fn run(
     // A model that the Hub client fetches first can take long to arrive.
     let patience = Duration::from_secs(if hub { 3600 } else { 300 });
     let mut first = command();
-    let mut game = if let (None, Some(mailboxes)) = (door, mailboxes) {
-        let game = crate::link::Game::new(
-            mailboxes,
-            crate::link::Ready::modular(id, voices.for_apps(id, explicit_language, pipeline)),
-        )?;
+    if let Some(game) = &game {
         first.env("BOUBOU_LINK_KEY", &game.runner_key);
-        Some(game)
-    } else {
-        None
-    };
+    }
     let (mut server, mut session) =
         Server::start(first, patience, manual, stopped).map_err(|error| {
             if headless {
@@ -2106,19 +2156,7 @@ pub fn run(
         }
         (None, Some(recordings)) => chat::FileTurns::new(&mut server, &mut session, stopped)
             .and_then(|mut turns| crate::from_files(recordings, &mut turns, stopped)),
-        (None, None) => crate::live::microphone(
-            cache,
-            crate::live::Model::Modular(&mut server, &mut session),
-            stopped,
-            manual,
-            route,
-            voices
-                .selected
-                .as_ref()
-                .map_or_else(|| language(id), |(_, language)| (*language).into())
-                .trim_end_matches(" (Whisper)"),
-            game.as_mut(),
-        ),
+        (None, None) => microphone(crate::live::Model::Modular(&mut server, &mut session), game),
     };
     crate::check_cancel(stopped)?;
     result

@@ -758,10 +758,11 @@ fn run() -> Result<()> {
                         manual,
                         &route,
                         model.voice_chat_language,
-                        mailboxes
-                            .map(|mailboxes| link::Game::new(mailboxes, link::Ready::liquid()))
-                            .transpose()?
-                            .as_mut(),
+                        || {
+                            mailboxes
+                                .map(|mailboxes| link::Game::new(mailboxes, link::Ready::liquid()))
+                                .transpose()
+                        },
                     )
                 }
             })

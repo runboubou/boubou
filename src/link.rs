@@ -14,6 +14,8 @@ pub(crate) use host_tests::DesktopKeyFixture;
 mod protocol;
 #[cfg(unix)]
 mod terminal;
+#[cfg(unix)]
+pub(crate) use terminal::Answering;
 #[cfg(all(test, unix))]
 mod tests;
 mod writer;
@@ -3407,11 +3409,9 @@ pub(crate) trait Host {
 }
 
 /// There is no conversation to hand over yet. Keeps the notes to print.
-#[cfg(any(windows, test))]
 #[derive(Default)]
 struct Loading(Vec<String>);
 
-#[cfg(any(windows, test))]
 impl Host for Loading {
     fn talking(&self) -> bool {
         false
@@ -3492,7 +3492,6 @@ impl Game {
 
     /// One pass while the runner loads. A game that says hello is told to wait. Returns the notes
     /// for the player.
-    #[cfg(any(windows, test))]
     pub(crate) fn wait(&mut self) -> Result<Vec<String>> {
         let mut loading = Loading::default();
         self.tick_with(&mut loading, false)?;
@@ -3502,7 +3501,6 @@ impl Game {
     /// The runner has loaded. Later apps link at once, and the one that was told to wait is
     /// promoted on its own epoch by the next tick, which needs a host that talks. An epoch
     /// from an earlier boot has to start over, and any other refusal stands.
-    #[cfg(any(windows, test))]
     pub(crate) fn activate(&mut self, ready: Ready) {
         let link = &mut self.link;
         if let Some(epoch) = &mut link.epoch
