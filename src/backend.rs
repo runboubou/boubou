@@ -793,10 +793,23 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
             let error = launch.join().unwrap().err().unwrap();
             assert!(format!("{error:#}").contains("Unexpected private Liquid peer"));
             let (mut stream, _) = listener.accept().unwrap();
-            // Expect immediate EOF after joining the launcher. macOS can
+            // Expect EOF after joining the launcher. A program that another test is
+            // starting can keep a copy of the connection open for a moment. macOS can
             // reject a read timeout on an already disconnected socket.
             stream.set_nonblocking(true).unwrap();
-            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let read = loop {
+                match stream.read(&mut [0]) {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    read => break read.unwrap(),
+                }
+            };
+            assert_eq!(read, 0);
             let path = fixture.socket();
             assert!(path.exists(), "Cleanup removed the unexpected listener");
             fs::remove_file(&path).unwrap();
