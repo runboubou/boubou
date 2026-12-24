@@ -24,7 +24,7 @@ class Fixtures(unittest.TestCase):
             "a": "73456a26c4cb1bcd228b76f745f9c16b4683f6040ce06b7af78c7dd8659c0cad",
             "b": "2d17af1e88aaf22a08feb53d767e52e8ceb0ecb3733a573f11fc497acdcf1e5d",
             "train": "66f3772daf0b28d742e0b0a50918890a5df4f34ed8014bdcd6c7beb1874c8bae",
-            "paired": "548a23920ac83f899c0b11560496aa07f2fa80accf8629460053a44e9be84ff2",
+            "paired": "9f2935cc0028e99dfd3bc713d2ce4f78beba0902166d12591e202fc71045798f",
             "history": "97b45912006a63b385e07974b73e38798400f7d01814416c718a30b340434cd0",
             "lantern": "067de3d0dee268c7cc379c3e92253fa09f053b67ed981631ce484df4d985ca89",
             "lantern_live": "8cf9ae77c9ebd4c0709cba73c6cd70beac54a9557b87d01ba373e1f9a3ce875c",
@@ -578,6 +578,31 @@ class Replay(unittest.TestCase):
                     "metadata": {"eval_case": row["id"], "eval_sample": str(row["sample"])}}})
             sent[strategy] = [socket.sent for socket in sockets]
         self.assertEqual(sent["enabled"], sent["disabled"])
+
+    def test_paired_cases_send_the_rules_and_state_of_their_app(self):
+        data = read("paired")
+        cases = {case["id"]: case for case in data["cases"]}
+        data["cases"] = [cases["later"], cases["stale_offer"], cases["missing"], cases["smalltalk"]]
+        call = HistoryCLI.call("schedule", json.dumps(cases["later"]["args"]))
+        outputs = iter([[call], *[[HistoryCLI.message("Okay.")]] * 3])
+        sockets = []
+        rows = list(replay.replay(lambda: Socket(sockets, outputs=[next(outputs)]), data, 1, "enabled"))
+        for socket, case in zip(sockets, data["cases"]):
+            first, *items, offer, ask = socket.sent
+            app = data["domains"][case["domain"]]
+            self.assertEqual(first["session"]["instructions"], app["instructions"])
+            self.assertIn("An explicit request to schedule a delivery is a request to act now.", app["instructions"])
+            spoken = [(event["item"]["role"], *event["item"]["content"][0].values()) for event in items]
+            expected = [("user", "input_text", "Can you look up parcels?"), ("assistant", "output_text", "Yes.")
+                        ] if case["id"] == "stale_offer" else []
+            if case["state"]:
+                expected.append(("user", "input_text", '[context, not said by the user] '
+                                 '{"parcels":["blue"],"people":{"Sam":["sam-1"]}}'))
+            self.assertEqual(spoken, expected)
+            self.assertEqual([tool["name"] for tool in offer["session"]["tools"]], case["offered"])
+            self.assertEqual(ask["response"]["input"][0]["content"][0]["text"], case["line"])
+        total = score(data["cases"], rows, "proposal", 1)["all"]
+        self.assertEqual((total["exact_call"], total["negative_failure"], total["incomplete"]), ([1, 1], [0, 3], [0, 4]))
 
     @staticmethod
     def spoken(text):

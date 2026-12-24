@@ -59,6 +59,18 @@ The tests verify the complete expected objects against the fixtures' schemas. Ex
 
 Report small talk, traps and unavailable requests both separately and pooled. Keep already-running and ambiguous cases separate. Use `negative_failure` alongside `negative_call` so silence or a timeout cannot improve the result. The intervals are 95% Wilson intervals per trial. Repeated samples on the same input are correlated. Report all three runs separately.
 
+### Compare two runners
+
+`replay.py --set paired` sends the paired cases over Realtime, with each app's own instructions, state and history. Start the server as [below](#words-after-an-unrelated-action), then run this once per server:
+
+```sh
+python3 replay.py "$out/paired.jsonl" --set paired --samples 5 --decision-model enabled \
+  --build "$build" --model "$model"
+python3 score.py proposal "$out/paired.jsonl" --samples 5 --set paired
+```
+
+A rule that moves from the runner into the apps needs a fixture for each side. Run a copy of these scripts with the older `paired.json` against the older runner. Change only the apps' instructions between the two: the decision model reads names and descriptions, not instructions, so its input stays the same. Assisted decisions are generated without sampling, so five samples of a case are not five independent answers. Compare case by case.
+
 ## Replay stale action intent
 
 `history.json` is held out from training, threshold selection and the B and paired runs. It freezes the four reported turns from [Issue `runboubou/boubou#729`](https://github.com/runboubou/boubou/issues/729) and matched controls: the same words after a completed operation, after a pending confirmation, or without a call in the history. The 18 cases include seven clear requests (four with arguments), five chats, five traps and one ambiguous recipient. These are fixed contrasts, not an estimate of in-game frequency. See [Spec Issue `runboubou/boubou#305`](https://github.com/runboubou/boubou/issues/305) and [Spec Issue `runboubou/boubou#168`](https://github.com/runboubou/boubou/issues/168).
