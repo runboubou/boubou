@@ -1,9 +1,9 @@
-//! The Windows owner. It claims this user's desktop lock before touching anything else, so a
-//! second launch only asks the first one to show itself. It turns Start with Windows on at the
-//! first launch, then waits in the notification area until Quit. A build that knows where to get
-//! the runner prepares it, and then answers games with it until Quit. Another build does that only
-//! with a developer's runner. When it can't, its menu says why, and the person can try again from
-//! there.
+//! The Windows owner. It claims this user's desktop lock before touching anything else, so a second
+//! launch only asks the first one to show itself. It turns Start with Windows on at the first
+//! launch, then waits in the notification area until Quit. A build that knows where to get the
+//! runner prepares it, shows that in a small window, and then answers games with it until Quit.
+//! Another build does that only with a developer's runner. When it can't, its menu says why, and
+//! the person can try again from there.
 
 mod assistance;
 mod attempts;
@@ -13,6 +13,7 @@ mod pause;
 mod startup;
 mod tray;
 mod voice;
+mod window;
 
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
@@ -73,7 +74,7 @@ pub fn main() -> ExitCode {
     }
     // Setup holds the claim. It only wants to know whether this version starts.
     if std::env::args_os().skip(1).eq([owner::CHECK]) {
-        return match tray::run(true) {
+        return match tray::run(true, true) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
@@ -120,6 +121,13 @@ pub fn main() -> ExitCode {
     let assistance = assistance::allowed(&startup::Keys::user());
     tray::ASSISTANCE.store(assistance, Ordering::Release);
     tray::PAUSED.store(pause::stored(&startup::Keys::user()), Ordering::Release);
+    if let Some(Runner {
+        source: Source::Download(home, release),
+        ..
+    }) = &runner
+    {
+        tray::CONTROLS.begin(home, release.index_sha256);
+    }
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
         folder.join("decision"),
@@ -134,7 +142,7 @@ pub fn main() -> ExitCode {
         Ok(link) => link,
         Err(_) => return ExitCode::FAILURE,
     };
-    let result = tray::run(false);
+    let result = tray::run(false, background);
     if let Some(link) = link {
         link.stop();
     }

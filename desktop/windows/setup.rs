@@ -90,7 +90,8 @@ pub(crate) fn main() -> ExitCode {
         Ok(setup) if has(RECOVER) => setup.recover(),
         Ok(setup) => setup.install().inspect(|()| {
             if !silent {
-                // A second launch opens the menu, which shows the player where BouBou is.
+                // A second launch opens the menu, which shows the player where BouBou is, or the
+                // window of an unfinished setup.
                 setup.open();
             }
         }),

@@ -1,0 +1,650 @@
+//! The one small window that shows how far the setup of the runner is, with standard controls and
+//! system colors. The menu and the setup share its words and its state, so it only looks at them
+//! now and then. Closing it hides it, and the setup goes on.
+
+use super::{
+    icon,
+    startup::wide,
+    tray::{self, CONTROLS},
+};
+use crate::windows::console::{Bar, Page, Setup};
+use std::{
+    ffi::c_void,
+    mem, ptr,
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering},
+    },
+};
+use windows_sys::{
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{
+            COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DeleteObject, FW_SEMIBOLD, GetDC,
+            GetSysColor, GetSysColorBrush, GetTextMetricsW, HDC, HFONT, ReleaseDC, SelectObject,
+            SetBkColor, SetTextColor, TEXTMETRICW,
+        },
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{SS_LEFT, SS_NOPREFIX},
+        },
+        UI::{
+            Controls::{
+                ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+                InitCommonControlsEx, PBM_SETMARQUEE, PBM_SETPOS, PBS_MARQUEE, PROGRESS_CLASSW,
+                WC_BUTTONW, WC_STATICW,
+            },
+            HiDpi::{
+                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                GetDpiForWindow, SetThreadDpiAwarenessContext, SystemParametersInfoForDpi,
+            },
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{
+                BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DC_HASDEFID, DM_GETDEFID,
+                DefWindowProcW, DestroyWindow, GWL_STYLE, GetDlgCtrlID, GetDlgItem,
+                GetSystemMetrics, GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IsWindowVisible,
+                KillTimer, LoadCursorW, NONCLIENTMETRICSW, RegisterClassExW, SM_CXICON,
+                SM_CXSMICON, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNA,
+                SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+                SetDlgItemTextW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, SystemParametersInfoW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+                WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_SETFOCUS,
+                WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP,
+                WS_VISIBLE,
+            },
+        },
+    },
+    core::PCWSTR,
+};
+
+/// The desktop check finds the window by this class, and its controls by their numbers.
+const CLASS: &str = "BouBou.Setup";
+const HEADING: i32 = 101;
+const DETAIL: i32 = 102;
+const AMOUNT: i32 = 103;
+const BAR: i32 = 104;
+const ACTION: i32 = 105;
+/// Escape chooses the control with this number.
+const BACKGROUND: i32 = IDCANCEL;
+
+const STYLE: u32 = WS_CAPTION | WS_SYSMENU;
+/// Opens the window, and brings it to the front unless `wparam` is 0.
+const OPEN: u32 = WM_APP + 1;
+/// The timers.
+const LOOK: usize = 1;
+const CLOSE: usize = 2;
+/// In milliseconds.
+const LOOK_EVERY: u32 = 200;
+/// How long the window says that BouBou is ready.
+const CLOSE_AFTER: u32 = 5000;
+
+static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// Whether this launch still opens the window by itself if the setup turns out to be unfinished.
+static WAITING: AtomicBool = AtomicBool::new(false);
+static SHOWN: Mutex<Option<Page>> = Mutex::new(None);
+/// The height of a line of text, which gives all other sizes.
+static LINE: AtomicI32 = AtomicI32::new(0);
+/// The button that had the focus before the person went to another window.
+static FOCUS: AtomicI32 = AtomicI32::new(BACKGROUND);
+
+/// Makes the window. It opens now or, once it is clear that a runner needs repair, soon, but not in
+/// the `background`. If Windows cannot make it, the menu still shows everything.
+pub(super) fn start(background: bool) {
+    let window = create();
+    WINDOW.store(window, Ordering::Release);
+    if background || window.is_null() {
+        return;
+    }
+    // SAFETY: the window is alive and belongs to this thread.
+    unsafe {
+        if CONTROLS.unfinished() {
+            SendMessageW(window, OPEN, 1, 0);
+        } else {
+            WAITING.store(true, Ordering::Relaxed);
+            SetTimer(window, LOOK, LOOK_EVERY, None);
+        }
+    }
+}
+
+/// Null if there is none.
+pub(super) fn handle() -> HWND {
+    WINDOW.load(Ordering::Acquire)
+}
+
+/// Brings the window to the front, because the person asked for it. `false` if there is none.
+pub(super) fn show() -> bool {
+    let window = handle();
+    // SAFETY: the window is alive until `end`. The message changes to its DPI awareness.
+    !window.is_null() && {
+        unsafe { SendMessageW(window, OPEN, 1, 0) };
+        true
+    }
+}
+
+pub(super) fn end() {
+    let window = WINDOW.swap(ptr::null_mut(), Ordering::AcqRel);
+    if !window.is_null() {
+        // SAFETY: only this thread uses the window, and nothing finds it any more.
+        unsafe { DestroyWindow(window) };
+    }
+}
+
+fn shown() -> MutexGuard<'static, Option<Page>> {
+    SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the window has to say now.
+fn page() -> Page {
+    let trouble = *(CONTROLS.trouble.lock()).unwrap_or_else(PoisonError::into_inner);
+    let setup = *(CONTROLS.menu.lock()).unwrap_or_else(PoisonError::into_inner);
+    Page::new(trouble, setup.unwrap_or(Setup::Checking))
+}
+
+/// The hidden window with its controls, or null.
+fn create() -> HWND {
+    let (class, title) = (wide(CLASS), wide("BouBou"));
+    // SAFETY: every pointer refers to a live, NUL-terminated buffer or a structure of the declared
+    // size, and the window procedure matches WNDPROC. The icons stay alive with the process.
+    unsafe {
+        let controls = INITCOMMONCONTROLSEX {
+            dwSize: mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&controls);
+        let instance = GetModuleHandleW(ptr::null());
+        // Only tests register it twice, which fails.
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: icon::load(GetSystemMetrics(SM_CXICON)),
+            hIconSm: icon::load(GetSystemMetrics(SM_CXSMICON)),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            // Windows expects one more than the color.
+            hbrBackground: (COLOR_WINDOW + 1) as usize as _,
+            lpszClassName: class.as_ptr(),
+            ..mem::zeroed()
+        });
+        // This window alone follows the scale of its monitor. The menu and the icon do not.
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            STYLE,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            instance,
+            ptr::null(),
+        );
+        if !window.is_null() {
+            let button = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+            let text = WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX;
+            // In reading order. Assistive technology calls the bar what the text before it says.
+            for (class, id, style) in [
+                (WC_STATICW, HEADING, text),
+                (WC_STATICW, DETAIL, text),
+                (WC_STATICW, AMOUNT, text),
+                (PROGRESS_CLASSW, BAR, WS_CHILD),
+                (WC_BUTTONW, ACTION, button | BS_PUSHBUTTON as u32),
+                (WC_BUTTONW, BACKGROUND, button | BS_DEFPUSHBUTTON as u32),
+            ] {
+                add(window, class, id, style);
+            }
+            SetDlgItemTextW(window, BACKGROUND, wide("Run in background").as_ptr());
+            use_fonts(window);
+            center(window);
+            place(window, false);
+        }
+        SetThreadDpiAwarenessContext(before);
+        window
+    }
+}
+
+unsafe fn add(window: HWND, class: PCWSTR, id: i32, style: u32) {
+    // SAFETY: the class name is NUL-terminated and static, and the window is alive.
+    unsafe {
+        CreateWindowExW(
+            0,
+            class,
+            ptr::null(),
+            style,
+            0,
+            0,
+            0,
+            0,
+            window,
+            // For a child, its number.
+            id as usize as HMENU,
+            GetModuleHandleW(ptr::null()),
+            ptr::null(),
+        );
+    }
+}
+
+/// Gives the controls the font of message boxes at the window's scale, larger for the heading.
+unsafe fn use_fonts(window: HWND) {
+    static FONTS: [AtomicPtr<c_void>; 2] = [const { AtomicPtr::new(ptr::null_mut()) }; 2];
+    // SAFETY: the structures are plain data of their declared sizes. A font is deleted only after
+    // every control has another one.
+    unsafe {
+        let mut metrics: NONCLIENTMETRICSW = mem::zeroed();
+        metrics.cbSize = mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            (&raw mut metrics).cast(),
+            0,
+            GetDpiForWindow(window),
+        );
+        let mut font = metrics.lfMessageFont;
+        let plain = CreateFontIndirectW(&font);
+        font.lfHeight = font.lfHeight * 3 / 2;
+        font.lfWeight = FW_SEMIBOLD as i32;
+        let large = CreateFontIndirectW(&font);
+        for id in [HEADING, DETAIL, AMOUNT, ACTION, BACKGROUND] {
+            let font = if id == HEADING { large } else { plain };
+            SendMessageW(GetDlgItem(window, id), WM_SETFONT, font as usize, 1);
+        }
+        LINE.store(line(window, plain), Ordering::Relaxed);
+        for (old, new) in FONTS.iter().zip([plain, large]) {
+            let old = old.swap(new, Ordering::Relaxed);
+            if !old.is_null() {
+                DeleteObject(old);
+            }
+        }
+    }
+}
+
+unsafe fn line(window: HWND, font: HFONT) -> i32 {
+    // SAFETY: the font is valid, and the device context is released with its own font.
+    unsafe {
+        let context = GetDC(window);
+        let before = SelectObject(context, font);
+        let mut metrics: TEXTMETRICW = mem::zeroed();
+        GetTextMetricsW(context, &mut metrics);
+        SelectObject(context, before);
+        ReleaseDC(window, context);
+        (metrics.tmHeight + metrics.tmExternalLeading).max(1)
+    }
+}
+
+/// The size of the content at this height of a line, about 440 pixels wide at the usual one.
+fn size(line: i32) -> (i32, i32) {
+    (29 * line, line * 27 / 2)
+}
+
+/// Where each control is: left, top, width and height. The buttons never move. Without the bar,
+/// the explanation can take its place.
+fn places(line: i32, bar: bool) -> [(i32, [i32; 4]); 6] {
+    let (width, height) = size(line);
+    let edge = line * 7 / 4;
+    let (inner, button) = (width - 2 * edge, line * 7 / 4);
+    let below = height - edge - button;
+    let (background, action) = (8 * line, 6 * line);
+    let left = width - edge - background;
+    [
+        (HEADING, [edge, line * 3 / 2, inner, 2 * line]),
+        (
+            DETAIL,
+            [edge, 4 * line, inner, if bar { line } else { 4 * line }],
+        ),
+        (BAR, [edge, line * 23 / 4, inner, line / 2]),
+        (AMOUNT, [edge, line * 27 / 4, inner, line * 5 / 4]),
+        (ACTION, [left - line / 2 - action, below, action, button]),
+        (BACKGROUND, [left, below, background, button]),
+    ]
+}
+
+unsafe fn place(window: HWND, bar: bool) {
+    for (id, [x, y, width, height]) in places(LINE.load(Ordering::Relaxed), bar) {
+        // SAFETY: the window is alive. A missing control only makes the calls fail.
+        unsafe { set_place(GetDlgItem(window, id), x, y, width, height) };
+    }
+}
+
+unsafe fn set_place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: a window that is gone only makes the call fail.
+    unsafe { SetWindowPos(window, ptr::null_mut(), x, y, width, height, flags) };
+}
+
+/// Gives the window the size for its content, in the middle of the main screen.
+unsafe fn center(window: HWND) {
+    // SAFETY: both rectangles are writable and outlive the calls.
+    unsafe {
+        let mut screen: RECT = mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut screen).cast(), 0);
+        let (right, bottom) = size(LINE.load(Ordering::Relaxed));
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, GetDpiForWindow(window));
+        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+        let x = screen.left + (screen.right - screen.left - width) / 2;
+        let y = screen.top + (screen.bottom - screen.top - height) / 2;
+        set_place(window, x.max(screen.left), y.max(screen.top), width, height);
+    }
+}
+
+/// Changes only what is different, so a screen reader hears no more than that.
+unsafe fn update(window: HWND, page: Page) {
+    let old = shown().replace(page.clone()).unwrap_or_default();
+    if old == page {
+        return;
+    }
+    let label = |page: &Page| page.action.map_or("", |(_, label)| label);
+    // SAFETY: the window belongs to this thread, and Windows copies each text.
+    unsafe {
+        for (id, old, new) in [
+            (HEADING, old.heading, page.heading),
+            (DETAIL, &old.detail, &page.detail),
+            (AMOUNT, &old.amount, &page.amount),
+        ] {
+            if old != new {
+                SetDlgItemTextW(window, id, wide(new).as_ptr());
+            }
+        }
+        if old.bar != page.bar {
+            show_bar(window, page.bar);
+        }
+        let hidden = page.bar == Bar::Hidden;
+        if hidden != (old.bar == Bar::Hidden) {
+            place(window, !hidden);
+            ShowWindow(
+                GetDlgItem(window, BAR),
+                if hidden { SW_HIDE } else { SW_SHOWNA },
+            );
+        }
+        if old.action != page.action {
+            let action = GetDlgItem(window, ACTION);
+            if page.action.is_none() {
+                if GetFocus() == action {
+                    SetFocus(GetDlgItem(window, BACKGROUND));
+                }
+                ShowWindow(action, SW_HIDE);
+            } else {
+                SetDlgItemTextW(window, ACTION, wide(label(&page)).as_ptr());
+                ShowWindow(action, SW_SHOWNA);
+            }
+        }
+        if page.closes {
+            SetTimer(window, CLOSE, CLOSE_AFTER, None);
+        } else {
+            KillTimer(window, CLOSE);
+        }
+    }
+}
+
+unsafe fn show_bar(window: HWND, bar: Bar) {
+    // SAFETY: the window belongs to this thread, and the messages carry only numbers.
+    unsafe {
+        let control = GetDlgItem(window, BAR);
+        let style = GetWindowLongPtrW(control, GWL_STYLE);
+        let (marquee, busy) = (PBS_MARQUEE as isize, bar == Bar::Busy);
+        if busy != (style & marquee != 0) {
+            // The animation needs the style when it starts and when it stops.
+            if !busy {
+                SendMessageW(control, PBM_SETMARQUEE, 0, 0);
+            }
+            SetWindowLongPtrW(control, GWL_STYLE, style ^ marquee);
+            if busy {
+                SendMessageW(control, PBM_SETMARQUEE, 1, 0);
+            }
+        }
+        if let Bar::Percent(percent) = bar {
+            SendMessageW(control, PBM_SETPOS, percent.into(), 0);
+        }
+    }
+}
+
+unsafe fn open(window: HWND, front: bool) {
+    WAITING.store(false, Ordering::Relaxed);
+    // SAFETY: the window belongs to this thread.
+    unsafe {
+        update(window, page());
+        SetTimer(window, LOOK, LOOK_EVERY, None);
+        ShowWindow(
+            window,
+            if front {
+                SW_SHOWNORMAL
+            } else {
+                SW_SHOWNOACTIVATE
+            },
+        );
+        if front {
+            SetForegroundWindow(window);
+        }
+    }
+}
+
+unsafe fn hide(window: HWND) {
+    // SAFETY: the window belongs to this thread.
+    unsafe {
+        KillTimer(window, LOOK);
+        KillTimer(window, CLOSE);
+        ShowWindow(window, SW_HIDE);
+    }
+}
+
+unsafe fn look(window: HWND) {
+    // SAFETY: the window belongs to this thread.
+    unsafe {
+        if !WAITING.load(Ordering::Relaxed) {
+            update(window, page());
+        } else if CONTROLS.unfinished() {
+            // The person may be in another window by now.
+            open(window, false);
+        } else if page() != Page::new(None, Setup::Checking) {
+            // The runner is ready, or the menu says what is wrong.
+            WAITING.store(false, Ordering::Relaxed);
+            KillTimer(window, LOOK);
+        }
+    }
+}
+
+unsafe extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Windows calls this on the window's own thread with a valid handle.
+    unsafe {
+        match message {
+            OPEN => open(window, wparam != 0),
+            WM_TIMER if wparam == LOOK => look(window),
+            WM_TIMER if wparam == CLOSE => hide(window),
+            // Escape and Run in background do the same as the X.
+            WM_CLOSE => hide(window),
+            WM_COMMAND if (wparam & 0xffff) as i32 == BACKGROUND => hide(window),
+            WM_COMMAND if (wparam & 0xffff) as i32 == ACTION => {
+                // What the button said, even if that has just changed.
+                let action = shown().as_ref().and_then(|page| page.action);
+                if let Some((action, _)) = action {
+                    tray::act(action);
+                }
+            }
+            WM_SETFOCUS => {
+                let mut button = GetDlgItem(window, FOCUS.load(Ordering::Relaxed));
+                if IsWindowVisible(button) == 0 {
+                    button = GetDlgItem(window, BACKGROUND);
+                }
+                SetFocus(button);
+            }
+            // Enter presses the button with the focus.
+            DM_GETDEFID => {
+                let focus = GetDlgCtrlID(GetFocus());
+                let button = if focus == ACTION { ACTION } else { BACKGROUND };
+                return ((DC_HASDEFID << 16) | button as u32) as LRESULT;
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let context = wparam as HDC;
+                SetTextColor(context, GetSysColor(COLOR_WINDOWTEXT));
+                SetBkColor(context, GetSysColor(COLOR_WINDOW));
+                return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+            }
+            WM_DPICHANGED => {
+                let to = *(lparam as *const RECT);
+                let (width, height) = (to.right - to.left, to.bottom - to.top);
+                set_place(window, to.left, to.top, width, height);
+                use_fonts(window);
+                let bar = shown().as_ref().is_some_and(|page| page.bar != Bar::Hidden);
+                place(window, bar);
+            }
+            _ => {
+                if message == WM_ACTIVATE && (wparam & 0xffff) as u32 == WA_INACTIVE {
+                    FOCUS.store(GetDlgCtrlID(GetFocus()), Ordering::Relaxed);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::console::Trouble;
+    use windows_sys::Win32::{
+        Graphics::Gdi::{DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DrawTextW},
+        UI::WindowsAndMessaging::{GetWindowRect, GetWindowTextW},
+    };
+
+    #[test]
+    fn the_controls_fit_and_the_buttons_never_move() {
+        for line in [15, 16, 19, 25, 32, 60] {
+            let (width, height) = size(line);
+            for bar in [false, true] {
+                let mut places = places(line, bar).to_vec();
+                if !bar {
+                    places.retain(|(id, _)| ![BAR, AMOUNT].contains(id));
+                }
+                for (id, [x, y, w, h]) in &places {
+                    assert!(*x > 0 && *y > 0 && x + w < width && y + h < height, "{id}");
+                }
+                for pair in places.windows(2) {
+                    let ([x, y, w, h], next) = (pair[0].1, pair[1].1);
+                    assert!(y + h <= next[1] || x + w <= next[0], "{pair:?}");
+                }
+            }
+            assert_eq!(places(line, true)[4..], places(line, false)[4..]);
+        }
+    }
+
+    /// The text of a control, or `None` while it is hidden. The window itself stays hidden.
+    unsafe fn read(window: HWND, id: i32) -> Option<String> {
+        // SAFETY: the window belongs to this thread, and the buffer has that length.
+        unsafe {
+            let control = GetDlgItem(window, id);
+            assert!(!control.is_null(), "{id}");
+            let mut text = [0; 512];
+            let length = GetWindowTextW(control, text.as_mut_ptr(), 512);
+            let visible = GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            visible.then(|| String::from_utf16_lossy(&text[..length as usize]))
+        }
+    }
+
+    /// Whether the text fits its control at the font that it really has.
+    unsafe fn fits(window: HWND, id: i32, text: &str) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+        // SAFETY: as above, and the device context gets its own font back.
+        unsafe {
+            let control = GetDlgItem(window, id);
+            let mut place: RECT = mem::zeroed();
+            GetWindowRect(control, &mut place);
+            let (width, height) = (place.right - place.left, place.bottom - place.top);
+            let context = GetDC(control);
+            let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+            let before = SelectObject(context, font);
+            let mut needed = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: 0,
+            };
+            let flags = DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX;
+            DrawTextW(context, wide(text).as_ptr(), -1, &mut needed, flags);
+            SelectObject(context, before);
+            ReleaseDC(control, context);
+            needed.right <= width && needed.bottom <= height
+        }
+    }
+
+    /// One test, because all windows of a process share what they show.
+    #[test]
+    fn a_real_window_shows_each_page() {
+        let window = create();
+        assert!(!window.is_null());
+        let (done, total) = (999_000_000_000, 1_000_000_000_000);
+        let mut pages: Vec<_> = [
+            Setup::Checking,
+            Setup::Downloading { done, total },
+            Setup::Testing,
+            Setup::Paused,
+            Setup::Ready,
+            // A bar that moves by itself also goes back to one with a size.
+            Setup::Checking,
+            Setup::Downloading { done: 0, total },
+        ]
+        .map(|setup| Page::new(None, setup))
+        .into();
+        for trouble in [
+            Trouble::Damaged,
+            Trouble::Occupied,
+            Trouble::Card,
+            Trouble::Memory,
+            Trouble::Reply,
+            Trouble::Prepare,
+        ] {
+            pages.push(Page::new(Some(trouble), Setup::Checking));
+        }
+        for page in pages {
+            // SAFETY: the window belongs to this thread and is destroyed below.
+            unsafe {
+                update(window, page.clone());
+                assert_eq!(read(window, HEADING).as_deref(), Some(page.heading));
+                assert_eq!(read(window, DETAIL).as_ref(), Some(&page.detail));
+                assert_eq!(read(window, AMOUNT).as_ref(), Some(&page.amount));
+                let action = page.action.map(|(_, label)| label.to_owned());
+                assert_eq!(read(window, ACTION), action);
+                let background = read(window, BACKGROUND);
+                assert_eq!(background.as_deref(), Some("Run in background"));
+                assert_eq!(read(window, BAR).is_some(), page.bar != Bar::Hidden);
+                assert!(fits(window, HEADING, page.heading), "{page:?}");
+                assert!(fits(window, DETAIL, &page.detail), "{page:?}");
+                assert!(fits(window, AMOUNT, &page.amount), "{page:?}");
+                use windows_sys::Win32::UI::Controls::PBM_GETPOS;
+                if let Bar::Percent(percent) = page.bar {
+                    let at = SendMessageW(GetDlgItem(window, BAR), PBM_GETPOS, 0, 0);
+                    assert_eq!(at, isize::from(percent));
+                }
+            }
+        }
+        // SAFETY: as above.
+        unsafe {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            for (message, wparam) in [
+                (WM_CLOSE, 0),
+                (WM_COMMAND, BACKGROUND as usize),
+                (WM_TIMER, CLOSE),
+            ] {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                assert_ne!(IsWindowVisible(window), 0);
+                SendMessageW(window, message, wparam, 0);
+                // It is hidden, but still there.
+                assert_eq!(IsWindowVisible(window), 0);
+                assert!(!GetDlgItem(window, HEADING).is_null());
+            }
+            DestroyWindow(window);
+        }
+    }
+}
