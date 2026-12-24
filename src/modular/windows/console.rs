@@ -33,14 +33,15 @@ use anyhow::{Result, bail, ensure};
 pub(crate) use desktop_assistance::{Actions, ActionsOff, Status};
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
-pub(crate) use desktop_setup::{Controls, Setup};
+pub(crate) use desktop_setup::{Action as SetupAction, Bar, Controls, Page, Setup};
 #[cfg(windows)]
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
 pub(crate) use desktop_state::{SILENT, Switch};
 #[cfg(windows)]
-pub(crate) use desktop_trouble::{Trouble, VoiceOff};
+#[allow(unused_imports)] // The desktop app uses more of it.
+pub(crate) use desktop_trouble::{ATTENTION, Trouble, VoiceOff};
 use held::Voice;
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.

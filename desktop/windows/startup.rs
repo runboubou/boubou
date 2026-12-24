@@ -23,6 +23,8 @@ use windows_sys::Win32::{
 
 /// The value name in `Run` and in Startup apps' approvals.
 const NAME: &str = "BouBou";
+/// Windows starts BouBou with this alone, and so does Setup if nobody asked. No window opens then.
+pub(super) const BACKGROUND: &str = "--background";
 /// Set once the first launch has turned Start with Windows on.
 const OFFERED: &str = "StartWithWindowsOffered";
 
@@ -78,9 +80,10 @@ pub(super) enum Startup {
     Disabled,
 }
 
-/// The command that starts this executable.
+/// The command that Windows runs at sign-in.
 pub(super) fn command() -> io::Result<String> {
-    Ok(format!("\"{}\"", std::env::current_exe()?.display()))
+    let exe = std::env::current_exe()?;
+    Ok(format!("\"{}\" {BACKGROUND}", exe.display()))
 }
 
 /// Turns Start with Windows on at this user's first launch. Later, while it stays registered,
@@ -145,17 +148,15 @@ pub(super) fn delete(key: &str, name: &str) -> io::Result<()> {
     }
 }
 
-/// On uninstall, remove only this executable's registration. Leave the offer and
+/// On uninstall, remove only this executable's registration, also one from before BouBou told
+/// Windows to pass `BACKGROUND`. Leave the offer and
 /// Windows Startup apps' approval intact, including a decision to disable BouBou.
 pub(super) fn remove_if_current(keys: &Keys, command: &str) -> io::Result<()> {
     let _lock = keys.lock_run()?;
+    let old = command.trim_end_matches(BACKGROUND).trim_end();
+    let bytes = |command| wide(command).into_iter().flat_map(u16::to_ne_bytes);
     match read(&keys.run, NAME, RRF_RT_REG_SZ | RRF_NOEXPAND) {
-        Ok(Some(data))
-            if data
-                .iter()
-                .copied()
-                .eq(wide(command).into_iter().flat_map(u16::to_ne_bytes)) =>
-        {
+        Ok(Some(data)) if [command, old].iter().any(|own| bytes(own).eq(data.clone())) => {
             delete_run(keys)
         }
         Ok(_) => Ok(()),
@@ -413,6 +414,22 @@ pub(super) mod tests {
         assert_eq!(state(keys).unwrap(), Startup::Off);
         turn_on(keys, installed).unwrap();
         assert_eq!(state(keys).unwrap(), Startup::Disabled);
+    }
+
+    #[test]
+    fn an_entry_from_before_the_background_option_is_updated_or_removed() {
+        let scratch = Scratch::new("old");
+        let keys = &scratch.keys;
+        let new = command().unwrap();
+        let old = new.strip_suffix(" --background").unwrap();
+        launch(keys, old).unwrap();
+        launch(keys, &new).unwrap();
+        assert_eq!(scratch.command().as_ref(), Some(&new));
+        for own in [old, &new] {
+            turn_on(keys, own).unwrap();
+            remove_if_current(keys, &new).unwrap();
+            assert_eq!(state(keys).unwrap(), Startup::Off);
+        }
     }
 
     #[test]

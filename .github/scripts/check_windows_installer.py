@@ -261,12 +261,12 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         sibling, window = smoke.launch(sibling_exe, env)
         disabled = (b"\x03" + b"\x00" * 11, reg.REG_BINARY)
         smoke.restore(APPROVED, name, disabled)
-        sibling_command = (f'"{sibling_exe}"', reg.REG_SZ)
+        sibling_command = (f'"{sibling_exe}" --background', reg.REG_SZ)
         require(smoke.value(run, name) == sibling_command, "Sibling did not register its own command")
         uninstall_hook()
         require(smoke.value(run, name) == sibling_command, "Uninstall hook changed the sibling command")
         # A live sibling is not using the installed command, even if Run still points there.
-        installed_command = (f'"{exe}"', reg.REG_SZ)
+        installed_command = (f'"{exe}" --background', reg.REG_SZ)
         smoke.restore(run, name, installed_command)
         trace = scratch / "startup-lock.stderr"
         waiting_hook = None

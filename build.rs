@@ -17,6 +17,16 @@ fn main() {
             PathBuf::from,
         );
         println!("cargo:rustc-env=BOUBOU_VELOPACK_SETUP={}", setup.display());
+        // Current common controls for the setup window.
+        let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets it"))
+            .join("desktop/windows/boubou.manifest");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        for option in [
+            "/MANIFEST:EMBED".into(),
+            format!("/MANIFESTINPUT:{}", manifest.display()),
+        ] {
+            println!("cargo:rustc-link-arg-bin=boubou-desktop={option}");
+        }
     }
     if system != "macos" {
         return;

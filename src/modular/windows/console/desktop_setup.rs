@@ -1,7 +1,7 @@
 //! Prepares the runner that the desktop app downloads: checks the PC, gets the missing files and
 //! tries one silent reply. The person can pause it, and a game that waits hears why.
 
-use super::desktop_trouble::Trouble;
+use super::desktop_trouble::{ATTENTION, Trouble};
 use crate::gaps::Stats;
 use crate::windows::playback::PlaybackError;
 use crate::windows::turn::{Conversation, Runner, Sink};
@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 /// connection can take longer, but a later launch continues any download.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
 
-/// How far the setup is, for the menu.
+/// How far the setup is, for the menu and the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setup {
-    /// Checks the PC or the files.
+    /// Checks the PC.
     Checking,
+    CheckingFiles,
     Downloading {
         done: u64,
         total: u64,
@@ -37,7 +38,7 @@ impl Setup {
     /// Beside BouBou's name.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Checking => "Checking",
+            Self::Checking | Self::CheckingFiles => "Checking",
             Self::Downloading { .. } => "Preparing",
             Self::Testing => "Testing",
             Self::Paused => "Paused",
@@ -58,9 +59,103 @@ impl Setup {
         }
     }
 
-    /// Whether the menu offers **Pause**.
-    pub(crate) fn can_pause(self) -> bool {
-        !matches!(self, Self::Paused | Self::Ready)
+    /// What the person can do about it, in the menu and in the window.
+    pub(crate) fn action(self) -> Option<(Action, &'static str)> {
+        match self {
+            Self::Paused => Some((Action::Resume, "Resume")),
+            Self::Ready => None,
+            _ => Some((Action::Pause, "Pause")),
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking your computer",
+            Self::CheckingFiles => "Checking files",
+            Self::Downloading { .. } => "Getting ready",
+            Self::Testing => "Trying a local reply",
+            Self::Paused => "Paused",
+            Self::Ready => "BouBou is ready.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Pause,
+    Resume,
+    TryAgain,
+}
+
+#[allow(dead_code)] // Called only by the desktop app.
+impl Action {
+    /// Whether this choice leaves the setup paused, also if it is already. One that ended before
+    /// the choice must not start paused the next time.
+    pub(crate) fn pauses(self, setup: Option<Setup>) -> bool {
+        self == Self::Pause && setup.is_some_and(|setup| setup != Setup::Ready)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Bar {
+    #[default]
+    Hidden,
+    /// Nobody can tell how long it takes.
+    Busy,
+    Percent(u8),
+}
+
+/// What the setup window shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Page {
+    pub(crate) heading: &'static str,
+    pub(crate) detail: String,
+    pub(crate) bar: Bar,
+    pub(crate) amount: String,
+    pub(crate) action: Option<(Action, &'static str)>,
+    /// The window soon closes by itself.
+    pub(crate) closes: bool,
+}
+
+#[allow(dead_code)] // Called only by the desktop app.
+impl Page {
+    /// As in the menu, a trouble hides how far the setup is.
+    pub(crate) fn new(trouble: Option<Trouble>, setup: Setup) -> Self {
+        if let Some(trouble) = trouble {
+            return Self {
+                heading: ATTENTION,
+                detail: format!("{}\n{}", trouble.cause(), trouble.advice()),
+                action: trouble.retry().map(|retry| (Action::TryAgain, retry)),
+                ..Self::default()
+            };
+        }
+        let mut page = Self {
+            heading: setup.heading(),
+            detail: "You can keep using your computer.".into(),
+            bar: Bar::Busy,
+            action: setup.action(),
+            ..Self::default()
+        };
+        match setup {
+            Setup::Checking | Setup::CheckingFiles | Setup::Testing => {}
+            Setup::Downloading { done, total } => {
+                let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
+                page.bar = Bar::Percent(percent);
+                let line = setup.line().unwrap_or_default();
+                page.amount = format!("{line} ({percent}%)");
+            }
+            Setup::Paused => {
+                page.bar = Bar::Hidden;
+                page.detail = setup.line().unwrap_or_default();
+            }
+            Setup::Ready => {
+                page.bar = Bar::Hidden;
+                page.detail =
+                    "You can reopen BouBou from the notification area or the Start menu.".into();
+                page.closes = true;
+            }
+        }
+        page
     }
 }
 
@@ -70,8 +165,38 @@ pub(crate) struct Controls {
     /// The person's choice, which may change any time.
     pub(crate) paused: &'static AtomicBool,
     pub(crate) menu: &'static Mutex<Option<Setup>>,
+    /// Whether the runner was complete and had replied when this was last known.
+    pub(crate) complete: &'static AtomicBool,
     /// Why the setup failed. Clearing it tries again.
     pub(crate) trouble: &'static Mutex<Option<Trouble>>,
+}
+
+#[allow(dead_code)] // Called only by the desktop app.
+impl Controls {
+    /// Says how far the setup in `home` is before its first try, so nothing has to wait for that.
+    pub(crate) fn begin(&self, home: &Path, pin: &str) {
+        self.complete.store(tested(home, pin), Ordering::Release);
+        let paused = self.paused.load(Ordering::Acquire);
+        *lock(self.menu) = Some(if paused {
+            Setup::Paused
+        } else {
+            Setup::Checking
+        });
+    }
+
+    /// Whether there is a setup to show. Each launch checks a complete runner again, which is none.
+    pub(crate) fn unfinished(&self) -> bool {
+        match *lock(self.menu) {
+            None | Some(Setup::Ready) => false,
+            Some(Setup::Checking | Setup::CheckingFiles) => !self.complete.load(Ordering::Acquire),
+            Some(_) => true,
+        }
+    }
+}
+
+/// Whether the runner with this index digest has replied since its last download.
+fn tested(home: &Path, pin: &str) -> bool {
+    fs::read_to_string(home.join("tested")).is_ok_and(|tested| tested == pin)
 }
 
 /// The step that failed, unless the error itself names a better cause.
@@ -119,24 +244,25 @@ impl Work {
     ) -> Result<PathBuf> {
         let check = || self.check();
         select(&check)?;
+        self.show(Setup::CheckingFiles);
         // Holds the index digest of the runner that has replied.
-        let tested = home.join("tested");
+        let proof = home.join("tested");
         let folder = download(&check, &|done, total| {
-            let _ = fs::remove_file(&tested);
+            let _ = fs::remove_file(&proof);
             // It ends with another check of the files.
             self.show(if done < total {
                 Setup::Downloading { done, total }
             } else {
-                Setup::Checking
+                Setup::CheckingFiles
             });
         })
         .context(Failed::Download)?;
         check()?;
-        if !fs::read_to_string(&tested).is_ok_and(|tested| tested == pin) {
+        if !tested(home, pin) {
             self.show(Setup::Testing);
             reply(&folder).context(Failed::Reply)?;
             // Without this file, the next launch only tries again.
-            let _ = fs::write(&tested, pin);
+            let _ = fs::write(&proof, pin);
         }
         Ok(folder)
     }
@@ -189,6 +315,7 @@ pub(super) fn run<T: Send + 'static>(
                 // It may have failed only because of that.
                 _ if work.0.check().is_err() => {}
                 Ok(done) => {
+                    controls.complete.store(true, Ordering::Release);
                     *lock(controls.menu) = Some(Setup::Ready);
                     answer(None)?;
                     return Ok(Some(done));
@@ -217,6 +344,9 @@ pub(super) fn run<T: Send + 'static>(
             Some(job) if job.work.0.check().is_ok() => *lock(&job.work.0.step),
             _ => Setup::Checking,
         };
+        if matches!(step, Setup::Downloading { .. } | Setup::Testing) {
+            controls.complete.store(false, Ordering::Release);
+        }
         *lock(controls.menu) = Some(step);
         answer(if failed {
             Some("Open BouBou to see why it could not get ready.")
