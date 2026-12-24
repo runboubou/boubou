@@ -1254,6 +1254,7 @@ def check_provider(voice):
     for case in LINK_CASES:
         asyncio.run(check_mlx_link(case, voice, MLX, lookup))
     asyncio.run(check_public_budget(voice, MLX, lookup))
+    asyncio.run(check_mlx_picture(voice, MLX, lookup))
     asyncio.run(check_mlx_call_usage(voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
@@ -2551,6 +2552,36 @@ async def check_public_budget(*args):
         list(link.speaker.process(end))
         link.service.finish_response(link.session, response_key=end.response_key)
         assert len(link.generated[-1]) + link.limit == before
+
+
+async def check_mlx_picture(*args):
+    """A picture is refused, and later replies work. The messages are those of the Reachy Mini app, shortened as in
+    test_cuda.py. Its own 1280x720 picture is over 64 KiB, so `boubou serve` closes the session with code 1009."""
+    link = PublicSession(*args)
+    await link.add("What do you see?")
+    link.config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+        type="function_call", call_id="call_1", name="camera", arguments='{"question": "What do you see?"}'))
+    await link.result("call_1", '{"image_attached": true}')
+    text = {"type": "input_text", "text": "What is this?"}
+    picture = {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}
+    before = link.history()
+
+    async def refuse(kind, param, **fields):
+        await link.send(kind, "error", **fields)
+        (event,), = link.wire.send_events.await_args.args
+        assert (event.error.code, event.error.param) == ("unsupported_parameter", param), event
+        assert event.error.message == "BouBou cannot see pictures. Send text instead."
+        assert link.history() == before and link.prompts.empty()
+
+    for content in ([picture], [text, picture]):
+        item, at = {"type": "message", "role": "user", "content": content}, len(content) - 1
+        await refuse("conversation.item.create", f"item.content[{at}].type", item=item)
+        await refuse("response.create", f"response.input[0].content[{at}].type",
+                     response={"conversation": "none", "input": [item]})
+    assert "image_attached" in await link.reply()
+    for response in ({}, {"conversation": "none"}, {}):
+        await link.add("Thank you.")
+        assert "Thank you." in await link.reply(**response)
 
 
 async def check_mlx_call_usage(*args):
