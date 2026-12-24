@@ -386,9 +386,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
 
             def _iter_stream_events(self, api_response, turn=None):
                 # Keep the handler's local call IDs, history order and usage.
-                # Only calls and their trailing usage wait for confirmation.
+                # Only calls wait for confirmation. Refused ones used their tokens too.
                 pending = []
-                usage = None
                 try:
                     request = json.loads(api_response.response.request.content, parse_float=_decimal)
                     limit = request.get("max_output_tokens")
@@ -400,17 +399,12 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                         if isinstance(event, llm.ToolCall):
                             pending.append(event)
                             continue
-                        if isinstance(event, llm.Usage):
-                            usage = event
-                            continue
                         if isinstance(event, llm.ProviderResponseEnd):
                             if event.status == "completed":
                                 # Check the whole batch against this POST before releasing the first call.
                                 for call in pending:
                                     _check_tool(request, call.item)
                                 yield from pending
-                            if usage is not None:
-                                yield usage
                             # The pinned handler copies provider errors into the voice response.
                             event.error = None
                         yield event

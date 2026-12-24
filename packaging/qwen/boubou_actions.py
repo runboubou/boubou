@@ -922,6 +922,8 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
                 terminal = event.response
         if terminal is None or not terminal.usage:
             raise ValueError("Incomplete tool decision")
+        # Report the counts first. A refused decision used these tokens too.
+        yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
         details = terminal.incomplete_details
         if terminal.status == "incomplete" and (details is None or details.reason != "max_output_tokens"):
             raise ValueError("Incomplete tool decision")
@@ -947,7 +949,6 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             yield AssistantMessage(id=reply.id, content=model._assistant_content(reply.content), response_item=reply)
         else:
             yield ToolCall(item=result, response_item=result)
-        yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
         yield ProviderResponseEnd(status="incomplete", reason="max_output_tokens") if cut else ProviderResponseEnd()
 
     def native_events(stream):
@@ -1308,13 +1309,15 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
                 pieces.append(token.text)
                 finished = token.finish_reason == "stop"
         finally:
+            # The output tokens are counted from this text. The prompt already has the prefix.
+            ctx.raw_generated_text = "".join(pieces)
             model._finish_mlx_generation(iterator)
-    ctx.raw_generated_text = MLX_PREFIX + "".join(pieces)
+    text = MLX_PREFIX + ctx.raw_generated_text
     if len(pieces) >= cap:
-        result = cut_answer(ctx.raw_generated_text, choice, config, response, link)
+        result = cut_answer(text, choice, config, response, link)
         ctx._boubou_cut_off = True
     elif finished:
-        result = parse(close_brackets(ctx.raw_generated_text), tools, choice)
+        result = parse(close_brackets(text), tools, choice)
     else:
         raise ValueError("Incomplete tool decision")
     if cancelled() or model._check_stop(gen, ctx):

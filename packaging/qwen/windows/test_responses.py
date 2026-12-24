@@ -1162,6 +1162,16 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual(end.history.item_order, (a.tools[0].id, b.tools[0].id))
             self.assertEqual(len(self.http.requests), 3)
 
+    def test_refused_calls_keep_their_usage(self):
+        other = dict(CALL, id="fc_b", call_id="call_b", name="other")
+        with self.handler() as model:
+            for calls in ((other,), (CALL, other)):
+                with self.subTest(calls=len(calls)):
+                    self.http.mode = completed_calls(*calls)
+                    chunk, usage, end = model.process(turn(tools=[TOOL]))
+                    self.assertEqual((chunk.tools, usage.input_tokens, usage.output_tokens), ([], 20, 8))
+                    self.assertTrue(end.error)
+
     def test_untrustworthy_usage_discards_calls(self):
         with self.handler() as model:
             missing = event("response.completed", response={"status": "completed", "output": [CALL]})
@@ -1419,7 +1429,7 @@ class ResponsesTest(unittest.TestCase):
                 + terminal(id="resp_a", output=[CALL, other], usage={"input_tokens": 20, "output_tokens": 8})
             )
             with model._request("fixture input", {"tools": [TOOL]}) as stream:
-                first, second, usage, end = model._iter_events(stream)
+                usage, first, second, end = model._iter_events(stream)
             self.assertIsInstance(first, ToolCall)
             self.assertEqual([first.response_item.call_id, second.response_item.call_id], ["call_b", "call_a"])
             self.assertEqual(end.history_item_order, [second.item.id, first.item.id])
