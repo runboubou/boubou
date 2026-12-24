@@ -1164,6 +1164,19 @@ class Fixture(unittest.TestCase):
         pid, work, host = json.loads((self.dir / name).read_text().splitlines()[0])
         return pid, Path(work) / host
 
+    def runner_stops(self):
+        """Return a check that this process, as the runner, got one SIGTERM of its own."""
+        stops = []
+        previous = signal.signal(signal.SIGTERM, lambda *_: stops.append(True))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+        def check():
+            deadline = time.monotonic() + 5
+            while not stops and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(stops, [True])
+        return check
+
 
 class Launch(Fixture):
     def test_failed_directory_open_leaves_no_directory(self):
@@ -1185,6 +1198,7 @@ class Launch(Fixture):
         node.parent.rmdir()
 
     def test_independent_launches_and_replaced_socket(self):
+        stopped = self.runner_stops()
         with cuda.model_socket(self.dir / "old") as (old, _), cuda.model_socket(self.dir / "new") as (new, _):
             pid, node = self.child("old")
             other, second = self.child("new")
@@ -1206,6 +1220,9 @@ class Launch(Fixture):
                     self.assertEqual(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED), other)
                 with socket.socket(socket.AF_UNIX) as conn, self.assertRaises(ConnectionRefusedError):
                     conn.connect(old)
+            stopped()
+        # Closing the other launch was no loss.
+        stopped()
         self.assertTrue(node.is_socket())
         for child in (pid, other):
             with self.assertRaises(ChildProcessError):
@@ -1241,6 +1258,7 @@ class Pipeline(Fixture):
         from threading import Event
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
 
+        stopped = self.runner_stops()
         with cuda.local_model(self.dir / "lost"):
             model = ResponsesApiModelHandler(Event(), Queue(), Queue(), setup_kwargs=dict(
                 base_url=cuda.MODEL_URL, model_name="qwen", compact_history=True))
@@ -1262,6 +1280,7 @@ class Pipeline(Fixture):
                 with self.assertRaises(cuda.ModelError):
                     copy.responses.create(model="qwen", input="Late request")
                 send.assert_called_once()
+            stopped()
             model.cleanup()
 
     def test_in_flight_connection_cannot_send_to_the_next_launch(self):

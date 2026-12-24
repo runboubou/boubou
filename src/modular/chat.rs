@@ -674,8 +674,8 @@ pub(crate) struct Session {
     push_to_talk: bool,
     /// The key is held. A reply created now answers an earlier turn, which key-down cancelled.
     held: bool,
-    /// A failed reply is an error, as for a phone page or recordings. In the terminal, only an
-    /// error that later replies would meet too ends the conversation.
+    /// A failed reply is an error, as for a phone page or recordings. The terminal goes on, unless
+    /// the conversation no longer fits. A runner that lost its language model exits by itself.
     ends_on_failure: bool,
 }
 

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -136,15 +137,22 @@ def bind_model(model, ready, stack):
         )
         stack.callback(stop_model, server)
 
-        # A per-read timeout alone cannot bound trickling health or warm-up replies.
-        def deadline():
-            if not ready.wait(START_TIMEOUT):
-                server.kill()
+        closing = threading.Event()
 
-        watch = threading.Thread(target=deadline, daemon=True)
-        watch.start()
-        stack.callback(watch.join)
+        def watch():
+            # A per-read timeout alone cannot bound trickling health or warm-up replies.
+            if not ready.wait(START_TIMEOUT):
+                return server.kill()
+            # Leave the exit status to poll(), which may also have taken it already.
+            with suppress(ChildProcessError):
+                os.waitid(os.P_PID, server.pid, os.WEXITED | os.WNOWAIT)
+            if not closing.is_set():
+                # Every later reply would fail. Stop the runner, so that Boubou ends or replaces it.
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=watch, daemon=True).start()
         stack.callback(ready.set)
+        stack.callback(closing.set)
 
         # Pin the socket inode. Drop the name and directory before probing,
         # even if the runner will be killed while the model is still loading.
@@ -500,7 +508,6 @@ def local_models(model, root):
 
 def serve_transcription(cache, relative):
     """Serve the verified Parakeet asset on the inherited private listener."""
-    import signal
     import stat
     import tempfile
     from unittest.mock import patch
