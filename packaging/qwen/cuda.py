@@ -5,6 +5,7 @@ import fcntl
 import importlib.util
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -447,9 +448,10 @@ run = partial(voice.run, prepare=arguments)
 PARAKEET_LOADING = "boubou-parakeet-"
 
 
-def remove_crashed_loads(root):
-    """Delete the folders of Parakeet loads that were killed. A folder that cannot be deleted stays."""
-    for folder in root.glob(PARAKEET_LOADING + "*"):
+def remove_crashed(root, prefix, patience=math.inf):
+    """Delete the folders in `root` whose owner was killed. One that cannot be deleted stays. `patience` is
+    how long to keep a folder without a lock, which can still be in use."""
+    for folder in root.glob(prefix + "*"):
         with suppress(OSError), ExitStack() as opened:
             # This refuses files and links.
             directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -457,9 +459,8 @@ def remove_crashed_loads(root):
             try:
                 lock = os.open("lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
             except FileNotFoundError:
-                # An older version made it, or its owner has yet to lock it. The launcher
-                # stops a load after an hour at most, so after that nobody uses it.
-                if time.time() - os.fstat(directory).st_mtime < 3600:
+                # An older version made it, or its owner has yet to lock it.
+                if time.time() - os.fstat(directory).st_mtime < patience:
                     continue
             else:
                 opened.callback(os.close, lock)
@@ -469,16 +470,23 @@ def remove_crashed_loads(root):
 
 
 @contextmanager
-def parakeet_folder(root):
-    """Yield a folder in the cache for the unpacked weights, which can be larger than /tmp."""
-    remove_crashed_loads(root)
-    with TemporaryDirectory(prefix=PARAKEET_LOADING, dir=root) as work, \
-            open(Path(work, "lock.new"), "w") as lock:
-        # Lock before the rename, so that no other start finds "lock" free. A file system
-        # without locks leaves the folder to the age rule.
+def locked(folder):
+    """Show remove_crashed() that this process uses the folder."""
+    with open(Path(folder, "lock.new"), "w") as lock:
+        # Lock before the rename, so that no other start finds "lock" free. On a file system
+        # without locks, the folder gets no "lock".
         with suppress(OSError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.rename(lock.name, Path(work, "lock"))
+            os.rename(lock.name, Path(folder, "lock"))
+        yield
+
+
+@contextmanager
+def parakeet_folder(root):
+    """Yield a folder in the cache for the unpacked weights, which can be larger than /tmp."""
+    # The launcher stops a load after an hour at most, so after that nobody uses a folder without a lock.
+    remove_crashed(root, PARAKEET_LOADING, patience=3600)
+    with TemporaryDirectory(prefix=PARAKEET_LOADING, dir=root) as work, locked(work):
         yield work
 
 
@@ -520,7 +528,9 @@ def parakeet_in_cache(root):
 
 @contextmanager
 def local_models(model, root, work):
-    with parakeet_in_cache(root), local_model(model, work):
+    # A service can run for months, so a folder without a lock always stays.
+    remove_crashed(work.parent, voice.WORK)
+    with locked(work), parakeet_in_cache(root), local_model(model, work):
         yield
 
 

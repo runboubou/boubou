@@ -4606,11 +4606,15 @@ def read_aloud(*, whisper_model=None):
     server.create_app = with_speech
 
 
+# The start of the name of a runner's temporary folder.
+WORK = "boubou-qwen-"
+
+
 def run(command, model, cache, manifest, *extra, prepare=None):
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
-    with listener, TemporaryDirectory(prefix="boubou-qwen-") as work:
+    with listener, TemporaryDirectory(prefix=WORK) as work:
         work = Path(work)
         hub = work / "torch/hub"
         hub.mkdir(parents=True)

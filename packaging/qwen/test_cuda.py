@@ -302,7 +302,7 @@ loader = SimpleNamespace(tempfile=tempfile)
 nano = SimpleNamespace(_loader=loader, load_nemo_state_dict=load,
                        from_pretrained=lambda model_name, device: nano.load_nemo_state_dict("nemo"))
 sys.modules["nano_parakeet"] = nano
-with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
+with tempfile.TemporaryDirectory(prefix=cuda.voice.WORK, dir=sys.argv[2]) as work:
     _, provider = cuda.arguments("kokoro:82m", *sys.argv[2:], Path(work))
     with provider:
         from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
@@ -389,6 +389,42 @@ class ParakeetFolders(unittest.TestCase):
         self.assertIn("RuntimeError: load failed", errors)
         self.assertEqual(self.folders(), set())
 
+    def test_a_start_removes_the_folder_of_a_killed_runner_and_keeps_others(self):
+        source = self.root / PrivateTranscription.path
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"fixture")
+        manifest = self.root / "models.json"
+        manifest.write_text(json.dumps([
+            {"path": f"hub/{repo}/snapshots/1/{name}", "profiles": ["kokoro:82m"]}
+            for repo, name in ((cuda.LLM, "model.gguf"), ("models--kokoro", "config.json"))]))
+        # An older version made it, so nothing tells whether its runner still works.
+        unknown = self.root / "boubou-qwen-unknown"
+        unknown.mkdir()
+        os.utime(unknown, (0, 0))
+
+        def folders():
+            return set(self.root.glob("boubou-qwen-*")) - {unknown}
+
+        killed, _ = self.start(FULL_LOADING, str(manifest))
+        left = folders()
+        self.assertEqual(len(left), 1)
+        killed.send_signal(signal.SIGKILL)
+        killed.wait(timeout=10)
+        self.assertEqual(folders(), left)
+
+        live, _ = self.start(FULL_LOADING, str(manifest))
+        kept = folders()
+        self.assertEqual(len(kept), 1)
+        self.assertFalse(kept & left)
+        second, _ = self.start(FULL_LOADING, str(manifest))
+        self.assertEqual(len(folders()), 2)
+        self.assertLess(kept, folders())
+        for child in (second, live):
+            child.communicate("\n", timeout=30)
+            self.assertEqual(child.returncode, 0)
+        self.assertEqual(folders(), set())
+        self.assertTrue(unknown.is_dir())
+
     def test_the_full_service_gives_back_loading_memory_once_after_the_load(self):
         from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
 
@@ -435,7 +471,7 @@ class ParakeetFolders(unittest.TestCase):
             (linked_lock / "lock").symlink_to(target / "lock")
             crashed = self.folder("crashed", lock=True)
             (crashed / "out").symlink_to(target)
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
             self.assertEqual(self.folders(), {link, file, linked_lock})
             self.assertTrue(other.is_dir())
             self.assertEqual({path.name for path in target.iterdir()}, {"keep", "lock"})
@@ -452,16 +488,16 @@ class ParakeetFolders(unittest.TestCase):
                 cuda.parakeet_folder(self.root) as work:
             flock.assert_called_once()
             self.assertFalse(Path(work, "lock").exists())
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
             self.assertEqual(self.folders(), {Path(work)})
 
     def test_another_start_never_finds_a_new_folder_free(self):
         rename = os.rename
 
         def interrupted(*names):
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
             rename(*names)
-            cuda.remove_crashed_loads(self.root)
+            cuda.remove_crashed(self.root, cuda.PARAKEET_LOADING, 3600)
 
         with patch("os.rename", interrupted), cuda.parakeet_folder(self.root) as work:
             self.assertEqual(self.folders(), {Path(work)})
