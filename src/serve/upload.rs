@@ -69,6 +69,7 @@ impl<'a> Post<'a> {
         api: &'a Api,
         path: &str,
         request: &httparse::Request<'_, '_>,
+        shares: bool,
     ) -> Option<Self> {
         let field = |name: &str| {
             let mut values = request
@@ -83,6 +84,10 @@ impl<'a> Post<'a> {
             format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n")
                 .into_bytes();
         api.authorize(&mut output);
+        // The runner reads the shared voice only with this. A client's own header is left out.
+        if shares && path == "/v1/audio/speech" {
+            output.extend_from_slice(b"Boubou-Shared-Voice: live\r\n");
+        }
         if let Some(value) = field("Content-Type")? {
             output.extend_from_slice(b"Content-Type: ");
             output.extend_from_slice(value);
@@ -401,6 +406,7 @@ mod tests {
             reservation: std::sync::Weak::new(),
             runner_key: "test".into(),
             voices: None,
+            share: None,
             profile: crate::serve::Profile {
                 id: "custom",
                 tools: false,
@@ -414,7 +420,7 @@ mod tests {
         let mut headers = [httparse::EMPTY_HEADER; 2];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
-        let mut post = Post::new(&API, request.path.unwrap(), &request).unwrap();
+        let mut post = Post::new(&API, request.path.unwrap(), &request, false).unwrap();
         post.output.clear();
         post
     }

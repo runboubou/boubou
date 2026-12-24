@@ -49,7 +49,10 @@ use tungstenite::{
 mod access;
 mod approval;
 mod names;
+mod share;
 mod upload;
+
+pub(crate) use share::Share;
 
 const PAGE: &str = include_str!("serve.html");
 /// The layers of the character the page animates, drawn for Boubou, packed into one picture.
@@ -431,6 +434,8 @@ pub struct Api {
     pub runner_key: String,
     /// The public list, default first. A private default disables every visitor's speech.
     pub voices: Option<String>,
+    /// A private voice that only clients with the key see and use.
+    pub share: Option<Arc<Share>>,
     pub profile: Profile,
     /// The runner says when the last owner's work is over.
     pub confirms_idle: bool,
@@ -1257,6 +1262,7 @@ impl Door {
             );
         let network = options.network(headless)?;
         let profile = service.id();
+        let share = service.api().and_then(|api| api.share.clone());
         let (door, links) = Self::bind(
             options.port,
             cache,
@@ -1294,6 +1300,9 @@ impl Door {
         let columns = crossterm::terminal::size().map_or(80, |(columns, _)| columns as usize);
         for line in links.guide(&ink, columns, &code) {
             eprintln!("{line}");
+        }
+        for line in share.iter().flat_map(|share| share.ready()) {
+            eprintln!("  {line}");
         }
         for line in door.approvals.startup(door.approvals_active) {
             eprintln!("  {line}");
@@ -2478,6 +2487,10 @@ fn answer(
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
         };
+        let shared = service
+            .api()
+            .and_then(|api| api.share.as_ref())
+            .filter(|_| access == Access::Key);
         // Liquid can never answer these, so the lasting refusal comes before the passing one.
         if matches!(*service, Service::Liquid(_))
             && !matches!(route, Route::Capabilities | Route::Models)
@@ -2580,7 +2593,12 @@ fn answer(
                         },
                     ..
                 },
-            ) => return json(list),
+            ) => {
+                return match shared {
+                    Some(voice) => json(&voice.listed(list)),
+                    None => json(list),
+                };
+            }
             (
                 Route::Voices | Route::Speech | Route::Realtime,
                 Service::Modular(Api { voices: None, .. }),
@@ -2595,30 +2613,31 @@ fn answer(
                     transcription: api, ..
                 },
             ) => {
-                let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
-                    if post.too_large() {
-                        return refuse(Refusal::BodyTooLarge, &mut stream);
-                    }
-                    if !api.runner_reserved() {
-                        return refuse(Refusal::RunnerUnavailable, &mut stream);
-                    }
-                    socket.set_read_timeout(Some(WAITING))?;
-                    let turn = match desk.turn(&mut stream, &mut request)? {
-                        Ok(turn) => turn,
-                        Err(reason) => return refuse(reason, &mut stream),
+                let end =
+                    if let Some(post) = upload::Post::new(api, path, &parsed, shared.is_some()) {
+                        if post.too_large() {
+                            return refuse(Refusal::BodyTooLarge, &mut stream);
+                        }
+                        if !api.runner_reserved() {
+                            return refuse(Refusal::RunnerUnavailable, &mut stream);
+                        }
+                        socket.set_read_timeout(Some(WAITING))?;
+                        let turn = match desk.turn(&mut stream, &mut request)? {
+                            Ok(turn) => turn,
+                            Err(reason) => return refuse(reason, &mut stream),
+                        };
+                        if !api.runner_reserved() {
+                            drop(turn);
+                            return refuse(Refusal::RunnerUnavailable, &mut stream);
+                        }
+                        let Some(_seat) = desk.seat(false) else {
+                            drop(turn);
+                            return refuse(Refusal::Busy, &mut stream);
+                        };
+                        post.relay(&mut stream, socket, &request[head..], cors, &desk.cancelled)?
+                    } else {
+                        upload::End::BadFraming
                     };
-                    if !api.runner_reserved() {
-                        drop(turn);
-                        return refuse(Refusal::RunnerUnavailable, &mut stream);
-                    }
-                    let Some(_seat) = desk.seat(false) else {
-                        drop(turn);
-                        return refuse(Refusal::Busy, &mut stream);
-                    };
-                    post.relay(&mut stream, socket, &request[head..], cors, &desk.cancelled)?
-                } else {
-                    upload::End::BadFraming
-                };
                 // The turn and seat are free even if the client is still writing.
                 return match end {
                     upload::End::Done => Ok(None),
@@ -2645,7 +2664,7 @@ fn answer(
         // Only ask about a robot that can use this run's Realtime voice.
         let mut early = Vec::new();
         let approval = match access {
-            Access::Granted => None,
+            Access::Key | Access::Keyless => None,
             Access::DeviceApproval(_) if !api.runner_reserved() => {
                 return refuse(Refusal::RunnerUnavailable, &mut stream);
             }
@@ -3237,6 +3256,7 @@ mod tests {
     mod apis;
     mod openapi;
     mod revocation;
+    mod share;
     mod shared;
     mod uploads;
 
@@ -3277,6 +3297,7 @@ mod tests {
             reservation: Arc::downgrade(&RUNNER),
             runner_key: RUNNER_KEY.into(),
             voices: Some(VOICES.into()),
+            share: None,
             profile: Profile {
                 id: "kokoro:82m",
                 tools: true,

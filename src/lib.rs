@@ -196,6 +196,11 @@ enum Action {
         /// config's language; Phonon has zoey, miles, old-mortlake and 34 more.
         #[arg(long)]
         voice: Option<String>,
+        /// Also let every app with the key read text aloud in this cloned voice, until Boubou
+        /// stops. Apps see a random ID instead of its name. Needs a Qwen3-TTS model on Apple
+        /// Silicon.
+        #[arg(long, value_name = "NAME")]
+        share_voice: Option<String>,
         /// The language to talk in, as a code such as fr, for a model whose voices speak
         /// several: Supertonic, in 24 European languages, and Qwen3-TTS, in zh, en, ja, ko, de,
         /// fr, ru, pt, es and it.
@@ -401,6 +406,11 @@ fn run() -> Result<()> {
         &cli,
         cfg!(all(target_os = "macos", target_arch = "aarch64")),
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
+    )?;
+    let shared = shared_voice(
+        &cli,
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        library::accepted,
     )?;
     // Opening the library can move old recordings out of the cache.
     if let Some(Action::Voices {
@@ -775,6 +785,7 @@ fn run() -> Result<()> {
             offline,
             door,
             voice,
+            share_voice: _,
             language,
             decision_model,
             pipeline,
@@ -816,6 +827,8 @@ fn run() -> Result<()> {
             };
             let command = if model.library_voice(voice.as_deref()) {
                 format!("Starting {} with a private voice", model.id())
+            } else if shared.is_some() {
+                format!("Starting {} with a shared private voice", model.id())
             } else {
                 format!(
                     "{program} serve {}{}{}{}",
@@ -828,6 +841,10 @@ fn run() -> Result<()> {
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let voices =
                 modular::Voices::serve(model, voice, language.as_deref(), &pipeline, &cache);
+            let voices = match &shared {
+                Some(shared) => voices.share(model.id(), shared)?,
+                None => voices,
+            };
             ensure!(
                 apis.is_none() || voices.public.is_some(),
                 "--apis with realtime requires a built-in voice."
@@ -935,6 +952,60 @@ fn validate_serve_apis(cli: &Cli, apple_silicon: bool, linux_x86_64: bool) -> Re
         "--apis {apis} cannot use --voice, --language, --decision-model, or pipeline options."
     );
     Ok(())
+}
+
+/// Checks everything that `--share-voice` needs before any download, and reads the voice it names.
+fn shared_voice(
+    cli: &Cli,
+    apple_silicon: bool,
+    accepted: impl FnOnce() -> bool,
+) -> Result<Option<library::Pinned>> {
+    let Some(Action::Serve {
+        model,
+        apis,
+        door,
+        voice,
+        share_voice,
+        pipeline,
+        ..
+    }) = &cli.command
+    else {
+        return Ok(None);
+    };
+    const PIPELINE: &str = "--share-voice cannot be combined with pipeline options.";
+    let Some(name) = share_voice else {
+        // After a pipeline option it would reach the runner, which prints what it does not know.
+        ensure!(
+            !pipeline
+                .iter()
+                .any(|arg| arg == "--share-voice" || arg.starts_with("--share-voice=")),
+            PIPELINE
+        );
+        return Ok(None);
+    };
+    ensure!(
+        apple_silicon && modular::base(model.id()).is_some(),
+        "--share-voice needs a Qwen3-TTS model on a Mac with Apple silicon."
+    );
+    ensure!(
+        !door.headless(),
+        "A service cannot share a private voice, because it would share it again after every restart. Run boubou serve in a terminal with --share-voice."
+    );
+    ensure!(
+        apis.is_none_or(|apis| apis.speech),
+        "--share-voice needs speech in --apis."
+    );
+    ensure!(
+        !model.library_voice(voice.as_deref()),
+        "--share-voice needs a built-in default voice. Remove --voice or name a built-in one."
+    );
+    ensure!(pipeline.is_empty(), PIPELINE);
+    let shared = library::read(cli.voices_dir.clone(), name)?;
+    ensure!(
+        shared.reader != modular::Reader::OmniVoice || accepted(),
+        "Accept OmniVoice's terms first with boubou voices --accept-noncommercial."
+    );
+    Ok(Some(shared))
 }
 
 /// Loads a Liquid model and lends its conversation to `converse`.
@@ -2265,6 +2336,106 @@ mod tests {
         ] {
             assert!(parse(kokoro, &["--apis", list]).is_err(), "{list}");
         }
+    }
+
+    #[test]
+    fn sharing_a_voice_is_refused_before_anything_is_downloaded() {
+        let root = std::env::temp_dir().join(format!("boubou-share-voice-{}", std::process::id()));
+        let folder = root.join("voices");
+        library::keep(&folder, "granny", "en");
+        library::keep(&folder, "auntie", "yue");
+        let qwen = "qwen3-tts:0.6b-customvoice";
+        let check = |id: &'static str, mac: bool, accepted: bool, args: &[&str]| {
+            // A test build offers only the Liquid models on the command line.
+            let folder = folder.to_str().unwrap();
+            let line = [
+                "boubou",
+                "--voices-dir",
+                folder,
+                "serve",
+                profiles::DEFAULT.id,
+            ];
+            let mut cli = Cli::try_parse_from(line.iter().chain(args)).unwrap();
+            if let Some(Action::Serve { model, .. }) = &mut cli.command {
+                *model = profiles::Model::Modular(id);
+            }
+            super::shared_voice(&cli, mac, || accepted)
+                .map(|voice| voice.map(|voice| voice.language.1))
+                .map_err(|error| format!("{error:#}"))
+        };
+        assert_eq!(check(qwen, true, false, &[]), Ok(None));
+        for args in [
+            &["--share-voice", "granny"][..],
+            &["--share-voice", "granny", "--voice", "ryan"],
+            &[
+                "--share-voice",
+                "granny",
+                "--apis",
+                "realtime,speech",
+                "--local",
+            ],
+        ] {
+            assert_eq!(
+                check(qwen, true, false, args),
+                Ok(Some("English")),
+                "{args:?}"
+            );
+        }
+        let auntie = &["--share-voice", "auntie"];
+        assert_eq!(check(qwen, true, true, auntie), Ok(Some("Cantonese")));
+
+        // Each line breaks its own rule and every later one, so this also checks the order.
+        let model = "--share-voice needs a Qwen3-TTS model on a Mac with Apple silicon.";
+        let headless = "A service cannot share a private voice, because it would share it again after every restart. Run boubou serve in a terminal with --share-voice.";
+        let speech = "--share-voice needs speech in --apis.";
+        let default =
+            "--share-voice needs a built-in default voice. Remove --voice or name a built-in one.";
+        let pipeline = "--share-voice cannot be combined with pipeline options.";
+        let missing = "Cannot find the voice recording. Check the name and folder: No such file or directory (os error 2)";
+        let terms = "Accept OmniVoice's terms first with boubou voices --accept-noncommercial.";
+        let all = [
+            "--share-voice=nobody",
+            "--headless",
+            "--apis=realtime",
+            "--voice=granny",
+            "--stt=whisper",
+        ];
+        let from = |first: usize| {
+            let mut args = all.to_vec();
+            args.drain(1..first);
+            args
+        };
+        for (id, mac, args, reason) in [
+            (qwen, false, from(1), model),
+            ("kokoro:82m", true, from(1), model),
+            (qwen, true, from(1), headless),
+            (qwen, true, from(2), speech),
+            (qwen, true, from(3), default),
+            (qwen, true, from(4), pipeline),
+            (qwen, true, from(5), missing),
+            (qwen, true, auntie.to_vec(), terms),
+            // The runner would show what follows its own options.
+            (
+                qwen,
+                true,
+                vec!["--stt", "a", "--share-voice", "granny"],
+                pipeline,
+            ),
+            (
+                qwen,
+                true,
+                vec!["--stt=a", "--share-voice=granny"],
+                pipeline,
+            ),
+        ] {
+            let error = check(id, mac, false, &args).unwrap_err();
+            assert_eq!(error, reason, "{args:?}");
+        }
+        for name in ["Granny", "ryan", "../granny"] {
+            let error = check(qwen, true, false, &["--share-voice", name]).unwrap_err();
+            assert!(!error.contains(name), "{error}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

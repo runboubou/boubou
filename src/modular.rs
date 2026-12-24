@@ -23,6 +23,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -1222,7 +1223,7 @@ pub fn unaccepted(cache: &Path) -> Vec<String> {
 }
 
 /// The Base weights of a Qwen3-TTS entry's size, which clone. CustomVoice weights cannot.
-fn base(id: &str) -> Option<&'static str> {
+pub(crate) fn base(id: &str) -> Option<&'static str> {
     match id.get(..14)? {
         "qwen3-tts:0.6b" => Some("qwen3-tts:0.6b-base"),
         "qwen3-tts:1.7b" => Some("qwen3-tts:1.7b-base"),
@@ -1238,6 +1239,8 @@ pub struct Voices {
     readers: Vec<(&'static str, &'static str)>,
     /// Only a server with a built-in default offers voices to visitors.
     pub(crate) public: Option<String>,
+    /// The private voice that a server offers to clients with the key.
+    share: Option<Arc<crate::serve::Share>>,
 }
 
 impl Voices {
@@ -1265,6 +1268,7 @@ impl Voices {
             selected,
             readers,
             public: None,
+            share: None,
         }
     }
 
@@ -1307,7 +1311,20 @@ impl Voices {
             public: public_voices(model, selected.as_ref(), language, pipeline, cache),
             selected,
             readers: Vec::new(),
+            share: None,
         }
+    }
+
+    /// Adds the private `voice` to what a server with the model `id` offers, and what reads it.
+    pub fn share(mut self, id: &str, voice: &library::Pinned) -> Result<Self> {
+        let base = base(id).context("This model cannot read a cloned voice.")?;
+        self.readers.push(match voice.reader {
+            Reader::Qwen => ("BOUBOU_CLONER", base),
+            Reader::VoxCpm => ("BOUBOU_VOXCPM", VOXCPM),
+            Reader::OmniVoice => ("BOUBOU_OMNIVOICE", OMNIVOICE),
+        });
+        self.share = Some(Arc::new(crate::serve::Share::new(voice)?));
+        Ok(self)
     }
 
     /// The voices that an app on the private link can choose. Qwen3-TTS, Kokoro, KittenTTS and
@@ -2137,7 +2154,8 @@ pub(crate) fn run_with(
                     decision_model: decision.is_some(),
                     beside: options.beside(),
                 };
-                let api = server.replaceable_api(voices.public.clone(), profile)?;
+                let mut api = server.replaceable_api(voices.public.clone(), profile)?;
+                api.share = voices.share.clone();
                 anyhow::Ok(crate::serve::Service::Modular(api))
             };
             let launch = || {
@@ -2188,6 +2206,7 @@ impl Voices {
             "BOUBOU_CLONER",
             "BOUBOU_VOXCPM",
             "BOUBOU_OMNIVOICE",
+            "BOUBOU_SHARED_VOICE",
             "BOUBOU_REPLY_LANGUAGE",
         ] {
             command.env_remove(key);
@@ -2196,9 +2215,12 @@ impl Voices {
         if let Some(list) = &self.public {
             command.env("BOUBOU_PUBLIC_VOICES", list);
         }
-        if !self.readers.is_empty() {
+        command.envs(self.readers.iter().copied());
+        if let Some(share) = &self.share {
+            // Only this voice. The runner learns of no folder.
+            command.env("BOUBOU_SHARED_VOICE", &share.runner);
+        } else if !self.readers.is_empty() {
             command.env("BOUBOU_VOICES", library::folder(cache));
-            command.envs(self.readers.iter().copied());
         }
         if let Some(voice) = &self.selected {
             if id.starts_with("qwen3-tts:") && !library::built_in(&voice.0) {
@@ -4444,6 +4466,105 @@ assert local["cloned"](local["OWN"]) == expected
     }
 
     #[test]
+    fn a_shared_voice_reaches_the_runner_without_the_library() {
+        let cache = env::temp_dir().join(format!("boubou-share-{}", std::process::id()));
+        let folder = cache.join("voices");
+        for (id, code, title, reader, profile) in [
+            (
+                "qwen3-tts:0.6b-customvoice",
+                "de",
+                "german",
+                "BOUBOU_CLONER",
+                "qwen3-tts:0.6b-base",
+            ),
+            (
+                "qwen3-tts:1.7b-customvoice-whisper",
+                "zh",
+                "chinese",
+                "BOUBOU_CLONER",
+                "qwen3-tts:1.7b-base",
+            ),
+            (
+                "qwen3-tts:0.6b-customvoice",
+                "th",
+                "thai",
+                "BOUBOU_VOXCPM",
+                VOXCPM,
+            ),
+            (
+                "qwen3-tts:0.6b-customvoice",
+                "yue",
+                "cantonese",
+                "BOUBOU_OMNIVOICE",
+                OMNIVOICE,
+            ),
+        ] {
+            library::keep(&folder, "granny", code);
+            let voice = library::read(Some(folder.clone()), "granny").unwrap();
+            let model = profiles::Model::Modular(id);
+            let plain = || Voices::serve(model, None, None, &[], &cache);
+            let voices = plain().share(id, &voice).unwrap();
+            // Its weights are the only ones that a start with it needs besides the usual ones.
+            assert_eq!(owners(id, &voices), [id, profile]);
+            assert_eq!(voices.public, plain().public);
+
+            // The runner itself accepts the files as Boubou describes them.
+            let mut runner = Command::new("python3");
+            runner.args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import json, os, runpy, sys, tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as work:
+    shared = runpy.run_path(sys.argv[1])["Shared"](json.loads(os.environ["BOUBOU_SHARED_VOICE"]), work)
+    recording, *words = shared.open()
+    assert Path(recording).read_bytes() == Path(sys.argv[2], "granny.wav").read_bytes()
+    print(*words, shared.language)
+"#,
+                "packaging/qwen/voice.py",
+            ]);
+            runner.arg(&folder);
+            // A value from outside never replaces the voice that this start names.
+            for key in ["BOUBOU_SHARED_VOICE", "BOUBOU_VOICES", "BOUBOU_VOICE"] {
+                runner.env(key, "granny");
+            }
+            voices.configure(&mut runner, id, &cache, false, &[]);
+            let output = runner.output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("Hello. {code} {title}\n"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut set: Vec<_> = runner
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|_| key.to_str().unwrap()))
+                .filter(|key| *key != "BOUBOU_LANGUAGE_CODES")
+                .collect();
+            set.sort();
+            let mut expected = ["BOUBOU_PUBLIC_VOICES", "BOUBOU_SHARED_VOICE", reader];
+            expected.sort();
+            assert_eq!(set, expected);
+            for argument in runner.get_args().skip(6) {
+                assert!(!argument.to_str().unwrap().contains("granny"));
+            }
+
+            let mut runner = Command::new("python3");
+            runner.env("BOUBOU_SHARED_VOICE", "granny");
+            plain().configure(&mut runner, id, &cache, false, &[]);
+            assert!(
+                runner
+                    .get_envs()
+                    .any(|(key, value)| key == "BOUBOU_SHARED_VOICE" && value.is_none())
+            );
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn a_run_without_games_starts_with_the_chosen_library_voice_or_stops() {
         let cache = env::temp_dir().join(format!("boubou-own-voice-{}", std::process::id()));
         let folder = cache.join("voices");
@@ -4477,7 +4598,7 @@ assert local["cloned"](local["OWN"]) == expected
                 let voices = Voices {
                     selected: Some((name.into(), language)),
                     readers,
-                    public: None,
+                    ..Voices::default()
                 };
                 let mut command = Command::new("python3");
                 command
