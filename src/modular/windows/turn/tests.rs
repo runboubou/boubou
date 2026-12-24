@@ -647,6 +647,183 @@ fn heard_in(item: &str, transcript: &str) -> Value {
 }
 
 #[test]
+fn every_take_without_a_turn_traces_one_reason() {
+    let start = Instant::now();
+    /// `None` delivers a take.
+    type Steps = Vec<Option<Value>>;
+    let run = |steps: Steps, wait: Duration| {
+        crate::trace::traced(|| {
+            let mut talk = Conversation::new(start);
+            let mut sink = instant();
+            for step in &steps {
+                match step {
+                    None => talk.take_sent(start),
+                    event => drop(talk.step(event.as_ref(), &mut sink, start).unwrap()),
+                }
+            }
+            for _ in 0..2 {
+                talk.step(None, &mut sink, start + wait).unwrap();
+            }
+        })
+    };
+    let first = || Some(speech_in("first"));
+    let take = || Some(speech_in("take"));
+    let one = || Some(heard_in("first", "One."));
+    let cases: [(Steps, Duration, &[&str]); 13] = [
+        (vec![None], SPEECH_WAIT, &["NoSpeech"]),
+        (vec![None], Duration::ZERO, &["Interrupted"]),
+        (vec![None, take()], SPEECH_WAIT, &["Interrupted"]),
+        (vec![None, take()], ANSWER_WAIT, &["NoTranscript"]),
+        (
+            vec![None, take(), Some(heard(" "))],
+            ANSWER_WAIT,
+            &["NoWords"],
+        ),
+        (
+            vec![None, take(), Some(failed("take"))],
+            ANSWER_WAIT,
+            &["Failed"],
+        ),
+        (vec![None, first(), one()], SPEECH_WAIT, &[]),
+        (vec![None, first(), one()], ANSWER_WAIT, &["NoReply"]),
+        (
+            vec![
+                None,
+                first(),
+                one(),
+                Some(json!({"type":"response.created","response":{"id":"r1"}})),
+            ],
+            ANSWER_WAIT,
+            &[],
+        ),
+        (vec![None, None], SPEECH_WAIT, &["NoSpeech", "NoSpeech"]),
+        // One of two takes had no speech.
+        (
+            vec![None, None, first(), one()],
+            SPEECH_WAIT,
+            &["NoSpeechOrJoined"],
+        ),
+        // Or the runner joined it to the other one.
+        (
+            vec![None, first(), None, one()],
+            SPEECH_WAIT,
+            &["NoSpeechOrJoined"],
+        ),
+        (
+            vec![None, first(), None, take(), one()],
+            SPEECH_WAIT,
+            &["Interrupted"],
+        ),
+    ];
+    for (steps, wait, reasons) in cases {
+        let expected: Vec<_> = reasons
+            .iter()
+            .map(|reason| format!("hold.unheard reason={reason}"))
+            .collect();
+        assert_eq!(run(steps.clone(), wait), expected, "{steps:?}");
+    }
+}
+
+#[test]
+fn only_the_last_long_take_without_words_tells_the_person() {
+    enum Step {
+        Press,
+        Take,
+        Long,
+        Event(Value),
+    }
+    use Step::*;
+    let start = Instant::now();
+    let long = |event: Value| vec![Press, Long, Event(speech_in("take")), Event(event)];
+    let cases = [
+        (vec![Press, Long], true),
+        (vec![Press, Take], false),
+        (long(heard(" ")), true),
+        (long(failed("take")), true),
+        (long(heard("One.")), false),
+        (vec![Press, Long, Event(speech_in("take"))], true),
+        (
+            vec![Press, Take, Event(speech_in("take")), Event(heard(""))],
+            false,
+        ),
+        // A newer press replaces it, before or after its speech was reported.
+        (vec![Press, Long, Press], false),
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("take")),
+                Press,
+                Event(heard("")),
+            ],
+            false,
+        ),
+        // The empty transcript is that of the earlier take, and the last one has words.
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("first")),
+                Press,
+                Long,
+                Event(heard_in("first", "")),
+                Event(speech_in("take")),
+                Event(heard("Two.")),
+            ],
+            false,
+        ),
+        // The words are those of the earlier take, and the last one has none.
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("first")),
+                Press,
+                Long,
+                Event(speech_in("take")),
+                Event(heard_in("first", "One.")),
+                Event(heard("")),
+            ],
+            true,
+        ),
+        // The runner may have joined the last take to the earlier one.
+        (
+            vec![
+                Press,
+                Long,
+                Event(speech_in("first")),
+                Press,
+                Long,
+                Event(heard_in("first", "One. Two.")),
+            ],
+            false,
+        ),
+    ];
+    for (index, (steps, tells)) in cases.into_iter().enumerate() {
+        let mut talk = Conversation::new(start);
+        let mut sink = instant();
+        for step in steps {
+            match step {
+                Press => drop(talk.press(&mut Script::default(), &mut sink).unwrap()),
+                Take => talk.take_sent(start),
+                Long => {
+                    talk.take_sent(start);
+                    talk.long_hold(None);
+                }
+                Event(event) => drop(talk.step(Some(&event), &mut sink, start).unwrap()),
+            }
+        }
+        let mut told = Vec::new();
+        for wait in [Duration::ZERO, SPEECH_WAIT, ANSWER_WAIT, ANSWER_WAIT * 2] {
+            talk.step(None, &mut sink, start + wait).unwrap();
+            told.extend(talk.notice());
+        }
+        let expected: &[&str] = if tells { &[NO_WORDS] } else { &[] };
+        assert_eq!(told, expected, "{index}");
+    }
+}
+
+#[test]
 fn a_take_transcribed_after_the_next_one_began_is_answered_too() {
     let now = Instant::now();
     let mut talk = Conversation::new(now);
