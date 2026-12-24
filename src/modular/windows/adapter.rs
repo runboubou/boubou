@@ -615,6 +615,39 @@ mod tests {
     }
 
     #[test]
+    fn a_larger_old_card_does_not_stand_in_for_an_eligible_one() {
+        let (old, eligible) = (1, 2);
+        let check = |capability, bytes, driver| {
+            let cards = [
+                Descriptor {
+                    capability: Some((7, 4)),
+                    driver: 61_714,
+                    ..nvidia(0, old, 11 << 30)
+                },
+                Descriptor {
+                    capability: Some(capability),
+                    driver,
+                    ..nvidia(0, eligible, bytes)
+                },
+            ];
+            let found = |cards: &[Descriptor]| {
+                select_card(cards, |_| Ok(1), || true, &|| Ok(()))
+                    .and_then(|card| card.check_floors().map(|()| card.luid.1))
+                    .map_err(|error| error.downcast::<Unfit>().unwrap())
+            };
+            let result = found(&cards);
+            assert_eq!(found(&[cards[1], cards[0]]), result);
+            result
+        };
+        let least = 8_053_063_680;
+        assert_eq!(check((7, 5), least, 61_691), Err(Unfit::Driver));
+        // The next try asks Windows again and finds the new driver.
+        assert_eq!(check((7, 5), least, 61_692), Ok(eligible));
+        assert_eq!(check((7, 5), least - 1, 61_692), Err(Unfit::Memory));
+        assert_eq!(check((7, 4), least, 61_692), Err(Unfit::TooOld));
+    }
+
+    #[test]
     fn reads_nvidias_version_from_the_one_windows_shows() {
         for (parts, version) in [
             ([32, 0, 16, 1692], 61_692),
