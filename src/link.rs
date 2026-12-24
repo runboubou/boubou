@@ -1249,6 +1249,15 @@ impl Out {
         ));
     }
 
+    /// The player's reply is lost. The app decides what they get instead. The runner's own message
+    /// can quote the app, so it stays private.
+    fn reply_failed(&mut self) {
+        self.shown.push(Shown::ReplyDone);
+        self.shown.push(Shown::Note(
+            "The voice runner could not finish a reply for the game.".into(),
+        ));
+    }
+
     fn record(&mut self, turn: &str, input: String, now: Instant) {
         if self.turns.len() == TURNS_KEPT {
             self.turns.pop_front();
@@ -2811,9 +2820,13 @@ impl Epoch {
         {
             out.silence |= response.audio_started;
             self.deliver(Some(DeliveryStatus::Failed));
-            if let Some(Target::Reply(reply)) = self.interrupt(false, out, now) {
-                out.note(format!("The reply to {} timed out", reply.turn));
-                self.fail(reply, out);
+            match self.interrupt(false, out, now) {
+                Some(Target::Reply(reply)) => {
+                    out.note(format!("The reply to {} timed out", reply.turn));
+                    self.fail(reply, out);
+                }
+                Some(Target::Reading) => out.reply_failed(),
+                _ => {}
             }
         }
     }
@@ -3107,6 +3120,9 @@ impl Epoch {
             out.silence |= response.audio_started;
         }
         if matches!(target, Target::Reading) {
+            if !matches!(status, "completed" | "cancelled") {
+                out.reply_failed();
+            }
             self.deliver(delivery);
             return;
         }
@@ -3243,7 +3259,7 @@ impl Epoch {
 
     /// A runner error or a reply that does not come fails the turn, not the link.
     fn fail(&mut self, response: ReplyTo, out: &mut Out) {
-        out.shown.push(Shown::ReplyDone);
+        out.reply_failed();
         self.unanswered(response, true);
     }
 }
