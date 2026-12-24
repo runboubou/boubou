@@ -34,8 +34,6 @@ TTS = {
     # The PyTorch package loads the model by repository name and the voice from a file.
     "kokoro": lambda path: ["--tts", "kokoro", "--kokoro_device", "cuda", "--kokoro_lang_code", "a",
                             "--kokoro_voice", str(Path(path, "voices/af_heart.pt"))],
-    # This pin cannot shorten the silence after a sentence.
-    "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en"],
     "omnivoice": lambda path: ["--tts", "omnivoice", "--omnivoice_model_name", path,
                                "--omnivoice_device", "cuda", "--omnivoice_language", "en",
                                "--omnivoice_voice_clone_prompt", str(voice.VOICES / "omnivoice.prompt")],
@@ -178,25 +176,25 @@ def model_socket(model, warmed=None):
 
 @contextmanager
 def llama_server(model, warmed=None):
-    import httpcore
-    import httpx
+    import httpcore2
+    import httpx2
 
-    class Backend(httpcore.NetworkBackend):
+    class Backend(httpcore2.NetworkBackend):
         def connect_unix_socket(self, *args, **kwargs):
             # A request already inside connect can outlive close() and see a
             # recycled descriptor number. Authenticate the actual connection.
-            stream = httpcore.SyncBackend().connect_unix_socket(*args, **kwargs)
+            stream = httpcore2.SyncBackend().connect_unix_socket(*args, **kwargs)
             if not model_peer(stream.get_extra_info("socket"), server):
                 stream.close()
-                raise httpcore.ConnectError("The packaged language model stopped.")
+                raise httpcore2.ConnectError("The packaged language model stopped.")
             return stream
 
-    class Transport(httpx.HTTPTransport):
+    class Transport(httpx2.HTTPTransport):
         def __init__(self):
-            # HTTPX 0.28.1 exposes uds but not httpcore's network_backend.
-            self._pool = httpcore.ConnectionPool(uds=address, network_backend=Backend())
+            # HTTPX2 2.16.0 exposes uds but not httpcore2's network_backend.
+            self._pool = httpcore2.ConnectionPool(uds=address, network_backend=Backend())
 
-    with model_socket(model, warmed) as (address, server), httpx.Client(
+    with model_socket(model, warmed) as (address, server), httpx2.Client(
         transport=Transport(), trust_env=False, follow_redirects=False,
     ) as http:
         yield http, server
@@ -212,7 +210,7 @@ def private_request():
         return threading.current_thread() is not sender
 
     with ExitStack() as stack:
-        for name in ("openai._base_client", "openai._response", "httpx", "httpcore.connection", "httpcore.http11"):
+        for name in ("openai._base_client", "openai._response", "httpx2", "httpcore2.connection", "httpcore2.http11"):
             logger = logging.getLogger(name)
             logger.addFilter(other_thread)
             stack.callback(logger.removeFilter, other_thread)
@@ -222,41 +220,51 @@ def private_request():
 @contextmanager
 def local_model(model):
     """Bind the LLM client before the handler captures it for summaries and warm-up."""
+    from unittest.mock import patch
+
     from openai import OpenAI
     from openai.types.chat import ChatCompletion
     from openai.types.responses import Response
     from speech_to_speech.LLM import base_openai_compatible_language_model as llm
 
-    create = llm.OpenAI
+    create, handler = llm.OpenAI, llm.BaseOpenAICompatibleHandler
+    for owner, name in ((llm, "_StreamInterrupted"), (handler, "_turn_is_cancelled"), (handler, "_streaming_client"),
+                        (handler, "_iter_stream_chunks_interruptibly"), (handler, "_send_warmup")):
+        if not hasattr(owner, name):
+            raise ModelError(f"The runner's {name} changed.")
     http = server = context = None
     warmed = threading.Event()
 
     def valid_warmup(reply):
         # The SDK builds typed responses even when required fields are missing.
-        # The pinned handlers ask for a text greeting and discard the result.
+        # The pinned handlers ask for a text greeting of at most 64 tokens and discard the result.
         if getattr(reply, "error", None) is not None:
             return False
         if isinstance(reply, Response):
-            return reply.status == "completed" and any(
-                item.type == "message" and item.role == "assistant" and item.status == "completed"
+            cut = (reply.status == "incomplete" and reply.incomplete_details is not None
+                   and reply.incomplete_details.reason == "max_output_tokens")
+            return (reply.status == "completed" or cut) and any(
+                item.type == "message" and item.role == "assistant" and item.status in ("completed", reply.status)
                 and any(part.type == "output_text" and part.text.strip() for part in item.content)
                 for item in reply.output
             )
         if isinstance(reply, ChatCompletion):
             choice, = reply.choices
-            return (choice.finish_reason == "stop" and choice.message.role == "assistant"
+            return (choice.finish_reason in ("stop", "length") and choice.message.role == "assistant"
                     and bool(choice.message.content.strip()))
         return False
 
     def trace(connected, event, details):
         voice.actions.follow_connection(connected, event, details)
-        # httpcore 1.0.9 logs these details after the trace callback. A bad
+        # httpcore2 2.16.0 logs these details after the trace callback. A bad
         # chunk can put raw bytes in the exception long after request() returns.
         if "exception" in details:
             details["exception"] = type(details["exception"]).__name__
 
     class Client(OpenAI):
         private_model_error = "The packaged language model request failed."
+        # Every copy reads OPENAI_CUSTOM_HEADERS again. They can hold a key for the user's own provider.
+        _custom_headers = property(lambda client: {}, lambda client, headers: None)
 
         def _prepare_request(self, request):
             # The SDK calls this before every send, including retries on copies.
@@ -308,25 +316,44 @@ def local_model(model):
             return context
 
     with ExitStack() as stack:
-        def client(*, base_url, api_key):
+        def client(*, base_url, api_key, http_client):
             nonlocal http, server
             if base_url != MODEL_URL:
-                return create(base_url=base_url, api_key=api_key)
+                # The SDK refuses an empty key. Like upstream for local servers, send a placeholder.
+                return create(base_url=base_url, api_key=api_key or "none", http_client=http_client)
+            http_client.close()
             if http is None:
                 http, server = stack.enter_context(llama_server(model, warmed))
             else:
                 # The pool builds and warms each handler in turn before serving.
                 warmed.clear()
             # The SDK's with_options() copies reuse this HTTP client. Explicit
-            # empty values keep ambient provider credentials out of every copy.
-            return Client(http_client=http, base_url="http://localhost/v1", api_key="",
+            # values keep ambient provider credentials out of every copy.
+            return Client(http_client=http, base_url="http://localhost/v1", api_key="none", admin_api_key="",
                           organization="", project="", webhook_secret="")
 
-        llm.OpenAI = client
-        try:
+        # Upstream streams and warms up through a second, asynchronous client. The private socket, its
+        # checks and the cancel belong to the one above, so use that for everything.
+        def stream_chunks(model, request, turn, *, abandoned=None):
+            def check():
+                # A stream that only ended here would look like a complete reply.
+                if model.stop_event.is_set() or model._turn_is_cancelled(turn) or (abandoned and abandoned()):
+                    raise llm._StreamInterrupted
+
+            check()
+            with request() as response:
+                for chunk in response:
+                    check()
+                    yield chunk
+                check()
+
+        def warm_up(model, send):
+            send(model.client.with_options(max_retries=llm.WARMUP_MAX_RETRIES))
+
+        with patch.object(llm, "OpenAI", client), \
+                patch.multiple(handler, _streaming_client=lambda model: model.client,
+                               _iter_stream_chunks_interruptibly=stream_chunks, _send_warmup=warm_up):
             yield
-        finally:
-            llm.OpenAI = create
 
 
 def warm_librosa():
