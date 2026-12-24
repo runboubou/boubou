@@ -43,6 +43,8 @@ With the request you can omit `fallback`. An older host ignores a greeting witho
 
 `boubou run` with a modular model answers from its start, also while it downloads and loads the model. So does the Windows app while it prepares its runner. If the person paused that or it failed, the `fix` says so. `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
 
+In the Mac app, `not_ready` can also need the person: after a paused or failed setup, `fix` says what they can do. It changes in a new `welcome` when they try again. If the runner stops, the Mac app ends the current turn or `ask` and sends `not_ready` on the same boot and epoch. The next successful `welcome` starts a fresh session, so the model no longer knows the earlier turns.
+
 ### Decision turns
 
 To let the model propose tools on its own initiative, use v2 and replace `fallback` in the example above with `"decision_turns":true`. Omit `decision_model` or set it to `"disabled"` for native tool selection. Wait for both `"decision_turns":true` and `"decision_model":"disabled"` in the successful welcome for this boot and epoch. This requires a matching host and speech runner. An older host may ignore the greeting. With an older speech runner, the successful welcome omits `decision_turns`. BouBou then answers as for other apps, without fallback lines, so a failed reply ends with an empty final `say`.
