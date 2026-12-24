@@ -335,7 +335,14 @@ def keep_heard_wide_text():
         return (SPACE_BETWEEN_WIDE.sub("", heard),
                 [(SPACE_BETWEEN_WIDE.sub("", text), start, end) for text, start, end in unheard])
 
-    response._split_transcript = by_character
+    def log_heard(item_id, segments, heard, source):
+        """Upstream writes these words to the debug log even without --log_transcripts."""
+        from speech_to_speech.pipeline.transcript_logging import transcript_for_log
+
+        response.logger.debug(
+            "Interrupted reply %s kept in history (%s): %s", item_id, source, transcript_for_log(heard))
+
+    response._split_transcript, response._log_heard = by_character, log_heard
 
 
 def disable_tool_prefetch():
