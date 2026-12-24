@@ -1,4 +1,4 @@
-mod stream;
+pub(crate) mod stream;
 
 use crate::{
     profiles::{Download, Profile},
@@ -7,16 +7,22 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
 use fs2::FileExt;
-use reqwest::{StatusCode, blocking::Client, header};
+use reqwest::{
+    StatusCode,
+    blocking::{Client, RequestBuilder},
+    header,
+};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Condvar, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::Duration,
@@ -27,6 +33,9 @@ use std::{
 /// always holds a prefix and stays resumable.
 const CHUNK: u64 = 16 << 20;
 pub(crate) const CONNECTIONS: usize = 8;
+
+/// How often a wait for the server checks whether anyone still wants the file.
+const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct Assets {
@@ -334,12 +343,13 @@ pub(crate) fn fetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<Pa
     fetch_observed(spec, dir, offline, &|_| Ok(()))
 }
 
-/// The writer reports the resumable prefix. Returning an error keeps that prefix for next time.
+/// `observe` gets the size of the resumable prefix, or None while the server has sent nothing.
+/// Its error ends the download, also while the server is silent, and keeps that prefix for next time.
 pub(crate) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
     offline: bool,
-    observe: &dyn Fn(u64) -> Result<()>,
+    observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<PathBuf> {
     let destination = dir.join(spec.name);
     if verified(&destination, spec)? {
@@ -402,7 +412,9 @@ pub(crate) fn download_client() -> Result<&'static Client> {
     }
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(30 * 60))
+        // A connection that sends nothing for this long is lost. Not for a whole file: the wait for
+        // the headers and for each read starts anew.
+        .timeout(Duration::from_secs(30))
         .user_agent(concat!("boubou/", env!("CARGO_PKG_VERSION")));
     // Unit tests use local HTTP fixtures, independent of the developer's proxy.
     #[cfg(test)]
@@ -411,8 +423,28 @@ pub(crate) fn download_client() -> Result<&'static Client> {
     Ok(CLIENT.get().expect("download client initialized"))
 }
 
+/// Runs `request` on its own thread. An error of `check` leaves it behind, since a blocking request
+/// to a silent server cannot be stopped.
+fn abandonable<T: Send + 'static>(
+    request: impl FnOnce() -> Result<T> + Send + 'static,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<T> {
+    let (send, answer) = mpsc::channel();
+    thread::spawn(move || send.send(request()));
+    loop {
+        match answer.recv_timeout(TICK) {
+            Err(RecvTimeoutError::Timeout) => check()?,
+            result => return result.expect("request thread"),
+        }
+    }
+}
+
 /// Download or resume `spec` into its `.part` file.
-fn download(spec: &Download<'_>, dir: &Path, observe: &dyn Fn(u64) -> Result<()>) -> Result<()> {
+fn download(
+    spec: &Download<'_>,
+    dir: &Path,
+    observe: &dyn Fn(Option<u64>) -> Result<()>,
+) -> Result<()> {
     let partial = dir.join(format!("{}.part", spec.name));
     fs::create_dir_all(dir)?;
     let offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
@@ -455,14 +487,13 @@ fn download_stream(
     partial: &Path,
     offset: u64,
     progress: &Progress,
-    observe: &dyn Fn(u64) -> Result<()>,
+    observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
     progress.status(&format!("Connecting to download server for {}", spec.name));
-    let (response, start) = stream::open(
-        client.get(spec.url),
-        spec.name,
-        spec.size,
-        offset..spec.size,
+    let (request, name, size) = (client.get(spec.url), spec.name.to_owned(), spec.size);
+    let (response, start) = abandonable(
+        move || stream::open(request, &name, size, offset..size),
+        &|| observe(None),
     )?;
     progress.status(&format!("Receiving {}", spec.name));
 
@@ -482,7 +513,7 @@ fn download_stream(
         |received| {
             progress.advance(received - previous);
             previous = received;
-            observe(received)
+            observe(Some(received))
         },
     )
 }
@@ -504,7 +535,7 @@ fn download_ranges(
     offset: u64,
     progress: &Progress,
     (chunk, connections): (u64, usize),
-    observe: &dyn Fn(u64) -> Result<()>,
+    observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
     let count = (spec.size - offset).div_ceil(chunk) as usize;
     let window = 2 * connections;
@@ -520,10 +551,10 @@ fn download_ranges(
         .truncate(offset == 0)
         .open(partial)?;
     progress.advance(offset);
-    observe(offset)?;
     let state = Mutex::new(Chunks::default());
     let changed = Condvar::new();
     let next = AtomicUsize::new(0);
+    let connected = AtomicBool::new(false);
     thread::scope(|scope| {
         for _ in 0..connections.min(count) {
             scope.spawn(|| {
@@ -548,6 +579,12 @@ fn download_ranges(
                         start,
                         (start + chunk).min(spec.size),
                         progress,
+                        &|arrived| {
+                            connected.fetch_or(arrived, Ordering::Relaxed);
+                            let chunks = state.lock().expect("download lock");
+                            ensure!(chunks.failure.is_none(), "another connection failed");
+                            Ok(())
+                        },
                     );
                     let mut chunks = state.lock().expect("download lock");
                     match received {
@@ -571,23 +608,34 @@ fn download_ranges(
         let mut chunks = state.lock().expect("download lock");
         while chunks.written < count {
             let written = chunks.written;
-            if let Some(bytes) = chunks.ready.remove(&written) {
+            let result = if let Some(bytes) = chunks.ready.remove(&written) {
                 drop(chunks);
-                let appended = observe(offset + written as u64 * chunk)
-                    .and_then(|()| Ok(file.write_all(&bytes)?));
+                let appended = file.write_all(&bytes);
                 chunks = state.lock().expect("download lock");
-                if let Err(error) = appended {
-                    chunks.failure.get_or_insert(error);
-                } else {
+                if appended.is_ok() {
                     progress.status(&format!("Receiving {}", spec.name));
                     progress.advance(bytes.len() as u64);
                     chunks.written += 1;
+                    connected.store(true, Ordering::Relaxed);
                 }
                 changed.notify_all();
+                appended.map_err(Into::into)
             } else if chunks.failure.is_some() {
                 break;
             } else {
-                chunks = changed.wait(chunks).expect("download lock");
+                chunks = changed.wait_timeout(chunks, TICK).expect("download lock").0;
+                Ok(())
+            };
+            let kept = (offset + chunks.written as u64 * chunk).min(spec.size);
+            drop(chunks);
+            // The first bytes of a chunk already show that the server is back.
+            let result =
+                result.and_then(|()| observe(connected.load(Ordering::Relaxed).then_some(kept)));
+            chunks = state.lock().expect("download lock");
+            if let Err(error) = result {
+                chunks.failure.get_or_insert(error);
+                changed.notify_all();
+                break;
             }
         }
     });
@@ -606,27 +654,23 @@ fn download_ranges(
     }
 }
 
-/// Bytes `start..end` of the file, or None if the server answered with the whole file.
+/// Bytes `start..end` of the file, or None if the server answered with the whole file. While it
+/// waits, `check` gets whether any of them arrived, and its error ends the download.
 pub(crate) fn range(
     client: &Client,
     spec: &Download<'_>,
     start: u64,
     end: u64,
     progress: &Progress,
+    check: &dyn Fn(bool) -> Result<()>,
 ) -> Result<Option<Vec<u8>>> {
-    let attempt = || -> Result<Option<Vec<u8>>> {
-        let mut response = client
-            .get(spec.url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, format!("bytes={start}-{}", end - 1))
-            .send()
-            .map_err(reqwest::Error::without_url)?;
+    let receive = move |request: RequestBuilder, expected: String, arrived: Weak<AtomicBool>| {
+        let response = request.send().map_err(reqwest::Error::without_url)?;
         match response.status() {
             StatusCode::OK => return Ok(None),
             StatusCode::PARTIAL_CONTENT => {}
             status => bail!("HTTP {status}"),
         }
-        let expected = format!("bytes {start}-{}/{}", end - 1, spec.size);
         ensure!(
             response
                 .headers()
@@ -635,19 +679,40 @@ pub(crate) fn range(
                 == Some(expected.as_str()),
             "inconsistent Content-Range"
         );
-        progress.status(&format!("Receiving {}", spec.name));
         let mut bytes = Vec::with_capacity((end - start) as usize);
-        response
-            .by_ref()
-            .take(end - start + 1)
-            .read_to_end(&mut bytes)?;
+        let mut body = response.take(end - start + 1);
+        while body.by_ref().take(16 << 10).read_to_end(&mut bytes)? > 0 {
+            // Nobody waits for an abandoned request.
+            let arrived = arrived.upgrade().context("abandoned")?;
+            arrived.store(true, Ordering::Relaxed);
+        }
         ensure!(bytes.len() as u64 == end - start, "unexpected chunk size");
         Ok(Some(bytes))
+    };
+    let attempt = || {
+        let request = client
+            .get(spec.url)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, format!("bytes={start}-{}", end - 1));
+        let expected = format!("bytes {start}-{}/{}", end - 1, spec.size);
+        let arrived = Arc::new(AtomicBool::new(false));
+        let flag = Arc::downgrade(&arrived);
+        let shown = Cell::new(false);
+        abandonable(move || receive(request, expected, flag), &|| {
+            let arrived = arrived.load(Ordering::Relaxed);
+            if arrived && !shown.replace(true) {
+                progress.status(&format!("Receiving {}", spec.name));
+            }
+            check(arrived)
+        })
     };
     // A dropped connection is retried, since one failure would otherwise stop all connections.
     let mut result = attempt();
     for retry in 1..=2 {
         let Err(error) = &result else { break };
+        if check(false).is_err() {
+            break;
+        }
         // The status deliberately omits the raw error, which can contain a redirect URL.
         let reason = if let Some(error) = error.downcast_ref::<reqwest::Error>() {
             if error.is_timeout() {
@@ -965,7 +1030,7 @@ pub(crate) mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let progress = Progress::new("test", None);
         let result = download_ranges(&client, &spec, &path, 0, &progress, (4, 2), &|n| {
-            ensure!(n < 4, "Paused");
+            ensure!(n.is_none_or(|n| n < 4), "Paused");
             Ok(())
         });
         assert!(result.is_err());
@@ -977,6 +1042,7 @@ pub(crate) mod tests {
         const FAILED: &str =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         const RECEIVED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nConnection: close\r\n\r\nabcdef";
+        const DROPPED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nConnection: close\r\n\r\nabc";
         let dir = TestDir::new();
         let client = Client::builder().no_proxy().build().unwrap();
         let hash = sha256(&b"abcdef"[..], None).unwrap();
@@ -996,20 +1062,26 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 2);
 
-        let (url, worker) = serve_sequence(&[FAILED, FAILED, FAILED]);
-        let error = download_ranges(
-            &client,
-            &spec(&url, &hash),
-            &partial,
-            0,
-            &progress,
-            (6, 1),
-            &|_| Ok(()),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("run again to resume"));
-        assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
-        assert_eq!(fs::read(&partial).unwrap(), b"");
+        for (answer, dropped) in [(FAILED, false), (DROPPED, true)] {
+            let (url, worker) = serve_sequence(&[answer; 3]);
+            let error = download_ranges(
+                &client,
+                &spec(&url, &hash),
+                &partial,
+                0,
+                &progress,
+                (6, 1),
+                &|kept| {
+                    assert!(kept.is_none() || dropped && kept == Some(0));
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(stream::disconnected(&error), dropped);
+            assert!(error.to_string().contains("run again to resume"));
+            assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
+            assert_eq!(fs::read(&partial).unwrap(), b"");
+        }
     }
 
     #[test]
@@ -1240,9 +1312,24 @@ pub(crate) mod tests {
         let hash = sha256(&b"abcdef"[..], None).unwrap();
         let (url, worker) =
             serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc");
-        assert!(fetch(&spec(&url, &hash), &dir.0, false).is_err());
+        let error = fetch(&spec(&url, &hash), &dir.0, false).unwrap_err();
+        assert!(stream::disconnected(&error));
         assert_eq!(fs::read(dir.0.join("weights.part")).unwrap(), b"abc");
         assert!(!dir.0.join("weights").exists());
+        worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_drive_is_not_a_lost_connection() {
+        let dir = TestDir::new();
+        std::os::unix::fs::symlink("/dev/full", dir.0.join("weights.part")).unwrap();
+        let (url, worker) =
+            serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef");
+        let error = fetch(&spec(&url, ""), &dir.0, false).unwrap_err();
+        let kind = error.downcast_ref::<std::io::Error>().unwrap().kind();
+        assert_eq!(kind, std::io::ErrorKind::StorageFull);
+        assert!(!stream::disconnected(&error));
         worker.join().unwrap();
     }
 

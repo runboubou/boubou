@@ -14,6 +14,7 @@ use crate::{
     test_support::write_program,
 };
 use std::{
+    io::{BufRead, BufReader, Write},
     net::TcpListener,
     sync::{
         Mutex,
@@ -256,26 +257,44 @@ impl<'a> App<'a> {
     fn until(&mut self, epoch: &str, wanted: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let mail = self.mailbox.host();
-            if let Some(last) = mail.iter().rfind(|m| m["e"] == epoch) {
-                self.ack = last["s"].as_u64().unwrap();
-            }
-            self.welcomed |= mail.iter().any(|m| m["text"] == true);
-            if let Some(found) = mail.into_iter().find(&wanted) {
+            if let Some(found) = self.read(epoch).into_iter().find(&wanted) {
                 return found;
             }
             assert!(Instant::now() < deadline, "{:?}", self.mailbox.host());
-            if self.ack > 0 && self.sent.elapsed() > HEARTBEAT / 2 {
-                self.s += 1;
-                app(
-                    self.mailbox,
-                    self.version,
-                    [status(epoch, self.s, self.ack)],
-                );
-                self.sent = Instant::now();
-            }
-            thread::sleep(Duration::from_millis(5));
+            self.beat(epoch);
         }
+    }
+
+    /// Stays alive until something other than its mailbox has changed.
+    fn wait(&mut self, epoch: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline);
+            self.read(epoch);
+            self.beat(epoch);
+        }
+    }
+
+    fn read(&mut self, epoch: &str) -> Vec<Value> {
+        let mail = self.mailbox.host();
+        if let Some(last) = mail.iter().rfind(|m| m["e"] == epoch) {
+            self.ack = last["s"].as_u64().unwrap();
+        }
+        self.welcomed |= mail.iter().any(|m| m["text"] == true);
+        mail
+    }
+
+    fn beat(&mut self, epoch: &str) {
+        if self.ack > 0 && self.sent.elapsed() > HEARTBEAT / 2 {
+            self.s += 1;
+            app(
+                self.mailbox,
+                self.version,
+                [status(epoch, self.s, self.ack)],
+            );
+            self.sent = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 
     /// Acknowledges what it has read and sends a typed turn.
@@ -630,4 +649,304 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
         drop(quit);
         app_loop.join().unwrap().unwrap();
     });
+}
+
+/// Serves the file "abcdef". While `lost`, it drops each connection: the first after three bytes,
+/// the others at once.
+struct Hub {
+    port: u16,
+    lost: AtomicBool,
+    /// When each connection came, and the range it asked for once the server is back.
+    asked: Mutex<Vec<(Instant, String)>>,
+}
+
+impl Hub {
+    fn new() -> &'static Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub: &Self = Box::leak(Box::new(Self {
+            port: listener.local_addr().unwrap().port(),
+            lost: AtomicBool::new(true),
+            asked: Mutex::default(),
+        }));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut asked = hub.asked.lock().unwrap();
+                asked.push((Instant::now(), String::new()));
+                let lost = hub.lost.load(Ordering::SeqCst);
+                if lost && asked.len() > 1 {
+                    continue;
+                }
+                for line in BufReader::new(&stream).lines() {
+                    let line = line.unwrap().to_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(range) = line.strip_prefix("range: ") {
+                        asked.last_mut().unwrap().1 = range.into();
+                    }
+                }
+                let answer = if asked.last().unwrap().1 == "bytes=3-5" {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\
+                     Content-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef"
+                } else if lost {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        hub
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    fn files(&self, sha256: &str) -> Value {
+        json!([{"path": MODEL, "url": format!("http://127.0.0.1:{}/model", self.port),
+            "size": 6, "sha256": sha256}])
+    }
+}
+
+const MODEL: &str = "hub/models--test--setup/snapshots/1/model.bin";
+const ABCDEF: &str = "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721";
+
+fn until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The Mac app's setup with its real download from a `Hub`.
+struct MacDownload<'a> {
+    package: &'a Package,
+    files: Value,
+    ended: Mutex<Sender<()>>,
+}
+
+impl desktop::Setup for MacDownload<'_> {
+    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), _: bool) -> Result<()> {
+        let root = self.package.folder.0.join("files");
+        fs::create_dir_all(&root).unwrap();
+        let result = desktop::fetch_files(&root, self.files.clone(), stop, u32::MAX, show);
+        let _ = self.ended.lock().unwrap().send(());
+        result
+    }
+
+    fn prepare_actions(&self, _: &AtomicBool, _: &Mutex<(u64, u64)>) -> Result<()> {
+        unreachable!("the app asked for no actions")
+    }
+
+    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+        desktop::launch_script(&self.package.folder.0.join("mac.py"), key, stop)
+    }
+
+    fn remove(&self) -> Result<()> {
+        unreachable!("nobody removed the files")
+    }
+}
+
+#[test]
+fn the_mac_setup_waits_for_a_connection_and_goes_on_where_it_stopped() {
+    let (home, package, hub) = (Home::new(), Package::new(), Hub::new());
+    package.serve();
+    package.loaded();
+    let (act, actions) = channel();
+    let stopped = AtomicBool::new(false);
+    let setup = MacDownload {
+        package: &package,
+        files: hub.files(ABCDEF),
+        ended: Mutex::new(channel().0),
+    };
+    let window = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let quit = Quit(act, &stopped);
+        let (home, setup, window) = (&home, &setup, &window);
+        let app_loop = scope.spawn(move || {
+            let show = |status| window.lock().unwrap().push(status);
+            desktop::answer(setup, home.watch(&[]), &actions, true, &mut true, show)
+        });
+        let act = |action| quit.0.send(action).unwrap();
+        let shows = |status| window.lock().unwrap().last() == Some(&status);
+        let told = |fix: &'static str| {
+            move |m: &Value| m["error"]["code"] == "not_ready" && m["error"]["fix"] == fix
+        };
+        let reader = home.add(READER);
+        let mut reading = App::hello(&reader, 2, READER, EPOCH);
+        reading.until(EPOCH, told(GETTING_READY));
+
+        // The loop answers while the pauses grow, and the window does not promise a download.
+        reading.wait(EPOCH, || shows(Status::Waiting));
+        let since = window.lock().unwrap().len();
+        reading.heartbeats(EPOCH);
+        reading.wait(EPOCH, || hub.asked() > 4);
+        let steps: Vec<_> = hub.asked.lock().unwrap().iter().map(|a| a.0).collect();
+        // 0.2, 0.4, 0.8 and 1.6 seconds.
+        assert!(steps[4] - steps[0] > Duration::from_secs(2));
+        assert!(
+            window.lock().unwrap()[since..]
+                .iter()
+                .all(|s| *s == Status::Waiting)
+        );
+        reading.heartbeats(EPOCH);
+        assert!(!reading.welcomed);
+
+        act(Action::Pause);
+        reading.until(
+            EPOCH,
+            told("Open BouBou and choose Resume to finish the setup."),
+        );
+        assert!(shows(Status::Paused));
+        act(Action::Start);
+        reading.until(EPOCH, told(GETTING_READY));
+
+        // After the fourth try the pause is 1.6 seconds. Retry now ends it.
+        let before = hub.asked();
+        reading.wait(EPOCH, || hub.asked() > before + 3);
+        reading.wait(EPOCH, || shows(Status::Waiting));
+        let since = Instant::now();
+        hub.lost.store(false, Ordering::SeqCst);
+        act(Action::Start);
+        until(|| hub.asked() > before + 4);
+        assert!(since.elapsed() < Duration::from_secs(1));
+
+        reading.until(EPOCH, welcomed(EPOCH));
+        assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");
+        assert_eq!(hub.asked.lock().unwrap().last().unwrap().1, "bytes=3-5");
+        let model = package.folder.0.join("files").join(MODEL);
+        assert_eq!(fs::read(model).unwrap(), b"abcdef");
+        let window = window.lock().unwrap();
+        assert!(window.contains(&Status::Download(6, 6)));
+        assert!(!window.iter().any(|s| matches!(s, Status::Attention(_))));
+        drop(window);
+        drop(quit);
+        app_loop.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn pause_and_quit_end_the_mac_setups_wait_for_a_connection_at_once() {
+    for action in [Action::Pause, Action::Quit] {
+        let (home, package, hub) = (Home::new(), Package::new(), Hub::new());
+        let (act, actions) = channel();
+        let (ended, end) = channel();
+        let stopped = AtomicBool::new(false);
+        let setup = MacDownload {
+            package: &package,
+            files: hub.files(ABCDEF),
+            ended: Mutex::new(ended),
+        };
+        let waits = Mutex::new(0);
+        thread::scope(|scope| {
+            let quit = Quit(act, &stopped);
+            let (home, setup, waits) = (&home, &setup, &waits);
+            scope.spawn(move || {
+                let show = |status| *waits.lock().unwrap() += u32::from(status == Status::Waiting);
+                desktop::answer(setup, home.watch(&[]), &actions, true, &mut true, show)
+            });
+            // The fourth pause takes 1.6 seconds.
+            until(|| *waits.lock().unwrap() == 4);
+            quit.0.send(action).unwrap();
+            end.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(hub.asked(), 4);
+        });
+    }
+}
+
+/// Drops each connection while `lost`. Then it keeps them open, but sends nothing or, if `sends`,
+/// only the first bytes of a range.
+fn stalled_hub(lost: Arc<AtomicBool>, asked: Sender<()>, sends: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            if lost.load(Ordering::SeqCst) {
+                continue;
+            }
+            if sends {
+                let range = BufReader::new(&stream)
+                    .lines()
+                    .find_map(|line| Some(line.ok()?.split_once("bytes=")?.1.to_owned()))
+                    .unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let length = end.parse::<u64>().unwrap() + 1 - start.parse::<u64>().unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\n\
+                     Content-Range: bytes {range}/{LARGE}\r\n\r\n"
+                )
+                .unwrap();
+                stream.write_all(&[0; 64 << 10]).unwrap();
+            }
+            open.push(stream);
+            let _ = asked.send(());
+        }
+    });
+    port
+}
+
+/// Large enough to download in ranges, as the model weights do.
+const LARGE: u64 = 40 << 20;
+
+#[test]
+fn a_stalled_mac_download_shows_whether_bytes_arrive_and_stops_at_once() {
+    for (size, sends) in [(6, false), (LARGE, false), (LARGE, true)] {
+        let lost = Arc::new(AtomicBool::new(true));
+        let (asked, connections) = channel();
+        let port = stalled_hub(lost.clone(), asked, sends);
+        let files = json!([{"path": MODEL, "url": format!("http://127.0.0.1:{port}/model"),
+            "size": size, "sha256": ABCDEF}]);
+        let folder = Mailbox::new();
+        let stop = AtomicBool::new(false);
+        let window = Mutex::new(None);
+        thread::scope(|scope| {
+            let setup = scope.spawn(|| {
+                let show = |status| *window.lock().unwrap() = Some(status);
+                desktop::fetch_files(&folder.0, files, &stop, u32::MAX, &show)
+            });
+            let _quit = Quit(channel().0, &stop);
+            let shows = |status| *window.lock().unwrap() == Some(status);
+            until(|| shows(Status::Waiting));
+            lost.store(false, Ordering::SeqCst);
+            connections.recv_timeout(Duration::from_secs(20)).unwrap();
+            if sends {
+                until(|| shows(Status::Download(0, size)));
+            } else {
+                thread::sleep(Duration::from_millis(500));
+                assert!(shows(Status::Waiting));
+            }
+            let since = Instant::now();
+            stop.store(true, Ordering::SeqCst);
+            setup.join().unwrap().unwrap_err();
+            assert!(since.elapsed() < Duration::from_secs(5));
+        });
+    }
+}
+
+#[test]
+fn a_mac_download_that_no_connection_can_help_waits_for_the_person() {
+    let fetch = |hub: &Hub, sha256: &str, retries| {
+        let folder = Mailbox::new();
+        let stop = AtomicBool::new(false);
+        let waits = Mutex::new(0);
+        let show = |status| *waits.lock().unwrap() += u32::from(status == Status::Waiting);
+        let error =
+            desktop::fetch_files(&folder.0, hub.files(sha256), &stop, retries, &show).unwrap_err();
+        assert!(
+            error.to_string().ends_with("free space, then retry."),
+            "{error:#}"
+        );
+        (waits.into_inner().unwrap(), hub.asked())
+    };
+    let hub = Hub::new();
+    hub.lost.store(false, Ordering::SeqCst);
+    assert_eq!(fetch(hub, &"0".repeat(64), 9), (0, 1));
+    // The files for actions get one more try, since chat works without them.
+    assert_eq!(fetch(Hub::new(), ABCDEF, 1), (1, 2));
 }
