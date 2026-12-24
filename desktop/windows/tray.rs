@@ -9,7 +9,7 @@ use super::{
     voice,
 };
 use crate::windows::console::{
-    Approvals, Controls, RESERVED, Setup, State, Status, Switch, Trouble, VoiceOff,
+    Approvals, Controls, RESERVED, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff,
 };
 use std::{
     io, mem, ptr,
@@ -313,8 +313,13 @@ unsafe fn fill(
                     AppendMenuW(menu, MF_STRING, RESUME, wide("Resume").as_ptr());
                 }
             }
-            if let Some(State::Connected(Some(game), _)) = state {
-                say(&[game]);
+            if let Some(State::Connected(game, _, sound)) = state {
+                if let Some(game) = game {
+                    say(&[game]);
+                }
+                if !sound {
+                    say(&SILENT);
+                }
             }
             if let Some(voice_off) = voice_off {
                 say(&[voice_off.cause(), voice_off.advice()]);
@@ -341,7 +346,7 @@ unsafe fn fill(
         let start = startup == Startup::On;
         switch(START_WITH_WINDOWS, "Start with Windows", start);
         switch(ACTION_ASSISTANCE, "Action assistance", assistance);
-        if let (None, Some(State::Connected(_, Some(voice)))) = (trouble, state) {
+        if let (None, Some(State::Connected(_, Some(voice), _))) = (trouble, state) {
             let checked = if voice.on { MF_CHECKED } else { 0 };
             let grayed = if voice.fixed { MF_GRAYED } else { 0 };
             let label = wide(&voice.label());
@@ -363,7 +368,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
         // One dialog at a time.
-        if let Some(State::Connected(_, Some(voice))) = &mut state {
+        if let Some(State::Connected(_, Some(voice), _)) = &mut state {
             voice.fixed |= !voice.on && voice::choosing();
         }
         let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
@@ -449,7 +454,7 @@ pub(super) unsafe fn give_focus_back(window: HWND, from: From, previous: HWND) {
 /// Withdraws the approval of the app whose row was chosen, or asks for its program. `false` if no
 /// dialog opens. The game link then closes the microphone and tells the app and the menu.
 fn change_voice(window: HWND, state: Option<State>, from: From, previous: HWND) -> bool {
-    let (Some(State::Connected(_, Some(Switch { app_id, on, .. }))), Some(approvals)) =
+    let (Some(State::Connected(_, Some(Switch { app_id, on, .. }), _)), Some(approvals)) =
         (state, APPROVALS.get())
     else {
         return false;
@@ -670,7 +675,7 @@ mod tests {
             expected.splice(1..1, said);
             assert_eq!(rows(None, None, Some(voice_off)), expected);
 
-            let trouble = Some(Trouble::Sound);
+            let trouble = Some(Trouble::Model);
             assert_eq!(
                 rows(trouble, None, Some(voice_off)),
                 rows(trouble, None, None)
@@ -682,7 +687,7 @@ mod tests {
 
     #[test]
     fn the_menu_says_how_far_a_game_is_unless_games_get_no_answer_at_all() {
-        let trouble = Some(Trouble::Sound);
+        let trouble = Some(Trouble::Model);
         let voice_off = Some(VoiceOff::Missing);
         let voice = [
             row(VoiceOff::Missing.cause(), 0),
@@ -691,12 +696,20 @@ mod tests {
         for (state, said) in [
             (State::Preparing, vec![row("BouBou\tPreparing", 0)]),
             (
-                State::Connected(None, None),
+                State::Connected(None, None, true),
                 vec![row("BouBou\tConnected", 0)],
             ),
             (
-                State::Connected(Some("Project Zomboid".into()), None),
+                State::Connected(Some("Project Zomboid".into()), None, true),
                 vec![row("BouBou\tConnected", 0), row("Project Zomboid", 0)],
+            ),
+            (
+                State::Connected(None, None, false),
+                vec![
+                    row("BouBou\tConnected", 0),
+                    row(SILENT[0], 0),
+                    row(SILENT[1], 0),
+                ],
             ),
         ] {
             let mut expected = rows(None, None, None);
@@ -778,7 +791,7 @@ mod tests {
 
     #[test]
     fn the_menu_says_how_far_actions_are_only_for_a_connected_game() {
-        let connected = State::Connected(Some("Project Zomboid".into()), None);
+        let connected = State::Connected(Some("Project Zomboid".into()), None, true);
         let connected = Some(&connected);
         let voice_off = Some(VoiceOff::Missing);
         let total = 597_000_000;
@@ -821,9 +834,9 @@ mod tests {
                 fixed,
             };
             let name = Some("com.example.reader".to_owned());
-            let state = State::Connected(name.clone(), Some(switch.clone()));
+            let state = State::Connected(name.clone(), Some(switch.clone()), true);
             let said = rows(None, Some(&state), None);
-            let mut expected = rows(None, Some(&State::Connected(name, None)), None);
+            let mut expected = rows(None, Some(&State::Connected(name, None, true)), None);
             let at = expected.len() - 2;
             assert_eq!(expected[at - 1].1, ACTION_ASSISTANCE);
             expected.insert(at, row(&switch.label(), if fixed { 0 } else { VOICE }));
@@ -846,7 +859,7 @@ mod tests {
                 assert_eq!(state & MF_CHECKED != 0, on);
                 DestroyMenu(menu);
             }
-            let trouble = Some(Trouble::Sound);
+            let trouble = Some(Trouble::Model);
             assert_eq!(rows(trouble, Some(&state), None), rows(trouble, None, None));
         }
     }

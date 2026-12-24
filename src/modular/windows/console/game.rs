@@ -128,7 +128,10 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                 } else {
                     if let Some(showing) = &runner.showing {
                         let switch = group.asks_to_talk().and_then(|app| voice.switch(app));
-                        showing.tell(group.connected(), switch);
+                        // The output is closed on purpose while no game is linked.
+                        let linked = matches!(result, Some(Floor::Game | Floor::Speech));
+                        let sound = !linked || sink.available() || sink.opening();
+                        showing.tell(group.connected(), switch, sound);
                     }
                     Ok(match result {
                         Some(Floor::Game) => Floor::Game,

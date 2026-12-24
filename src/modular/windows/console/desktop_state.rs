@@ -14,9 +14,15 @@ pub(crate) enum State {
     /// The runner is loading for a game, that game has not answered yet, or it went quiet.
     Preparing,
     /// The game has answered. Its app ID, or its name if BouBou knows the game, and the switch for
-    /// its voice, if it has one.
-    Connected(Option<String>, Option<Switch>),
+    /// its voice, if it has one. Then whether replies can sound.
+    Connected(Option<String>, Option<Switch>, bool),
 }
+
+/// Why replies do not sound, and what to do about it. BouBou keeps looking for an output.
+pub(crate) const SILENT: [&str; 2] = [
+    "BouBou cannot open a sound output.",
+    "Check your speakers or headset. Typing goes on.",
+];
 
 /// Whether the app in the shared folder may have voice, as the person decides in the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,18 +50,19 @@ pub(in crate::windows) struct Showing(&'static Mutex<Option<State>>);
 impl Showing {
     pub(in crate::windows) fn new(menu: &'static Mutex<Option<State>>) -> Self {
         let showing = Self(menu);
-        showing.tell(None, None);
+        showing.tell(None, None, true);
         showing
     }
 
-    /// The connected app, if one is connected, and the switch for its voice.
-    pub(super) fn tell(&self, app: Option<App>, switch: Option<Switch>) {
+    /// The connected app, if one is connected, the switch for its voice, and whether replies can
+    /// sound.
+    pub(super) fn tell(&self, app: Option<App>, switch: Option<Switch>, sound: bool) {
         let state = app.map_or(State::Preparing, |app| {
             let name = match app {
                 App::Shared(id) => Some(shorten(id)),
                 App::Named(game) => name(game).map(Into::into),
             };
-            State::Connected(name, switch)
+            State::Connected(name, switch, sound)
         });
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
@@ -106,11 +113,11 @@ mod tests {
             (App::Shared(&full), Some(&*full)),
             (App::Shared(&long), Some(&*short)),
         ] {
-            showing.tell(Some(app), None);
-            let connected = State::Connected(name.map(Into::into), None);
+            showing.tell(Some(app), None, true);
+            let connected = State::Connected(name.map(Into::into), None, true);
             assert_eq!(says(menu), Some(connected), "{app:?}");
             // Another save has to connect first.
-            showing.tell(None, None);
+            showing.tell(None, None, true);
             assert_eq!(says(menu), Some(State::Preparing));
         }
     }
@@ -139,13 +146,13 @@ mod tests {
         let menu: Menu = Box::leak(Box::default());
         for game in [None, Some(App::Shared("com.example.reader"))] {
             let showing = Showing::new(menu);
-            showing.tell(game, None);
+            showing.tell(game, None, true);
             drop(showing);
             assert_eq!(says(menu), None, "{game:?}");
 
             let panicked = catch_unwind(AssertUnwindSafe(|| {
                 let showing = Showing::new(menu);
-                showing.tell(game, None);
+                showing.tell(game, None, true);
                 panic!("expected by this test");
             }));
             assert!(panicked.is_err());

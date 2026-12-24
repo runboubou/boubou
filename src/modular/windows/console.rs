@@ -38,7 +38,7 @@ pub(crate) use desktop_setup::{Controls, Setup};
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
-pub(crate) use desktop_state::Switch;
+pub(crate) use desktop_state::{SILENT, Switch};
 #[cfg(windows)]
 pub(crate) use desktop_trouble::{Trouble, VoiceOff};
 use held::Voice;
