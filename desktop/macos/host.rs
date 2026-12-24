@@ -202,7 +202,9 @@ impl Installation {
             let mut kept = None;
             while let Err(error) = assets::fetch_observed(spec, folder, offline, &|bytes| {
                 check_cancel(stop)?;
-                show(Status::Download(done + bytes, total));
+                if let Some(bytes) = bytes {
+                    show(Status::Download(done + bytes, total));
+                }
                 Ok(())
             }) {
                 check_cancel(stop)?;

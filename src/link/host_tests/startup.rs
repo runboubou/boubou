@@ -844,6 +844,78 @@ fn pause_and_quit_end_the_mac_setups_wait_for_a_connection_at_once() {
     }
 }
 
+/// Drops each connection while `lost`. Then it keeps them open, but sends nothing or, if `sends`,
+/// only the first bytes of a range.
+fn stalled_hub(lost: Arc<AtomicBool>, asked: Sender<()>, sends: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            if lost.load(Ordering::SeqCst) {
+                continue;
+            }
+            if sends {
+                let range = BufReader::new(&stream)
+                    .lines()
+                    .find_map(|line| Some(line.ok()?.split_once("bytes=")?.1.to_owned()))
+                    .unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let length = end.parse::<u64>().unwrap() + 1 - start.parse::<u64>().unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\n\
+                     Content-Range: bytes {range}/{LARGE}\r\n\r\n"
+                )
+                .unwrap();
+                stream.write_all(&[0; 64 << 10]).unwrap();
+            }
+            open.push(stream);
+            let _ = asked.send(());
+        }
+    });
+    port
+}
+
+/// Large enough to download in ranges, as the model weights do.
+const LARGE: u64 = 40 << 20;
+
+#[test]
+fn a_stalled_mac_download_shows_whether_bytes_arrive_and_stops_at_once() {
+    for (size, sends) in [(6, false), (LARGE, false), (LARGE, true)] {
+        let lost = Arc::new(AtomicBool::new(true));
+        let (asked, connections) = channel();
+        let port = stalled_hub(lost.clone(), asked, sends);
+        let files = json!([{"path": MODEL, "url": format!("http://127.0.0.1:{port}/model"),
+            "size": size, "sha256": ABCDEF}]);
+        let folder = Mailbox::new();
+        let stop = AtomicBool::new(false);
+        let window = Mutex::new(None);
+        thread::scope(|scope| {
+            let setup = scope.spawn(|| {
+                let show = |status| *window.lock().unwrap() = Some(status);
+                desktop::fetch_files(&folder.0, files, &stop, u32::MAX, &show)
+            });
+            let _quit = Quit(channel().0, &stop);
+            let shows = |status| *window.lock().unwrap() == Some(status);
+            until(|| shows(Status::Waiting));
+            lost.store(false, Ordering::SeqCst);
+            connections.recv_timeout(Duration::from_secs(20)).unwrap();
+            if sends {
+                until(|| shows(Status::Download(0, size)));
+            } else {
+                thread::sleep(Duration::from_millis(500));
+                assert!(shows(Status::Waiting));
+            }
+            let since = Instant::now();
+            stop.store(true, Ordering::SeqCst);
+            setup.join().unwrap().unwrap_err();
+            assert!(since.elapsed() < Duration::from_secs(5));
+        });
+    }
+}
+
 #[test]
 fn a_mac_download_that_no_connection_can_help_waits_for_the_person() {
     let fetch = |hub: &Hub, sha256: &str, retries| {
