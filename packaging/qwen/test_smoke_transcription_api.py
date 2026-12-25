@@ -109,32 +109,6 @@ class LinuxParakeet(unittest.TestCase):
 
 
 class CandidatePlatform(unittest.TestCase):
-    def test_package_defaults_to_mac_and_requires_exact_selected_version(self):
-        with TemporaryDirectory() as directory:
-            modules = Path(directory) / "node_modules"
-            launcher = modules / "boubou"
-            launcher.mkdir(parents=True)
-            executable = launcher / "cli.cjs"
-            executable.write_text("")
-            (launcher / "package.json").write_text(json.dumps({"name": "boubou", "version": "1.2.3"}))
-            for platform in ("darwin-arm64", "linux-x64"):
-                native = modules / f"boubou-{platform}"
-                native.mkdir()
-                (native / "package.json").write_text(json.dumps({"name": f"boubou-{platform}", "version": "1.2.3"}))
-                (native / "boubou").write_text("")
-            self.assertEqual(smoke.package(executable), modules / "boubou-darwin-arm64/qwen")
-            self.assertEqual(smoke.package(executable, platform="linux-x64"), modules / "boubou-linux-x64/qwen")
-            linux_metadata = modules / "boubou-linux-x64/package.json"
-            linux_metadata.write_text(json.dumps({"name": "boubou-linux-x64", "version": "1.2.4"}))
-            with self.assertRaises(smoke.SmokeError):
-                smoke.package(executable, platform="linux-x64")
-            self.assertEqual(smoke.package(executable), modules / "boubou-darwin-arm64/qwen")
-            with self.assertRaises(smoke.SmokeError):
-                smoke.package(executable, platform="linux-arm64")
-            (launcher / "package.json").write_text(json.dumps({"name": "boubou"}))
-            with self.assertRaises(smoke.SmokeError):
-                smoke.package(executable)
-
     def test_cold_cache_requires_matching_platform_and_verified_archive(self):
         data = b"synthetic archive"
         digest = hashlib.sha256(data).hexdigest()

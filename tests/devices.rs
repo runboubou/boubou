@@ -28,7 +28,6 @@ impl Home {
             .env_clear()
             .env("HOME", &self.0)
             .env("BOUBOU_HOME", self.cache())
-            .env("BOUBOU_NO_UPDATE_CHECK", "1")
             .args(args)
             .output()
             .unwrap()

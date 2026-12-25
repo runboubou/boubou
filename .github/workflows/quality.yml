@@ -49,10 +49,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # tests/packaging.rs runs the npm launcher.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -104,16 +100,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
       - name: Format
         run: cargo fmt --all -- --check
-      # Python and Node also succeed when tests are skipped. A full run ends in a bare OK, or in "skipped 0".
+      # Python also succeeds when tests are skipped. A full run ends in a bare OK, or in "skipped 0".
       - name: Review gate
         run: |
           set -o pipefail
@@ -129,13 +122,6 @@ jobs:
           set -o pipefail
           python3 -m unittest discover -s eval/memory 2>&1 | tee "$RUNNER_TEMP/tests.log"
           grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
-      - name: npm launcher
-        run: |
-          set -o pipefail
-          node --test packaging/cli.test.cjs | tee "$RUNNER_TEMP/tests.log"
-          grep -q ' skipped 0$' "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
-          # Node counts a file without tests as one test.
-          ! grep -q ' tests 1$' "$RUNNER_TEMP/tests.log" || { echo "::error::No tests ran"; exit 1; }
 
   linux:
     runs-on: ubuntu-24.04

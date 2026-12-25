@@ -16,9 +16,8 @@ POCKET = 'pocket-tts:english_2026-10'
 PREPARE = 'Prepare verified native candidate outside the checkout'
 PULL = 'Pull and verify model files'
 INFERENCE = 'Check offline speech inference through the loopback service'
-NPM = 'Install the npm candidate outside the checkout'
 RESTART = 'Check native Pocket speech and offline restart with the same warm cache'
-RELOCATION = 'Check native CLI without Node before and after relocation'
+RELOCATION = 'Check the archive before and after relocation'
 
 
 class EvidenceError(ValueError):
@@ -131,7 +130,7 @@ def shards_from_output(raw):
     return result
 
 
-def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards, reused):
+def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards):
     """Validate all pages of the attempt jobs API and return prerequisite records.
 
     Pages are decoded response objects, not a caller-selected subset. total_count
@@ -140,7 +139,6 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards, reused):
     positive(run_id, 'run id')
     positive(attempt, 'attempt')
     sha(checkout_sha)
-    require(reused == 'false', 'native runner must not be reused')
     selected = shards_from_output(shards)
     require(isinstance(pages, list) and pages, 'missing job pages')
     require(all(isinstance(p, dict) and isinstance(p.get('jobs'), list) and
@@ -190,7 +188,7 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards, reused):
         matches = [j for j in inference if isinstance(j.get('steps'), list) and
                    any(isinstance(s, dict) and s.get('name') == marker for s in j['steps'])]
         require(len(matches) == 1, 'missing or duplicate shard marker')
-        required = {marker: 'success', PREPARE: 'success', PULL: 'success', INFERENCE: 'success', NPM: 'skipped'}
+        required = {marker: 'success', PREPARE: 'success', PULL: 'success', INFERENCE: 'success'}
         if POCKET in profiles:
             required[RESTART] = 'success'
         record = verified(matches[0], ['macos-15'], required)
@@ -212,7 +210,7 @@ def api(path):
 def collect(config, *, fetch=api, root=ROOT, environ=None):
     """Validate producer outputs and downloaded archives; return only ledger-safe data.
 
-    config keys: version, format, shards, reused, linux_binary_sha256;
+    config keys: version, shards, linux_binary_sha256;
     published_runner_url is the address the Mac archive must name, or empty;
     artifacts maps linux/native/runner to {id, digest}; platforms maps
     darwin-arm64/linux-x64 to {archive_sha256, locks}, where locks is the
@@ -230,7 +228,6 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
     tag = config.get('tag', '')
     require(isinstance(tag, str), 'invalid tag')
     version = validate_version(cargo_version, config['version'], tag or 'v' + cargo_version)
-    require(config['format'] == 'native', 'candidate format is not native')
     run = fetch(f'actions/runs/{run_id}/attempts/{attempt}')
     identity = validate_run(run, repository=repository, run_id=run_id, attempt=attempt,
                             checkout_sha=checkout, ref=env['GITHUB_REF'], candidate=bool(tag))
@@ -248,7 +245,7 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
         require(response['jobs'], 'incomplete jobs')
         page += 1
     jobs = validate_jobs(pages, run_id=run_id, attempt=attempt, checkout_sha=checkout,
-                         shards=config['shards'], reused=config['reused'])
+                         shards=config['shards'])
     names = {'linux': 'boubou-linux-x64', 'native': 'boubou-native-cli', 'runner': 'qwen-native-runner'}
     artifacts = {}
     now = dt.datetime.now(dt.timezone.utc)

@@ -395,12 +395,6 @@ impl State {
                 ));
             }
         }
-        if let Some(notice) = crate::update::message() {
-            lines.push(String::new());
-            for line in tui::wrap(&notice, width.saturating_sub(4).max(1)) {
-                lines.push(format!("  {line}"));
-            }
-        }
         lines
     }
 

@@ -51,9 +51,7 @@ pub fn prepare(profile: &'static Profile, cache_dir: &Path, offline: bool) -> Re
 
     let context = || {
         format!(
-            "Cannot prepare {}. Run `{} pull {}` while online.",
-            profile.id,
-            crate::update::program(),
+            "Cannot prepare {0}. Run `boubou pull {0}` while online.",
             profile.id
         )
     };
@@ -201,8 +199,7 @@ pub fn status(profile: &Profile, cache_dir: &Path) -> Result<()> {
     );
     ensure!(
         ready && runtime_ready,
-        "Liquid assets are missing or invalid. Run `{} pull {}` while online.",
-        crate::update::program(),
+        "Liquid assets are missing or invalid. Run `boubou pull {}` while online.",
         profile.id
     );
     Ok(())
