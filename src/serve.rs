@@ -52,6 +52,7 @@ mod names;
 mod share;
 mod upload;
 
+use share::Sharing;
 pub(crate) use share::{Share, Temporary};
 
 const PAGE: &str = include_str!("serve.html");
@@ -608,13 +609,17 @@ impl Api {
         }
     }
 
-    /// Asks the runner, which takes up to ten seconds to say no.
     fn idle(&self, closing: &AtomicBool, until: Instant) -> io::Result<bool> {
+        self.ask("GET /private/idle", closing, until)
+    }
+
+    /// Asks the runner to confirm something, which takes up to ten seconds to say no.
+    fn ask(&self, what: &str, closing: &AtomicBool, until: Instant) -> io::Result<bool> {
         let mut runner = self.connect()?;
         runner.set_read_timeout(Some(WAITING))?;
         runner.set_write_timeout(Some(Duration::from_secs(1)))?;
         let mut request =
-            b"GET /private/idle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".to_vec();
+            format!("{what} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n").into_bytes();
         self.authorize(&mut request);
         request.extend_from_slice(b"\r\n");
         runner.write_all(&request)?;
@@ -1206,6 +1211,8 @@ pub struct Door {
     approvals_active: bool,
     input: RefCell<approval::Input>,
     menu: RefCell<approval::Menu>,
+    /// Ends the sharing of a private voice, and what to tell the person about it.
+    sharing: Option<(Sharing, Receiver<&'static str>)>,
     headless: bool,
     /// Tells the desk, and the thread that admits connections, that Boubou is stopping.
     closing: Arc<AtomicBool>,
@@ -1433,6 +1440,8 @@ impl Door {
             connections: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
         });
+        let share = desk.service().api().and_then(|api| api.share.clone());
+        let sharing = share.map(|share| Sharing::watch(share, &desk));
         let closing = desk.closing.clone();
         let weak = Arc::downgrade(&desk);
         let (admitted, arrivals) = mpsc::channel();
@@ -1474,6 +1483,7 @@ impl Door {
             approvals_active,
             input: RefCell::default(),
             menu: RefCell::default(),
+            sharing,
             headless,
             closing,
             admitting: RefCell::new(Some(admitting)),
@@ -1564,6 +1574,11 @@ impl Door {
             {
                 eprintln!("\r\n  {robot} stopped asking. No decision was kept.\r");
             }
+            for line in self.news() {
+                // Not on the line of a question, which is then shown again and needs a new answer.
+                let end = if shown.take().is_some() { "\r\n" } else { "" };
+                eprintln!("{end}  {line}\r");
+            }
             if let Some(key) = self.read_key(|line| eprintln!("  {line}\r"))? {
                 if key == Key::Plain(b'\x03') {
                     stopped.store(true, Ordering::SeqCst);
@@ -1595,6 +1610,12 @@ impl Door {
         })
     }
 
+    /// What the person has not been told yet about the shared voice.
+    fn news(&self) -> impl Iterator<Item = &'static str> {
+        let sharing = self.sharing.iter();
+        sharing.flat_map(|(_, news)| news.try_iter())
+    }
+
     /// Keep a single reader across questions, menu selections and phone calls.
     /// Crossterm can queue a late answer behind a cursor report or spin on EOF.
     fn read_key(&self, mut say: impl FnMut(&str)) -> Result<Option<Key>> {
@@ -1608,7 +1629,15 @@ impl Door {
         ensure!(read != 0, "The terminal closed.");
         let mut menu = self.menu.borrow_mut();
         let mut finished = false;
-        let key = self.input.borrow_mut().read(&keys[..read], |key| {
+        let sharing = self.sharing.as_ref();
+        let mut state = self.input.borrow_mut();
+        let key = state.read(&keys[..read], sharing.is_some(), |key| {
+            if let Some((sharing, _)) = sharing
+                && matches!(key, b'w' | b'W')
+            {
+                sharing.stop();
+                return true;
+            }
             if finished {
                 return true;
             }
@@ -1621,9 +1650,10 @@ impl Door {
 
     pub(crate) fn phone_event(
         &self,
-        say: impl FnMut(&str),
+        mut say: impl FnMut(&str),
     ) -> Result<Option<crossterm::event::Event>> {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        self.news().for_each(&mut say);
         let key = match self.read_key(say)? {
             Some(Key::Plain(b'\x03')) => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             // Give the rest of a split terminal report a chance to arrive
@@ -2489,7 +2519,7 @@ fn answer(
         };
         let shared = service
             .api()
-            .and_then(|api| api.share.as_ref())
+            .and_then(|api| api.share.as_deref())
             .filter(|_| access == Access::Key);
         // Liquid can never answer these, so the lasting refusal comes before the passing one.
         if matches!(*service, Service::Liquid(_))
@@ -2594,7 +2624,7 @@ fn answer(
                     ..
                 },
             ) => {
-                return match shared {
+                return match shared.filter(|voice| voice.on()) {
                     Some(voice) => json(&voice.listed(list)),
                     None => json(list),
                 };
@@ -2613,31 +2643,30 @@ fn answer(
                     transcription: api, ..
                 },
             ) => {
-                let end =
-                    if let Some(post) = upload::Post::new(api, path, &parsed, shared.is_some()) {
-                        if post.too_large() {
-                            return refuse(Refusal::BodyTooLarge, &mut stream);
-                        }
-                        if !api.runner_reserved() {
-                            return refuse(Refusal::RunnerUnavailable, &mut stream);
-                        }
-                        socket.set_read_timeout(Some(WAITING))?;
-                        let turn = match desk.turn(&mut stream, &mut request)? {
-                            Ok(turn) => turn,
-                            Err(reason) => return refuse(reason, &mut stream),
-                        };
-                        if !api.runner_reserved() {
-                            drop(turn);
-                            return refuse(Refusal::RunnerUnavailable, &mut stream);
-                        }
-                        let Some(_seat) = desk.seat(false) else {
-                            drop(turn);
-                            return refuse(Refusal::Busy, &mut stream);
-                        };
-                        post.relay(&mut stream, socket, &request[head..], cors, &desk.cancelled)?
-                    } else {
-                        upload::End::BadFraming
+                let end = if let Some(post) = upload::Post::new(api, path, &parsed, shared) {
+                    if post.too_large() {
+                        return refuse(Refusal::BodyTooLarge, &mut stream);
+                    }
+                    if !api.runner_reserved() {
+                        return refuse(Refusal::RunnerUnavailable, &mut stream);
+                    }
+                    socket.set_read_timeout(Some(WAITING))?;
+                    let turn = match desk.turn(&mut stream, &mut request)? {
+                        Ok(turn) => turn,
+                        Err(reason) => return refuse(reason, &mut stream),
                     };
+                    if !api.runner_reserved() {
+                        drop(turn);
+                        return refuse(Refusal::RunnerUnavailable, &mut stream);
+                    }
+                    let Some(_seat) = desk.seat(false) else {
+                        drop(turn);
+                        return refuse(Refusal::Busy, &mut stream);
+                    };
+                    post.relay(&mut stream, socket, &request[head..], cors, &desk.cancelled)?
+                } else {
+                    upload::End::BadFraming
+                };
                 // The turn and seat are free even if the client is still writing.
                 return match end {
                     upload::End::Done => Ok(None),
@@ -7082,7 +7111,7 @@ mod tests {
         assert!(ws.contains("Others on the network may hear") && ws.contains("Prefer WSS"));
         assert!(!wss.contains("unencrypted"));
         let mut input = approval::Input::default();
-        let mut read = |keys: &[u8]| input.read(keys, |_| false).decision();
+        let mut read = |keys: &[u8]| input.read(keys, false, |_| false).decision();
         for report in [
             b"\x1b[20;10R".as_slice(),
             b"\x9b20;10R",
@@ -7098,7 +7127,7 @@ mod tests {
         assert_eq!(read(b"yR"), Some(Decision::UntilExit));
         assert_eq!(read(b"r"), Some(Decision::Remember));
         assert_eq!(
-            input.read(b"LR1\r\x03", |_| panic!("Ctrl+C takes precedence")),
+            input.read(b"LR1\r\x03", true, |_| panic!("Ctrl+C takes precedence")),
             Key::Plain(b'\x03')
         );
     }
