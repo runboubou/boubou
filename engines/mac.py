@@ -486,7 +486,7 @@ def clone(profile, cache, manifest, *extra):
             os.replace(path.parent / f".{path.name}", path)
 
         def library(*options):
-            """The folder and its voices, each with the commands that use it, after `options`."""
+            """The folder and its voices after `options`."""
             done = subprocess.run([os.environ["BOUBOU_BIN"], "--voices-dir", CLONES, "voices", "--json", *options],
                                   capture_output=True, text=True)
             if done.returncode:
@@ -547,13 +547,8 @@ def clone(profile, cache, manifest, *extra):
             return listed
 
         @app.post("/folder/open")
-        def show(name: str = ""):
-            # Finder opens the folder, with a voice's launcher selected when one is named.
-            launcher = Path(CLONES, f"{name}.command")
-            if NAME.fullmatch(name) and launcher.is_file():
-                subprocess.run(["open", "-R", str(launcher)], check=False)
-            else:
-                subprocess.run(["open", CLONES], check=False)
+        def show():
+            subprocess.run(["open", CLONES], check=False)
             return Response(status_code=204)
 
         @app.get("/export")

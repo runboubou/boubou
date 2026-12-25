@@ -62,17 +62,13 @@
   #checks li::before { content: "✓"; color: var(--good); width: 18px; flex: none; text-align: center; }
   #checks li.warn::before { content: "⚠"; color: var(--warn); }
   .name { flex: 0 1 280px; min-width: 160px; }
-  code, .command { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88rem; }
-  .command { display: flex; gap: 8px; align-items: flex-start; background: var(--code); border-radius: 8px; padding: 8px 10px; }
-  .command span { flex: 1; overflow-wrap: anywhere; }
-  .command button { padding: 0 8px; font-size: .8rem; border-radius: 6px; font-family: system-ui, sans-serif; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88rem; }
   #voices li { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid var(--line); }
   #voices li:first-child { border-top: 0; }
   #voices li b { font-weight: 600; }
   #voices .tools { margin-left: auto; display: flex; gap: 2px; }
   #voices .tools button { border: 0; padding: 6px; background: none; }
   #voices .tools button:hover { background: var(--soft); }
-  #voices .tools .use { padding: 4px 10px; font-size: .9rem; border: 1px solid var(--line); margin-right: 6px; }
   #attention li { display: grid; gap: 2px; padding: 8px 0; border-top: 1px solid var(--line); }
   .where { display: flex; gap: 10px 14px; align-items: center; flex-wrap: wrap; padding: 12px 14px; border-radius: 10px; background: var(--soft); }
   .where > div { flex: 1 1 260px; min-width: 0; display: grid; gap: 2px; }
@@ -175,19 +171,6 @@
       <span class="muted" id="save-where"></span>
     </div>
     <p id="saved" role="status"></p>
-  </section>
-
-  <section id="use" hidden>
-    <div class="head">
-      <h2><span class="step">4</span>Talk with <span class="named" style="margin-left: .3em"></span></h2>
-    </div>
-    <p class="muted">Use this voice on this Mac. Boubou keeps cloned voices private from phones and API clients unless you share one.</p>
-    <div id="launcher" style="display: grid; gap: 8px" hidden>
-      <p class="muted">Double-click <b id="launcher-file"></b> in your voices folder.</p>
-      <button type="button" id="reveal" style="justify-self: start; padding: 4px 12px">Show in Finder</button>
-    </div>
-    <p class="muted">To talk from Terminal, run this command.</p>
-    <div class="command" id="talk"></div>
   </section>
 
   <section id="yours" hidden>
@@ -611,7 +594,6 @@
       await api('/voices', { method: 'POST', body: form });
       await list();
       say(`Saved as ${name} in ${listed.shown}. Only this Mac has it.`, 'good', 'saved');
-      use(name);
     } catch (error) {
       say(error.message, 'bad', 'saved');
     } finally {
@@ -632,32 +614,6 @@
       clearTimeout(fetching);
       control.disabled = false;
     }
-  }
-
-  // Fills `holder` with `command` and a button that copies it.
-  function copyable(holder, command) {
-    const text = document.createElement('span');
-    text.textContent = command;
-    const copy = button('Copy', async () => {
-      await navigator.clipboard.writeText(command);
-      copy.textContent = 'Copied';
-      setTimeout(() => { copy.textContent = 'Copy'; }, 1500);
-    });
-    holder.replaceChildren(text, copy);
-  }
-
-  // Show the local launcher and the equivalent Terminal command.
-  function use(name) {
-    const chosen = listed.voices.find((kept) => kept.name === name);
-    if (!chosen) return;
-    const talk = chosen.commands.find((each) => each.title === 'Talk');
-    for (const named of document.querySelectorAll('.named')) named.textContent = name;
-    $('launcher').hidden = !chosen.launcher;
-    $('launcher-file').textContent = `${name}.command`;
-    $('reveal').onclick = () => api(`/folder/open?name=${encodeURIComponent(name)}`, { method: 'POST' }).catch((error) => say(error.message, 'bad', 'archive'));
-    copyable($('talk'), talk.command);
-    $('use').hidden = false;
-    $('use').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
   async function download(name = '') {
@@ -735,13 +691,11 @@
         await api(`/voices/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch((error) => say(error.message, 'bad', 'archive'));
         list();
       }, 'trash');
-      const using = button('Use', () => use(name));
-      using.className = 'use';
       for (const [control, what] of [[listen, 'Play'], [keepIt, 'Export'], [remove, 'Delete']]) {
         control.title = `${what} ${name}`;
         control.setAttribute('aria-label', `${what} ${name}`);
       }
-      tools.append(using, listen, keepIt, remove);
+      tools.append(listen, keepIt, remove);
       row.append(tools);
       return row;
     }));
