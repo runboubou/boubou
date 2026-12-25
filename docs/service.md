@@ -4,17 +4,15 @@
 
 ## Before you install it
 
-1. Choose the service's command, for example `boubou serve kokoro:82m --headless --offline`. Add `--lan` to serve other computers on the network over HTTPS. Add `--port <port>` if 2682 is taken. Keep `--headless`: without it `serve` needs a terminal and refuses to start. A service cannot [share a cloned voice](../API.md#share-a-local-voice), because it would share it again after every restart. Keep `--offline`, so the service never downloads or checks for updates.
+1. Choose the service's command, for example `boubou serve kokoro:82m --headless --offline`. Add `--lan` to serve other computers on the network over HTTPS. Add `--port <port>` if 2682 is taken. Keep `--headless`: without it `serve` needs a terminal and refuses to start. A service cannot [share a cloned voice](../API.md#share-a-local-voice), because it would share it again after every restart. Keep `--offline`, so the service never downloads.
 2. In a terminal, run that command once without `--offline`. It downloads everything the command needs, including voices, other languages and pipeline options, which `boubou pull` does not fetch. Wait for its `Ready.` line, then stop it with Ctrl+C.
-3. Find the paths the service needs. They depend on [which copy of Boubou you use](native.md#see-which-copy-runs):
-   - **npm.** `command -v boubou` gives the npm launcher. The launcher is a node script, so the service also needs the directory of `command -v node` on its `PATH`.
-   - **Native.** Use the full path of the program, such as `/home/USER/.local/opt/boubou/boubou` on Linux or `/Users/USER/.local/opt/boubou/boubou` on a Mac. It needs neither Node.js nor the `PATH` setting of the example file.
+3. Use the full path of the program in the service. After [the usual install](native.md) it is `/home/USER/.local/opt/boubou/boubou` on Linux and `/Users/USER/.local/opt/boubou/boubou` on a Mac.
 
 The service keeps models and its key in Boubou's cache. That is `$XDG_CACHE_HOME/boubou` or `~/.cache/boubou` on Linux, and `~/Library/Caches/boubou` on macOS. A service manager may not pass on your shell's `XDG_CACHE_HOME`. If you set it, also set `BOUBOU_HOME` to the same `boubou` folder in the service file, so that the service and step 2 use one cache. The key file is `serve/key` in that folder. Keep it readable only by its owner.
 
 ## systemd (Linux)
 
-Copy [boubou.service](service/boubou.service) to `~/.config/systemd/user/boubou.service`. Replace the `PATH` and `ExecStart` values with yours. For a native copy, use the other `ExecStart` line in the file and delete the `PATH` line. Then run:
+Copy [boubou.service](service/boubou.service) to `~/.config/systemd/user/boubou.service`. Replace the path in `ExecStart` if yours differs. Then run:
 
 ```sh
 systemctl --user daemon-reload
@@ -26,11 +24,11 @@ To keep it running after you log out, run `loginctl enable-linger` once. Stop it
 
 - **`KillMode=mixed`.** systemd's default sends SIGTERM to every process in the unit at once, including the voice runner, so the runner stops before Boubou can finish requests. `mixed` sends SIGTERM only to Boubou. Boubou then stops the runner itself, and anything left at the timeout is killed.
 - **`TimeoutStopSec=20`.** A stop can take up to about 19 seconds: 5 for an audio request at the runner, about 1 for requests waiting their turn, up to 10 for the runner to exit and up to 3 to confirm that a killed runner is gone. The two runners of `--apis speech,transcription` stop at the same time, within the same limits.
-- **`Restart=on-failure`.** A stopped Boubou exits with status 0, or by SIGTERM through the npm launcher, and systemd counts both as clean. A start that fails exits with status 1, so only failures restart it. A failure that repeats, such as a missing download, restarts 10 seconds after each exit. The last lines in the journal give the error and the step that fixes it.
+- **`Restart=on-failure`.** A stopped Boubou exits with status 0 and a start that fails with status 1, so only failures restart it. A failure that repeats, such as a missing download, restarts 10 seconds after each exit. The last lines in the journal give the error and the step that fixes it.
 
 ## launchd (macOS)
 
-Copy [com.runboubou.boubou.plist](service/com.runboubou.boubou.plist) to `~/Library/LaunchAgents/`. Replace the paths and `USER` with yours. For a native copy, put its path in `ProgramArguments` and delete `EnvironmentVariables`. Then run:
+Copy [com.runboubou.boubou.plist](service/com.runboubou.boubou.plist) to `~/Library/LaunchAgents/`. Replace `USER` with yours. Then run:
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runboubou.boubou.plist
@@ -39,9 +37,9 @@ tail -f ~/Library/Logs/boubou.log
 
 Stop it with `launchctl bootout gui/$(id -u)/com.runboubou.boubou`. `bootout` unloads the job, and Boubou stops as described above.
 
-- **`KeepAlive` with `SuccessfulExit` false.** launchd starts Boubou again whenever it exits with anything but status 0. Through the npm launcher even a requested stop ends by SIGTERM, so `launchctl stop` or `launchctl kill` leads to a restart. Use `bootout` to stop it. A native copy exits with status 0 after a requested stop, so launchd leaves it stopped.
+- **`KeepAlive` with `SuccessfulExit` false.** launchd starts Boubou again whenever it exits with anything but status 0. After a requested stop it exits with status 0, so launchd leaves it stopped.
 - **`ThrottleInterval` 10.** launchd starts the job at most once every 10 seconds, counted from the previous start. A service that ran longer than that before failing starts again at once.
-- **`ExitTimeOut` 20.** Same budget as on systemd. launchd signals only the program it started. The npm launcher passes the stop to Boubou, and Boubou stops its voice runner itself.
+- **`ExitTimeOut` 20.** Same budget as on systemd. launchd signals only Boubou, which stops its voice runner itself.
 - **`StandardErrorPath`.** Boubou writes its ready line and errors to stderr. launchd needs an absolute path here.
 
 ## Home Assistant

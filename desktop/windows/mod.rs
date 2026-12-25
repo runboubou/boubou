@@ -19,6 +19,7 @@ mod window;
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
     log,
+    uninstall::DECISION,
     verify::install::{RUNNER, Release},
 };
 use clap::Parser;
@@ -37,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The runner that this build downloads, if all four are set. No workflow sets them yet.
+/// The runner that this build downloads, if all four are set.
 const RELEASE: Option<Release<'static>> = match Release::read(
     option_env!("BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL"),
     option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_URL"),
@@ -144,7 +145,7 @@ pub fn main() -> ExitCode {
     }
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
-        folder.join("decision"),
+        folder.join(DECISION),
         &tray::ASSISTANCE,
         &tray::RETRY_ACTIONS,
         &tray::ACTIONS,
@@ -231,8 +232,6 @@ struct Developer {
 struct Runner {
     source: Source,
     game_folders: Vec<PathBuf>,
-    /// Whether games get held speech. Only a developer's launch sets this (#695).
-    held_speech: bool,
     approved: Approved,
 }
 
@@ -242,7 +241,6 @@ impl Runner {
         Self {
             source: Source::Download(folder, release),
             game_folders: Vec::new(),
-            held_speech: false,
             approved: Approved::new(),
         }
     }
@@ -290,7 +288,6 @@ impl Developer {
         Ok(Some(Runner {
             source: Source::Installed(root, index, pin),
             game_folders: self.game_folders,
-            held_speech: true,
             approved,
         }))
     }
@@ -324,7 +321,6 @@ impl GameLink {
                         &runner.source,
                         &tray::CONTROLS,
                         runner.game_folders.clone(),
-                        runner.held_speech,
                         approvals,
                         flag.clone(),
                         typed,
@@ -409,15 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_launch_offers_no_held_speech() {
-        let digest = "0".repeat(64).leak();
-        let address = Some("https://example.com/runner");
-        let release = Release::read(address, address, Some("1"), Some(digest));
-        let runner = Runner::download("home".into(), release.unwrap().unwrap());
-        assert!(!runner.held_speech && runner.approved.is_empty());
-    }
-
-    #[test]
     fn the_license_texts_are_those_of_the_runner_in_use() {
         let digest = "0123456789abcdef".repeat(4).leak();
         let address = Some("https://example.com/runner");
@@ -474,7 +461,6 @@ mod tests {
             Ok(Some(Runner {
                 source: Source::Installed("r".into(), "i".into(), "d".into()),
                 game_folders: vec!["g1".into(), "g2".into()],
-                held_speech: true,
                 approved: Approved::new(),
             }))
         );

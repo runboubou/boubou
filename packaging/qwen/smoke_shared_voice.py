@@ -35,14 +35,13 @@ def serve(executable, folder, *options):
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
-    env = dict(os.environ, BOUBOU_NO_UPDATE_CHECK="1", BOUBOU_UPDATE_CHECKED="1")
     keyboard, terminal = os.openpty()
     try:
         with open(folder / "log", "w+b") as log:
             process = subprocess.Popen(
                 [str(executable), "--voices-dir", str(folder / "voices"), "serve", PROFILE, "--require-key",
                  "--local", "--port", str(port), *options],
-                stdin=terminal, stdout=log, stderr=log, env=env, start_new_session=True)
+                stdin=terminal, stdout=log, stderr=log, start_new_session=True)
             wrote = lambda: (folder / "log").read_text("utf-8", "replace")
             try:
                 deadline = time.monotonic() + api.START_TIMEOUT
@@ -50,7 +49,7 @@ def serve(executable, folder, *options):
                     require(process.poll() is None, "service failed before it was ready")
                     require(time.monotonic() < deadline, "startup timed out")
                     time.sleep(0.5)
-                yield port, api.private_key(Path(env["BOUBOU_HOME"])), wrote, lambda key: os.write(keyboard, key)
+                yield port, api.private_key(Path(os.environ["BOUBOU_HOME"])), wrote, lambda key: os.write(keyboard, key)
                 require(process.poll() is None, "service exited before shutdown")
             finally:
                 if process.poll() is None:

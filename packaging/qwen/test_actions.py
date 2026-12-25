@@ -15,6 +15,7 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import nltk
 from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCall, RealtimeConversationItemFunctionCallOutput,
 )
@@ -27,6 +28,9 @@ from speech_to_speech.pipeline.messages import GenerateResponseRequest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boubou_actions as actions
 import voice
+
+# On import, speech-to-speech downloads the NLTK data that the runner lacks. Later tests would then find it.
+nltk.download = Mock()
 
 LOOKUP = {"type": "function", "name": "lookup", "description": "Look up an entry.",
           "parameters": {"type": "object", "properties": {"n": {"type": "integer"}},
@@ -147,6 +151,42 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             receipt = await self.dispatch(**{flag: False})
             self.assertIs(getattr(receipt, flag + "_confirmed"), True)
             self.assertIs(getattr(self.cfg.session, flag), False)
+
+    async def test_a_reply_language_is_one_that_the_running_voice_speaks(self):
+        self.service.reply_languages = ["en", "es"]
+        receipt = await self.dispatch(instructions="Kept.")
+        self.assertNotIn("reply_language_confirmed", receipt.model_dump())
+        self.assertNotIn("reply_language", receipt.session.model_dump())
+        receipt = await self.dispatch(reply_language=" ES ", exact_instructions=True)
+        self.assertIs(receipt.model_dump()["reply_language_confirmed"], True)
+        self.assertIs(receipt.exact_instructions_confirmed, True)
+        self.assertEqual(receipt.session.reply_language, "es")
+        # Another update keeps it and shows it, without confirming it again.
+        receipt = await self.dispatch(tools=[])
+        self.assertEqual(receipt.session.reply_language, "es")
+        self.assertFalse(hasattr(receipt, "reply_language_confirmed"))
+        before = self.cfg.session.model_dump()
+        for asked in ("ko", "xx", "", "auto", "Spanish", "es-MX", True, 1, ["es"], {}):
+            with self.subTest(asked=asked):
+                error = (await self.dispatch(reply_language=asked, instructions="must not stick")).error
+                self.assertEqual((error.code, error.param, error.event_id),
+                                 ("invalid_value", "session.reply_language", "control"))
+                self.assertTrue(error.message.endswith(" speaks: en, es."), error.message)
+        for asked in ("es", None):
+            error = (await self.dispatch("response.create", reply_language=asked)).error
+            self.assertEqual((error.code, error.param), ("invalid_value", "response.reply_language"))
+        error = (await self.dispatch(reply_language_confirmed=True)).error
+        self.assertEqual(error.param, "session.reply_language_confirmed")
+        self.assertEqual((await self.dispatch(reply_language="en", exact_instructions=1)).type, "error")
+        self.assertEqual(self.cfg.session.model_dump(), before)
+        other = self.service._state(self.service.register()).runtime_config.session
+        self.assertFalse(hasattr(other, "reply_language"))
+        receipt = await self.dispatch(reply_language=None)
+        self.assertIs(receipt.reply_language_confirmed, True)
+        self.assertIsNone(receipt.session.model_dump()["reply_language"])
+        self.service.reply_languages = []
+        error = (await self.dispatch(reply_language="en")).error
+        self.assertIn("not known", error.message)
 
     async def test_only_the_connection_retains_the_model(self):
         import gc
@@ -905,7 +945,9 @@ class Decisions(unittest.TestCase):
                                block_regex=lm.build_block_regex(), enter_code=lm.ENTER_CODE, end_code=lm.END_CODE)
         response = RealtimeResponseCreateParams(output_modalities=[modality])
         text, calls, model = "", [], Model()
-        with (patch.object(lm, "find_json_tool_call_end", lm.find_json_tool_call_end),
+        # As voice.speak_by_sentence() does on a Mac.
+        with (patch.object(lm, "sent_tokenize_preserving_markdown_code", lambda text, _: actions.speech_pieces(text)),
+              patch.object(lm, "find_json_tool_call_end", lm.find_json_tool_call_end),
               patch.object(lm, "parse_json_tool_call_block", lm.parse_json_tool_call_block)):
             actions.read_text_calls(lm)
             try:
@@ -1746,24 +1788,52 @@ voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready())
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(done.stderr.splitlines()[-1:], ["ready"], done.stderr[-4000:])
 
-    def test_only_the_selected_kokoro_voice_asks_for_english_again(self):
+    def test_the_selected_voice_decides_the_rule_and_the_languages(self):
         class Installed(Exception):
             pass
 
-        for profile, extra, rule, kokoro in (
-                ("kokoro", (), "Always reply in English.", True),
-                ("kokoro", ("--tts", "pocket"), "Always reply in English.", False),
-                ("pocket", ("--tts=kokoro",), "Always reply in English.", True),
-                ("kokoro", ("--kokoro-lang-code", "auto"), voice.KOKORO_RULE, True)):
+        steps = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
+                 "drop_failure_text", "speak_by_sentence", "use_listener", "set_reply_language")
+        # Kokoro and Supertonic read each reply in its own language, also if their rule names one.
+        for profile, extra, rule, kokoro, language in (
+                ("kokoro", (), "Always reply in English.", True, None),
+                ("kokoro", ("--tts", "pocket"), "Always reply in English.", False, "en"),
+                ("pocket", ("--tts=kokoro",), "Always reply in English.", True, None),
+                ("kokoro", ("--kokoro-lang-code", "auto"), voice.KOKORO_RULE, True, None),
+                ("pocket", ("--pocket_tts_language", "french_24l"), "Always reply in French.", False, "fr"),
+                ("qwen3", ("--qwen3_tts_language", "german"), "Always reply in German.", False, "de"),
+                ("qwen3", ("--qwen3_tts_language", "auto"), "Reply in the language of the user's latest message.",
+                 False, None),
+                ("supertonic", ("--supertonic_tts_lang", "fr"), "Always reply in French.", False, None)):
             with self.subTest(profile=profile, extra=extra), patch.dict(os.environ), \
                     patch.object(sys, "pycache_prefix", sys.pycache_prefix), \
+                    patch.dict(sys.modules, {"speech_to_speech.s2s_pipeline": Mock()}), \
                     patch.object(voice, "private_channel", lambda: (nullcontext(), "a" * 64)), \
-                    patch.object(voice, "set_reply_language", side_effect=Installed) as install:
+                    patch.multiple(voice, **{step: Mock() for step in steps}), \
+                    patch.object(voice, "wait_for_speech", side_effect=Installed) as wait:
                 os.environ.pop("BOUBOU_REPLY_LANGUAGE", None)
                 with self.assertRaises(Installed):
                     voice.run("serve", "test", "cache", "manifest", *extra,
                               prepare=lambda *_: (["--tts", profile], nullcontext()))
-                install.assert_called_once_with(rule, kokoro=kokoro)
+                voice.set_reply_language.assert_called_once_with(rule, kokoro=kokoro)
+                self.assertEqual(wait.call_args.kwargs["language"], language)
+
+    def test_the_languages_of_the_running_voice(self):
+        from speech_to_speech.speech_languages import SpeechLanguageCapabilities
+        from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES
+
+        def languages(codes, language=None, *, backend=None, session=None):
+            return voice.reply_languages(SimpleNamespace(
+                handlers=[SimpleNamespace(), SimpleNamespace(backend=backend)], service=SimpleNamespace(
+                    tts_supported_languages=session,
+                    tts_language_capabilities=SpeechLanguageCapabilities(languages=codes))), language)
+
+        self.assertEqual(languages(KOKORO_NATIVE_LANGUAGES, backend="mlx"),
+                         ["en", "es", "fr", "hi", "it", "ja", "pt", "zh"])
+        self.assertEqual(languages(KOKORO_NATIVE_LANGUAGES, backend="kokoro"), ["en", "es", "fr", "it", "pt"])
+        self.assertEqual(languages({"en", "zh"}, "en"), ["en"])
+        self.assertEqual(languages(None, session={"de", "en", "na"}), ["de", "en"])
+        self.assertEqual(languages(None), [])
 
 
 if __name__ == "__main__":

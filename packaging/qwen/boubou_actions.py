@@ -63,6 +63,11 @@ def handled(items):
 SESSION_FLAGS = "decision_turns", "exact_instructions", "app_reply_length"
 
 
+def language_code(value):
+    """The language code that an app sent, as in `en`. Case and surrounding spaces do not matter."""
+    return value.strip().lower() if isinstance(value, str) else None
+
+
 def negotiate(dispatch, load, *, link=False):
     """Check raw choices before either upstream parser can discard or reject a named choice."""
     gate = threading.Lock()
@@ -101,7 +106,7 @@ def negotiate(dispatch, load, *, link=False):
             return await reject(str(exc), "Invalid tools or tool choice.")
         for confirmation in (*(flag + "_confirmed" for flag in SESSION_FLAGS), "decision_model_confirmed",
                              "context_budget_confirmed", "max_output_tokens_confirmed", "host_deadlines_confirmed",
-                             "long_reply_confirmed"):
+                             "long_reply_confirmed", "reply_language_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
         budget = cap = None
@@ -132,16 +137,27 @@ def negotiate(dispatch, load, *, link=False):
                 return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
         long_reply = link and field == "session" and getattr(unit.service, "long_reply", None)
-        flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
+        flags = {flag: settings[flag] for flag in (*SESSION_FLAGS, "reply_language") if flag in settings}
         if ("decision_model" not in settings and not flags and budget is None and cap is None
                 and not host_deadlines and not long_reply):
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
-        for flag, asked in flags.items():
-            if field != "session" or type(asked) is not bool:
+        for flag in SESSION_FLAGS:
+            if flag in flags and (field != "session" or type(flags[flag]) is not bool):
                 return await reject(flag, "Choose true or false on the session.")
+        if "reply_language" in flags:
+            if field != "session":
+                return await reject("reply_language", "Choose the reply language on the session.")
+            if flags["reply_language"] is not None:
+                code, languages = language_code(flags["reply_language"]), unit.service.reply_languages
+                if code not in languages:
+                    return await reject("reply_language", (
+                        f"Choose null or a language that the running voice speaks: {', '.join(languages)}."
+                        if languages else "The languages of the running voice are not known. Omit reply_language."))
+                flags["reply_language"] = code
+                raw = dict(raw, session=dict(settings, reply_language=code))
         turns = settings.get("decision_turns", getattr(cfg.session, "decision_turns", False))
         strategy = settings.get("decision_model", getattr(cfg.session, "decision_model", "disabled"))
         if turns and strategy == "enabled":
@@ -265,7 +281,7 @@ def link_turn(config, context_mark, event_mark):
     Return each item's turn, the current turn and the turns with a result that may still wait for its reply."""
     items = config.chat.copy().buffer
     known = getattr(config, "_boubou_turns", {})
-    # Input for this request follows everything an earlier request saw. A new summary of old turns does not.
+    # Input for this request follows everything an earlier request saw.
     start = next((i for i in range(len(items), 0, -1) if items[i - 1].id in known), 0)
     fresh = items[start:]
     users = [item for item in fresh if getattr(item, "role", None) == "user"]
@@ -309,32 +325,68 @@ def link_turn(config, context_mark, event_mark):
     return turns, current, waiting
 
 
-def older_turns(chat, turns, current, waiting, summary):
-    """The items of each turn that can go, oldest first, in three groups. Ordinary turns go first,
-    then the runner's summary of old history, then the turns with a waiting result."""
-    older, summarized, kept = {}, {}, {}
-    new_summary = None
+def public_turns(chat, known):
+    """Assign every history item of a public session to its turn, and pick the current one.
+
+    A turn is what the app and the user added since the last reply, with the reply, calls and results that
+    followed. `known` holds the turns of the last request that was not cancelled. Its input ends a turn even
+    without a reply in the history. Return each item's turn, the current turn, the turns to keep the longest and
+    the turns to remember. Only the first count a turn as current when it got a result since the last reply.
+
+    An assistant message or a call that the app adds looks like a reply and ends a turn too. No reply has answered
+    the turns before it, so those with input that `known` lacks are kept the longest."""
+    turns, calls, fresh = {}, {}, set()
+    turn, answered = chat.buffer[0].id if chat.buffer else None, True
+    results = set()  # The turns with a result that came after the last reply.
     for item in chat.buffer:
-        role, turn = getattr(item, "role", None), turns.get(item.id)
-        if summary is not None and role == "user" and item.content[:1] and item.content[0].text == summary:
-            if turn is None:  # It arrived after the request was queued. Its other half comes next.
-                turn = new_summary = item.id
-            summarized[turn] = []
-        else:
-            if turn is None and role == "assistant":
-                turn = new_summary
-            new_summary = None
-        if turn is None or turn == current:  # Other input that arrived after that has no turn yet.
+        owner = turn
+        if item.type == "function_call_output":
+            owner = calls.get(item.call_id, turn)
+            if item.id not in known:
+                results.add(owner)
+                fresh.add(owner)
+        elif item.type == "function_call" or getattr(item, "role", None) == "assistant":
+            answered = True
+            results.clear()
+            if item.type == "function_call":
+                calls[item.call_id] = turn
+        elif item.id in known:
+            owner = turn = known[item.id]
+            answered = True
+        elif answered:
+            owner = turn = item.id
+            answered = False
+            fresh.add(turn)
+        turns[item.id] = owner
+    current = {item: turn if owner in results else owner for item, owner in turns.items()}
+    return current, turn, fresh - {turn}, turns
+
+
+def older_turns(chat, turns, current, waiting):
+    """The items of each turn that can go, oldest first, in two groups. Those of `waiting` turns go last."""
+    older, kept = {}, {}
+    for item in chat.buffer:
+        turn = turns.get(item.id)
+        if turn is None or turn == current:  # Input that arrived after the request was queued has no turn yet.
             continue
-        group = summarized if turn in summarized else kept if turn in waiting else older
-        group.setdefault(turn, []).append(item)
-    return [list(group.values()) for group in (older, summarized, kept)]
+        (kept if turn in waiting else older).setdefault(turn, []).append(item)
+    return [list(group.values()) for group in (older, kept)]
 
 
-def forget(chat, ids):
-    """Remove whole turns from a chat, keeping the runner's own count of user messages right."""
+def lost_calls(chat):
+    """The IDs of the running calls that are not in the history, oldest first. Their turn was removed, or the app
+    added them. Every prompt still lists them."""
+    chat = chat.copy()
+    present = {item.call_id for item in chat.buffer if item.type == "function_call"}
+    return [call for call in chat._pending_tool_calls if call not in present]
+
+
+def forget(chat, ids, calls=()):
+    """Remove whole turns and these lost calls from a chat, keeping the runner's own count of user messages right.
+    A call in a removed turn that still runs comes back with its result. A lost call that is forgotten does not."""
     with chat._lock:
-        chat._rollback_generation_locked(ids, set())
+        # A result that came in the meantime stays, with its call.
+        chat._rollback_generation_locked(ids, chat._pending_tool_calls.keys() & calls)
 
 
 def snapshot(request, isolated, context_mark, event_mark, link):

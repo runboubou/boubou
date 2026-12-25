@@ -59,9 +59,18 @@ pub(crate) struct NoSpace(pub(super) u64);
 
 impl std::fmt::Display for NoSpace {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let megabytes = self.0.div_ceil(1_000_000);
-        write!(formatter, "Free up {megabytes} MB and try again.")
+        write!(formatter, "Free up {}, then try again.", size(self.0))
     }
+}
+
+/// Rounded up, so that a small file is not "0 MB" and enough space is freed.
+pub(crate) fn size(bytes: u64) -> String {
+    let megabytes = bytes.div_ceil(1_000_000);
+    if megabytes < 1000 {
+        return format!("{megabytes} MB");
+    }
+    let tenths = megabytes.div_ceil(100);
+    format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -443,7 +452,7 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
 pub(super) mod download;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod install;
-mod prepare;
+pub(super) mod prepare;
 
 /// A Link launch may name its own empty local folder before the download.
 /// Only a completed check of that folder permits one enable on this launch.

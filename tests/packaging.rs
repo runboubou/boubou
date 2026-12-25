@@ -40,14 +40,8 @@ fn write_program(path: &Path, text: &str) {
     );
 }
 
+/// An unpacked archive: the binary, with its Qwen manifests and scripts in `qwen/`.
 struct Package(PathBuf);
-
-/// npm installs this computer's binary as the launcher's optional dependency.
-const PLATFORM: &str = if cfg!(target_os = "macos") {
-    "boubou-darwin-arm64"
-} else {
-    "boubou-linux-x64"
-};
 
 impl Package {
     fn new() -> Self {
@@ -62,93 +56,25 @@ impl Package {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("cli.cjs"), include_str!("../packaging/cli.cjs")).unwrap();
-        fs::write(
-            root.join("package.json"),
-            include_str!("../packaging/package.json"),
-        )
-        .unwrap();
-        // Every copy of the launcher below `root` finds this platform package, as Node resolves it.
-        let native = root.join("node_modules").join(PLATFORM);
-        fs::create_dir_all(&native).unwrap();
-        fs::write(
-            native.join("package.json"),
-            serde_json::json!({"name": PLATFORM, "version": env!("CARGO_PKG_VERSION")}).to_string(),
-        )
-        .unwrap();
         // macOS checks every fresh copy of the binary on its first start, one copy after another,
         // which made parallel fixtures wait for each other. A hard link starts at once.
-        let (built, binary) = (env!("CARGO_BIN_EXE_boubou"), native.join("boubou"));
+        let (built, binary) = (env!("CARGO_BIN_EXE_boubou"), root.join("boubou"));
         if fs::hard_link(built, &binary).is_err() {
             fs::copy(built, &binary).unwrap();
         }
         Self(root)
     }
 
-    /// The platform package: the binary, with its Qwen manifests and scripts in `qwen/`.
-    fn native(&self) -> PathBuf {
-        self.0.join("node_modules").join(PLATFORM)
-    }
-
     fn command(&self) -> Command {
-        self.placed("")
-    }
-
-    /// The launcher as npx runs it on a person's computer: from a copy under its cache's
-    /// `_npx` folder.
-    fn npx(&self) -> Command {
-        self.placed("_npx/0/node_modules/boubou")
-    }
-
-    /// The launcher run from a copy of the package in `folder`. No test reaches the real registry.
-    fn placed(&self, folder: &str) -> Command {
-        let copy = self.0.join(folder);
-        if !copy.exists() {
-            fs::create_dir_all(&copy).unwrap();
-            for file in ["cli.cjs", "package.json"] {
-                fs::hard_link(self.0.join(file), copy.join(file)).unwrap();
-            }
-        }
-        let mut command = Command::new("node");
+        let mut command = Command::new(self.0.join("boubou"));
         command
-            .arg(copy.join("cli.cjs"))
             .env("BOUBOU_HOME", self.0.join("cache"))
-            .env("BOUBOU_VOICES_DIR", self.0.join("voices"))
-            .env("BOUBOU_NO_UPDATE_CHECK", "1")
-            .env_remove("BOUBOU_UPDATE_CHECKED")
-            .env_remove("BOUBOU_NPM");
-        command
-    }
-
-    /// Complete a launcher-owned check without contacting npm or installing a different binary.
-    fn checking(&self, mut command: Command) -> Command {
-        let bin = self.0.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let tags = serde_json::json!({"latest": env!("CARGO_PKG_VERSION")});
-        write_program(
-            &bin.join("npm"),
-            &format!("#!/bin/sh\nprintf 'checked\\n' >> \"$0.calls\"\nprintf '%s\\n' '{tags}'\n"),
-        );
-        command
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-            )
-            .env_remove("BOUBOU_NO_UPDATE_CHECK")
-            .env_remove("npm_config_offline")
-            .env_remove("CI");
+            .env("BOUBOU_VOICES_DIR", self.0.join("voices"));
         command
     }
 
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
-    }
-
-    fn script(&self, text: &str) {
-        let path = self.native().join("boubou");
-        // Writing through the link would overwrite the built binary.
-        fs::remove_file(&path).unwrap();
-        write_program(&path, text);
     }
 }
 
@@ -156,16 +82,6 @@ impl Drop for Package {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-/// What a copy npx started calls itself: npx and the tag npm publishes this version under.
-fn npx_boubou() -> String {
-    let channel = env!("CARGO_PKG_VERSION_PRE")
-        .split('.')
-        .next()
-        .filter(|channel| !channel.is_empty())
-        .unwrap_or("latest");
-    format!("npx boubou@{channel}")
 }
 
 const MENU: &[&str] = &[
@@ -184,26 +100,11 @@ struct Prompt {
 
 impl Prompt {
     fn new(package: &Package, no_color: bool, args: &[&str]) -> Self {
-        Self::start(package, package.command(), no_color, args, true)
+        Self::start(package, no_color, args, true)
     }
 
-    /// Starts the native binary; without `controlling`, closing the terminal sends no SIGHUP.
-    fn native(package: &Package, controlling: bool) -> Self {
-        let mut command = Command::new(package.native().join("boubou"));
-        command
-            .env("BOUBOU_VOICES_DIR", package.0.join("voices"))
-            .env("BOUBOU_NO_UPDATE_CHECK", "1")
-            .env_remove("BOUBOU_NPM");
-        Self::start(package, command, false, &[], controlling)
-    }
-
-    fn start(
-        package: &Package,
-        mut command: Command,
-        no_color: bool,
-        args: &[&str],
-        controlling: bool,
-    ) -> Self {
+    /// Without `controlling`, closing the terminal sends no SIGHUP.
+    fn start(package: &Package, no_color: bool, args: &[&str], controlling: bool) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -249,6 +150,7 @@ impl Prompt {
             &bin.join("open"),
             "#!/bin/sh\nprintf %s \"$1\" > \"$0.address\"\n",
         );
+        let mut command = package.command();
         command
             .args([
                 "--cache-dir",
@@ -289,7 +191,7 @@ impl Prompt {
     }
 
     fn expect(&mut self, choices: &[&str]) {
-        // Parallel fixtures launch fresh Node/native copies on busy macOS workers.
+        // Parallel fixtures launch fresh copies on busy macOS workers.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let mut buffer = [0; 8192];
@@ -303,7 +205,7 @@ impl Prompt {
             }
             assert!(
                 Instant::now() < deadline,
-                "Missing {choices:?} (launcher status: {:?}): {}",
+                "Missing {choices:?} (status: {:?}): {}",
                 self.child.try_wait().unwrap(),
                 self.output
             );
@@ -314,23 +216,6 @@ impl Prompt {
     fn send(&mut self, text: &[u8]) {
         self.output.clear();
         self.master.write_all(text).unwrap();
-    }
-
-    /// Everything the program prints until it exits.
-    fn rest(&mut self) -> String {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let exited = self.child.try_wait().unwrap().is_some();
-            let mut buffer = [0; 8192];
-            match self.master.read(&mut buffer) {
-                Ok(n) if n > 0 => self.output.push_str(&String::from_utf8_lossy(&buffer[..n])),
-                _ if exited => return std::mem::take(&mut self.output),
-                _ => {
-                    assert!(Instant::now() < deadline, "No exit: {}", self.output);
-                    thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
     }
 
     fn exit_within(&mut self, limit: Duration) -> std::process::ExitStatus {
@@ -423,7 +308,7 @@ fn guided_start_accepts_a_pasted_offline_command_after_an_error() {
     prompt.send(b"unknown\r");
     prompt.expect(&["Model not supported"]);
     assert!(!package.0.join("menu-cache").exists());
-    prompt.send(b"\x15\x1b[200~npx --yes --cache \"$HOME/a cache\" boubou@beta run LFM3-Audio-2B --offline\x1b[201~\r");
+    prompt.send(b"\x15\x1b[200~boubou run LFM3-Audio-2B --offline\x1b[201~\r");
     prompt.expect(&["offline mode is enabled"]);
     assert!(prompt.output.contains("run `boubou` again"));
     assert_eq!(prompt.finish().code(), Some(1));
@@ -434,7 +319,7 @@ fn guided_start_accepts_a_pasted_offline_command_after_an_error() {
 #[test]
 fn guided_start_runs_a_pasted_command_that_names_a_voice() {
     let package = Package::new();
-    let release = package.native().join("qwen");
+    let release = package.0.join("qwen");
     fs::create_dir(&release).unwrap();
     // Empty manifests list the packaged voices and stop a run before it downloads.
     fs::write(release.join("runtime.json"), "{}").unwrap();
@@ -443,9 +328,9 @@ fn guided_start_runs_a_pasted_command_that_names_a_voice() {
     prompt.expect(MENU);
     prompt.send(b"\x1b[A\r");
     prompt.expect(&["Paste a run command"]);
-    prompt.send(b"npx boubou@beta run qwen3-tts:0.6b-customvoice --voice nobody\r");
+    prompt.send(b"boubou run qwen3-tts:0.6b-customvoice --voice nobody\r");
     prompt.expect(&["No voice is named nobody"]);
-    prompt.send(b"\x15npx boubou@beta run qwen3-tts:0.6b-customvoice --voice ono_anna\r");
+    prompt.send(b"\x15boubou run qwen3-tts:0.6b-customvoice --voice ono_anna\r");
     prompt.expect(&["Invalid packaged modular runtime manifest"]);
     assert_eq!(prompt.finish().code(), Some(1));
     assert!(!package.0.join("menu-cache").exists());
@@ -454,7 +339,7 @@ fn guided_start_runs_a_pasted_command_that_names_a_voice() {
 #[test]
 fn guided_start_offers_to_clone_a_voice_above_the_library() {
     let package = Package::new();
-    let release = package.native().join("qwen");
+    let release = package.0.join("qwen");
     fs::create_dir(&release).unwrap();
     fs::write(release.join("runtime.json"), "{}").unwrap();
     fs::write(release.join("models.json"), "[]").unwrap();
@@ -467,104 +352,11 @@ fn guided_start_offers_to_clone_a_voice_above_the_library() {
 }
 
 #[test]
-fn guided_start_through_npx_shows_commands_that_can_be_typed() {
-    let package = Package::new();
-    let npx = npx_boubou();
-    let mut prompt = Prompt::start(&package, package.npx(), true, &[], true);
-    prompt.expect(MENU);
-    prompt.expect(&["ctrl+c exit"]);
-    // The run box shows only when a voice fits this Mac.
-    assert_eq!(
-        prompt.output.contains("Run locally"),
-        prompt.output.contains(&format!("{npx} run ")),
-        "{}",
-        prompt.output
-    );
-    assert!(!prompt.output.contains("boubou run "), "{}", prompt.output);
-    prompt.send(b"\x1b[A\r");
-    prompt.expect(&["Paste a run command"]);
-    prompt.send(b"LFM3-Audio-2B --offline\r");
-    prompt.expect(&["offline mode is enabled"]);
-    // The checklist breaks the longer command at a space.
-    assert!(prompt.output.contains(&format!(" {npx} run")));
-    assert!(prompt.output.contains(" LFM3-Audio-2B --offline"));
-    assert!(prompt.output.contains(&format!("run `{npx}` again")));
-    assert!(
-        prompt
-            .output
-            .contains(&format!("Run `{npx} pull LFM3-Audio-2B` while online."))
-    );
-    assert_eq!(prompt.finish().code(), Some(1));
-}
-
-#[test]
-fn npm_launcher_does_not_repeat_a_stale_native_update_notice_after_its_check() {
-    let package = Package::new();
-    let cache = package.0.join("menu-cache");
-    fs::create_dir(&cache).unwrap();
-    fs::write(cache.join("npm-tags.json"), r#"{"latest":"99.0.0"}"#).unwrap();
-    // The launcher checks first; the Rust notice cache from older versions no longer applies.
-    for command in [package.npx(), package.placed("lib/node_modules/boubou")] {
-        // Each start asks npm, as if the launcher's hour had passed.
-        let _ = fs::remove_file(cache.join("npm/checked"));
-        let output = Prompt::start(
-            &package,
-            package.checking(command),
-            true,
-            &["run", "LFM3-Audio-2B", "--input", "missing.wav"],
-            true,
-        )
-        .rest();
-        assert!(output.contains("Cannot read"), "{output}");
-        assert!(!output.contains("is out"), "{output}");
-    }
-    assert_eq!(
-        fs::read_to_string(package.0.join("bin/npm.calls")).unwrap(),
-        "checked\nchecked\n"
-    );
-}
-
-#[test]
-fn guided_start_ignores_stale_native_update_notices_after_the_launcher_check() {
-    let package = Package::new();
-    let cache = package.0.join("menu-cache");
-    fs::create_dir(&cache).unwrap();
-    fs::write(cache.join("npm-tags.json"), r#"{"latest":"99.0.0"}"#).unwrap();
-    for command in [package.npx(), package.placed("lib/node_modules/boubou")] {
-        let _ = fs::remove_file(cache.join("npm/checked"));
-        let mut prompt = Prompt::start(&package, package.checking(command), true, &[], true);
-        prompt.expect(MENU);
-        prompt.expect(&["ctrl+c exit"]);
-        assert!(!prompt.output.contains("is out"), "{}", prompt.output);
-        assert!(prompt.child.try_wait().unwrap().is_none());
-        prompt.send(b"\x03");
-        assert_eq!(prompt.finish().code(), Some(130));
-    }
-    assert_eq!(
-        fs::read_to_string(package.0.join("bin/npm.calls")).unwrap(),
-        "checked\nchecked\n"
-    );
-}
-
-#[test]
-fn guided_start_restores_the_terminal_when_the_launcher_is_terminated() {
-    let package = Package::new();
-    let mut prompt = Prompt::new(&package, false, &[]);
-    prompt.expect(MENU);
-    assert_eq!(
-        unsafe { libc::kill(prompt.child.id() as i32, libc::SIGTERM) },
-        0
-    );
-    assert_eq!(prompt.finish().signal(), Some(15));
-    assert!(!package.0.join("menu-cache").exists());
-}
-
-#[test]
 fn guided_start_exits_when_its_terminal_closes() {
     let package = Package::new();
     // A closed window hangs up its session; an orphaned process may keep a dead terminal instead.
     for controlling in [true, false] {
-        let mut prompt = Prompt::native(&package, controlling);
+        let mut prompt = Prompt::start(&package, false, &[], controlling);
         prompt.expect(MENU);
         prompt._slave = fs::File::open("/dev/null").unwrap();
         prompt.master = fs::File::open("/dev/null").unwrap();
@@ -579,21 +371,23 @@ fn guided_start_exits_when_its_terminal_closes() {
 }
 
 #[test]
-fn guided_start_exits_promptly_when_terminated() {
+fn guided_start_restores_the_terminal_promptly_when_terminated() {
     let package = Package::new();
-    let mut prompt = Prompt::native(&package, true);
+    let mut prompt = Prompt::new(&package, false, &[]);
     prompt.expect(MENU);
     assert_eq!(
         unsafe { libc::kill(prompt.child.id() as i32, libc::SIGTERM) },
         0
     );
     assert_eq!(prompt.exit_within(Duration::from_secs(2)).code(), Some(130));
+    prompt.finish();
+    assert!(!package.0.join("menu-cache").exists());
 }
 
 #[test]
 fn guided_start_redraws_when_the_terminal_resizes() {
     let package = Package::new();
-    let mut prompt = Prompt::native(&package, true);
+    let mut prompt = Prompt::new(&package, false, &[]);
     prompt.expect(MENU);
     prompt.output.clear();
     let size = libc::winsize {
@@ -613,7 +407,7 @@ fn guided_start_redraws_when_the_terminal_resizes() {
 #[test]
 fn guided_start_filters_incompatible_packaged_voices_before_download() {
     let package = Package::new();
-    let release = package.native().join("qwen");
+    let release = package.0.join("qwen");
     fs::create_dir(&release).unwrap();
     fs::write(
         release.join("runtime.json"),
@@ -699,7 +493,7 @@ fn packaged_qwen_recovers_partial_assets_and_starts_its_server_offline() {
         return;
     }
     let package = Package::new();
-    let release = package.native().join("qwen");
+    let release = package.0.join("qwen");
     let cache = package.0.join("menu-cache/qwen");
     fs::create_dir(&release).unwrap();
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
@@ -742,8 +536,7 @@ printf 'selected: %s\n' "$@" "reply $BOUBOU_REPLY_LANGUAGE" "hub offline $HF_HUB
     fs::write(snapshot.join("tts.bin.part"), asset).unwrap();
     // The fixture runner exits instead of serving; Boubou reports its arguments and output.
     // Its interpreter runs the conversation script the package carries beside the manifest.
-    let entry = fs::canonicalize(&release).unwrap().join("mac.py");
-    let entry = format!("selected: {}", entry.display());
+    let entry = format!("selected: {}", release.join("mac.py").display());
     let mut prompt = Prompt::new(&package, true, &["run", id, "--offline"]);
     for line in [
         "The modular voice runner stopped",
@@ -799,7 +592,7 @@ printf 'selected: %s\n' "$@" "reply $BOUBOU_REPLY_LANGUAGE" "hub offline $HF_HUB
 #[test]
 fn qwen_package_lists_its_models_and_doctor_is_read_only() {
     let package = Package::new();
-    let release = package.native().join("qwen");
+    let release = package.0.join("qwen");
     fs::create_dir(&release).unwrap();
     fs::write(
         release.join("runtime.json"),
@@ -870,7 +663,7 @@ fn qwen_package_lists_its_models_and_doctor_is_read_only() {
 #[test]
 fn modular_profiles_check_file_input_before_downloading() {
     let package = Package::new();
-    let release = package.native().join("qwen");
+    let release = package.0.join("qwen");
     fs::create_dir(&release).unwrap();
     fs::write(release.join("runtime.json"), "{}").unwrap();
     fs::write(release.join("models.json"), "[]").unwrap();
@@ -898,7 +691,7 @@ fn modular_profiles_check_file_input_before_downloading() {
 }
 
 #[test]
-fn npm_launcher_runs_the_native_cli_and_rejects_unknown_models() {
+fn unknown_models_and_unusable_options_leave_no_cache() {
     let package = Package::new();
     let version = package.run(&["--version"]);
     assert!(version.status.success());
@@ -1007,73 +800,6 @@ fn npm_launcher_runs_the_native_cli_and_rejects_unknown_models() {
 }
 
 #[test]
-fn help_and_hints_name_the_command_that_started_boubou() {
-    let package = Package::new();
-    let cache = package.0.join("empty-cache");
-    let text = |mut command: Command, args: &[&str]| {
-        let output = command
-            .args(["--cache-dir", cache.to_str().unwrap()])
-            .args(args)
-            .output()
-            .unwrap();
-        [output.stdout, output.stderr]
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .concat()
-    };
-    // Only a copy npx fetched has no `boubou` command to type.
-    let global = |package: &Package| package.placed("lib/node_modules/boubou");
-    for (program, command) in [
-        (
-            "boubou".to_owned(),
-            Package::command as fn(&Package) -> Command,
-        ),
-        ("boubou".to_owned(), global),
-        (npx_boubou(), Package::npx),
-    ] {
-        let usage = format!("Usage: {program} [OPTIONS] [COMMAND]");
-        assert!(text(command(&package), &[]).contains(&usage));
-        let usage = format!("Usage: {program} run [OPTIONS] <MODEL>");
-        assert!(text(command(&package), &["run", "--help"]).contains(&usage));
-        assert!(text(command(&package), &["--version"]).starts_with("boubou "));
-        let hint = format!("Run `{program} pull LFM3-Audio-2B` while online.");
-        assert!(text(command(&package), &["doctor"]).contains(&hint));
-        assert!(text(command(&package), &["pull", "LFM3-Audio-2B", "--offline"]).contains(&hint));
-    }
-}
-
-#[test]
-fn npm_exposes_the_product_name() {
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../packaging/package.json")).unwrap();
-    assert_eq!(manifest["bin"], serde_json::json!({"boubou":"cli.cjs"}));
-}
-
-// A release tag must name both; the Release workflow reads the npm one.
-#[test]
-fn npm_and_cargo_agree_on_the_version() {
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../packaging/package.json")).unwrap();
-    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
-}
-
-#[test]
-fn npm_package_leaves_the_qwen_runner_to_the_release() {
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../packaging/package.json")).unwrap();
-    let files = manifest["files"].as_array().unwrap();
-    // The launcher package carries no runner and no manifests: each platform package carries
-    // its binary and manifests, and the runners come from GitHub and Hugging Face.
-    assert!(files.iter().all(|file| {
-        let file = file.as_str().unwrap();
-        file != "qwen" && !file.ends_with(".tar.gz")
-    }));
-    // Launchers from before the split accept an update only with these paths executable.
-    assert!(files.iter().any(|file| file == "boubou"));
-    assert!(files.iter().any(|file| file == "linux-x64"));
-    assert!(include_str!("../packaging/build-macos.py").contains("> MAX_PACKED:"));
-}
-
-#[test]
 fn media_questions_reject_invalid_selection_without_cache_or_microphone_access() {
     let package = Package::new();
     let cache = package.0.join("unused-media-cache");
@@ -1094,75 +820,6 @@ fn media_questions_reject_invalid_selection_without_cache_or_microphone_access()
         assert!(String::from_utf8_lossy(&output.stderr).contains(message));
         assert!(!cache.exists());
     }
-}
-
-#[test]
-fn npm_launcher_preserves_arguments_with_spaces_and_exit_codes() {
-    let package = Package::new();
-    package.script("#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2))); process.exit(7);\n");
-    let result = package.run(&["--input", "a question.wav", "--offline"]);
-    assert_eq!(result.status.code(), Some(7), "{result:?}");
-    let arguments: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(arguments, ["--input", "a question.wav", "--offline"]);
-}
-
-#[test]
-fn npm_launcher_reports_a_missing_executable() {
-    let package = Package::new();
-    fs::remove_file(package.native().join("boubou")).unwrap();
-    let result = package.run(&["--version"]);
-    assert_eq!(result.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("--omit=optional"));
-}
-
-#[test]
-fn npm_launcher_waits_for_cleanup_before_propagating_termination() {
-    let package = Package::new();
-    package.script(
-        "#!/usr/bin/env node\n\
-        const fs = require('node:fs');\n\
-        process.on('SIGINT', () => { fs.appendFileSync(process.argv[2], ':clean'); process.exit(0); });\n\
-        fs.writeFileSync(process.argv[2], String(process.pid));\n\
-        setTimeout(() => process.exit(99), 5000);\n",
-    );
-    let ready = package.0.join("ready");
-    let mut launcher = package
-        .command()
-        .arg(&ready)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    // macOS starts a fresh script only after the fixtures queued before it: nine seconds on an
-    // 18-core Mac running every test at once.
-    for _ in 0..600 {
-        if ready.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    if !ready.exists() {
-        let _ = launcher.kill();
-        let _ = launcher.wait();
-        panic!("The fixture child did not become ready");
-    }
-    let child_pid = fs::read_to_string(&ready).unwrap();
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-TERM", &launcher.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_eq!(launcher.wait().unwrap().signal(), Some(15));
-    assert!(fs::read_to_string(ready).unwrap().ends_with(":clean"));
-    assert!(
-        !Command::new("/bin/kill")
-            .args(["-0", &child_pid])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
 }
 
 #[test]
@@ -1284,7 +941,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 messages.append(UserMessage(content))
         chat.TransformersUserMessage = UserMessage
         chat._append_user_message = append_user_message
-        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None, _model_history_locked=None, copy=None)
+        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None, _model_history_locked=None, copy=None,
+                                          to_responses_api_chat=None, to_transformers_chat=None)
         chat.make_user_message = None
         def append_user_input(messages, content):
             if messages and messages[-1]["role"] == "user":
@@ -1311,7 +969,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         llm.base_openai_compatible_language_model = types.SimpleNamespace(
             PROVIDER_FAILURE_FALLBACK="Sorry.", sent_tokenize_preserving_markdown_code=lambda text, split: [text])
         llm.language_model = types.SimpleNamespace(sent_tokenize_preserving_markdown_code=lambda text, split: [text])
-        for name in ("base_openai_compatible_language_model", "language_model"):
+        llm.utils = types.SimpleNamespace(WHISPER_LANGUAGE_TO_LLM_LANGUAGE={})
+        for name in ("base_openai_compatible_language_model", "language_model", "utils"):
             sys.modules[f"speech_to_speech.LLM.{name}"] = getattr(llm, name)
         llm.text_prompt = types.SimpleNamespace(TEXT_SYSTEM_PROMPT_TAIL="## Text Rules\n- Use markdown.\n")
         voice_prompt.build_voice_system_prompt = lambda *a, **kw: voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
@@ -1355,7 +1014,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         for name in ("fastapi", "fastapi.responses", "nltk", "numpy",
                      "rich", "rich.errors", "rich.text", "soundfile", "soxr", "starlette", "starlette.datastructures", "starlette.exceptions",
                      "starlette.formparsers", "starlette.requests", "speech_to_speech.api",
-                     "speech_to_speech.pipeline",
+                     "speech_to_speech.pipeline", "speech_to_speech.speech_languages",
                      "speech_to_speech.pipeline.console", "speech_to_speech.pipeline.events",
                      "speech_to_speech.pipeline.messages", "speech_to_speech.STT",
                      "speech_to_speech.STT.base_stt_handler", "speech_to_speech.STT.transcription_notifier",

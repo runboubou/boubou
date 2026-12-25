@@ -170,7 +170,7 @@ On Apple Silicon and x86-64 Linux, [`--apis speech`](docs/service/speech.md) ser
 
 On macOS and Linux, add `realtime` to the list for an app that needs live conversation, with any preset that has a voice API and any built-in voice. For example, `boubou serve kokoro:82m --apis realtime` offers Realtime without the audio POSTs and the voice list. Add `speech` for `POST /audio/speech` and `GET /audio/voices`, and `transcription` for `POST /audio/transcriptions`, as in `--apis realtime,speech`. The order does not matter. These lists load the same models as the full service, because Realtime needs all of them, and take the same options. Discovery, robot approvals, the phone page and `--headless` also work the same. An operation left out is `null` in `GET /capabilities`, and its routes answer `400 unsupported_profile`.
 
-To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page or `/talk`. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service never checks for updates, including through the npm launcher, and keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. Started through the npm launcher, the launcher then ends by the same signal, which systemd treats as a clean stop. Liquid profiles have no voice API, so they cannot run headless. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
+To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page or `/talk`. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. Liquid profiles have no voice API, so they cannot run headless. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
 
 A service never asks a question at startup. If it cannot start, it exits with status 1 before it listens, and its error begins with what to do. It checks the network address, the port and an existing key file before it downloads or loads any model. With `--offline`, a missing or damaged download of a model, voice or the runner fails with `Cannot prepare <name> offline. Run it once without --offline`. A service started with `--decision-model` does not start without the action decision package, while `run` and interactive `serve` warn and continue without it. If the voice engine stops before it is ready, the error says so first and then shows the engine's last output. If another Boubou using the same cache keeps one of its `serve` folders locked for 10 seconds, the error begins with `Stop the other Boubou that uses <folder>, then retry`.
 
@@ -338,7 +338,7 @@ These values are accepted, and so is leaving a field out or sending `null`:
 | Field | Accepts | `error.code` for other values |
 | --- | --- | --- |
 | `session.temperature`, `response.temperature` | Only `null` | `unsupported_parameter` |
-| `session.truncation` | `"auto"`, which is the same as leaving it out. Not `"disabled"` or a retention ratio | `unsupported_parameter` |
+| `session.truncation` | `"auto"`, which is the same as leaving it out. On macOS and Linux also `"disabled"`. Not a retention ratio | `unsupported_parameter` |
 | `response.truncation` | Only `null` | `unsupported_parameter` |
 | `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the session's [context budget](#choose-the-context-budget) | `invalid_value` |
 
@@ -348,13 +348,27 @@ Boubou cannot see pictures. It refuses a `conversation.item.create` or `response
 
 A `max_output_tokens` in `response.create` overrides the session's for that reply, also when it is `"inf"`. [Realtime context limit](#realtime-context-limit) describes what the value does on macOS and Linux.
 
-With `truncation: "auto"`, Boubou shortens a conversation by its number of user messages. Unlike OpenAI, it removes nothing to make a request fit:
+On macOS and Linux, with `truncation: "auto"`, an automatic reply to speech that does not fit the [context](#realtime-context-limit) removes the oldest whole turns from the conversation until it fits:
 
-- On macOS and Linux, when a reply completes and the conversation has more than 30 user messages, the language model summarizes it in the background. The summary replaces everything before the latest user message, except function calls that still wait for a result. No event reports this.
-- If the summary fails, the history stays and Boubou tries again after the next reply.
-- On Windows there is no summary. When a reply completes, the oldest turns above 30 user messages are removed, without an event.
-- On every platform, above 60 user messages each new one removes the oldest turn, again without an event.
-- When the context is full on macOS or Linux, [events are refused and automatic replies fail](#realtime-context-limit) until you make room. The Windows runner does not check this yet.
+- Your app gets `conversation.item.deleted` with the `item_id` of each removed item. The model no longer sees them. The event can arrive before `input_audio_buffer.speech_stopped`, even in a short pause of the speech, because Boubou prepares the reply early. The items stay removed if the user then goes on speaking.
+- A turn is what your app and the user added since the last reply, with that reply, its calls and their results. The instructions, your input since the last reply and the turn of a result that came since then always stay. There is one exception: an assistant message or a function call that your app adds itself ends a turn too. Boubou keeps the turns that it ends longer than older ones, but removes them if the rest does not fit.
+- Boubou removes more than it must, usually down to about three quarters of the room, so that not every reply has to remove something.
+- A call whose result you have not sent yet can be removed too. The model still knows that it runs, and it comes back when you send the result. When there is no room, Boubou forgets such calls, the oldest first: above 16, or if removing old turns is not enough. The result of a forgotten call is refused, so send a result for every call.
+- If the latest turn does not fit even alone, the reply fails with `input_too_long` and nothing is removed. A later turn that fits is answered, and can remove the one that failed.
+- With `truncation: "disabled"`, nothing is removed to make room. The reply fails with `input_too_long` until you delete items yourself.
+
+Unlike OpenAI, `"auto"` covers only automatic replies to speech. A `session.update`, `conversation.item.create` or `response.create` that does not fit is [refused](#realtime-context-limit) and removes nothing. Near the limit, that can be the result of a call. Delete old items, then send it again. An app that requests its replies with `response.create` and never deletes items gets `input_too_long` once the context is full. That includes typed input and [committed speech](#requesting-a-reply-to-committed-speech) with `turn_detection: null`.
+
+Until then every message stays word for word, however many there are. Earlier versions summarized a conversation above 30 user messages without an event. To keep old facts, summarize them yourself before the context is full:
+
+1. Request a summary with a [text reply outside the conversation](docs/link.md#realtime-mapping). Put the old text in its `input`.
+2. Delete the old items with `conversation.item.delete`. Delete a call together with its result.
+3. Add the summary with `conversation.item.create`. It joins the end of the conversation, so say in its text that it is a summary of what came before.
+
+The Windows runner does not check the context yet, and refuses `"disabled"`. So do the other runners with a language model that they cannot check, such as another model server from the pipeline options, and with a vision model on a Mac, whose pictures they cannot count. They still check the text of that vision model: a reply to speech that does not fit fails with `input_too_long`, so delete old items yourself. All of these shorten a conversation by its number of user messages, without an event:
+
+- When a reply completes, Windows removes the oldest turns above 30 user messages. The others let the language model summarize everything before the latest user message in the background, except function calls that still wait for a result. If that fails, they try again after the next reply.
+- Above 60 user messages, each new one removes the oldest turn.
 
 ## Exact instructions
 
@@ -369,6 +383,24 @@ Wait for `"exact_instructions_confirmed":true` in `session.updated`. Older runne
 From then on, the system message of a `response.create` with `conversation: "none"` and `output_modalities: ["text"]` is its `instructions`, character for character. The model's own chat template can still trim spaces at the ends. Without `instructions`, the reply uses the session's, also unchanged. A system message that starts `input`, or the conversation if you leave out `input`, follows them. A later `session.update` of this setting does not affect a request that you already sent.
 
 Spoken replies and text replies in the conversation keep all their rules. See the [Realtime mapping](docs/link.md#realtime-mapping) for a request that also leaves out the history. The [local game link](docs/link.md#use-your-instructions-exactly) has the same setting.
+
+## Reply language
+
+On modular profiles, Boubou tells the model to reply in the voice's language, or in the language of the user's latest message on the profiles that follow it. A sentence in your `instructions`, such as "Always answer in English.", often does not change that. Choose the language with a setting instead:
+
+```json
+{"type":"session.update","session":{"type":"realtime","reply_language":"en"}}
+```
+
+Wait for `"reply_language_confirmed":true` in `session.updated`. Older runners may echo the field without that receipt. From then on, `session.reply_language` in every `session.updated` is the setting in effect. The setting belongs to this session. An update without the field keeps it, and `null` restores the default. After `null`, Kokoro can keep its last voice until the user speaks.
+
+The value is one language code that the running voice speaks. Case and surrounding spaces do not matter. Kokoro takes `en`, `es`, `fr`, `it` and `pt`, and on a Mac also `hi`, `ja` and `zh`. A voice with one fixed language takes only that one. Any other value returns `invalid_value` for `session.reply_language`. The message lists the codes that work, and the whole event changes nothing.
+
+The setting covers all replies requested after it, spoken or as text, to speech, typed messages and tool results, also with other `instructions` in `response.create`. The voice reads them in that language. The model can still miss it now and then.
+
+The one exception is a text reply with [exact instructions](#exact-instructions). It gets no rule at all, so name the language in its `instructions`. You can use both settings in one session, and `session.updated` shows both.
+
+This is not `session.audio.input.transcription.language`, which is about what the user speaks.
 
 ## Length of spoken replies
 
@@ -501,7 +533,15 @@ Stop playback. Send `response.cancel` once for an active reply and wait for its 
 - If it finished with a function call, return a `function_call_output` for each `call_id`. `response.create` fails with `function_call_output_pending` only while the conversation ends with a result and another call since the user's last message has none. Otherwise the reply starts, and the model is told which calls still run.
 - With the decision model on, a cancel can arrive before `response.created`. No event follows for that request, and you can send the next one.
 
-If the user stops a reply before any of it was heard, the next reply is told that the request was cancelled, so it answers only the new message. This applies to typed requests, and to spoken ones if your app ends each turn itself with `turn_detection: null`. When the runner detects the end of speech, a cancel can also mean that the user paused and went on. Then the next reply answers both messages. To withdraw a request completely, delete its message with `conversation.item.delete`.
+If the user stops a reply before any of it was heard, the next reply is told that the request was cancelled, so it answers only the new message. This applies to typed requests, and to spoken ones if your app ends each turn itself with `turn_detection: null`. When the runner detects the end of speech, a cancel can also mean that the user paused and went on. Then the next reply answers both messages.
+
+If the user really stopped the reply, for example with a stop button, say so with this exact `event_id`:
+
+```json
+{"type": "response.cancel", "event_id": "boubou-stopped"}
+```
+
+Then the next reply is told that this request was cancelled too. Keep the plain cancel for a user who goes on speaking. To withdraw a request completely, delete its message with `conversation.item.delete`.
 
 On modular profiles, you can send the next `response.create` as soon as the cancelled reply ends. Generation waits for the previous model and speech workers to finish, even for text-only requests outside the conversation. You can cancel a waiting reply the same way.
 
@@ -547,7 +587,7 @@ If the request and its reply do not fit the model's context or the session's [co
 
 A `max_output_tokens` as large as the whole context or [context budget](#choose-the-context-budget) leaves no room for any request. Boubou rejects an event that sets one with `invalid_value` in `error.code` and `session.max_output_tokens` or `response.max_output_tokens` in `error.param`. The message contains that size. The earlier settings stay in effect.
 
-Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
+Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou [removes the oldest turns](#realtime-reply-settings). If that is off or not enough, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
 
 With the decision model enabled and `tool_choice: "auto"`, the model chooses before a reply is counted, on Linux and macOS. If it chooses words, no tool counts. If it chooses a function, every offered tool counts, not only the chosen one. One large tool can then push a request for a small one over the limit. Name the function in `tool_choice` to count only that one.
 
@@ -587,11 +627,11 @@ Wait for the server-only receipt in `session.updated`. Older runners may echo th
 
 Leave the field out to keep the session's budget. Send `"context_budget":{}` to restore the default. A `response.create` cannot set it. A new connection starts with the default.
 
-Boubou uses the number exactly or refuses it. The smallest budget is one token more than the room kept for a reply: 1,025 on macOS and 257 on Linux without a numeric `max_output_tokens`. If the same update sets a number, the smallest is 2, and that number must be below the budget. Any other value returns `invalid_value` for `session.context_budget.total_tokens`, with the range in the message and in `error.minimum` and `error.maximum`. A budget too small for the conversation and the other settings in the update returns `input_too_long`. In both cases nothing in the update applies. Boubou never drops turns to fit a budget.
+Boubou uses the number exactly or refuses it. The smallest budget is one token more than the room kept for a reply: 1,025 on macOS and 257 on Linux without a numeric `max_output_tokens`. If the same update sets a number, the smallest is 2, and that number must be below the budget. Any other value returns `invalid_value` for `session.context_budget.total_tokens`, with the range in the message and in `error.minimum` and `error.maximum`. A budget too small for the conversation and the other settings in the update returns `input_too_long`. In both cases nothing in the update applies. An update never drops turns to fit a budget. A later automatic reply to speech [can](#realtime-reply-settings).
 
 The budget applies to every later request. A reply that you already requested keeps the budget it was requested with. On Linux, a session that sets a budget has each request counted again just before generation. If that count fails, the reply fails.
 
-The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools, or after a [history summary](#realtime-reply-settings). In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, but it drops old turns to make room.
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools or after old turns were removed. In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, and drops old turns for its typed turns and events too.
 
 ## Request errors
 

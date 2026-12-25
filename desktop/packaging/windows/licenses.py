@@ -23,7 +23,9 @@ from build_licenses import NAMES, accept
 LIST = Path(__file__).with_name("licenses.json")
 TARGET = "x86_64-pc-windows-msvc"
 # Parts of the package that are not crates. Cargo does not name them, so the list always does.
-OTHERS = {"Velopack", "Visual C++ runtime"}
+OTHERS = {"Velopack"}
+# What users accept for the files of Microsoft, Intel and NVIDIA in the app and the runner.
+TERMS = Path(__file__).with_name("LICENSE-windows.txt")
 
 
 def verify(texts):
@@ -96,6 +98,7 @@ def collect(packages, reviewed, rust, output):
             save(name, text, build_licenses.fetch(pin))
         index[name] = index.get(name, {}) | item
     save("BouBou", "LICENSE", (ROOT / "LICENSE").read_bytes())
+    save("BouBou", TERMS.name, TERMS.read_bytes())
     save("Rust standard library", rust.name, rust.read_bytes())
     (output / build_licenses.INDEX).write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
 

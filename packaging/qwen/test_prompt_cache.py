@@ -127,10 +127,6 @@ class Session(PublicSession):
         """The bytes of the kept cache."""
         return mx.get_active_memory() - self.empty
 
-    def compact(self, snapshot):
-        self.at_summary = self.held()
-        return super().compact(snapshot)
-
     def tokens(self, model, tokenizer, prompt, *, max_tokens, logits_processors=None, **options):
         words = 'lookup": {}}' if logits_processors else self.written
         script = iter(tokenizer.encode(words, add_special_tokens=False))
@@ -366,13 +362,6 @@ class KeptCache(unittest.IsolatedAsyncioTestCase):
             await session.turn("Hello.")
             self.read_from(session, 0)
             del session
-
-    async def test_a_history_summary_frees_the_cache_first(self):
-        session = await self.talk()
-        session.model.compactor("history")
-        self.assertTrue(session.freed(session.at_summary))
-        await session.turn("And now?")
-        self.read_from(session, 0)
 
     async def test_an_error_drops_the_cache(self):
         session = await self.talk()

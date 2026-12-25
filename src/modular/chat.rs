@@ -872,12 +872,14 @@ impl Session {
             "error" if event["error"]["event_id"] == HEARD => None,
             "error" => {
                 let error = &event["error"];
-                let message = format!("Modular runtime: {}", error["message"]);
-                // Once the conversation no longer fits, every later reply fails as well.
-                ensure!(
-                    error["type"] == "response_failed" && error["code"] != "input_too_long",
-                    ReplyFailed(message)
-                );
+                let mut message = format!("Modular runtime: {}", error["message"]);
+                // The next reply can work, also after one that did not fit the context.
+                ensure!(error["type"] == "response_failed", ReplyFailed(message));
+                if error["code"] == "input_too_long" {
+                    // The runner's advice is for apps. It dropped the old turns before this failed, except
+                    // for a vision model on a Mac.
+                    message = "That did not fit. Say it in fewer words. If that does not help, start Boubou again.".into();
+                }
                 // It names no reply, but only the current one can fail. The end of that one follows.
                 let muted = self.response.is_some() && self.muted == self.response;
                 self.muted = self.response.clone();
@@ -2048,6 +2050,24 @@ time.sleep(20)
     }
 
     #[test]
+    fn removed_old_turns_do_not_end_the_conversation() {
+        let (mut session, server) = session(|socket| {
+            send(socket, heard("Go on."));
+            for id in ["old-question", "old-answer"] {
+                let removed = json!({"type":"conversation.item.deleted","item_id":id});
+                send(socket, removed);
+            }
+            send(socket, created("r1"));
+            send(socket, audio("r1", &[1]));
+            send(socket, done("r1", "completed"));
+        });
+        assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
+        assert_eq!(next(&mut session), Output::Audio(vec![1]));
+        assert_eq!(next(&mut session), Output::Done);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn server_detected_speech_silences_the_active_reply() {
         let (mut session, server) = session(|socket| {
             for event in [
@@ -2071,12 +2091,6 @@ time.sleep(20)
             (
                 json!({"type":"error","error":{"message":"bad event"}}),
                 "bad event",
-                true,
-            ),
-            (
-                json!({"type":"error","error":{"type":"response_failed","code":"input_too_long",
-                    "message":"no room"}}),
-                "no room",
                 true,
             ),
             // Not a report but a broken protocol, so a service does not go on with this runner.
@@ -2120,9 +2134,14 @@ time.sleep(20)
     #[test]
     fn a_failed_reply_is_told_once_and_the_next_one_works() {
         let told = "Modular runtime: \"No voice.\"";
+        let long =
+            "That did not fit. Say it in fewer words. If that does not help, start Boubou again.";
         let ended = "The modular runtime could not answer (status: failed)";
+        let mut too_long = no_voice();
+        too_long["error"]["code"] = "input_too_long".into();
         for (failure, message) in [
             (vec![no_voice(), done("r1", "failed")], told),
+            (vec![too_long, done("r1", "failed")], long),
             (vec![done("r1", "failed")], ended),
             // The end comes late, during the next reply.
             (vec![no_voice(), created("r2"), done("r1", "failed")], told),
@@ -2142,7 +2161,7 @@ time.sleep(20)
                 assert_eq!(receive(socket)["type"], "input_audio_buffer.append");
             });
             assert_eq!(next(&mut session), Output::Failed(message.into()));
-            if message == told {
+            if message != ended {
                 assert!(!session.interrupt(false).unwrap());
             }
             assert_eq!(next(&mut session), Output::Audio(vec![2]));

@@ -165,7 +165,7 @@ def main():
     args = parser.parse_args()
     target = candidate_platform()
     require(args.boubou.is_absolute(), "executable must be an absolute path")
-    qwen = shared.package(args.boubou, platform=target)
+    qwen = args.boubou.resolve(strict=True).parent / "qwen"
     expected = selected_models(shared.read_json(qwen / "models.json"))
     cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
     check_speech(args.boubou, cache, expected)

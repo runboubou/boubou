@@ -46,6 +46,7 @@ class LicensesTest(unittest.TestCase):
             "one-1.0.0/license-mit": b"a\r\n", "one-1.0.0/third_party/x/LICENSE": b"b",
             "two-1.0.0/COPYING": b"c", "two-1.0.0/UNLICENSE": b"d",
             "BouBou/LICENSE": (licenses.ROOT / "LICENSE").read_bytes(),
+            "BouBou/LICENSE-windows.txt": licenses.TERMS.read_bytes(),
             "Rust standard library/COPYRIGHT-library.html": b"<html>"})
         self.assertEqual(index, OTHERS | {f"{name}-1.0.0": {"source": "registry", "license": "MIT"}
                                           for name in ("one", "two")})

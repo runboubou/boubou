@@ -38,7 +38,7 @@ pub(crate) use desktop_setup::{Action as SetupAction, Bar, Controls, Page, Setup
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
-pub(crate) use desktop_state::{SILENT, Switch};
+pub(crate) use desktop_state::{SILENT, Switch, shorten};
 #[cfg(windows)]
 #[allow(unused_imports)] // The desktop app uses more of it.
 pub(crate) use desktop_trouble::{ATTENTION, Trouble, VoiceOff};
@@ -386,12 +386,7 @@ pub(crate) fn run(
         &mut io::stdout(),
         |status| {
             // Opened last, so nothing is captured while the models load.
-            let opened = talk_key();
-            let failure = opened.as_ref().err().copied();
-            if let Some(line) = mic::warning(mic::consent::denied(), failure) {
-                let _ = writeln!(status, "{line}");
-            }
-            let (stream, voice) = match opened {
+            let (stream, voice) = match talk_key() {
                 Ok((stream, voice)) => {
                     let _ = writeln!(
                         status,
@@ -464,11 +459,17 @@ impl Source {
             Self::Download(home, release) => (home.clone(), *release),
         };
         let pin = release.index_sha256;
+        let shown = controls.card;
         let work = move |work: &desktop_setup::Work| {
             work.prepare(
                 &home,
                 pin,
-                |check| adapter::select(true, &check).map(|_| ()),
+                |check| {
+                    let card = adapter::find(true, &check);
+                    *(shown.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        card.as_ref().ok().map(ToString::to_string);
+                    card?.check(true)
+                },
                 |check, progress| install::install(&home, &release, check, progress),
                 |folder| {
                     let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));
@@ -481,7 +482,8 @@ impl Source {
             )
         };
         let folder = desktop_setup::run(controls, stop, work, |fix| {
-            group.wait(fix, |game| game::wait(game, &mut io::sink()))
+            group.wait(fix, |game| game::wait(game, &mut io::sink()))?;
+            Ok(group.holds())
         })?;
         Ok(folder.map(|folder| {
             let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));
@@ -500,9 +502,6 @@ impl Source {
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
 /// with the runner has come. `actions` gives a game that asks for it action assistance. Only
 /// `approvals` gives an app in the shared folder voice, and it can change any time.
-/// Without `held_speech`, games get typing and spoken replies but never voice, and the menu says
-/// nothing about it. Only a developer's launch may set it: nobody can tell yet whether the game
-/// had the key throughout a hold (#695).
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 #[allow(clippy::too_many_arguments)]
@@ -510,7 +509,6 @@ pub(crate) fn serve(
     source: &Source,
     controls: &Controls,
     game_folders: Vec<std::path::PathBuf>,
-    held_speech: bool,
     approvals: &std::sync::Arc<Approvals>,
     stop: std::sync::Arc<AtomicBool>,
     typed: Receiver<io::Result<String>>,
@@ -631,7 +629,7 @@ pub(crate) fn serve(
         }
         let mut speaker = DefaultDevice::new(Speaker::open);
         speaker.reopen(Instant::now()).map_err(playback)?;
-        let mut speech = desktop_speech::Speech::start(held_speech, voice_off, approvals.clone());
+        let mut speech = desktop_speech::Speech::start(voice_off, approvals.clone());
         let result = converse(
             &mut game,
             &mut owner,

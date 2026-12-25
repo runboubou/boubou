@@ -1,4 +1,4 @@
-"""Native candidate archive and build-format regressions, without real runners or weights."""
+"""Native candidate archive regressions, without real runners or weights."""
 
 import hashlib
 import io
@@ -32,10 +32,6 @@ def contents(archive):
     with tarfile.open(archive, "r:gz") as tar:
         return {member.name.split("/", 1)[1]: tar.extractfile(member).read()
                 for member in tar if member.isfile()}
-
-
-def sums(files):
-    return {f"{hashlib.sha256(data).hexdigest()}  {name}" for name, data in files.items() if name != "SHA256SUMS"}
 
 
 class ColdLinux(unittest.TestCase):
@@ -130,7 +126,7 @@ class Candidate(unittest.TestCase):
         self.work = Path(temporary.name).resolve()
         self.root = self.work / "repo"
         (self.root / "packaging").mkdir(parents=True)
-        for name in ("LICENSE", "Cargo.toml", "Cargo.lock", "README.md", "packaging/package.json", "packaging/cli.cjs"):
+        for name in ("LICENSE", "Cargo.toml", "Cargo.lock", "README.md"):
             shutil.copyfile(ROOT / name, self.root / name)
         self.qwen = self.work / "qwen"
         self.qwen.mkdir()
@@ -164,11 +160,10 @@ esac
         self.dep.mkdir()
         (self.dep / "LICENSE-MIT").write_text("Fixture dependency notice\n")
         self.dest = self.root / "target/dist" / SOURCE[:7]
-        self.archives = self.dest / "native"
         self.name = BUILDER["native_name"](VERSION, MAC)
-        self.archive = self.archives / f"{self.name}.tar.gz"
+        self.archive = self.dest / f"{self.name}.tar.gz"
 
-    def build(self, *args, node=True, host=("darwin", "arm64")):
+    def build(self, *args, host=("darwin", "arm64")):
         real_run = subprocess.run
         real_output = BUILDER["output"]
 
@@ -194,15 +189,14 @@ esac
             path.write_bytes(LICENSE_TEXT)
 
         packages = [{"manifest_path": str(self.dep / "Cargo.toml"), "name": "fixture", "version": "1.0.0", "license": "MIT"}]
-        env = {} if node else {"PATH": str(self.work / "no-tools")}
         with patch.dict(BUILDER, ROOT=self.root, LICENSES=LICENSES, output=output, fetch_license=fetch,
                         reachable_packages=lambda target: packages), patch.object(sys, "platform", host[0]), \
              patch.object(sys, "argv", ["build-macos.py", *args]), patch.object(BUILDER["platform"], "machine", return_value=host[1]), \
-             patch.object(subprocess, "run", side_effect=run), patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+             patch.object(subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()):
             BUILDER["main"]()
 
     def native(self):
-        self.build("--format", "native", "--qwen", str(self.qwen), node=False)
+        self.build("--qwen", str(self.qwen))
         staging = self.work / "staging"
         staging.mkdir()
         return self.verify(staging)
@@ -228,7 +222,6 @@ esac
             self.verify(Path(destination), manifest_digests)
 
     def test_prepare_requires_verified_manifests_runner_and_fresh_destination(self):
-        (self.root / "packaging/package.json").unlink()
         root = self.native()
         locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
         runner = self.qwen / "runner.tar.gz"
@@ -281,22 +274,13 @@ esac
              patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
             smoke.main()
 
-    def test_native_requires_qwen(self):
-        for format in ("native", "both"):
-            with self.subTest(format=format), patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                with self.assertRaises(SystemExit) as failure:
-                    self.build("--format", format, node=False)
-                self.assertEqual(failure.exception.code, 2)
-                self.assertIn("requires --qwen", stderr.getvalue())
+    def test_a_mac_build_requires_qwen(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit):
+            self.build()
+        self.assertIn("requires --qwen", stderr.getvalue())
 
-    def test_native_only_without_node_npm_or_npm_manifest(self):
-        (self.root / "packaging/package.json").unlink()
-        self.dest.mkdir(parents=True)
-        npm_archive = self.dest / f"boubou-{VERSION}.tgz"
-        npm_archive.write_bytes(b"preserved npm candidate")
+    def test_the_unpacked_cli_runs_anywhere(self):
         root = self.native()
-        self.assertEqual(npm_archive.read_bytes(), b"preserved npm candidate")
-        self.assertEqual({p.name for p in self.dest.glob("*.tgz*")}, {npm_archive.name})
         cwd, home = self.work / "unrelated", self.work / "home"
         cwd.mkdir()
         home.mkdir()
@@ -305,92 +289,38 @@ esac
         moved = root.rename(self.work / "BouBou déplacé 原生")
         smoke.check_cli(moved / "boubou", cwd, env, VERSION, smoke.catalog(MAC))
 
-    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
-    def test_linux_builds_the_same_linux_packages_as_a_mac(self):
-        linux = ("--format", "both", "--linux", str(self.linux))
+    def test_linux_builds_the_same_archive_as_a_mac(self):
+        linux = ("--linux", str(self.linux))
         self.build(*linux, "--qwen", str(self.qwen))
+        names = {key: f"{BUILDER['native_name'](VERSION, key)}.tar.gz" for key in (MAC, LINUX)}
+        self.assertEqual({p.name for p in self.dest.iterdir()},
+                         {name + suffix for name in names.values() for suffix in ("", ".sha256")})
         from_mac = self.work / "from-mac"
         self.dest.rename(from_mac)
         self.build(*linux, host=("linux", "x86_64"))
-        built = {p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*gz")}
-        packages = {f"boubou-{LINUX}-{VERSION}.tgz", f"native/{BUILDER['native_name'](VERSION, LINUX)}.tar.gz"}
-        self.assertEqual(built, {f"boubou-{VERSION}.tgz"} | packages)
-        for name in packages:
-            self.assertEqual(contents(self.dest / name), contents(from_mac / name))
+        self.assertEqual({p.name for p in self.dest.iterdir()}, {names[LINUX], f"{names[LINUX]}.sha256"})
+        self.assertEqual(contents(self.dest / names[LINUX]), contents(from_mac / names[LINUX]))
+        with patch.dict(smoke.BUILD, LICENSES=LICENSES):
+            smoke.verify(self.dest / names[LINUX], self.work, LINUX, VERSION, SOURCE)
         with self.assertRaisesRegex(SystemExit, "Apple Silicon"):
             self.build(*linux, "--qwen", str(self.qwen), host=("linux", "x86_64"))
 
-    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
-    def test_both_preserves_default_npm_file_sets_receipts_and_native_payload(self):
+    def test_a_failed_build_leaves_nothing_and_a_finished_one_is_kept(self):
         args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
-        self.build(*args)
-        npm_only = self.work / "npm-only"
-        self.dest.rename(npm_only)
-        self.build("--format", "both", *args)
-        expected = {f"boubou-{VERSION}.tgz", *(f"boubou-{key}-{VERSION}.tgz" for key in (MAC, LINUX))}
-        self.assertEqual({p.name for p in self.dest.glob("*.tgz")}, expected)
-        self.assertEqual({p.name for p in self.archives.iterdir()}, {
-            BUILDER["native_name"](VERSION, key) + suffix for key in (MAC, LINUX) for suffix in (".tar.gz", ".tar.gz.sha256")})
-        for name in expected:
-            archive = self.dest / name
-            files = contents(archive)
-            self.assertEqual(files, contents(npm_only / name))
-            self.assertEqual(archive.with_name(name + ".sha256").read_text(), f"{smoke.sha256(archive)}  {name}\n")
-            if name == f"boubou-{VERSION}.tgz":
-                self.assertEqual(set(files), {"LICENSE", "README.md", "boubou", "cli.cjs", "linux-x64/boubou", "package.json"})
-                continue
-            key = MAC if MAC in name else LINUX
-            self.assertEqual(set(files["SHA256SUMS"].decode().splitlines()), sums(files))
-            native_archive = self.archives / (BUILDER["native_name"](VERSION, key) + ".tar.gz")
-            staging = self.work / key
-            staging.mkdir()
-            with patch.dict(smoke.BUILD, LICENSES=LICENSES):
-                smoke.verify(native_archive, staging, key, VERSION, SOURCE)
-            native = contents(native_archive)
-            self.assertEqual(set(native), set(files) - {"package.json"})
-            for path in set(native) - {"BUILD.json", "SHA256SUMS"}:
-                self.assertEqual(native[path], files[path], path)
-            native_build, npm_build = json.loads(native["BUILD.json"]), json.loads(files["BUILD.json"])
-            self.assertEqual(native_build.pop("format"), "native")
-            self.assertEqual(native_build, {k: v for k, v in npm_build.items() if k not in {"npm", "node"}})
+        pack = BUILDER["pack_native"]
 
-    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
-    def test_failed_linux_pack_does_not_publish_and_same_input_can_retry(self):
-        args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
-        pack = BUILDER["pack"]
-
-        def fail_linux(folder, temporary, destination):
+        def fail_linux(folder, *rest):
             if folder.name == LINUX:
-                raise subprocess.CalledProcessError(1, ["npm", "pack", str(folder)])
-            return pack(folder, temporary, destination)
+                raise OSError("disk full")
+            return pack(folder, *rest)
 
-        with patch.dict(BUILDER, pack=fail_linux), self.assertRaises(subprocess.CalledProcessError):
-            self.build("--format", "both", *args)
+        with patch.dict(BUILDER, pack_native=fail_linux), self.assertRaises(OSError):
+            self.build(*args)
         self.assertEqual(list(self.dest.parent.iterdir()), [])
-        self.build("--format", "both", *args)
-        self.assertEqual(len(list(self.dest.glob("*.tgz.sha256"))), 3)
-        self.assertEqual(len(list(self.archives.glob("*.tar.gz.sha256"))), 2)
+        self.build(*args)
+        self.assertEqual(len(list(self.dest.glob("*.tar.gz.sha256"))), 2)
         with self.assertRaisesRegex(SystemExit, "Candidate already exists"):
             self.build(*args)
-
-    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
-    def test_default_npm_retry_preserves_existing_native_output(self):
-        self.build("--format", "native", "--qwen", str(self.qwen), node=False)
-        native = {path.name: path.read_bytes() for path in self.archives.iterdir()}
-        args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
-        pack = BUILDER["pack"]
-
-        def fail_launcher(folder, temporary, destination):
-            if folder.name == "boubou":
-                raise subprocess.CalledProcessError(1, ["npm", "pack", str(folder)])
-            return pack(folder, temporary, destination)
-
-        with patch.dict(BUILDER, pack=fail_launcher), self.assertRaises(subprocess.CalledProcessError):
-            self.build(*args)
-        self.assertEqual(list(self.dest.iterdir()), [self.archives])
-        self.build(*args)
-        self.assertEqual(len(list(self.dest.glob("*.tgz.sha256"))), 3)
-        self.assertEqual({path.name: path.read_bytes() for path in self.archives.iterdir()}, native)
 
     def test_missing_app_or_license_with_rebuilt_sums(self):
         root = self.native()
@@ -428,8 +358,8 @@ esac
             ("boubou", b"replaced", False, "checksum mismatch: boubou"),
             ("boubou", b"replaced", True, "BUILD receipt mismatch"),
             ("qwen/voice.py", b"replaced", True, "source file mismatch: qwen/voice.py"),
-            ("package.json", b"{}", False, "checksum membership mismatch"),
-            ("package.json", b"{}", True, "unexpected archive files"),
+            ("extra.json", b"{}", False, "checksum membership mismatch"),
+            ("extra.json", b"{}", True, "unexpected archive files"),
         ):
             with self.subTest(relative=relative, rebuild=rebuild):
                 path = root / relative
@@ -467,7 +397,6 @@ esac
         models = root / "qwen/models.json"
         for path, key, value, error in (
             (runtime, "min_glibc", "2.39", "platform markers mismatch"),
-            (build, "format", "npm", "BUILD receipt mismatch"),
             (build, "target", "x86_64-unknown-linux-gnu", "BUILD receipt mismatch"),
             (build, "source_commit", "b" * 40, "BUILD receipt mismatch"),
             (build, "version", "other", "BUILD receipt mismatch"),

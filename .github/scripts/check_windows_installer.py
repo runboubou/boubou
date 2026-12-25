@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import stage
-from stage import APP, PACKAGE, require
+from stage import APP, PACKAGE, TITLE, require
 
 UNINSTALL = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}"
 APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
@@ -31,15 +31,16 @@ LEFT, CANCELLED = 3, 5
 
 # In the data folder. src/modular/windows/uninstall/tests.rs has the complete list.
 RELEASE = "runner/0123456789abcdef"
+ACTIONS = "decision/0123456789abcdef0123456789abcdef01234567"
 OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
         "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index", "runner/tested",
         f"{RELEASE}/runner/py/python.exe", f"{RELEASE}/runner/llm/llama-server.exe",
-        "runner/fedcba9876543210.partial/runner.tar.gz.0", "decision.download/model.safetensors"]
+        "runner/fedcba9876543210.partial/runner.tar.gz.0", f"{ACTIONS}.download/model.safetensors"]
 MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf",
           f"{RELEASE}/runner/py/licenses/Qwen/LICENSE",
           "runner/fedcba9876543210.partial/index.json",
-          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", "decision/NOTICE",
-          "decision/model.safetensors"]
+          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", f"{ACTIONS}/NOTICE",
+          f"{ACTIONS}/model.safetensors"]
 OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "runner/notes.txt"]
 
 
@@ -73,10 +74,15 @@ def manifest_level(mt, exe, scratch):
             and levels[0].get("uiAccess") == "false", f"{exe.name} must declare asInvoker/uiAccess=false")
 
 
+def verify_icon(exe):
+    require(ctypes.WinDLL("shell32").ExtractIconExW(str(exe), -1, None, None, 0) == 1,
+            f"{exe.name} must have one icon")
+
+
 def verify_receipt(read, root, exe, update, version):
     # Windows registry type IDs: REG_SZ=1, REG_DWORD=4. DisplayVersion is intentionally
     # shortened by Velopack; the installed sq.version keeps the prerelease version.
-    for key, expected in {"DisplayName": (PACKAGE, 1), "Publisher": (PACKAGE, 1),
+    for key, expected in {"DisplayName": (TITLE, 1), "Publisher": (TITLE, 1),
                           "DisplayVersion": (version.split("-", 1)[0].split("+", 1)[0], 1),
                           "NoModify": (1, 4), "NoRepair": (1, 4)}.items():
         require(read(key) == expected, f"Unexpected HKCU uninstall {key}")
@@ -369,6 +375,8 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         require(smoke.subsystem(exe) == smoke.IMAGE_SUBSYSTEM_WINDOWS_GUI,
                 "Installed desktop is not a GUI executable")
         manifest_level(mt, update, scratch)
+        for program in (exe, root / stage.STUB):
+            verify_icon(program)
         verify_receipt(lambda key: smoke.value(UNINSTALL, key), root, exe, update, version)
         require(not registered_machine_wide(), "Proof install registered machine-wide")
         require(shortcut.is_file(), "The per-user Start Menu shortcut is missing")
@@ -529,7 +537,7 @@ def main():
 
     exe = args.exe.resolve(strict=True)
     root = known_folder(LOCAL_APP_DATA).resolve(strict=True) / PACKAGE
-    shortcut = known_folder(START_MENU) / "Programs" / f"{PACKAGE}.lnk"
+    shortcut = known_folder(START_MENU) / "Programs" / f"{TITLE}.lnk"
     sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
     mt = max(sdk.glob("10.*/x64/mt.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
     with TemporaryDirectory(prefix="boubou-setup-proof-", dir=os.environ["RUNNER_TEMP"]) as folder:

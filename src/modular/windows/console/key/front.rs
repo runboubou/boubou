@@ -3,7 +3,7 @@
 //! knows or the host approved for that app is in front. Anything unclear leaves
 //! typing only. The same programs tell whether an app that went quiet still runs.
 
-use crate::shared::link::app::App;
+use crate::shared::link::app::{App, Button};
 use approved::Approval;
 pub(crate) use approved::{Approvals, Approved};
 use serde::Deserialize;
@@ -111,8 +111,8 @@ impl Programs {
 /// The programs that count as an app, and until when that matters.
 type Term = (Programs, Instant);
 
-/// Until when the linked app takes held speech, and the programs that count as
-/// that app. The console keeps it up to date, and the key thread asks it at
+/// Until when the linked app takes held speech, with which key, and the programs that
+/// count as that app. The console keeps it up to date, and the key thread asks it at
 /// every read of the key.
 #[derive(Default)]
 pub(in crate::windows) struct Grant {
@@ -123,6 +123,8 @@ pub(in crate::windows) struct Grant {
 #[derive(Clone, Default)]
 struct State {
     talk: Option<Term>,
+    /// The key that counts while `talk` lasts.
+    button: Option<Button>,
     /// The app whose program is looked for in front, to learn whether it can have
     /// held speech at all.
     look: Option<Term>,
@@ -152,13 +154,17 @@ impl Grant {
         app.and_then(|(app, until)| Some((Programs::of(app, &self.approvals)?, until)))
     }
 
-    /// Replaces the last grant with an app and the time until which it takes
+    /// Replaces the last grant with an app, its talk key and the time until which it takes
     /// held speech. `None`, or an app with no known program, withdraws it. The trace tells
     /// when the grant comes and goes, because a press made without one is never seen.
-    pub(in crate::windows) fn set(&self, talk: Option<(App, Instant)>) {
-        let talk = self.term(talk);
+    pub(in crate::windows) fn set(&self, talk: Option<(App, Button, Instant)>) {
+        let button = talk.map(|(_, button, _)| button);
+        let talk = self.term(talk.map(|(app, _, until)| (app, until)));
         let opens = talk.is_some();
-        let before = std::mem::replace(&mut self.state().talk, talk);
+        let mut state = self.state();
+        state.button = button;
+        let before = std::mem::replace(&mut state.talk, talk);
+        drop(state);
         match (before.is_some(), opens) {
             (false, true) => crate::trace("key.opened", format_args!("")),
             (true, false) => crate::trace("key.closed", format_args!("")),
@@ -218,24 +224,24 @@ impl Grant {
         true
     }
 
-    /// Whether the talk key counts at `now`. `front` reads the program in front, and is
-    /// asked only while the grant or a look lasts.
-    pub(in crate::windows) fn allows<'a>(
+    /// The key that counts at `now`. `front` reads the program in front, and is asked only
+    /// while the grant or a look lasts.
+    pub(in crate::windows) fn button<'a>(
         &self,
         now: Instant,
         front: impl FnOnce() -> Option<&'a Image>,
-    ) -> bool {
+    ) -> Option<Button> {
         // Copied, so the console never waits for the files.
-        let State { talk, look, seen } = self.state().clone();
+        let State {
+            talk, look, seen, ..
+        } = self.state().clone();
         let lasts = |term: &Term| now < term.1;
         let unseen = |look: &Term| seen.as_ref() != Some(&look.0) && lasts(look);
         let (talk, look) = (talk.filter(lasts), look.filter(unseen));
         if talk.is_none() && look.is_none() {
-            return false;
+            return None;
         }
-        let Some(image) = front() else {
-            return false;
-        };
+        let image = front()?;
         let counts = |(programs, _): &Term| programs.count(image);
         let (talk, look) = (talk.filter(counts), look.filter(counts));
         // The console may have gone on to another app meanwhile.
@@ -247,7 +253,7 @@ impl Grant {
         if stands(&look, &state.look) {
             state.seen = look.map(|(programs, _)| programs);
         }
-        stands(&talk, &state.talk)
+        state.button.filter(|_| stands(&talk, &state.talk))
     }
 }
 

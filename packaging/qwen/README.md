@@ -1,10 +1,10 @@
 # Qwen runner
 
-On an Apple Silicon Mac, from a clean checkout on macOS 15 or newer, use Python 3.11 or newer and Xcode Command Line Tools to build the shared interpreter and resolve the pinned model manifests. Keep the output outside the checkout so the npm build can verify its source commit.
+On an Apple Silicon Mac, from a clean checkout on macOS 15 or newer, use Python 3.11 or newer and Xcode Command Line Tools to build the shared interpreter and resolve the pinned model manifests. Keep the output outside the checkout so the archive build can verify its source commit.
 
 ```sh
 candidate="$(mktemp -d)"
-version=$(python3 -c 'import json; print(json.load(open("packaging/package.json"))["version"])')
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 python3 -B packaging/qwen/lock_models.py "$candidate/models.json"
 python3 -B packaging/qwen/build_runner.py "$candidate" \
   --url "https://github.com/runboubou/boubou/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
@@ -44,10 +44,10 @@ name the wheel by the URL of the commit that upload created. Never replace an up
 wheel.
 
 The runner archive holds the interpreter, native wheels, Silero, NLTK and
-phonemizer data. It is too large for npm, so the Release workflow publishes it
-at that URL and the Mac npm package, `boubou-darwin-arm64`, carries its manifest. Boubou's own scripts,
+phonemizer data. The Release workflow publishes it at that URL, and the Mac
+command-line archive carries its manifest. Boubou's own scripts,
 clone page, runtime catalog and voice data (`APP` in `build_runner.py`) stay
-out of the runner: each platform package carries them in `qwen/` beside the manifest,
+out of the runner: each command-line archive carries them in `qwen/` beside the manifest,
 and `boubou` runs them with the runner's interpreter. The first
 `pull` downloads and verifies the runner, then fetches only the selected
 profile's verified weights. Profiles reuse the same runner. `runtime.json` also
@@ -64,27 +64,19 @@ legacy manifest without this index, or a server without Range support uses the
 full archive. Savings depend on which files change,
 not a fixed byte or percentage guarantee.
 
-A release builds a runner only when its sources changed. `runtime.json` records
-`sources_sha256`, a digest of the Python and llama.cpp pins, the wheel lock,
-`bundle_data.py`, `build_runner.py` and `smoke.py`. Editing Boubou's scripts
+`runtime.json` records `sources_sha256`, a digest of the Python and llama.cpp
+pins, the wheel lock, `bundle_data.py`, `build_runner.py` and `smoke.py`. Editing Boubou's scripts
 or voice data does not rebuild either runner. Rebuilding with unchanged sources
 produces the same files: the build drops the deleted entry scripts, whose
-shebangs name the build folder, from each wheel's `RECORD`. While it matches the newest published
-package's, the release ships that package's `runtime.json` unchanged, so people
-who upgrade keep the runner they installed.
+shebangs name the build folder, from each wheel's `RECORD`.
 
-Every release checks `qwen3-tts:0.6b-customvoice` and
-`pocket-tts:english_2026-10` with real models. It also checks each listed profile
-whose own files in `models.json` differ from the newest package's.
-
-A native candidate normally names the runner address of its own version. That
-address answers 404 unless a release of that version uploaded a new runner. To
-install a candidate from an empty cache, run the **Qwen Mac runtime** workflow with `native` and `published_runner`. It
-builds the runner, then finds a GitHub release asset with the same SHA-256 and
-size, checks Range support and downloads it in full. Only the `url` in
-`runtime.json` changes. The run fails if no release has those exact bytes. The
-`native_evidence` summary lists the archive, manifest and runner digests to quote
-in a hardware check.
+So a release builds the runner, then looks for a GitHub release asset with the
+same SHA-256 and size. If there is one, it checks Range support, downloads it in
+full and puts its address in `runtime.json`. People who update then keep the
+runner they installed. If there is none, the archive names the address of its
+own version, which answers 404 until that release uploads the runner. The
+**Qwen Mac runtime** workflow does the same. Its `native_evidence` summary lists
+the archive, manifest and runner digests to quote in a hardware check.
 
 The [runtime catalog](runtimes.json) is
 shared by the client, asset locking and runner arguments. Its `guided` entries
@@ -107,22 +99,20 @@ testing. More parameters do not imply better replies or voice quality.
 
 `kokoro:82m` and its larger-LLM variants speak with the American English `af_heart` voice, or with `--voice` any of Kokoro's 37 voices in American or British English, Spanish, French, Italian or Brazilian Portuguese, the languages Parakeet hears. On a Mac, `kokoro:82m` also takes the 17 Hindi, Japanese and Mandarin voices and starts `kokoro:82m-whisper`, which hears them. A voice's first letter is its language; Qwen CustomVoice English entries use `Aiden`. The 2B entry uses Whisper tiny; other curated English entries use Parakeet. `phonon:31m-en` speaks on the CPU with its checkpoint's voice, or with `--voice` any of the 37 English voices in Phonon's voice catalog, named with dashes for spaces (`zoey`, `captain-silas-blackwater`), `supertonic:3` uses Supertonic 3's `M1` voice on ONNX Runtime's CPU provider, or with `--voice` any of its ten voice styles, `m1` to `m5` and `f1` to `f5`, and `chattts:en` uses one fixed ChatTTS speaker on the CPU. Each `pocket-tts:<config>` runs one Pocket TTS 4.0.1 stock config with its default voice on the CPU, or with `--voice` any of the SDK's 27 preset voices, which then speaks the config's language. Boubou downloads another preset's voice state for that config only when `--voice` names it. Each `kitten-tts:<checkpoint>` runs its ONNX checkpoint with `expr-voice-3-m` on the CPU, or with `--voice` any of its eight voices: by name on 0.8 checkpoints, where `expr-voice-3-m` is Bruno, and by ID on earlier ones. `boubou list` shows supported IDs.
 
-Test the tarball from outside the checkout on an idle Mac. Use the same new cache for every command. Grant microphone access and test multi-turn conversation in the profile's language, audible interruption, a new turn, offline restart, and Ctrl+C for each model. Report the machine and measurements in [#5](https://github.com/runboubou/boubou/issues/5).
+Test the archive from outside the checkout on an idle Mac. Use the same new cache for every command. Grant microphone access and test multi-turn conversation in the profile's language, audible interruption, a new turn, offline restart, and Ctrl+C for each model. Report the machine and measurements in [#5](https://github.com/runboubou/boubou/issues/5).
 
 Before the release exists, place the built runner where `pull` would download it:
 
 ```sh
 export BOUBOU_HOME="$(mktemp -d)"
-export BOUBOU_NO_UPDATE_CHECK=1 # Keep acceptance on this exact candidate.
 sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$candidate/runtime.json")
 mkdir -p "$BOUBOU_HOME/qwen/runtimes/$sha"
 cp "$candidate/runner.tar.gz" "$BOUBOU_HOME/qwen/runtimes/$sha/"
-# The launcher and the Mac package that build-macos.py printed as "Development candidate".
-launcher=/absolute/path/to/boubou-<version>.tgz
-mac=/absolute/path/to/boubou-darwin-arm64-<version>.tgz
-package="$(mktemp -d)"
-npm install --prefix "$package" --no-audit --no-fund "$launcher" "$mac"
-boubou="$package/node_modules/.bin/boubou"
+# The archive that build-macos.py printed as "Development candidate".
+archive=/absolute/path/to/boubou-<version>-darwin-arm64.tar.gz
+folder="$(mktemp -d)"
+tar -xzf "$archive" -C "$folder" --strip-components 1
+boubou="$folder/boubou"
 "$boubou" run qwen3-tts:1.7b-customvoice
 "$boubou" run qwen3-tts:0.6b-customvoice
 "$boubou" run kokoro:82m
@@ -326,8 +316,9 @@ entry tells the model to reply in English when Kokoro does not speak that langua
 Both Kokoro entries, and the one on Linux, ask for English again beside a message
 that is mostly in a script that Kokoro does not read, such as Korean. The Whisper
 entry also repeats its language rule beside a message that is mostly in Chinese,
-Japanese or Hindi characters. An app's instructions can still ask for another
-language. Qwen3-TTS uses automatic synthesis language and the `Vivian` voice in
+Japanese or Hindi characters. An app can choose one of the voice's languages for
+all replies with [`reply_language`](../../API.md#reply-language), on every entry.
+Qwen3-TTS uses automatic synthesis language and the `Vivian` voice in
 these entries; its default entries keep English with `Aiden`. `--language` names one of
 Qwen3-TTS's ten languages for any speaker: `--voice ryan --language de` starts
 the Whisper entry, reads replies as German and tells the language model to
@@ -375,8 +366,8 @@ RTX 30 needs driver 615.
 
 The runner starts llama.cpp on a private Unix socket for each launch. It
 checks the child process and model readiness before warm-up. Conversations
-and history summaries use that same socket. If the model stops, restart
-Boubou. The runner never falls back to another provider.
+use that same socket. If the model stops, restart Boubou. The runner never
+falls back to another provider.
 
 Build on Ubuntu 24.04 or newer with Python 3.11 or newer and Git. Put the
 runner next to a release build, where `boubou` looks for it. Use an empty folder:
@@ -394,7 +385,7 @@ target/release/boubou pull kokoro:82m
 target/release/boubou run kokoro:82m --offline
 ```
 
-The Linux npm package, `boubou-linux-x64`, carries the Linux CLI with
+The Linux command-line archive carries the Linux CLI with
 [`runner-linux-x64.json`](runner-linux-x64.json), which points at the runner
 published on Hugging Face. The Linux runner is rebuilt only when its sources
 change, and `build-macos.py --linux` refuses a manifest whose

@@ -32,6 +32,12 @@ extern "C" fn bou_action(action: u8) {
 fn show(status: Status) {
     let (state, detail, done, total) = match status {
         Status::Checking => (c"Checking", "", 0, 0),
+        Status::Standby => (
+            c"Standby",
+            "Open an app that uses BouBou. The download starts then.",
+            0,
+            0,
+        ),
         Status::Download(done, total) => (c"Preparing", "", done, total),
         Status::Waiting => (c"Waiting", "BouBou continues by itself.", 0, 0),
         Status::Testing => (c"Testing", "", 0, 0),

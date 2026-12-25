@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 # Upstream's default system prompt with Boubou's name, so the language model does not introduce
 # itself as the model it is.
@@ -60,6 +60,8 @@ class _PromptFlags(NamedTuple):
     decision_turns: bool = False
     exact_instructions: bool = False
     app_reply_length: bool = False
+    # The code of the language that the app chose.
+    reply_language: str | None = None
 
 
 _prompt_flags = ContextVar("prompt_flags", default=_PromptFlags())
@@ -70,9 +72,10 @@ def flags_for_prompt(session, response):
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
     isolated_text = is_out_of_band(response) and not response_wants_audio(response)
-    return _PromptFlags(getattr(session, "decision_turns", False),
-                        isolated_text and getattr(session, "exact_instructions", False),
-                        getattr(session, "app_reply_length", False))
+    exact = isolated_text and getattr(session, "exact_instructions", False)
+    # fit_context() counts an update before negotiate() has normalized its code.
+    return _PromptFlags(getattr(session, "decision_turns", False), exact, getattr(session, "app_reply_length", False),
+                        None if exact else actions.language_code(getattr(session, "reply_language", None)))
 
 
 def pocket(voice):
@@ -276,6 +279,14 @@ def reply_rule(model_id, options, extra=()):
     return f"Always reply in {language}."
 
 
+def only_language(tts, rule):
+    """The code of the one language that the voice speaks, or None if it reads each reply in the reply's own."""
+    from speech_to_speech.speech_languages import normalize_language
+
+    name = re.fullmatch(r"Always reply in (.+)\.", rule)
+    return normalize_language(name[1]) if name and tts not in ("kokoro", "supertonic") else None
+
+
 def arguments(model_id, cache, manifest, work):
     cache = Path(cache).resolve()
     bundle = Path(__file__).resolve().parent
@@ -345,6 +356,23 @@ def arguments(model_id, cache, manifest, work):
         "--llm_backend", "mlx-lm", "--model_name", snapshots[llm], "--stream_batch_sentences", "1",
         *speech,
     ]
+
+
+def leave_out_recognition():
+    """Load no speech recognizer, for a host that sends typed turns only and has no files of one."""
+    from dataclasses import replace
+    from speech_to_speech.backend_registry import STT_BACKENDS
+    from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+
+    class NoRecognizer(BaseSTTHandler):
+        def process(self, item):
+            yield from ()
+
+    def create(context, _config):
+        return NoRecognizer(context.stop_event, queue_in=context.queue_in, queue_out=context.queue_out)
+
+    for name, spec in STT_BACKENDS.items():
+        STT_BACKENDS[name] = replace(spec, create_handler=create)
 
 
 def link_espeak_data(work):
@@ -1400,8 +1428,9 @@ def order_replies(unit, link_line=None):
     from types import SimpleNamespace
 
     import numpy as np
+    from openai.types.realtime import ConversationItemDeleteEvent
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
-    from speech_to_speech.pipeline.events import ResponseFailedEvent
+    from speech_to_speech.pipeline.events import PipelineEvent, ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
         AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TokenUsage, TTSInput,
     )
@@ -1409,6 +1438,11 @@ def order_replies(unit, link_line=None):
     from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
+
+    class TurnsDropped(PipelineEvent):
+        type: str = "turns_dropped"
+        items: list[Any]  # Of the chat. A reply gets the ID that the app knows only when it ends.
+        calls: set[str]  # The IDs of the calls that no longer wait for a result.
 
     # Every runner has one model, output processor and synthesizer per unit.
     prompts, scope = unit.text_prompt_queue, unit.cancel_scope
@@ -1435,7 +1469,7 @@ def order_replies(unit, link_line=None):
     connection = []  # The socket of the model request that model_thread is waiting for.
     working = 0
     policy = prepared = live_chat = None
-    link_turn = summary = None
+    link_turn = public_turn = None
     finish_reason = None
     mlx_context = None  # What the MLX handler counted and wrote for this reply.
     automatic = False
@@ -1487,7 +1521,7 @@ def order_replies(unit, link_line=None):
                     if link_line is not None and local and not is_out_of_band(item.response):
                         item._boubou_link_turn = actions.link_turn(item.runtime_config, CONTEXT_MARK, EVENT_MARK)
                     service = getattr(unit, "service", None)
-                    if (link_line is None and _counting_model(unit) is model
+                    if (link_line is None and _dropping_model(unit) is model
                             and item.audio is None and item.prefetch_transaction is None
                             and any(state.runtime_config is item.runtime_config
                                     and item.response_key in state.pending_response_keys
@@ -1626,15 +1660,12 @@ def order_replies(unit, link_line=None):
     def compact_when_idle(snapshot):
         # Rolling back a cancelled reply can trigger a deferred history
         # summary on another thread. It uses the same model as a reply.
-        nonlocal model_thread, summary
+        nonlocal model_thread
         key, generation, session = object(), scope.generation, unit.session
         if session is None or session.released_at is not None or not acquire(key, generation):
             raise RuntimeError("History compaction was interrupted.")
         try:
-            kept.clear()  # The summary replaces what it holds, and needs memory of its own.
-            result = compact(snapshot)
-            summary = result.user_summary
-            return result
+            return compact(snapshot)
         finally:
             model_thread = None
             release(key)
@@ -1708,32 +1739,42 @@ def order_replies(unit, link_line=None):
             options["max_output_tokens"] = reserve
         return None if cancelled() else (body, result, reserve)
 
-    def fit_link_turn(active_chat, live, turn, options, counted):
-        """Drop the oldest whole turns until this Link request fits. Change the live history only then.
+    def drop_old_turns(active_chat, live, turn, options, counted):
+        """Drop the oldest whole turns until this request fits. Change the live history only then.
         Return the shorter chat and its count, or None once the reply is cancelled."""
-        turns, current, waiting = link_turn
-        older, *later = actions.older_turns(active_chat, turns, current, waiting, summary)
-        dropped = set()
+        turns, current, waiting = link_turn or public_turn[:3]
+        history = active_chat.buffer
+        older, *later = actions.older_turns(active_chat, turns, current, waiting)
+        # A call that never gets its result must not fill the prompt. Only the newest lost ones outlive old turns.
+        older = actions.lost_calls(active_chat)[:-LOST_CALLS] + older
+        dropped, forgotten = set(), set()
+
+        def pick(entries):
+            """The IDs of the items in these turns, and those of the lost calls among them."""
+            return ({item.id for entry in entries if not isinstance(entry, str) for item in entry},
+                    {entry for entry in entries if isinstance(entry, str)})
 
         def history_size(number):
             """The length of the history that the model gets without this many of the oldest turns."""
             chat = active_chat.copy()
-            actions.forget(chat, {item.id for items in older[:number] for item in items})
+            actions.forget(chat, *pick(older[:number]))
             return len(json.dumps(chat.to_transformers_chat() if mlx else chat.to_responses_api_chat(),
                                   ensure_ascii=False, default=str))
 
         while message := _context_overflow(*counted[1:]):
             while not older and later:
                 older = later.pop(0)
+            older = older or actions.lost_calls(active_chat)
             if not older:
-                # This turn cannot fit even alone. Without it, the next one can.
+                # This turn cannot fit even alone. Link removes it, so that the next one can fit.
                 with changed:
                     if cancelled():
                         return None
-                    actions.forget(live, {item for item, owner in turns.items() if owner == current})
+                    if link_turn is not None:
+                        actions.forget(live, {item for item, owner in turns.items() if owner == current})
                 raise overflowed(message)
             number = (len(older) + 1) // 2
-            if not dropped:
+            if not (dropped or forgotten):
                 # Estimate from the text what brings the prompt down to three quarters of its room.
                 # That leaves space for the next turns and for a longer reply. Later, drop half of the rest.
                 body, (tokens, capacity), reserve = counted
@@ -1741,23 +1782,32 @@ def order_replies(unit, link_line=None):
                 excess *= len(json.dumps(body, ensure_ascii=False, default=str))
                 target = history_size(0) - excess
                 number = bisect_left(range(len(older)), -target, key=lambda number: -history_size(number))
-            dropped.update(item.id for items in older[:number] for item in items)
+            ids, calls = pick(older[:number])
+            dropped |= ids
+            forgotten |= calls
             older = older[number:]
             active_chat = active_chat.copy()
-            actions.forget(active_chat, dropped)
+            actions.forget(active_chat, ids, calls)
             if (counted := count_request(active_chat, turn, options)) is None:
                 return None
         with changed:
             if cancelled():
                 return None
-            actions.forget(live, dropped)
+            if link_turn is not None:
+                actions.forget(live, dropped, forgotten)
+            else:
+                # The socket's loop removes them and tells the app. A cancel can still discard both.
+                unit.text_output_queue.put(TurnsDropped(
+                    items=[item for item in history if item.id in dropped], calls=forgotten))
         return active_chat, counted
 
     def generate_if_current(*args, **kwargs):
-        nonlocal finish_reason, mlx_context
+        nonlocal finish_reason, mlx_context, public_turn
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
+        if link_line is None and conversation is not None:
+            public_turn = actions.public_turns(args[0], getattr(conversation, "_boubou_turns", {}))
         body = None
         # The model server does not know the session's budget. Count what the prompt leaves of it.
         if ((automatic or linked_responses or link_turn is not None or chosen_budget is not None and not mlx)
@@ -1771,9 +1821,9 @@ def order_replies(unit, link_line=None):
             if (counted := count_request(active_chat, turn, options)) is None:
                 return
             if message := _context_overflow(*counted[1:]):
-                if link_turn is None:
-                    raise _ContextOverflow(message)
-                if (fitted := fit_link_turn(active_chat, live, turn, options, counted)) is None:
+                if link_turn is None and not (automatic and turn.runtime_config.session.truncation != "disabled"):
+                    raise overflowed(message)
+                if (fitted := drop_old_turns(active_chat, live, turn, options, counted)) is None:
                     return
                 active_chat, counted = fitted
                 args = active_chat, *args[1:]
@@ -1841,7 +1891,7 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow, mlx_context
-        nonlocal link_turn, fill_context, reading, chosen_budget, conversation, once
+        nonlocal link_turn, public_turn, fill_context, reading, chosen_budget, conversation, once
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -1936,6 +1986,8 @@ def order_replies(unit, link_line=None):
                     if isinstance(output, LLMResponseChunk):
                         # The output processor stores the detected reply language on the live session.
                         output.runtime_config = runtime
+                        if language := request._boubou_prompt_flags.reply_language:
+                            output.selected_language = language  # The voice reads the reply in it.
                     yield output
             if end is not None and not end.error and finish_reason == "length" and not cancelled():
                 end.status, end.reason = "incomplete", "max_output_tokens"
@@ -1949,13 +2001,17 @@ def order_replies(unit, link_line=None):
                                     error=str(exc))
                 end._boubou_app_error = app_error
         finally:
+            # A failed reply counts as discarded, but its request is over. A cancelled one goes on with the next.
+            if (public_turn is not None and not stale(generation)
+                    and model._turn_is_latest(request.turn_id, request.turn_revision)):
+                conversation._boubou_turns = public_turn[3]
             _prompt_flags.reset(token)
             if original_gen_kwargs is not None:
                 model.gen_kwargs = original_gen_kwargs
             finish_reason = None
             if isolated:
                 provider.max_retries = retries
-            policy = prepared = live_chat = link_turn = chosen_budget = conversation = None
+            policy = prepared = live_chat = link_turn = public_turn = chosen_budget = conversation = None
             automatic = fill_context = False
             mlx_overflow = mlx_context = None
             model_thread = None
@@ -2166,8 +2222,7 @@ def order_replies(unit, link_line=None):
                 provider._prepare_request = follow_request(provider._prepare_request)
         logging.getLogger("speech_to_speech.LLM.base_openai_compatible_language_model").addFilter(report_failure)
         if link_line is not None and local:
-            # The Link host gives every reply a deadline and cancels it then. History summaries keep the
-            # limit they were built with, and counting has its own.
+            # The Link host gives every reply a deadline and cancels it then. Counting has its own limit.
             limits = model.request_timeout
             model.request_timeout = type(limits)(**{**limits.as_dict(), "read": None})
     speak = voice.process
@@ -2185,10 +2240,11 @@ def order_replies(unit, link_line=None):
     service = getattr(unit, "service", None)
     if service is not None and (local if link_line is not None else _checked_model(unit) is model):
         service.context_limits = context_limits
+        if link_line is not None or _dropping_model(unit) is model:
+            # Only drop_old_turns() drops history. The pinned handlers would also summarize or drop turns above this
+            # number of user messages.
+            service._chat_size = sys.maxsize
     if service is not None and link_line is not None and local:
-        # Only fit_link_turn() drops history. The pinned handlers would also summarize or drop turns above this
-        # number of user messages.
-        service._chat_size = sys.maxsize
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
     # An HTTP voice reads no exact lines.
@@ -2200,7 +2256,31 @@ def order_replies(unit, link_line=None):
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
+        def delete_items(conn_id, items, calls):
+            """Remove these items and calls as conversation.item.delete does. Return the events that name them."""
+            chat = service._state(conn_id).runtime_config.chat
+            told = getattr(chat, "_boubou_told", set())  # The lost calls whose item the app knows is gone.
+            items = items + [call for key, call in chat._pending_tool_calls.items()
+                             if key in calls and call.id not in told]
+            # The app can know several messages of one reply under a single ID.
+            wire_ids = {own: wire for wire, ids in chat._assistant_item_aliases.items() for own in ids}
+            ids = dict.fromkeys(wire_ids.get(item.id, item.id) for item in items)
+            # Unlike a call that the app deletes, one that still runs comes back with its result.
+            before = dict(chat._pending_tool_calls)
+            running = {key: call for key, call in before.items() if call.id in ids and key not in calls}
+            events = [event for item_id in ids for event in service.conversation._apply_delete(
+                conn_id, ConversationItemDeleteEvent(type="conversation.item.delete", item_id=item_id))]
+            actions.forget(chat, (), calls)
+            with chat._lock:
+                # Keep them in their order: the oldest is the first to be forgotten.
+                now = running | chat._pending_tool_calls
+                chat._pending_tool_calls = {key: now[key] for key in before | now if key in now}
+            chat._boubou_told = {call.id for call in chat._pending_tool_calls.values() if call.id in told | ids.keys()}
+            return [event for event in events if event.type == "conversation.item.deleted"]
+
         def dispatch_with_app_error(conn_id, event):
+            if isinstance(event, TurnsDropped):
+                return delete_items(conn_id, event.items, event.calls)
             events = dispatch_pipeline(conn_id, event)
             if isinstance(event, ResponseFailedEvent) and (app_error := getattr(event, "_boubou_app_error", None)):
                 for emitted in events:
@@ -2281,7 +2361,7 @@ def _blank(value):
 # error code. The first match is reported. An absent or null setting always passes.
 SETTING_RULES = (
     ("session.temperature", _only(), "omitted", "unsupported_parameter"),
-    ("session.truncation", _only("auto"), '"auto" or omitted', "unsupported_parameter"),
+    ("session.truncation", _only("auto", "disabled"), '"auto", "disabled" or omitted', "unsupported_parameter"),
     ("session.max_output_tokens", _reply_limit, 'a whole number of at least 1, "inf" or omitted', "invalid_value"),
     ("session.audio.input.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("session.audio.input.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
@@ -2395,6 +2475,9 @@ def keep_startup_voice(dispatch, pictures=False):
             code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
         elif public and (refused := refused_setting(raw)):
             param, code, message, error_type = refused
+        elif public and requested(raw)[1].get("truncation") == "disabled" and _dropping_model(unit) is None:
+            param, code = "session.truncation", "unsupported_parameter"
+            message = 'session.truncation must be "auto" or omitted. This runner does not remove old turns to make room.'
         elif public and not pictures and (param := picture_field(raw)):
             code, message = "unsupported_parameter", "BouBou cannot see pictures. Send text instead."
         else:
@@ -2412,6 +2495,8 @@ def keep_startup_voice(dispatch, pictures=False):
 COUNT_SECONDS = 5
 # Prompt and reply together on every Mac. A session can choose another budget.
 MLX_CONTEXT_TOKENS = 8192
+# How many running calls whose turn was removed the model still hears of before older turns must go too.
+LOST_CALLS = 16
 
 
 def _count_context(model, request):
@@ -2469,6 +2554,13 @@ def _checked_model(unit):
     # The model whose requests fit_context() counts.
     model = _language_model(unit)
     return model if getattr(model, "backend", None) == "mlx" else _counting_model(unit)
+
+
+def _dropping_model(unit):
+    # The model whose automatic replies drop old turns to fit. A vision model on a Mac counts a picture as a few
+    # tokens, so it keeps the pinned limit on user messages instead.
+    model = _checked_model(unit)
+    return None if hasattr(model, "processor") and getattr(model, "backend", None) == "mlx" else model
 
 
 def _manual_input(config):
@@ -2664,7 +2756,7 @@ def fit_context(dispatch):
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
     SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities",
-              "context_budget"}
+              "context_budget", "reply_language"}
 
     def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.
@@ -2723,9 +2815,9 @@ def fit_context(dispatch):
             token = _prompt_flags.set(flags_for_prompt(config.session, response))
             try:
                 model._apply_config(chat, instructions, response_wants_audio(chosen))
+                return actions.preview(model, chat, config, response, is_out_of_band(response))
             finally:
                 _prompt_flags.reset(token)
-            return actions.preview(model, chat, config, response, is_out_of_band(response))
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
@@ -2767,9 +2859,9 @@ def fit_context(dispatch):
             model._apply_instructions(
                 chat, instructions, tools, choice, None, spoken,
                 current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
+            messages = actions.mlx_messages(chat.to_transformers_chat)
         finally:
             _prompt_flags.reset(token)
-        messages = actions.mlx_messages(chat.to_transformers_chat)
         if private is not None:
             return actions.mlx_prompt(model, messages, functions, private), actions.limit(config, response)
         reserve, _ = actions.mlx_budget(config, response, model.reply_ceiling)
@@ -2839,9 +2931,9 @@ def fit_context(dispatch):
             token = _prompt_flags.set(flags_for_prompt(config.session, response))
             try:
                 model._apply_config(active, instructions, spoken)
+                return actions.preview(model, active, config, response, False, selected=selected)
             finally:
                 _prompt_flags.reset(token)
-            return actions.preview(model, active, config, response, False, selected=selected)
 
         async def check_owner():
             status = ownership()
@@ -2850,9 +2942,10 @@ def fit_context(dispatch):
             return status == "current"
 
         if pending_create.summary is not None:
-            # The summary holds the model, then puts a user and an assistant message in place of old turns.
-            # Wait for it, so the decision and the count use the history it leaves. Any other difference is a
-            # real change. A deleted item looks like a summarized one, but it advances the chat's counter.
+            # Only a vision model on a Mac still summarizes. The summary holds the model, then puts a user and an
+            # assistant message in place of old turns. Wait for it, so the decision and the count use the history
+            # it leaves. Any other difference is a real change. A deleted item looks like a summarized one, but it
+            # advances the chat's counter.
             while cfg.chat._compact_in_flight and ownership() == "current":
                 await asyncio.sleep(0.05)
             history = cfg.chat.copy(deep=True)
@@ -3223,7 +3316,22 @@ def trust_heard_position(dispatch):
     return route
 
 
-def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False):
+def reply_languages(unit, language):
+    """The codes that an app can choose as `reply_language`: only `language` if the voice always speaks that one."""
+    from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+
+    if language is None:
+        service = unit.service
+        codes = set(service.tts_language_capabilities.languages or service.tts_supported_languages or ())
+        if any(getattr(handler, "backend", None) == "kokoro" for handler in unit.handlers):
+            codes -= {"hi", "ja", "zh"}  # Only the Mac's Kokoro has voices for these.
+    else:
+        codes = {language}
+    return sorted(codes & WHISPER_LANGUAGE_TO_LLM_LANGUAGE.keys())
+
+
+def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False, language="en"):
+    """`language` is the only one that the voice speaks, or None if it speaks several."""
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
 
@@ -3258,6 +3366,8 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False
             console.print = lambda *args, **kwargs: None
             set_log_transcripts(False)
         for unit in pool:
+            if (service := getattr(unit, "service", None)) is not None:
+                service.reply_languages = reply_languages(unit, language)
             if not order_replies(unit, link_line):
                 decision_dir = None
             if not link_key and not ordered:
@@ -3317,8 +3427,9 @@ def set_spoken_rules():
 
 
 def set_reply_language(rule, *, kokoro=False):
-    """Install before the handlers import the builders. An opt-in speech recognition
-    hint supplies the rule for that turn. Text and unrecognized speech use the profile."""
+    """Install before the handlers import the builders. An app's `reply_language` takes the place of
+    `rule`. Otherwise an opt-in speech recognition hint supplies the rule for that turn. Text and
+    unrecognized speech use the profile."""
     from speech_to_speech.LLM import text_prompt, voice_prompt
 
     def with_language(build, *, spoken=False):
@@ -3326,6 +3437,9 @@ def set_reply_language(rule, *, kokoro=False):
             flags = _prompt_flags.get()
             if flags.exact_instructions:
                 return session_prompt
+            chosen = chosen_language()
+            if chosen:
+                language_name = None
             # Both builders strip the session prompt. Insert the app's original
             # text after formatting, leaving the tools and channel rules alone.
             template = build("{session_prompt}", language_name=language_name, **kwargs)
@@ -3335,19 +3449,30 @@ def set_reply_language(rule, *, kokoro=False):
                 tools = DECISION_TOOLS if flags.decision_turns else USER_TOOLS
                 template = f"{template.rstrip()}\n{tools}\n"
             text = template.replace("{session_prompt}", session_prompt, 1)
-            return text if language_name else f"{text.rstrip()}\n- {rule}\n"
+            return text if language_name else (
+                f"{text.rstrip()}\n- {f'Always reply in {chosen}.' if chosen else rule}\n")
         return prompt
 
     voice_prompt.build_voice_system_prompt = with_language(voice_prompt.build_voice_system_prompt, spoken=True)
     text_prompt.build_text_system_prompt = with_language(text_prompt.build_text_system_prompt)
-    if kokoro and rule in (KOKORO_RULE, "Always reply in English."):
-        repeat_kokoro_rule(rule)
+    repeat_reply_language(rule if kokoro and rule in (KOKORO_RULE, "Always reply in English.") else None)
 
 
-def repeat_kokoro_rule(rule):
-    """Ask for English right after a message in a script that no Kokoro voice reads, such as Korean. After one
-    in a script that shows its language, such as Chinese, ask for that language if `rule` allows it. The model
-    can miss `rule`, which comes before the whole conversation, and go on in the language of earlier replies.
+def chosen_language():
+    """The name of the app's `reply_language` for the prompt being built, or None."""
+    from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+
+    name = WHISPER_LANGUAGE_TO_LLM_LANGUAGE.get(_prompt_flags.get().reply_language)
+    return name and name.title()
+
+
+def repeat_reply_language(rule):
+    """Ask for the app's `reply_language` right after the user's latest message. The model can miss the same rule
+    in the system message, which comes before the whole conversation, and go on in the language of earlier replies.
+
+    Without that setting, only Kokoro's `rule` is repeated. Ask for English after a message in a script that no
+    Kokoro voice reads, such as Korean. After one in a script that shows its language, such as Chinese, ask for
+    that language if `rule` allows it.
 
     Only the prompt of a reply gets this, for speech and text alike. The history keeps the
     message as it was. The system message does not change, so the model server can reuse all before the message.
@@ -3356,8 +3481,9 @@ def repeat_kokoro_rule(rule):
 
     def with_rule(serialize):
         def messages(chat, *args, **kwargs):
-            system = chat.init_chat_message
-            if not system or not any(f"- {rule}" in (part.text or "") for part in system.content):
+            system, chosen = chat.init_chat_message, chosen_language()
+            if not chosen and not (rule and system and any(
+                    f"- {rule}" in (part.text or "") for part in system.content)):
                 return serialize(chat, *args, **kwargs)
             chat = chat.copy()
             for i, item in reversed(list(enumerate(chat.buffer))):
@@ -3367,7 +3493,7 @@ def repeat_kokoro_rule(rule):
                 text = " ".join(item.content[n].text for n in words)
                 if not text.strip() or text.startswith((CONTEXT_MARK, EVENT_MARK)):
                     continue
-                line = ("Reply in English." if needs_english(text) else
+                line = (f"Reply in {chosen}." if chosen else "Reply in English." if needs_english(text) else
                         SAME_LANGUAGE if rule == KOKORO_RULE and shows_language(text) else None)
                 if line:
                     content = list(item.content)
@@ -4959,6 +5085,7 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     pinned = os.environ.pop("BOUBOU_SHARED_VOICE", None)
+    typed_only = os.environ.pop("BOUBOU_TYPED_ONLY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
     with listener, folder(prefix="boubou-qwen-") as work:
         work = Path(work)
@@ -4987,12 +5114,14 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
             options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
-        set_reply_language(reply_rule(model, options, extra),
-                           kokoro=(option(extra, "--tts") or option(options, "--tts")) == "kokoro")
+        rule, tts = reply_rule(model, options, extra), option(extra, "--tts") or option(options, "--tts")
+        set_reply_language(rule, kokoro=tts == "kokoro")
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         # That import points PyTorch's cache at the installed package. Correct it before the calls below:
         # they import modules that create the folder at once, and the runner would fail its integrity check.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
+        if typed_only:
+            leave_out_recognition()
         preserve_qwen_user_turns()
         note_stopped_requests()
         keep_heard_wide_text()
@@ -5001,7 +5130,7 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         speak_by_sentence()
         use_listener(listener)
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None),
-                        pictures=takes_pictures(options, extra))
+                        pictures=takes_pictures(options, extra), language=only_language(tts, rule))
         set_spoken_rules()
         end_input_on_request()
         speak_at_24k()

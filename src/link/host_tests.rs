@@ -967,6 +967,12 @@ fn a_desktop_app_that_joins_later_can_set_an_ask_timeout() {
     };
     let mut s = 1;
     let mut welcomed = |mailbox: &Mailbox, epoch: &str, hello: Value, expire: bool| {
+        if expire {
+            // The first app's last status may be left unread until its welcome is recorded. Read
+            // later, it would make the silent app live again.
+            shared_folder::written(&mut group);
+            group_tick(&mut group, &mut host, false).unwrap();
+        }
         mailbox.app(&[hello]);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut leave = expire;
@@ -3878,6 +3884,55 @@ fn desktop_key_requires_preceding_ack_and_is_consumed_once() {
     }
 }
 
+const RIGHT_CTRL: Button = Button::Key(157);
+
+#[test]
+fn an_app_that_asks_names_changes_and_withdraws_its_talk_key() {
+    let side = Button::Mouse(4);
+    for (asks, named) in [
+        (true, Some(RIGHT_CTRL)),
+        (true, Some(side)),
+        (true, None),
+        (false, Some(side)),
+        (false, None),
+    ] {
+        let mailbox = Mailbox::new();
+        let mut greeting = hello("k3h9x0qa");
+        if asks {
+            greeting["named_key"] = json!(true);
+        }
+        let (mut game, _host, s) = connected_by(&mailbox, true, greeting);
+        let name = |game: &mut Game, seq, named: Option<Button>| {
+            let mut line = status("k3h9x0qa", seq, s);
+            line["v"] = json!(2);
+            if let Some(named) = named {
+                line["talk_key"] = json!(named);
+            }
+            let message = Message::parse(&line.to_string()).unwrap();
+            game.link.handle(message, Instant::now());
+        };
+        name(&mut game, 4, Some(RIGHT_CTRL));
+        assert_eq!(game.talk_until().unwrap().1, RIGHT_CTRL);
+        game.take_key_reset();
+        let sample = past_key_sample();
+        let (up, earliest, press, at) = key_times(sample);
+        let matcher = &mut game.link.epoch.as_mut().unwrap().key_matcher;
+        assert!(matcher.arm(sample));
+        assert!(matcher.report(5, up, at, desktop::key::Sample::now().unwrap()));
+
+        name(&mut game, 6, named);
+        // Without the request it stays Right Ctrl.
+        let counts = if asks { named } else { Some(RIGHT_CTRL) };
+        assert_eq!(game.talk_until().map(|(_, named, _)| named), counts);
+        // Speech and reports of the last key end with it.
+        let same = counts == Some(RIGHT_CTRL);
+        assert_eq!(game.take_key_reset(), !same);
+        let claim = game.claim_talk_key(Some(earliest), press, None);
+        assert_eq!(claim.is_some(), same);
+        assert_eq!(game.connected_app(), Some("example"));
+    }
+}
+
 #[test]
 fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
     for version in [1, 2] {
@@ -3928,7 +3983,7 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
         let end = epoch.game.as_ref().unwrap().at + STALE;
         assert_eq!(
             game.talk_until(),
-            (version == 2).then_some((App::Named("example"), end))
+            (version == 2).then_some((App::Named("example"), RIGHT_CTRL, end))
         );
     }
 }
@@ -3937,13 +3992,16 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
 fn held_speech_lasts_until_the_latest_status_goes_stale_or_pauses() {
     let mailbox = Mailbox::new();
     let (mut game, mut host, s) = connected(&mailbox, true);
-    let (_, first) = game.talk_until().unwrap();
+    let (_, _, first) = game.talk_until().unwrap();
     // A pass that reads no new status moves nothing.
     game.tick_with(&mut host, false).unwrap();
-    assert_eq!(game.talk_until(), Some((App::Named("example"), first)));
+    assert_eq!(
+        game.talk_until(),
+        Some((App::Named("example"), RIGHT_CTRL, first))
+    );
     app(&mailbox, 2, [status("k3h9x0qa", 4, s)]);
     game.tick_with(&mut host, false).unwrap();
-    assert!(game.talk_until().unwrap().1 > first);
+    assert!(game.talk_until().unwrap().2 > first);
 
     let mut paused = status("k3h9x0qa", 5, s);
     paused["paused"] = json!(true);

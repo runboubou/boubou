@@ -1,8 +1,7 @@
 name: Qwen Mac runtime
 
-# The packages as a release builds them, with real models. A release checks the two common profiles and every
-# listed profile whose own model files changed since the last release. A manual run checks every profile, or only the
-# standalone APIs it selects. The run's summary says what ran.
+# The archives as a release builds them, with real models. A release checks every listed profile. A manual run does the
+# same, or checks only the standalone APIs it selects. The run's summary says what ran.
 on:
   # Without models: a merge that changes the runner or a Rust dependency renews what pull requests reuse.
   push:
@@ -21,26 +20,14 @@ on:
   pull_request:
     paths:
       - '.github/workflows/qwen-macos.yml'
-      - '.github/scripts/reuse_runner.py'
+      - '.github/scripts/published_runner.py'
       - '.github/scripts/release_archives.sh'
       - '.github/scripts/check_release_notes.sh'
-      - 'packaging/release-notes.md'
+      - 'packaging/native-archives.md'
   workflow_dispatch:
     inputs:
-      native:
-        description: Run model acceptance on native CLI archives without npm
-        type: boolean
-        default: false
-      published_runner:
-        description: Name an already published, identical Mac runner in the native archive, or fail
-        type: boolean
-        default: false
       linux_cold_pocket:
         description: Verify cold Linux native Pocket runtime and offline restart
-        type: boolean
-        default: false
-      deny_npm:
-        description: Refuse npm to the native build, install and speech steps, and prove it. Needs native
         type: boolean
         default: false
       native_candidate_tag:
@@ -65,16 +52,9 @@ on:
         default: false
   workflow_call:
     inputs:
-      native:
-        type: boolean
-        default: false
       all_profiles:
         type: boolean
         default: true
-      reuse:
-        description: Reuse the newest published runner while its sources are unchanged
-        type: boolean
-        default: false
     outputs:
       darwin-arm64-sha256:
         description: Digest of the Mac command-line archive in boubou-native-cli
@@ -85,20 +65,13 @@ on:
 
 permissions:
   contents: read
-  actions: read # Reuse only a completed release's runner.
-
-# Acceptance must execute this exact candidate, even if npm publishes another version meanwhile.
-env:
-  BOUBOU_NO_UPDATE_CHECK: '1'
-  # A covered step then runs itself again inside .github/scripts/deny_npm.py.
-  DENY_NPM: ${{ inputs.deny_npm == true }}
+  actions: read # native_evidence reads this run's jobs and artifacts.
 
 concurrency:
   group: qwen-mac-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The npm package also carries the x86-64 Linux CLI.
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -107,35 +80,18 @@ jobs:
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
       binary-sha256: ${{ steps.binary.outputs.sha256 }}
     steps:
-      - name: Reject incompatible native inputs
+      - name: Reject incompatible inputs
         env:
-          NATIVE: ${{ inputs.native == true }}
-          REUSE: ${{ inputs.reuse == true }}
-          WHISPER: ${{ inputs.whisper_only == true }}
-          SPEECH: ${{ inputs.speech_only == true }}
-          COMBINED: ${{ inputs.speech_transcription == true }}
+          STANDALONE: ${{ inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true }}
           TAG: ${{ github.event.inputs.native_candidate_tag }}
-          PUBLISHED: ${{ inputs.published_runner == true }}
           COLD: ${{ inputs.linux_cold_pocket == true }}
         run: |
-          if [ "$PUBLISHED" = true ] && [ "$NATIVE" != true ]; then
-            echo "published_runner requires native=true" >&2
+          if [ "$COLD" = true ] && [ -n "$TAG" ]; then
+            echo "linux_cold_pocket cannot be combined with a candidate tag" >&2
             exit 1
           fi
-          if [ "$DENY_NPM" = true ] && [ "$NATIVE" != true ]; then
-            echo "deny_npm requires native=true" >&2
-            exit 1
-          fi
-          if [ "$COLD" = true ] && { [ "$NATIVE" != true ] || [ -n "$TAG" ]; }; then
-            echo "linux_cold_pocket requires native=true and no candidate tag" >&2
-            exit 1
-          fi
-          if [ "$NATIVE" = true ] && { [ "$REUSE" = true ] || [ "$WHISPER" = true ] || [ "$SPEECH" = true ] || [ "$COMBINED" = true ]; }; then
-            echo "native cannot be combined with reuse, whisper_only, speech_only or speech_transcription" >&2
-            exit 1
-          fi
-          if [ -n "$TAG" ] && { [ "$NATIVE" != true ] || [ "$GITHUB_REF" != refs/heads/main ] || [ "$GITHUB_RUN_ATTEMPT" != 1 ]; }; then
-            echo "native candidate tag requires native=true and a fresh main dispatch" >&2
+          if [ -n "$TAG" ] && { [ "$STANDALONE" = true ] || [ "$GITHUB_REF" != refs/heads/main ] || [ "$GITHUB_RUN_ATTEMPT" != 1 ]; }; then
+            echo "native candidate tag requires the Realtime profiles and a fresh main dispatch" >&2
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -166,10 +122,8 @@ jobs:
         with:
           shared-key: release
       - name: Build the Linux CLI
-        id: build
         run: |
           set -e
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
           cargo build --locked --release --bin boubou
       - name: Hash the Linux CLI
@@ -181,24 +135,16 @@ jobs:
           name: boubou-linux-x64
           retention-days: 3
           path: target/release/boubou
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && inputs.deny_npm == true }}
-        with:
-          name: npm-denied-linux
-          retention-days: 30
-          path: ${{ runner.temp }}/npm-denied
 
   candidate:
     needs: linux
     runs-on: macos-15
-    timeout-minutes: ${{ inputs.deny_npm == true && 45 || 30 }}
+    timeout-minutes: 30
     outputs:
       shards: ${{ steps.profiles.outputs.shards }}
-      format: ${{ steps.pack.outputs.format }}
       version: ${{ steps.pack.outputs.version }}
       darwin-arm64-locks: ${{ steps.pack.outputs.darwin-arm64-locks }}
       linux-x64-locks: ${{ steps.pack.outputs.linux-x64-locks }}
-      reused: ${{ steps.runner.outputs.reused }}
       runner-url: ${{ steps.published.outputs.url }}
       native-id: ${{ steps.native-upload.outputs.artifact-id }}
       native-digest: ${{ steps.native-upload.outputs.artifact-digest }}
@@ -221,41 +167,16 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           shared-key: release
-      - name: Build or reuse the relocatable arm64 runtime and lock the model files
-        id: runner
-        env:
-          # A pull request that changes this workflow tries what a release does.
-          REUSE: ${{ inputs.native != true && (inputs.reuse == true || github.event_name == 'pull_request') }}
-          GH_TOKEN: ${{ github.token }}
+      - name: Build the relocatable arm64 runtime and lock the model files
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           target="$RUNNER_TEMP/qwen"
           mkdir -p "$target"
           python -B packaging/qwen/lock_models.py "$target/models.json"
-          # npm cannot carry the runner. The Release workflow uploads a new one to this URL.
+          # The archives leave out the runner. The Release workflow uploads a new one to this URL.
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
-          reused=false
-          if [ "$REUSE" = true ]; then
-            # The newest published Mac package names the runner and model files its release verified.
-            # Releases before the platform split carried them in `boubou` itself.
-            newest=$(npm view boubou time --json | jq -r 'del(.created, .modified) | to_entries | max_by(.value).key')
-            mkdir "$RUNNER_TEMP/published"
-            published=$(npm view "boubou-darwin-arm64@$newest" dist.tarball 2>/dev/null || true)
-            curl -fsSL --retry 5 --retry-all-errors "${published:-$(npm view "boubou@$newest" dist.tarball)}" |
-              tar -xzf - -C "$RUNNER_TEMP/published" --strip-components 1 package/qwen package/BUILD.json
-            if python -B .github/scripts/reuse_runner.py "$RUNNER_TEMP/published" "$target"; then
-              reused=true
-            else
-              status=$?
-              [ "$status" = 1 ] || exit "$status"
-            fi
-          fi
-          if [ "$reused" = false ]; then
-            python -B packaging/qwen/build_runner.py "$target" --url "$url"
-          fi
-          echo "reused=$reused" >> "$GITHUB_OUTPUT"
+          python -B packaging/qwen/build_runner.py "$target" --url "$url"
       - name: Keep the runner and the model list for pull requests
         id: kept
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -267,14 +188,12 @@ jobs:
         with:
           key: qwen-mac-${{ steps.kept.outputs.key }}
           path: ${{ runner.temp }}/kept
-      # This version's own address answers 404 unless its release uploaded a new runner.
-      - name: Use the identical published runner's address
+      # This version's own address answers 404 until its release uploads a new runner.
+      - name: Use the address of an identical published runner
         id: published
-        if: inputs.published_runner == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           url=$(python -B .github/scripts/published_runner.py "$RUNNER_TEMP/qwen")
           echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: Choose profiles
@@ -283,28 +202,13 @@ jobs:
           # A pull request only tries the choice. It loads none of them.
           ALL: ${{ inputs.all_profiles == true || github.event_name == 'pull_request' }}
         run: |
-          # The model files that only this profile uses, not the common ones.
-          own_files() {
-            jq -r --arg id "$2" '.[] | select(.profiles | index($id)
-              and (index("qwen3-tts:0.6b-customvoice") or index("pocket-tts:english_2026-10") | not))
-              | "\(.path) \(.sha256)"' "$1/models.json"
-          }
-          # A release compares with the last one. A manual run has nothing to compare with and takes every profile.
-          selected() {
-            [ ! -d "$RUNNER_TEMP/published" ] ||
-              [ "$(own_files "$RUNNER_TEMP/published/qwen" "$1")" != "$(own_files "$RUNNER_TEMP/qwen" "$1")" ]
-          }
           # One Mac per line. Profiles that share model files sit together.
           # Pocket profiles share snapshots: the default, the smallest (SentencePiece) and French.
           # KittenTTS: the default, the int8 quantization and a 0.1 checkpoint that names voices only by ID.
           set -- "qwen3-tts:0.6b-customvoice pocket-tts:english_2026-10"
           if [ "$ALL" = true ]; then
             while read -ra line; do
-              profiles=
-              for id in "${line[@]}"; do
-                if selected "$id"; then profiles+=" $id"; fi
-              done
-              [ -z "$profiles" ] || set -- "$@" "${profiles# }"
+              set -- "$@" "${line[*]}"
             done <<'EOF'
           qwen3-tts:1.7b-customvoice qwen3-tts:1.7b-customvoice-whisper qwen3-tts:0.6b-customvoice-whisper
           chattts:en chattts:whisper kokoro:82m kokoro:82m-whisper phonon:31m-en supertonic:3
@@ -313,36 +217,23 @@ jobs:
           fi
           echo "shards=$(jq -cn '$ARGS.positional' --args "$@")" >> "$GITHUB_OUTPUT"
       - name: Require Linux artifact identity
-        if: inputs.native == true
         env:
           ARTIFACT_ID: ${{ needs.linux.outputs.artifact-id }}
         run: test -n "$ARTIFACT_ID"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.native == true
         with:
           artifact-ids: ${{ needs.linux.outputs.artifact-id }}
           path: ${{ runner.temp }}/linux
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.native != true
-        with:
-          name: boubou-linux-x64
-          path: ${{ runner.temp }}/linux
       - name: Lock the Linux model files beside the published Linux runner
-        id: linux-models
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           mkdir -p "$RUNNER_TEMP/linux/qwen"
           cp packaging/qwen/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
           python -B packaging/qwen/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json"
       - name: Build the candidate
         id: pack
-        env:
-          FORMAT: ${{ inputs.native == true && 'native' || 'both' }}
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
-          echo "format=$FORMAT" >> "$GITHUB_OUTPUT"
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           locks() {
@@ -353,41 +244,14 @@ jobs:
             locks linux-x64 "$RUNNER_TEMP/linux/qwen"
           } >> "$GITHUB_OUTPUT"
           cargo fetch --locked
-          python -B packaging/build-macos.py --format "$FORMAT" --qwen "$RUNNER_TEMP/qwen" --linux "$RUNNER_TEMP/linux"
-          if [ "$FORMAT" != native ]; then
-            tar -tzf "$(find target/dist -name "boubou-linux-x64-$version.tgz")" | grep -Fx "package/qwen/cuda.py"
-          fi
-          native="target/dist/$(git rev-parse HEAD | cut -c1-7)/native"
+          python -B packaging/build-macos.py --qwen "$RUNNER_TEMP/qwen" --linux "$RUNNER_TEMP/linux"
+          native="target/dist/$(git rev-parse HEAD | cut -c1-7)"
           for target in darwin-arm64 linux-x64; do
             archive="$native/boubou-$version-$target.tar.gz"
             test -f "$archive" && test -f "$archive.sha256" || exit 1
             echo "$target-sha256=$(shasum -a 256 "$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           done
           echo "native-dir=$native" >> "$GITHUB_OUTPUT"
-      - name: Check the installed package without loading models
-        if: steps.pack.outputs.format != 'native'
-        run: |
-          set -euo pipefail
-          # Before publishing, the Mac package comes from its tarball, not the registry.
-          version=$(python -c 'import json; print(json.load(open("packaging/package.json"))["version"])')
-          npm install --prefix "$RUNNER_TEMP/package-check" --no-audit --no-fund --ignore-scripts \
-            "$(find "$PWD/target/dist" -name "boubou-$version.tgz")" "$(find "$PWD/target/dist" -name "boubou-darwin-arm64-$version.tgz")"
-          cli="$RUNNER_TEMP/package-check/node_modules/.bin/boubou"
-          test "$("$cli" --version)" = "boubou $version"
-          "$cli" list | grep -Fx 'LFM3-Audio-2B'
-          "$cli" list | grep -Fx 'qwen3-tts:0.6b-customvoice'
-          "$cli" run --help
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.pack.outputs.format != 'native'
-        with:
-          name: qwen-mac-candidate
-          retention-days: 3
-          compression-level: 0
-          path: |
-            ${{ runner.temp }}/qwen/runtime.json
-            ${{ runner.temp }}/qwen/models.json
-            ${{ runner.temp }}/qwen/runner.tar.gz
-            target/dist/**/*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: native-upload
         with:
@@ -398,27 +262,22 @@ jobs:
           path: |
             ${{ steps.pack.outputs.native-dir }}/*.tar.gz
             ${{ steps.pack.outputs.native-dir }}/*.tar.gz.sha256
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.pack.outputs.format == 'native'
         id: runner-upload
         with:
           name: qwen-native-runner
           retention-days: 3
           compression-level: 0
           if-no-files-found: error
-          path: ${{ runner.temp }}/qwen/runner.tar.gz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && inputs.deny_npm == true }}
-        with:
-          name: npm-denied-candidate
-          retention-days: 30
-          path: ${{ runner.temp }}/npm-denied
+          path: |
+            ${{ runner.temp }}/qwen/runtime.json
+            ${{ runner.temp }}/qwen/models.json
+            ${{ runner.temp }}/qwen/runner.tar.gz
 
   native_cli:
     needs: [candidate, linux]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' && 60 || inputs.deny_npm == true && 15 || 5 }}
+    timeout-minutes: ${{ inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' && 60 || 5 }}
     strategy:
       matrix:
         include:
@@ -431,19 +290,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Require native artifact identity
-        if: needs.candidate.outputs.format == 'native'
         env:
           ARTIFACT_ID: ${{ needs.candidate.outputs.native-id }}
         run: test -n "$ARTIFACT_ID"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format == 'native'
         with:
           artifact-ids: ${{ needs.candidate.outputs.native-id }}
-          path: ${{ runner.temp }}/native
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format != 'native'
-        with:
-          name: boubou-native-cli
           path: ${{ runner.temp }}/native
       # A release runs the same script on the same files before it attaches them.
       - name: Check the archives' names and digests
@@ -452,8 +304,7 @@ jobs:
           MAC_ARCHIVE: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
           LINUX_ARCHIVE: ${{ needs.candidate.outputs.linux-x64-sha256 }}
         run: bash .github/scripts/release_archives.sh "$RUNNER_TEMP/native" "$VERSION" "$MAC_ARCHIVE" "$LINUX_ARCHIVE"
-      - name: Check native CLI without Node before and after relocation
-        id: native
+      - name: Check the archive before and after relocation
         env:
           PLATFORM: ${{ matrix.platform }}
           LOCKS: ${{ needs.candidate.outputs[format('{0}-locks', matrix.platform)] }}
@@ -464,7 +315,6 @@ jobs:
           BINARY_SHA: ${{ needs.linux.outputs.binary-sha256 }}
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           version="$VERSION"
           read -r runtime models <<< "$LOCKS"
           archive="$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz"
@@ -495,12 +345,6 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VERSION: ${{ needs.candidate.outputs.version }}
         run: bash .github/scripts/check_release_notes.sh "$PLATFORM" "$VERSION" "$RUNNER_TEMP/native"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && inputs.deny_npm == true }}
-        with:
-          name: npm-denied-native-${{ matrix.platform }}
-          retention-days: 30
-          path: ${{ runner.temp }}/npm-denied
 
   whisper_acceptance:
     needs: candidate
@@ -513,30 +357,28 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qwen-mac-candidate
-          path: ${{ runner.temp }}/whisper-candidate
+          artifact-ids: ${{ needs.candidate.outputs.native-id }}
+          path: ${{ runner.temp }}/native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.runner-id }}
+          path: ${{ runner.temp }}/native-runner
       - name: Check public Whisper cold and warm transcription
         shell: bash
+        env:
+          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/whisper-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          candidate="$RUNNER_TEMP/whisper-candidate"
-          version=$(jq -r .version packaging/package.json)
-          npm install --prefix "$work/npm" --no-audit --no-fund --ignore-scripts \
-            "$(find "$candidate" -name "boubou-$version.tgz")" \
-            "$(find "$candidate" -name "boubou-darwin-arm64-$version.tgz")"
-          cli="$work/npm/node_modules/.bin/boubou"
-          bundle="$work/npm/node_modules/boubou-darwin-arm64/qwen"
-          test -x "$cli"
-          test -f "$bundle/runtime.json"
-          test -f "$bundle/models.json"
-          runner=$(find "$candidate" -name runner.tar.gz)
-          test -f "$runner"
-          sha=$(jq -er '.sha256 | select(type == "string" and test("^[0-9a-f]{64}$"))' "$bundle/runtime.json")
-          test "$(shasum -a 256 "$runner" | awk '{print $1}')" = "$sha"
+          read -r runtime models <<< "$LOCKS"
+          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli" "$RUNNER_TEMP/native-runner/runner.tar.gz"
+          cli="$work/cli/boubou"
+          sha=$(jq -r .sha256 "$work/cli/qwen/runtime.json")
           mkdir -p "$work/cache/qwen/runtimes/$sha"
-          cp "$runner" "$work/cache/qwen/runtimes/$sha/runner.tar.gz"
+          cp "$RUNNER_TEMP/native-runner/runner.tar.gz" "$work/cache/qwen/runtimes/$sha/"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
           sw_vers -productVersion
@@ -555,36 +397,28 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qwen-mac-candidate
-          path: ${{ runner.temp }}/speech-candidate
+          artifact-ids: ${{ needs.candidate.outputs.native-id }}
+          path: ${{ runner.temp }}/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: boubou-native-cli
-          path: ${{ runner.temp }}/native
+          artifact-ids: ${{ needs.candidate.outputs.runner-id }}
+          path: ${{ runner.temp }}/native-runner
       - name: Check public Pocket cold and warm speech
         shell: bash
         env:
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          candidate="$RUNNER_TEMP/speech-candidate"
-          version=$(jq -r .version packaging/package.json)
-          npm install --prefix "$work/npm" --no-audit --no-fund --ignore-scripts \
-            "$(find "$candidate" -name "boubou-$version.tgz")" \
-            "$(find "$candidate" -name "boubou-darwin-arm64-$version.tgz")"
-          cli="$work/npm/node_modules/.bin/boubou"
-          bundle="$work/npm/node_modules/boubou-darwin-arm64/qwen"
-          test -x "$cli"
-          test -f "$bundle/runtime.json"
-          test -f "$bundle/models.json"
-          runner=$(find "$candidate" -name runner.tar.gz)
-          test -f "$runner"
-          sha=$(jq -er '.sha256 | select(type == "string" and test("^[0-9a-f]{64}$"))' "$bundle/runtime.json")
-          test "$(shasum -a 256 "$runner" | awk '{print $1}')" = "$sha"
+          read -r runtime models <<< "$LOCKS"
+          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli" "$RUNNER_TEMP/native-runner/runner.tar.gz"
+          cli="$work/cli/boubou"
+          sha=$(jq -r .sha256 "$work/cli/qwen/runtime.json")
           mkdir -p "$work/cache/qwen/runtimes/$sha"
-          cp "$runner" "$work/cache/qwen/runtimes/$sha/runner.tar.gz"
+          cp "$RUNNER_TEMP/native-runner/runner.tar.gz" "$work/cache/qwen/runtimes/$sha/"
           sw_vers -productVersion
           test "$(uname -m)" = arm64
           uname -m
@@ -603,36 +437,28 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qwen-mac-candidate
-          path: ${{ runner.temp }}/speech-transcription-candidate
+          artifact-ids: ${{ needs.candidate.outputs.native-id }}
+          path: ${{ runner.temp }}/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: boubou-native-cli
-          path: ${{ runner.temp }}/native
+          artifact-ids: ${{ needs.candidate.outputs.runner-id }}
+          path: ${{ runner.temp }}/native-runner
       - name: Check public combined cold and warm speech and transcription
         shell: bash
         env:
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-transcription-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          candidate="$RUNNER_TEMP/speech-transcription-candidate"
-          version=$(jq -r .version packaging/package.json)
-          npm install --prefix "$work/npm" --no-audit --no-fund --ignore-scripts \
-            "$(find "$candidate" -name "boubou-$version.tgz")" \
-            "$(find "$candidate" -name "boubou-darwin-arm64-$version.tgz")"
-          cli="$work/npm/node_modules/.bin/boubou"
-          bundle="$work/npm/node_modules/boubou-darwin-arm64/qwen"
-          test -x "$cli"
-          test -f "$bundle/runtime.json"
-          test -f "$bundle/models.json"
-          runner=$(find "$candidate" -name runner.tar.gz)
-          test -f "$runner"
-          sha=$(jq -er '.sha256 | select(type == "string" and test("^[0-9a-f]{64}$"))' "$bundle/runtime.json")
-          test "$(shasum -a 256 "$runner" | awk '{print $1}')" = "$sha"
+          read -r runtime models <<< "$LOCKS"
+          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli" "$RUNNER_TEMP/native-runner/runner.tar.gz"
+          cli="$work/cli/boubou"
+          sha=$(jq -r .sha256 "$work/cli/qwen/runtime.json")
           mkdir -p "$work/cache/qwen/runtimes/$sha"
-          cp "$runner" "$work/cache/qwen/runtimes/$sha/runner.tar.gz"
+          cp "$RUNNER_TEMP/native-runner/runner.tar.gz" "$work/cache/qwen/runtimes/$sha/"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
           sw_vers -productVersion
@@ -663,48 +489,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format != 'native'
-        with:
-          name: qwen-mac-candidate
-          path: ${{ runner.temp }}/candidate
-      - name: Install the npm candidate outside the checkout
-        if: needs.candidate.outputs.format != 'native'
-        env:
-          VERSION: ${{ needs.candidate.outputs.version }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          npm install --prefix qwen-npm --no-audit --no-fund --ignore-scripts \
-            "$(find "$PWD/candidate" -name "boubou-$VERSION.tgz")" "$(find "$PWD/candidate" -name "boubou-darwin-arm64-$VERSION.tgz")"
-          {
-            echo "CLI=$RUNNER_TEMP/qwen-npm/node_modules/.bin/boubou"
-            echo "BUNDLE=$RUNNER_TEMP/qwen-npm/node_modules/boubou-darwin-arm64/qwen"
-            echo "RUNNER_ARCHIVE=$(find "$PWD/candidate" -name runner.tar.gz)"
-          } >> "$GITHUB_ENV"
       - name: Require native artifact identities
-        if: needs.candidate.outputs.format == 'native'
         env:
           CLI_ID: ${{ needs.candidate.outputs.native-id }}
           RUNNER_ID: ${{ needs.candidate.outputs.runner-id }}
         run: test -n "$CLI_ID" && test -n "$RUNNER_ID"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format == 'native'
         with:
           artifact-ids: ${{ needs.candidate.outputs.native-id }}
           path: ${{ runner.temp }}/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format == 'both' && contains(matrix.profiles, 'pocket-tts:english_2026-10')
-        with:
-          name: boubou-native-cli
-          path: ${{ runner.temp }}/native
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format == 'native'
         with:
           artifact-ids: ${{ needs.candidate.outputs.runner-id }}
           path: ${{ runner.temp }}/native-runner
       - name: Verify native shard ${{ strategy.job-index }}
-        if: needs.candidate.outputs.format == 'native'
         env:
           SHARDS: ${{ needs.candidate.outputs.shards }}
           INDEX: ${{ strategy.job-index }}
@@ -714,7 +512,6 @@ jobs:
           test "$(jq 'length' <<< "$SHARDS")" = "$TOTAL"
           test "$(jq -r --argjson index "$INDEX" '.[$index]' <<< "$SHARDS")" = "$PROFILES"
       - name: Prepare verified native candidate outside the checkout
-        if: needs.candidate.outputs.format == 'native'
         env:
           VERSION: ${{ needs.candidate.outputs.version }}
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
@@ -729,12 +526,10 @@ jobs:
             echo "RUNNER_ARCHIVE=$RUNNER_TEMP/native-runner/runner.tar.gz"
           } >> "$GITHUB_ENV"
       - name: Pull and verify model files
-        id: pull
         env:
           BOUBOU_HOME: ${{ runner.temp }}/qwen-cache
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           cd "$RUNNER_TEMP"
           sha=$(jq -r .sha256 "$BUNDLE/runtime.json")
           mkdir -p "$BOUBOU_HOME/qwen/runtimes/$sha"
@@ -765,10 +560,8 @@ jobs:
           find "$BOUBOU_HOME/qwen/hub" -type f -exec stat -f '%i %m %N' {} + | LC_ALL=C sort > after
           test -z "$(LC_ALL=C comm -23 before after)"
       - name: Check offline speech inference through the loopback service
-        id: speech
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           export BOUBOU_HOME="$RUNNER_TEMP/qwen-cache"
           root="$BOUBOU_HOME/qwen"
           cli="$CLI"
@@ -789,37 +582,17 @@ jobs:
           done
           exit "$status"
       - name: Share a cloned voice through the public API
-        id: shared_voice
         if: contains(format(' {0} ', matrix.profiles), ' qwen3-tts:0.6b-customvoice ')
         env:
           BOUBOU_HOME: ${{ runner.temp }}/qwen-cache
         run: |
           set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           python3 -B packaging/qwen/smoke_shared_voice.py "$CLI"
       - name: Check native Pocket speech and offline restart with the same warm cache
-        id: pocket
         if: contains(matrix.profiles, 'pocket-tts:english_2026-10')
         env:
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
-          VERSION: ${{ needs.candidate.outputs.version }}
-          FORMAT: ${{ needs.candidate.outputs.format }}
-        run: |
-          set -euo pipefail
-          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
-          if [ "$FORMAT" = native ]; then
-            read -r runtime models <<< "$LOCKS"
-            python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-              --manifest-sha256 "$runtime" "$models" --offline-cache "$RUNNER_TEMP/qwen-cache"
-          else
-            bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$RUNNER_TEMP/qwen-cache"
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && inputs.deny_npm == true }}
-        with:
-          name: npm-denied-inference-${{ strategy.job-index }}
-          retention-days: 30
-          path: ${{ runner.temp }}/npm-denied
+        run: bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$RUNNER_TEMP/qwen-cache"
 
   # A skipped job looks the same whether it was not selected or never reached.
   summary:
@@ -834,7 +607,6 @@ jobs:
           WHISPER: ${{ github.event_name == 'workflow_dispatch' && inputs.whisper_only == true }}
           SPEECH: ${{ github.event_name == 'workflow_dispatch' && inputs.speech_only == true }}
           COMBINED: ${{ github.event_name == 'workflow_dispatch' && inputs.speech_transcription == true }}
-          NATIVE: ${{ inputs.native == true }}
         run: |
           set -euo pipefail
           jq -r '
@@ -842,13 +614,11 @@ jobs:
               .[$job].result as $result
               | if $result != "skipped" then $result
                 elif $unselected != null then "not run: " + $unselected
-                elif .candidate.result != "success" then "not run: the package was not built"
-                elif env.NATIVE == "true" then "not run"
+                elif .candidate.result != "success" then "not run: the archives were not built"
                 else "not run: after a merge the team\u0027s own Mac loads two voices" end;
             def standalone($job; $selected):
               ran($job; if $selected == "true" then null else "not selected" end);
-            "Candidate: " + (if env.NATIVE == "true" then "native" else "npm" end),
-            "", "| Check | Result |", "| --- | --- |",
+            "| Check | Result |", "| --- | --- |",
             "| Realtime profiles | " + ran("inference";
               if any(env.WHISPER, env.SPEECH, env.COMBINED; . == "true")
               then "only standalone APIs were selected" else null end) + " |",
@@ -862,7 +632,9 @@ jobs:
 
   native_evidence:
     needs: [linux, candidate, native_cli, inference, summary]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.native == true }}
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      !(inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -893,7 +665,7 @@ jobs:
             $needs.candidate.outputs as $c | $needs.linux.outputs as $l |
             {
               tag: $tag, archives: $archives,
-              version: $c.version, format: $c.format, shards: $c.shards, reused: $c.reused,
+              version: $c.version, shards: $c.shards,
               published_runner_url: $c["runner-url"],
               linux_binary_sha256: $l["binary-sha256"],
               artifacts: {
@@ -909,47 +681,6 @@ jobs:
           python3 -B .github/scripts/native_candidate_evidence.py \
             --config "$RUNNER_TEMP/native-evidence-config.json" \
             --output "$RUNNER_TEMP/native-candidate-evidence.json"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.deny_npm == true
-        with:
-          pattern: npm-denied-*
-          path: ${{ runner.temp }}/npm-denied
-      - name: Record that npm was denied
-        if: inputs.deny_npm == true
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          PUBLISHED: ${{ inputs.published_runner == true }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/npm-denied"
-          # One report from every covered step, in the order of the jobs.
-          reports=(npm-denied-linux/build.json npm-denied-candidate/{runner,linux-models,pack}.json
-            npm-denied-native-{linux-x64,darwin-arm64}/native.json)
-          shards=$(jq -r '.candidate.outputs.shards | fromjson | length' <<< "$NEEDS")
-          for ((index = 0; index < shards; index++)); do
-            reports+=("npm-denied-inference-$index"/{pull,speech}.json)
-          done
-          reports+=(npm-denied-inference-*/{shared_voice,pocket}.json)
-          if [ "$PUBLISHED" = true ]; then
-            reports+=(npm-denied-candidate/published.json)
-          fi
-          jq -n --argjson needs "$NEEDS" '
-            [inputs | {step: input_filename, commit, exit, problems, proxy}] as $steps |
-            if all($steps[]; .commit == env.GITHUB_SHA and .exit == 0 and .problems == []) then
-              {commit: env.GITHUB_SHA, archives: ($needs.candidate.outputs
-                | {"darwin-arm64": .["darwin-arm64-sha256"], "linux-x64": .["linux-x64-sha256"]}), steps: $steps}
-            else error("a report does not prove the denial") end' "${reports[@]}" > "$RUNNER_TEMP/npm-denied.json"
-          jq -r '"### npm was denied to \(.steps | length) steps", "", "Commit: `\(.commit)`",
-            (.archives | to_entries[] | "\nArchive for \(.key): `\(.value)`"), "", "| Step | Hosts it used |", "| --- | --- |",
-            (.steps[] | "| `\(.step)` | " + ([.proxy | to_entries[] | "\(.value.decision) `\(.key)`"] | join(", ")) + " |")
-          ' "$RUNNER_TEMP/npm-denied.json" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.deny_npm == true
-        with:
-          name: npm-denied
-          retention-days: 30
-          if-no-files-found: error
-          path: ${{ runner.temp }}/npm-denied.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event.inputs.native_candidate_tag != ''
         with:

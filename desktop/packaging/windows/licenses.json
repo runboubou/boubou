@@ -96,7 +96,12 @@
     }
   },
   "fs_at-0.2.1": {
-    "missing": "Velopack's Update.exe and Setup contain this crate. It says \"Apache-2.0\", but neither the crate nor its repository holds a license text."
+    "texts": {
+      "LICENSE-APACHE": {
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    }
   },
   "intl_pluralrules-7.0.2": {
     "texts": {
@@ -127,8 +132,5 @@
         "sha256": "106423785c5b7eba0a8e61d1837f2132e9c828e20ad530f565d981c1df60dd90"
       }
     }
-  },
-  "Visual C++ runtime": {
-    "missing": "The desktop and BouBou Setup link Microsoft's static C runtime. Its terms come with Visual Studio, on pages without a fixed version, and Rust's texts do not name it."
   }
 }

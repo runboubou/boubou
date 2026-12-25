@@ -3,6 +3,7 @@
 
 use super::approved::{self, Refused};
 use super::{App, Approvals, Approved, Grant, Image, Programs};
+use crate::shared::link::app::Button;
 use crate::windows::runner::windows_folder;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -21,10 +22,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 /// The longest path Windows allows, in UTF-16 units with the terminating NUL.
 const LONGEST: usize = 32_768;
 
-/// What `raw::win::spawn` asks: whether `grant` lasts and its app is in front.
-pub(in crate::windows) fn allowed(grant: Arc<Grant>) -> impl FnMut() -> bool + Send + 'static {
+/// What `raw::win::spawn` asks: the key of `grant` while it lasts and its app is in front.
+pub(in crate::windows) fn allowed(
+    grant: Arc<Grant>,
+) -> impl FnMut() -> Option<Button> + Send + 'static {
     let mut last = None;
-    move || grant.allows(Instant::now(), || image(&mut last, in_front()))
+    move || grant.button(Instant::now(), || image(&mut last, in_front()))
 }
 
 /// What `DesktopGroup` asks: whether a known program of an app runs. It keeps the one it
@@ -276,12 +279,13 @@ mod tests {
     fn the_key_thread_can_ask_and_no_other_program_counts() {
         let grant = Arc::new(Grant::default());
         let mut asked = allowed(Arc::clone(&grant));
-        assert!(!asked());
+        assert_eq!(asked(), None);
         grant.set(Some((
             App::Named("projectzomboid"),
+            Button::Key(157),
             Instant::now() + Duration::from_secs(60),
         )));
-        assert!(!asked());
+        assert_eq!(asked(), None);
 
         let (link, keys) = link();
         let mut allowed = allowed(grant);
@@ -292,7 +296,8 @@ mod tests {
             answer
         })
         .unwrap();
-        assert!(!answers.recv_timeout(Duration::from_secs(10)).unwrap());
+        let answer = answers.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(answer, None);
         drop(keys);
         thread.join().unwrap();
     }

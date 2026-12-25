@@ -143,8 +143,7 @@ impl From<anyhow::Error> for Trouble {
 /// Why the connected game has no voice. Typing goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceOff {
-    /// Windows refused the microphone, or its stored settings deny it. Those can be out of date
-    /// (#579), so the words are not certain.
+    /// Windows keeps the microphone from BouBou.
     Denied,
     /// There is no microphone.
     Missing,
