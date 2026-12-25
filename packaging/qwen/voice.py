@@ -2253,12 +2253,15 @@ def order_replies(unit, link_line=None):
             wire_ids = {own: wire for wire, ids in chat._assistant_item_aliases.items() for own in ids}
             ids = dict.fromkeys(wire_ids.get(item.id, item.id) for item in items)
             # Unlike a call that the app deletes, one that still runs comes back with its result.
-            running = {key: call for key, call in chat._pending_tool_calls.items()
-                       if call.id in ids and key not in calls}
+            before = dict(chat._pending_tool_calls)
+            running = {key: call for key, call in before.items() if call.id in ids and key not in calls}
             events = [event for item_id in ids for event in service.conversation._apply_delete(
                 conn_id, ConversationItemDeleteEvent(type="conversation.item.delete", item_id=item_id))]
             actions.forget(chat, (), calls)
-            chat._pending_tool_calls.update(running)
+            with chat._lock:
+                # Keep them in their order: the oldest is the first to be forgotten.
+                now = running | chat._pending_tool_calls
+                chat._pending_tool_calls = {key: now[key] for key in before | now if key in now}
             chat._boubou_told = {call.id for call in chat._pending_tool_calls.values() if call.id in told | ids.keys()}
             return [event for event in events if event.type == "conversation.item.deleted"]
 
@@ -2461,7 +2464,7 @@ def keep_startup_voice(dispatch, pictures=False):
             param, code, message, error_type = refused
         elif public and requested(raw)[1].get("truncation") == "disabled" and _dropping_model(unit) is None:
             param, code = "session.truncation", "unsupported_parameter"
-            message = 'session.truncation must be "auto" or omitted. This runner does not check the context.'
+            message = 'session.truncation must be "auto" or omitted. This runner does not remove old turns to make room.'
         elif public and not pictures and (param := picture_field(raw)):
             code, message = "unsupported_parameter", "BouBou cannot see pictures. Send text instead."
         else:

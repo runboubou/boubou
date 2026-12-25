@@ -876,8 +876,9 @@ impl Session {
                 // The next reply can work, also after one that did not fit the context.
                 ensure!(error["type"] == "response_failed", ReplyFailed(message));
                 if error["code"] == "input_too_long" {
-                    // The runner's advice is for apps. It dropped the old turns before this failed.
-                    message = "That was too long. Say it in fewer words.".into();
+                    // The runner's advice is for apps. It dropped the old turns before this failed, except
+                    // for a vision model on a Mac.
+                    message = "That did not fit. Say it in fewer words. If that does not help, start Boubou again.".into();
                 }
                 // It names no reply, but only the current one can fail. The end of that one follows.
                 let muted = self.response.is_some() && self.muted == self.response;
@@ -2133,7 +2134,7 @@ time.sleep(20)
     #[test]
     fn a_failed_reply_is_told_once_and_the_next_one_works() {
         let told = "Modular runtime: \"No voice.\"";
-        let long = "That was too long. Say it in fewer words.";
+        let long = "That did not fit. Say it in fewer words. If that does not help, start Boubou again.";
         let ended = "The modular runtime could not answer (status: failed)";
         let mut too_long = no_voice();
         too_long["error"]["code"] = "input_too_long".into();

@@ -2637,14 +2637,21 @@ async def check_public_history(*args):
     # An app that never sends results still gets replies. Old calls stop to fill the prompt, the newest still run.
     link = PublicSession(*args)
     await link.update(tools=[link.lookup])
-    link.written, made, deleted = CALL, [], []
+    link.written, made, deleted, order = CALL, [], [], []
     for i in range(100):
+        if i > 80 and link.deleted and "own" not in order:  # There is room right after a removal.
+            await link.add({"type": "function_call", "call_id": "own", "name": "lookup", "arguments": "{}"})
+            order.append("own")
         await link.heard(f"words<{i}>")
         made.append(link.done.output[0])
+        order.append(made[-1].call_id)
         deleted += link.deleted
     chat = link.config.chat
     assert len(deleted) == len(set(deleted)) and len(link.history()) >= 24
     assert made[0].call_id not in chat._pending_tool_calls and len(chat._pending_tool_calls) < 100
+    # They stay in their order, so that the oldest goes first. The app's own calls keep their place too.
+    assert list(chat._pending_tool_calls) == [call for call in order if call in chat._pending_tool_calls]
+    assert "own" in chat._pending_tool_calls
     gone = [call for call in made if call.call_id in chat._pending_tool_calls and call.id in deleted]
     assert len(gone) >= 16
     await link.result(gone[-1].call_id, "found")
