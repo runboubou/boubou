@@ -508,12 +508,18 @@ fn a_runner_that_lost_its_model_says_so_also_after_the_reply_that_failed_for_it(
 /// The Mac app's setup with the stand-in runner. The files are ready once the test says so.
 struct MacSetup<'a> {
     script: PathBuf,
+    begun: AtomicBool,
     prepared: Mutex<Receiver<Result<()>>>,
     stopped: &'a AtomicBool,
 }
 
 impl desktop::Setup for MacSetup<'_> {
+    fn begun(&self) -> bool {
+        self.begun.load(Ordering::SeqCst)
+    }
+
     fn prepare(&self, _: &AtomicBool, _: &impl Fn(Status), _: bool) -> Result<()> {
+        self.begun.store(true, Ordering::SeqCst);
         let prepared = self.prepared.lock().unwrap();
         while !self.stopped.load(Ordering::SeqCst) {
             if let Ok(result) = prepared.recv_timeout(Duration::from_millis(10)) {
@@ -557,6 +563,7 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
     let stopped = AtomicBool::new(false);
     let setup = MacSetup {
         script: package.folder.0.join("mac.py"),
+        begun: AtomicBool::new(false),
         prepared: Mutex::new(prepared),
         stopped: &stopped,
     };
@@ -651,6 +658,59 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
     });
 }
 
+#[test]
+fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
+    // Opened by a person, and started at login.
+    for opened in [true, false] {
+        let (home, package) = (Home::new(), Package::new());
+        package.serve();
+        package.loaded();
+        let (act, actions) = channel();
+        let (prepare, prepared) = channel();
+        let stopped = AtomicBool::new(false);
+        let setup = MacSetup {
+            script: package.folder.0.join("mac.py"),
+            begun: AtomicBool::new(false),
+            prepared: Mutex::new(prepared),
+            stopped: &stopped,
+        };
+        let window = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            let quit = Quit(act, &stopped);
+            let (home, setup, window) = (&home, &setup, &window);
+            let app_loop = scope.spawn(move || {
+                let show = |status| window.lock().unwrap().push(status);
+                desktop::answer(setup, home.watch(&[]), &actions, false, &mut true, show)
+            });
+            let act = |action| quit.0.send(action).unwrap();
+            if opened {
+                // Opening it again says the same again.
+                for times in 1..=2 {
+                    act(Action::Start);
+                    until(|| window.lock().unwrap().len() == 2 * times);
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
+            assert!(!setup.begun.load(Ordering::SeqCst));
+            let window = window.lock().unwrap();
+            let said = [Status::Checking, Status::Standby];
+            assert!(window.chunks(2).all(|shown| *shown == said));
+            assert_eq!(window.len(), if opened { 4 } else { 0 });
+            drop(window);
+
+            let reader = home.add(READER);
+            let mut reading = App::hello(&reader, 2, READER, EPOCH);
+            reading.wait(EPOCH, || setup.begun.load(Ordering::SeqCst));
+            assert!(!reading.welcomed);
+            prepare.send(Ok(())).unwrap();
+            reading.until(EPOCH, welcomed(EPOCH));
+            assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");
+            drop(quit);
+            app_loop.join().unwrap().unwrap();
+        });
+    }
+}
+
 /// Serves the file "abcdef". While `lost`, it drops each connection: the first after three bytes,
 /// the others at once.
 struct Hub {
@@ -729,6 +789,10 @@ struct MacDownload<'a> {
 }
 
 impl desktop::Setup for MacDownload<'_> {
+    fn begun(&self) -> bool {
+        true
+    }
+
     fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), _: bool) -> Result<()> {
         let root = self.package.folder.0.join("files");
         fs::create_dir_all(&root).unwrap();

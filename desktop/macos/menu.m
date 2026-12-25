@@ -158,7 +158,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _app = connected ? [[detail componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
                         componentsJoinedByString:@" "] : @"";
     _title.stringValue = preparing ? @"Getting ready" : waiting ? @"Waiting for a connection" : ready ? @"BouBou is ready" :
-        checking ? @"Checking this Mac" : testing ? @"Trying a local reply" : state;
+        checking ? @"Checking this Mac" : testing ? @"Trying a local reply" :
+        [state isEqual:@"Standby"] ? @"BouBou is installed" : state;
     _detail.stringValue = actions ? @"You can keep chatting while BouBou prepares actions." :
         unavailable ? @"Chat still works. Check your connection and free space, then retry." :
         connected ? _app : ready ? @"You can reopen BouBou from the menu bar." :
@@ -180,7 +181,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _action.hidden = !(preparing || waiting || checking || actions || unavailable || paused || [state isEqual:@"Needs attention"] || !_started);
     _action.title = !_started ? @"Quit" : actions ? @"Turn off" : paused ? @"Resume" : (preparing || waiting || checking) ? @"Pause" : @"Retry";
     [self menuNeedsUpdate:_icon.menu];
-    if (changed && ![state isEqual:@"Standby"]) {
+    // At login nobody sees the window.
+    if (changed && (_window.visible || ![state isEqual:@"Standby"])) {
         NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: _title.stringValue,
               NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});

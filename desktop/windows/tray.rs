@@ -851,6 +851,10 @@ mod tests {
                 ],
             ),
             (
+                Setup::Standby,
+                vec![row("BouBou\tStandby", 0), show.clone()],
+            ),
+            (
                 Setup::Downloading { done, total },
                 vec![
                     row("BouBou\tPreparing", 0),

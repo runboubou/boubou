@@ -6,7 +6,8 @@ can try again. With a stand-in runner, the menu says how far a game is, a runner
 for action assistance gets it once its files are verified, apps in the shared folder link one after
 the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
 executable is beside this one, both name a model that stopped. An app that knows a release downloads
-it from a server on this machine, but only for a PC that can run it, and then links the waiting game.
+it from a server on this machine, but only once a game asks and for a PC that can run it, and then
+links that game.
 Its setup window opens for a person but not with Windows, pauses, resumes and hides without stopping
 the download, and goes away once BouBou is ready. Its log tells of all this without anything private."""
 
@@ -77,6 +78,7 @@ CONNECTED = ["BouBou\tConnected", *SILENT, *QUIET[1:]]
 SHOW = "Show setup"
 PAUSED = ["BouBou\tPaused", "Your progress is saved.", "Resume", SHOW, *QUIET[1:]]
 TESTING = ["BouBou\tTesting", "Pause", SHOW, *QUIET[1:]]
+STANDBY = ["BouBou\tStandby", SHOW, *QUIET[1:]]
 READY = ["BouBou\tReady", *QUIET[1:]]
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
@@ -1055,6 +1057,16 @@ def check_setup(exe, data, env, pair):
         show_setup(exe, env, owner)
         close(owner, window)
 
+        # No game has asked for BouBou yet, so a PC that can run it downloads nothing either.
+        driver.write_text("61692")
+        owner, window = launch(exe, carded)
+        shows("BouBou is installed.", None)
+        says(exe, env, owner, STANDBY)
+        time.sleep(1)
+        if site.asked or folder.parent.exists():
+            raise AssertionError(f"Without a game, BouBou must ask for nothing, not {site.asked}")
+        close(owner, window)
+
         driver.write_text("61691")
         owner, window = launch(exe, carded)
         explained(exe, env, owner, [*OLD_DRIVER, SHOW])
@@ -1187,7 +1199,8 @@ def check_log(data):
         raise AssertionError(f"The log must keep to its parts and their size, not {parts.keys()}")
     log = b"".join(parts.values()).decode("ascii")
     for event in ("started version=", "phase=Preparing", "phase=Connected", "phase=Released",
-                  "setup=Downloading", "setup=Ready", "runner=Loading profile=T1 version=",
+                  "setup=Standby", "setup=Downloading", "setup=Ready",
+                  "runner=Loading profile=T1 version=",
                   "runner=Ended status=1\n", "runner=Ended status=71\n", "runner=Ended status=0\n",
                   "trouble=Options", "trouble=Failed", "trouble=Model", "trouble=Damaged", "quit\n"):
         if event not in log:

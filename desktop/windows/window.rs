@@ -621,6 +621,7 @@ mod tests {
         let (done, total) = (999_000_000_000, 1_000_000_000_000);
         let mut pages: Vec<_> = [
             Setup::Checking,
+            Setup::Standby,
             Setup::Downloading { done, total },
             Setup::Testing,
             Setup::Paused,

@@ -33,6 +33,8 @@ pub enum Action {
 #[derive(PartialEq, Clone)]
 pub enum Status {
     Checking,
+    /// No app has asked for BouBou yet, so it has downloaded nothing.
+    Standby,
     Download(u64, u64),
     /// The connection was lost. The setup goes on by itself.
     Waiting,
@@ -50,6 +52,8 @@ pub enum Status {
 
 /// What the loop needs of the installed app. A test puts a stand-in here.
 pub(crate) trait Setup: Sync {
+    /// Whether an earlier setup has begun to download.
+    fn begun(&self) -> bool;
     fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()>;
     fn prepare_actions(&self, cancel: &AtomicBool, progress: &Mutex<(u64, u64)>) -> Result<()>;
     fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)>;
@@ -81,6 +85,10 @@ fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
 }
 
 impl Setup for Installation {
+    fn begun(&self) -> bool {
+        self.root.exists()
+    }
+
     fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()> {
         if !offline {
             show(Status::Checking);
@@ -567,6 +575,15 @@ pub(crate) fn answer(
             if paused || failed {
                 thread::sleep(Duration::from_millis(100));
                 continue;
+            }
+            // The first download waits until an app asks for BouBou. From then on, each launch
+            // completes or updates what is there.
+            if job.is_none() && !install.begun() {
+                let opened = requested;
+                requested = games.iter().any(|game| game.reserved().is_some());
+                if opened && !requested {
+                    show(Status::Standby);
+                }
             }
             let eligible = selected
                 .as_ref()
