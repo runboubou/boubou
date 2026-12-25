@@ -309,6 +309,37 @@ def link_turn(config, context_mark, event_mark):
     return turns, current, waiting
 
 
+def public_turns(chat, known):
+    """Assign every history item of a public session to its turn, and pick the current one.
+
+    A turn is what the app and the user added since the last reply, with the reply, calls and results that
+    followed. `known` holds the turns of the last request that was not cancelled. Its input ends a turn even
+    without a reply in the history. Return each item's turn, the current turn, and the turns to remember.
+    Only the first count a turn as current when it got a result since the last reply."""
+    turns, calls = {}, {}
+    turn, answered = chat.buffer[0].id if chat.buffer else None, True
+    results = set()  # The turns with a result that came after the last reply.
+    for item in chat.buffer:
+        owner = turn
+        if item.type == "function_call_output":
+            owner = calls.get(item.call_id, turn)
+            if item.id not in known:
+                results.add(owner)
+        elif item.type == "function_call" or getattr(item, "role", None) == "assistant":
+            answered = True
+            results.clear()
+            if item.type == "function_call":
+                calls[item.call_id] = turn
+        elif item.id in known:
+            owner = turn = known[item.id]
+            answered = True
+        elif answered:
+            owner = turn = item.id
+            answered = False
+        turns[item.id] = owner
+    return {item: turn if owner in results else owner for item, owner in turns.items()}, turn, turns
+
+
 def older_turns(chat, turns, current, waiting, summary):
     """The items of each turn that can go, oldest first, in three groups. Ordinary turns go first,
     then the runner's summary of old history, then the turns with a waiting result."""

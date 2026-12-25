@@ -2310,6 +2310,8 @@ class Context(Fixture):
 
         events, terminal = [], None
         for output in self.model.process(self.prompts.get_nowait()):
+            while not self.unit.text_output_queue.empty():
+                events += self.service.dispatch_pipeline_event(self.session, self.unit.text_output_queue.get_nowait())
             for event in self.processor.process(output):
                 if isinstance(event, PipelineEvent):
                     events += self.service.dispatch_pipeline_event(self.session, event)
@@ -3585,8 +3587,62 @@ class Context(Fixture):
                 used = used or len(json.dumps(self.posts("/v1/responses/input_tokens")[-1],
                                               ensure_ascii=False, sort_keys=True)) - 1
 
+    def heard(self, text, status="completed"):
+        """An automatic reply to speech. Return the IDs of the items that the app is told are gone."""
+        self.automatic(text)
+        events = self.events()
+        self.assertEqual(events[-1].response.status, status)
+        errors = [(event.error.code, event.error.param) for event in events if event.type == "error"]
+        self.assertEqual(errors, [("input_too_long", "response")] if status == "failed" else [])
+        return [event.item_id for event in events if event.type == "conversation.item.deleted"]
+
+    def test_speech_past_the_context_drops_the_oldest_whole_turns(self):
+        from speech_to_speech.LLM.chat import RealtimeConversationItemFunctionCall
+
+        self.connect()
+        chat = self.state.runtime_config.chat
+        chat.size = 30  # The runner's own default.
+        first = cuts = 0
+        for i in range(16):
+            before = [item.id for item in chat.buffer]
+            note = f"note{i}"
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user(f"<{note}>", note))
+            deleted = self.heard(f"<words{i}>" + "a" * 800)
+            sent = str(self.posts("/v1/responses")[-1]["input"])
+            kept = [n for n in range(16) if f"<words{n}>" in sent]
+            self.assertEqual(kept, list(range(kept[0], i + 1)))
+            self.assertEqual([n for n in range(16) if f"<note{n}>" in sent], kept)
+            self.assertEqual(deleted, [item for item in before if item not in {item.id for item in chat.buffer}])
+            self.assertEqual(bool(deleted), kept[0] != first)
+            first, cuts = kept[0], cuts + bool(deleted)
+            if i:  # The app acts at once and asks for no reply to the result.
+                chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+                    type="function_call", id=f"f{i}", call_id=f"call{i}", name="lookup", arguments="{}"))
+                self.accept("conversation.item.create", "conversation.item.created", item={
+                    "type": "function_call_output", "call_id": f"call{i}", "output": "found"})
+            calls, results = ([item.call_id for item in chat.buffer if item.type == kind]
+                              for kind in ("function_call", "function_call_output"))
+            self.assertEqual(calls, results)
+        self.assertGreater(cuts, 1)
+
+        # Speech that cannot fit even alone fails and removes nothing. The next small one is answered.
+        before = list(chat.buffer)
+        self.assertEqual(self.heard("b" * 9000, "failed"), [])
+        self.assertEqual(chat.buffer[:-1], before)
+        self.assertTrue(self.heard("c" * 4000))
+        self.assertNotIn("bbb", str(self.posts("/v1/responses")[-1]))
+
+        # An app can turn this off.
+        self.accept("session.update", "session.updated", session={"type": "realtime", "truncation": "disabled"})
+        before = list(chat.buffer)
+        self.assertEqual(self.heard("d" * 4500, "failed"), [])
+        self.assertEqual(chat.buffer[:-1], before)
+        self.accept("session.update", "session.updated", session={"type": "realtime", "truncation": None})
+        self.assertTrue(self.heard("Hello"))
+
     def test_automatic_boundaries_and_same_connection_recovery(self):
         self.connect()
+        self.accept("session.update", "session.updated", session={"type": "realtime", "truncation": "disabled"})
         for context, failed in ((357, False), (356, False), (355, True), (357, False)):
             with self.subTest(context=context):
                 self.automatic("Hello")
