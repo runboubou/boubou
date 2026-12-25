@@ -16,7 +16,7 @@ mod uninstall;
 mod voice;
 mod window;
 
-use crate::windows::{
+use crate::host::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
     log,
     uninstall::DECISION,

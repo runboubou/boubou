@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines"))
 import smoke_stopped_reply as smoke
 
 SOUND = b"\1\0" * (smoke.RATE // 100)  # 10 ms

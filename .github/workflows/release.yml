@@ -17,8 +17,6 @@ jobs:
   tag:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      liquid_needed: ${{ steps.liquid.outputs.needed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "v$version" = "$GITHUB_REF_NAME" || {
             echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml. Bump the version on main, then tag that commit."
             exit 1
@@ -40,31 +38,11 @@ jobs:
             exit 1
           }
 
-      - name: See whether the Liquid path changed since the last release
-        id: liquid
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          last=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
-          git fetch --quiet --depth=1 origin tag "$last"
-          if git diff --exit-code --stat "$last" HEAD -- src/assets.rs src/assets src/backend.rs src/backend \
-            src/liquid.rs src/profiles.rs src/realtime.rs .github/workflows/liquid-macos.yml; then
-            echo "needed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-          fi
-
   verify:
     needs: tag
     uses: ./.github/workflows/qwen-macos.yml
     with:
       all_profiles: true
-
-  verify-liquid:
-    needs: tag
-    if: needs.tag.outputs.liquid_needed == 'true'
-    uses: ./.github/workflows/liquid-macos.yml
 
   # Leave the Mac channel closed until the signed profile is qualified.
   mac:
@@ -73,10 +51,9 @@ jobs:
     uses: ./.github/workflows/macos-installer.yml
 
   publish:
-    needs: [tag, verify, verify-liquid, mac]
+    needs: [tag, verify, mac]
     if: >-
       always() && needs.tag.result == 'success' && needs.verify.result == 'success' &&
-      (needs.verify-liquid.result == 'success' || needs.verify-liquid.result == 'skipped') &&
       ((vars.BOUBOU_MACOS_INSTALLER != 'enabled' && needs.mac.result == 'skipped') ||
        (needs.mac.result == 'success' && needs.mac.outputs.sha256 != ''))
     runs-on: ubuntu-24.04

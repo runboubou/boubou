@@ -1,0 +1,876 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>Boubou</title>
+<link rel="icon" href="/icon.png">
+<style>
+  :root { --accent: #e8b20f; --ink: #26211d; --paper: #f8f3ec; --level: 0; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; overflow: hidden; color: var(--ink);
+    background: radial-gradient(120% 80% at 50% 30%, #fffdf9, var(--paper) 60%, #efe6da);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; text-align: center;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  h1 {
+    position: fixed; top: max(14px, env(safe-area-inset-top)); left: 0; right: 0; margin: 0;
+    font-size: .8rem; font-weight: 600; letter-spacing: .3em; color: #8a7f74;
+  }
+  main {
+    position: fixed; left: 0; right: 0; bottom: 0; display: grid; justify-items: center; gap: 10px;
+    padding: 56px 24px max(24px, env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, color-mix(in srgb, var(--paper) 92%, transparent) 45%);
+  }
+  button {
+    min-width: 176px; padding: 14px 28px; border-radius: 999px; cursor: pointer; font: inherit; font-weight: 600;
+    border: 2px solid var(--accent); background: var(--accent); color: var(--ink);
+    box-shadow: 0 6px 18px rgb(120 90 20 / 18%), 0 0 0 calc(var(--level) * 10px) color-mix(in srgb, var(--accent) 30%, transparent);
+    transition: box-shadow .08s linear, background-color .2s;
+  }
+  button:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+  [data-state="you"] button, [data-state="boubou"] button { background: #fffdf9; }
+  p { margin: 0; max-width: 34ch; min-height: 3em; color: #6f655c; font-size: .9rem; text-wrap: balance; }
+  @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+</style>
+<canvas aria-hidden="true"></canvas>
+<h1>BOUBOU</h1>
+<main>
+  <button type="button">Start talking</button>
+  <p role="status">Your voice goes to the computer running Boubou and nowhere else.</p>
+</main>
+<script>
+  const button = document.querySelector('button');
+  const status = document.querySelector('p');
+  const privacy = status.textContent;
+
+  // The character: drawn layers cut from one picture, moved like a 2.5D puppet. Coordinates are
+  // pixels of the original drawing; each layer names its place there and in /character.webp.
+  const RIG = {"size":[1122,1402],"atlas":[2048,2552],"layers":[["back hair",0,0,1122,1402,4,4],["handwear-l",745,631,376,771,384,1410],["handwear-r",0,629,376,773,4,1410],["neck",460,326,218,306,4,2187],["ears-l",669,302,80,113,313,2187],["ears-r",372,302,83,115,226,2187],["topwear",253,361,612,1041,1130,4],["face",402,193,327,316,1554,1410],["nose",561,382,11,17,833,2497],["earwear-r",427,406,31,107,397,2187],["earwear-l",677,406,29,105,753,2187],["mouth_closed",521,399,100,78,1145,2187],["mouth_a",521,399,100,78,1249,2187],["mouth_i",521,399,100,78,1353,2187],["mouth_u",521,399,100,78,1457,2187],["mouth_e",521,399,100,78,1561,2187],["mouth_o",521,399,100,78,1665,2187],["eyebrow-r",420,269,115,19,601,2497],["eyewhite-r",434,310,97,45,1893,2187],["eyewhite-l",603,309,93,45,4,2497],["irides-r",458,309,58,47,1769,2187],["eyebrow-l",594,269,109,19,720,2497],["irides-l",616,309,58,47,1831,2187],["eyelash-r",392,295,144,45,101,2497],["lid-r",431,331,105,29,492,2497],["eyelash-l",598,295,134,45,249,2497],["lid-l",597,330,101,30,387,2497],["blink",388,286,355,92,786,2187],["laugh",408,289,317,107,432,2187],["front hair",334,40,459,414,1091,1410],["lock-r",292,295,162,486,764,1410],["lock-l",675,295,157,471,930,1410]],"neck":[568,585],"neckSpan":[329,630],"face":[565,272],"eyes":{"r":[486,331],"l":[646,331],"close":345},"mouth":[570,418,433],"earrings":{"earwear-r":[442,409],"earwear-l":[691,409]},"strands":{"front hair":[[447,79,564],[557,54,320],[616,50,300],[676,89,409]],"back hair":[[33,905,1160],[195,674,1239],[374,97,1333],[607,4,1324],[816,334,1294],[1088,912,1174]]},"locks":{"lock-r":[383,308,776],"lock-l":[734,308,761]},"lids":{"r":335,"l":334},"bangs":[418,706]};
+
+  const character = (() => {
+    const canvas = document.querySelector('canvas');
+    const gl = canvas.getContext('webgl', { antialias: true });
+    const [W, H] = RIG.size, [AW, AH] = RIG.atlas, [NX, NY] = RIG.neck, [, FY] = RIG.face;
+    const [NT, NB] = RIG.neckSpan, [, MT, MY] = RIG.mouth, CLOSE = RIG.eyes.close, FS = 1.1;
+    const VOWELS = ['a', 'i', 'u', 'e', 'o'];
+    const DEPTH = {
+      'back hair': .55, ears: .85, earwear: .95, nose: 1.12, mouth: 1.06, eyebrow: 1.05,
+      eyewhite: 1.04, irides: 1.04, eyelash: 1.04, lid: 1.04, blink: 1.04, laugh: 1.04, 'front hair': 1.25, lock: 1.25,
+      topwear: .9, neck: .95,
+    };
+    const LIDS = ['eyewhite', 'eyelash', 'lid'], LEAN = .045;
+    // The bangs, with the short pieces beside the face, span between the side locks.
+    const BANGS = RIG.bangs;
+    // The middle and half width of each eye, from its white.
+    const EYES = Object.fromEntries(RIG.layers.filter(([n]) => n.startsWith('eyewhite')).map(([n, x, , w]) => [n.slice(-1), [x + w / 2, w / 2]]));
+    const BODY = ['topwear', 'handwear', 'neck'];
+    const calm = matchMedia('(prefers-reduced-motion: reduce)');
+    const smooth = (t) => (t = Math.min(1, Math.max(0, t)), t * t * (3 - 2 * t));
+    const random = () => Math.random() * 2 - 1;
+
+    const layers = RIG.layers.map(([name, x, y, w, h, u, v]) => {
+      const kind = name.replace(/[-_].*$/, '');
+      const cell = kind.endsWith('hair') || kind === 'lock' || kind === 'earwear' ? 28 : LIDS.includes(kind) ? 12 : 56;
+      const nx = Math.max(1, Math.round(w / cell)), ny = Math.max(1, Math.round(h / cell));
+      const base = [], uv = [], index = [];
+      for (let j = 0; j <= ny; j++) {
+        for (let i = 0; i <= nx; i++) {
+          base.push(x + w * i / nx, y + h * j / ny);
+          uv.push((u + w * i / nx) / AW, (v + h * j / ny) / AH);
+        }
+      }
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const a = j * (nx + 1) + i;
+          index.push(a, a + 1, a + nx + 1, a + 1, a + nx + 2, a + nx + 1);
+        }
+      }
+      const layer = {
+        name, kind, side: name.slice(-1), depth: DEPTH[kind] ?? 1, head: !BODY.includes(kind),
+        base: new Float32Array(base), uv: new Float32Array(uv), index: new Uint16Array(index), alpha: 1,
+      };
+      layer.at = new Float32Array(layer.base);
+      layer.pivot = RIG.earrings[name];
+      if (layer.pivot) layer.spring = { x: 0, v: 0, swing: 0 };
+      // A side lock hangs from the temple: a stiff spring bends its upper part, a soft one carries the tip.
+      layer.lock = RIG.locks[name];
+      if (layer.lock) layer.springs = [{ stiff: { x: 0, v: 0 }, soft: { x: 0, v: 0 }, phase: name.endsWith('l') ? 4.1 : 1.3 }];
+      const strands = RIG.strands[name];
+      if (strands) hair(layer, strands, kind === 'front hair');
+      return layer;
+    });
+
+    // Each strand hangs from a pair of springs, a stiff one at the root and a soft one at the tip.
+    function hair(layer, strands, front) {
+      const n = strands.length, count = layer.base.length / 2;
+      const gaps = strands.slice(1).map(([x], i) => x - strands[i][0]).sort((a, b) => a - b);
+      const sigma = gaps[gaps.length >> 1] * .6;
+      layer.weights = new Float32Array(count * n);
+      layer.amount = new Float32Array(count);
+      layer.loose = new Float32Array(count);
+      layer.springs = strands.map((_, i) => ({ stiff: { x: 0, v: 0 }, soft: { x: 0, v: 0 }, phase: i * 1.37 + (front ? 0 : 2) }));
+      for (let v = 0; v < count; v++) {
+        const x = layer.base[v * 2], y = layer.base[v * 2 + 1];
+        let total = 0, root = 0, tip = 0;
+        for (let s = 0; s < n; s++) total += layer.weights[v * n + s] = Math.exp(-(((x - strands[s][0]) / sigma) ** 2));
+        for (let s = 0; s < n; s++) {
+          const w = layer.weights[v * n + s] /= total;
+          root += w * strands[s][1];
+          tip += w * strands[s][2];
+        }
+        let u = Math.min(1, Math.max(0, (y - root) / Math.max(1, tip - root)));
+        if (front) u = Math.min(1, u * 1.6);
+        layer.amount[v] = u ** (front ? 1.8 : 2.1) * 2;
+        // Only the bangs swing; the sides of the crown stay joined to the side locks hanging below.
+        if (front) layer.amount[v] *= 1 - smooth(Math.max(BANGS[0] - x, x - BANGS[1]) / 25);
+        layer.loose[v] = Math.min(1, u ** 1.2 * (front ? .4 : 2));
+      }
+    }
+
+    // ---- motion ----
+    const cur = { ax: 0, ay: 0, az: 0, body: 0, ex: 0, ey: 0, brow: 0, nod: 0, smile: 0, sway: .5, near: 0, happy: 0 };
+    const goal = { ax: 0, ay: 0, az: 0, body: 0, ex: 0, ey: 0 };
+    const mouth = { open: 0, shape: 0, weights: [0, 0, 0, 0, 0], loud: 0, slow: 0 };
+    let nextLook = 0, nextBlink = 1.2, blinkAt = -1, blinked = 0, heard = 0, phase = 0;
+    // A phrase ends where the voice rests after talking a while; she smiles and tilts her head there.
+    // About half of those smiles are laughs, with the drawn laughing eyes.
+    let talked = 0, quiet = 0, beamAt = -9, beamSide = 1, nextBeam = 6, laugh = false;
+
+    function spring(s, target, k, damping, dt) {
+      const steps = Math.ceil(dt * 120), h = dt / steps;
+      for (let i = 0; i < steps; i++) {
+        s.v += (k * (target - s.x) - damping * s.v) * h;
+        s.x += s.v * h;
+      }
+    }
+
+    function pose(t, dt) {
+      const mood = document.body.dataset.state, still = calm.matches ? .3 : 1;
+      if (t > nextLook) {
+        // A new glance every few seconds; the head follows it, slower than the eyes.
+        // Talking, she looks around more often and comes back to you about half the time.
+        const talking = mood === 'boubou', span = talking ? 2 : mood ? .55 : 1;
+        nextLook = t + (talking ? .7 + Math.random() * 1.5 : 1.4 + Math.random() * 2.6);
+        const back = talking && Math.random() < .45;
+        goal.ax = back ? random() * .2 : random() * .55 * span;
+        goal.ay = random() * .35 * span;
+        goal.az = random() * .3 * span + (mood === 'you' ? .25 : 0);
+        goal.body = random() * .3 * span;
+        goal.ex = back ? 0 : random() * (talking ? .75 : mood ? .25 : .6);
+        goal.ey = back ? 0 : random() * (talking ? .45 : mood ? .15 : .35);
+        // A big look sometimes brings a blink, but not right after another one.
+        if (Math.random() < .12 && blinkAt < 0 && t > blinked + 2.5) nextBlink = t;
+      }
+      const voice = speech(), level = voice ? voice.level : 0;
+      mouth.loud += (level - mouth.loud) * (1 - Math.exp(-dt * 18));
+      mouth.slow += (level - mouth.slow) * (1 - Math.exp(-dt * 2.5));
+      const stress = Math.max(0, mouth.loud - mouth.slow - .08);
+      heard *= Math.exp(-dt * 3);
+
+      if (level > .12) talked += dt, quiet = 0;
+      else if ((quiet += dt) > .2 && talked > .7) talked = 0, beamAt = t, beamSide = -beamSide, laugh = Math.random() < .25;
+      if (quiet > 2) talked = 0;
+      // Now and then a smile of her own, more often while someone is there.
+      if (t > nextBeam) {
+        if (!level && beamAt < t - 2) beamAt = t, beamSide = Math.random() < .5 ? -1 : 1, laugh = Math.random() < .2;
+        nextBeam = t + (mood ? 4 : 7) + Math.random() * 6;
+      }
+      // A laugh lasts longer than a smile: the eyes smile first, close slowly, and open slowly.
+      const beam = Math.max(0, Math.sin(Math.min(1, (t - beamAt) / (laugh ? 2.4 : 1.5)) * Math.PI));
+      cur.happy = laugh && !calm.matches ? smooth((beam - .25) / .5) : 0;
+
+      // The whole body sways from the hips, the head leaning the other way a moment later.
+      const energy = mood === 'boubou' ? .85 + mouth.slow * .5 : mood === 'you' ? .7 : .55;
+      cur.sway += (energy * still - cur.sway) * (1 - Math.exp(-dt * 1.5));
+      phase += dt * 2 * Math.PI / (mood === 'boubou' ? 2.9 : 3.6);
+      const sway = cur.sway * (Math.sin(phase) + .22 * Math.sin(2 * phase + 1.1));
+      const head = 1 - Math.exp(-dt * (mood === 'boubou' ? 6 : 4)), eyes = 1 - Math.exp(-dt * 18);
+      const drift = {
+        ax: .13 * Math.sin(t * .42) + .05 * Math.sin(t * 1.13) + (mood === 'boubou' ? .5 : .25) * sway,
+        ay: .08 * Math.sin(t * .31 + 1.7) + .12 * cur.sway * Math.sin(2 * phase - .4),
+        az: .07 * Math.sin(t * .23 + .5) - .9 * cur.sway * Math.sin(phase - .55) + beam * beamSide * .7,
+        body: sway,
+      };
+      for (const key of ['ax', 'ay', 'az', 'body']) cur[key] += ((goal[key] + drift[key]) * still - cur[key]) * head;
+      cur.ex += (goal.ex - cur.ex) * eyes;
+      cur.ey += (goal.ey - cur.ey) * eyes;
+      // Stressed syllables nod the head and lift the brows; so does the listener's own voice.
+      cur.nod += (stress * 1.4 + heard * .25 + beam * .35 - cur.nod) * (1 - Math.exp(-dt * 10));
+      cur.brow += (Math.min(1, stress * 2.5 + beam * .4) - cur.brow) * (1 - Math.exp(-dt * 8));
+      // Her eyes smile while she talks, a little while she listens, fully at the end of a phrase.
+      const warm = mood === 'boubou' ? .35 + Math.min(.25, stress * 2) : mood === 'you' ? .25 : .08;
+      cur.smile += (Math.max(warm, beam * .95) - cur.smile) * (1 - Math.exp(-dt * 7));
+      // She leans in to listen.
+      cur.near += ((mood === 'you' ? .8 + heard * .6 : mood === 'boubou' ? .35 : 0) * still - cur.near) * (1 - Math.exp(-dt * 2));
+
+      let open = 1;
+      // No blink during a smile or just after it: closing and opening around one looks abrupt.
+      if (blinkAt < 0 && t > nextBlink && t > beamAt + (laugh ? 2.4 : 1.5) + 1.2) blinkAt = t;
+      if (blinkAt >= 0) {
+        const d = t - blinkAt;
+        open = d < .07 ? 1 - d / .07 : d < .12 ? 0 : smooth((d - .12) / .16);
+        if (d >= .28) {
+          blinkAt = -1;
+          blinked = t;
+          nextBlink = t + (Math.random() < .08 ? .1 : 2.2 + Math.random() * 3.3);
+        }
+      }
+
+      // The drawn vowel shapes cross-fade; within one, the mouth opens with the voice.
+      const shape = voice && voice.shape ? voice.shape : 0;
+      const fade = 1 - Math.exp(-dt * 30);
+      mouth.weights.forEach((w, i) => (mouth.weights[i] += ((shape === i + 1 ? 1 : 0) - w) * fade));
+      mouth.open += (level - mouth.open) * fade;
+
+      const wind = calm.matches ? 0 : 1, lean = cur.body * LEAN;
+      // Where the head has moved to, counting the lean of the body; hair trails behind it.
+      const shift = (cur.ax * 14 + cur.az * .07 * (NY - FY)) * FS + lean * (H - FY);
+      for (const layer of layers) {
+        if (layer.springs) {
+          const slack = layer.lock ? 1.5 : 1;
+          for (const s of layer.springs) {
+            const gust = (1.2 * Math.sin(t * .8 + s.phase) + .7 * Math.sin(t * 1.9 + s.phase * 2.3)) * wind * FS * slack;
+            spring(s.stiff, shift + gust * .5, layer.lock ? 40 : 70, layer.lock ? 6 : 9, dt);
+            spring(s.soft, shift + gust, layer.lock ? 11 : 16, layer.lock ? .9 : 1.3, dt);
+          }
+          layer.shift = shift;
+        }
+        if (layer.spring) {
+          const s = layer.spring, gust = .6 * Math.sin(t * 1.3 + layer.pivot[0]) * wind;
+          spring(s, shift + gust, 22, 1.4, dt);
+          s.swing = Math.max(-.35, Math.min(.35, -(s.x - shift) * .03));
+        }
+      }
+      return {
+        // A laugh shuts the eyes like a blink, then the drawn laughing eyes take over.
+        ...cur, ay: cur.ay - cur.nod * .5, open: Math.min(open, 1 - cur.happy * 1.15), lean,
+        happy: smooth((cur.happy - .7) / .25), smile: cur.smile * (calm.matches ? .5 : 1),
+        breath: .5 + .5 * Math.sin(t * 2 * Math.PI / 3.4),
+        lag: .5 + .5 * Math.sin(t * 2 * Math.PI / 3.4 - .6),
+      };
+    }
+
+    function alpha(layer, p) {
+      const eyes = smooth((p.open - .235) / .15);
+      if (LIDS.includes(layer.kind) || layer.kind === 'irides') return eyes;
+      if (layer.kind === 'blink') return (1 - eyes) * (1 - p.happy);
+      if (layer.kind === 'laugh') return p.happy;
+      if (layer.kind === 'mouth' && layer.name !== 'mouth_closed') {
+        return mouth.weights[VOWELS.indexOf(layer.name.slice(6))];
+      }
+      return 1;
+    }
+
+    function deform(layer, p) {
+      const b = layer.base, o = layer.at, k = layer.kind, d = layer.depth;
+      const az = p.az * .07, cz = Math.cos(az), sz = Math.sin(az);
+      const swing = layer.spring?.swing ?? 0, cs = Math.cos(swing), ss = Math.sin(swing);
+      const n = layer.lock ? 0 : layer.springs?.length ?? 0;
+      const [ex, half] = EYES[layer.side] ?? [0, 1], mid = RIG.lids[layer.side];
+      for (let i = 0, v = 0; i < b.length; i += 2, v++) {
+        let x = b[i], y = b[i + 1];
+        if (LIDS.includes(k)) {
+          // A smile pushes the lower lid up in an arch, and the eye white with it; the upper lid dips a little.
+          const arch = Math.max(0, 1 - ((x - ex) / (half * 1.15)) ** 2) ** .6 * p.smile * FS;
+          if (k === 'lid') y -= arch * 10;
+          else if (k === 'eyewhite') y -= arch * 10 * smooth((y - mid + 4) / 18);
+          else y += arch * 2.5 * smooth((mid - y) / 30);
+          y = CLOSE + (y - CLOSE) * (1 - .85 * (1 - p.open));
+        } else if (k === 'irides') {
+          x += p.ex * 7;
+          y += p.ey * 4;
+          y = CLOSE + (y - CLOSE) * (1 - .8 * smooth((.32 - p.open) / .32));
+        } else if (k === 'eyebrow') y += (-p.brow * 4 + (1 - p.open) * 3) * FS;
+        else if (k === 'blink') y -= p.open * 3;
+        else if (k === 'mouth' && layer.name !== 'mouth_closed') y = MT + (y - MT) * (.82 + .18 * mouth.open);
+        else if (k === 'face' && y > MY) y += mouth.open * 4 * FS * smooth((y - MY) / 80);
+        if (n) {
+          let dx = 0;
+          const loose = layer.loose[v];
+          for (let s = 0; s < n; s++) {
+            const w = layer.weights[v * n + s];
+            if (w < .001) continue;
+            const sp = layer.springs[s];
+            dx += w * ((sp.stiff.x - layer.shift) * (1 - loose) + (sp.soft.x - layer.shift) * loose);
+          }
+          x += dx * layer.amount[v];
+          y -= Math.abs(dx) * layer.amount[v] * .08;
+        }
+        if (layer.lock) {
+          // Bent like a hanging chain: the upper part by the stiff spring, the tip by the soft one,
+          // and the tip lifts as it swings out.
+          const [, top, bottom] = layer.lock, length = bottom - top, u = smooth((y - top) / length);
+          const sp = layer.springs[0], root = sp.stiff.x - layer.shift, tip = sp.soft.x - layer.shift;
+          const dx = 1.3 * (root * u * (1 - u) * 2 + tip * u ** 1.6);
+          x += dx;
+          y -= dx * dx / length * .9;
+        }
+        if (layer.pivot) {
+          const [px, py] = layer.pivot, rx = x - px, ry = y - py;
+          x = px + rx * cs - ry * ss;
+          y = py + rx * ss + ry * cs;
+        }
+        if (!layer.head || k === 'back hair') {
+          // The body turns with the head, less than it: the side turning away narrows.
+          const turn = p.ax * .5 * (layer.head ? smooth((y - NY) / 300) : 1), rx = x - NX;
+          x = NX + rx * (1 - turn * .06 * Math.sign(rx)) + turn * 9 * FS;
+        }
+        let follow = layer.head ? 1 : k === 'neck' ? .55 * smooth((NB - y) / (NB - NT)) : .16;
+        if (k === 'back hair') follow *= 1 - .5 * smooth((y - NY) / 700);
+        if (follow > 0) {
+          const rx = x - NX, ry = y - NY;
+          x += (rx * cz - ry * sz - rx) * follow;
+          y += (rx * sz + ry * cz - ry) * follow;
+          // Depth parallax levels off for big turns, so layers never part far enough to show a gap.
+          x += follow * FS * (p.ax * 14 + Math.tanh(p.ax) * 40 * (d - 1) + p.ax * (NY - y) * .028);
+          y += follow * FS * (-p.ay * (9 + 30 * (d - 1)) - p.ay * (d - 1) * (y - FY) * .05);
+        }
+        y -= (layer.head ? p.lag * 1.6 : p.breath * 2) * FS;
+        if (k === 'topwear') {
+          if (y < 700) y -= p.breath * 2.2 * FS * smooth((700 - y) / 300);
+          x = NX + (x - NX) * (1 + p.breath * .003);
+        }
+        o[i] = x;
+        o[i + 1] = y;
+      }
+      // The body leans from the hips, and comes a little closer when she listens.
+      const zoom = 1 + p.near * .03, c = Math.cos(p.lean) * zoom, s = Math.sin(p.lean) * zoom;
+      for (let i = 0; i < o.length; i += 2) {
+        const rx = o[i] - NX, ry = o[i + 1] - H;
+        o[i] = NX + rx * c - ry * s;
+        o[i + 1] = H + rx * s + ry * c;
+      }
+    }
+
+    // ---- lip-sync: the reply is analysed when it arrives, before it plays ----
+    // Frames of 20 ms, each looked at through a window of 256 samples at half the rate.
+    const RATE = 24000, HOP = 480, SIZE = 256;
+    const hann = Float32Array.from({ length: SIZE }, (_, i) => .5 - .5 * Math.cos(2 * Math.PI * i / SIZE));
+    // Formants (F1, F2 in Hz) of the five vowels the mouth is drawn for: a, i, u, e, o.
+    const FORMANTS = [[950, 1750], [380, 3000], [450, 1850], [570, 2450], [570, 1000]];
+    const queue = [];
+    let clock = null;
+
+    // Linear prediction models the vocal tract; the peaks of its envelope are the formants.
+    function vowel(x) {
+      const order = 14, r = new Float64Array(order + 1), a = new Float64Array(order + 1);
+      for (let k = 0; k <= order; k++) {
+        for (let i = k; i < x.length; i++) r[k] += x[i] * x[i - k];
+      }
+      if (!(r[0] > 0)) return 0;
+      r[0] *= 1.0001;
+      a[0] = 1;
+      for (let i = 1, error = r[0]; i <= order; i++) {
+        let sum = r[i];
+        for (let j = 1; j < i; j++) sum += a[j] * r[i - j];
+        const k = -sum / error, previous = a.slice();
+        for (let j = 1; j < i; j++) a[j] = previous[j] + k * previous[i - j];
+        a[i] = k;
+        error *= 1 - k * k;
+      }
+      const gain = [];
+      for (let f = 150; f <= 4000; f += 25) {
+        let re = 0, im = 0;
+        for (let j = 0; j <= order; j++) {
+          re += a[j] * Math.cos(2 * Math.PI * f * j / (RATE / 2));
+          im -= a[j] * Math.sin(2 * Math.PI * f * j / (RATE / 2));
+        }
+        gain.push([f, 1 / (re * re + im * im)]);
+      }
+      const peaks = gain.filter(([, g], i) => i && i < gain.length - 1 && g > gain[i - 1][1] && g >= gain[i + 1][1]).map(([f]) => f);
+      const f1 = peaks.find((f) => f >= 250 && f <= 1100);
+      let f2 = f1 && peaks.find((f) => f >= f1 + 250 && f <= 3500);
+      if (!f2) return 0;
+      // In o, F2 sits so close to F1 that the two merge: no valley above F1, and F3 looks like F2.
+      const at = (hz) => gain[Math.round((hz - 150) / 25)]?.[1] ?? 0;
+      if (f2 > 2800 && at(f1 + 400) > at(f1) * .06) f2 = f1 + 450;
+      let best = 0, distance = Infinity;
+      FORMANTS.forEach(([a, b], i) => {
+        const dist = Math.log(f1 / a) ** 2 + Math.log(f2 / b) ** 2;
+        if (dist < distance) [best, distance] = [i + 1, dist];
+      });
+      return best;
+    }
+
+    function analyse(pcm) {
+      const count = Math.ceil(pcm.length / HOP), level = new Float32Array(count), shape = new Uint8Array(count);
+      const x = new Float64Array(SIZE);
+      for (let f = 0; f < count; f++) {
+        const start = f * HOP - SIZE + HOP / 2;
+        let energy = 0, crossings = 0, before = 0;
+        for (let i = 0; i < SIZE; i++) {
+          // Averaged pairs: 12 kHz is plenty for formants. Pre-emphasis lifts the higher ones.
+          const sample = ((pcm[start + 2 * i] ?? 0) + (pcm[start + 2 * i + 1] ?? 0)) / 65536;
+          x[i] = (sample - .9 * before) * hann[i];
+          if (i && (sample > 0) !== (before > 0)) crossings++;
+          before = sample;
+          energy += sample * sample;
+        }
+        const db = 10 * Math.log10(energy / SIZE + 1e-10);
+        level[f] = Math.min(1, Math.max(0, (db + 48) / 28));
+        if (level[f] < .12) continue;
+        // Hiss without a voiced vowel (s, sh, f) crosses zero often and shows the teeth.
+        let s = crossings / SIZE > .3 ? 2 : vowel(x);
+        if (level[f] < .4) s = s === 1 ? 4 : s === 5 ? 3 : s;
+        shape[f] = s;
+      }
+      // A shape held for a single frame flickers; keep the one before it.
+      for (let f = 1; f < count - 1; f++) {
+        if (shape[f] !== shape[f - 1] && shape[f] !== shape[f + 1]) shape[f] = shape[f - 1];
+      }
+      return { level, shape };
+    }
+
+    function speech() {
+      if (!clock || !queue.length) return null;
+      const now = clock.currentTime - (clock.outputLatency || clock.baseLatency || 0) + .03;
+      while (queue.length && queue[0].at + queue[0].level.length * HOP / RATE < now) queue.shift();
+      const part = queue[0], f = part && Math.floor((now - part.at) * RATE / HOP);
+      if (!part || !(f >= 0 && f < part.level.length)) return null;
+      return { level: part.level[f], shape: part.shape[f] };
+    }
+
+    // ---- drawing ----
+    const VERTEX = `attribute vec2 aPos; attribute vec2 aUV; uniform vec4 uView; varying vec2 vUV;
+      void main() { vUV = aUV; gl_Position = vec4(aPos * uView.xy + uView.zw, 0.0, 1.0); }`;
+    const FRAGMENT = `precision mediump float; varying vec2 vUV;
+      uniform sampler2D uTex; uniform sampler2D uMask; uniform float uAlpha; uniform vec3 uClip; uniform vec2 uSize;
+      void main() {
+        vec4 c = texture2D(uTex, vUV);
+        if (uClip.z > 1.5) { gl_FragColor = vec4(c.a); return; }
+        if (uClip.z > 0.5) c *= dot(texture2D(uMask, gl_FragCoord.xy / uSize).rg, uClip.xy);
+        gl_FragColor = c * uAlpha;
+      }`;
+    const picture = new Image();
+    let program, at, texture, mask, frame, maskSize = '', last = performance.now();
+
+    function setup() {
+      program = gl.createProgram();
+      for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        gl.attachShader(program, shader);
+      }
+      gl.linkProgram(program);
+      gl.useProgram(program);
+      at = {};
+      for (const name of ['aPos', 'aUV']) at[name] = gl.getAttribLocation(program, name);
+      for (const name of ['uView', 'uTex', 'uMask', 'uAlpha', 'uClip', 'uSize']) at[name] = gl.getUniformLocation(program, name);
+      gl.enableVertexAttribArray(at.aPos);
+      gl.enableVertexAttribArray(at.aUV);
+      gl.uniform1i(at.uTex, 0);
+      gl.uniform1i(at.uMask, 1);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      texture = image(picture);
+      for (const layer of layers) {
+        layer.position = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, layer.position);
+        gl.bufferData(gl.ARRAY_BUFFER, layer.at, gl.DYNAMIC_DRAW);
+        layer.coords = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, layer.coords);
+        gl.bufferData(gl.ARRAY_BUFFER, layer.uv, gl.STATIC_DRAW);
+        layer.triangles = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, layer.triangles);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, layer.index, gl.STATIC_DRAW);
+      }
+      maskSize = '';
+    }
+
+    function image(source, width, height) {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      if (source) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+        [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, key, value);
+      return t;
+    }
+
+    // Shows her from head to waist and as large as the screen allows, never past the drawing's own pixels.
+    function view() {
+      const width = innerWidth, height = innerHeight;
+      const scale = Math.min(height / H, width / 720);
+      const ratio = Math.max(1, Math.min(devicePixelRatio || 1, 1 / scale));
+      const cw = Math.round(width * ratio), ch = Math.round(height * ratio);
+      if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
+      const k = scale * ratio, left = cw / 2 - RIG.face[0] * k, top = Math.max(44 * ratio, (ch - H * k) * .3);
+      return { cw, ch, view: [2 * k / cw, -2 * k / ch, 2 * left / cw - 1, 1 - 2 * top / ch] };
+    }
+
+    function draw(layer, a, clip) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, layer.position);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, layer.at);
+      gl.vertexAttribPointer(at.aPos, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, layer.coords);
+      gl.vertexAttribPointer(at.aUV, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, layer.triangles);
+      gl.uniform1f(at.uAlpha, a);
+      gl.uniform3fv(at.uClip, clip);
+      gl.drawElements(gl.TRIANGLES, layer.index.length, gl.UNSIGNED_SHORT, 0);
+    }
+
+    function tick(now) {
+      requestAnimationFrame(tick);
+      const dt = Math.min(.05, (now - last) / 1000);
+      last = now;
+      if (!program || gl.isContextLost()) return;
+      const p = pose(now / 1000, dt), { cw, ch, view: v } = view();
+      if (!cw || !ch) return;
+      gl.useProgram(program);
+      gl.uniform4fv(at.uView, v);
+      gl.uniform2f(at.uSize, cw, ch);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      for (const layer of layers) {
+        layer.alpha = alpha(layer, p);
+        if (layer.alpha > .003 || layer.kind === 'eyewhite') deform(layer, p);
+      }
+      // The eye whites, drawn into a mask first, clip the irises as they look around.
+      if (maskSize !== `${cw}x${ch}`) {
+        maskSize = `${cw}x${ch}`;
+        gl.activeTexture(gl.TEXTURE1);
+        mask = image(null, cw, ch);
+        frame = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, mask, 0);
+        gl.activeTexture(gl.TEXTURE0);
+      }
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+      gl.viewport(0, 0, cw, ch);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      for (const layer of layers) {
+        if (layer.kind !== 'eyewhite') continue;
+        gl.colorMask(layer.side === 'r', layer.side === 'l', false, false);
+        draw(layer, 1, [0, 0, 2]);
+      }
+      gl.colorMask(true, true, true, true);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, mask);
+      gl.activeTexture(gl.TEXTURE0);
+      for (const layer of layers) {
+        if (layer.alpha <= .003) continue;
+        draw(layer, layer.alpha, layer.kind === 'irides' ? [+(layer.side === 'r'), +(layer.side === 'l'), 1] : [0, 0, 0]);
+      }
+    }
+
+    if (gl) {
+      picture.onload = () => {
+        setup();
+        requestAnimationFrame(tick);
+      };
+      picture.src = '/character.webp';
+      canvas.addEventListener('webglcontextlost', (event) => event.preventDefault());
+      canvas.addEventListener('webglcontextrestored', setup);
+    }
+
+    return {
+      // Speech queued to play at `at` on `context`'s clock.
+      speak(pcm, at, context) {
+        clock = context;
+        queue.push({ at, ...analyse(pcm) });
+      },
+      hush() {
+        queue.length = 0;
+      },
+      // The listener's voice, 0..1.
+      hear(level) {
+        heard = Math.max(heard, level);
+      },
+    };
+  })();
+
+  // Runs on the audio thread: packs the microphone into 20 ms frames of PCM16.
+  const frames = `registerProcessor('frames', class extends AudioWorkletProcessor {
+    frame = new Int16Array(320);
+    filled = 0;
+    process([[channel]]) {
+      for (const sample of channel ?? []) {
+        this.frame[this.filled++] = Math.max(-1, Math.min(1, sample)) * 32767;
+        if (this.filled === this.frame.length) {
+          this.port.postMessage(this.frame.slice());
+          this.filled = 0;
+        }
+      }
+      return true;
+    }
+  });`;
+  // The conversation in progress: its socket, audio contexts and scheduled speech.
+  let session;
+  const listening = 'Listening. Pause and Boubou answers; speak and it stops.';
+
+  function show(state, label, note) {
+    document.body.dataset.state = state;
+    document.body.style.setProperty('--level', 0);
+    button.textContent = label;
+    status.textContent = note;
+  }
+
+  function level(pcm) {
+    let peak = 0;
+    for (const sample of pcm) peak = Math.max(peak, Math.abs(sample));
+    return Math.min(1, peak / 12000);
+  }
+
+  function encodePcm(pcm) {
+    const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+  }
+
+  function decodePcm(base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length - (binary.length & 1));
+    for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Int16Array(bytes.buffer);
+  }
+
+  function send(talk, event) {
+    if (talk.socket?.readyState === WebSocket.OPEN) {
+      talk.socket.send(JSON.stringify(event));
+    }
+  }
+
+  // Safe to repeat: a start that was still waiting for the microphone releases it afterwards.
+  function end(talk, note) {
+    if (talk.socket) {
+      if (talk.response) send(talk, { type: 'response.cancel', event_id: 'boubou-stopped' });
+      talk.socket.onclose = talk.socket.onmessage = null;
+      talk.socket.close();
+      talk.socket = null;
+    }
+    talk.response = talk.cancelled = null;
+    talk.ready = false;
+    talk.pendingTruncates?.clear();
+    talk.stream?.getTracks().forEach((track) => track.stop());
+    talk.awake?.release();
+    if (talk.playing.size) clear(talk);
+    const close = (context) => context && context.state !== 'closed' && context.close();
+    close(talk.microphone);
+    // Not at once, because a stopped reply still fades out.
+    setTimeout(() => close(talk.speaker), 200);
+    if (session !== talk) return;
+    session = null;
+    character.hush();
+    show('', 'Start talking', note);
+  }
+
+  async function start() {
+    const key = location.hash.slice(1);
+    if (!key) return show('', 'Start talking', 'This link is incomplete. Open the whole link that Boubou printed.');
+    if (!navigator.mediaDevices || !window.AudioWorkletNode) {
+      return show('', 'Start talking', 'This browser shares its microphone only with secure pages. Open the https link that Boubou printed.');
+    }
+    const talk = session = {
+      next: 0, ready: false, response: null, cancelled: null,
+      playing: new Set(), items: new Map(), pendingTruncates: new Map(),
+    };
+    show('', 'Connecting', '');
+    try {
+      // Both created in the tap, so the browser lets them run.
+      const speaker = talk.speaker = new AudioContext({ sampleRate: 24000 });
+      const microphone = talk.microphone = new AudioContext({ sampleRate: 16000 });
+      if (microphone.sampleRate !== 16000 || speaker.sampleRate !== 24000) {
+        throw new Error('This browser cannot record at 16 kHz and play at 24 kHz.');
+      }
+      talk.stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (session !== talk) return end(talk);
+      // A phone that starts recording may pause what was already set up.
+      speaker.resume();
+      microphone.resume();
+      // Keeps a phone's screen on, and with it the microphone.
+      talk.awake = await navigator.wakeLock?.request('screen').catch(() => null);
+      await microphone.audioWorklet.addModule(URL.createObjectURL(new Blob([frames], { type: 'text/javascript' })));
+      if (session !== talk) return end(talk);
+      // Wait for session.updated before streaming microphone audio.
+      const socket = talk.socket = new WebSocket(
+        `${location.origin.replace(/^http/, 'ws')}/v1/realtime`,
+        ['realtime', `openai-insecure-api-key.${key}`],
+      );
+      socket.onclose = () => end(talk, talk.ready
+        ? 'The conversation ended or the connection dropped.'
+        : 'Boubou is not running, is talking with someone else, or this link no longer has the right key.');
+      socket.onmessage = ({ data }) => receive(talk, data);
+      const capture = new AudioWorkletNode(microphone, 'frames');
+      capture.port.onmessage = ({ data }) => {
+        if (!talk.ready || socket.readyState !== WebSocket.OPEN) return;
+        send(talk, { type: 'input_audio_buffer.append', audio: encodePcm(data) });
+        if (!talk.playing.size) {
+          document.body.dataset.state = 'you';
+          document.body.style.setProperty('--level', level(data));
+          character.hear(level(data));
+        }
+      };
+      microphone.createMediaStreamSource(talk.stream).connect(capture).connect(microphone.destination);
+    } catch (error) {
+      end(talk, error.name === 'NotAllowedError' ? 'Boubou needs the microphone. Allow it for this page and try again.' : error.message);
+    }
+  }
+
+  function receive(talk, data) {
+    if (typeof data !== 'string') return;
+    const event = JSON.parse(data);
+    switch (event.type) {
+      case 'session.created':
+        if (talk.ready) return;
+        send(talk, {
+          type: 'session.update',
+          session: {
+            type: 'realtime',
+            audio: { output: { format: { type: 'audio/pcm', rate: 24000 } } },
+          },
+        });
+        break;
+      case 'session.updated': {
+        const audio = event.session?.audio;
+        const inputRate = audio?.input?.format?.rate ?? 16000;
+        const outputRate = audio?.output?.format?.rate ?? 16000;
+        if (inputRate !== 16000 || outputRate !== 24000) {
+          return end(talk, 'Boubou did not confirm 16 kHz input and 24 kHz output.');
+        }
+        if (!talk.ready) {
+          talk.ready = true;
+          show('you', 'Stop', listening);
+        }
+        break;
+      }
+      case 'response.created':
+        talk.response = event.response?.id ?? null;
+        if (talk.cancelled && talk.cancelled !== talk.response) talk.cancelled = null;
+        if (talk.ready) status.textContent = listening;
+        break;
+      case 'response.output_audio.delta':
+        if (talk.cancelled && event.response_id === talk.cancelled) return;
+        if (event.delta) {
+          play(talk, decodePcm(event.delta), event.item_id, event.content_index ?? 0, event.response_id ?? talk.response);
+        }
+        break;
+      case 'response.done': {
+        const id = event.response?.id ?? talk.response;
+        const outcome = event.response?.status;
+        if (talk.response === id) talk.response = null;
+        if (talk.cancelled === id) talk.cancelled = null;
+        const queued = id ? talk.pendingTruncates.get(id) : null;
+        if (id) talk.pendingTruncates.delete(id);
+        if (outcome === 'failed') {
+          if (talk.playing.size) clear(talk);
+        } else if (queued) {
+          for (const truncate of queued) send(talk, truncate);
+        } else if (outcome === 'cancelled' && talk.playing.size) {
+          clear(talk, true);
+        } else {
+          for (const [itemId, item] of talk.items) {
+            if (!item.active.size && item.responseId === id) talk.items.delete(itemId);
+          }
+        }
+        break;
+      }
+      case 'input_audio_buffer.speech_started':
+        if (talk.ready) status.textContent = listening;
+        if (talk.response) talk.cancelled = talk.response;
+        if (talk.playing.size || talk.response) clear(talk, true);
+        break;
+      case 'error': {
+        const message = event.error?.message || 'Boubou reported an error.';
+        if (!talk.ready) return end(talk, message);
+        if (event.error?.type === 'response_failed' && talk.playing.size) clear(talk);
+        status.textContent = message;
+        break;
+      }
+    }
+  }
+
+  function play(talk, pcm, itemId, contentIndex = 0, responseId = null) {
+    if (!pcm.length) return;
+    const { speaker, playing } = talk;
+    const buffer = speaker.createBuffer(1, pcm.length, 24000);
+    const samples = buffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
+    const source = speaker.createBufferSource();
+    source.buffer = buffer;
+    // Everything until the next stop plays through one gain, which fades it out then.
+    if (!talk.gain) {
+      talk.gain = speaker.createGain();
+      talk.gain.connect(speaker.destination);
+    }
+    source.connect(talk.gain);
+    // Chunks play back to back. Once nothing is left to play, a short lead absorbs network jitter.
+    const at = talk.next > speaker.currentTime ? talk.next : speaker.currentTime + 0.05;
+    source.start(at);
+    talk.next = at + buffer.duration;
+    playing.add(source);
+    let item, chunk;
+    if (itemId && talk.items) {
+      item = talk.items.get(itemId);
+      if (!item) {
+        item = { contentIndex, responseId, played: 0, active: new Set() };
+        talk.items.set(itemId, item);
+      }
+      chunk = { at, duration: buffer.duration };
+      item.active.add(chunk);
+    }
+    character.speak(pcm, at, speaker);
+    setTimeout(() => {
+      if (!playing.has(source)) return;
+      document.body.dataset.state = 'boubou';
+      document.body.style.setProperty('--level', level(pcm));
+    }, (at - speaker.currentTime) * 1000);
+    source.onended = () => {
+      if (!playing.delete(source) || !item) return;
+      item.active.delete(chunk);
+      item.played += chunk.duration;
+      if (!item.active.size && talk.response !== item.responseId) talk.items.delete(itemId);
+    };
+  }
+
+  function clear(talk, truncate = false) {
+    // A fade of 10 ms, so that the stop does not click.
+    const now = talk.speaker.currentTime, silent = now + 0.01;
+    talk.gain?.gain.setValueAtTime(1, now);
+    talk.gain?.gain.linearRampToValueAtTime(0, silent);
+    talk.gain = null;
+    for (const source of talk.playing) source.stop(silent);
+    talk.playing.clear();
+    character.hush();
+    if (truncate && talk.items?.size) {
+      for (const [itemId, item] of talk.items) {
+        if (!item.active.size && item.responseId !== talk.response) continue;
+        let heard = item.played;
+        for (const { at, duration } of item.active) {
+          heard += Math.max(0, Math.min(duration, now - at));
+        }
+        const event = {
+          type: 'conversation.item.truncate',
+          item_id: itemId,
+          content_index: item.contentIndex,
+          audio_end_ms: Math.round(heard * 1000),
+        };
+        if (talk.response && item.responseId === talk.response) {
+          const queued = talk.pendingTruncates.get(talk.response) ?? [];
+          queued.push(event);
+          talk.pendingTruncates.set(talk.response, queued);
+        } else {
+          send(talk, event);
+        }
+      }
+    }
+    talk.items?.clear();
+    talk.next = 0;
+  }
+
+  button.onclick = () => (session ? end(session, privacy) : start());
+</script>
+</html>

@@ -29,7 +29,7 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 
 ## Connect your app
 
-Choose a pipeline model such as Pocket TTS to use the OpenAI-compatible API. Integrated Liquid models support direct conversations but don’t expose these endpoints.
+BouBou serves an OpenAI-compatible local API for speech, transcription and live conversations.
 
 | Task | Local API | Result |
 | --- | --- | --- |

@@ -16,7 +16,7 @@ body:
     id: model
     attributes:
       label: Model ID
-      placeholder: LFM3-Audio-2B
+      placeholder: qwen3-tts:0.6b-customvoice
     validations:
       required: true
   - type: input

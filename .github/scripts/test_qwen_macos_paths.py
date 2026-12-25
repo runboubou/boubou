@@ -54,23 +54,23 @@ class CensusTests(unittest.TestCase):
                 return False
 
     def test_allowed_multiple_commits_rename_delete_and_unusual_names(self):
-        self.put("src/modular/windows/old", "old")
-        self.put("src/modular/windows/delete", "delete")
+        self.put("desktop/host/old", "old")
+        self.put("desktop/host/delete", "delete")
         self.commit()
-        (self.root / "src/modular/windows/old").rename(self.root / "src/modular/windows/new")
-        (self.root / "src/modular/windows/delete").unlink()
-        self.put("packaging/qwen/windows/space \tnewline\n", "new")
+        (self.root / "desktop/host/old").rename(self.root / "desktop/host/new")
+        (self.root / "desktop/host/delete").unlink()
+        self.put("engines/windows/space \tnewline\n", "new")
         self.commit()
         self.assertTrue(self.decide(self.merge()))
 
     def test_mixed_and_prefix_boundaries(self):
-        for path in ("src/link/writer.rs", "Cargo.toml", "docs/readme.md", "src/modular/windows.rs", "src/modular/windows-extra/x", "src/modular/Windows/x"):
+        for path in ("desktop/link/writer.rs", "Cargo.toml", "docs/readme.md", "desktop/host.rs", "desktop/host-extra/x", "desktop/Host/x"):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "head")
                 self.git("reset", "--hard", "-q", self.initial)
-                self.put("src/modular/windows/a", "a")
-                if path == "src/modular/Windows/x":
-                    # The working tree may alias Windows and windows; stage the
+                self.put("desktop/host/a", "a")
+                if path == "desktop/Host/x":
+                    # The working tree may alias Host and host; stage the
                     # exact spelling directly rather than letting git add fold it.
                     self.git("config", "core.ignorecase", "true")
                     self.git("add", "-A")
@@ -78,7 +78,7 @@ class CensusTests(unittest.TestCase):
                     self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
                     self.git("commit", "-qm", "fixture")
                     names = self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines()
-                    self.assertIn("src/modular/windows/a", names)
+                    self.assertIn("desktop/host/a", names)
                     self.assertIn(path, names)
                 else:
                     self.put(path, "shared")
@@ -86,13 +86,13 @@ class CensusTests(unittest.TestCase):
                 self.assertFalse(self.decide(self.merge()))
 
     def test_identical_shared_edit_on_both_branches(self):
-        self.put("src/modular/windows/a", "a")
+        self.put("desktop/host/a", "a")
         self.put("shared", "same")
         self.commit()
         self.assertFalse(self.decide(self.merge(lambda: self.put("shared", "same"))))
 
     def test_base_only_shared_edit(self):
-        self.put("src/modular/windows/a", "a")
+        self.put("desktop/host/a", "a")
         self.commit()
         self.assertTrue(self.decide(self.merge(lambda: self.put("shared", "base"))))
 
@@ -101,25 +101,25 @@ class CensusTests(unittest.TestCase):
         self.commit()
         self.initial = self.sha()
         (self.root / "shared").rename(self.root / "moved")
-        self.put("src/modular/windows/a", "a")
+        self.put("desktop/host/a", "a")
         self.commit()
         self.assertFalse(self.decide(self.merge()))
 
     def test_base_moves_windows_file_into_shared_code(self):
         original = "one\ntwo\nthree\nfour\nfive\n"
-        self.put("src/modular/windows/a", original)
+        self.put("desktop/host/a", original)
         self.commit()
         self.initial = self.sha()
-        self.put("src/modular/windows/a", original + "head\n")
+        self.put("desktop/host/a", original + "head\n")
         self.commit()
 
         def move():
-            (self.root / "src/modular/windows/a").rename(self.root / "shared")
+            (self.root / "desktop/host/a").rename(self.root / "shared")
 
         self.assertFalse(self.decide(self.merge(move)))
 
     def test_rename_into_and_out_of_windows(self):
-        for source, target in (("shared", "src/modular/windows/a"), ("src/modular/windows/a", "shared")):
+        for source, target in (("shared", "desktop/host/a"), ("desktop/host/a", "shared")):
             with self.subTest(source=source):
                 self.git("checkout", "-q", "head")
                 self.git("reset", "--hard", "-q", self.initial)
@@ -136,16 +136,16 @@ class CensusTests(unittest.TestCase):
                 self.initial = old_initial
 
     def test_wrong_parents_merge_and_missing_objects(self):
-        self.put("src/modular/windows/a", "a")
+        self.put("desktop/host/a", "a")
         self.commit()
         merge, base, head = self.merge()
         for revisions in ((head, base, head), (merge, head, base), (merge, base, self.initial), (merge, base, "0" * 40)):
             self.assertFalse(self.decide(revisions))
 
     def test_empty_integration_delta(self):
-        self.put("src/modular/windows/a", "same")
+        self.put("desktop/host/a", "same")
         self.commit()
-        self.assertFalse(self.decide(self.merge(lambda: self.put("src/modular/windows/a", "same"))))
+        self.assertFalse(self.decide(self.merge(lambda: self.put("desktop/host/a", "same"))))
 
     def test_shallow_and_ambiguous_merge_base_fail_closed(self):
         with patch.object(scope, "git", side_effect=[b"true\n"]):

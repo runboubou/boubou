@@ -1,12 +1,12 @@
 # Mailbox v1 and v2
 
-A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping). The Windows [developer command](../packaging/qwen/windows/README.md#talk-to-the-installed-runner) and [desktop app](../packaging/qwen/windows/README.md#answer-games-from-the-desktop-app) link a game the same way.
+A local app can use the live conversation in the BouBou desktop app through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping). On Windows, see [Answer games from the desktop app](../engines/windows/README.md#answer-games-from-the-desktop-app).
 
-Make a folder for your app in the [shared folder](#the-shared-folder). BouBou also watches the mailbox folders that [mailboxes.json](../src/link/mailboxes.json) lists and any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently, until [an app holds the conversation](#when-two-apps-are-running). Give only trusted apps access to the folder. Both files can contain private text.
+Make a folder for your app in the [shared folder](#the-shared-folder). BouBou also watches the mailbox folders that [mailboxes.json](../desktop/link/mailboxes.json) lists and any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently, until [an app holds the conversation](#when-two-apps-are-running). Give only trusted apps access to the folder. Both files can contain private text.
 
 ### The shared folder
 
-Create `~/.boubou/apps/<app ID>/` with its parents, readable only by its user, and keep the two files directly in it. `~` is the home folder on macOS, Linux and Windows. BouBou does not create any of these folders. `boubou run`, the Windows developer command, the Mac app and the Windows app look there from BouBou 0.1.0-beta.23 on. An older BouBou gives no answer there.
+Create `~/.boubou/apps/<app ID>/` with its parents, readable only by its user, and keep the two files directly in it. `~` is the home folder on macOS, Linux and Windows. BouBou does not create any of these folders. The Mac app and the Windows app look there from BouBou 0.1.0-beta.23 on. An older BouBou gives no answer there.
 
 - **App ID.** 1 to 64 characters: lowercase ASCII letters and digits, in groups joined by a single `.`, `_` or `-`. Use a reverse domain name such as `com.example.reader`. BouBou ignores folders with other names, even one passed with `--game-folder`, and says so once in the terminal if one holds `to_boubou.txt`. The desktop apps do not say so.
 - **Name.** `game` in the `hello` must equal the folder name. Otherwise the `welcome` has the error `update_mod` with the name to use in `fix`, and no session starts.
@@ -39,9 +39,9 @@ To hear nothing instead of these lines, add `"silent_failure":true` to a v2 `hel
 
 With the request you can omit `fallback`. An older host ignores a greeting without it, so keep sending both lists if your app also links with older hosts. They read the lines and leave `silent_failure` out of the `welcome`. The lists must be valid whenever you send them. [Decision turns](#decision-turns) never use fallback lines and do not need this request.
 
-`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum`, `too_long` or, only for an app that sent [`context_budget`](#choose-the-context-budget) or [`max_output_tokens`](#limit-the-length-of-replies), `unsupported_setting`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows app offers voice after it has seen the app's own program in front and negotiated v2 `talk_key`. It knows that program for the apps that [mailboxes.json](../src/link/mailboxes.json) names. For an app in the [shared folder](#the-shared-folder), the person [approves one program](../packaging/qwen/windows/README.md#let-an-app-in-the-shared-folder-use-voice) for its app ID, in BouBou's menu while the app is connected or when they start BouBou. They can withdraw that in the menu at any time. Nothing that an app writes in the shared folder can name or change its program. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the person withdraws the approval, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
+`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum`, `too_long` or, only for an app that sent [`context_budget`](#choose-the-context-budget) or [`max_output_tokens`](#limit-the-length-of-replies), `unsupported_setting`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works. The Windows app offers voice after it has seen the app's own program in front and negotiated v2 `talk_key`. It knows that program for the apps that [mailboxes.json](../desktop/link/mailboxes.json) names. For an app in the [shared folder](#the-shared-folder), the person [approves one program](../engines/windows/README.md#let-an-app-in-the-shared-folder-use-voice) for its app ID, in BouBou's menu while the app is connected or when they start BouBou. They can withdraw that in the menu at any time. Nothing that an app writes in the shared folder can name or change its program. A newer successful `welcome` with a higher `s` on the same boot and epoch can turn `voice` true when these conditions are met, false when, for example, the person withdraws the approval, the microphone stops or action assistance is loading, and true again once speech works. Follow the latest one.
 
-`boubou run` with a modular model answers from its start, also while it downloads and loads the model. So do the desktop apps while they prepare their files. A new installation of a desktop app downloads nothing before the first app sends `status` after such a `welcome`. If the person paused that or it failed, the `fix` says so. `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
+The desktop apps answer from their start, also while they prepare their files. A new installation of a desktop app downloads nothing before the first app sends `status` after such a `welcome`. If the person paused that or it failed, the `fix` says so. `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
 
 In the Mac app, `not_ready` can also need the person: after a paused or failed setup, `fix` says what they can do. It changes in a new `welcome` when they try again. If the runner stops, the Mac app ends the current turn or `ask` and sends `not_ready` on the same boot and epoch. The next successful `welcome` starts a fresh session, so the model no longer knows the earlier turns.
 
@@ -53,9 +53,9 @@ BouBou downloads no models by itself. What a person gets depends on the first `h
 | --- | --- | --- |
 | Language model and voice | `profiles` in a v2 `hello` | A desktop app downloads `pocket-tts:english_2026-10` |
 | [Action model](#optional-decision-model) | `"decision_model":"enabled"` | Not downloaded |
-| Speech recognition | `boubou run`, or the Windows app | Not downloaded |
+| Speech recognition | The Windows app | Not downloaded |
 
-`profiles` lists the IDs that `boubou models` shows, best first:
+`profiles` lists the IDs that `boubou list` shows, best first:
 
 ```json
 "profiles":["kokoro:82m-9b","pocket-tts:english_2026-10"]
@@ -63,7 +63,7 @@ BouBou downloads no models by itself. What a person gets depends on the first `h
 
 A desktop app downloads the first one that it offers and that this computer has the memory for. The Windows app offers only `pocket-tts:english_2026-10`, so name that too if your app works with it. Neither offers noncommercial models, because a person has to accept their terms.
 
-The successful `welcome` then has the ID that runs in `profile`. Compare it with your list: with `boubou run` the person's own choice stands, and `custom` means that they chose the parts one by one. If the field is missing, the host is older and ignored your list.
+The successful `welcome` then has the ID that runs in `profile`. Compare it with your list; `custom` means a custom pipeline. If the field is missing, the host is older and ignored your list.
 
 If BouBou offers none of the models, `welcome` has the error `unsupported_model`. If the computer has too little memory for all of them, it is `below_minimum`. Either way BouBou downloads nothing.
 
@@ -98,7 +98,7 @@ Playback completion cannot establish what a person heard. A heartbeat, an idle s
 
 To request assistance, change the example hello to `"v":2` and add `"decision_model":"enabled"`. Omitting the field or requesting `"disabled"` keeps native choice without the extra model. An empty `offered` array disables all actions for that turn under either strategy.
 
-The desktop app on Apple silicon and Windows prepares the [verified component](../packaging/qwen/README.md#optional-action-decisions) automatically for a live app that requests it. Keep sending status while the desktop is getting ready. Once chat is available, acknowledge its welcome with fresh, unpaused state and empty offers. The desktop can now download about 600 MB once and reuse the files offline. Turn **Action assistance** off in the BouBou menu to stop preparation and disable assisted actions. Turn it back on to resume. The CLI requires `boubou run <modular-model> --decision-model`. Public API requests cannot start a download. The Windows developer command has no decision model and answers `unavailable`.
+The desktop app on Apple silicon and Windows prepares the [verified component](../engines/README.md#optional-action-decisions) automatically for a live app that requests it. Keep sending status while the desktop is getting ready. Once chat is available, acknowledge its welcome with fresh, unpaused state and empty offers. The desktop can now download about 600 MB once and reuse the files offline. Turn **Action assistance** off in the BouBou menu to stop preparation and disable assisted actions. Turn it back on to resume. Public API requests cannot start a download.
 
 The decision model has limits:
 
@@ -149,7 +149,7 @@ There is no `rejected` for a message of a stale generation, a repeated message o
 
 ### When two apps are running
 
-BouBou talks to one app at a time. In `boubou run` and the Windows app, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because BouBou waits only two seconds for it. After that, a write in another mailbox can take the conversation. A pause does not release it, but an error other than `not_ready` does.
+BouBou talks to one app at a time. In the Windows app, an app holds the conversation from its first `status` after the `welcome` until its epoch ends. Send that `status` as soon as you read the `welcome`, because BouBou waits only two seconds for it. After that, a write in another mailbox can take the conversation. A pause does not release it, but an error other than `not_ready` does.
 
 A second app gets no answer meanwhile. It keeps repeating its `hello` and links after the first has sent no `status` for five seconds. The desktop apps answer it with `not_ready` and the fix "BouBou is in use." instead.
 
@@ -194,7 +194,7 @@ With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `eve
 
 A required argument must be present. An optional argument can still be omitted. BouBou never inserts a default. When the app fills in an omitted value, it must choose from the current offer. BouBou checks supplied values against the offer on both the initial call and the one correction.
 
-On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold a key and release it to send. That is Right Ctrl in the console window for the developer command, and the key that the [app names](#name-and-report-the-talk-key) in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. In the Windows app the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
+On Windows, hold the key that the [app names](#name-and-report-the-talk-key) in the game and release it to send. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. In the Windows app the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
@@ -508,7 +508,7 @@ After the confirmation, BouBou leaves out only that rule in this epoch. The [tok
 
 ### Choose a voice
 
-Name a voice in `voices` under the engine that speaks, which is the part before the colon in `boubou run kokoro:82m`. On Windows it is `pocket-tts`. ASCII letter case does not matter. The voice then speaks every reply, exact line and fallback line of the epoch. Kokoro has an exception, described below.
+Name a voice in `voices` under the engine that speaks, which is the part before the colon in a profile ID such as `kokoro:82m`. On Windows it is `pocket-tts`. ASCII letter case does not matter. The voice then speaks every reply, exact line and fallback line of the epoch. Kokoro has an exception, described below.
 
 | Engine | Voices |
 | --- | --- |
@@ -580,8 +580,8 @@ On user request the app can send `report` with `note` (text), `turns` (turn IDs)
 
 ## Shared examples
 
-Check individual messages against the [valid v1](../src/link/vectors/valid.json), [invalid v1](../src/link/vectors/invalid.json), [valid v2](../src/link/vectors/v2/valid.json) and [invalid v2](../src/link/vectors/v2/invalid.json) examples. Each [too-new hello](../src/link/vectors/v2/too_new.json) gets an `update_boubou` welcome.
+Check individual messages against the [valid v1](../desktop/link/vectors/valid.json), [invalid v1](../desktop/link/vectors/invalid.json), [valid v2](../desktop/link/vectors/v2/valid.json) and [invalid v2](../desktop/link/vectors/v2/invalid.json) examples. Each [too-new hello](../desktop/link/vectors/v2/too_new.json) gets an `update_boubou` welcome.
 
-The [v2 handshake examples](../src/link/vectors/v2.json) cover version pairs and runner receipts. Replay `hello`, `pending`, `empty`, `ready`, `offer` and `turn`. Then interrupt before a proposal, or follow `proposal` with `loss` and a delayed result. A new boot reading the used epoch returns `restart`.
+The [v2 handshake examples](../desktop/link/vectors/v2.json) cover version pairs and runner receipts. Replay `hello`, `pending`, `empty`, `ready`, `offer` and `turn`. Then interrupt before a proposal, or follow `proposal` with `loss` and a delayed result. A new boot reading the used epoch returns `restart`.
 
-Each [mailbox scenario](../src/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario. A step marked `"ready":true` is where BouBou finishes getting ready and may add a successful `welcome`. Until then it answers `not_ready`. A BouBou step's `runner` sets what the replay's runner does from then on: `hold` keeps its events back, `release` delivers them, `unconfirmed` delivers them but never confirms the decision model, `lose` reports that the session lost the model, `cut` ends the next reply at its token limit, and `too_long` refuses the next prompt because it does not fit. Like `ready`, it only drives BouBou's side, so apps ignore it.
+Each [mailbox scenario](../desktop/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario. A step marked `"ready":true` is where BouBou finishes getting ready and may add a successful `welcome`. Until then it answers `not_ready`. A BouBou step's `runner` sets what the replay's runner does from then on: `hold` keeps its events back, `release` delivers them, `unconfirmed` delivers them but never confirms the decision model, `lose` reports that the session lost the model, `cut` ends the next reply at its token limit, and `too_long` refuses the next prompt because it does not fit. Like `ready`, it only drives BouBou's side, so apps ignore it.

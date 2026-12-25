@@ -1,0 +1,42 @@
+[package]
+name = "boubou-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local HTTP and WebSocket access to BouBou."
+
+[features]
+test-support = ["boubou-runtime/test-support"]
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+boubou-runtime.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+base64.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+form_urlencoded.workspace = true
+fs2.workspace = true
+httparse.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tungstenite.workspace = true
+
+libc.workspace = true
+
+[dev-dependencies]
+boubou-runtime = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rcgen = { workspace = true, features = ["pem", "x509-parser"] }
