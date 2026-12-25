@@ -1026,7 +1026,15 @@ class SharedVoice(unittest.TestCase):
         worker.start()
         self.addCleanup(worker.join, 5)
         self.addCleanup(stop.set)
-        self.client = TestClient(self.app)
+        self.answering = threading.Event()
+
+        async def noticed(scope, receive, send):
+            async def sent(message):
+                await send(message)
+                self.answering.set()
+            await self.app(scope, receive, sent)
+
+        self.client = TestClient(noticed)
 
     def read(self, text="Hello there.", headers=LIVE, **fields):
         return self.client.post("/v1/audio/speech", headers=headers,
@@ -1130,7 +1138,13 @@ class SharedVoice(unittest.TestCase):
         for stream in (False, True):
             with self.subTest(stream=stream):
                 self.start()
-                self.during = lambda text: self.wav.write_bytes(b"RIFF another recording!!")
+
+                def during(text):
+                    if stream:
+                        self.assertTrue(self.answering.wait(5))
+                    self.wav.write_bytes(b"RIFF another recording!!")
+
+                self.during = during
                 if stream:
                     # The connection breaks off, so no client takes the first sentence for the whole text.
                     with self.assertRaisesRegex(RuntimeError, "^The reading failed.$"):
