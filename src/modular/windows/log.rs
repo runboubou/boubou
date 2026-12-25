@@ -6,6 +6,7 @@ use super::console::{
     desktop_setup::Setup,
     desktop_trouble::{Trouble, VoiceOff},
 };
+use super::uninstall::LOGS;
 use std::{
     cell::Cell,
     fmt,
@@ -21,8 +22,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// The log and its old parts, newest first. Together they stay below 768 KiB.
-const PARTS: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
+/// The limit of each part of the log.
 const PART_SIZE: u64 = 256 << 10;
 /// Lines that wait for the disk. While it does not answer, later ones are dropped.
 const QUEUED: usize = 64;
@@ -168,7 +168,7 @@ fn write_all(folder: &Path, messages: &Receiver<Message>) {
 /// Opens the file for each line, so it can be read, moved or deleted any time.
 fn write(folder: &Path, line: &str) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    let [path, old, oldest] = PARTS.map(|part| folder.join(part));
+    let [path, old, oldest] = LOGS.map(|part| folder.join(part));
     let open = |path: &PathBuf| {
         let mut file = (OpenOptions::new().write(true).create(true).truncate(false)).open(path)?;
         let size = file.seek(SeekFrom::End(0))?;

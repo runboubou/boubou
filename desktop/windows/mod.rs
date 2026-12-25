@@ -12,6 +12,7 @@ mod owner;
 mod pause;
 mod startup;
 mod tray;
+mod uninstall;
 mod voice;
 mod window;
 
@@ -73,6 +74,9 @@ pub fn main() -> ExitCode {
         }
         None => {}
     }
+    if let Some(request) = uninstall::request(std::env::args_os().skip(1)) {
+        return uninstall::run(request);
+    }
     // Setup holds the claim. It only wants to know whether this version starts.
     if std::env::args_os().skip(1).eq([owner::CHECK]) {
         return match tray::run(true, true) {
@@ -108,6 +112,8 @@ pub fn main() -> ExitCode {
     {
         return ExitCode::SUCCESS;
     }
+    // Until this works, Windows starts Velopack's uninstall, which leaves the data.
+    let _ = uninstall::register();
     // Dropped last, so it also has what happens while the runner stops.
     let _log = log::open(&folder.join("logs"));
     let runner = match runner {

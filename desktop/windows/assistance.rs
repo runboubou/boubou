@@ -5,7 +5,7 @@ use super::startup::{Keys, read, write};
 use std::io;
 use windows_sys::Win32::System::Registry::{REG_DWORD, RRF_RT_REG_DWORD};
 
-const NAME: &str = "ActionAssistance";
+pub(super) const NAME: &str = "ActionAssistance";
 
 /// Off too if the stored choice cannot be read, because on can start a large download.
 pub(super) fn allowed(keys: &Keys) -> bool {
