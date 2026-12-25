@@ -41,7 +41,7 @@ fn logged_in(folder: &Folder, run: impl FnOnce()) -> Vec<String> {
 }
 
 fn read(folder: &Path) -> String {
-    fs::read_to_string(folder.join(PARTS[0])).unwrap_or_default()
+    fs::read_to_string(folder.join(LOGS[0])).unwrap_or_default()
 }
 
 /// The lines without their times.
@@ -64,12 +64,12 @@ fn a_full_log_replaces_its_oldest_part() {
         write(&folder.0, &line(number)).unwrap();
     }
     let mut kept = String::new();
-    for part in PARTS.iter().rev() {
+    for part in LOGS.iter().rev() {
         let part = fs::read_to_string(folder.0.join(part)).unwrap();
         assert!(part.len() as u64 <= PART_SIZE && part.len() > 1_000);
         kept += &part;
     }
-    assert_eq!(fs::read_dir(&folder.0).unwrap().count(), PARTS.len());
+    assert_eq!(fs::read_dir(&folder.0).unwrap().count(), LOGS.len());
     // The newest lines, without a hole.
     let first = count - kept.len() / 1_000;
     assert!(first > 0);
@@ -79,7 +79,7 @@ fn a_full_log_replaces_its_oldest_part() {
 #[test]
 fn a_log_that_cannot_be_written_changes_nothing_else_and_goes_on_later() {
     let folder = Folder::new("refused");
-    let path = folder.0.join(PARTS[0]);
+    let path = folder.0.join(LOGS[0]);
     fs::create_dir(&path).unwrap();
     let events = logged_in(&folder, || {
         note(Event::Started);
@@ -91,8 +91,8 @@ fn a_log_that_cannot_be_written_changes_nothing_else_and_goes_on_later() {
 
     // An old part that cannot be replaced does not let the log grow.
     fs::write(&path, vec![b'x'; PART_SIZE as usize]).unwrap();
-    fs::write(folder.0.join(PARTS[1]), "").unwrap();
-    fs::create_dir_all(folder.0.join(PARTS[2]).join("held")).unwrap();
+    fs::write(folder.0.join(LOGS[1]), "").unwrap();
+    fs::create_dir_all(folder.0.join(LOGS[2]).join("held")).unwrap();
     assert!(write(&folder.0, "line\n").is_err());
     assert_eq!(fs::metadata(&path).unwrap().len(), PART_SIZE);
 }
@@ -101,7 +101,7 @@ fn a_log_that_cannot_be_written_changes_nothing_else_and_goes_on_later() {
 #[test]
 fn a_full_disk_loses_only_the_line() {
     let folder = Folder::new("full");
-    std::os::unix::fs::symlink("/dev/full", folder.0.join(PARTS[0])).unwrap();
+    std::os::unix::fs::symlink("/dev/full", folder.0.join(LOGS[0])).unwrap();
     let error = write(&folder.0, "line\n").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 }
@@ -111,7 +111,7 @@ fn a_full_disk_loses_only_the_line() {
 fn a_disk_that_does_not_answer_holds_nobody_up() {
     let folder = Folder::new("silent");
     // Nobody reads this pipe, so opening it never returns.
-    let made = Command::new("mkfifo").arg(folder.0.join(PARTS[0])).status();
+    let made = Command::new("mkfifo").arg(folder.0.join(LOGS[0])).status();
     assert!(made.unwrap().success());
     let log = Log::open(&folder.0).unwrap();
     let begun = Instant::now();

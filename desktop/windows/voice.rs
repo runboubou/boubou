@@ -32,7 +32,7 @@ use windows_sys::Win32::{
 static DIALOG: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// The key with the real path of each approved program, by app ID.
-fn key(keys: &Keys) -> String {
+pub(super) fn key(keys: &Keys) -> String {
     format!(r"{}\VoicePrograms", keys.own)
 }
 

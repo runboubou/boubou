@@ -238,13 +238,13 @@ fn ordinary_attributes(attributes: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn ordinary(info: &fs::Metadata) -> bool {
+pub(super) fn ordinary(info: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     ordinary_attributes(info.file_attributes())
 }
 
 #[cfg(unix)]
-fn ordinary(info: &fs::Metadata) -> bool {
+pub(super) fn ordinary(info: &fs::Metadata) -> bool {
     !info.is_symlink()
 }
 
@@ -619,7 +619,7 @@ pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
 /// A launch leaves this in the runner after it hashed every file. It holds a digest of the index
 /// and of the files' names, sizes and times. Later launches hash nothing while that digest is the
 /// same.
-const CHECKED: &str = "checked";
+pub(super) const CHECKED: &str = "checked";
 
 /// Makes the next launch hash every file again.
 pub(super) fn recheck(root: &Path) {
