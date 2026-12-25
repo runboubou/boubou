@@ -48,6 +48,10 @@ class Service:
                 if not self.counting and self.faults.get("lost") != self.asked:
                     self.sound(self.faults.get("answer", "Two."))
                     self.end(self.faults.get("status", "completed"))
+            case "response.cancel" if self.faults.get("ignore_cancel"):
+                for _ in range(100):
+                    self.sound(" one")
+                self.end("completed")
             case "response.cancel":
                 self.sound(" late")
                 self.end("cancelled")
@@ -65,7 +69,10 @@ class Service:
                 self.end("completed")
             if self.faults.get("error"):
                 self.say("error", error={"type": "response_failed"})
-        return json.dumps(self.events.pop(0))
+        event = self.events.pop(0)
+        if event["type"] == "response.done":
+            time.sleep(self.faults.get("late_end", 0))
+        return json.dumps(event)
 
 
 class StoppedReply(unittest.TestCase):
@@ -94,6 +101,12 @@ class StoppedReply(unittest.TestCase):
         self.assertEqual([event["type"] for event in service.sent].count("response.cancel"), 1)
         self.assertIn(self.positions(service)[0], range(30, 51))
 
+    def test_the_log_shows_a_cancel_that_did_nothing(self):
+        lines = []
+        with patch.multiple(smoke, STOP_AFTER=0.1, SILENCE=0.2):
+            smoke.converse(smoke.Talk(Service(ignore_cancel=True), time.monotonic() + 10), lines.append)
+        self.assertIn("stopped a request before any sound: heard 0.00 of 1.00 s, ended as completed", lines)
+
     def test_a_wrong_number_does_not_fail(self):
         self.assertEqual(self.run_check(answer="Thirty.")[2], "Thirty.")
 
@@ -101,6 +114,7 @@ class StoppedReply(unittest.TestCase):
         for faults, reason in (
                 ({"error": True}, "an error came"),
                 ({"refuse": True}, "the position was refused"),
+                ({"length": 5, "late_end": 0.05}, "over before it was stopped"),
                 ({"lost": QUESTION}, "no end of the reply in time"),
                 ({"lost": "What is the capital of France?"}, "no end of the reply in time"),
                 ({"answer": ""}, "no spoken answer"),

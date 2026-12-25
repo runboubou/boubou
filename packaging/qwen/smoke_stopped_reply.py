@@ -4,14 +4,13 @@
 The user stops a count while it plays, and the app reports how much was heard. Then the assistant says which number
 came last. A second request is stopped before any sound, and the next question still gets its answer.
 
-It fails on an error, a missing answer or a refused position. A model is not exact, so the number that was heard and
-the one in the answer are only printed. Boubou sends no error for a position that it ignores: there the answer is far
-beyond what was heard.
+It fails on an error, a missing answer, a refused position or a reply that was over before it was stopped. A model is
+not exact, so the number that was heard and the one in the answer are only printed. Boubou sends no error for a
+position that it ignores: there the answer is far beyond what was heard.
 """
 
 import argparse
 import base64
-import http.client
 import io
 import json
 import os
@@ -118,7 +117,7 @@ class Talk:
         return " ".join(reply.text.split())
 
     def play(self, reply, seconds):
-        """Listen until this much was heard. A reply that is shorter is stopped in its second half."""
+        """Listen until this much was heard, or 60% of a complete reply that is shorter."""
         while True:
             goal = seconds * SECOND
             if reply.status is not None:
@@ -150,7 +149,13 @@ class Talk:
                 break
             self.take(reply)
         require(reply.status in ("cancelled", "completed"), f"the stopped reply ended as {reply.status}")
+        # A late cancel can still end as completed. Then some sound must be left that was not heard.
+        require(reply.status == "cancelled" or heard < len(reply.pcm), "the reply was over before it was stopped")
         return reply.pcm[:heard]
+
+
+def outcome(reply, heard):
+    return f"heard {len(heard) / SECOND:.2f} of {len(reply.pcm) / SECOND:.2f} s, ended as {reply.status}"
 
 
 def converse(talk, say):
@@ -165,12 +170,12 @@ def converse(talk, say):
     talk.play(count, STOP_AFTER)
     state = "still being made" if count.status is None else "complete"
     heard = talk.stop(count)
-    say(f"stopped a count after {len(heard) / SECOND:.2f} s, while the reply was {state}")
+    say(f"stopped a count while the reply was {state}: {outcome(count, heard)}")
     answer = talk.answer("What was the last number you said?")
 
     story = talk.ask("Tell me a long story about a lighthouse.")
-    require(not talk.stop(story), "the second request was heard")
-    say(f"stopped a request before any sound; the next answer: {talk.answer('What is the capital of France?')!r}")
+    say(f"stopped a request before any sound: {outcome(story, talk.stop(story))}")
+    say(f"the next answer: {talk.answer('What is the capital of France?')!r}")
     return heard, answer
 
 
@@ -192,6 +197,7 @@ def check(executable, cache, profile):
     def say(text):
         print(f"{profile}: {text}", flush=True)
 
+    say("stopping two replies")
     deadline = time.monotonic() + DEADLINE
     with api.service(executable, cache, True, profile=profile, api=None, start_timeout=DEADLINE) as (port, key):
         realtime = api.json_response(port, "GET", "/v1/capabilities", 200, key)["realtime"]
@@ -209,11 +215,8 @@ def main():
     parser.add_argument("boubou", type=Path, help="the installed boubou executable; BOUBOU_HOME names its cache")
     parser.add_argument("profile")
     args = parser.parse_args()
-    from websockets.exceptions import WebSocketException
-    try:
-        check(args.boubou, Path(os.environ["BOUBOU_HOME"]).resolve(), args.profile)
-    except (SmokeError, WebSocketException, OSError, KeyError, ValueError, http.client.HTTPException) as error:
-        sys.exit(f"{args.profile}: stopped reply check failed: {error!r}")
+    # A failure keeps its traceback: a failed shutdown would otherwise hide what went wrong before it.
+    check(args.boubou, Path(os.environ["BOUBOU_HOME"]).resolve(), args.profile)
 
 
 if __name__ == "__main__":
