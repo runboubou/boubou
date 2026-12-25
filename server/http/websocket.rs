@@ -186,21 +186,6 @@ pub(super) fn pass(
     Ok(true)
 }
 
-/// An empty slice means no data yet. EOF ends the relay.
-pub(super) fn receive<'a>(
-    from: &mut impl Read,
-    buffer: &'a mut [u8],
-) -> io::Result<Option<&'a [u8]>> {
-    match from.read(buffer) {
-        Ok(0) => Ok(None),
-        Ok(read) => Ok(Some(&buffer[..read])),
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Ok(Some(&[]))
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Counts each incoming message's payload across its frames, so a message over
 /// [`MAX_MESSAGE`] stops before its oversized frame reaches the runner.
 #[derive(Default)]
@@ -315,6 +300,7 @@ fn frame_length(head: &[u8]) -> Option<u64> {
 /// Add CORS after the status line and negotiate the public WebSocket subprotocol once.
 pub(super) struct Stamped<S: Write> {
     pub(super) stream: S,
+    pub(super) model: Option<&'static str>,
     header: Option<&'static [u8]>,
     /// For WebSockets, whether the client offered the realtime subprotocol.
     realtime: Option<bool>,
@@ -328,6 +314,7 @@ impl<S: Write> Stamped<S> {
     pub(super) fn new(stream: S, header: Option<&'static [u8]>, realtime: Option<bool>) -> Self {
         Self {
             stream,
+            model: None,
             header,
             realtime,
             head: Vec::new(),
@@ -390,6 +377,9 @@ impl<S: Write> Stamped<S> {
                 return Ok(None);
             };
             if response.code == Some(101) {
+                if let Some(model) = self.model {
+                    write!(reply, "Boubou-Model: {model}\r\n")?;
+                }
                 if realtime {
                     reply.extend_from_slice(b"Sec-WebSocket-Protocol: realtime\r\n");
                 }

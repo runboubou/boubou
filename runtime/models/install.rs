@@ -1,6 +1,8 @@
 //! Verify, prepare and start the requested local models.
+use super::catalog::Model;
 use crate::workers::unix::{PrivateApi, Server};
 mod incremental;
+mod local;
 use crate::models::{decision, integrity};
 #[cfg(test)]
 use crate::profiles::speaks_now;
@@ -8,23 +10,25 @@ pub use crate::profiles::{
     LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, unaccepted,
     whisper,
 };
-#[cfg(test)]
-use crate::voices as library;
+pub use crate::stt::{TranscriptionBackend, start_transcription};
+pub use crate::tts::start_speech;
+use crate::voices::selection::language;
 pub use crate::voices::selection::{CLONE, Voices, speech, uses_packaged_llm, voices};
-use crate::voices::selection::{allow_language_hint, language};
 use crate::{
     assets,
     profiles::{self, Download},
     progress::{self, Step},
 };
 use anyhow::{Context, Result, ensure};
+pub(crate) use local::Inventory;
+pub(crate) use local::{bundled, interpreter, prepare_model};
+use local::{host, prepare_bundled};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 #[derive(Deserialize)]
@@ -195,7 +199,11 @@ fn check_linux_requirements(
 }
 
 fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
-    match &runner.host {
+    check_platform(&runner.host, preparation)
+}
+
+fn check_platform(host: &Host, preparation: Preparation) -> Result<()> {
+    match host {
         Host::Mac { min_macos } => {
             ensure!(
                 cfg!(all(target_os = "macos", target_arch = "aarch64")),
@@ -399,6 +407,9 @@ fn prepare_selected(
     preparation: Preparation,
 ) -> Result<(PathBuf, Vec<PathBuf>)> {
     let dir = release_dir()?;
+    if let Some(python) = bundled(&dir) {
+        return prepare_bundled(id, voices, cache, offline, preparation, &dir, python);
+    }
     let runner = runner(&dir)?;
     check_selection_host(&runner.host, preparation)?;
     check_host_for(&runner, preparation)?;
@@ -466,37 +477,7 @@ fn prepare_selected(
     Ok((installed, paths))
 }
 
-#[derive(Clone, Copy)]
-pub enum TranscriptionBackend {
-    Whisper,
-    Parakeet,
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-fn transcription_command(
-    installed: &Path,
-    entry: &Path,
-    cache: &Path,
-    paths: &[PathBuf],
-    backend: TranscriptionBackend,
-) -> Command {
-    let api = PrivateApi::Transcription;
-    let mut command = private_command(installed, entry, cache, paths, api);
-    let whisper = matches!(backend, TranscriptionBackend::Whisper);
-    allow_language_hint(&mut command, whisper);
-    command
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-fn private_command(
+pub(crate) fn private_command(
     installed: &Path,
     entry: &Path,
     cache: &Path,
@@ -507,9 +488,8 @@ fn private_command(
         PrivateApi::Transcription => "serve-transcription",
         PrivateApi::Speech => "serve-speech",
     };
-    let mut command = Server::command(installed.join("bin/python3"));
+    let mut command = interpreter(installed);
     command
-        .args(["-I", "-B"])
         .arg(entry)
         .arg(verb)
         .arg(cache.join("qwen"))
@@ -519,76 +499,6 @@ fn private_command(
         .env_remove("BOUBOU_LINK_KEY")
         .env_remove("BOUBOU_DECISION_MODEL");
     command
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-pub fn start_transcription(
-    cache: &Path,
-    offline: bool,
-    stopped: &std::sync::atomic::AtomicBool,
-) -> Result<(Server, TranscriptionBackend, impl Fn() -> Result<Server>)> {
-    crate::check_cancel(stopped)?;
-    let dir = release_dir()?;
-    let host = runner(&dir)?.host;
-    let (profile, preparation, backend) = match host {
-        Host::Mac { .. } => (
-            WHISPER_PROFILE,
-            Preparation::WhisperOnly,
-            TranscriptionBackend::Whisper,
-        ),
-        Host::Cuda { .. } => (
-            POCKET_SPEECH_PROFILE,
-            Preparation::ParakeetOnly,
-            TranscriptionBackend::Parakeet,
-        ),
-    };
-    check_selection_host(&host, preparation)?;
-    let (installed, paths) =
-        prepare_selected(profile, &Voices::default(), cache, offline, preparation)?;
-    crate::check_cancel(stopped)?;
-    let (entry, cache) = (dir.join(host.entry()), cache.to_owned());
-    // Prepared once. A replacement starts from the same files.
-    let launch = move || {
-        let command = transcription_command(&installed, &entry, &cache, &paths, backend);
-        Server::start_transcription(command, Duration::from_secs(300), stopped)
-    };
-    Ok((launch()?, backend, launch))
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-pub fn start_speech(
-    cache: &Path,
-    offline: bool,
-    stopped: &std::sync::atomic::AtomicBool,
-) -> Result<Server> {
-    crate::check_cancel(stopped)?;
-    let (installed, paths) = prepare_selected(
-        POCKET_SPEECH_PROFILE,
-        &Voices::default(),
-        cache,
-        offline,
-        Preparation::PocketSpeech,
-    )?;
-    crate::check_cancel(stopped)?;
-    let dir = release_dir()?;
-    let host = runner(&dir)?.host;
-    check_selection_host(&host, Preparation::PocketSpeech)?;
-    let command = private_command(
-        &installed,
-        &dir.join(host.speech_entry()),
-        cache,
-        &paths,
-        PrivateApi::Speech,
-    );
-    Server::start_speech(command, Duration::from_secs(300), stopped)
 }
 
 #[cfg(any(
@@ -615,7 +525,7 @@ fn combined_commands(
     let (speech, transcription) = paths.split_at(POCKET_SPEECH_ASSET_COUNT);
     Ok((
         private_command(installed, speech_entry, cache, speech, PrivateApi::Speech),
-        transcription_command(
+        crate::stt::transcription_command(
             installed,
             transcription_entry,
             cache,
@@ -659,7 +569,7 @@ impl Drop for Pair {
 fn start_private_pair(
     speech: Command,
     transcription: Command,
-    patience: Duration,
+    patience: std::time::Duration,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<Pair> {
     crate::check_cancel(stopped)?;
@@ -689,7 +599,7 @@ pub fn start_speech_transcription(
 ) -> Result<(Pair, TranscriptionBackend)> {
     crate::check_cancel(stopped)?;
     let dir = release_dir()?;
-    let host = runner(&dir)?.host;
+    let host = host(&dir)?;
     let (preparation, backend) = match host {
         Host::Mac { .. } => (
             Preparation::SpeechTranscription,
@@ -717,7 +627,8 @@ pub fn start_speech_transcription(
         &paths,
         backend,
     )?;
-    let pair = start_private_pair(speech, transcription, Duration::from_secs(300), stopped)?;
+    let patience = std::time::Duration::from_secs(300);
+    let pair = start_private_pair(speech, transcription, patience, stopped)?;
     Ok((pair, backend))
 }
 
@@ -864,7 +775,7 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 // Only this preset and these two revisions have an isolated Whisper receipt.
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
 pub const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
-pub const POCKET_SPEECH_PROFILE: &str = "pocket-tts:english_2026-10";
+pub use super::POCKET_SPEECH_PROFILE;
 const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
 
 const POCKET_SPEECH_INVENTORY: [&str; 3] = [
@@ -1213,8 +1124,34 @@ pub fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
     Ok(root.join(snapshot))
 }
 
+pub fn conversation(
+    installed: &Path,
+    dir: &Path,
+    id: &'static str,
+    cache: &Path,
+    voices: &Voices,
+    explicit_language: bool,
+    pipeline: &[String],
+) -> Result<Command> {
+    let mut command = interpreter(installed);
+    command
+        .arg(entry(dir)?)
+        .arg(id)
+        .arg(cache.join("qwen"))
+        .arg(dir.join("models.json"));
+    voices.configure(&mut command, id, cache, explicit_language, pipeline);
+    command
+        .env("HF_HUB_OFFLINE", "1")
+        .env_remove("BOUBOU_DECISION_MODEL");
+    Ok(command)
+}
+
 pub fn entry(dir: &Path) -> Result<PathBuf> {
-    Ok(dir.join(runner(dir)?.host.entry()))
+    Ok(dir.join(host(dir)?.entry()))
+}
+
+pub(crate) fn speech_entry(dir: &Path) -> Result<PathBuf> {
+    Ok(dir.join(host(dir)?.speech_entry()))
 }
 #[cfg(test)]
 mod tests;

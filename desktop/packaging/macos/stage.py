@@ -32,7 +32,7 @@ def bundle(path, identifier, executable, version, **properties):
 def notices(resources, data):
     """Keep upstream texts offline, including packages missing notices in their archive."""
     licenses = resources / "licenses"
-    rust = package["reachable_packages"]("aarch64-apple-darwin")
+    rust = package["reachable_packages"]("aarch64-apple-darwin", "boubou-desktop")
     dependencies = package["write_licenses"](resources, rust)
     shutil.copyfile(ROOT / "LICENSE", licenses / "BouBou.txt")
     shutil.copyfile(data / "lib/python3.11/LICENSE.txt", licenses / "Python.txt")
@@ -60,11 +60,8 @@ def notices(resources, data):
         source = Path(crate["manifest_path"]).parent / "license"
         if source.is_file():
             shutil.copyfile(source, licenses / "dependencies" / f"{crate['name']}-{crate['version']}" / "license")
-    for row in Path(__file__).with_name("notices.lock").read_text().splitlines():
-        name, expected, url = row.split()
+    for name, expected, url in package["pinned_notices"]():
         folder = licenses / "Python" / name
-        if not folder.exists():
-            folder = licenses / "dependencies" / name
         if folder.exists():
             package["fetch_license"](folder / Path(url).name, url, expected)
 

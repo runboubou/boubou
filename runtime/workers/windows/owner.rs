@@ -97,20 +97,33 @@ impl Endpoint {
     }
 }
 
-// Even a new owner in this process must wait for confirmed retirement.
+// Even a new owner in this process must wait for confirmed retirement of its role's job.
 // Leave the slot closed if job accounting fails or the watcher panics.
 static OCCUPIED: AtomicBool = AtomicBool::new(false);
+static SPEECH: AtomicBool = AtomicBool::new(false);
+static TRANSCRIPTION: AtomicBool = AtomicBool::new(false);
 
-fn retire(job: &Job) -> Result<()> {
+fn component_slot(component: verify::Component) -> &'static AtomicBool {
+    match component {
+        verify::Component::Speech => &SPEECH,
+        verify::Component::Transcription => &TRANSCRIPTION,
+    }
+}
+
+fn retire(job: &Job, slot: &AtomicBool) -> Result<()> {
     job.retire()?;
-    OCCUPIED.store(false, Ordering::Release);
+    slot.store(false, Ordering::Release);
     Ok(())
 }
 
-/// Whether a T1 job of this process has not been retired yet.
-#[cfg(feature = "test-support")]
+/// Whether the Realtime or selected T1 job of this process has not been retired yet.
 pub fn occupied() -> bool {
     OCCUPIED.load(Ordering::Acquire)
+}
+
+/// Whether this component's T1 job of this process has not been retired yet.
+pub fn component_occupied(component: verify::Component) -> bool {
+    component_slot(component).load(Ordering::Acquire)
 }
 
 /// The caller cancelled the runner, and its processes are gone.
@@ -215,7 +228,7 @@ impl<S> Owner<S> {
             .and_then(|dir| absolute(dir).ok())
             .filter(|dir| link || verify::decision_until(dir, &pinned(), check).is_ok())
             .map(verify::DecisionTarget::new);
-        self.start_verified(&root, decision, link, cancelled, || {
+        self.start_verified(&root, decision, link, &OCCUPIED, cancelled, || {
             select().map(Launch::Realtime)
         })
     }
@@ -239,7 +252,39 @@ impl<S> Owner<S> {
                 verify::speech_transcription_until(&root, &index, pin, check)?
             }
         };
-        self.start_verified(&root, None, false, cancelled, || Ok(Launch::Selected(mode)))
+        self.start_verified(&root, None, false, &OCCUPIED, cancelled, || {
+            Ok(Launch::Selected(mode))
+        })
+    }
+
+    pub(in crate::workers) fn footprint(&self) -> Footprint {
+        Footprint(Arc::downgrade(&self.running.as_ref().unwrap().child))
+    }
+
+    /// Start one component's runner in its own job, independent of the Realtime or selected
+    /// runner. It writes no key file.
+    pub fn start_component(
+        &mut self,
+        root: &Path,
+        index: &Path,
+        pin: &str,
+        cancelled: Arc<AtomicBool>,
+        component: verify::Component,
+    ) -> Result<()> {
+        ensure!(self.running.is_none(), "The T1 runner is already started.");
+        let root = absolute(root)?;
+        let check = || check_startup(&cancelled);
+        let files = verify::install::hold(&root, pin)?;
+        verify::component_until(&root, &absolute(index)?, pin, check, component)?;
+        let slot = component_slot(component);
+        self.start_verified(&root, None, false, slot, cancelled, || {
+            Ok(Launch::Selected(match component {
+                verify::Component::Speech => SelectedMode::Speech,
+                verify::Component::Transcription => SelectedMode::Transcription,
+            }))
+        })?;
+        self.running.as_mut().unwrap()._files = files;
+        Ok(())
     }
 
     fn start_verified(
@@ -247,6 +292,7 @@ impl<S> Owner<S> {
         root: &Path,
         decision: Option<verify::DecisionTarget>,
         link: bool,
+        slot: &'static AtomicBool,
         cancelled: Arc<AtomicBool>,
         select: impl FnOnce() -> Result<Launch>,
     ) -> Result<()> {
@@ -255,11 +301,11 @@ impl<S> Owner<S> {
         let endpoint = Endpoint::new(socket.address()?, link)?;
         let job = Arc::new(Job::new()?);
         ensure!(
-            !OCCUPIED.swap(true, Ordering::AcqRel),
+            !slot.swap(true, Ordering::AcqRel),
             "A previous T1 job has not retired."
         );
         let launched = Running::launch(
-            &job, root, decision, socket, endpoint, cancelled, self.ended, select,
+            &job, root, decision, socket, endpoint, slot, cancelled, self.ended, select,
         );
         self.running = match launched {
             Ok(running) => Some(running),
@@ -267,7 +313,7 @@ impl<S> Owner<S> {
                 if !error.is::<Cancelled>() {
                     verify::recheck(root);
                 }
-                retire(&job)?;
+                retire(&job, slot)?;
                 return Err(error);
             }
         };
@@ -434,6 +480,13 @@ impl<S> Owner<S> {
         }
     }
 
+    // A discarded component lease may still be running inference after its client left.
+    pub(in crate::workers) fn cancel_component(&self) {
+        if let Some(run) = &self.running {
+            run.child.cancelled.store(true, Ordering::Release);
+        }
+    }
+
     pub fn stop(&mut self) -> Result<()> {
         // First, because the runner can take ten seconds to stop.
         self.stop_guard = None;
@@ -468,6 +521,7 @@ struct Running {
     session: Option<Session>,
     work_dir: PathBuf,
     speech: bool,
+    _files: Option<File>,
 }
 
 impl Running {
@@ -478,6 +532,7 @@ impl Running {
         decision: Option<verify::DecisionTarget>,
         socket: Reservation,
         endpoint: Endpoint,
+        slot: &'static AtomicBool,
         cancelled: Arc<AtomicBool>,
         ended: fn(Option<u32>),
         select: impl FnOnce() -> Result<Launch>,
@@ -509,7 +564,7 @@ impl Running {
             let job = job.clone();
             move || {
                 let result = child.watch(control);
-                retire(&job)?;
+                retire(&job, slot)?;
                 result
             }
         })?;
@@ -522,6 +577,7 @@ impl Running {
             session: None,
             work_dir: job.work_dir().to_owned(),
             speech,
+            _files: None,
         })
     }
 
@@ -579,6 +635,16 @@ impl Running {
             Some(negotiation),
             || self.check(),
         )
+    }
+}
+
+/// The pool can measure a borrowed worker without keeping it alive.
+#[derive(Default)]
+pub(in crate::workers) struct Footprint(std::sync::Weak<Child>);
+
+impl Footprint {
+    pub(in crate::workers) fn resident(&self) -> u64 {
+        self.0.upgrade().map_or(0, |child| child.process.resident())
     }
 }
 

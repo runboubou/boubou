@@ -30,6 +30,14 @@ fn cancelled_start_does_not_read_an_index_or_claim_a_runner() {
         SelectedMode::Speech,
     );
     assert_eq!(result.unwrap_err().to_string(), "T1 startup cancelled.");
+    let result = owner.start_component(
+        Path::new("."),
+        Path::new("absent"),
+        "",
+        Arc::new(AtomicBool::new(true)),
+        verify::Component::Speech,
+    );
+    assert!(result.unwrap_err().is::<Cancelled>());
     assert!(owner.check().is_err());
     owner.stop().unwrap();
 }

@@ -1,6 +1,55 @@
-# Requests to `boubou serve`
+# Local API
 
-Use the printed API URL as the base for the paths below. It already ends in `/v1`. Send the key once, preferably in `Authorization: Bearer <key>`. For browser WebSockets, use the [Realtime offers below](#browser-realtime). [openapi.json](docs/openapi.json) describes these routes, their requests and their HTTP failures in OpenAPI 3.1. [realtime-examples.json](docs/realtime-examples.json) shows the messages of short Realtime conversations, from setup to refused settings.
+## Choose a model per request
+
+On Apple Silicon, start the desktop app. With the Mac or x86-64 Linux CLI, run `boubou serve` without a profile. Both use `http://127.0.0.1:2682/v1` by default. A native loopback client may omit the key unless the service requires it. Browsers and voice registration always need the service key. See [connection rules](#choosing-a-connection).
+
+`GET /v1/capabilities` returns `selection: "request"`. `GET /v1/models` lists supported IDs, each with its `capabilities`. `installed` and `loaded` are maps keyed by operation. The first checks file presence and sizes. Loading verifies the files. A Realtime entry includes its `components` and `realtime_voices`, default first. Discovery runs no model. First use prepares the selected files. Use `--offline` with previously prepared files.
+
+| Request | Input | Result |
+| --- | --- | --- |
+| `POST /v1/audio/speech` | JSON with `model`, `input` and optional `voice` and `response_format` | WAV or PCM audio |
+| `POST /v1/audio/transcriptions` | Multipart `file` and `model` in either order | Transcript |
+| `POST /v1/audio/detections` | Multipart `file` and `model=earshot:1.2`. Send up to 600 seconds of mono PCM16 WAV at 16 kHz. | `segments` with `start_ms` and `end_ms` |
+| `GET /v1/audio/voices?model=…` | A public model ID | Built-in voices |
+| `GET /v1/realtime?model=…` | WebSocket upgrade with a Realtime model ID | One conversation |
+
+```sh
+api=http://127.0.0.1:2682/v1
+curl -fsS "$api/audio/speech" -H 'Content-Type: application/json' \
+  -d '{"model":"pocket-tts:english_2026-10","input":"Hello there.","voice":"alba"}' -o hello.wav
+# Use parakeet-tdt-0.6b-v3 on Linux.
+curl -fsS "$api/audio/transcriptions" -F file=@hello.wav -F model=whisper-large-v3-turbo
+```
+
+For Realtime, you can also supply `tts`, `stt` and `llm` as query parameters. The combination must identify one supported entry. The handshake returns its ID in `Boubou-Model`. The session keeps this model. Send [voice and tool settings](#realtime-voice) in `session.update`.
+
+Unknown or ambiguous models return `400 unsupported_model`. A busy worker returns `409 busy`. Insufficient memory returns `503 insufficient_capacity`. A failed start returns `503 runner_unavailable`. Independent workers can run together. Idle workers are eligible for reuse for five minutes and can be evicted earlier for capacity. Avoid automatic retries of interrupted audio requests.
+
+### Windows
+
+Open BouBou or run `boubou serve`. The first to start owns `http://127.0.0.1:2682/v1`. Send the key from `%LOCALAPPDATA%\BouBou\api-key` as a Bearer token on every request. The service runs offline. Check `/models` for installed components. A missing model returns `503 runner_unavailable`.
+
+```powershell
+$headers = @{ Authorization = "Bearer " + (Get-Content "$env:LOCALAPPDATA\BouBou\api-key" -Raw).Trim() }
+Invoke-RestMethod http://127.0.0.1:2682/v1/models -Headers $headers
+```
+
+Use `pocket-tts:english_2026-10` for speech, `parakeet-tdt-0.6b-v3` for transcription and `earshot:1.2` for detection. Detection needs no installed runner. Public Realtime and private voice registration remain unavailable on Windows.
+
+A build with a pinned release uses the desktop installation. For an unpacked runner, pass `--runner <directory> --index <file> --index-sha256 <trusted-digest>` together. The fixed-profile `--apis` command keeps its own address, key and queue.
+
+### Register and withdraw a private voice
+
+On Apple Silicon, send a multipart `POST /v1/audio/voices` with `Authorization: Bearer <service-key>`. Include a 3 to 30 second WAV `file`, up to 500 characters of reference `text`, a `language` code, `model=qwen3-tts:0.6b-base` and `consent=true` to confirm permission. The response contains `id`, `model` and a one-time display of `voice_key`. Keep both keys private.
+
+Use the returned `model` and `voice` set to the returned ID for speech. Send both the service key and `Boubou-Voice-Key: <voice_key>` for speech and for `DELETE /v1/audio/voices/{id}`. Revocation cuts off output and removes the reference files. The service keeps temporary files under the current OS user and removes them on normal shutdown. A crash can leave temporary files behind. Private voices never appear in discovery and their workers stop after each request.
+
+## Serve a fixed profile
+
+The remaining examples and [OpenAPI description](docs/openapi.json) describe `boubou serve <profile>` and its selected APIs. They use the fixed alias `boubou`.
+
+Use the printed API URL as the base for the paths below. It already ends in `/v1`. Send the key once, preferably in `Authorization: Bearer <key>`. For browser WebSockets, use the [Realtime offers below](#browser-realtime). [realtime-examples.json](docs/realtime-examples.json) shows the messages of short Realtime conversations, from setup to refused settings.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -263,13 +312,13 @@ See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, event
 
 ## Realtime voice
 
-Public Realtime clients cannot select a voice. Boubou uses the [built-in startup voice](#voice-access) by default. When the language of recognized speech changes, Kokoro can switch to that language's default speaker. It speaks English, Spanish, French, Italian and Portuguese, and on a Mac also Hindi, Japanese and Chinese. On a Mac it chooses those three from the characters of each sentence, so they also work after a typed message. A typed message does not change a Spanish, French, Italian or Portuguese voice to English, even if the reply is in English. Boubou cannot tell other languages in Latin letters, such as German, from these by their characters. If the model replies in one, the current voice reads it with its own accent, usually an English one. A spoken reply leaves out letters that its Kokoro voice cannot read, such as Korean, Cyrillic or Arabic ones. The transcript keeps them, and a reply with nothing else to read completes without audio.
+Use the first `session.update` to set `session.audio.output.voice` to an ID in `realtime_voices`. Instructions and tools can travel in the same event. Omit the voice to keep the [startup voice](#voice-access). When the language of recognized speech changes, Kokoro can switch to that language's default speaker. It speaks English, Spanish, French, Italian and Portuguese, and on a Mac also Hindi, Japanese and Chinese. On a Mac it chooses those three from the characters of each sentence, so they also work after a typed message. A typed message does not change a Spanish, French, Italian or Portuguese voice to English, even if the reply is in English. Boubou cannot tell other languages in Latin letters, such as German, from these by their characters. If the model replies in one, the current voice reads it with its own accent, usually an English one. A spoken reply leaves out letters that its Kokoro voice cannot read, such as Korean, Cyrillic or Arabic ones. The transcript keeps them, and a reply with nothing else to read completes without audio.
 
-You can set instructions, tools, [audio settings](#realtime-audio-settings) and [reply settings](#realtime-reply-settings). Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
+```json
+{"type":"session.update","session":{"type":"realtime","instructions":"Answer in one sentence.","audio":{"output":{"voice":"alba"}},"tools":[]}}
+```
 
-Boubou rejects the entire event for a name, custom voice object or any other non-null voice value. No settings change and no new reply starts. The `error` event carries `unsupported_parameter` in `error.code`, the full field path in `error.param` and your `event_id` in `error.event_id` if you supplied a string. Requesting a transcription session returns `invalid_session_type` in `error.type` even if you specify a voice.
-
-After `unsupported_parameter`, remove the voice fields and retry on the same connection. An active reply continues. Wait for its `response.done` before sending another `response.create`.
+An unavailable voice or a change after conversation starts returns `invalid_value`. A voice object, `session.voice` or a per-response voice returns `unsupported_parameter`. Correct the setting and send the update again. A refused event leaves the session unchanged.
 
 Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
 

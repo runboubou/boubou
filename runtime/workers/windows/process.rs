@@ -250,6 +250,23 @@ fn a_work_folder_that_is_still_open_is_deleted_a_little_later() {
 pub(super) struct Process(OwnedHandle);
 
 impl Process {
+    /// Only credit bytes already counted against both physical and committed memory.
+    pub(super) fn resident(&self) -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = size_of_val(&counters) as u32;
+        // SAFETY: the process handle stays open, and size names the actual extended buffer.
+        if unsafe {
+            K32GetProcessMemoryInfo(self.0.as_raw_handle(), (&raw mut counters).cast(), size)
+        } == 0
+        {
+            return 0;
+        }
+        counters.WorkingSetSize.min(counters.PrivateUsage) as u64
+    }
+
     pub(super) fn wait(&self, millis: u32) -> Result<Option<u32>> {
         let process = self.0.as_raw_handle();
         // SAFETY: the process handle remains open throughout the wait and exit query.

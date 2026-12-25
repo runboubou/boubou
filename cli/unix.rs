@@ -113,10 +113,13 @@ fn model_parser() -> impl TypedValueParser<Value = Model> {
 enum Action {
     /// List supported model IDs.
     List,
-    /// Talk with a model through a browser page, on this computer or a phone on the same Wi-Fi.
+    /// Run the local server for apps, or talk with a model through a browser page, on this
+    /// computer or a phone on the same Wi-Fi.
     Serve {
+        /// The model to talk with. Without one, Boubou runs as a service for apps on this
+        /// computer, as with --headless, and loads no model at start.
         #[arg(value_parser = model_parser())]
-        model: Model,
+        model: Option<Model>,
         /// Offer only these API operations: realtime, speech and transcription, separated by
         /// commas. Lists with realtime work with any preset that has a voice API and any built-in
         /// voice. Without realtime, no language model is loaded, on Apple Silicon or x86-64 Linux
@@ -325,14 +328,19 @@ fn run() -> Result<()> {
         Action::Serve {
             apis: Some(apis), ..
         } if !apis.realtime => false,
-        Action::Serve { model, voice, .. } => model.library_voice(voice.as_deref()),
+        Action::Serve { model: None, .. } => false,
+        Action::Serve {
+            model: Some(model),
+            voice,
+            ..
+        } => model.library_voice(voice.as_deref()),
         _ => true,
     };
     if needs_library {
         library::open(&cache, voices_dir)?;
     }
     if let Action::Serve {
-        model,
+        model: Some(model),
         voice,
         decision_model: true,
         ..
@@ -423,7 +431,22 @@ fn run() -> Result<()> {
             Ok(())
         }
         Action::Serve {
-            model,
+            model: None,
+            offline,
+            listen,
+            ..
+        } => {
+            let options = serve::Options {
+                headless: true,
+                ..listen.options(offline, serve::Beside::ALL)
+            };
+            let stopped = interrupted()?;
+            stopped_cleanly(boubou_server::local::serve(
+                &cache, offline, &options, &stopped,
+            ))
+        }
+        Action::Serve {
+            model: Some(model),
             apis,
             offline,
             listen,
@@ -513,11 +536,25 @@ fn validate_serve_apis(cli: &Cli, apple_silicon: bool, linux_x86_64: bool) -> Re
         apis,
         voice,
         language,
+        share_voice,
         decision_model,
         pipeline,
         ..
     }) = &cli.command
     else {
+        return Ok(());
+    };
+    let Some(model) = model else {
+        ensure!(
+            apis.is_none()
+                && voice.is_none()
+                && language.is_none()
+                && share_voice.is_none()
+                && !decision_model
+                && pipeline.is_empty(),
+            "boubou serve without a model takes no --apis, --voice, --language, --share-voice, \
+             --decision-model or pipeline options. Name a model to use them."
+        );
         return Ok(());
     };
     ensure!(
@@ -563,8 +600,9 @@ fn shared_voice(
     apple_silicon: bool,
     accepted: impl FnOnce() -> bool,
 ) -> Result<Option<library::Pinned>> {
+    // A serve without a model has already refused --share-voice and pipeline options.
     let Some(Action::Serve {
-        model,
+        model: Some(model),
         apis,
         listen,
         voice,
@@ -865,19 +903,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn model_name_is_explicit_and_matches_the_catalog() {
+    fn model_name_matches_the_catalog_and_only_serve_may_omit_it() {
         for command in ["serve", "pull", "doctor"] {
             for &id in &profiles::catalog().profiles {
                 let cli = Cli::try_parse_from(["boubou", command, id]).unwrap();
                 let selected = match cli.command.unwrap() {
-                    Action::Serve { model, .. }
+                    Action::Serve {
+                        model: Some(model), ..
+                    }
                     | Action::Pull { model, .. }
                     | Action::Doctor { model } => model,
                     _ => unreachable!(),
                 };
                 assert_eq!(selected.id(), id);
             }
-            assert!(Cli::try_parse_from(["boubou", command]).is_err());
+            assert_eq!(
+                Cli::try_parse_from(["boubou", command]).is_ok(),
+                command == "serve"
+            );
             assert!(Cli::try_parse_from(["boubou", command, "LFM3-Audio-2B"]).is_err());
             assert!(Cli::try_parse_from(["boubou", command, "other"]).is_err());
         }
@@ -902,6 +945,50 @@ pub(crate) mod tests {
         let (enabled, pipeline) = parse(&["--decision-model", "--offline", "--stt", "whisper"]);
         assert!(enabled);
         assert_eq!(pipeline, ["--stt", "whisper"]);
+    }
+
+    #[test]
+    fn serve_without_a_model_takes_only_listener_options_on_every_mac_and_linux() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["boubou", "serve"].iter().chain(args));
+        for args in [
+            &[] as &[&str],
+            &["--offline", "--port", "3000", "--require-key"],
+            &["--headless", "--lan"],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(
+                matches!(cli.command, Some(Action::Serve { model: None, .. })),
+                "{args:?}"
+            );
+            for (mac, linux) in [(true, false), (false, true), (false, false)] {
+                assert!(
+                    super::validate_serve_apis(&cli, mac, linux).is_ok(),
+                    "{args:?}"
+                );
+            }
+            assert!(super::shared_voice(&cli, true, || true).unwrap().is_none());
+        }
+        // --lan still needs --headless, as with a model.
+        assert!(parse(&["--lan"]).is_err());
+        let refused = "boubou serve without a model takes no --apis, --voice, --language, \
+                       --share-voice, --decision-model or pipeline options. Name a model to use them.";
+        let mut pipeline = parse(&[KOKORO, "--stt", "whisper"]).unwrap();
+        let Some(Action::Serve { model, .. }) = &mut pipeline.command else {
+            unreachable!()
+        };
+        *model = None;
+        for cli in [
+            parse(&["--apis", "speech"]).unwrap(),
+            parse(&["--apis", "realtime"]).unwrap(),
+            parse(&["--voice", "alba"]).unwrap(),
+            parse(&["--language", "en"]).unwrap(),
+            parse(&["--share-voice", "granny"]).unwrap(),
+            parse(&["--decision-model"]).unwrap(),
+            pipeline,
+        ] {
+            let error = super::validate_serve_apis(&cli, true, false).unwrap_err();
+            assert_eq!(error.to_string(), refused);
+        }
     }
 
     #[test]
@@ -997,7 +1084,7 @@ pub(crate) mod tests {
             let Some(Action::Serve { model, .. }) = &mut cli.command else {
                 unreachable!()
             };
-            *model = Model(modular::WHISPER_PROFILE);
+            *model = Some(Model(modular::WHISPER_PROFILE));
             assert!(
                 validate_serve_apis(&cli, true)
                     .unwrap_err()
@@ -1061,7 +1148,7 @@ pub(crate) mod tests {
             let Some(Action::Serve { model, .. }) = &mut cli.command else {
                 unreachable!()
             };
-            *model = Model(modular::POCKET_SPEECH_PROFILE);
+            *model = Some(Model(modular::POCKET_SPEECH_PROFILE));
             assert!(
                 validate_serve_apis(&cli, true)
                     .unwrap_err()
@@ -1103,7 +1190,7 @@ pub(crate) mod tests {
             let Some(Action::Serve { model, .. }) = &mut cli.command else {
                 unreachable!()
             };
-            *model = Model(modular::POCKET_SPEECH_PROFILE);
+            *model = Some(Model(modular::POCKET_SPEECH_PROFILE));
             cli
         };
         let speech = parse("speech", &[]);
@@ -1144,7 +1231,7 @@ pub(crate) mod tests {
         let Some(Action::Serve { model, .. }) = &mut wrong_profile.command else {
             unreachable!()
         };
-        *model = Model(modular::WHISPER_PROFILE);
+        *model = Some(Model(modular::WHISPER_PROFILE));
         assert!(
             super::validate_serve_apis(&wrong_profile, false, true)
                 .unwrap_err()
@@ -1198,7 +1285,7 @@ pub(crate) mod tests {
                 transcription: true,
             };
             assert_eq!(*apis, Some(both));
-            *model = Model(modular::POCKET_SPEECH_PROFILE);
+            *model = Some(Model(modular::POCKET_SPEECH_PROFILE));
             assert!(validate_serve_apis(&cli, true).is_ok());
             assert!(super::validate_serve_apis(&cli, false, true).is_ok());
         }
@@ -1229,7 +1316,7 @@ pub(crate) mod tests {
             let Some(Action::Serve { model, .. }) = &mut cli.command else {
                 unreachable!()
             };
-            *model = Model(modular::POCKET_SPEECH_PROFILE);
+            *model = Some(Model(modular::POCKET_SPEECH_PROFILE));
             assert!(
                 validate_serve_apis(&cli, true)
                     .unwrap_err()

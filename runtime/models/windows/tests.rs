@@ -93,8 +93,157 @@ fn add_voice(index: &mut Value) {
     recalculate(index);
 }
 
+/// Adds files whose data are their paths.
+fn add_files(index: &mut Value, paths: &[&str]) {
+    for path in paths {
+        index["entries"].as_array_mut().unwrap().push(json!({
+            "path": path, "size": path.len(), "sha256": hex(&Sha256::digest(path)),
+            "offset": 0, "compressed_size": 1u64 << 30, "compressed_sha256": "a".repeat(64),
+        }));
+    }
+    recalculate(index);
+}
+
+/// What T1 adds to `FILES` for launching speech and transcription.
+const T1_LAUNCH: [&str; 5] = [
+    "py/pythonw.exe",
+    "stt/manifest.json",
+    "stt/tokenizer.model",
+    "tts/model.safetensors",
+    "tts/tokenizer.json",
+];
+
 fn valid_speech(value: Value) -> bool {
     serde_json::from_value::<Index>(value).is_ok_and(|index| speech_expected(&index).is_ok())
+}
+
+fn valid_component(value: &Value, component: Component) -> bool {
+    serde_json::from_value::<Index>(value.clone())
+        .is_ok_and(|index| component_expected(&index, component).is_ok())
+}
+
+#[test]
+fn long_and_compressed_recordings_reserve_more_than_the_model() {
+    use Component::Transcription;
+    let bytes = |seconds: u32| {
+        let mut header =
+            *b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data....";
+        let size = seconds * 32_000;
+        header[4..8].copy_from_slice(&(size + 36).to_le_bytes());
+        header[40..].copy_from_slice(&size.to_le_bytes());
+        Transcription.memory(&header)
+    };
+    assert!(bytes(60) < bytes(540));
+    assert!(bytes(540) > 13 << 30);
+    assert_eq!(Transcription.memory(b"fLaC"), bytes(600));
+}
+
+#[test]
+fn a_component_uses_any_layout_whose_pinned_index_holds_all_its_files() {
+    use Component::{Speech, Transcription};
+    let mut t1 = index();
+    add_files(&mut t1, &T1_LAUNCH);
+    let mut transcription = speech_index();
+    transcription["profile"] = json!("transcription");
+    transcription["entries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| !entry["path"].as_str().unwrap().starts_with("tts/"));
+    add_files(&mut transcription, &TRANSCRIPTION[1..]);
+    let mut combined = speech_index();
+    combined["profile"] = json!("speech-transcription");
+    add_files(&mut combined, &TRANSCRIPTION[1..]);
+    for (value, speech, transcribe) in [
+        (&t1, true, true),
+        // A valid T1 index without the interpreter and the component files.
+        (&index(), false, false),
+        (&speech_index(), true, false),
+        (&transcription, false, true),
+        (&combined, true, true),
+    ] {
+        assert_eq!(
+            valid_component(value, Speech),
+            speech,
+            "{}",
+            value["profile"]
+        );
+        assert_eq!(
+            valid_component(value, Transcription),
+            transcribe,
+            "{}",
+            value["profile"]
+        );
+    }
+    for component in [Speech, Transcription] {
+        for missing in component.files() {
+            let mut changed = t1.clone();
+            changed["entries"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["path"] != missing);
+            recalculate(&mut changed);
+            assert!(!valid_component(&changed, component), "{missing}");
+        }
+    }
+    // Each layout stays exactly the one that the index names.
+    for (mut value, profile) in [
+        (t1, "speech-transcription"),
+        (combined, "speech"),
+        (transcription, "speech"),
+        (speech_index(), "T1"),
+    ] {
+        value["profile"] = json!(profile);
+        assert!(!valid_component(&value, Speech), "{profile}");
+        assert!(!valid_component(&value, Transcription), "{profile}");
+    }
+}
+
+#[test]
+fn a_component_check_hashes_the_whole_t1_layout() {
+    use Component::{Speech, Transcription};
+    let f = Fixture::new();
+    let check =
+        |pin: &str, component| component_until(&f.root, &f.index, pin, || Ok(()), component);
+    assert!(!installed(&f.root, &f.index, &f.pin, Speech));
+    assert!(check(&f.pin, Speech).is_err());
+
+    for path in T1_LAUNCH {
+        fs::write(f.root.join(path), path).unwrap();
+    }
+    let mut value = index();
+    add_files(&mut value, &T1_LAUNCH);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    fs::write(&f.index, &bytes).unwrap();
+    let pin = hex(&Sha256::digest(&bytes));
+    assert!(installed(&f.root, &f.index, &pin, Speech));
+    assert!(installed(&f.root, &f.index, &pin, Transcription));
+    assert!(!installed(&f.root, &f.index, "0", Speech));
+    assert!(!installed(&f.root, &f.home.join("absent"), &pin, Speech));
+    assert!(!installed(&f.home, &f.index, &pin, Speech));
+
+    // Both first uses at once hash everything and leave one listing.
+    let count = FILES.len() + T1_LAUNCH.len();
+    thread::scope(|scope| {
+        let speech = scope.spawn(|| check(&pin, Speech));
+        assert_eq!(check(&pin, Transcription).unwrap(), count);
+        assert_eq!(speech.join().unwrap().unwrap(), count);
+    });
+    assert!(f.root.join(CHECKED).exists());
+    assert_eq!(runner(&f.root, &f.index, &pin).unwrap(), count);
+    assert!(check(&"0".repeat(64), Speech).is_err());
+
+    let extra = f.root.join("tts/extra");
+    fs::write(&extra, b"").unwrap();
+    assert!(check(&pin, Speech).unwrap_err().is::<Unverified>());
+    assert!(!f.root.join(CHECKED).exists());
+    fs::remove_file(&extra).unwrap();
+    check(&pin, Speech).unwrap();
+    // A file that the component does not use still has to match.
+    fs::write(f.root.join("llm/llama-server.exe"), b"servers").unwrap();
+    assert!(check(&pin, Transcription).is_err());
+    fs::remove_file(f.root.join("tts/tokenizer.json")).unwrap();
+    assert!(!installed(&f.root, &f.index, &pin, Speech));
+    assert!(installed(&f.root, &f.index, &pin, Transcription));
 }
 
 #[test]
@@ -107,17 +256,7 @@ fn combined_index_requires_exact_selected_components_and_files() {
     );
     let mut good = speech_index();
     good["profile"] = json!("speech-transcription");
-    let entries = good["entries"].as_array_mut().unwrap();
-    for path in [
-        "stt/manifest.json",
-        "stt/model.safetensors",
-        "stt/tokenizer.model",
-    ] {
-        let mut entry = entries[0].clone();
-        entry["path"] = json!(path);
-        entries.push(entry);
-    }
-    recalculate(&mut good);
+    add_files(&mut good, &TRANSCRIPTION[1..]);
     let valid_combined = |value: Value| {
         serde_json::from_value::<Index>(value)
             .is_ok_and(|index| speech_transcription_expected(&index).is_ok())
@@ -179,16 +318,7 @@ fn transcription_index_requires_exact_stt_files_and_profile() {
     good["profile"] = json!("transcription");
     let entries = good["entries"].as_array_mut().unwrap();
     entries.retain(|entry| !entry["path"].as_str().unwrap().starts_with("tts/"));
-    for path in [
-        "stt/manifest.json",
-        "stt/model.safetensors",
-        "stt/tokenizer.model",
-    ] {
-        let mut entry = entries[0].clone();
-        entry["path"] = json!(path);
-        entries.push(entry);
-    }
-    recalculate(&mut good);
+    add_files(&mut good, &TRANSCRIPTION[1..]);
     let valid_transcription = |value: Value| {
         serde_json::from_value::<Index>(value)
             .is_ok_and(|index| transcription_expected(&index).is_ok())
@@ -282,6 +412,11 @@ fn speech_verification_pins_index_and_checks_installed_bytes() {
     fs::write(&path, &bytes).unwrap();
     let pin = hex(&Sha256::digest(&bytes));
     assert_eq!(speech_until(&root, &path, &pin, || Ok(())).unwrap(), 5);
+    let verify = |component| component_until(&root, &path, &pin, || Ok(()), component);
+    assert_eq!(verify(Component::Speech).unwrap(), 5);
+    assert!(verify(Component::Transcription).is_err());
+    assert!(installed(&root, &path, &pin, Component::Speech));
+    assert!(!installed(&root, &path, &pin, Component::Transcription));
     assert!(runner(&root, &path, &pin).is_err());
     assert!(speech_until(&root, &path, &"0".repeat(64), || Ok(())).is_err());
     recheck(&root);

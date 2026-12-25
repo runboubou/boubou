@@ -16,19 +16,19 @@ path = "lib.rs"
 [dependencies]
 anyhow.workspace = true
 boubou-runtime.workspace = true
+form_urlencoded.workspace = true
+httparse.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 base64.workspace = true
 dirs.workspace = true
 flate2.workspace = true
-form_urlencoded.workspace = true
 fs2.workspace = true
-httparse.workspace = true
 rcgen.workspace = true
-reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 tungstenite.workspace = true

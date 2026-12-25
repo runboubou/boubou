@@ -2185,6 +2185,8 @@ REACHY_MINI = {
     "reply": {"kind": "response.create"},
     "stop": {"kind": "response.cancel"},
 }
+# BOUBOU_REALTIME_VOICES of a Qwen3-TTS runner that starts with Vivian, shortened.
+QWEN_VOICES = {"vivian": "Vivian", "aiden": "Aiden"}
 
 
 class Context(Fixture):
@@ -2211,7 +2213,8 @@ class Context(Fixture):
                 self.assertEqual(model.client.context_tokens(), context)
                 model.cleanup()
 
-    def connect(self, mode="context", load=None, instructions=None, tracker=None, *, link=False, limit=20):
+    def connect(self, mode="context", load=None, instructions=None, tracker=None, *, link=False, limit=20,
+                voices=None):
         from queue import Queue
         from threading import Event
         from unittest.mock import AsyncMock, Mock
@@ -2235,13 +2238,15 @@ class Context(Fixture):
             base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker,
             compact_history=True, request_timeout_s=limit))
         self.addCleanup(self.model.cleanup)
-        self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+        self.spoken = []  # What reached the voice.
+        self.speaker = SimpleNamespace(queue_in=sentences,
+                                       process=lambda item: self.spoken.append(item) or iter((AUDIO_RESPONSE_DONE,)))
         self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
         self.unit = SimpleNamespace(index=0, service=self.service, text_prompt_queue=prompts, cancel_scope=scope,
                                     handlers=[self.model, self.processor, self.speaker], input_queue=Queue(),
                                     output_queue=Queue(), text_output_queue=Queue(), response_playing=Event(),
                                     should_listen=Event(), output_signal=Mock())
-        cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
+        cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None, voices)
         self.session = self.service.register()
         self.state = self.service._state(self.session)
         self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock(return_value=0))
@@ -2249,7 +2254,7 @@ class Context(Fixture):
                                             pending_output_item=None, pending_text_output_items=[])
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock(), link=link)
         self.route = negotiate if link else cuda.voice._order_preparations(
-            cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
+            cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate), voices=voices))
 
     def finish_summary(self, chat):
         """A summary that outlives the server logs its error during another test."""
@@ -3029,6 +3034,7 @@ class Context(Fixture):
         return [event for kind in kinds for event in self.send(**{**REACHY_MINI[kind], **changes})]
 
     def test_a_refused_voice_or_language_of_the_reachy_mini_app_also_loses_its_instructions_and_tools(self):
+        # This runner offers no voice to choose.
         for voice, language, refused in (("Aiden", "auto", "session.audio.output.voice"), (None, "auto", None),
                                          (None, "fr", "session.audio.input.transcription.language")):
             with self.subTest(voice=voice, language=language):
@@ -3055,6 +3061,69 @@ class Context(Fixture):
                 if refused:
                     self.assertEqual(setup[0].error.param, refused)
                     self.assertIn("You are Boubou.", str(request))
+
+    def test_the_reachy_mini_app_chooses_an_offered_voice_with_its_instructions_and_tools(self):
+        from speech_to_speech.pipeline.messages import TTSInput
+
+        self.connect(instructions="You are Boubou.", voices=QWEN_VOICES)
+        (setup,) = self.reachy_mini("setup")
+        self.assertEqual((setup.type, setup.session.audio.output.voice), ("session.updated", "aiden"))
+        self.assertEqual([event.type for event in self.reachy_mini("greeting", "reply")],
+                         ["conversation.item.created", "response.created"])
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        request = self.replies()[-1]
+        self.assertIn("You are Reachy Mini.", str(request))
+        self.assertEqual([tool["name"] for tool in request.get("tools") or []], ["camera"])
+        # The engine gets its own name and the session keeps the ID. The next session has the startup voice.
+        for session, engine in ((self.session, "Aiden"), (self.service.register(), None)):
+            config = self.service._state(session).runtime_config
+            list(self.speaker.process(TTSInput(text="Hello.", runtime_config=config, tts_language_code=None)))
+            self.assertEqual(cuda.voice._session_voice(self.spoken[-1].runtime_config), engine)
+        self.assertEqual(cuda.voice._session_voice(self.state.runtime_config), "aiden")
+
+    def test_a_session_chooses_only_an_offered_voice_and_only_before_its_conversation_starts(self):
+        self.connect(voices=QWEN_VOICES)
+
+        def output(voice):
+            return {"audio": {"output": {"format": {"type": "audio/pcm", "rate": None}, "voice": voice}}}
+
+        def refused(code, param, kind="session.update", **settings):
+            """The whole event is refused, and nothing changes."""
+            field, before = kind.split(".")[0], self.state.runtime_config.session.model_dump()
+            body = {"type": "realtime", **settings} if field == "session" else settings
+            (event,) = self.send(kind, **{field: {"instructions": "Never apply.", **body}})
+            self.assertEqual((event.type, event.error.code, event.error.param, event.error.event_id),
+                             ("error", code, param, "client"))
+            self.assertEqual(self.state.runtime_config.session.model_dump(), before)
+            self.assertTrue(self.prompts.empty())
+            return event.error.message
+
+        def chosen(voice):
+            (event,) = self.send("session.update", session={"type": "realtime", **output(voice)})
+            self.assertEqual(event.type, "session.updated")
+            return event.session.audio.output.voice
+
+        # An unoffered name, a path or a private voice. The message lists only offered IDs.
+        for name in ("Luna", "/tmp/voice.wav", "shared-1a2b3c4d", ""):
+            with self.subTest(name=name):
+                message = refused("invalid_value", "session.audio.output.voice", **output(name))
+                self.assertIn("vivian, aiden", message)
+                self.assertTrue(not name or name not in message)
+        for value in ({"id": "aiden"}, False):
+            refused("unsupported_parameter", "session.audio.output.voice", **output(value))
+        refused("unsupported_parameter", "session.voice", voice="aiden")
+        refused("unsupported_parameter", "response.audio.output.voice", "response.create", **output("aiden"))
+
+        # The setup can choose again. ASCII case does not matter, and an update without the field keeps the voice.
+        self.assertEqual(chosen("AIDEN"), "aiden")
+        self.assertEqual(chosen("Vivian"), "vivian")
+        (event,) = self.send("session.update", session={"type": "realtime", "instructions": "Hello."})
+        self.assertEqual(event.session.audio.output.voice, "vivian")
+
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello."))
+        self.assertIn("conversation has started",
+                      refused("invalid_value", "session.audio.output.voice", **output("aiden")))
+        self.assertEqual(chosen("VIVIAN"), "vivian")
 
     def refuse_picture(self, kind, param, **fields):
         """The whole event is refused, and nothing changes."""

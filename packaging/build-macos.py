@@ -15,6 +15,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+NOTICES = ROOT / "desktop/packaging/macos/notices.lock"
 sys.path.insert(0, str(ROOT / "engines"))
 from build_runner import TARGETS, ship_app, sources_digest  # noqa: E402
 # CLI candidates carry the app, not the runner or model weights.
@@ -69,12 +70,19 @@ def reachable_packages(target, package="boubou"):
     return [p for p in metadata["packages"] if p["id"] in seen and p["id"] not in metadata["workspace_members"]]
 
 
+def pinned_notices():
+    for row in NOTICES.read_text().splitlines():
+        name, expected, url = row.split()
+        yield name, expected, url
+
+
 def write_licenses(folder, packages):
     """Upstream and dependency license texts for one binary; returns BUILD.json's dependency list."""
     (folder / "licenses").mkdir()
     for filename, url, expected in LICENSES:
         fetch_license(folder / "licenses" / filename, url, expected)
     dependencies = []
+    notices = list(pinned_notices())
     for package in packages:
         directory = Path(package["manifest_path"]).parent
         license_files = {
@@ -86,6 +94,12 @@ def write_licenses(folder, packages):
         target.mkdir(parents=True)
         for path in sorted(license_files):
             shutil.copy2(path, target / path.name)
+        # Some crates, including Earshot, omit upstream license files from the archive.
+        for name, expected, url in notices:
+            if name == target.name:
+                text = target / Path(url).name
+                fetch_license(text, url, expected)
+                license_files.add(text)
         dependencies.append({
             "name": package["name"],
             "version": package["version"],

@@ -279,6 +279,39 @@ fn a_withdrawn_voice_is_refused_to_waiting_and_new_requests_but_others_go_on() {
 }
 
 #[test]
+fn withdrawing_a_private_reading_interrupts_even_a_silent_worker() {
+    let runner = Runner::start(true);
+    let api = offers(runner.address).unwrap();
+    let (folder, share) = granny();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    thread::scope(|scope| {
+        let post = upload::Post::buffered(
+            &api,
+            "/v1/audio/speech",
+            "application/json",
+            2,
+            Some(&share),
+        );
+        let socket = stream.try_clone().unwrap();
+        let reading = scope.spawn(move || {
+            post.relay(&mut stream, &socket, b"{}", "", &AtomicBool::new(false))
+                .unwrap()
+        });
+        let mut worker = runner.reading("live");
+        share.revoke();
+        let soon = Some(Duration::from_secs(2));
+        client.set_read_timeout(soon).unwrap();
+        worker.set_read_timeout(soon).unwrap();
+        assert!(closed(&mut worker));
+        assert!(closed(&mut client));
+        assert!(matches!(reading.join().unwrap(), upload::End::Withdrawn));
+    });
+    fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn withdrawing_cuts_a_shared_reading_that_has_begun() {
     for framing in ["Transfer-Encoding: chunked", "Content-Length: 1000"] {
         let runner = Runner::start(true);
@@ -368,7 +401,7 @@ fn a_runner_that_does_not_confirm_is_replaced_and_the_next_one_still_refuses() {
     let (folder, share, door, link) = sharing(&runner);
     let stuck = |door: &Door| {
         let service = door.desk.upgrade().unwrap().service();
-        let stuck = service.api().stuck.clone().unwrap();
+        let stuck = service.api().unwrap().stuck.clone().unwrap();
         stuck.load(Ordering::SeqCst)
     };
     withdraw(&door);

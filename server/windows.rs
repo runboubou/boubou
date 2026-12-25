@@ -163,3 +163,14 @@ mod tests {
         }
     }
 }
+
+#[cfg(windows)]
+#[path = "http/form.rs"]
+mod form;
+#[cfg(windows)]
+mod local;
+#[cfg(windows)]
+#[path = "http/upload.rs"]
+mod upload;
+#[cfg(windows)]
+pub use local::serve as local;

@@ -1753,7 +1753,7 @@ class HeardPauses(unittest.TestCase):
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")
 class Startup(unittest.TestCase):
     def test_a_start_needs_no_nltk_sentence_data_and_creates_nothing_in_the_runner(self):
-        """The runner ships no such data, and a new folder there makes it fail its integrity check."""
+        """Starting offline must not fetch sentence data or change the verified runner."""
         script = """
 import os, socket, sys
 from contextlib import contextmanager
@@ -1761,7 +1761,8 @@ from pathlib import Path
 from unittest.mock import Mock
 import nltk
 
-nltk.download = nltk.sent_tokenize = Mock(side_effect=AssertionError("NLTK's sentence data was used"))
+nltk.data.path.clear()
+blocked = nltk.download = nltk.sent_tokenize = Mock(side_effect=AssertionError("Unexpected NLTK access"))
 sys.path.insert(0, sys.argv[1])
 created = []
 sys.addaudithook(lambda event, args: event == "os.mkdir" and created.append(os.path.realpath(args[0])))
@@ -1769,6 +1770,7 @@ import voice
 
 @contextmanager
 def ready():
+    assert nltk.download is blocked
     # The packaged model on Linux must not wait for this import.
     assert "speech_to_speech.LLM.language_model" not in sys.modules
     # Every reply is split in one of these, and `transformers` and `mlx-lm` are imported only now.

@@ -10,6 +10,9 @@ use self::{
     access::Access,
     approval::{Approval, Approvals},
 };
+use crate::{
+    MAX_HEADERS, MAX_HTTP_HEAD, MAX_INPUT_CHARS, MAX_REQUESTS, MODEL, Stream, receive, same,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::{
@@ -38,7 +41,9 @@ use tungstenite::http::{HeaderName, uri::Authority};
 
 mod access;
 mod approval;
+mod form;
 mod names;
+mod requests;
 mod share;
 mod upload;
 mod websocket;
@@ -65,9 +70,6 @@ const APP_HERE: &str = if cfg!(target_os = "macos") {
     "Native app on this computer"
 };
 const APP_ELSEWHERE: &str = "Web app, proxy or another device";
-/// The one model `GET /v1/models` lists. The model server reads with the model it started with,
-/// whatever a text names.
-const MODEL: &str = "boubou";
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
 const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
@@ -75,12 +77,6 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
 /// The largest incoming WebSocket message on /v1/realtime. Far above a 20 ms
 /// frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
-/// Bound the initial request and the parts of a runner response kept for parsing.
-const MAX_HTTP_HEAD: usize = 8192;
-/// Header fields in one request head.
-const MAX_HEADERS: usize = 64;
-/// Connections answered at once. Beyond this, a new connection is closed unread.
-const MAX_REQUESTS: usize = 32;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Apple's browsers reject server certificates valid for more than 398 days. The first of
 /// these days is yesterday, for devices whose clocks run behind.
@@ -122,15 +118,10 @@ const QUEUE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { RELE
 /// The seconds [`QUEUE_WAIT`] lasts outside tests, which discovery reports.
 const RELEASE_QUEUE_WAIT: u64 = 30;
 // The runner enforces these. Discovery publishes them, and a test keeps them equal.
-const MAX_INPUT_CHARS: usize = 4096;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_SECONDS: u64 = 600;
 const MAX_TURN_SECONDS: u64 = 60;
 const MIN_INPUT_MS: u64 = 32;
-
-/// A plain or TLS connection.
-trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
 
 /// What answering a request takes.
 struct Desk {
@@ -333,6 +324,7 @@ pub use boubou_runtime::models::install::TranscriptionBackend;
 
 /// The runners behind the public API and the operations each offers.
 pub(crate) enum Service {
+    Local(Arc<boubou_runtime::Runtime>),
     Modular(Api),
     Transcription(Api, TranscriptionBackend),
     Speech(Api),
@@ -344,19 +336,19 @@ pub(crate) enum Service {
 }
 
 impl Service {
-    fn api(&self) -> &Api {
+    fn api(&self) -> Option<&Api> {
         match self {
-            Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => api,
-            Self::SpeechTranscription { speech, .. } => speech,
+            Self::Local(_) => None,
+            Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => Some(api),
+            Self::SpeechTranscription { speech, .. } => Some(speech),
         }
     }
-
     fn runners(&self) -> impl Iterator<Item = &Api> {
         let second = match self {
             Self::SpeechTranscription { transcription, .. } => Some(transcription),
             _ => None,
         };
-        std::iter::once(self.api()).chain(second)
+        self.api().into_iter().chain(second)
     }
 
     fn private_voice(&self) -> bool {
@@ -367,6 +359,7 @@ impl Service {
         match self {
             Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => api.profile.id,
             Self::SpeechTranscription { speech, .. } => speech.profile.id,
+            Self::Local(_) => "local",
         }
     }
 }
@@ -436,20 +429,7 @@ impl Api {
         let ready = self.runner_reserved();
         let state = if ready { state } else { "unavailable" };
         let id = self.profile.id;
-        let (stt, llm, tts) = if id == "custom" {
-            ("custom", "custom", "custom")
-        } else if cfg!(target_os = "linux") {
-            ("parakeet-tdt-0.6b-v3", "Qwen3.5-4B-Q4_K_M", id)
-        } else if let Some(preset) = crate::profiles::presets().iter().find(|p| p.id == id) {
-            (preset.stt, preset.llm, preset.tts)
-        } else {
-            let stt = if crate::host::whisper(id) {
-                "whisper-large-v3-turbo"
-            } else {
-                "parakeet-tdt-0.6b-v3"
-            };
-            (stt, "Qwen3.5-4B-4bit", id)
-        };
+        let (stt, llm, tts) = boubou_runtime::models::catalog::components(id);
         let mut result = json!({
             "object": "boubou.capabilities", "api_version": 1, "state": state,
             "profile": "modular", "profile_id": id, "model": MODEL,
@@ -795,8 +775,7 @@ impl Drop for Seat {
     }
 }
 
-/// The port the gateway listens on unless told otherwise.
-pub const DEFAULT_PORT: u16 = 2682;
+pub use crate::DEFAULT_PORT;
 
 /// Where the gateway listens and whom it admits. The CLI parses these from `boubou serve`.
 pub struct Options {
@@ -1146,7 +1125,8 @@ impl Door {
         let headless = options.headless
             || matches!(
                 service,
-                Service::Transcription(_, _)
+                Service::Local(_)
+                    | Service::Transcription(_, _)
                     | Service::Speech(_)
                     | Service::SpeechTranscription { .. }
             );
@@ -1195,7 +1175,7 @@ impl Door {
         let share = self
             .desk
             .upgrade()
-            .and_then(|desk| desk.service().api().share.clone());
+            .and_then(|desk| desk.service().api().and_then(|api| api.share.clone()));
         let share = share.iter().flat_map(|share| share.ready());
         let approvals = self.approvals.startup(self.approvals_active).into_iter();
         let notes = share.chain(approvals).chain([approval::MANAGE.to_owned()]);
@@ -1270,7 +1250,8 @@ impl Door {
                 None => by_address.clone(),
             },
             fallback: named.as_ref().and(by_address),
-            bare: Some(service.api())
+            bare: service
+                .api()
                 .filter(|api| api.voices.is_some())
                 .and(network)
                 .filter(|_| !require_key && !headless)
@@ -1278,15 +1259,18 @@ impl Door {
             api_here,
             api_elsewhere,
             private_voice: service.private_voice(),
-            reads_aloud: service.api().profile.beside.speech,
-            voice: service.api().voices.as_ref().map(|list| {
-                // The list offers the voice that reads when a text names none first.
-                let voices = serde_json::from_str::<serde_json::Value>(list);
-                voices
-                    .ok()
-                    .and_then(|list| Some(list["voices"][0]["id"].as_str()?.into()))
-                    .unwrap_or("default".into())
-            }),
+            reads_aloud: service.api().is_none_or(|api| api.profile.beside.speech),
+            voice: service
+                .api()
+                .and_then(|api| api.voices.as_ref())
+                .map(|list| {
+                    // The list offers the voice that reads when a text names none first.
+                    let voices = serde_json::from_str::<serde_json::Value>(list);
+                    voices
+                        .ok()
+                        .and_then(|list| Some(list["voices"][0]["id"].as_str()?.into()))
+                        .unwrap_or("default".into())
+                }),
         };
         Self::listen(
             listener,
@@ -1316,8 +1300,10 @@ impl Door {
         ink: Ink,
     ) -> Result<Self> {
         let approvals = Arc::new(Approvals::load(cache));
-        let approvals_active =
-            identity.is_some() && service.api().voices.is_some() && !require_key && !headless;
+        let approvals_active = identity.is_some()
+            && service.api().is_some_and(|api| api.voices.is_some())
+            && !require_key
+            && !headless;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -1336,7 +1322,7 @@ impl Door {
             cancelled: AtomicBool::new(false),
             ink: ink.clone(),
         });
-        let share = desk.service().api().share.clone();
+        let share = desk.service().api().and_then(|api| api.share.clone());
         let sharing = share.map(|share| Sharing::watch(share, &desk));
         let closing = desk.closing.clone();
         let weak = Arc::downgrade(&desk);
@@ -1985,7 +1971,7 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<()> {
         stream,
         "HTTP/1.1 204 No Content\r\n{API_CORS}\
          Access-Control-Allow-Methods: {method}\r\n\
-         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, OpenAI-Beta, \
+         Access-Control-Allow-Headers: Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, \
          OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, \
          X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, \
          X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, \
@@ -2269,7 +2255,17 @@ fn answer(
             }
             Ok(())
         };
-        let Some((expected, route)) = Route::at(path) else {
+        let extra = matches!(&*service, Service::Local(_));
+        let selected = match (extra, path, method) {
+            (true, "/v1/audio/voices", "OPTIONS") => return preflight(&mut stream, "GET, POST"),
+            (true, "/v1/audio/voices", "POST") => Some(("POST", Route::Speech)),
+            (true, "/v1/audio/detections", _) => Some(("POST", Route::Speech)),
+            (true, path, _) if path.starts_with("/v1/audio/voices/") => {
+                Some(("DELETE", Route::Speech))
+            }
+            _ => Route::at(path),
+        };
+        let Some((expected, route)) = selected else {
             return refuse(Refusal::NotFound, &mut stream);
         };
         if method == "OPTIONS" {
@@ -2293,10 +2289,24 @@ fn answer(
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
         };
+        if let Service::Local(runtime) = &*service {
+            if desk.closing() {
+                return refuse(Refusal::ShuttingDown, &mut stream);
+            }
+            let response = requests::Request {
+                runtime,
+                desk,
+                socket,
+                parsed: &parsed,
+                early: &request[head..],
+                cors,
+                access,
+            };
+            return response.handle(stream, path, query, route);
+        }
         let shared = service
             .api()
-            .share
-            .as_deref()
+            .and_then(|api| api.share.as_deref())
             .filter(|_| access == Access::Key);
         if matches!(*service, Service::Transcription(_, _))
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
@@ -2337,6 +2347,7 @@ fn answer(
                     "idle"
                 };
                 let capabilities = match service {
+                    Service::Local(_) => unreachable!(),
                     Service::Modular(api) => api.capabilities(state),
                     Service::Transcription(api, backend) => {
                         api.transcription_capabilities(state, *backend)
@@ -2415,24 +2426,11 @@ fn answer(
                     upload::End::BadFraming
                 };
                 // The turn and seat are free even if the client is still writing.
-                return match end {
-                    upload::End::Done => Ok(()),
-                    upload::End::BadFraming => refuse(Refusal::Framing, &mut stream),
-                    upload::End::TooLarge => refuse(Refusal::BodyTooLarge, &mut stream),
-                    upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, &mut stream),
-                    upload::End::Stalled => Ok(()),
-                    upload::End::Unavailable => refuse(Refusal::RunnerUnavailable, &mut stream),
-                    upload::End::RunnerTimeout => refuse(Refusal::RunnerTimeout, &mut stream),
-                    upload::End::Withdrawn => refuse(Refusal::VoiceUnavailable, &mut stream),
-                    upload::End::ShuttingDown => refuse(Refusal::ShuttingDown, &mut stream),
-                    upload::End::EarlyReply => {
-                        let _ = finish_refused_upload(socket);
-                        Ok(())
-                    }
-                };
+                return requests::finish(end, &mut stream, socket, cors);
             }
             (Route::Realtime, Service::Modular(api)) => api,
             (_, Service::Transcription(_, _))
+            | (_, Service::Local(_))
             | (_, Service::Speech(_))
             | (_, Service::SpeechTranscription { .. }) => {
                 unreachable!("Refused above or voice catalog missing")
@@ -2470,7 +2468,7 @@ fn answer(
         }
         // The runner may have been replaced meanwhile.
         let service = desk.service();
-        let Some(api) = Some(service.api()).filter(|api| api.runner_reserved()) else {
+        let Some(api) = service.api().filter(|api| api.runner_reserved()) else {
             return refuse(Refusal::RunnerUnavailable, &mut stream);
         };
         let Some(_seat) = desk.seat(true) else {
@@ -2541,14 +2539,5 @@ fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
 }
 
 /// Compares without stopping at the first difference.
-fn same(given: &str, key: &str) -> bool {
-    given.len() == key.len()
-        && given
-            .bytes()
-            .zip(key.bytes())
-            .fold(0, |difference, (a, b)| difference | (a ^ b))
-            == 0
-}
-
 #[cfg(test)]
 mod tests;

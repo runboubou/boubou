@@ -5,8 +5,10 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import sys
 import types
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -199,6 +201,28 @@ def arguments(model_id, cache, manifest, work):
     return options
 
 
+def forget_shared(shared, base):
+    """Leave nothing of the shared voice behind in the Base weights `base`, a path until they are loaded."""
+    cleared = False
+    try:
+        if not isinstance(base, str):
+            # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
+            # heard until the next recording, and its decoder what an unfinished reading said.
+            base._icl_cache.clear()
+            tokenizer = base.speech_tokenizer
+            encoder = tokenizer.encoder_model
+            encoder.encoder_cache = encoder.encoder_transformer.make_cache()
+            tokenizer.decoder.reset_streaming_state()
+        import mlx.core as mx
+
+        mx.clear_cache()
+        cleared = True
+    except Exception:
+        # The voice stays kept. A Realtime runner tries again at the next end of a reading or reply.
+        pass
+    shared.close(cleared)
+
+
 def configure_server(*, whisper_model=None):
     """Apply the reading's chosen speaker or restore the startup voice for a conversation."""
     from mlx_audio.tts.utils import load_model
@@ -247,24 +271,7 @@ def configure_server(*, whisper_model=None):
             reader.model, reader.ref_audio, reader.ref_text = start
             reader.speaker, reader.language = own
             reader._mlx_ref_audio_cache.pop(str(shared.copy), None)
-            cleared = False
-            try:
-                if not isinstance(weights.get("base", ""), str):
-                    # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
-                    # heard until the next recording, and its decoder what an unfinished reading said.
-                    weights["base"]._icl_cache.clear()
-                    tokenizer = weights["base"].speech_tokenizer
-                    encoder = tokenizer.encoder_model
-                    encoder.encoder_cache = encoder.encoder_transformer.make_cache()
-                    tokenizer.decoder.reset_streaming_state()
-                import mlx.core as mx
-
-                mx.clear_cache()
-                cleared = True
-            except Exception:
-                # The next end of a reading or reply tries again.
-                pass
-            shared.close(cleared)
+            forget_shared(shared, weights.get("base", ""))
 
         def named(sentence):
             if isinstance(sentence, EndOfResponse):
@@ -324,20 +331,20 @@ def load_clone_whisper(cache, found, work, *, load_model=None):
     return load_model(str(whisper))
 
 
+@contextmanager
+def clean_on_term():
+    """While serving, end on SIGTERM through SystemExit, so temporary folders are removed on the way out."""
+    previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _serve_transcription(cache, *paths):
     """Serve only the caller's already-verified Whisper files on the inherited socket."""
-    import signal
     import stat
-    from contextlib import contextmanager
     from tempfile import TemporaryDirectory
-
-    @contextmanager
-    def clean_on_term():
-        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
-        try:
-            yield
-        finally:
-            signal.signal(signal.SIGTERM, previous)
 
     listener, key = voice.private_channel()
     with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-transcription-") as work:
@@ -394,17 +401,7 @@ def _serve_transcription(cache, *paths):
 
 def _serve_speech(cache, weights, alba, tokenizer):
     """Serve the caller's verified Pocket files on the inherited socket."""
-    import signal
-    from contextlib import contextmanager
     from tempfile import TemporaryDirectory
-
-    @contextmanager
-    def clean_on_term():
-        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
-        try:
-            yield
-        finally:
-            signal.signal(signal.SIGTERM, previous)
 
     listener, key = voice.private_channel()
     with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-speech-") as work:
@@ -415,6 +412,116 @@ def _serve_speech(cache, weights, alba, tokenizer):
             import uvicorn
 
             app = pocket.private_app(key, model, state, voice)
+        uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
+
+
+def shared_voice_app(key, model, shared):
+    """Expose only the authenticated speech endpoint, which reads `shared` in the Base weights `model` once.
+
+    Boubou marks the voice live only for a caller it shared it with, so any other request reaches the
+    default voice, which this runner does not have. Whatever happens, the voice is gone after one reading."""
+    import asyncio
+    import queue
+    import threading
+    import time
+
+    import numpy as np
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    lease = threading.Lock()
+
+    async def pcm(text, speaker):
+        if speaker != shared.id or not lease.acquire(blocking=False):
+            raise voice.VoiceUnavailable
+        chunks, left = queue.Queue(maxsize=8), threading.Event()
+
+        def put(item):
+            while not left.is_set():
+                try:
+                    return chunks.put(item, timeout=0.05)
+                except queue.Full:
+                    pass
+
+        def work():
+            # None ends the reading. An error names no file: the client sees only its kind.
+            end = None
+            try:
+                recording, words, _ = shared.open()
+                for part in model.generate(text=text, ref_audio=recording, ref_text=words, lang_code=shared.language):
+                    if left.is_set():
+                        break
+                    audio = np.asarray(part.audio, dtype=np.float32).reshape(-1)
+                    if not np.isfinite(audio).all():
+                        raise ValueError
+                    if audio.size:
+                        put((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+            except voice.VoiceUnavailable as error:
+                end = error
+            except Exception:
+                end = RuntimeError("The reading failed.")
+            finally:
+                forget_shared(shared, model)
+                shared.gone = True
+                lease.release()
+            put(end)
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            deadline = time.monotonic() + voice.INFERENCE_IDLE
+            while True:
+                try:
+                    item = await asyncio.to_thread(chunks.get, timeout=0.1)
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        raise voice.Stalled("The voice made no progress.") from None
+                    continue
+                if isinstance(item, Exception):
+                    raise item
+                if item is None:
+                    return
+                deadline = time.monotonic() + voice.INFERENCE_IDLE
+                yield item
+        finally:
+            left.set()
+
+    def wait_for_idle():
+        # Kept means the models may still hold the voice.
+        deadline = time.monotonic() + voice.IDLE_PATIENCE
+        while lease.locked() or shared.kept:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def invalid(param, message, code="invalid_request", status=400):
+        kind = "server_error" if status >= 500 else "conflict_error" if status == 409 else "invalid_request_error"
+        error = {"type": kind, "code": code, "param": param, "message": message}
+        return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    voice.register_idle(app, wait_for_idle)
+    voice.register_speech(app, {"default": None}, pcm, invalid=invalid,
+                          departed=lambda: invalid(None, "The client left before the request was complete."),
+                          wait_for_idle=wait_for_idle, shared=shared)
+    return voice.runner_access(key)(app)
+
+
+def _serve_clone(cache, manifest):
+    """Read the one voice BOUBOU_SHARED_VOICE names, with the Base weights of BOUBOU_CLONER that Boubou
+    verified in `cache`, on the inherited socket."""
+    from tempfile import TemporaryDirectory
+
+    listener, key = voice.private_channel()
+    pinned = json.loads(os.environ.pop("BOUBOU_SHARED_VOICE"))
+    with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-clone-") as work:
+        os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
+        with voice.exit_on_term(work):
+            (base,) = (path for name, path in snapshots(manifest, CLONER).items() if name.startswith("Qwen3-TTS"))
+            from mlx_audio.tts.utils import load_model
+            import uvicorn
+
+            app = shared_voice_app(key, load_model(str(Path(cache).resolve() / base)), voice.Shared(pinned, work))
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
@@ -737,5 +844,7 @@ if __name__ == "__main__":
         _serve_transcription(*sys.argv[2:])
     elif sys.argv[1] == "serve-speech":
         _serve_speech(*sys.argv[2:])
+    elif sys.argv[1] == "serve-clone":
+        _serve_clone(*sys.argv[2:])
     else:
         run("serve", *sys.argv[1:])

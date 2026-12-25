@@ -1,9 +1,18 @@
 //! Local inference shared by the desktop app and headless service.
 pub mod audio;
+#[cfg(unix)]
+mod local;
+#[cfg(unix)]
+pub use local::Runtime;
 pub mod models;
 pub mod offered;
 pub mod progress;
+#[cfg(unix)]
+pub mod stt;
 pub mod trace;
+#[cfg(unix)]
+pub mod tts;
+pub mod vad;
 pub mod workers;
 pub use audio::{gaps, voice};
 pub use trace::trace;

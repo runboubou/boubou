@@ -59,27 +59,22 @@ jobs:
           shared-key: macos
       - name: Rust toolchain, minimum version
         run: rustup toolchain install 1.91 --profile minimal
-      # Each package alone, so Boubou is tested with the dependency features it ships with.
       - name: Clippy
-        run: |
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          cargo clippy --locked -p boubou-names --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       # The tests spend most of their time waiting, so many more run at once than there are cores.
       - name: Test
-        run: |
-          cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
-          cargo test --locked -p boubou-names
+        run: cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
       - name: Minimum supported Rust version
         run: cargo +1.91 check --locked --workspace --all-targets --all-features
       - name: Native playback cancellation
         run: |
-          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio native/audio_tests.m -o "$RUNNER_TEMP/boubou-audio-tests"
+          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio desktop/macos/audio/audio_tests.m -o "$RUNNER_TEMP/boubou-audio-tests"
           "$RUNNER_TEMP/boubou-audio-tests"
       - name: Compile native route probe
         run: |
-          clang -std=c11 -Wall -Wextra -Werror native/audio_route_probe_checks_test.c -o "$RUNNER_TEMP/audio-route-probe-checks"
+          clang -std=c11 -Wall -Wextra -Werror desktop/macos/audio/audio_route_probe_checks_test.c -o "$RUNNER_TEMP/audio-route-probe-checks"
           "$RUNNER_TEMP/audio-route-probe-checks"
-          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio -framework AudioToolbox native/audio_route_probe.m -o "$RUNNER_TEMP/audio-route-probe"
+          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio -framework AudioToolbox desktop/macos/audio/audio_route_probe.m -o "$RUNNER_TEMP/audio-route-probe"
           "$RUNNER_TEMP/audio-route-probe" --help
           for args in '' '--engine' '--raw 1' '--engine 1 2 0' '--engine 1 2 301' '--engine 1 2 1 2' '--engine -1 2 1' '--raw 1x 2' '--help extra' '--stop-on-loss' '--engine 1 2 --stop-on-loss' '--engine 1 2 1 2 --stop-on-loss' '--engine 1 2 1 --stop-on-loss 1' '--raw 1 2 --stop-on-loss'; do
             status=0
@@ -133,15 +128,10 @@ jobs:
           fi
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Each package alone, so Boubou is tested with the dependency features it ships with.
       - name: Clippy
-        run: |
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          cargo clippy --locked -p boubou-names --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
-        run: |
-          cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
-          cargo test --locked -p boubou-names
+        run: cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
 
   # The Linux voice runner with its pinned Python packages and a scripted model server.
   linux-realtime:
@@ -165,7 +155,7 @@ jobs:
       - name: Runner tests
         run: |
           set -o pipefail
-          for tests in test_cuda test_transcription_route test_pocket_stream; do
+          for tests in test_cuda test_transcription_route test_pocket_stream test_private_speech; do
             python -I -B "engines/$tests.py" -v 2>&1 | tee "$RUNNER_TEMP/$tests.log"
             # Python 3.11 also succeeds when it runs no test or skips some. Only a full run ends in a bare OK.
             grep -q '^Ran [1-9]' "$RUNNER_TEMP/$tests.log" && grep -qx OK "$RUNNER_TEMP/$tests.log" ||
