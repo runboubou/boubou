@@ -1,6 +1,7 @@
 //! Prepares the runner that the desktop app downloads: checks the PC, gets the missing files and
 //! tries one silent reply. The person can pause it, and a game that waits hears why.
 
+use super::desktop_state::State;
 use super::desktop_trouble::{ATTENTION, Trouble};
 use crate::gaps::Stats;
 use crate::windows::log::{Event, note};
@@ -52,9 +53,7 @@ impl Setup {
     pub(crate) fn line(self) -> Option<String> {
         match self {
             Self::Downloading { done, total } => {
-                // Rounded up, so that a small repair is not "0 of 0 MB".
-                let (done, total) = (done / 1_000_000, total.div_ceil(1_000_000));
-                Some(format!("Downloading: {done} of {total} MB"))
+                Some(format!("Downloading: {}", progress(done, total)))
             }
             Self::Paused => Some("Your progress is saved.".into()),
             _ => None,
@@ -82,6 +81,15 @@ impl Setup {
     }
 }
 
+/// How far a download is, in the unit of its total.
+pub(super) fn progress(done: u64, total: u64) -> String {
+    let megabytes = total.div_ceil(1_000_000);
+    if megabytes < 1000 {
+        return format!("{} of {megabytes} MB", done / 1_000_000);
+    }
+    format!("{:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Pause,
@@ -107,56 +115,82 @@ pub(crate) enum Bar {
     Percent(u8),
 }
 
-/// What the setup window shows.
+/// What the window shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Page {
+    /// The graphics card, once it is known.
+    pub(crate) card: String,
     pub(crate) heading: &'static str,
     pub(crate) detail: String,
     pub(crate) bar: Bar,
     pub(crate) amount: String,
+    /// Whether it offers Start with Windows.
+    pub(crate) startup: bool,
     pub(crate) action: Option<(Action, &'static str)>,
-    /// The window soon closes by itself.
-    pub(crate) closes: bool,
+    /// Nothing is left to prepare. A window that showed how far that was soon closes by itself.
+    pub(crate) done: bool,
 }
 
 #[allow(dead_code)] // Called only by the desktop app.
 impl Page {
-    /// As in the menu, a trouble hides how far the setup is.
-    pub(crate) fn new(trouble: Option<Trouble>, setup: Setup) -> Self {
-        if let Some(trouble) = trouble {
-            return Self {
-                heading: ATTENTION,
-                detail: format!("{}\n{}", trouble.cause(), trouble.advice()),
-                action: trouble.retry().map(|retry| (Action::TryAgain, retry)),
-                ..Self::default()
-            };
-        }
+    /// As in the menu, a trouble hides everything else, and a connected app comes after the setup.
+    pub(crate) fn new(
+        trouble: Option<Trouble>,
+        setup: Option<Setup>,
+        state: Option<&State>,
+        card: Option<String>,
+    ) -> Self {
         let mut page = Self {
-            heading: setup.heading(),
-            detail: "You can keep using your computer.".into(),
-            bar: Bar::Busy,
-            action: setup.action(),
+            card: card.unwrap_or_default(),
             ..Self::default()
         };
-        match setup {
-            Setup::Checking | Setup::CheckingFiles | Setup::Testing => {}
-            Setup::Downloading { done, total } => {
-                let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
-                page.bar = Bar::Percent(percent);
-                let line = setup.line().unwrap_or_default();
-                page.amount = format!("{line} ({percent}%)");
-            }
-            Setup::Paused => {
-                page.bar = Bar::Hidden;
-                page.detail = setup.line().unwrap_or_default();
-            }
-            Setup::Ready => {
-                page.bar = Bar::Hidden;
-                page.detail =
-                    "You can reopen BouBou from the notification area or the Start menu.".into();
-                page.closes = true;
-            }
+        if let Some(trouble) = trouble {
+            page.heading = ATTENTION;
+            page.detail = format!("{}\n{}", trouble.cause(), trouble.advice());
+            page.action = trouble.retry().map(|retry| (Action::TryAgain, retry));
+            return page;
         }
+        let unfinished = setup.filter(|&setup| setup != Setup::Ready);
+        if let (None, Some(setup)) = (state, unfinished) {
+            page.heading = setup.heading();
+            page.detail = "You can keep using your computer.".into();
+            page.bar = Bar::Busy;
+            page.startup = setup != Setup::Testing;
+            page.action = setup.action();
+            match setup {
+                Setup::Downloading { done, total } => {
+                    let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
+                    page.bar = Bar::Percent(percent);
+                    page.amount = progress(done, total);
+                }
+                Setup::Testing => page.detail = "Sound and microphone are off.".into(),
+                Setup::Paused => {
+                    page.bar = Bar::Hidden;
+                    page.detail = setup.line().unwrap_or_default();
+                }
+                _ => {}
+            }
+            return page;
+        }
+        page.done = true;
+        let (heading, detail) = match (state, setup) {
+            (Some(State::Connected(app, ..)), _) => (
+                "Connected",
+                app.as_deref().unwrap_or("An app is using BouBou."),
+            ),
+            (Some(State::Preparing), _) => ("Preparing", "BouBou is loading for your app."),
+            (None, Some(setup)) => (
+                setup.heading(),
+                "Go back to your app. You can reopen BouBou from the Start menu.",
+            ),
+            // This launch had nothing to prepare.
+            (None, None) => (
+                "BouBou is running.",
+                "You can reopen it from the Start menu.",
+            ),
+        };
+        page.heading = heading;
+        page.detail = detail.into();
         page
     }
 }
@@ -171,6 +205,8 @@ pub(crate) struct Controls {
     pub(crate) complete: &'static AtomicBool,
     /// Why the setup failed. Clearing it tries again.
     pub(crate) trouble: &'static Mutex<Option<Trouble>>,
+    /// The graphics card that the setup found, also one that it refuses.
+    pub(crate) card: &'static Mutex<Option<String>>,
 }
 
 #[allow(dead_code)] // Called only by the desktop app.
