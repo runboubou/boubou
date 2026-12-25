@@ -967,6 +967,12 @@ fn a_desktop_app_that_joins_later_can_set_an_ask_timeout() {
     };
     let mut s = 1;
     let mut welcomed = |mailbox: &Mailbox, epoch: &str, hello: Value, expire: bool| {
+        if expire {
+            // The first app's last status may be left unread until its welcome is recorded. Read
+            // later, it would make the silent app live again.
+            shared_folder::written(&mut group);
+            group_tick(&mut group, &mut host, false).unwrap();
+        }
         mailbox.app(&[hello]);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut leave = expire;

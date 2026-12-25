@@ -44,8 +44,8 @@ pub(super) fn welcomed(epoch: &str) -> impl Fn(&Value) -> bool {
     move |m| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
 }
 
-/// Waits until no write is on its way, so that a folder can be removed.
-fn written(group: &mut DesktopGroup) {
+/// Waits until no write is on its way, so that a folder can be removed or a welcome is recorded.
+pub(super) fn written(group: &mut DesktopGroup) {
     for game in &mut group.games {
         game.writer
             .wait_delivered(Instant::now() + Duration::from_secs(5));
