@@ -1,10 +1,13 @@
 import io
 import json
+from hashlib import sha256
 from pathlib import Path
+import shutil
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import licenses
@@ -59,8 +62,36 @@ class LicensesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"not needed: \['one-1.0.0'\]"):
             self.collect([crate], OTHERS | {"one-1.0.0": {"missing": "why"}})
 
+    def test_the_crates_in_velopack_bring_their_texts(self):
+        sources = {}
+        lock = '[[package]]\nname = "velopack"\nversion = "0.0.0"\n'
+        for name, path in ("own", "LICENSE"), ("one", "LICENSE.MIT"), ("bare", "zstd/COPYING"), ("other", "LICENSE"):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz") as archive:
+                member = tarfile.TarInfo(f"{name}-1.0.0/{path}")
+                member.size = 1
+                archive.addfile(member, io.BytesIO(b"v"))
+            digest = sha256(data.getvalue()).hexdigest()
+            sources[f"https://static.crates.io/crates/{name}/{name}-1.0.0.crate"] = data.getvalue()
+            lock += f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nchecksum = "{digest}"\n'
+        sources["lock"] = lock.encode()
+        velopack = {"crates": {"lock": {"url": "lock", "sha256": sha256(lock.encode()).hexdigest()},
+                               "linked": ["own-1.0.0", "one-1.0.0", "bare-1.0.0"]}, "missing": "why"}
+        reviewed = OTHERS | {"Velopack": velopack}
+        own = self.crate("own", {"LICENSE": b"b"})
+        self.enterContext(patch.object(licenses.build_licenses, "download", sources.__getitem__))
+        with self.assertRaisesRegex(ValueError, r"not in licenses.json: \['bare-1.0.0'\]"):
+            self.collect([own], reviewed)
+        shutil.rmtree(self.root / "licenses")
+        output = self.collect([own], reviewed | {"bare-1.0.0": {"missing": "why"}})
+        self.assertEqual({path.relative_to(output).as_posix(): path.read_bytes()
+                          for path in output.glob("*-1.0.0/**/*") if path.is_file()},
+                         {"own-1.0.0/LICENSE": b"b", "one-1.0.0/LICENSE.MIT": b"v", "bare-1.0.0/zstd/COPYING": b"v"})
+        licenses.verify(output)
+
     def test_only_plain_texts_with_the_name_of_a_license_are_taken(self):
-        for name in ("LICENSE", "license-apache-2.0", "UNLICENSE", "COPYRIGHT-library.html", "LICENSE_MIT.txt"):
+        for name in ("LICENSE", "license-apache-2.0", "UNLICENSE", "COPYRIGHT-library.html", "LICENSE_MIT.txt", "LICENSE.MIT",
+                     "LICENSE.BSD-3-Clause", "LICENSE-Apache-2.0_WITH_LLVM-exception"):
             licenses.accept(f"one-1.0.0/{name}", b"a")
         for name in ("LICENSE.exe", "license-1.0.dll", "notice.ps1", "my-license", "Cargo.toml"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "name of a license"):
@@ -108,8 +139,9 @@ class LicensesTest(unittest.TestCase):
             licenses.verify(texts)
 
     def test_the_list_names_the_pinned_velopack(self):
-        text = json.loads(licenses.LIST.read_bytes())["Velopack"]["texts"]["LICENSE"]
-        self.assertIn(f"/{stage.TOOL_SOURCE}/", text["url"])
+        velopack = json.loads(licenses.LIST.read_bytes())["Velopack"]
+        for pin in velopack["texts"]["LICENSE"], velopack["crates"]["lock"]:
+            self.assertIn(f"/{stage.TOOL_SOURCE}/", pin["url"])
 
 
 if __name__ == "__main__":
