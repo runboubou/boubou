@@ -1,11 +1,12 @@
-//! Raw keyboard input for the desktop app's talk key (#181 §3.6). The key
-//! thread keeps a hidden message-only window that takes keyboard reports with
-//! `RIDEV_INPUTSINK` while the caller allows it, so Right Ctrl reaches BouBou
-//! while the game is in front. Keys are only read: nothing is suppressed or
+//! Raw keyboard and mouse input for the desktop app's talk key (#181 §3.6). The
+//! key thread keeps a hidden message-only window that takes reports with
+//! `RIDEV_INPUTSINK` while the caller allows it, so the talk key reaches BouBou
+//! while the game is in front. Input is only read: nothing is suppressed or
 //! injected.
 
 use super::super::{Link, watch};
-use super::{CONTROL, Keyboard, Message, Reader, Report, decode};
+use super::{EXTENDED, Keyboard, Message, Reader, Report, decode, decode_mouse};
+use crate::shared::link::app::Button;
 use std::cell::Cell;
 use std::io;
 use std::mem;
@@ -23,11 +24,13 @@ use windows_sys::Win32::System::Threading::{
     SetWaitableTimer, TIMER_MODIFY_STATE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_RCONTROL,
+    GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_LBUTTON,
+    VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
-    RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+    RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
@@ -37,25 +40,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS: &str = "BouBou.TalkKey";
-/// The generic desktop usage page, and its keyboard usage.
+/// The generic desktop usage page, and its mouse and keyboard usages.
 const GENERIC: u16 = 0x01;
+const MOUSE: u16 = 0x02;
 const KEYBOARD: u16 = 0x06;
 /// The longest wait in milliseconds, so a wait never becomes endless.
 const LONGEST: u32 = 1_000;
 
 thread_local! {
-    /// A keyboard came or went since this thread's window last looked.
+    /// A keyboard or mouse came or went since this thread's window last looked.
     static CHANGED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Starts the desktop app's key thread. It takes raw keyboard input only while
-/// `allowed`, which the caller makes true only while the linked game is in
-/// front and may take held speech, and ends once the console drops its `Keys` or
-/// Windows keeps refusing that input. A process has one raw keyboard target, so
-/// join the previous key thread before starting another.
+/// Starts the desktop app's key thread. It takes raw input only while `allowed`
+/// names a key, which the caller does only while the linked game is in front and
+/// may take held speech, and ends once the console drops its `Keys` or Windows
+/// keeps refusing that input. A process has one raw input target, so join the
+/// previous key thread before starting another.
 pub(in crate::windows) fn spawn(
     link: Link,
-    allowed: impl FnMut() -> bool + Send + 'static,
+    allowed: impl FnMut() -> Option<Button> + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     let (opened, open) = mpsc::sync_channel(1);
     let thread = thread::Builder::new()
@@ -152,7 +156,7 @@ impl Alarm {
     }
 }
 
-/// The window procedure. It records a keyboard change here because Windows may
+/// The window procedure. It records a device change here because Windows may
 /// send the message rather than post it, and a sent message never comes out of
 /// `PeekMessageW`.
 unsafe extern "system" fn procedure(
@@ -168,11 +172,12 @@ unsafe extern "system" fn procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// A hidden message-only window on the key thread that takes raw keyboard
-/// input.
+/// A hidden message-only window on the key thread that takes raw input.
 struct Window {
     handle: HWND,
-    /// Keyboard reports go to this window.
+    /// The key that the last start was for.
+    button: Option<Button>,
+    /// Reports go to this window.
     on: bool,
 }
 
@@ -215,22 +220,30 @@ impl Window {
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { handle, on: false })
+            Ok(Self {
+                handle,
+                button: None,
+                on: false,
+            })
         }
     }
 }
 
 impl Keyboard for Window {
-    fn start(&mut self) -> bool {
-        let started = device(RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.handle);
+    fn start(&mut self, button: Button) -> bool {
+        let started = device(button, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.handle);
         // A refusal leaves an earlier registration in place.
-        self.on |= started;
+        if started {
+            self.button = Some(button);
+            self.on = true;
+        }
         started
     }
 
     fn stop(&mut self) -> bool {
         // A removal names no window.
-        let stopped = device(RIDEV_REMOVE, ptr::null_mut());
+        let stopped =
+            (self.button).is_none_or(|button| device(button, RIDEV_REMOVE, ptr::null_mut()));
         self.on &= !stopped;
         stopped
     }
@@ -238,12 +251,12 @@ impl Keyboard for Window {
     fn held(&self) -> bool {
         // SAFETY: GetAsyncKeyState takes a virtual-key code and reads key
         // state. The most significant bit is set while the key is down.
-        unsafe { GetAsyncKeyState(i32::from(right_ctrl())) < 0 }
+        (self.button).is_some_and(|button| unsafe { GetAsyncKeyState(virtual_key(button)) < 0 })
     }
 
     fn take(&mut self) -> Option<Message> {
         // Looking for a message also runs the procedure for sent ones.
-        let next = message();
+        let next = message(self.button);
         let changed = CHANGED.replace(false);
         if !changed && next.is_none() {
             return None;
@@ -265,31 +278,37 @@ impl Drop for Window {
     }
 }
 
-/// The virtual key that Right Ctrl's scan code has in the layout of the app in
-/// front, which need not be `VK_RCONTROL`: Canadian Multilingual Standard
-/// makes it `VK_OEM_8`, and Korean 101 type A `VK_HANJA`.
-fn right_ctrl() -> u16 {
+/// The virtual key of a mouse button, or the one that a scan code has in the
+/// layout of the app in front. That of Right Ctrl need not be `VK_RCONTROL`:
+/// Canadian Multilingual Standard makes it `VK_OEM_8`, and Korean 101 type A
+/// `VK_HANJA`. It is 0, which is never down, if the layout has none.
+fn virtual_key(button: Button) -> i32 {
+    let key = match button {
+        Button::Mouse(number) => {
+            let keys = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+            return i32::from(keys[usize::from(number) - 1]);
+        }
+        Button::Key(key) => key,
+    };
+    let prefix = if key & EXTENDED == 0 { 0 } else { 0xE000 };
+    let scan = prefix | u32::from(key & !EXTENDED);
     // SAFETY: the calls only read window and keyboard layout state. A null
     // window or process pointer is allowed, and thread 0 is this thread.
-    let key = unsafe {
+    unsafe {
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut());
-        MapVirtualKeyExW(
-            0xE000 | u32::from(CONTROL),
-            MAPVK_VSC_TO_VK_EX,
-            GetKeyboardLayout(thread),
-        )
-    };
-    match u16::try_from(key) {
-        Ok(0) | Err(_) => VK_RCONTROL,
-        Ok(key) => key,
+        MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(thread)) as i32
     }
 }
 
-/// Points this process's keyboard reports at `target`, or removes them.
-fn device(flags: u32, target: HWND) -> bool {
+/// Points this process's reports from the keyboard or the mouse, whichever has
+/// `button`, at `target`, or removes them.
+fn device(button: Button, flags: u32, target: HWND) -> bool {
     let device = RAWINPUTDEVICE {
         usUsagePage: GENERIC,
-        usUsage: KEYBOARD,
+        usUsage: match button {
+            Button::Key(_) => KEYBOARD,
+            Button::Mouse(_) => MOUSE,
+        },
         dwFlags: flags,
         hwndTarget: target,
     };
@@ -298,8 +317,8 @@ fn device(flags: u32, target: HWND) -> bool {
 }
 
 /// The next message of this thread: `Some(None)` for one that says nothing
-/// about Right Ctrl.
-fn message() -> Option<Option<Report>> {
+/// about the talk key.
+fn message(button: Option<Button>) -> Option<Option<Report>> {
     let mut message = MSG::default();
     // SAFETY: PeekMessageW fills the MSG. The report is read before
     // DispatchMessageW, whose default procedure frees it.
@@ -308,7 +327,7 @@ fn message() -> Option<Option<Report>> {
             return None;
         }
         let report = match message.message {
-            WM_INPUT => keyboard(message.lParam as HRAWINPUT),
+            WM_INPUT => button.and_then(|button| report(button, message.lParam as HRAWINPUT)),
             _ => None,
         };
         DispatchMessageW(&message);
@@ -316,9 +335,9 @@ fn message() -> Option<Option<Report>> {
     }
 }
 
-/// Right Ctrl in one raw input report. A report that cannot be read may hide
+/// The talk key in one raw input report. A report that cannot be read may hide
 /// a keystroke.
-fn keyboard(input: HRAWINPUT) -> Option<Report> {
+fn report(button: Button, input: HRAWINPUT) -> Option<Report> {
     let mut data = RAWINPUT::default();
     let mut size = mem::size_of::<RAWINPUT>() as u32;
     let header = mem::size_of::<RAWINPUTHEADER>();
@@ -336,12 +355,19 @@ fn keyboard(input: HRAWINPUT) -> Option<Report> {
     if read == u32::MAX || (read as usize) < header + mem::size_of::<RAWKEYBOARD>() {
         return Some(Report::Unknown);
     }
-    if data.header.dwType != RIM_TYPEKEYBOARD {
-        return None;
+    // SAFETY: the header says which data the report holds.
+    unsafe {
+        match data.header.dwType {
+            RIM_TYPEKEYBOARD => {
+                let keyboard = data.data.keyboard;
+                decode(button, keyboard.MakeCode, keyboard.Flags)
+            }
+            RIM_TYPEMOUSE => {
+                decode_mouse(button, data.data.mouse.Anonymous.Anonymous.usButtonFlags)
+            }
+            _ => None,
+        }
     }
-    // SAFETY: the header says the report holds keyboard data.
-    let keyboard = unsafe { data.data.keyboard };
-    decode(keyboard.MakeCode, keyboard.Flags)
 }
 
 /// UTF-16 with the terminating NUL that Windows expects.
@@ -359,15 +385,19 @@ mod tests {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        KEYEVENTF_SCANCODE, SendInput,
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        SendInput, VK_LCONTROL, VK_RCONTROL, VK_V,
     };
     use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_NOLEGACY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         PostMessageW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1, SendMessageW,
     };
 
-    /// A process has one raw keyboard target, so tests that set it take turns.
+    const LEFT_CTRL: Button = Button::Key(0x1D);
+    const RIGHT_CTRL: Button = Button::Key(0x1D | EXTENDED);
+
+    /// A process has one raw input target, so tests that set it take turns.
     static RAW: Mutex<()> = Mutex::new(());
 
     fn raw() -> MutexGuard<'static, ()> {
@@ -376,6 +406,10 @@ mod tests {
 
     /// Where this process's keyboard reports go, with the flags asked for.
     fn registered() -> Option<(HWND, u32)> {
+        registered_for(KEYBOARD)
+    }
+
+    fn registered_for(usage: u16) -> Option<(HWND, u32)> {
         let mut devices = [RAWINPUTDEVICE::default(); 16];
         let mut count = devices.len() as u32;
         // SAFETY: the buffer holds `count` devices of the declared size.
@@ -389,7 +423,7 @@ mod tests {
         assert_ne!(found, u32::MAX, "{}", io::Error::last_os_error());
         devices[..found as usize]
             .iter()
-            .find(|device| device.usUsagePage == GENERIC && device.usUsage == KEYBOARD)
+            .find(|device| device.usUsagePage == GENERIC && device.usUsage == usage)
             .map(|device| (device.hwndTarget, device.dwFlags))
     }
 
@@ -405,51 +439,65 @@ mod tests {
         done()
     }
 
-    /// Ctrl held down by an injected scan code and released on drop, even when a
-    /// test fails. `right` adds the E0 prefix of Right Ctrl.
-    struct Pressed {
-        right: bool,
-    }
+    /// A key held down by its injected scan code, or a side button of the mouse, and
+    /// released on drop, even when a test fails.
+    struct Pressed(Button);
 
     impl Pressed {
-        fn new(right: bool) -> Self {
+        fn new(button: Button) -> Self {
             assert!(
-                inject(right, false),
+                inject(button, false),
                 "SendInput: {}",
                 io::Error::last_os_error()
             );
-            Self { right }
+            Self(button)
         }
     }
 
     impl Drop for Pressed {
         fn drop(&mut self) {
-            inject(self.right, true);
+            inject(self.0, true);
         }
     }
 
-    fn inject(right: bool, up: bool) -> bool {
-        let mut flags = KEYEVENTF_SCANCODE;
-        if right {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if up {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    // Ctrl's scan code.
-                    wScan: 0x1D,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
+    fn inject(button: Button, up: bool) -> bool {
+        let input = match button {
+            Button::Key(key) => {
+                let mut flags = KEYEVENTF_SCANCODE;
+                if key & EXTENDED != 0 {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                if up {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: u16::from(key & !EXTENDED),
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                }
+            }
+            Button::Mouse(number) => INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        // `XBUTTON1` or `XBUTTON2`.
+                        mouseData: u32::from(number) - 3,
+                        dwFlags: if up {
+                            MOUSEEVENTF_XUP
+                        } else {
+                            MOUSEEVENTF_XDOWN
+                        },
+                        ..Default::default()
+                    },
                 },
             },
         };
-        // SAFETY: one keyboard input of the declared size.
+        // SAFETY: one input of the declared size.
         unsafe { SendInput(1, &input, mem::size_of::<INPUT>() as i32) == 1 }
     }
 
@@ -501,27 +549,35 @@ mod tests {
 
     /// The test machine has a US layout.
     #[test]
-    fn right_ctrls_scan_code_maps_to_its_virtual_key() {
-        assert_eq!(right_ctrl(), VK_RCONTROL);
+    fn a_key_or_mouse_button_maps_to_its_virtual_key() {
+        for (button, key) in [
+            (RIGHT_CTRL, VK_RCONTROL),
+            (LEFT_CTRL, VK_LCONTROL),
+            (Button::Key(0x2F), VK_V),
+            (Button::Mouse(1), VK_LBUTTON),
+            (Button::Mouse(5), VK_XBUTTON2),
+        ] {
+            assert_eq!(virtual_key(button), i32::from(key), "{button:?}");
+        }
     }
 
     #[test]
     fn the_key_thread_opens_its_window_and_ends_once_the_console_lets_go() {
         let (link, keys) = link();
-        let thread = spawn(link, || false).unwrap();
+        let thread = spawn(link, || None).unwrap();
         assert_eq!(thread.thread().name(), Some("talk key"));
         drop(keys);
         thread.join().unwrap();
     }
 
     #[test]
-    fn raw_keyboard_input_is_on_only_between_start_and_stop() {
+    fn raw_input_is_on_only_between_start_and_stop() {
         let _raw = raw();
         let mut window = Window::open().unwrap();
         // The class is registered by now, which opening again accepts.
         drop(Window::open().unwrap());
         assert_eq!(registered(), None);
-        assert!(window.start());
+        assert!(window.start(RIGHT_CTRL));
         let (target, flags) = registered().unwrap();
         assert_eq!(target, window.handle);
         assert_ne!(flags & RIDEV_INPUTSINK, 0);
@@ -530,7 +586,14 @@ mod tests {
         assert_eq!(flags & RIDEV_NOLEGACY, 0);
         assert!(window.stop());
         assert_eq!(registered(), None);
-        assert!(window.start());
+        // The mouse, whose moves are many, only for one of its buttons.
+        assert_eq!(registered_for(MOUSE), None);
+        assert!(window.start(Button::Mouse(4)));
+        assert_eq!(registered_for(MOUSE).unwrap().0, window.handle);
+        assert_eq!(registered(), None);
+        assert!(window.stop());
+        assert_eq!(registered_for(MOUSE), None);
+        assert!(window.start(RIGHT_CTRL));
         drop(window);
         assert_eq!(registered(), None);
     }
@@ -541,7 +604,10 @@ mod tests {
         let allowed = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&allowed);
         let (link, keys) = link();
-        let thread = spawn(link, move || asked.load(Ordering::Relaxed)).unwrap();
+        let thread = spawn(link, move || {
+            asked.load(Ordering::Relaxed).then_some(RIGHT_CTRL)
+        })
+        .unwrap();
         thread::sleep(Duration::from_millis(200));
         assert_eq!(registered(), None);
         allowed.store(true, Ordering::Relaxed);
@@ -559,14 +625,14 @@ mod tests {
     fn a_keyboard_change_loses_the_hold_whether_sent_or_posted() {
         let _raw = raw();
         let (link, mut keys) = link();
-        let thread = spawn(link, || true).unwrap();
+        let thread = spawn(link, || Some(RIGHT_CTRL)).unwrap();
         assert!(until(|| registered().is_some()));
         let (window, _) = registered().unwrap();
 
         for posted in [false, true] {
             // Let the gate see the key up.
             thread::sleep(Duration::from_millis(200));
-            let right = Pressed::new(true);
+            let right = Pressed::new(RIGHT_CTRL);
             let mut seen = None;
             assert!(until(|| {
                 seen = keys.edge(Instant::now());
@@ -595,38 +661,42 @@ mod tests {
     }
 
     #[test]
-    fn an_injected_right_ctrl_reaches_the_console_and_left_ctrl_does_not() {
+    fn only_the_injected_key_that_was_named_reaches_the_console() {
         let _raw = raw();
-        let (link, mut keys) = link();
-        let thread = spawn(link, || true).unwrap();
-        assert!(until(|| registered().is_some()));
-        // Let the gate see the key up.
-        thread::sleep(Duration::from_millis(200));
+        for (named, other, usage) in [
+            (RIGHT_CTRL, LEFT_CTRL, KEYBOARD),
+            (Button::Mouse(4), Button::Mouse(5), MOUSE),
+        ] {
+            let (link, mut keys) = link();
+            let thread = spawn(link, move || Some(named)).unwrap();
+            assert!(until(|| registered_for(usage).is_some()));
+            // Let the gate see the key up.
+            thread::sleep(Duration::from_millis(200));
 
-        let left = Pressed::new(false);
-        thread::sleep(Duration::from_millis(50));
-        drop(left);
-        let seen = edges(&mut keys, Duration::from_millis(300));
-        assert!(seen.is_empty(), "{seen:?}");
+            let pressed = Pressed::new(other);
+            thread::sleep(Duration::from_millis(50));
+            drop(pressed);
+            let seen = edges(&mut keys, Duration::from_millis(300));
+            assert!(seen.is_empty(), "{seen:?}");
 
-        let right = Pressed::new(true);
-        let mut seen = None;
-        assert!(until(|| {
-            seen = keys.edge(Instant::now());
-            seen.is_some()
-        }));
-        assert!(matches!(seen, Some(Edge::Press(_))), "{seen:?}");
-        let Some(Edge::Press(press)) = seen else {
-            unreachable!()
-        };
-        drop(right);
-        let seen = edges(&mut keys, Duration::from_secs(2));
-        assert!(
-            matches!(seen[..], [Edge::Release(release)] if press <= release),
-            "{seen:?}"
-        );
+            let pressed = Pressed::new(named);
+            let mut seen = None;
+            assert!(until(|| {
+                seen = keys.edge(Instant::now());
+                seen.is_some()
+            }));
+            let Some(Edge::Press(press)) = seen else {
+                panic!("{named:?}: {seen:?}")
+            };
+            drop(pressed);
+            let seen = edges(&mut keys, Duration::from_secs(2));
+            assert!(
+                matches!(seen[..], [Edge::Release(release)] if press <= release),
+                "{named:?}: {seen:?}"
+            );
 
-        drop(keys);
-        thread.join().unwrap();
+            drop(keys);
+            thread.join().unwrap();
+        }
     }
 }

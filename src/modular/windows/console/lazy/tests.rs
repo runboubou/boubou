@@ -7,6 +7,7 @@ use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::super::packets::Capture;
 use super::*;
 use crate::gaps::Stats;
+use crate::shared::link::app::Button;
 use crate::trace::{self, Refusal};
 use cpal::{InputStreamTimestamp, StreamInstant};
 use serde_json::json;
@@ -722,7 +723,7 @@ fn primed(warm: bool) -> (Rig, Reports) {
 struct RawScript(Rc<RefCell<VecDeque<Report>>>, Rc<Cell<bool>>);
 
 impl Keyboard for RawScript {
-    fn start(&mut self) -> bool {
+    fn start(&mut self, _button: Button) -> bool {
         true
     }
     fn stop(&mut self) -> bool {
@@ -758,7 +759,7 @@ impl RawPath {
 
     fn read(&mut self, rig: &Rig, at: u64, reports: &[Report]) {
         self.queue.borrow_mut().extend(reports);
-        let sample = self.reader.read(&mut || true).unwrap();
+        let sample = self.reader.read(&mut || Some(Button::Key(157))).unwrap();
         let sample = Sample {
             before: rig.at(at),
             after: rig.at(at),
