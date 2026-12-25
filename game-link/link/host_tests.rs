@@ -279,6 +279,53 @@ fn until(
 }
 
 #[test]
+fn an_embedded_host_serves_only_its_requested_text_session() {
+    use crate::{GameLink, owner::MailboxWriter};
+
+    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
+    let claim = || MailboxWriter::claim_in(&data.0).unwrap();
+    let mut link = GameLink::with_owner(&mailbox.0, "example", claim().unwrap()).unwrap();
+    assert!(claim().is_none());
+    let mut host = Scripted::default();
+    let epoch = "k3h9x0qa";
+    let mut greeting = hello(epoch);
+    greeting["talk_key"] = json!(true);
+    greeting["profiles"] = json!([desktop::PROFILE]);
+    app(&mailbox, 2, [greeting]);
+    assert_eq!(link.poll(None).unwrap(), None);
+    app(&mailbox, 2, [status(epoch, 2, 0)]);
+    let profile = link.poll(None).unwrap().unwrap();
+    assert_eq!(profile, desktop::PROFILE);
+    assert_eq!(
+        link.poll(Some(("unrelated", &mut host))).unwrap(),
+        Some(profile)
+    );
+    assert!(host.sent.is_empty());
+
+    let mut wait = |wanted: fn(&Value) -> bool| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            link.poll(Some((profile, &mut host))).unwrap();
+            if let Some(m) = mailbox.host().into_iter().find(wanted) {
+                break m;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ready = wait(|m| m["t"] == "welcome" && m["text"] == true);
+    assert_eq!(ready["voice"], false);
+    let ack = ready["s"].as_u64().unwrap();
+    app(&mailbox, 2, [status(epoch, 3, ack), turn(4)]);
+    let say = wait(|m| m["t"] == "say" && m["final"] == true);
+    assert_eq!(say["text"], "Hello.");
+    assert_eq!(host.restarts, [true]);
+    assert!(host.sent.iter().all(|e| e.get("key").is_none()));
+    drop(link);
+    assert!(claim().is_some());
+}
+
+#[test]
 fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();

@@ -24,7 +24,7 @@ impl MailboxWriter {
         Self::claim_in(&folder)
     }
 
-    fn claim_in(folder: &Path) -> Result<Option<Self>> {
+    pub(crate) fn claim_in(folder: &Path) -> Result<Option<Self>> {
         fs::create_dir_all(folder)
             .with_context(|| format!("Cannot create {}", folder.display()))?;
         let lock = OpenOptions::new()

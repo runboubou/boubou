@@ -31,6 +31,71 @@ pub(super) mod key;
 #[cfg(any(windows, test))]
 pub(super) const KEPT: Duration = Duration::from_secs(120);
 
+/// One game mailbox with a caller-supplied Realtime host. Dropping the link
+/// finishes mailbox writes before releasing the same per-user lock as the desktop.
+/// The caller owns and closes the Realtime session.
+pub struct GameLink {
+    game: Game,
+    _owner: crate::owner::MailboxWriter,
+}
+
+impl GameLink {
+    /// Open an existing mailbox such as a Project Zomboid mod's storage folder.
+    /// Use the game's lowercase ID (for example, "projectzomboid") as sent in hello.
+    /// Embedding never offers held speech or requests access to the microphone.
+    pub fn open(folder: &Path, game: &str) -> Result<Self> {
+        let owner =
+            crate::owner::MailboxWriter::claim()?.context("Another BouBou is answering games.")?;
+        Self::with_owner(folder, game, owner)
+    }
+
+    pub(super) fn with_owner(
+        folder: &Path,
+        id: &str,
+        owner: crate::owner::MailboxWriter,
+    ) -> Result<Self> {
+        anyhow::ensure!(app::is_app_id(id), "Invalid game ID.");
+        anyhow::ensure!(
+            folder.symlink_metadata()?.is_dir(),
+            "Expected a game folder."
+        );
+        let mut game = Game::at(folder.canonicalize()?, MailboxKind::Mod(id.into()))?;
+        game.runner_key.clear();
+        Ok(Self {
+            game,
+            _owner: owner,
+        })
+    }
+
+    /// Poll regularly, initially with None. Load the returned profile, then keep
+    /// passing that profile and its host while the session is live. A new request
+    /// does not activate until the previous host has disconnected.
+    pub fn poll(&mut self, loaded: Option<(&str, &mut dyn Host)>) -> Result<Option<&'static str>> {
+        let game = &mut self.game;
+        if let Some((profile, host)) = loaded
+            && host.talking()
+            && profile == game.profile()
+        {
+            if !game.linked() && game.eligible() {
+                #[cfg(unix)]
+                game.activate_text();
+                #[cfg(windows)]
+                if let Some(epoch) = game.reserved().map(str::to_owned) {
+                    game.activate_desktop(&epoch, "", |_| false);
+                }
+            }
+            game.tick_with(host, false)?;
+        } else {
+            anyhow::ensure!(
+                !game.linked(),
+                "The active conversation still needs its host."
+            );
+            game.wait()?;
+        }
+        Ok((game.eligible() || game.linked()).then(|| game.profile()))
+    }
+}
+
 /// Reuse detached slots under pressure. The host pins the selected and retained indices so
 /// the runner cannot be passed to a different mod mid-session.
 ///
@@ -86,9 +151,7 @@ pub(crate) fn find_games(
             } else {
                 None
             };
-            let mailbox = Mailboxes::one(folder.into(), origin.clone());
-            if let Ok(mut game) = Game::new(mailbox, Ready::waiting()) {
-                game.link.choose = Some(choose);
+            if let Ok(game) = Game::at(folder.into(), origin.clone()) {
                 if let Some(index) = replace {
                     games[index] = game;
                     watching[index] = true;
@@ -305,6 +368,12 @@ impl DesktopGroup {
 }
 
 impl Game {
+    fn at(folder: PathBuf, origin: MailboxKind) -> Result<Self> {
+        let mut game = Self::new(Mailboxes::one(folder, origin), Ready::waiting())?;
+        game.link.choose = Some(choose);
+        Ok(game)
+    }
+
     /// Whether this game has its folder. Without it, it reads and writes nothing.
     fn watch(&mut self, watching: bool) {
         self.watching = watching;
@@ -409,7 +478,6 @@ impl Game {
     }
 
     /// The model set that the app here chose, or the default one.
-    #[cfg(any(target_os = "macos", all(test, not(windows))))]
     pub(crate) fn profile(&self) -> &'static str {
         let epoch = self.link.epoch.as_ref();
         epoch

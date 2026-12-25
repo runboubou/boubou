@@ -166,6 +166,24 @@ impl Mailboxes {
         self.watched.iter().map(|mailbox| mailbox.folder.as_path())
     }
 
+    /// A desktop discovery pass already chose this game and rechecks its location.
+    pub(super) fn bound(&self) -> bool {
+        self.roots.is_empty() && self.watched.len() == 1
+    }
+
+    pub(super) fn newest(&self) -> Option<PathBuf> {
+        self.folders()
+            .filter_map(|folder| {
+                let changed = fs::metadata(folder.join("to_boubou.txt"))
+                    .ok()?
+                    .modified()
+                    .ok()?;
+                Some((changed, folder))
+            })
+            .max()
+            .map(|(_, folder)| folder.to_owned())
+    }
+
     pub fn places(&self) -> Vec<String> {
         let roots = self.roots.iter().map(|r| {
             r.path.join(if r.game.is_some() {

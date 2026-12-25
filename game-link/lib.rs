@@ -24,6 +24,9 @@ use boubou_runtime::test_support;
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(test, unix)))]
 use boubou_runtime::{assets, check_cancel, models::install as modular, profiles};
 
+#[cfg(any(windows, test, all(target_os = "macos", target_arch = "aarch64")))]
+pub use link::{DeliveryStatus, Host, Shown, desktop::GameLink};
+
 pub const LOG_FILES: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
 #[cfg(windows)]
 pub use host::console as windows;

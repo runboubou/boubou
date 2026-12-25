@@ -29,7 +29,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use boubou_runtime::offered::{AppVoices, Conversation};
 use finder::MailboxKind;
 pub(crate) use finder::Mailboxes;
-pub(crate) use protocol::DeliveryStatus;
+pub use protocol::DeliveryStatus;
 use protocol::*;
 use serde_json::{Value, json};
 use std::{
@@ -145,9 +145,8 @@ struct Out {
     report: Option<Report>,
 }
 
-// Only the Mac app shows them.
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) enum Shown {
+/// A presentation event for a host that displays the conversation.
+pub enum Shown {
     Note(String),
     Input(String),
     Reply(String, String),
@@ -179,7 +178,6 @@ struct Epoch {
     e: String,
     version: u64,
     /// The model set that this host downloads for the app, if the app named any.
-    #[cfg_attr(windows, allow(dead_code))]
     profile: Option<&'static str>,
     hello: Hello,
     catalogue: HashMap<String, usize>,
@@ -1173,7 +1171,8 @@ impl Link {
 impl Out {
     fn send(&mut self, key: &str, mut send: impl FnMut(Value) -> Result<()>) -> Result<()> {
         for mut event in self.runner.drain(..) {
-            if matches!(event["type"].as_str(), Some(SPEAK | HOLD)) {
+            // An embedded host owns its connection and has no launcher credential.
+            if !key.is_empty() && matches!(event["type"].as_str(), Some(SPEAK | HOLD)) {
                 event["key"] = json!(key);
             }
             send(event)?;
@@ -3357,26 +3356,38 @@ fn token<const N: usize>() -> Result<String> {
 }
 
 /// What a linked game takes over: the runner's one conversation, its playback and the screen.
-pub(crate) trait Host {
+///
+/// Supply a private Realtime conversation. Its event methods must not block polling.
+/// Playback and display are optional. Their defaults serve text only.
+pub trait Host {
     /// Whether there is a conversation to hand over.
-    fn talking(&self) -> bool;
+    fn talking(&self) -> bool {
+        true
+    }
     /// Start a fresh conversation, for a game if `linked`, or back for the microphone.
     fn restart(&mut self, linked: bool) -> Result<()>;
+    /// Forward one Realtime event to the host's active session.
     fn send_event(&mut self, event: Value) -> Result<()>;
+    /// Return the next Realtime event or None if none is waiting.
     fn read(&mut self) -> Result<Option<Value>>;
-    fn playing(&self) -> bool;
+    fn playing(&self) -> bool {
+        false
+    }
     /// Called only once all submitted samples have left the host queue.
-    fn playback_outcome(&mut self) -> DeliveryStatus;
+    fn playback_outcome(&mut self) -> DeliveryStatus {
+        DeliveryStatus::TextOnly
+    }
     /// `item` is the conversation item that the speech belongs to.
-    fn play(&mut self, pcm: Vec<i16>, item: Option<&str>);
+    fn play(&mut self, _pcm: Vec<i16>, _item: Option<&str>) {}
     /// The runner ended a reply, however it ended. Nothing more of it plays.
-    fn finish(&mut self);
+    fn finish(&mut self) {}
     /// Drop the reply that is playing or waiting to play. Returns events that tell the runner how
     /// much of it was heard, if this host knows.
-    fn silence(&mut self) -> Result<Vec<Value>>;
+    fn silence(&mut self) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
     /// The next reply answers a turn or an event of the app, not held speech.
     fn asked(&mut self) {}
-    /// Only the Mac app shows anything.
     fn show(&mut self, _shown: Shown) {}
 }
 
@@ -3400,20 +3411,8 @@ impl Host for Loading {
         Ok(None)
     }
 
-    fn playing(&self) -> bool {
-        false
-    }
-
-    fn play(&mut self, _pcm: Vec<i16>, _item: Option<&str>) {}
-
-    fn finish(&mut self) {}
-
     fn playback_outcome(&mut self) -> DeliveryStatus {
         DeliveryStatus::Failed
-    }
-
-    fn silence(&mut self) -> Result<Vec<Value>> {
-        Ok(Vec::new())
     }
 }
 
@@ -3722,11 +3721,21 @@ impl Game {
 
     /// Reads and writes the mailbox, and hands the runner's conversation to the epoch that talks
     /// or back to the microphone. Returns whether it changed hands.
-    pub(crate) fn tick_with(&mut self, host: &mut impl Host, held: bool) -> Result<bool> {
+    pub(crate) fn tick_with(
+        &mut self,
+        host: &mut (impl Host + ?Sized),
+        held: bool,
+    ) -> Result<bool> {
         let now = Instant::now();
         let was_configuring = self.configuring();
-        let keeps = self.keeps_mailbox(now);
-        let mut notes = self.mailboxes.look(now);
+        let bound = self.mailboxes.bound();
+        let search =
+            self.watching && (self.mailbox.is_none() || !bound && !self.keeps_mailbox(now));
+        let mut notes = if bound {
+            Vec::new()
+        } else {
+            self.mailboxes.look(now)
+        };
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
         #[cfg(any(windows, test))]
@@ -3738,21 +3747,8 @@ impl Game {
         let mut changed = false;
         // The mailbox is the folder whose `to_boubou.txt` changed last. A live game keeps its own
         // until its epoch ends, even while its file is missing.
-        let newest = self
-            .mailboxes
-            .folders()
-            .filter(|_| self.watching)
-            .filter_map(|folder| {
-                let changed = fs::metadata(folder.join("to_boubou.txt"))
-                    .ok()?
-                    .modified()
-                    .ok()?;
-                Some((changed, folder))
-            })
-            .max()
-            .map(|(_, folder)| folder.to_owned());
-        if !keeps
-            && let Some(folder) = newest
+        if search
+            && let Some(folder) = self.mailboxes.newest()
             && mailbox
                 .as_ref()
                 .is_none_or(|(current, _)| *current != folder)
@@ -3927,7 +3923,7 @@ impl Drop for Game {
 
 /// Stops a reply that has ended early. Only a linked game's replies play; a refused one leaves
 /// the conversation alone.
-fn silence(link: &mut Link, linked: Option<&str>, host: &mut impl Host) -> Result<()> {
+fn silence(link: &mut Link, linked: Option<&str>, host: &mut (impl Host + ?Sized)) -> Result<()> {
     if std::mem::take(&mut link.out.silence) && linked.is_some() {
         let heard = host.silence()?;
         // The epoch may have closed since. The next session does not know these items.
