@@ -34,7 +34,12 @@
   },
   "Visual C++": {
     "sha256": "40d09d7e3ee369b84c7fb47cb76e773c54f2614e24d72fbcbf38a3821f67f86b",
-    "missing": "The VSIX and its manifest hold no license text. Microsoft publishes the terms of its redistributable files apart from this package, on pages without a fixed version. The private msvcp140 copies in the llvmlite, numpy, pandas and soxr wheels come without a text too."
+    "texts": {
+      "crtlicense.txt": {
+        "url": "https://raw.githubusercontent.com/python/cpython/26badd80b6dc7786cd8fb63c3608a31f04754219/PC/crtlicense.txt",
+        "sha256": "3c71b3ae243121f6f227374cd1ef7c59ed07b1969b330d0e947f91a3a1b3fd73"
+      }
+    }
   },
   "NLTK averaged_perceptron_tagger_eng": {
     "sha256": "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
@@ -542,7 +547,6 @@
         "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-level-zero.txt",
         "sha256": "cfe7d2ba4b4cd53271c7f91937e906256c0f14ea62ba33ffb556664b8d39aa59"
       }
-    },
-    "missing": "PyTorch links Intel's Math Kernel Library 2025.3, build 20251007, into this file. The distribution review has not confirmed that BouBou may ship it under these texts."
+    }
   }
 }

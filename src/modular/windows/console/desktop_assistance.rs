@@ -9,6 +9,8 @@ use crate::windows::log::{Event, note};
 #[cfg(windows)]
 use crate::windows::runner::{self, Owner};
 use crate::windows::verify::NoSpace;
+#[cfg(windows)]
+use crate::windows::verify::prepare;
 use anyhow::Result;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,12 +83,13 @@ pub(crate) enum Status {
 impl Status {
     /// The rows in the menu: what happens, or what is wrong and the one thing to do about it.
     pub(crate) fn lines(self) -> Vec<String> {
-        let megabytes = |bytes: u64| bytes / 1_000_000;
         let advice = match self {
             Self::Preparing => return vec!["Preparing actions".into()],
             Self::Downloading { done, total } => {
-                let (done, total) = (megabytes(done), megabytes(total));
-                return vec![format!("Downloading actions: {done} of {total} MB")];
+                return vec![format!(
+                    "Downloading actions: {}",
+                    super::desktop_setup::progress(done, total)
+                )];
             }
             Self::Failed(ActionsOff::NoSpace(space)) => {
                 return vec![
@@ -260,7 +263,7 @@ impl Actions {
 
     /// The owner of the next runner, which has to know the folder before it starts.
     pub(super) fn owner(&self) -> Owner {
-        Owner::with_decision_model(self.folder.join(runner::pinned().revision))
+        Owner::with_decision_model(prepare::folder(&self.folder, &runner::pinned().revision))
     }
 
     /// Runs after each pass of the game that has the runner.
@@ -348,7 +351,7 @@ mod tests {
                 Status::Failed(ActionsOff::NoSpace(NoSpace(1_000_001))),
                 vec![
                     "Chat only. The drive is too full.",
-                    "Free up 2 MB and try again.",
+                    "Free up 2 MB, then try again.",
                 ],
             ),
             (

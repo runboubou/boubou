@@ -26,6 +26,7 @@ use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
 #[cfg(any(windows, test))]
 use app::App;
+use app::Button;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use finder::Mailboxes;
 pub(crate) use protocol::DeliveryStatus;
@@ -79,9 +80,10 @@ const HOLD: &str = "boubou.link.hold";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
-    /// The modular runner talks: the language model's name, the tier, and the speech engine
-    /// whose voice the app may name.
+    /// The modular runner talks: the ID of the model set, the language model's name, the tier,
+    /// and the speech engine whose voice the app may name.
     Talk {
+        profile: String,
         model: String,
         tier: Tier,
         engine: String,
@@ -91,6 +93,9 @@ pub(crate) enum Ready {
     },
     Refuse(Refusal),
 }
+
+/// Picks a model set from those that an app names, or says why it cannot have any.
+type Choose = fn(&[String]) -> Result<&'static str, Refusal>;
 
 /// The voices an app can get in this run. Its own words never go further than `choose`.
 pub(crate) struct AppVoices {
@@ -135,9 +140,9 @@ impl AppVoices {
 
 impl Ready {
     /// A modular model: its language model, a tier by that model's size, its speech engine and
-    /// the voices that an app can get.
+    /// the voices that an app can get. `profile` is the ID that apps see.
     #[cfg(unix)]
-    pub fn modular(id: &str, voices: AppVoices) -> Self {
+    pub fn modular(id: &str, profile: &str, voices: AppVoices) -> Self {
         let model = crate::profiles::presets()
             .iter()
             .find(|preset| preset.id == id)
@@ -152,6 +157,7 @@ impl Ready {
         let engine = id.split(':').next().unwrap_or(id).into();
         let model = model.into();
         Self::Talk {
+            profile: profile.into(),
             model,
             tier,
             engine,
@@ -164,6 +170,7 @@ impl Ready {
     #[cfg(any(windows, test))]
     pub fn t1(voice: bool) -> Self {
         Self::Talk {
+            profile: desktop::PROFILE.into(),
             model: "Qwen3.5-4B".into(),
             tier: Tier::T1,
             engine: "pocket-tts".into(),
@@ -192,6 +199,9 @@ pub(crate) struct Link {
     ready: Ready,
     /// The only `game` that may link from this mailbox. Without one, any may.
     app_id: Option<String>,
+    /// How this host chooses what to download for an app. `boubou run` has the models that its
+    /// person named, whatever an app wants.
+    choose: Option<Choose>,
     /// The first read of a mailbox applies the start rule.
     started: bool,
     /// The startup epoch whose app messages belong to the previous boot.
@@ -255,6 +265,8 @@ enum DecisionGate {
 struct Epoch {
     e: String,
     version: u64,
+    /// The model set that this host downloads for the app, if the app named any.
+    profile: Option<&'static str>,
     hello: Hello,
     catalogue: HashMap<String, usize>,
     welcome: Welcome,
@@ -352,6 +364,8 @@ struct GameStatus {
     paused: bool,
     state: Flat,
     offered: Vec<Offer>,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    talk_key: Option<Button>,
 }
 
 /// Items echo their ID. Session updates are acknowledged in order without a client ID.
@@ -508,6 +522,7 @@ impl Link {
             b,
             ready,
             app_id: None,
+            choose: None,
             started: false,
             inherited: None,
             opened: String::new(),
@@ -654,6 +669,10 @@ impl Link {
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
         };
+        let chosen = self
+            .choose
+            .zip(hello.profiles.as_deref())
+            .map(|(choose, ids)| choose(ids));
         // This side reads its version and the one before; the game reads its own and the one before.
         let refusal = if message.v > VERSION + 1 {
             Some(Refusal::new(
@@ -665,6 +684,8 @@ impl Link {
                 Code::UpdateMod,
                 format!("Set game to {id}, the name of this app's mailbox folder."),
             ))
+        } else if let Some(Err(refusal)) = &chosen {
+            Some(refusal.clone())
         } else {
             match &self.ready {
                 Ready::Refuse(refusal) => Some(refusal.clone()),
@@ -687,6 +708,7 @@ impl Link {
             event_reply: None,
             talk_key: None,
             mic_state: None,
+            named_key: None,
             tool_choice: None,
             turn_tool_choice: None,
             context_budget: None,
@@ -697,9 +719,11 @@ impl Link {
             long_reply: None,
             rejections: None,
             voice_id: None,
+            profile: None,
         };
         let session = if let (
             Ready::Talk {
+                profile,
                 model,
                 tier,
                 engine,
@@ -712,6 +736,7 @@ impl Link {
             (welcome.voice, welcome.text) = (Some(*voice), Some(true));
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
             welcome.voice_id = (hello.voice_id).map(|_| voices.speaking(hello.voices.get(engine)));
+            welcome.profile = (hello.profiles.as_ref()).map(|_| profile.clone());
             (!inherited).then(|| session_settings(&hello, engine, voices, &mut self.out))
         } else {
             None
@@ -745,6 +770,7 @@ impl Link {
         let mut epoch = Epoch {
             e: message.e,
             version,
+            profile: chosen.and_then(Result::ok),
             talking: session.is_some(),
             promoting: false,
             guarded_promotion: false,
@@ -810,6 +836,7 @@ impl Link {
             first.model = None;
             first.tier = None;
             first.voice_id = None;
+            first.profile = None;
             first.error = Some(Refusal::new(
                 Code::NotReady,
                 if inherited {
@@ -872,6 +899,12 @@ impl Link {
                     0
                 };
                 let paused = status.paused == Some(true);
+                let talk_key = if epoch.welcome.named_key == Some(true) {
+                    status.talk_key
+                } else {
+                    // Released apps that cannot name a key expect Right Ctrl.
+                    Some(Button::Key(157))
+                };
                 #[cfg(any(windows, test))]
                 if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
                     if let Some(sample) = desktop::key::Sample::now()
@@ -883,7 +916,11 @@ impl Link {
                     }
                 }
                 #[cfg(any(windows, test))]
-                if epoch.guarded_promotion && (paused || epoch.key_welcome.is_some_and(|s| ack < s))
+                if epoch.guarded_promotion
+                    && (paused
+                        || epoch.key_welcome.is_some_and(|s| ack < s)
+                        // A press of one key never counts for another.
+                        || (epoch.game.as_ref()).is_some_and(|g| g.talk_key != talk_key))
                 {
                     epoch.reset_key();
                 }
@@ -905,6 +942,7 @@ impl Link {
                     paused,
                     state: status.state.unwrap_or_default(),
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
+                    talk_key,
                 };
                 if let Some(review) = status.review
                     && !game.paused
@@ -1032,6 +1070,7 @@ impl Link {
             state: None,
             offered: None,
             review: None,
+            talk_key: None,
         }));
     }
 
@@ -1303,6 +1342,7 @@ impl Epoch {
     /// follows once the runner confirms the session and the app is neither paused nor silent.
     fn promote(&mut self, ready: &Ready, out: &mut Out, now: Instant) {
         let Ready::Talk {
+            profile,
             model,
             tier,
             engine,
@@ -1321,6 +1361,7 @@ impl Epoch {
         (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
         let asked = self.hello.voices.get(engine);
         welcome.voice_id = self.hello.voice_id.map(|_| voices.speaking(asked));
+        welcome.profile = (self.hello.profiles.as_ref()).map(|_| profile.clone());
         self.write(Write::Session, session, out, now);
     }
 
@@ -1403,6 +1444,7 @@ impl Epoch {
     fn confirm_talk_key(&mut self, voice: bool) {
         self.welcome.talk_key = voice.then_some(true);
         self.welcome.mic_state = self.hello.mic_state.filter(|_| voice);
+        self.welcome.named_key = self.hello.named_key.filter(|_| voice);
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {
@@ -1967,7 +2009,10 @@ impl Epoch {
                 .any(|body| matches!(body, Body::Welcome(_)))
             && self.key_welcome.is_some_and(|s| {
                 self.game.as_ref().is_some_and(|game| {
-                    !game.paused && game.ack >= s && now.saturating_duration_since(game.at) <= STALE
+                    !game.paused
+                        && game.talk_key.is_some()
+                        && game.ack >= s
+                        && now.saturating_duration_since(game.at) <= STALE
                 })
             })
     }

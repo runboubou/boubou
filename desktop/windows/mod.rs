@@ -19,6 +19,7 @@ mod window;
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
     log,
+    uninstall::DECISION,
     verify::install::{RUNNER, Release},
 };
 use clap::Parser;
@@ -37,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The runner that this build downloads, if all four are set. No workflow sets them yet.
+/// The runner that this build downloads, if all four are set.
 const RELEASE: Option<Release<'static>> = match Release::read(
     option_env!("BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL"),
     option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_URL"),
@@ -144,7 +145,7 @@ pub fn main() -> ExitCode {
     }
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
-        folder.join("decision"),
+        folder.join(DECISION),
         &tray::ASSISTANCE,
         &tray::RETRY_ACTIONS,
         &tray::ACTIONS,

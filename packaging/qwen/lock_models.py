@@ -277,7 +277,7 @@ def with_whisper_profiles(files):
             file = {key: value for key, value in file.items() if key != "profile"}
             file["profiles"] = [profile, WHISPER_PROFILES[profile]]
         elif file["path"].startswith("hub/models--mlx-community--parakeet-tdt-0.6b-v3/"):
-            file = {**file, "profiles": english}
+            file = {**file, "profiles": english, "components": ["stt"]}
         result.append(file)
     for repo, revision, only in [
         ("mlx-community/whisper-large-v3-turbo", "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
@@ -303,7 +303,7 @@ def with_runtime_profiles(files):
     names = {"README.md", "added_tokens.json", "config.json", "generation_config.json",
              "merges.txt", "model.safetensors", "normalizer.json", "preprocessor_config.json",
              "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"}
-    files = [*files, *({**file, "profiles": tiny_profiles} for file in snapshot(
+    files = [*files, *({**file, "profiles": tiny_profiles, "components": ["stt"]} for file in snapshot(
         repo, revision, f"hub/models--openai--whisper-tiny/snapshots/{revision}", None, names))]
     result = []
     for file in files:

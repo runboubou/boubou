@@ -467,8 +467,7 @@ impl Backend {
 
     fn diagnostic(&self) -> String {
         format!(
-            "Check cached assets with `{} doctor {}`. Raw engine output is not saved.",
-            crate::update::program(),
+            "Check cached assets with `boubou doctor {}`. Raw engine output is not saved.",
             self.profile.id
         )
     }
@@ -515,9 +514,8 @@ impl Backend {
 
 pub fn context_error(profile: &Profile) -> anyhow::Error {
     anyhow!(
-        "This conversation reached Liquid's context capacity ({} tokens). Start a new conversation with `{} run {} --offline`.",
+        "This conversation reached Liquid's context capacity ({} tokens). Start a new conversation with `boubou run {} --offline`.",
         profile.context_tokens,
-        crate::update::program(),
         profile.id
     )
 }

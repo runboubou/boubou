@@ -1,6 +1,7 @@
 //! Prepares the runner that the desktop app downloads: checks the PC, gets the missing files and
 //! tries one silent reply. The person can pause it, and a game that waits hears why.
 
+use super::desktop_state::State;
 use super::desktop_trouble::{ATTENTION, Trouble};
 use crate::gaps::Stats;
 use crate::windows::log::{Event, note};
@@ -24,6 +25,8 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) enum Setup {
     /// Checks the PC.
     Checking,
+    /// BouBou can run here, but no app has asked for it yet, so it has downloaded nothing.
+    Standby,
     CheckingFiles,
     Downloading {
         done: u64,
@@ -41,6 +44,7 @@ impl Setup {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Checking | Self::CheckingFiles => "Checking",
+            Self::Standby => "Standby",
             Self::Downloading { .. } => "Preparing",
             Self::Testing => "Testing",
             Self::Paused => "Paused",
@@ -52,9 +56,7 @@ impl Setup {
     pub(crate) fn line(self) -> Option<String> {
         match self {
             Self::Downloading { done, total } => {
-                // Rounded up, so that a small repair is not "0 of 0 MB".
-                let (done, total) = (done / 1_000_000, total.div_ceil(1_000_000));
-                Some(format!("Downloading: {done} of {total} MB"))
+                Some(format!("Downloading: {}", progress(done, total)))
             }
             Self::Paused => Some("Your progress is saved.".into()),
             _ => None,
@@ -65,7 +67,7 @@ impl Setup {
     pub(crate) fn action(self) -> Option<(Action, &'static str)> {
         match self {
             Self::Paused => Some((Action::Resume, "Resume")),
-            Self::Ready => None,
+            Self::Standby | Self::Ready => None,
             _ => Some((Action::Pause, "Pause")),
         }
     }
@@ -73,6 +75,7 @@ impl Setup {
     fn heading(self) -> &'static str {
         match self {
             Self::Checking => "Checking your computer",
+            Self::Standby => "BouBou is installed.",
             Self::CheckingFiles => "Checking files",
             Self::Downloading { .. } => "Getting ready",
             Self::Testing => "Trying a local reply",
@@ -80,6 +83,15 @@ impl Setup {
             Self::Ready => "BouBou is ready.",
         }
     }
+}
+
+/// How far a download is, in the unit of its total.
+pub(super) fn progress(done: u64, total: u64) -> String {
+    let megabytes = total.div_ceil(1_000_000);
+    if megabytes < 1000 {
+        return format!("{} of {megabytes} MB", done / 1_000_000);
+    }
+    format!("{:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +106,7 @@ impl Action {
     /// Whether this choice leaves the setup paused, also if it is already. One that ended before
     /// the choice must not start paused the next time.
     pub(crate) fn pauses(self, setup: Option<Setup>) -> bool {
-        self == Self::Pause && setup.is_some_and(|setup| setup != Setup::Ready)
+        self == Self::Pause && setup.is_some_and(|setup| setup.action().is_some())
     }
 }
 
@@ -107,56 +119,86 @@ pub(crate) enum Bar {
     Percent(u8),
 }
 
-/// What the setup window shows.
+/// What the window shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Page {
+    /// The graphics card, once it is known.
+    pub(crate) card: String,
     pub(crate) heading: &'static str,
     pub(crate) detail: String,
     pub(crate) bar: Bar,
     pub(crate) amount: String,
+    /// Whether it offers Start with Windows.
+    pub(crate) startup: bool,
     pub(crate) action: Option<(Action, &'static str)>,
-    /// The window soon closes by itself.
-    pub(crate) closes: bool,
+    /// Nothing is left to prepare. A window that showed how far that was soon closes by itself.
+    pub(crate) done: bool,
 }
 
 #[allow(dead_code)] // Called only by the desktop app.
 impl Page {
-    /// As in the menu, a trouble hides how far the setup is.
-    pub(crate) fn new(trouble: Option<Trouble>, setup: Setup) -> Self {
-        if let Some(trouble) = trouble {
-            return Self {
-                heading: ATTENTION,
-                detail: format!("{}\n{}", trouble.cause(), trouble.advice()),
-                action: trouble.retry().map(|retry| (Action::TryAgain, retry)),
-                ..Self::default()
-            };
-        }
+    /// As in the menu, a trouble hides everything else, and a connected app comes after the setup.
+    pub(crate) fn new(
+        trouble: Option<Trouble>,
+        setup: Option<Setup>,
+        state: Option<&State>,
+        card: Option<String>,
+    ) -> Self {
         let mut page = Self {
-            heading: setup.heading(),
-            detail: "You can keep using your computer.".into(),
-            bar: Bar::Busy,
-            action: setup.action(),
+            card: card.unwrap_or_default(),
             ..Self::default()
         };
-        match setup {
-            Setup::Checking | Setup::CheckingFiles | Setup::Testing => {}
-            Setup::Downloading { done, total } => {
-                let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
-                page.bar = Bar::Percent(percent);
-                let line = setup.line().unwrap_or_default();
-                page.amount = format!("{line} ({percent}%)");
-            }
-            Setup::Paused => {
-                page.bar = Bar::Hidden;
-                page.detail = setup.line().unwrap_or_default();
-            }
-            Setup::Ready => {
-                page.bar = Bar::Hidden;
-                page.detail =
-                    "You can reopen BouBou from the notification area or the Start menu.".into();
-                page.closes = true;
-            }
+        if let Some(trouble) = trouble {
+            page.heading = ATTENTION;
+            page.detail = format!("{}\n{}", trouble.cause(), trouble.advice());
+            page.action = trouble.retry().map(|retry| (Action::TryAgain, retry));
+            return page;
         }
+        let unfinished = setup.filter(|&setup| setup != Setup::Ready);
+        if let (None, Some(setup)) = (state, unfinished) {
+            page.heading = setup.heading();
+            page.detail = "You can keep using your computer.".into();
+            page.bar = Bar::Busy;
+            page.startup = setup != Setup::Testing;
+            page.action = setup.action();
+            match setup {
+                Setup::Downloading { done, total } => {
+                    let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
+                    page.bar = Bar::Percent(percent);
+                    page.amount = progress(done, total);
+                }
+                Setup::Standby => {
+                    page.bar = Bar::Hidden;
+                    page.detail = "Open an app that uses BouBou. The download starts then.".into();
+                }
+                Setup::Testing => page.detail = "Sound and microphone are off.".into(),
+                Setup::Paused => {
+                    page.bar = Bar::Hidden;
+                    page.detail = setup.line().unwrap_or_default();
+                }
+                _ => {}
+            }
+            return page;
+        }
+        page.done = true;
+        let (heading, detail) = match (state, setup) {
+            (Some(State::Connected(app, ..)), _) => (
+                "Connected",
+                app.as_deref().unwrap_or("An app is using BouBou."),
+            ),
+            (Some(State::Preparing), _) => ("Preparing", "BouBou is loading for your app."),
+            (None, Some(setup)) => (
+                setup.heading(),
+                "Go back to your app. You can reopen BouBou from the Start menu.",
+            ),
+            // This launch had nothing to prepare.
+            (None, None) => (
+                "BouBou is running.",
+                "You can reopen it from the Start menu.",
+            ),
+        };
+        page.heading = heading;
+        page.detail = detail.into();
         page
     }
 }
@@ -171,6 +213,9 @@ pub(crate) struct Controls {
     pub(crate) complete: &'static AtomicBool,
     /// Why the setup failed. Clearing it tries again.
     pub(crate) trouble: &'static Mutex<Option<Trouble>>,
+    /// The graphics card that the setup found, also one that it refuses.
+    #[allow(dead_code)] // Read only on Windows.
+    pub(crate) card: &'static Mutex<Option<String>>,
 }
 
 #[allow(dead_code)] // Called only by the desktop app.
@@ -220,6 +265,8 @@ impl std::fmt::Display for Failed {
 /// One try, as its thread sees it.
 pub(super) struct Work {
     pub(super) cancelled: Arc<AtomicBool>,
+    /// Whether an app has asked for BouBou since this launch.
+    asked: Arc<AtomicBool>,
     step: Mutex<Setup>,
 }
 
@@ -234,8 +281,9 @@ impl Work {
     }
 
     /// Prepares the runner in `home`, and returns its folder. `select` refuses a PC that cannot
-    /// run it, before `download` asks for anything. `reply` tries a runner once, not at every
-    /// launch, because that loads its models.
+    /// run it, before `download` asks for anything. The first download waits until an app asks for
+    /// BouBou. From then on `home` exists, and each launch completes or updates what is there.
+    /// `reply` tries a runner once, not at every launch, because that loads its models.
     pub(super) fn prepare(
         &self,
         home: &Path,
@@ -246,6 +294,13 @@ impl Work {
     ) -> Result<PathBuf> {
         let check = || self.check();
         select(&check)?;
+        if !home.exists() {
+            while !self.asked.load(Ordering::Acquire) {
+                self.show(Setup::Standby);
+                check()?;
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
         self.show(Setup::CheckingFiles);
         // Holds the index digest of the runner that has replied.
         let proof = home.join("tested");
@@ -287,14 +342,15 @@ impl Drop for Cancel {
 /// Runs `work` on another thread until one try succeeds, and returns its result. `None` once `stop`
 /// is set. A pause cancels the try, and the next one waits until its thread has ended. Calls
 /// `answer` ten times a second to answer the games, with what they need to know unless they only
-/// have to wait.
+/// have to wait. It returns whether one of them waits for BouBou.
 pub(super) fn run<T: Send + 'static>(
     controls: &Controls,
     stop: &AtomicBool,
     work: impl Fn(&Work) -> Result<T> + Send + Sync + 'static,
-    mut answer: impl FnMut(Option<&'static str>) -> Result<()>,
+    mut answer: impl FnMut(Option<&'static str>) -> Result<bool>,
 ) -> Result<Option<T>> {
     let attempt = Arc::new(work);
+    let asked = Arc::new(AtomicBool::new(false));
     let mut job: Option<Job<T>> = None;
     // The last step in the log.
     let mut noted = None;
@@ -336,6 +392,7 @@ pub(super) fn run<T: Send + 'static>(
         if job.is_none() && !paused && !failed {
             let work = Arc::new(Work {
                 cancelled: Arc::default(),
+                asked: asked.clone(),
                 step: Mutex::new(Setup::Checking),
             });
             let (attempt, own) = (attempt.clone(), work.clone());
@@ -361,13 +418,14 @@ pub(super) fn run<T: Send + 'static>(
             note(Event::Setup(step));
         }
         noted = kind;
-        answer(if failed {
+        let waits = answer(if failed {
             Some("Open BouBou to see why it could not get ready.")
         } else if paused {
             Some("Open BouBou to go on with its setup, which is paused.")
         } else {
             None
         })?;
+        asked.fetch_or(waits, Ordering::AcqRel);
         thread::sleep(Duration::from_millis(100));
     }
 }

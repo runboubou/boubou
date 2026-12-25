@@ -59,9 +59,18 @@ pub(crate) struct NoSpace(pub(super) u64);
 
 impl std::fmt::Display for NoSpace {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let megabytes = self.0.div_ceil(1_000_000);
-        write!(formatter, "Free up {megabytes} MB and try again.")
+        write!(formatter, "Free up {}, then try again.", size(self.0))
     }
+}
+
+/// Rounded up, so that a small file is not "0 MB" and enough space is freed.
+pub(crate) fn size(bytes: u64) -> String {
+    let megabytes = bytes.div_ceil(1_000_000);
+    if megabytes < 1000 {
+        return format!("{megabytes} MB");
+    }
+    let tenths = megabytes.div_ceil(100);
+    format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -106,6 +115,14 @@ type Tree<'a> = HashMap<&'a str, Option<(u64, &'a str)>>;
 
 fn expected(index: &Index) -> Result<Tree<'_>> {
     expected_for(index, "T1", &["py", "llm", "model", "stt", "tts", "vad"])
+}
+
+/// The folder of the files that recognize speech.
+const SPEECH: &str = "stt";
+
+/// Forgets the files that recognize speech, for a host whose apps only send typed turns.
+fn leave_out_speech(tree: &mut Tree) {
+    tree.retain(|path, _| path.split('/').next() != Some(SPEECH));
 }
 
 // Check aliases at every level, including parents
@@ -443,7 +460,7 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
 pub(super) mod download;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod install;
-mod prepare;
+pub(super) mod prepare;
 
 /// A Link launch may name its own empty local folder before the download.
 /// Only a completed check of that folder permits one enable on this launch.
@@ -605,7 +622,10 @@ fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
 
 #[derive(Clone, Copy)]
 enum IndexProfile {
-    T1,
+    T1 {
+        /// Whether the files that recognize speech have to be there. Without that, they may be.
+        speech: bool,
+    },
     Speech,
     Transcription,
     SpeechTranscription,
@@ -613,7 +633,8 @@ enum IndexProfile {
 
 /// Hashes every file. If one does not match, the next launch hashes them all too.
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
-    verify_until(root, index, pin, || Ok(()), IndexProfile::T1, false)
+    let profile = IndexProfile::T1 { speech: true };
+    verify_until(root, index, pin, || Ok(()), profile, false)
 }
 
 /// A launch leaves this in the runner after it hashed every file. It holds a digest of the index
@@ -631,9 +652,10 @@ pub(super) fn runner_until(
     root: &Path,
     index: &Path,
     pin: &str,
+    speech: bool,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::T1, true)
+    verify_until(root, index, pin, check, IndexProfile::T1 { speech }, true)
 }
 
 pub(super) fn speech_until(
@@ -708,8 +730,8 @@ fn verify_until(
     );
     let index = read_index(index, pin)?;
     check()?;
-    let tree = match profile {
-        IndexProfile::T1 => expected(&index).context(Unverified("Invalid T1 index."))?,
+    let mut tree = match profile {
+        IndexProfile::T1 { .. } => expected(&index).context(Unverified("Invalid T1 index."))?,
         IndexProfile::Speech => {
             speech_expected(&index).context(Unverified("Invalid speech index."))?
         }
@@ -721,6 +743,9 @@ fn verify_until(
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
+    if matches!(profile, IndexProfile::T1 { speech: false }) && !root.join(SPEECH).exists() {
+        leave_out_speech(&mut tree);
+    }
     let result = list(root, tree, &[CHECKED], &check).and_then(|files| {
         let mut listing = Sha256::new_with_prefix(pin);
         for file in &files {
@@ -744,7 +769,7 @@ fn verify_until(
         recheck(root);
     }
     result.context(Unverified(match profile {
-        IndexProfile::T1 => "The installed T1 runner does not match the index.",
+        IndexProfile::T1 { .. } => "The installed T1 runner does not match the index.",
         IndexProfile::Speech => "The installed speech runner does not match the index.",
         IndexProfile::Transcription => {
             "The installed transcription runner does not match the index."

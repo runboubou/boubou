@@ -248,6 +248,24 @@
       ]
     },
     {
+      "name": "reply language",
+      "about": "The app wants every reply in one language. The voice here speaks only English, so it refuses Spanish and names the languages that work in `message`. The instructions sent with Spanish never apply.",
+      "steps": [
+        {"client": [
+          {"type": "session.update", "event_id": "spanish", "session": {"type": "realtime", "reply_language": "es", "instructions": "You are a museum guide."}},
+          {"type": "session.update", "session": {"type": "realtime", "reply_language": "en"}},
+          {"type": "session.update", "session": {"type": "realtime", "instructions": "You are a tour guide."}},
+          {"type": "session.update", "session": {"type": "realtime", "reply_language": null}}
+        ]},
+        {"server": [
+          {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value", "param": "session.reply_language", "event_id": "spanish", "message": "Choose null or a language that the running voice speaks: en."}},
+          {"type": "session.updated", "reply_language_confirmed": true, "session": {"reply_language": "en"}},
+          {"type": "session.updated", "session": {"reply_language": "en", "instructions": "You are a tour guide."}},
+          {"type": "session.updated", "reply_language_confirmed": true, "session": {"reply_language": null}}
+        ]}
+      ]
+    },
+    {
       "name": "refusals",
       "about": "An error has your event_id and names the wrong field in `param`. For the truncate without a position, `code` and `param` are null, so go by `type`. The whole event is refused: no setting changes, no reply starts and the connection stays open. The instructions sent with a wrong temperature never apply.",
       "steps": [

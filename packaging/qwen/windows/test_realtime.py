@@ -106,6 +106,9 @@ class RealtimeTest(unittest.TestCase):
             self.assertEqual(user["content"][0]["text"], "private-fixture")
         self.assertIn("Call a tool only when the user asks you", str(spoken["input"]))
         self.assertIn("Keep replies brief by default", str(spoken["input"]))
+        # Only the spoken prompt says what the context marks mean.
+        for body, count in ((spoken, 1), (text, 0)):
+            self.assertEqual(body["input"][0]["content"][0]["text"].count("never read them out"), count)
 
     def test_link_speech_skips_the_model(self):
         warmup, = self.run_case("linked")
@@ -126,6 +129,7 @@ class RealtimeTest(unittest.TestCase):
         self.assertTrue(turn["stream"])
         self.assertEqual(turn["input"][-1]["content"][0]["text"], "private-fixture")
         self.assertEqual([item["role"] for item in spoken["input"]], ["system", "user"])
+        self.assertEqual(spoken["input"][1]["content"][0]["text"], "private-fixture\n\nReply in English.")
         # A blank message follows the last reply. Without it, the model server would continue that reply.
         # For the second one, the host said that playback stopped after the first of two sentences.
         for body, reply in ((followup, SPOKEN_REPLY), (heard, f"Look up. {LITERAL_READING}")):
@@ -234,9 +238,14 @@ def check_channel(address, key, link):
         }}
         assert "".join(answer(ask, "response.output_text.delta")) == RAW_REPLY
         audio = {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}
-        ws.send(json.dumps({"type": "session.update", "session": {
-            "type": "realtime", "audio": audio, "exact_instructions": True, "app_reply_length": True}}))
+        settings = {"type": "realtime", "audio": audio, "exact_instructions": True, "app_reply_length": True}
+        # Pocket speaks only English here.
+        ws.send(json.dumps({"type": "session.update", "session": {**settings, "reply_language": "fr"}}))
+        error = json.loads(ws.recv(5))["error"]
+        assert (error["code"], error["param"]) == ("invalid_value", "session.reply_language"), error
+        ws.send(json.dumps({"type": "session.update", "session": {**settings, "reply_language": "en"}}))
         receipt = json.loads(ws.recv(5))
+        assert receipt["reply_language_confirmed"] is True and receipt["session"]["reply_language"] == "en"
         assert receipt["type"] == "session.updated" and receipt["exact_instructions_confirmed"] is True
         # The spoken reply below has three sentences. A runner that cuts them must not confirm this.
         assert receipt["app_reply_length_confirmed"] is True
@@ -434,9 +443,13 @@ def check_application(runner, key, link):
     assert torch.get_num_threads() == 1
     assert vad.vad == "silero" and vad.iterator.min_silence_samples == 30 * 16000
     assert vad.smart_turn_analyzer is not None
-    assert stt.backend == "nano_parakeet" and stt.device == tts.device == "cpu"
+    if link:  # Its host installed no files to recognize speech with.
+        assert not list(stt.process(None)) and not hasattr(stt, "backend")
+    else:
+        assert stt.backend == "nano_parakeet" and stt.device == "cpu" and stt.sample_rate == 16000
+    assert tts.device == "cpu"
     assert (tts.voice, tts.language) == ("alba", "english_2026-10")
-    assert vad.sample_rate == stt.sample_rate == 16000 and tts.sample_rate == 24000
+    assert vad.sample_rate == 16000 and tts.sample_rate == 24000
     assert isinstance(model, ResponsesApiModelHandler) and model.stream and not model.enable_lang_prompt
     assert model.queue_in is notifier.queue_out is unit.text_prompt_queue
     assert model.queue_out is processor.queue_in
@@ -582,6 +595,8 @@ def exercise(case, port):
     os.environ.pop("BOUBOU_DECISION_MODEL", None)
     if case == "linked":
         os.environ["BOUBOU_DECISION_MODEL"] = str(root / "Action 语音")
+    else:
+        (root / "stt").mkdir()
     site = Path(sys.executable).parent / "Lib/site-packages" if PRIVATE else root
     for module in (boubou_realtime, boubou_voice, boubou_speech, launch_llama):
         assert Path(module.__file__).parent == site
@@ -688,7 +703,10 @@ def exercise(case, port):
             raise AssertionError("Reused the interpreter")
         assert process.poll() == 0
         verify.assert_called_once_with(root / "tts")
-        load.assert_called_once_with(root / "stt")
+        if case == "linked":
+            load.assert_not_called()
+        else:
+            load.assert_called_once_with(root / "stt")
         analyzer.assert_called_once_with(model_path=str(graph), threshold=0.5, cpu_count=1)
         # The root logger is at DEBUG here. These would log model inputs and private HTTP details.
         for name in ("openai", "httpx2", "httpcore2"):

@@ -20,7 +20,10 @@ $leaf = $null
                          '2.5.29.37={text}1.3.6.1.5.5.7.3.3') `
         -NotAfter (Get-Date).AddDays(2)
     Write-Host 'Creating test code-signing certificate'
-    $leaf = New-SelfSignedCertificate -Subject "CN=BouBou Test Signer $id" `
+    # Our real name, so this also checks that release.py spells it as Windows does.
+    $publisher = & python -B -c "import sys; sys.path.insert(0, 'desktop/packaging/windows'); import release; print(release.SIGNER['publisher'])"
+    if ($LASTEXITCODE -ne 0) { throw "Cannot read the publisher: $LASTEXITCODE" }
+    $leaf = New-SelfSignedCertificate -Subject $publisher `
         -CertStoreLocation Cert:\CurrentUser\My -Type CodeSigningCert -Signer $root `
         -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
         -NotAfter (Get-Date).AddDays(1)
@@ -66,7 +69,7 @@ $leaf = $null
     if ($LASTEXITCODE -ne 0) { throw "SignTool sign failed: $LASTEXITCODE" }
     $policy = Join-Path $dir 'signer.json'
     @{
-        publisher = "CN=BouBou Test Signer $id"
+        publisher = $publisher
         root_sha256 = (Get-FileHash -LiteralPath $rootFile -Algorithm SHA256).Hash.ToLowerInvariant()
         eku = '1.3.6.1.5.5.7.3.3'
     } | ConvertTo-Json | Set-Content -LiteralPath $policy -Encoding utf8
@@ -80,14 +83,12 @@ $leaf = $null
     if ($LASTEXITCODE -ne 0) { throw "Signed Setup check failed: $LASTEXITCODE" }
 } finally {
     $cleanupErrors = @()
-    # Enumerate by unique subject as well as avoiding reliance on assignment
-    # completing after a certificate was created.
+    # Enumerate by the unique issuer of both, as well as avoiding reliance on
+    # assignment completing after a certificate was created.
     foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\CurrentUser\My')) {
         Write-Host "Cleaning test certificates from $store"
         try {
-            $certs = @(Get-ChildItem -LiteralPath $store | Where-Object {
-                $_.Subject -eq "CN=BouBou Test CA $id" -or $_.Subject -eq "CN=BouBou Test Signer $id"
-            })
+            $certs = @(Get-ChildItem -LiteralPath $store | Where-Object { $_.Issuer -eq "CN=BouBou Test CA $id" })
             foreach ($cert in $certs) {
                 try {
                     if ($store -eq 'Cert:\CurrentUser\My') {

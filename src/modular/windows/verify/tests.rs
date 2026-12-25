@@ -1,4 +1,5 @@
 use super::*;
+use crate::windows::uninstall;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -564,13 +565,14 @@ fn answer(listener: &TcpListener, response: &str) -> (String, TcpStream) {
 fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
     for changed in [false, true] {
         let f = Fixture::new();
-        let root = f.home.join("Action");
-        fs::create_dir(&root)?;
+        let revision = crate::windows::decision::package().revision;
+        let root = prepare::folder(&f.home.join(uninstall::DECISION), &revision);
+        fs::create_dir_all(&root)?;
         let package = install_fixture(&root);
         let notice = root.join("NOTICE");
         fs::write(&notice, b"BROKEN")?;
         // An earlier job has received this file, but it is damaged.
-        let staging = f.home.join("Action.download");
+        let staging = prepare::staging(&root);
         fs::create_dir(&staging)?;
         fs::rename(root.join("LICENSE"), staging.join("LICENSE"))?;
         fs::write(staging.join("LICENSE"), b"DAMAGED")?;
@@ -640,6 +642,11 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
         assert_eq!(fs::read(&notice)?, b"NOTICE");
         assert_eq!(fs::read(staging.join("NOTICE.bad"))?, b"BROKEN");
         decision_until(&root, &package, || Ok(()))?;
+        // An uninstall knows all of these files.
+        let size: u64 = package.files.iter().map(|file| file.size).sum();
+        assert_eq!(uninstall::models(&f.home), size);
+        assert!(uninstall::remove(&f.home, false, Duration::ZERO, ()).is_empty());
+        assert!(!f.home.join(uninstall::DECISION).exists());
     }
     Ok(())
 }
@@ -690,7 +697,7 @@ fn a_transfer_that_cannot_recover_is_not_tried_again() -> Result<()> {
             None,
             "The downloaded decision file failed verification.",
         ),
-        (cut, Some(1), "Free up 1 MB and try again."),
+        (cut, Some(1), "Free up 1 MB, then try again."),
         (cut, Some(10), "no storage space"),
     ] {
         let f = Fixture::new();
@@ -751,10 +758,16 @@ fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Resul
     .unwrap_err();
     let free = size - error.downcast_ref::<NoSpace>().unwrap().0;
     assert!((1..=fs2::total_space(&root)?).contains(&free));
-    for (lacking, megabytes) in [(1, 1), (1_000_000, 1), (1_000_001, 2)] {
+    for (lacking, size) in [
+        (1, "1 MB"),
+        (1_000_001, "2 MB"),
+        (999_000_000, "999 MB"),
+        (999_000_001, "1.0 GB"),
+        (3_200_000_001, "3.3 GB"),
+    ] {
         assert_eq!(
             NoSpace(lacking).to_string(),
-            format!("Free up {megabytes} MB and try again.")
+            format!("Free up {size}, then try again.")
         );
     }
     Ok(())
@@ -766,7 +779,7 @@ fn cancelling_an_installation_check_leaves_it_untouched() {
     // While listing the files and while hashing them.
     for allowed in [4, 20] {
         let checks = AtomicUsize::new(0);
-        let result = runner_until(&f.root, &f.index, &f.pin, || {
+        let result = runner_until(&f.root, &f.index, &f.pin, true, || {
             ensure!(
                 checks.fetch_add(1, Ordering::Relaxed) < allowed,
                 "Cancelled"
@@ -887,7 +900,7 @@ fn rejects_changed_missing_additional_and_aliased_files() {
 #[test]
 fn launches_hash_the_files_once_and_again_after_a_change_or_a_failure() {
     let f = Fixture::new();
-    let launch_with = |root: &Path, pin: &str| runner_until(root, &f.index, pin, || Ok(()));
+    let launch_with = |root: &Path, pin: &str| runner_until(root, &f.index, pin, true, || Ok(()));
     let launch = || launch_with(&f.root, &f.pin);
     let checked = f.root.join(CHECKED);
     let exe = f.root.join("py/python.exe");
@@ -949,7 +962,7 @@ fn launches_hash_the_files_once_and_again_after_a_change_or_a_failure() {
     // A game that leaves during the check is no failure.
     launch().unwrap();
     let checks = AtomicUsize::new(0);
-    let cancelled = runner_until(&f.root, &f.index, &f.pin, || {
+    let cancelled = runner_until(&f.root, &f.index, &f.pin, true, || {
         ensure!(checks.fetch_add(1, Ordering::Relaxed) < 4, "Cancelled");
         Ok(())
     });

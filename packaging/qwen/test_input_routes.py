@@ -1696,6 +1696,34 @@ async def check_mlx_context(voice, handler, lookup):
         await send("session.update", session={"type": "realtime", "exact_instructions": False})
         assert [await system(**response) for response in (*others, isolated)] == before
 
+        # A chosen language takes the place of the rule and follows the user's message, also in the count.
+        service.reply_languages = ["en", "es"]
+        await send("session.update", session={"type": "realtime", "reply_language": "es", **exact})
+        for response, prompt in zip((*others, isolated), before):
+            history = config.chat.copy(deep=True)
+            await send("response.create", response={"input": [user("Notes")], **response})
+            finish()
+            config.chat = history
+            assert sent[-1].endswith("<user>Notes<assistant>" if response is isolated else
+                                     "<user>Notes\n\nReply in Spanish.<assistant>"), sent[-1]
+            assert ("- Always reply in Spanish." in sent[-1]) == (response is not isolated), sent[-1]
+            assert "Always reply in French." not in sent[-1], sent[-1]
+        for response in ({}, {"conversation": "none"}, isolated):
+            await fits(await room(response), response)
+            assert generated[-1] == (7168, 1024)
+        await send("session.update", session={
+            "type": "realtime", "reply_language": None, "exact_instructions": False})
+        assert [await system(**response) for response in (*others, isolated)] == before
+        # The setting makes the request longer, so it needs room as well.
+        history, size = config.chat.copy(deep=True), await room({})
+        created, = await send("conversation.item.create", item=user("字" * size))
+        assert created.type == "conversation.item.created", created
+        for code in ("es", " ES "):
+            refused, = await send("session.update", session={"type": "realtime", "reply_language": code})
+            assert (refused.error.code, refused.error.param) == ("input_too_long", "session"), refused
+        assert config.session.reply_language is None
+        config.chat = history
+
         # An app that sets the length of its replies loses one rule, only for speech.
         rule = voice["UPSTREAM_LENGTH_RULE"]
         assert [prompt.count(rule) for prompt in before] == [1, 0, 1, 1, 0]
