@@ -55,6 +55,8 @@ impl Luid {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Descriptor {
+    /// As Windows calls it, with zeros after it.
+    pub(super) name: [u16; 128],
     pub(super) luid: Luid,
     pub(super) vendor: u32,
     pub(super) flags: u32,
@@ -66,11 +68,29 @@ pub(super) struct Descriptor {
 }
 
 impl Descriptor {
-    /// What the desktop app requires of the chosen card. A developer may try less.
-    fn check_floors(&self) -> Result<()> {
-        ensure!(self.dedicated_bytes >= LEAST_MEMORY, Unfit::Memory);
-        ensure!(self.driver >= OLDEST_DRIVER, Unfit::Driver);
+    fn too_old(&self) -> bool {
+        self.capability.is_some_and(|found| found < OLDEST)
+    }
+
+    /// `floors` also requires enough video memory and a new enough driver, as the desktop app does.
+    /// A developer may try less.
+    pub(super) fn check(&self, floors: bool) -> Result<()> {
+        ensure!(!self.too_old(), Unfit::TooOld);
+        if floors {
+            ensure!(self.dedicated_bytes >= LEAST_MEMORY, Unfit::Memory);
+            ensure!(self.driver >= OLDEST_DRIVER, Unfit::Driver);
+        }
         Ok(())
+    }
+}
+
+/// Its name and the memory that it is sold with, which is a little more than Windows reports.
+impl std::fmt::Display for Descriptor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let length = self.name.iter().take_while(|&&unit| unit != 0).count();
+        let name = String::from_utf16_lossy(&self.name[..length]);
+        let gigabytes = self.dedicated_bytes.div_ceil(1 << 30);
+        write!(formatter, "{name} · {gigabytes} GB")
     }
 }
 
@@ -100,13 +120,14 @@ fn enumerate(
     anyhow::bail!("Cannot enumerate T1 adapters.")
 }
 
+/// The best card, even one that `check` refuses if there is no other.
 pub(super) fn select_card(
     snapshot: &[Descriptor],
     mut physical_count: impl FnMut(Luid) -> Result<u32>,
     current: impl FnOnce() -> bool,
     check: &impl Fn() -> Result<()>,
 ) -> Result<Descriptor> {
-    let mut best: Result<&Descriptor, Unfit> = Err(Unfit::Missing);
+    let mut best: Option<&Descriptor> = None;
     for descriptor in snapshot {
         check()?;
         if descriptor.vendor != NVIDIA || descriptor.flags & (REMOTE | SOFTWARE) != 0 {
@@ -131,30 +152,26 @@ pub(super) fn select_card(
             physical_count(descriptor.luid)? == 1,
             "Unsupported T1 adapter topology."
         );
-        if descriptor.capability.is_some_and(|found| found < OLDEST) {
-            best = best.or(Err(Unfit::TooOld));
-            continue;
-        }
         // The new driver may not list an old card, so one that CUDA knows goes first.
         let rank = |card: &Descriptor| {
             (
+                !card.too_old(),
                 card.capability.is_some(),
                 card.dedicated_bytes,
                 Reverse(card.luid.unsigned()),
             )
         };
-        if best.is_ok_and(|best| rank(best) > rank(descriptor)) {
-            continue;
+        if best.is_none_or(|best| rank(best) <= rank(descriptor)) {
+            best = Some(descriptor);
         }
-        best = Ok(descriptor);
     }
     check()?;
     ensure!(current(), "The T1 adapter inventory changed.");
-    Ok(*best?)
+    Ok(*best.ok_or(Unfit::Missing)?)
 }
 
 #[cfg(windows)]
-pub(super) use native::select;
+pub(super) use native::{find, select};
 
 #[cfg(windows)]
 mod native {
@@ -179,6 +196,7 @@ mod native {
     impl From<DXGI_ADAPTER_DESC1> for Descriptor {
         fn from(desc: DXGI_ADAPTER_DESC1) -> Self {
             Self {
+                name: desc.Description,
                 luid: Luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
                 vendor: desc.VendorId,
                 flags: desc.Flags,
@@ -268,11 +286,21 @@ mod native {
         Ok((version.dwBuildNumber, native == IMAGE_FILE_MACHINE_AMD64))
     }
 
-    /// `floors` also requires a supported Windows, enough video memory and a new enough driver.
+    /// `floors` requires a supported Windows, enough video memory and a new enough driver.
     pub(in crate::windows) fn select(
         floors: bool,
         check: &impl Fn() -> Result<()>,
     ) -> Result<Adapter> {
+        let card = find(floors, check)?;
+        card.check(floors)?;
+        Adapter::new(card.luid.unsigned(), 0)
+    }
+
+    /// The card to use, before `Descriptor::check`. `floors` requires a supported Windows.
+    pub(in crate::windows) fn find(
+        floors: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Descriptor> {
         check()?;
         if floors {
             let (build, x64) = system()?;
@@ -282,18 +310,19 @@ mod native {
         // The named file holds the driver version of its card, which a test can correct.
         #[cfg(debug_assertions)]
         if let Some(driver) = std::env::var_os("BOUBOU_TEST_CARD") {
-            let card = Descriptor {
+            let mut name = [0; 128];
+            for (to, from) in name.iter_mut().zip("Test card".encode_utf16()) {
+                *to = from;
+            }
+            return Ok(Descriptor {
+                name,
                 luid: Luid(0, 1),
                 vendor: NVIDIA,
                 flags: 0,
                 dedicated_bytes: LEAST_MEMORY,
                 capability: Some(OLDEST),
                 driver: std::fs::read_to_string(driver)?.trim().parse()?,
-            };
-            if floors {
-                card.check_floors()?;
-            }
-            return Adapter::new(card.luid.unsigned(), 0);
+            });
         }
         let factory = factory()?;
         let mut snapshot = enumerate(|index| descriptor(&factory, index), check)?;
@@ -304,7 +333,7 @@ mod native {
             }
         }
         check()?;
-        let card = select_card(
+        select_card(
             &snapshot,
             |luid| {
                 physical_count(
@@ -320,11 +349,7 @@ mod native {
             // SAFETY: the factory stays live throughout selection.
             || unsafe { factory.IsCurrent() }.as_bool(),
             check,
-        )?;
-        if floors {
-            card.check_floors()?;
-        }
-        Adapter::new(card.luid.unsigned(), 0)
+        )
     }
 
     /// Asks the installed NVIDIA driver, as cuda_device.py does in the runner.
@@ -540,6 +565,7 @@ mod tests {
 
     fn nvidia(high: i32, low: u32, dedicated_bytes: u64) -> Descriptor {
         Descriptor {
+            name: [0; 128],
             luid: Luid(high, low),
             vendor: NVIDIA,
             flags: 0,
@@ -551,6 +577,33 @@ mod tests {
 
     fn rank(snapshot: &[Descriptor]) -> Result<u64> {
         select_card(snapshot, |_| Ok(1), || true, &|| Ok(())).map(|card| card.luid.unsigned())
+    }
+
+    #[test]
+    fn a_card_shows_its_name_and_the_memory_it_is_sold_with() {
+        for (name, mib, shown) in [
+            (
+                "NVIDIA GeForce RTX 4070",
+                11_994,
+                "NVIDIA GeForce RTX 4070 · 12 GB",
+            ),
+            (
+                "NVIDIA GeForce RTX 4060",
+                7_949,
+                "NVIDIA GeForce RTX 4060 · 8 GB",
+            ),
+            (
+                "NVIDIA GeForce GTX 1660",
+                6_009,
+                "NVIDIA GeForce GTX 1660 · 6 GB",
+            ),
+        ] {
+            let mut card = nvidia(0, 1, mib << 20);
+            for (to, from) in card.name.iter_mut().zip(name.encode_utf16()) {
+                *to = from;
+            }
+            assert_eq!(card.to_string(), shown);
+        }
     }
 
     #[test]
@@ -567,12 +620,11 @@ mod tests {
         assert_eq!(rank(&[unlisted, rtx_2070]).unwrap(), 2);
         assert_eq!(rank(&[rtx_2070, unlisted]).unwrap(), 2);
         assert_eq!(rank(&[gtx_1080_ti, unlisted]).unwrap(), 3);
-        for (cards, why) in [
-            (vec![], Unfit::Missing),
-            (vec![gtx_1080_ti], Unfit::TooOld),
-            (vec![card(1, 32, Some((7, 0)))], Unfit::TooOld),
-        ] {
-            assert_eq!(rank(&cards).unwrap_err().downcast::<Unfit>().unwrap(), why);
+        // Without another one, it is found and then refused, so its name can show.
+        assert_eq!(rank(&[gtx_1080_ti]).unwrap(), 1);
+        for (old, floors) in [(gtx_1080_ti, false), (card(1, 32, Some((7, 0))), true)] {
+            let why = old.check(floors).unwrap_err().downcast::<Unfit>().unwrap();
+            assert_eq!(why, Unfit::TooOld);
         }
     }
 
@@ -602,7 +654,7 @@ mod tests {
                 driver,
                 ..nvidia(0, 1, mib << 20)
             };
-            card.check_floors()
+            card.check(true)
                 .map_err(|error| error.downcast::<Unfit>().unwrap())
         };
         assert_eq!(check(7_680, 61_692), Ok(()));
@@ -632,7 +684,7 @@ mod tests {
             ];
             let found = |cards: &[Descriptor]| {
                 select_card(cards, |_| Ok(1), || true, &|| Ok(()))
-                    .and_then(|card| card.check_floors().map(|()| card.luid.1))
+                    .and_then(|card| card.check(true).map(|()| card.luid.1))
                     .map_err(|error| error.downcast::<Unfit>().unwrap())
             };
             let result = found(&cards);

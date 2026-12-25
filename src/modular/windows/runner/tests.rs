@@ -1084,6 +1084,7 @@ fn fixture_adapter(name: &str, current: bool) -> Result<Adapter> {
     use adapter::{Descriptor, Luid, select_card};
 
     let first = Descriptor {
+        name: [0; 128],
         luid: Luid(i32::MIN, 77),
         vendor: 0x10de,
         flags: 0,
