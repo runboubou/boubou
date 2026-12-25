@@ -20,7 +20,8 @@ class RuntimeTest(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.runner, self.output = self.root / "runner", self.root / "plan"
         for name, data in (("py/python.exe", pe_image()), ("py/Lib/x.pyd", pe_image(tag=1)),
-                           ("py/Lib/x.py", b"import y"), ("llm/vendor.dll", pe_image(certificate=True)),
+                           ("py/Lib/x.py", b"import y"), ("py/licenses/components.json", b"{}"),
+                           ("llm/vendor.dll", pe_image(certificate=True)),
                            ("model/weights.dll", b"not looked at")):
             path = self.runner / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,6 +105,11 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "py/extra.dat is not the signed file"):
             runtime.pack(signed, self.runner, self.root / "second")
         (self.runner / "py/extra.dat").unlink()
+        shutil.rmtree(self.runner / "py/licenses")
+        with self.assertRaisesRegex(AssertionError, "no license texts"):
+            runtime.pack(signed, self.runner, self.root / "second")
+        self.runner.joinpath("py/licenses").mkdir()
+        self.runner.joinpath("py/licenses/components.json").write_bytes(b"{}")
         (self.runner / "py/python.exe").unlink()
         with self.assertRaisesRegex(AssertionError, "Missing signed files: .*py/python.exe"):
             runtime.pack(signed, self.runner, self.root / "second")

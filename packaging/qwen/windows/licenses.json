@@ -1,0 +1,362 @@
+{
+  "CPython": {
+    "sha256": "67215a7bf1643e33d01b17ee3f1e91a8b0b39163746855ee02594bf0608f68b4",
+    "texts": {
+      "LICENSE.expat.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.expat.txt",
+        "sha256": "122f2c27000472a201d337b9b31f7eb2b52d091b02857061a8880371612d9534"
+      },
+      "LICENSE.libffi.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.libffi.txt",
+        "sha256": "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0"
+      },
+      "LICENSE.liblzma.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.liblzma.txt",
+        "sha256": "9a4062de0a2c388a98cf35a35d348b62fa97c838a71c3c28ee1a2d7d0a565b02"
+      },
+      "LICENSE.mpdecimal.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.mpdecimal.txt",
+        "sha256": "669512af7219f58be03a398766d7c9da11a3b3df9d3f05cb74c5ceca25c8da3b"
+      },
+      "LICENSE.openssl-3.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.openssl-3.txt",
+        "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+      },
+      "LICENSE.sqlite.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.sqlite.txt",
+        "sha256": "38bef3d28b24f145ea293bd3b6eb4b20396982abc8303128fb493986ea5bc719"
+      },
+      "LICENSE.zlib.txt": {
+        "url": "https://raw.githubusercontent.com/astral-sh/python-build-standalone/fa506e0858ac9f2cc5b289c137b888a2aa24d1ee/LICENSE.zlib.txt",
+        "sha256": "818922b2620f12801a12bf78e399644a30990e66824abd8ca8ec24d451d6f92c"
+      }
+    }
+  },
+  "Visual C++": {
+    "sha256": "40d09d7e3ee369b84c7fb47cb76e773c54f2614e24d72fbcbf38a3821f67f86b",
+    "missing": "The VSIX and its manifest hold no license text. Microsoft publishes the terms of its redistributable files apart from this package, on pages without a fixed version. The private msvcp140 copies in the llvmlite, numpy, pandas and soxr wheels come without a text too."
+  },
+  "NLTK punkt_tab": {
+    "sha256": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
+    "missing": "At this revision NLTK lists the Punkt models as data without a license, and says that each data package needs a license of its own."
+  },
+  "NLTK averaged_perceptron_tagger_eng": {
+    "sha256": "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/sloria/textblob-aptagger/266fa1c22daaff7c60577efa8577f1b6ce2f7f70/LICENSE",
+        "sha256": "784e293a0fe04840da43704af3c9d8b117f11945613c7e798bfad705adcf1e2e"
+      }
+    }
+  },
+  "llama.cpp": {
+    "sha256": "31c75ea62b80f0816c855ea783ef68757bc2d48028edaa57d904e4982bddea4a",
+    "texts": {
+      "LICENSE-jsonhpp": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/licenses/LICENSE-jsonhpp",
+        "sha256": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86"
+      },
+      "LICENSE-cpp-httplib": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/cpp-httplib/LICENSE",
+        "sha256": "4b45cbe16d7b71b89ae6127e26e0d90a029198ca5e958ad8e3d0b8bbed364d8b"
+      },
+      "LICENSE-xxhash": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/hash/xxhash/LICENSE",
+        "sha256": "6ffedbc0f7878612d2b23589f1ff2ab15633e1df7963a5d9fc750ec5500c7e7a"
+      },
+      "LICENSE-sha256": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/hash/sha256/LICENSE",
+        "sha256": "b81d0022ca6367918c67b57e9647d3513ee58809fd4b0ef0b3492f1356bced25"
+      },
+      "LICENSE-rotate-bits.md": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/hash/rotate-bits/LICENSE.md",
+        "sha256": "ca0b44aec101afb6b46f4c39b23369fa06a64fb9c0add37c2689d702156fee55"
+      },
+      "miniaudio.h": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/miniaudio/miniaudio.h",
+        "sha256": "ac7af4de748b7e26b777f37e01cee313a308a7296a3eb080e2906b320cc55c89"
+      },
+      "stb_image.h": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/stb/stb_image.h",
+        "sha256": "594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3"
+      },
+      "subprocess.h": {
+        "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/vendor/sheredom/subprocess.h",
+        "sha256": "ddec448cb93c2a5096f914a5b796f707dcf0a9e91591ca13000d210200160cb1"
+      },
+      "LICENSE-BoringSSL": {
+        "url": "https://raw.githubusercontent.com/google/boringssl/d3bf4795ad5b79d646cddf2fec687da5b9b502db/LICENSE",
+        "sha256": "827c8d8fc207c2392794eef9e00fe246f9f61fdcc132556c275be3dd8c3cd97f"
+      }
+    }
+  },
+  "CUDA": {
+    "sha256": "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
+    "texts": {
+      "LICENSE": {
+        "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.4.49-archive.zip",
+        "member": "cuda_cudart-windows-x86_64-13.4.49-archive/LICENSE",
+        "sha256": "088381bc2d891e719a2a9398645b00bb45f3b24231473a8283ac7e3e66b8a028"
+      }
+    }
+  },
+  "Qwen3.5-4B Q4_K_M": {
+    "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    "texts": {
+      "LICENSE": {
+        "url": "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/LICENSE",
+        "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      }
+    }
+  },
+  "nvidia/parakeet-tdt-0.6b-v3": {
+    "sha256": "3cbdc85877e668ca7b82d0d56770eb1fac76691f55d6b97545e8d61ca588d10d",
+    "texts": {
+      "README.md": {
+        "url": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md",
+        "sha256": "7a4306a43f395e3a716e77f1d81c03db18a0a355d7b566bb1d6307213ba0302b"
+      },
+      "CC-BY-4.0.txt": {
+        "url": "https://raw.githubusercontent.com/creativecommons/cc-legal-tools-data/07c5be40c481b193df1211c98dc417a640a4a2e8/docs/licenses/by/4.0/legalcode.txt",
+        "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+      }
+    }
+  },
+  "Pocket TTS model.safetensors": {
+    "sha256": "4c56cbd171c63e8a26ea61f5d48b8a0cd8f3c51f4652c0ab9a19bfcced8c931d",
+    "texts": {
+      "README.md": {
+        "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/README.md",
+        "sha256": "c01f4a60dca73aa844473181096618fe9b3bf6a148986c8c368190ba03627054"
+      },
+      "CC-BY-4.0.txt": {
+        "url": "https://raw.githubusercontent.com/creativecommons/cc-legal-tools-data/07c5be40c481b193df1211c98dc417a640a4a2e8/docs/licenses/by/4.0/legalcode.txt",
+        "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+      }
+    }
+  },
+  "Pocket TTS alba.safetensors": {
+    "sha256": "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
+    "texts": {
+      "README.md": {
+        "url": "https://huggingface.co/kyutai/tts-voices/resolve/323332d33f997de8394f24a193e1a76df720e01a/README.md",
+        "sha256": "47c610f38e0e0bfb4b353a2afa84a5277b748b1b808d5f77fb8ef74fb836689b"
+      },
+      "CC-BY-4.0.txt": {
+        "url": "https://raw.githubusercontent.com/creativecommons/cc-legal-tools-data/07c5be40c481b193df1211c98dc417a640a4a2e8/docs/licenses/by/4.0/legalcode.txt",
+        "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+      }
+    }
+  },
+  "Pocket TTS tokenizer.json": {
+    "sha256": "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
+    "texts": {
+      "README.md": {
+        "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/00eac05ed3d16bdc3f6b5d598874019c34a89214/README.md",
+        "sha256": "ae2ebac6f8039d761ca90e2b742136dce9d7872ec8dd2105e3b2de1e3021e3aa"
+      },
+      "CC-BY-4.0.txt": {
+        "url": "https://raw.githubusercontent.com/creativecommons/cc-legal-tools-data/07c5be40c481b193df1211c98dc417a640a4a2e8/docs/licenses/by/4.0/legalcode.txt",
+        "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+      }
+    }
+  },
+  "Silero VAD": {
+    "sha256": "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/snakers4/silero-vad/066409f3d9db45a30d21dfcbf9147826ffdd7052/LICENSE",
+        "sha256": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b"
+      }
+    }
+  },
+  "Smart Turn": {
+    "sha256": "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/pipecat-ai/smart-turn/6724325ef6edf07056c00da4f603c85e2eae6828/LICENSE",
+        "sha256": "0d66364067f678c08586ebb60a16a2aed4fa081ec11057df35585759ce0e774f"
+      }
+    }
+  },
+  "defusedxml-0.7.1-py2.py3-none-any.whl": {
+    "sha256": "a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61",
+    "supplied": [
+      "defusedxml-0.7.1.dist-info/LICENSE"
+    ]
+  },
+  "mdurl-0.1.2-py3-none-any.whl": {
+    "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8",
+    "supplied": [
+      "mdurl-0.1.2.dist-info/LICENSE"
+    ]
+  },
+  "onnxruntime-1.32.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "d7e0c45cc5f456ad7805e6dd256a7662736cda9c2fd17becae194eb3c2f6df72",
+    "supplied": [
+      "onnxruntime/LICENSE",
+      "onnxruntime/ThirdPartyNotices.txt"
+    ]
+  },
+  "protobuf-7.37.0-cp310-abi3-win_amd64.whl": {
+    "sha256": "ede61b5c93df06bbb412067ea5b07cd150e1eddafe368a4434186947a4ae4522",
+    "supplied": [
+      "protobuf-7.37.0.dist-info/LICENSE"
+    ]
+  },
+  "pydub-0.25.1-py2.py3-none-any.whl": {
+    "sha256": "65617e33033874b59d87db603aa1ed450633288aefead953b30bded59cb599a6",
+    "supplied": [
+      "pydub-0.25.1.dist-info/LICENSE"
+    ]
+  },
+  "scipy-1.17.1-cp311-cp311-win_amd64.whl": {
+    "sha256": "d30e57c72013c2a4fe441c2fcb8e77b14e152ad48b5464858e07e2ad9fbfceff",
+    "supplied": [
+      "scipy-1.17.1.dist-info/LICENSE.txt",
+      "scipy/_lib/_uarray/LICENSE",
+      "scipy/fft/_pocketfft/LICENSE.md",
+      "scipy/integrate/LICENSE_DOP",
+      "scipy/spatial/qhull_src/COPYING_QHULL.txt"
+    ]
+  },
+  "semantic_version-2.10.0-py2.py3-none-any.whl": {
+    "sha256": "de78a3b8e0feda74cabc54aab2da702113e33ac9d9eb9d2389bcf1f58b7d9177",
+    "supplied": [
+      "semantic_version-2.10.0.dist-info/LICENSE"
+    ]
+  },
+  "sox-1.4.1-py2.py3-none-any.whl": {
+    "sha256": "2458c8e71e229e7fb1a088874ad07906e0aedfb2874a6c4f0430efd6e7587129",
+    "supplied": [
+      "sox-1.4.1.dist-info/LICENSE"
+    ]
+  },
+  "soxr-1.2.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "68aa48ee12d58a7c45d16c7cf071f5b076b0515c49789f852177df0caf06524a",
+    "supplied": [
+      "soxr-1.2.0.dist-info/licenses/COPYING.LGPL",
+      "soxr-1.2.0.dist-info/licenses/LICENSE-PFFFT.txt",
+      "soxr-1.2.0.dist-info/licenses/LICENSE-libsoxr.txt",
+      "soxr-1.2.0.dist-info/licenses/LICENSE.txt"
+    ]
+  },
+  "gradio_client-2.7.2-py3-none-any.whl": {
+    "sha256": "12c9d2d940df28eb8dce58eef61f5e808265ad87bbbca53704d1330aa701e5e2",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/gradio-app/gradio/8c71eaaff74b77ccf0a3e94afd7f9c06fe3d2abc/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    }
+  },
+  "nano_parakeet-0.2.1-py3-none-any.whl": {
+    "sha256": "f5a379882769239d18127da0d2cdf13e25665da72c4240a6e9f0b49cb2bdbba5",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/andimarafioti/nano-parakeet/6c579490620a2796ea254451b3f2952675d16863/LICENSE",
+        "sha256": "d778449603bdbad130dd30311f9ea971f694eaeba05dfb8b453cee59fa5a55b0"
+      }
+    }
+  },
+  "sentencepiece-0.2.2-cp311-cp311-win_amd64.whl": {
+    "sha256": "70d4ca6f4d06df7f0ccab6fe4f49c8a712c8c8b6847b4f0af9a0e1dbb0e0337e",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/google/sentencepiece/e0cce7d37b065b5140349dbe12c6bcf6192fdd78/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    }
+  },
+  "tokenizers-0.23.3-cp310-abi3-win_amd64.whl": {
+    "sha256": "1f0823bb00c5fdc98e487354d54dd55a03848d61a1a0bf29a68c77f24f3b26c3",
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/huggingface/tokenizers/301277072263fb3830eb66eec7e47adadf76f1dc/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    },
+    "missing": "This wheel links Rust crates into its library and holds no license text of theirs. Its SBOM in dist-info/sboms names the crates."
+  },
+  "hf_xet-1.8.2-cp38-abi3-win_amd64.whl": {
+    "sha256": "314b8ad7f03acfa754cbe42f4e3776da9b5f5e53ee833a5de529ed098cceaaa2",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "jiter-0.19.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "7b9107bb4ec6889f943c948d69cee0f0ef64f5c5a7f6a8a6a6c5f23e8ff5f557",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "lingua_language_detector-2.1.1-cp311-cp311-win_amd64.whl": {
+    "sha256": "fa3c9cfe7f7d9dc857ba22f14c2dfc7834e2dac131afaa737f3a59adae3ea553",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. It has no SBOM, but paths in the library name crates."
+  },
+  "orjson-3.13.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "a0377d6962fa431c93ecd78fdea771bb62ec545b24ee0c5d4e32acf2260af259",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "pydantic_core-2.50.5-cp311-cp311-win_amd64.whl": {
+    "sha256": "d4ebf349b1b60049e80df5d9ea6725b1b7e434a7d006474b0f664fa72a6b3c75",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "rpds_py-2026.9.1-cp311-cp311-win_amd64.whl": {
+    "sha256": "ce4d4f52e2a4324396caddbd45a97d8d7be5f42edd25d2355282a9c34f9b2f7f",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "safetensors-0.8.0-cp310-abi3-win_amd64.whl": {
+    "sha256": "096ec1a98435df7beb08853bb5aa9081a84f23d0adc67ed1a0a10550f608373f",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "py/Lib/site-packages/_sounddevice_data/portaudio-binaries/libportaudio64bit.dll": {
+    "sha256": "ec080194f01e4095c7fb43dbd7ed05af922c5b34295056a9ff56782741d65481",
+    "texts": {
+      "LICENSE.txt": {
+        "url": "https://raw.githubusercontent.com/PortAudio/portaudio/147dd722548358763a8b649b3e4b41dfffbcfbb6/LICENSE.txt",
+        "sha256": "ec52a1952d701f94e5135719a47376da4ee0b4a0201f1cafb49f61db6480ac3d"
+      }
+    }
+  },
+  "py/Lib/site-packages/_sounddevice_data/portaudio-binaries/libportaudio64bit-asio.dll": {
+    "sha256": "e38618a0cb83a0287bee3b8bd68a710ae0d34178217ef4fa21ed56f765111943",
+    "texts": {
+      "LICENSE.txt": {
+        "url": "https://raw.githubusercontent.com/PortAudio/portaudio/147dd722548358763a8b649b3e4b41dfffbcfbb6/LICENSE.txt",
+        "sha256": "ec52a1952d701f94e5135719a47376da4ee0b4a0201f1cafb49f61db6480ac3d"
+      }
+    },
+    "missing": "This copy of PortAudio is built with Steinberg's ASIO SDK. The wheel has no text for the SDK, and its build downloads the SDK without a version."
+  },
+  "py/Lib/site-packages/torch/lib/libiomp5md.dll": {
+    "sha256": "eb14cf741b10a6ca176acded284bff7b069e421f49927e28fef9685c6f62abf3",
+    "texts": {
+      "LICENSE.txt": {
+        "url": "https://files.pythonhosted.org/packages/52/e7/31d84b2c547a9319c2ad5dc744ca0b45e23ddf5a6959e96718d3c93d963a/intel_openmp-2025.3.2-py2.py3-none-win_amd64.whl",
+        "member": "intel_openmp-2025.3.2.dist-info/LICENSE.txt",
+        "sha256": "febfb69a5b058f55892dc7f341108a9ca29d50e9fe85723a57eebbb826436958"
+      },
+      "third-party-programs.txt": {
+        "url": "https://files.pythonhosted.org/packages/52/e7/31d84b2c547a9319c2ad5dc744ca0b45e23ddf5a6959e96718d3c93d963a/intel_openmp-2025.3.2-py2.py3-none-win_amd64.whl",
+        "member": "intel_openmp-2025.3.2.data/data/share/doc/compiler/licensing/openmp/third-party-programs.txt",
+        "sha256": "f8ce918fe7311ce279e68380a2e233f8a42b1cd3dda8f4c48d6de97a0255c1d7"
+      }
+    }
+  },
+  "py/Lib/site-packages/torch/lib/libiompstubs5md.dll": {
+    "sha256": "3707fae5baa5c77da4a355d9977cf132251310db89923bf944b1da6dec702922",
+    "texts": {
+      "LICENSE.txt": {
+        "url": "https://files.pythonhosted.org/packages/52/e7/31d84b2c547a9319c2ad5dc744ca0b45e23ddf5a6959e96718d3c93d963a/intel_openmp-2025.3.2-py2.py3-none-win_amd64.whl",
+        "member": "intel_openmp-2025.3.2.dist-info/LICENSE.txt",
+        "sha256": "febfb69a5b058f55892dc7f341108a9ca29d50e9fe85723a57eebbb826436958"
+      },
+      "third-party-programs.txt": {
+        "url": "https://files.pythonhosted.org/packages/52/e7/31d84b2c547a9319c2ad5dc744ca0b45e23ddf5a6959e96718d3c93d963a/intel_openmp-2025.3.2-py2.py3-none-win_amd64.whl",
+        "member": "intel_openmp-2025.3.2.data/data/share/doc/compiler/licensing/openmp/third-party-programs.txt",
+        "sha256": "f8ce918fe7311ce279e68380a2e233f8a42b1cd3dda8f4c48d6de97a0255c1d7"
+      }
+    }
+  },
+  "py/Lib/site-packages/torch/lib/torch_cpu.dll": {
+    "sha256": "aaba404407adac72936d9e15e8c1457c85b894c973db773341c9f995ebb3159e",
+    "missing": "PyTorch links Intel's Math Kernel Library into this file. The wheel has no text for it and does not name its version."
+  }
+}
