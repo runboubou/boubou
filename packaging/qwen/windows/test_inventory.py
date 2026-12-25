@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import unittest
 import zipfile
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 import boubou_speech
 import build_inventory
+import build_licenses
 import build_llama
 import build_runtime
 import build_wheel_inventory
@@ -346,3 +348,110 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.build()
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def reviewed(self):
+        """A list with one text for every gap of the small runner."""
+        self.build()
+        data = json.loads((self.output / "inventory.json").read_bytes())
+        self.enterContext(patch.object(build_licenses, "download", lambda url: url.encode()))
+        return {name: {"sha256": data["components"][name]["sha256"],
+                       "texts": {"LICENSE": {"url": f"terms of {name}", "sha256": sha256(f"terms of {name}".encode())}}}
+                for name in data["without_license_file"] if name != "BouBou"}
+
+    def collect(self, reviewed):
+        texts = self.work / "licenses"
+        ours = self.work / "LICENSE"
+        ours.write_bytes(b"ours")
+        build_licenses.collect(self.output, reviewed, texts, ours)
+        return {path.as_posix(): data for path, data in snapshot(texts).items()}
+
+    def test_licenses_hold_every_upstream_text_unchanged(self):
+        reviewed = self.reviewed()
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as packed:
+            packed.writestr("cuda/LICENSE", b"packed terms\r\n")
+        reviewed["CUDA"]["texts"]["LICENSE"] = {"url": "cuda.zip", "member": "cuda/LICENSE",
+                                                "sha256": sha256(b"packed terms\r\n")}
+        reviewed["llm/libomp.dll"] = {"sha256": sha256(b"libomp.dll"), "texts": {"NOTICE": {
+            "url": "note", "sha256": sha256(b"note")}}, "missing": "One text is not clear."}
+        with patch.object(build_licenses, "download",
+                          lambda url: archive.getvalue() if url == "cuda.zip" else url.encode()):
+            files = self.collect(reviewed)
+        self.assertEqual(files["BouBou/LICENSE"], b"ours")
+        self.assertEqual(files["CPython/py/LICENSE.txt"], TERMS)
+        self.assertEqual(files["CUDA/LICENSE"], b"packed terms\r\n")
+        self.assertEqual(files["LLVM OpenMP/libomp.dll/NOTICE"], b"note")
+        self.assertEqual(files["h11-1/h11-1.dist-info/licenses/LICENSE"], TERMS)
+        self.assertEqual(files["nvidia parakeet-tdt-0.6b-v3/LICENSE"], f"terms of {parakeet.MODEL}".encode())
+        index = json.loads(files["components.json"])
+        self.assertEqual({path.partition("/")[0] for path in files} - {"components.json"}, index.keys())
+        self.assertEqual(index["LLVM OpenMP"]["missing"], {"libomp.dll": "One text is not clear."})
+        self.assertEqual(build_licenses.missing(reviewed), ["llm/libomp.dll: One text is not clear."])
+
+    def test_an_unlisted_gap_or_a_removed_text_stops_the_release(self):
+        reviewed = self.reviewed()
+        for name in reviewed:
+            for change, message in (
+                ({}, "not in licenses.json"),
+                ({name: {**reviewed[name], "sha256": "0" * 64}}, "other bytes"),
+                ({name: {"sha256": reviewed[name]["sha256"], "texts": {}}}, "Neither a text nor a reason"),
+                ({name: {**reviewed[name], "supplied": ["LICENSE"]}}, "Missing notice"),
+            ):
+                rest = {key: item for key, item in reviewed.items() if key != name}
+                with self.subTest(name=name, message=message), self.assertRaisesRegex(ValueError, message):
+                    self.collect({**rest, **change})
+                shutil.rmtree(self.work / "licenses", ignore_errors=True)
+        with self.assertRaisesRegex(ValueError, "not in the runner: old.whl"):
+            self.collect({**reviewed, "old.whl": reviewed["CUDA"]})
+        reviewed["CUDA"]["texts"]["LICENSE"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.collect(reviewed)
+
+    def test_a_wheel_without_its_notice_stops_the_release(self):
+        reviewed = self.reviewed()
+        shutil.rmtree(self.output)
+        notice = self.root / "py/Lib/site-packages/h11-1.dist-info/licenses/LICENSE"
+        notice.unlink()
+        self.reject("Missing installed file: h11-1.dist-info/licenses/LICENSE")
+
+        # The next version of the wheel does not declare a license.
+        old = "Metadata-Version: 2.4\nName: h11\nVersion: 1\n"
+        wheel = self.wheels / "h11-1-py3-none-any.whl"
+        before = sha256(wheel.read_bytes())
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for name, data in (("METADATA", old), ("WHEEL", "Tag: py3-none-any\n")):
+                archive.writestr(f"h11-1.dist-info/{name}", data)
+            archive.writestr("h11/__init__.py", b"raise AssertionError")
+        self.install("py/Lib/site-packages/h11-1.dist-info/METADATA", old.encode())
+        lock = build_wheel_inventory.LOCK
+        lock.write_text(lock.read_text().replace(before, sha256(wheel.read_bytes())))
+        self.build()
+        with self.assertRaisesRegex(ValueError, "not in licenses.json: h11-1-py3-none-any.whl"):
+            self.collect(reviewed)
+        wheels = json.loads((self.output / "inventory.json").read_bytes())["wheels"]
+        with self.assertRaisesRegex(ValueError, "not in licenses.json: h11-1-py3-none-any.whl"):
+            build_licenses.check(wheels, reviewed)
+        build_licenses.check(wheels, {wheel.name: {"sha256": sha256(wheel.read_bytes()), "missing": "Not clear."}})
+
+
+class ReviewedListTest(unittest.TestCase):
+    def test_the_list_names_the_pinned_components(self):
+        """A new pin needs a new review. This finds it without the runner."""
+        llama, cuda = [digest for _, digest, _, _ in build_llama.ARCHIVES.values()][:2]
+        pins = {
+            "CPython": build_runtime.PYTHON_SHA256, "Visual C++": build_runtime.REDIST_SHA256,
+            **{f"NLTK {Path(name).name}": digest for name, digest in build_runtime.ARCHIVES.items()},
+            "llama.cpp": llama, "CUDA": cuda, "Qwen3.5-4B Q4_K_M": qwen.SHA256, parakeet.MODEL: parakeet.SOURCE_SHA256,
+            **{f"Pocket TTS {name}": pin[3] for name, pin in pocket.FILES.items()},
+            "Silero VAD": vad.FILES[vad.SILERO][1], "Smart Turn": vad.FILES[vad.SMART_TURN][1],
+        }
+        reviewed = json.loads(build_licenses.LIST.read_bytes())
+        self.assertEqual({name: item["sha256"] for name, item in reviewed.items()
+                          if not name.endswith(".whl") and not name.startswith("py/")}, pins)
+        lock = build_wheel_inventory.LOCK.read_text(encoding="utf-8")
+        for name, item in reviewed.items():
+            self.assertRegex(item["sha256"], "^[0-9a-f]{64}$")
+            if name.endswith(".whl"):
+                self.assertIn(item["sha256"], lock)
+            for text in item.get("texts", {}).values():
+                self.assertRegex(text["url"], "^https://")
