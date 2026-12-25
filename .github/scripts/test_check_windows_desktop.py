@@ -101,6 +101,34 @@ class SiteTests(unittest.TestCase):
                 self.assertEqual(site.asked, [("/index.json", None), ("/runner.tar.gz", "bytes=2-4")])
 
 
+class ReportsTests(unittest.TestCase):
+    def test_the_users_own_reports_come_back(self):
+        for own in (True, False):
+            with self.subTest(own=own), tempfile.TemporaryDirectory() as data, \
+                    patch.dict(os.environ, LOCALAPPDATA=data):
+                report = Path(data, "boubou/reports/game-link-1.txt")
+                report.parent.parent.mkdir()
+                if own:
+                    report.parent.mkdir()
+                    report.write_text("Mine.")
+                with self.assertRaises(KeyError), desktop.no_reports() as folder:
+                    self.assertFalse(folder.exists())
+                    folder.mkdir()
+                    raise KeyError
+                left = [str(path.relative_to(data)) for path in sorted(Path(data).rglob("*"))]
+                self.assertEqual(left, ["boubou", "boubou/reports", "boubou/reports/game-link-1.txt"]
+                                 if own else ["boubou"])
+
+    def test_reports_that_an_earlier_check_left_are_not_forgotten(self):
+        with tempfile.TemporaryDirectory() as data, patch.dict(os.environ, LOCALAPPDATA=data):
+            kept = Path(data, "boubou/reports-kept-by-check")
+            kept.mkdir(parents=True)
+            with self.assertRaisesRegex(AssertionError, "reports-kept-by-check"), \
+                    desktop.no_reports():
+                pass
+            self.assertTrue(kept.is_dir())
+
+
 class WriterLockTests(unittest.TestCase):
     def test_only_a_held_lock_is_a_conflict(self):
         denied = PermissionError(errno.EACCES, "Permission denied")
