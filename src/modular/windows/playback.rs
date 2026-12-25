@@ -18,6 +18,9 @@ use {
     },
 };
 
+#[cfg(test)]
+pub(in crate::windows) mod loopback;
+
 const RATE: u32 = 24_000;
 /// Speech waiting for the device, bounded like the Linux and macOS playback queues.
 const MAX_QUEUED: usize = RATE as usize * 30;
@@ -136,8 +139,6 @@ fn fatal(kind: cpal::ErrorKind) -> bool {
 /// Dropping it closes the stream, after the fade of a stop. Audio already handed to WASAPI, at most one
 /// device buffer, still plays.
 #[cfg(windows)]
-// Tests run without an audio device, so none opens a stream.
-#[cfg_attr(test, allow(dead_code))]
 pub(in crate::windows) struct Speaker {
     tail: Tail,
     _stream: cpal::Stream,
@@ -146,7 +147,6 @@ pub(in crate::windows) struct Speaker {
 }
 
 #[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
 impl Speaker {
     pub(in crate::windows) fn open() -> Result<Self, PlaybackError> {
         let device = cpal::default_host()

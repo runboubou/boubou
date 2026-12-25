@@ -443,8 +443,9 @@ mod tests {
     use crate::shared::link::DesktopKeyFixture;
     use crate::windows::turn::{FakeSink, Holds, Script, device::only};
 
-    /// Presses once. Like `Lazy`, it clears the speaker but cannot reach the queue.
-    struct Pressed;
+    /// Presses once. Like `Lazy`, it clears the speaker but cannot reach the queue, and then opens
+    /// the microphone, which takes this long.
+    struct Pressed(Duration);
 
     impl Voice for Pressed {
         fn busy(&self) -> bool {
@@ -460,6 +461,7 @@ mod tests {
         ) -> Result<Option<Output>> {
             talk.press(&mut Script::default(), sink)?;
             sink.clear().unwrap();
+            std::thread::sleep(self.0);
             Ok(None)
         }
 
@@ -484,7 +486,8 @@ mod tests {
                 desktop,
                 shown: Vec::new(),
             };
-            tick_voice(&mut fixture.game, &mut desk, &mut Pressed, desktop).unwrap();
+            let mut voice = Pressed(Duration::ZERO);
+            tick_voice(&mut fixture.game, &mut desk, &mut voice, desktop).unwrap();
             // The runner learns of it with the next events of the game.
             let mut sent = Vec::new();
             (fixture.game)
@@ -500,6 +503,47 @@ mod tests {
             );
             queue.refill(&mut sink, Instant::now()).unwrap();
             assert_eq!((sink.played.len(), sink.pending), (played, 0));
+        }
+    }
+
+    /// The burst of https://github.com/runboubou/boubou/issues/1074.
+    #[test]
+    #[ignore = "needs a sound output"]
+    fn a_real_output_is_silent_after_a_press() {
+        use crate::windows::playback::{
+            Speaker,
+            loopback::{Recorder, tone},
+        };
+        use crate::windows::turn::device::DefaultDevice;
+
+        let recorder = Recorder::open();
+        for desktop in [false, true, false, true] {
+            let mut fixture = DesktopKeyFixture::new();
+            let mut sink = DefaultDevice::new(Speaker::open);
+            sink.reopen(Instant::now()).unwrap();
+            let mut queue = Queue::default();
+            let start = recorder.now();
+            // More than the speaker takes at once.
+            queue.push(tone(10), Some("said"));
+            queue.refill(&mut sink, Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+
+            let mut desk = Desk {
+                runner: &mut Owner::default(),
+                sink: &mut sink,
+                queue: &mut queue,
+                desktop,
+                shown: Vec::new(),
+            };
+            let stop = recorder.now();
+            let mut voice = Pressed(Duration::from_millis(60));
+            tick_voice(&mut fixture.game, &mut desk, &mut voice, desktop).unwrap();
+            desk.queue.refill(desk.sink, Instant::now()).unwrap();
+            // The runner waits this long for an event. The next pass then silences what plays.
+            std::thread::sleep(Duration::from_millis(10));
+            fixture.game.silence(&mut desk).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            recorder.stopped(start, stop);
         }
     }
 

@@ -41,7 +41,10 @@ request loads no real model. Those run later:
 - **By hand**, [qwen-macos.yml](.github/workflows/qwen-macos.yml) checks all
   voices and [liquid-macos.yml](.github/workflows/liquid-macos.yml) runs the
   Liquid tests marked `#[ignore]`. A release runs the Liquid tests too when
-  their code changed.
+  their code changed. After a change to how Windows plays or stops replies,
+  start [windows-sound.yml](.github/workflows/windows-sound.yml) on your branch
+  with `gh workflow run windows-sound.yml --ref <branch>`. It listens to a
+  virtual output.
 
 Three ignored tests stay on a real Mac: `speaker_echo_probe` needs speakers and
 a microphone, and the long Liquid conversation and context renewal tests are too
