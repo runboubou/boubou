@@ -7,8 +7,7 @@ set -euo pipefail
 version=${GITHUB_REF_NAME#v}
 if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
   if [[ "$version" == *-* ]]; then set -- "$@" --prerelease; fi
-  gh release create "$GITHUB_REF_NAME" "$@" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-    --notes-file - --generate-notes < packaging/release-notes.md
+  gh release create "$GITHUB_REF_NAME" "$@" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes
 else
   existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft)
   # A retry can resume a draft created before the distribution hold.

@@ -40,7 +40,7 @@ Choose a pipeline model such as Pocket TTS to use the OpenAI-compatible API. Int
 <details>
 <summary>Try it locally with curl</summary>
 
-Start a local server with the BouBou CLI. With Node.js, install it using `npm install --global boubou`.
+Start a local server with the [BouBou command line](docs/native.md).
 
 ```sh
 boubou serve pocket-tts:english_2026-10 --local

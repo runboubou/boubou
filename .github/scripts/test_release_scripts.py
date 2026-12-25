@@ -26,7 +26,6 @@ if command == "view":
     sys.exit(print(state.read_text()) if state.exists() else 1)
 calls.open("a").write(" ".join([command, tag, *args]) + "\\n")
 if command == "create":
-    pathlib.Path("notes").write_text(sys.stdin.read())
     release = {{"isDraft": "--draft" in args, "assets": assets}}
 else:
     release = json.loads(state.read_text())
@@ -78,11 +77,10 @@ class Publish(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
-        for folder in ("bin", "release", "packaging"):
+        for folder in ("bin", "release"):
             (self.work / folder).mkdir()
         (self.work / "bin/gh").write_text(GH)
         (self.work / "bin/gh").chmod(0o755)
-        (self.work / "packaging/release-notes.md").write_bytes((ROOT / "packaging/release-notes.md").read_bytes())
         for name in (RUNNER, INSTALLER):
             (self.work / "release" / name).write_bytes(name.encode())
 
@@ -111,9 +109,6 @@ class Publish(unittest.TestCase):
             self.assertIn(flag, create.split())
         self.assertFalse(self.release()["isDraft"])
         self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
-        notes = (self.work / "notes").read_text()
-        self.assertIn("npm 12", notes)
-        self.assertNotIn(".tar.gz", notes)
 
     def test_a_stable_version_is_no_prerelease(self):
         self.assertEqual(self.publish("v1.2.3"), (True, ["create", "edit"]))
@@ -142,11 +137,11 @@ class Publish(unittest.TestCase):
 
 
 class ReleaseJob(unittest.TestCase):
-    def test_a_release_with_a_reused_runner_checks_but_withholds_the_archives(self):
+    def test_a_release_with_a_published_runner_checks_but_withholds_the_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
 
         def commands(step):
-            return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)\n {{6}}\S", workflow, re.S)[1])
+            return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)(?:\n {{6}}\S|\Z)", workflow, re.S)[1])
 
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
@@ -163,7 +158,7 @@ class ReleaseJob(unittest.TestCase):
             (temporary / "gh").chmod(0o755)
             (temporary / "runner").write_bytes(b"runner")
             env = {"PATH": f"{temporary}:{os.environ['PATH']}", "GITHUB_REF_NAME": "v1.2.3-beta.4",
-                   "GITHUB_REPOSITORY": "o/r", "VERSION": "1.2.3-beta.4", "MAC_ARCHIVE": digest(MAC.encode()),
+                   "GITHUB_REPOSITORY": "o/r", "MAC_ARCHIVE": digest(MAC.encode()),
                    "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": "",
                    "RUNNER_URL": (temporary / "runner").as_uri(), "RUNNER_SHA": digest(b"runner")}
             for step in ("Check the command-line archives", "Publish the checked release assets"):

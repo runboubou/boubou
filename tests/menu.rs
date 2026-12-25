@@ -79,7 +79,6 @@ fn menu(program: &Path, cache: &Path) -> (Child, Terminal) {
         .arg("--cache-dir")
         .arg(cache)
         .env("TERM", "xterm-256color")
-        .env("BOUBOU_NO_UPDATE_CHECK", "1")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .stdin(slave.try_clone().unwrap())
@@ -122,7 +121,7 @@ fn a_start_without_arguments_opens_the_menu_and_runs_a_pasted_model() {
     );
     terminal.send(b"\x1b[A\r");
     terminal.expect("Paste a run command");
-    terminal.send(b"npx boubou@beta run LFM3-Audio-2B --offline\r");
+    terminal.send(b"boubou run LFM3-Audio-2B --offline\r");
     terminal.expect("offline mode is enabled");
     assert!(terminal.output.contains("recheck this computer"));
     let status = finish(&mut child, &mut terminal);

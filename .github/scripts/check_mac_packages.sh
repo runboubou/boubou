@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build this commit's Mac packages and check them. A pull request loads no model. After the merge, the team's Mac
+# Build this commit's Mac archive and check it. A pull request loads no model. After the merge, the team's Mac
 # also loads two voices and stops their replies.
 #
-#   check_mac_packages.sh build WORK    build and install the packages; needs the network
+#   check_mac_packages.sh build WORK    build and unpack the archive; needs the network
 #   check_mac_packages.sh check WORK    everything that needs no model, offline
 #   check_mac_packages.sh voices WORK   pull two voices, then speak, listen and stop replies with them offline
 #
@@ -23,13 +23,13 @@ key() {
 
 mkdir -p "$2"
 work=$(cd "$2" && pwd -P)
-version=$(jq -er .version packaging/package.json)
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 dist="target/dist/$(git rev-parse HEAD | cut -c 1-7)"
-modules="$work/npm/node_modules"
-cli="$modules/.bin/boubou"
-bundle="$modules/boubou-darwin-arm64/qwen"
+archive="$dist/boubou-$version-darwin-arm64.tar.gz"
+cli="$work/cli/boubou"
+bundle="$work/cli/qwen"
 profiles=(qwen3-tts:0.6b-customvoice pocket-tts:english_2026-10)
-export BOUBOU_HOME="$work/cache" BOUBOU_NO_UPDATE_CHECK=1
+export BOUBOU_HOME="$work/cache"
 
 # Run commands side by side, each with its name before its output. Fails if one failed.
 together() {
@@ -52,7 +52,7 @@ keep() {
 
 runner() {
   [ -f "$work/qwen/models.json" ] || python3 -B packaging/qwen/lock_models.py "$work/qwen/models.json"
-  # npm cannot carry the runner. The Release workflow uploads a new one to this address.
+  # The archive leaves out the runner. The Release workflow uploads a new one to this address.
   python3 -B packaging/qwen/build_runner.py "$work/qwen" \
     --url "https://github.com/runboubou/boubou/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
 }
@@ -65,26 +65,15 @@ binary() {
 explain() { trap 'echo "::error::failed: $BASH_COMMAND"' ERR; }
 
 build() {
-  [ ! -e "$dist" ] || { echo "The packages of this commit exist already: $root/$dist"; exit 1; }
+  [ ! -e "$dist" ] || { echo "The archive of this commit exists already: $root/$dist"; exit 1; }
   explain
   local kept
   kept="$work/kept/$(key)"
   mkdir "$work/qwen"
   [ ! -d "$kept" ] || cp -c "$kept"/* "$work/qwen/"
   together runner binary
-  python3 -B packaging/build-macos.py --format both --qwen "$work/qwen"
-
-  # Before publishing, the Mac package comes from its tarball, not the registry.
-  npm install --prefix "$work/npm" --no-audit --no-fund --ignore-scripts \
-    "$root/$dist/boubou-$version.tgz" "$root/$dist/boubou-darwin-arm64-$version.tgz"
-  test "$("$cli" --version)" = "boubou $version"
-  "$cli" run --help
-  "$cli" list | LC_ALL=C sort > "$work/list"
-  grep -Fx LFM3-Audio-2B "$work/list"
-  # It offers every voice in the catalog.
-  jq -r '.profiles[]' packaging/qwen/catalog.json | LC_ALL=C sort | LC_ALL=C comm -23 - "$work/list" > "$work/missing"
-  cat "$work/missing"
-  test ! -s "$work/missing"
+  python3 -B packaging/build-macos.py --qwen "$work/qwen"
+  smoke "$archive" --prepare-for-inference "$work/cli" "$work/qwen/runner.tar.gz"
 
   # The runner as `pull` installs it. A copy that is here already must be the same, file for file.
   if ! installed; then
@@ -117,7 +106,7 @@ voices() {
     python "$root/packaging/qwen/smoke_stopped_reply.py" "$cli" "$id" || status=1
     "$cli" doctor "$id" || status=1
   done
-  bash .github/scripts/check_native_pocket.sh "$root/$dist/native" "$(locks)" "$BOUBOU_HOME" || status=1
+  bash .github/scripts/check_native_pocket.sh "$root/$dist" "$(locks)" "$BOUBOU_HOME" || status=1
   return "$status"
 }
 # Downloads resume from the partial file, so a dropped connection only costs a retry.
@@ -145,15 +134,15 @@ actions() { python "$root/packaging/qwen/test_actions.py"; }
 routes() { python "$root/packaging/qwen/test_input_routes.py" "$bundle/voice.py"; }
 prompts() { python "$root/packaging/qwen/test_prompt_cache.py" "$bundle/voice.py"; }
 speech() { python "$root/packaging/qwen/test_speech.py" "$bundle/mac.py"; }
-native() {
+smoke() {
   local locks
   read -r -a locks <<< "$(locks)"
-  python3 -B packaging/qwen/smoke_native_cli.py "$work/$dist/native/boubou-$version-darwin-arm64.tar.gz" \
-    --manifest-sha256 "${locks[@]}"
+  python3 -B packaging/qwen/smoke_native_cli.py "$@" --manifest-sha256 "${locks[@]}"
 }
+native() { smoke "$work/$archive"; }
 
 check() {
-  # The packages must not need the folder that built them.
+  # The archive must not need the folder that built it.
   mv target "$work/"
   trap 'mv "$work/target" "$root/"' EXIT
   sw_vers -productVersion

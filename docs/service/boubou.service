@@ -1,15 +1,12 @@
 # A systemd user service for Boubou's voice API. See docs/service.md.
-# Install: copy to ~/.config/systemd/user/boubou.service, replace the paths, then run
+# Install: copy to ~/.config/systemd/user/boubou.service, replace the path if yours differs, then run
 #   systemctl --user daemon-reload && systemctl --user enable --now boubou
 [Unit]
 Description=Boubou voice API
 
 [Service]
-# The npm launcher is a node script, so node must be on PATH.
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/local/bin/boubou serve kokoro:82m --headless --offline
-# For a native copy, delete the two lines above and use this one. %h is your home folder.
-#ExecStart=%h/.local/opt/boubou/boubou serve kokoro:82m --headless --offline
+# %h is your home folder.
+ExecStart=%h/.local/opt/boubou/boubou serve kokoro:82m --headless --offline
 StandardInput=null
 # Signal Boubou alone, so it can finish requests before it stops its voice runner.
 KillMode=mixed
