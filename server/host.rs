@@ -1,5 +1,5 @@
 //! Bind the selected operations and supervise service recovery.
-mod chat;
+pub(crate) mod chat;
 use crate::progress::{self, Step};
 use anyhow::{Result, ensure};
 pub use boubou_runtime::models::install::*;
@@ -333,7 +333,6 @@ fn serve_with(
     }
     let public_id = if pipeline.is_empty() { id } else { "custom" };
     let (installed, dir) = prepare()?;
-    let entry = entry(&dir)?;
     // Pipeline options may name any model, so only they let the runner reach the Hub.
     let hub = !(offline || pipeline.is_empty());
     let headless = options.headless;
@@ -349,32 +348,31 @@ fn serve_with(
     let temporary = temporary.transpose()?;
     // Prepared once. A replacement starts from the same files.
     let command = || {
-        let mut command = chat::Server::command(installed.join("bin/python3"));
-        command
-            .args(["-I", "-B"])
-            .arg(&entry)
-            .arg(id)
-            .arg(cache.join("qwen"))
-            .arg(dir.join("models.json"));
-        // Later options replace earlier ones: the voice replaces the model's own speaker, and
-        // pipeline options replace both.
-        voices.configure(&mut command, id, cache, explicit_language, pipeline);
-        command
-            .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" })
-            .env_remove("BOUBOU_DECISION_MODEL");
+        let mut command = conversation(
+            &installed,
+            &dir,
+            id,
+            cache,
+            voices,
+            explicit_language,
+            pipeline,
+        )?;
+        if hub {
+            command.env("HF_HUB_OFFLINE", "0");
+        }
         if let Some(dir) = &decision {
             command.env("BOUBOU_DECISION_MODEL", dir);
         }
         if let Some(temporary) = &temporary {
             command.env("TMPDIR", &temporary.0);
         }
-        command
+        anyhow::Ok(command)
     };
     // A model that the Hub client fetches first can take long to arrive.
     let patience = Duration::from_secs(if hub { 3600 } else { 300 });
 
     let launch = || {
-        let (server, _) = Server::start(command(), patience, false, stopped)?;
+        let (server, _) = Server::start(command()?, patience, false, stopped)?;
         Ok(server)
     };
     let mut server = launch().map_err(|error| {
@@ -415,4 +413,4 @@ fn serve_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

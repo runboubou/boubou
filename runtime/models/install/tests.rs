@@ -1,4 +1,6 @@
 use super::*;
+use crate::{stt::transcription_command, voices as library};
+use std::time::Duration;
 
 /// The codes `command` gives its runner. `Some(None)` keeps out those of the shell.
 fn language_codes(command: &Command) -> Option<Option<&std::ffi::OsStr>> {
@@ -1354,6 +1356,14 @@ assert local["cloned"](local["OWN"]) == expected
                 env.next(),
                 Some(("BOUBOU_PUBLIC_VOICES".as_ref(), list.as_ref()))
             );
+            let (name, offered) = env.next().unwrap();
+            assert_eq!(name, "BOUBOU_REALTIME_VOICES");
+            let ids: Vec<(String, String)> =
+                serde_json::from_str(offered.to_str().unwrap()).unwrap();
+            assert_eq!(ids[0], ("ryan".into(), "Ryan".into()));
+            assert_eq!(ids.len(), profiles::VOICES.len());
+            assert!(ids.iter().all(|(id, name)| *id == name.to_lowercase()
+                && profiles::VOICES.iter().any(|(given, _)| given == name)));
             assert_eq!(args, ["--qwen3_tts_speaker", "Ryan"]);
         } else {
             assert!(args.is_empty());
@@ -1448,7 +1458,22 @@ with tempfile.TemporaryDirectory() as work:
             .filter(|key| *key != "BOUBOU_LANGUAGE_CODES")
             .collect();
         set.sort();
-        let mut expected = ["BOUBOU_PUBLIC_VOICES", "BOUBOU_SHARED_VOICE", reader];
+        let realtime = runner
+            .get_envs()
+            .find(|(key, _)| *key == "BOUBOU_REALTIME_VOICES")
+            .unwrap()
+            .1
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!realtime.contains("granny"));
+        assert!(!realtime.contains(voices.share.as_ref().unwrap().id()));
+        let mut expected = [
+            "BOUBOU_PUBLIC_VOICES",
+            "BOUBOU_REALTIME_VOICES",
+            "BOUBOU_SHARED_VOICE",
+            reader,
+        ];
         expected.sort();
         assert_eq!(set, expected);
         for argument in runner.get_args().skip(6) {

@@ -11,6 +11,18 @@
       }
     }
   },
+  "earshot-1.2.2": {
+    "texts": {
+      "LICENSE-APACHE": {
+        "url": "https://raw.githubusercontent.com/pykeio/earshot/c400f15bd232dda30a297eec90235bd09066cab7/LICENSE-APACHE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "LICENSE-MIT": {
+        "url": "https://raw.githubusercontent.com/pykeio/earshot/c400f15bd232dda30a297eec90235bd09066cab7/LICENSE-MIT",
+        "sha256": "e5f6595150dbac6fc41562928efd16df2786c000ee55614647249705d8746703"
+      }
+    }
+  },
   "Velopack": {
     "texts": {
       "LICENSE": {

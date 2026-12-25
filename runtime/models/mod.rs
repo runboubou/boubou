@@ -13,5 +13,7 @@ pub mod integrity;
 #[cfg(unix)]
 pub mod profiles;
 
+#[cfg(unix)]
+pub mod catalog;
 #[cfg(any(windows, test, feature = "test-support"))]
 pub mod windows;

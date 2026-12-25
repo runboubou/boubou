@@ -22,6 +22,20 @@ impl AppVoices {
         others.find(|(name, _)| name.eq_ignore_ascii_case(asked))
     }
 
+    /// The same ordered list for discovery and inference. The first voice is the default.
+    pub fn choices(&self) -> impl Iterator<Item = (String, Option<&str>)> {
+        let startup = (
+            self.startup.to_ascii_lowercase(),
+            self.find(&self.startup).map(|(_, v)| v.as_str()),
+        );
+        std::iter::once(startup).chain(
+            self.others
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(&self.startup))
+                .map(|(name, voice)| (name.to_ascii_lowercase(), Some(voice.as_str()))),
+        )
+    }
+
     /// The engine's name for the voice that the app asked for, `None` for the startup voice.
     /// An error means that this run does not offer it.
     #[allow(clippy::result_unit_err)]

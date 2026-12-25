@@ -338,7 +338,7 @@ impl Voices {
     pub fn configure(
         &self,
         command: &mut Command,
-        id: &str,
+        id: &'static str,
         cache: &Path,
         explicit_language: bool,
         pipeline: &[String],
@@ -351,6 +351,7 @@ impl Voices {
             "BOUBOU_VOICES_DIR",
             "BOUBOU_VOICES",
             "BOUBOU_PUBLIC_VOICES",
+            "BOUBOU_REALTIME_VOICES",
             "BOUBOU_VOICE",
             "BOUBOU_CLONER",
             "BOUBOU_VOXCPM",
@@ -364,6 +365,11 @@ impl Voices {
         // Give the reader the same default and IDs the gateway lists.
         if let Some(list) = &self.public {
             command.env("BOUBOU_PUBLIC_VOICES", list);
+            let offered = self.for_apps(id, explicit_language, pipeline);
+            if offered.startup != "custom" {
+                let choices = offered.choices().collect::<Vec<_>>();
+                command.env("BOUBOU_REALTIME_VOICES", json!(choices).to_string());
+            }
         }
         command.envs(self.readers.iter().copied());
         if let Some(share) = &self.share {

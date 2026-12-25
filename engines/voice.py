@@ -1419,11 +1419,14 @@ class KeptPrompt:
             raise
 
 
-def order_replies(unit, link_line=None):
-    """Admit one reply at a time. Its model and voice can still stream together."""
+def order_replies(unit, link_line=None, voices=None):
+    """Admit one reply at a time. Its model and voice can still stream together.
+
+    `voices` maps the voice IDs that a public session can choose to the engine's names, as for keep_startup_voice()."""
     import logging
     import socket
     import threading
+    from copy import copy
     from types import SimpleNamespace
 
     import numpy as np
@@ -2053,8 +2056,23 @@ def order_replies(unit, link_line=None):
             processor._reset_response()
             yield item
 
+    def engine_voice(item):
+        """The sentence with the engine's name for the voice that its session chose by ID."""
+        config = item.runtime_config
+        chosen = _session_voice(config) if config is not None else None
+        if chosen not in voices or voices[chosen] == chosen:
+            return item
+        # Only this sentence gets the name. The session keeps the ID.
+        session = config.session.model_copy(deep=True)
+        session.audio.output.voice = voices[chosen]
+        item = copy(item)
+        item.runtime_config = config.model_copy(update={"session": session})
+        return item
+
     def synthesize(item):
         nonlocal heard
+        if voices and isinstance(item, TTSInput):
+            item = engine_voice(item)
         key = item.response_key
         if isinstance(item, EndOfResponse):
             # Even a cancelled reply's end passes through the same FIFO after
@@ -2415,9 +2433,24 @@ RUNNER_RULES = (
 )
 
 
-def keep_startup_voice(dispatch, pictures=False):
-    """Reject public voice choices, unusable settings and pictures before the runner merges settings, adds an item
-    or queues a reply. Allow `pictures` if the owner chose a language model that gets them."""
+def _session_voice(config):
+    """The voice that a session's settings name, or None for the startup voice."""
+    audio = config.session.audio
+    return audio.output.voice if audio is not None and audio.output is not None else None
+
+
+# The only field in which a public session chooses its voice.
+_CHOICE = "session.audio.output.voice"
+
+
+def keep_startup_voice(dispatch, pictures=False, voices=None):
+    """Reject unoffered voice choices, unusable settings and pictures before the runner merges settings, adds an item
+    or queues a reply. Allow `pictures` if the owner chose a language model that gets them.
+
+    `voices` maps each voice ID that a public session can choose, the startup voice first, to the engine's name for
+    it. A session keeps the ID in its settings, so the app gets it back, until its conversation starts."""
+    voices = voices or {}
+
     def requested(raw):
         kind = raw.get("type")
         if kind not in ("session.update", "response.create"):
@@ -2428,14 +2461,35 @@ def keep_startup_voice(dispatch, pictures=False):
             return field, {}  # Let the runner report malformed settings and invalid_session_type.
         return field, settings
 
-    def voice_field(raw):
+    def read(raw, param):
         field, settings = requested(raw)
-        audio = settings.get("audio")
-        output = audio.get("output") if isinstance(audio, dict) else None
-        if isinstance(output, dict) and output.get("voice") is not None:
-            return field + ".audio.output.voice"
-        if settings.get("voice") is not None:
-            return field + ".voice"
+        root, *keys = param.split(".")
+        value = settings if root == field else None
+        for key in keys:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value
+
+    def refused_voice(unit, session_id, raw):
+        """The first voice field that cannot speak for this session, with its error code and message."""
+        field = requested(raw)[0]
+        for param in (f"{field}.audio.output.voice", f"{field}.voice"):
+            if (name := read(raw, param)) is None:
+                continue
+            if not voices:
+                return param, "unsupported_parameter", "Omit the voice field to use the startup voice."
+            if param != _CHOICE:
+                return param, "unsupported_parameter", f"Choose the voice in {_CHOICE} with session.update."
+            if not isinstance(name, str):
+                return param, "unsupported_parameter", f"{param} must be a voice ID."
+            chosen = name.lower() if name.isascii() else ""
+            if chosen not in voices:
+                return param, "invalid_value", f"{param} must be one of {', '.join(voices)}, or omitted."
+            # The voice is part of the setup. Each reply and the history keep the one that spoke first.
+            state = unit.service._state(session_id)
+            config, startup = state.runtime_config, voices[next(iter(voices))]
+            started = config.chat.buffer or state.in_response or state.response_pending
+            if started and (voices[chosen] or startup) != (voices.get(_session_voice(config)) or startup):
+                return param, "invalid_value", "The voice cannot change once the conversation has started."
 
     def picture_field(raw):
         """The first picture in a new item or in a reply's own input. No packaged language model can see one."""
@@ -2450,28 +2504,19 @@ def keep_startup_voice(dispatch, pictures=False):
                     return f"{path}.content[{at}].type"
 
     def refused_setting(raw):
-        field, settings = requested(raw)
-
-        def read(param):
-            root, *keys = param.split(".")
-            value = settings if root == field else None
-            for key in keys:
-                value = value.get(key) if isinstance(value, dict) else None
-            return value
-
         for param, accepts, expected, code in SETTING_RULES:
-            if (value := read(param)) is not None and not accepts(value):
+            if (value := read(raw, param)) is not None and not accepts(value):
                 return param, code, f"{param} must be {expected}.", "invalid_request_error"
         for param, accepts, expected, error_type in RUNNER_RULES:
-            value = read(param)
-            missing = value is None and param == _DETECTION + ".type" and read(_DETECTION) is not None
+            value = read(raw, param)
+            missing = value is None and param == _DETECTION + ".type" and read(raw, _DETECTION) is not None
             if missing or value is not None and not accepts(value):
                 return param, "invalid_value", f"{param} must be {expected}.", error_type
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         public, error_type = transport_kind == "websocket", "invalid_request_error"
-        if public and (param := voice_field(raw)):
-            code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
+        if public and (refused := refused_voice(unit, session_id, raw)):
+            param, code, message = refused
         elif public and (refused := refused_setting(raw)):
             param, code, message, error_type = refused
         elif public and requested(raw)[1].get("truncation") == "disabled" and _dropping_model(unit) is None:
@@ -2480,6 +2525,12 @@ def keep_startup_voice(dispatch, pictures=False):
         elif public and not pictures and (param := picture_field(raw)):
             code, message = "unsupported_parameter", "BouBou cannot see pictures. Send text instead."
         else:
+            if public and (name := read(raw, _CHOICE)) is not None:
+                # Keep the ID as the voice list spells it. The voice turns it into the engine's name.
+                settings = raw["session"]
+                audio = settings["audio"]
+                output = {**audio["output"], "voice": name.lower()}
+                raw = {**raw, "session": {**settings, "audio": {**audio, "output": output}}}
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         event = unit.service.make_error(message, error_type)
         event.error.code, event.error.param = code, param
@@ -3345,12 +3396,16 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False
         load_decider, link=bool(link_key)
     )
     link_line = None
+    # The voices a public session can choose: a JSON object from each ID, the startup voice first, to the engine's
+    # name for it. The game link chooses engine names itself.
+    voices = dict(json.loads(os.environ.pop("BOUBOU_REALTIME_VOICES", "[]")))
     if link_key:
         link_line = link_speech(link_key)
+        voices = {}
     else:
         # Refuse voice fields first, then count before tool negotiation can load a decision model.
         websocket_router._dispatch_client_event = keep_startup_voice(
-            fit_context(websocket_router._dispatch_client_event), pictures)
+            fit_context(websocket_router._dispatch_client_event), pictures, voices)
         print_literally()
 
     ordered = False
@@ -3367,7 +3422,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False
         for unit in pool:
             if (service := getattr(unit, "service", None)) is not None:
                 service.reply_languages = reply_languages(unit, language)
-            if not order_replies(unit, link_line):
+            if not order_replies(unit, link_line, voices):
                 decision_dir = None
             if not link_key and not ordered:
                 websocket_router._dispatch_client_event = _order_preparations(

@@ -32,6 +32,9 @@ tar.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+boubou-server.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
 cpal = { version = "0.18", features = ["realtime"] }
