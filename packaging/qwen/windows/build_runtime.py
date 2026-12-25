@@ -135,9 +135,11 @@ def stage_scripts(site):
         shutil.copyfile(HERE.parent / name, site / name)
 
 
-def build(output, test_model=None):
+def build(output, test_model=None, downloads=None):
     if output.exists():
         raise FileExistsError(f"Runtime output already exists: {output}")
+    if downloads is not None:
+        downloads.mkdir()
     if test_model is not None:
         # mkdir can create a parent that resolve() drops at a later "..".
         for path, other in ((output, test_model), (test_model, output)):
@@ -166,7 +168,7 @@ def build(output, test_model=None):
         stage_scripts(site)
         data = root / "nltk_data"
         for name, digest in ARCHIVES.items():
-            package = stage / "nltk.zip"
+            package = stage / f"{Path(name).name}.zip"
             download(NLTK + name + ".zip", digest, package)
             with zipfile.ZipFile(package) as archive:
                 archive.extractall(data / Path(name).parent)
@@ -179,6 +181,13 @@ def build(output, test_model=None):
             with test_model.open("xb") as stream:
                 cleanup.callback(test_model.unlink, missing_ok=True)
                 stream.write(model)
+        if downloads is not None:
+            # The layout that build_inventory.py reads.
+            (stage / "wheels").rename(downloads / "wheels")
+            sources = downloads / "sources"
+            sources.mkdir()
+            for path in (python, stage / "redist.vsix", *(stage / f"{Path(name).name}.zip" for name in ARCHIVES)):
+                path.rename(sources / path.name)
         root.rename(output)
         cleanup.pop_all()
 
@@ -187,5 +196,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="New directory for the private Python")
     parser.add_argument("--test-model", type=Path, help="Save the ONNX wheel's test graph to a new file outside Python")
+    parser.add_argument("--downloads", type=Path,
+                        help="Keep the wheels and archives in this new directory, for build_inventory.py")
     args = parser.parse_args()
-    build(args.output, args.test_model)
+    build(args.output, args.test_model, args.downloads)
