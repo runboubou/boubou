@@ -7,7 +7,7 @@ from pathlib import Path
 from build_llama import verify_file
 from parakeet import is_reparse_point
 
-# Git LFS pointer at the same revision as the Linux lock in ../lock_models.py.
+# Git LFS pointer at the same revision as the Linux lock in ../model-sources.json.
 SOURCE = (
     "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/"
     "e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"

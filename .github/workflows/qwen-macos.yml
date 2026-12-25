@@ -12,6 +12,7 @@ on:
       - 'engines/smoke.py'
       - 'engines/requirements-macos.lock'
       - 'engines/lock_models.py'
+      - 'engines/model-sources.json'
       - 'engines/catalog.json'
       - 'engines/runtimes.json'
       - 'Cargo.lock'

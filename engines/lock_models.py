@@ -20,132 +20,45 @@ LFS = re.compile(
 
 # The profiles and stock voices Boubou offers, which runtime/models/profiles.rs reads too.
 CATALOG = json.loads((Path(__file__).resolve().parent / "catalog.json").read_text())
+# The pinned repositories those profiles run, in the order models.json lists them:
+# - mac: the MLX conversions, whole or by file, then the original cards for attribution.
+# - linux: upstream's CUDA engines, which are nano-parakeet, llama.cpp and Kokoro's PyTorch package. A file
+#   without a profile serves every Linux profile.
+# - shared: weights both runners load the same way. Change these revisions only with their packages: ptts
+#   0.4.0 lists phonon-voices at startup, and its Hub client ignores HF_HUB_OFFLINE but returns a file cached
+#   at an exact commit without connecting; supertonic 1.3.1 loads the revision it pins, whose stub config.json
+#   marks the snapshot for voice.py; ChatTTS 0.2.5 checks its assets against its own hashes.
+# - whisper, whisper-tiny: the recognizers only the Mac runner has.
+# - clone: what reads a cloned voice. Qwen3-TTS Base weights do, in the size of the entry that speaks;
+#   CustomVoice weights cannot. VoxCPM2 reads the twenty languages it speaks and Qwen3-TTS does not.
+#   Boubou downloads them only for a cloned voice.
+SOURCES = json.loads((Path(__file__).resolve().parent / "model-sources.json").read_text())
+REVISIONS = SOURCES["revisions"]
+# The Mac profiles that also have an entry with Whisper instead of Parakeet.
+WHISPER_PROFILES = SOURCES["whisper_profiles"]
+# The names of the voice files a source lists by "voices". The first letter of a Kokoro voice is its
+# language. Parakeet hears no Hindi, Japanese or Mandarin, and Linux has no Whisper.
+VOICES = {
+    "kokoro": CATALOG["kokoro"],
+    "kokoro-linux": [voice for voice in CATALOG["kokoro"] if voice[0] not in "hjz"],
+    "supertonic": CATALOG["supertonic"],
+    "phonon": [voice["id"] for voice in CATALOG["phonon"]],
+}
 
-# Kokoro-82M's voices. The first letter of a name is its language. Parakeet hears American and British
-# English, Spanish, French, Italian and Brazilian Portuguese; Whisper, which only the Mac runner has, also
-# hears Hindi, Japanese and Mandarin.
-KOKORO_VOICES = CATALOG["kokoro"]
-
-# The MLX repositories contain one conversion each, including the nested TTS codec.
-# Kokoro ships its card, weights and voices, not samples.
-MODELS = [
-    ("parakeet-tdt-0.6b-v3", "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15", None, None),
-    ("Qwen3.5-4B-4bit", "0e7ffd5c629ef7719d4cbc04069232580bfa9d9c", None, None),
-    ("Qwen3.5-2B-4bit", "674aaa7240b91e8012fcad5d791b7dfe5ba90207", None, None),
-    ("Qwen3.5-9B-4bit", "8b2b98c00a6b4d291155e4890773ca8f769aee53", None,
-     {"README.md", "chat_template.jinja", "config.json", "model-00001-of-00002.safetensors",
-      "model-00002-of-00002.safetensors", "model.safetensors.index.json",
-      "preprocessor_config.json", "processor_config.json", "tokenizer.json",
-      "tokenizer_config.json", "video_preprocessor_config.json", "vocab.json"}),
-    ("Qwen3.5-27B-4bit", "45797d2985a12c55e6473686e9ea91b95e959553", None,
-     {"README.md", "chat_template.jinja", "config.json", "generation_config.json",
-      "model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors",
-      "model-00003-of-00003.safetensors", "model.safetensors.index.json",
-      "preprocessor_config.json", "processor_config.json", "tokenizer.json",
-      "tokenizer_config.json", "video_preprocessor_config.json", "vocab.json"}),
-    ("Qwen3-TTS-12Hz-0.6B-CustomVoice-6bit", "7dc92af14613355896fcab13b268c19ede233139", "qwen3-tts:0.6b-customvoice", None),
-    ("Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit", "1c6c0ff58c43afa8df571facde2efa077efd85e2", "qwen3-tts:1.7b-customvoice", None),
-    ("Kokoro-82M-bf16", "a71e4d38b236d968966a2002c4c895dbd12b1c3c", "kokoro:82m",
-     {"README.md", "config.json", "kokoro-v1_0.safetensors", *(f"voices/{v}.safetensors" for v in KOKORO_VOICES)}),
-]
-# Retain original attribution alongside the MLX model cards.
-ORIGINALS = [
-    ("nvidia/parakeet-tdt-0.6b-v3", "541d1f99c6b0c3cd0b11a95167540bb8edefd82b", {"README.md"}, None),
-    ("Qwen/Qwen3.5-4B", "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a", {"LICENSE", "README.md"}, None),
-    ("Qwen/Qwen3.5-2B", "15852e8c16360a2fea060d615a32b45270f8a8fc", {"LICENSE", "README.md"}, None),
-    ("Qwen/Qwen3.5-9B", "c202236235762e1c871ad0ccb60c8ee5ba337b9a", {"LICENSE", "README.md"}, None),
-    ("Qwen/Qwen3.5-27B", "fc05daec18b0a78c049392ed2e771dde82bdf654", {"LICENSE", "README.md"}, None),
-    ("Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "85e237c12c027371202489a0ec509ded67b5e4b5", {"README.md"}, "qwen3-tts:0.6b-customvoice"),
-    ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "0c0e3051f131929182e2c023b9537f8b1c68adfe", {"README.md"}, "qwen3-tts:1.7b-customvoice"),
-    ("hexgrad/Kokoro-82M", "f3ff3571791e39611d31c381e3a41a3af07b4987", {"README.md"}, "kokoro:82m"),
-]
-# Qwen3-TTS Base weights clone a voice; CustomVoice weights cannot. A Qwen3-TTS entry reads a cloned
-# voice with the Base weights of its own size. `boubou clone` holds Whisper, which writes down what an
-# uploaded clip says, and adds the Base weights of the size Boubou chose for the computer. Nobody else
-# downloads them.
+# `boubou clone` holds Whisper, which writes down what an uploaded clip says.
 CLONE = "qwen3-tts:clone"
-BASE = [
-    ("0.6B", "4e44ed4bcee28a0f89a493e07bde16e6dccd43eb", "5d83992436eae1d760afd27aff78a71d676296fc"),
-    ("1.7B", "34ff5318365b59cba9c03ff729f2eee0814caf72", "fd4b254389122332181a7c3db7f27e918eec64e3"),
-]
-# VoxCPM2 (Apache-2.0) reads the voices cloned in the twenty languages it speaks and Qwen3-TTS does
-# not, from the recording and its words. A Qwen3-TTS entry or `boubou clone` fetches it once such a
-# voice exists: the MLX 8-bit weights, and the original card for its license.
-# OmniVoice reads the remaining languages with the same files as its standalone profile.
+# OmniVoice reads the voices cloned in the other languages Whisper hears, with the files its own entry
+# runs.
 OMNIVOICE_CLONE = "omnivoice:clone"
-VOXCPM = ("voxcpm2:2b", "VoxCPM2-8bit", "d52725898a0675703f7f9ddc5a4d1a3cdbb99032",
-          {"README.md", "config.json", "model.safetensors", "special_tokens_map.json", "tokenizer.json",
-           "tokenizer_config.json"},
-          "openbmb/VoxCPM2", "7936080b41163874f38610f46f438e2c0757f9fd")
-# ptts 0.4.0 defaults: its checkpoint, read locally (q8 weights, tokenizer, default voice), and its
-# voice catalog, which the upstream handler lists at startup. The Hub client ptts uses ignores
-# HF_HUB_OFFLINE, but returns a file cached at an exact commit without connecting.
-# The catalog's English voices, by name and voice ID, the ones the English checkpoint speaks with.
-PHONON_VOICES = [(voice["name"], voice["id"]) for voice in CATALOG["phonon"]]
-PHONON = [
-    ("gradium/phonon-31m-en", "8c64b55ec301728e2d1695bfea87a08a267d0c2d",
-     {"README.md", "config.json", "default-voice.safetensors", "model.q8.gguf", "tokenizer.json"}, "phonon:31m-en"),
-    ("gradium/phonon-voices", "da6c9ec0d47be8df5c87c730a3aa97187f3229c3",
-     {"voices.jsonl", *(f"voices/{voice_id}.safetensors" for _, voice_id in PHONON_VOICES)}, "phonon:31m-en"),
-]
-# supertonic 1.3.1 loads the revision it pins from one directory: the ONNX graphs, their configs and
-# the voice styles, M1 the upstream default. The stub config.json marks the snapshot for voice.py.
-SUPERTONIC_VOICES = CATALOG["supertonic"]
-SUPERTONIC = ("Supertone/supertonic-3", "724fb5abbf5502583fb520898d45929e62f02c0b",
-              {"LICENSE", "README.md", "config.json", "onnx/tts.json", "onnx/unicode_indexer.json",
-               "onnx/duration_predictor.onnx", "onnx/text_encoder.onnx", "onnx/vector_estimator.onnx",
-               "onnx/vocoder.onnx", *(f"voice_styles/{v}.json" for v in SUPERTONIC_VOICES)}, "supertonic:3")
-# The assets ChatTTS 0.2.5 checks against its own hashes and loads; the card states the CC BY-NC 4.0 terms.
-CHATTTS = ("2Noise/ChatTTS", "1a3c04a8b0651689bd9242fbb55b1f4b5a9aef84",
-           {"README.md", "asset/Decoder.safetensors", "asset/DVAE.safetensors", "asset/Embed.safetensors",
-            "asset/Vocos.safetensors", "asset/gpt/config.json", "asset/gpt/model.safetensors",
-            "asset/tokenizer/special_tokens_map.json", "asset/tokenizer/tokenizer_config.json",
-            "asset/tokenizer/tokenizer.json"}, "chattts:en")
-# English entry points; wider language coverage is tracked separately in Issue #34.
-MMS = ("facebook/mms-tts-eng", "c71de0fe7204c83f1c10820a7d696d0b450048ba",
-       {"README.md", "config.json", "model.safetensors", "special_tokens_map.json",
-        "tokenizer_config.json", "vocab.json"}, "mms-tts:eng")
-OMNIVOICE = ("k2-fsa/OmniVoice", "c5fdb5ccb189668d56333f77ba2629f4cd7535f4",
-             {"README.md", "chat_template.jinja", "config.json", "model.safetensors",
-              "tokenizer.json", "tokenizer_config.json", "audio_tokenizer/LICENSE",
-              "audio_tokenizer/README.md", "audio_tokenizer/config.json",
-              "audio_tokenizer/model.safetensors", "audio_tokenizer/preprocessor_config.json"},
-             "omnivoice:0.6b")
 # Every Pocket TTS stock config except `english`, an alias of english_2026-10.
 POCKET = "kyutai/pocket-tts-without-voice-cloning"
 POCKET_CONFIGS = [profile.removeprefix("pocket-tts:") for profile in CATALOG["profiles"]
                   if profile.startswith("pocket-tts:")]
 # The SDK's default preset voice for each language, from the revision the SDK reads them at.
 POCKET_VOICES = {entry["config"]: entry["voice"] for entry in CATALOG["pocket_languages"]}
-POCKET_VOICE_REVISION = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"
+POCKET_VOICE_REVISION = REVISIONS[POCKET]
 # The SDK's preset voices. Every config has a voice state for each, which speaks the config's language.
 POCKET_PRESETS = CATALOG["pocket"]
-# KittenTTS ONNX checkpoints: every file but .gitattributes. The config names the weights and voices.
-KITTEN = [
-    (f"KittenML/kitten-tts-{name}", revision, {"README.md", "config.json", weights, "voices.npz"}, f"kitten-tts:{name}")
-    for name, revision, weights in [
-        ("mini-0.8", "c02725660cea441db4c383af69f1f26f5cd00947", "kitten_tts_mini_v0_8.onnx"),
-        ("micro-0.8", "1ccf72b2c2048fd17efac7de2fab32d10e225084", "kitten_tts_micro_v0_8.onnx"),
-        ("nano-0.8-fp32", "e73cfb095bd949c786ccdcf3b8ab04eb36c47442", "kitten_tts_nano_v0_8.onnx"),
-        ("nano-0.8-int8", "84781d74e29ee25217551556398b42f80593a813", "kitten_tts_nano_v0_8.onnx"),
-        ("mini-0.1", "01d5d9ef9d365444e6d3669f7f3fe8a20bad9439", "kitten_tts_mini_v0_1.onnx"),
-        ("nano-0.1", "7d99aae46867223af52d5ea16d076d8839ce1a2e", "kitten_tts_nano_v0_1.onnx"),
-        ("nano-0.2", "9c81564aa56c6fb79f83780e87099357b88d6617", "kitten_tts_nano_v0_2.onnx"),
-    ]
-]
-
-
-# Upstream's CUDA engines: Parakeet through nano-parakeet, Qwen3.5-4B in 4 bits through llama.cpp
-# and Kokoro through its PyTorch package. A file without a profile serves every Linux profile.
-CUDA = [
-    ("nvidia/parakeet-tdt-0.6b-v3", "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
-     {"README.md", "parakeet-tdt-0.6b-v3.nemo"}, None, "stt"),
-    ("unsloth/Qwen3.5-4B-GGUF", "e87f176479d0855a907a41277aca2f8ee7a09523",
-     {"README.md", "Qwen3.5-4B-Q4_K_M.gguf"}, None, "llm"),
-    ("hexgrad/Kokoro-82M", "f3ff3571791e39611d31c381e3a41a3af07b4987",
-     {"README.md", "config.json", "kokoro-v1_0.pth", *(f"voices/{v}.pt" for v in KOKORO_VOICES if v[0] not in "hjz")},
-     "kokoro:82m", "tts"),
-]
 
 
 def retried(action, attempts=4):
@@ -204,6 +117,27 @@ def snapshot(repo, revision, destination, profile, only=None):
             raise ValueError(f"Missing files in {repo}: {sorted(missing)}")
 
 
+def file_names(source):
+    """The files a source needs, or None for the whole repository."""
+    if "files" not in source:
+        return None
+    voices = VOICES[source["voices"]] if "voices" in source else []
+    return {*source["files"], *(source["voice_file"].format(voice) for voice in voices)}
+
+
+def locked(group):
+    """List the files of a group's sources, in order."""
+    files = []
+    for source in SOURCES[group]:
+        repo, revision = source["repo"], REVISIONS[source["repo"]]
+        directory = (f"licenses/{repo}/{revision}" if source.get("attribution") else
+                     f"hub/models--{repo.replace('/', '--')}/snapshots/{revision}")
+        component = {"components": [source["component"]]} if "component" in source else {}
+        files.extend({**file, **component}
+                     for file in snapshot(repo, revision, directory, source.get("profile"), file_names(source)))
+    return files
+
+
 def pocket_configs():
     """Read the stock configs from the hash-locked SDK wheel that the runner installs."""
     lock = (Path(__file__).resolve().parent / "requirements-macos.lock").read_text()
@@ -251,14 +185,6 @@ def pocket():
             yield {**file, "profile": f"pocket-tts:{config}"}
 
 
-WHISPER_PROFILES = {
-    "qwen3-tts:1.7b-customvoice": "qwen3-tts:1.7b-customvoice-whisper",
-    "qwen3-tts:0.6b-customvoice": "qwen3-tts:0.6b-customvoice-whisper",
-    "chattts:en": "chattts:whisper",
-    "kokoro:82m": "kokoro:82m-whisper",
-}
-
-
 def runnable(profile):
     """Whether Boubou runs `profile`. A Pocket TTS voice profile only adds a voice state to its config's."""
     return "/" not in profile
@@ -275,17 +201,9 @@ def with_whisper_profiles(files):
         elif file["path"].startswith("hub/models--mlx-community--parakeet-tdt-0.6b-v3/"):
             file = {**file, "profiles": english, "components": ["stt"]}
         result.append(file)
-    for repo, revision, only in [
-        ("mlx-community/whisper-large-v3-turbo", "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
-         {"README.md", "config.json", "weights.safetensors"}),
-        ("openai/whisper-large-v3", "06f233fe06e710322aca913c1bc4249a0d71fce1",
-         {"README.md", "added_tokens.json", "merges.txt", "normalizer.json", "preprocessor_config.json",
-          "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"}),
-    ]:
-        directory = f"hub/models--{repo.replace('/', '--')}/snapshots/{revision}"
-        result.extend({**file, "profiles": list(WHISPER_PROFILES.values()),
-                       **({"components": ["stt"]} if file["path"] != f"{directory}/README.md" else {})}
-                      for file in snapshot(repo, revision, directory, None, only))
+    result.extend({**file, "profiles": list(WHISPER_PROFILES.values()),
+                   **({} if file["path"].endswith("/README.md") else {"components": ["stt"]})}
+                  for file in locked("whisper"))
     return result
 
 
@@ -295,12 +213,7 @@ def with_runtime_profiles(files):
               for profile in file.get("profiles", [file["profile"]] if "profile" in file else [])
               if runnable(profile)}
     tiny_profiles = [preset["id"] for preset in presets if preset["stt"] == "whisper-tiny"]
-    repo, revision = "openai/whisper-tiny", "169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
-    names = {"README.md", "added_tokens.json", "config.json", "generation_config.json",
-             "merges.txt", "model.safetensors", "normalizer.json", "preprocessor_config.json",
-             "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"}
-    files = [*files, *({**file, "profiles": tiny_profiles, "components": ["stt"]} for file in snapshot(
-        repo, revision, f"hub/models--openai--whisper-tiny/snapshots/{revision}", None, names))]
+    files = [*files, *({**file, "profiles": tiny_profiles} for file in locked("whisper-tiny"))]
     result = []
     for file in files:
         owners = set(file.get("profiles", [file["profile"]] if "profile" in file else legacy))
@@ -320,36 +233,23 @@ def with_runtime_profiles(files):
 
 
 def with_cloning(files):
-    """Add the Base weights and VoxCPM2, which own nothing else, lend Whisper to `boubou clone`, and
-    OmniVoice's weights to the voices it reads (OMNIVOICE_CLONE)."""
+    """Add the weights that only read cloned voices, lend Whisper to `boubou clone`, and OmniVoice's
+    weights to the voices it reads (OMNIVOICE_CLONE)."""
     whisper = ("hub/models--mlx-community--whisper-large-v3-turbo/", "hub/models--openai--whisper-large-v3/")
     files = [{**file, "profiles": [*file["profiles"], CLONE]} if file["path"].startswith(whisper) else file
              for file in files]
-    omnivoice = f"hub/models--{OMNIVOICE[0].replace('/', '--')}/"
+    omnivoice = "hub/models--k2-fsa--OmniVoice/"
     files = [{**file, "profiles": [*file["profiles"], OMNIVOICE_CLONE]} if file["path"].startswith(omnivoice) else file
              for file in files]
-    for size, revision, original in BASE:
-        profile = f"qwen3-tts:{size.lower()}-base"
-        name, repo = f"Qwen3-TTS-12Hz-{size}-Base-6bit", f"Qwen/Qwen3-TTS-12Hz-{size}-Base"
-        for file in [*snapshot(f"mlx-community/{name}", revision, f"hub/models--mlx-community--{name}/snapshots/{revision}", profile),
-                     *snapshot(repo, original, f"licenses/{repo}/{original}", profile, {"README.md"})]:
-            del file["profile"]
-            files.append({**file, "profiles": [profile]})
-    profile, name, revision, only, repo, original = VOXCPM
-    for file in [*snapshot(f"mlx-community/{name}", revision, f"hub/models--mlx-community--{name}/snapshots/{revision}", profile, only),
-                 *snapshot(repo, original, f"licenses/{repo}/{original}", profile, {"README.md"})]:
-        del file["profile"]
+    for file in locked("clone"):
+        profile = file.pop("profile")
         files.append({**file, "profiles": [profile]})
     return files
 
 
 def shared():
     """Weights both runners load the same way, the turn detector and license texts."""
-    files = []
-    for repo, revision, only, profile in [*PHONON, SUPERTONIC, CHATTTS, *KITTEN, MMS, OMNIVOICE]:
-        directory = f"hub/models--{repo.replace('/', '--')}/snapshots/{revision}"
-        files.extend(snapshot(repo, revision, directory, profile, only))
-    files.extend(pocket())
+    files = [*locked("shared"), *pocket()]
     files.extend(snapshot(
         "pipecat-ai/smart-turn-v3", "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
         "smart-turn", None, {"README.md", "smart-turn-v3.2-cpu.onnx"},
@@ -372,16 +272,8 @@ def shared():
 
 def cuda():
     """List the x86-64 Linux runner's files and the profiles each one serves."""
-    files = []
-    for repo, revision, only, profile, component in CUDA:
-        directory = f"hub/models--{repo.replace('/', '--')}/snapshots/{revision}"
-        files.extend({**file, "components": [component]}
-                     for file in snapshot(repo, revision, directory, profile, only))
-    for repo, revision, only, profile in ORIGINALS:
-        if repo == "Qwen/Qwen3.5-4B":
-            files.extend(snapshot(repo, revision, f"licenses/{repo}/{revision}", profile, only))
     # ChatTTS takes about 9 s for its first sentence on CUDA, so it stays on the Mac.
-    files.extend(file for file in shared() if file.get("profile") != CHATTTS[3])
+    files = [*locked("linux"), *(file for file in shared() if file.get("profile") != "chattts:en")]
     everyone = sorted({file["profile"] for file in files if "profile" in file and runnable(file["profile"])})
     return [{**{key: value for key, value in file.items() if key != "profile"},
              "profiles": [file["profile"]] if "profile" in file else everyone} for file in files]
@@ -395,13 +287,7 @@ def main():
     if args.cuda:
         args.output.write_text(json.dumps(cuda(), indent=2) + "\n")
         return
-    files = []
-    for name, revision, profile, only in MODELS:
-        directory = f"hub/models--mlx-community--{name}/snapshots/{revision}"
-        files.extend(snapshot(f"mlx-community/{name}", revision, directory, profile, only))
-    for repo, revision, only, profile in ORIGINALS:
-        files.extend(snapshot(repo, revision, f"licenses/{repo}/{revision}", profile, only))
-    files.extend(shared())
+    files = [*locked("mac"), *shared()]
     args.output.write_text(json.dumps(with_cloning(with_runtime_profiles(with_whisper_profiles(files))), indent=2) + "\n")
 
 

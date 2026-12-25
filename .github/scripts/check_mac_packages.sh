@@ -17,7 +17,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 key() {
   (cd engines && shasum -a 256 build_runner.py bundle_data.py smoke.py requirements-macos.lock \
-    lock_models.py catalog.json runtimes.json) | shasum -a 256 | cut -c 1-64
+    lock_models.py model-sources.json catalog.json runtimes.json) | shasum -a 256 | cut -c 1-64
 }
 [ "$1" != key ] || { key; exit; }
 

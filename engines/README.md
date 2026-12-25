@@ -86,7 +86,27 @@ Qwen3.5-4B.
 
 The [profiles and stock voices](catalog.json) are shared by the client and asset
 locking. Add or rename a profile, a Kokoro, Supertonic, Phonon or Pocket TTS
-voice, or a Pocket TTS language there.
+voice, or a Pocket TTS language there. A new voice needs no other data if the
+pinned revision has its file.
+
+A model that an engine already runs also needs its pinned repository in
+[model-sources.json](model-sources.json). For another KittenTTS checkpoint, add
+`kitten-tts:NAME` to `profiles` in the catalog, its full commit to `revisions` and
+its files to `shared`, which both runners use:
+
+```json
+"KittenML/kitten-tts-NAME": "FULL_COMMIT"
+```
+
+```json
+{"repo": "KittenML/kitten-tts-NAME", "profile": "kitten-tts:NAME",
+ "files": ["README.md", "config.json", "WEIGHTS.onnx", "voices.npz"]}
+```
+
+Then run `python3 -I -B engines/test_cuda.py ModelMetadata`. `lock_models.py` reads
+sizes and SHA-256 hashes from that commit and stops if a file is missing. Some Rust
+tests count voices and checkpoints, so update those counts. A new engine family
+needs runner code.
 
 Other voices, including Qwen 1.7B CustomVoice, the Whisper language modes
 and the 2B, 9B and 27B LLM combinations, require explicit developer selection.
