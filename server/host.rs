@@ -60,84 +60,7 @@ fn keep_serving(
     }
 }
 
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-pub fn serve_speech_transcription(
-    cache: &Path,
-    offline: bool,
-    options: &crate::http::Options,
-    stopped: &std::sync::atomic::AtomicBool,
-    front: &impl Front,
-) -> Result<()> {
-    let (mut pair, backend) = start_speech_transcription(cache, offline, stopped)?;
-    let Pair {
-        speech,
-        transcription,
-    } = &mut pair;
-    let speech_api = chat::api(
-        speech,
-        Some(speech_catalog()),
-        crate::http::Profile {
-            id: POCKET_SPEECH_PROFILE,
-            tools: false,
-            decision_model: false,
-            beside: crate::http::Beside::ALL,
-        },
-        false,
-    )?;
-    let transcription_api = chat::api(
-        transcription,
-        None,
-        crate::http::Profile {
-            id: match backend {
-                crate::http::TranscriptionBackend::Whisper => WHISPER_PROFILE,
-                crate::http::TranscriptionBackend::Parakeet => POCKET_SPEECH_PROFILE,
-            },
-            tools: false,
-            decision_model: false,
-            beside: crate::http::Beside::ALL,
-        },
-        false,
-    )?;
-    crate::check_cancel(stopped)?;
-    speech.check()?;
-    transcription.check()?;
-    let door = crate::http::Door::open(
-        options,
-        cache,
-        crate::http::Service::SpeechTranscription {
-            speech: speech_api,
-            transcription: transcription_api,
-            backend,
-        },
-    )?;
-    front.announce(&door)?;
-    let result = door
-        .wait(stopped, || {
-            speech.check()?;
-            transcription.check()
-        })
-        .map(|_| ());
-    drop(door);
-    crate::check_cancel(stopped)?;
-    result
-}
-
-#[cfg(not(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)))]
-pub fn serve_speech_transcription(
-    _cache: &Path,
-    _offline: bool,
-    _options: &crate::http::Options,
-    _stopped: &std::sync::atomic::AtomicBool,
-    _front: &impl Front,
-) -> Result<()> {
-    anyhow::bail!("--apis speech,transcription requires Apple Silicon or x86-64 Linux.")
-}
+pub use standalone::{serve_speech, serve_speech_transcription, serve_transcription};
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -152,100 +75,156 @@ fn speech_catalog() -> String {
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-pub fn serve_speech(
-    cache: &Path,
-    offline: bool,
-    options: &crate::http::Options,
-    stopped: &std::sync::atomic::AtomicBool,
-    front: &impl Front,
-) -> Result<()> {
-    let mut server = start_speech(cache, offline, stopped)?;
-    let api = chat::api(
-        &server,
-        Some(speech_catalog()),
-        crate::http::Profile {
-            id: POCKET_SPEECH_PROFILE,
-            tools: false,
-            decision_model: false,
-            beside: crate::http::Beside::ALL,
-        },
-        false,
-    )?;
-    let door = crate::http::Door::open(options, cache, crate::http::Service::Speech(api))?;
-    front.announce(&door)?;
-    let result = door.wait(stopped, || server.check()).map(|_| ());
-    drop(door);
-    crate::check_cancel(stopped)?;
-    result
-}
+mod standalone {
+    use super::*;
+    use crate::http::{Api, Beside, Door, Options, Profile, Service};
+    use std::sync::atomic::AtomicBool;
 
-#[cfg(not(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)))]
-pub fn serve_speech(
-    _cache: &Path,
-    _offline: bool,
-    _options: &crate::http::Options,
-    _stopped: &std::sync::atomic::AtomicBool,
-    _front: &impl Front,
-) -> Result<()> {
-    anyhow::bail!("--apis speech requires Apple Silicon or x86-64 Linux.")
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-pub fn serve_transcription(
-    cache: &Path,
-    offline: bool,
-    options: &crate::http::Options,
-    stopped: &std::sync::atomic::AtomicBool,
-    front: &impl Front,
-) -> Result<()> {
-    let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
-    let service = |server: &Server| {
-        let profile = crate::http::Profile {
-            id: match backend {
-                crate::http::TranscriptionBackend::Whisper => WHISPER_PROFILE,
-                crate::http::TranscriptionBackend::Parakeet => POCKET_SPEECH_PROFILE,
-            },
-            tools: false,
-            decision_model: false,
-            beside: crate::http::Beside::ALL,
-        };
-        let api = chat::api(server, None, profile, true)?;
-        anyhow::Ok(crate::http::Service::Transcription(api, backend))
+    const POCKET: Profile = Profile {
+        id: POCKET_SPEECH_PROFILE,
+        tools: false,
+        decision_model: false,
+        beside: Beside::ALL,
     };
-    let door = crate::http::Door::open(options, cache, service(&server)?)?;
-    front.announce(&door)?;
-    let result = keep_serving(
-        &door,
-        &mut server,
-        stopped,
-        Server::stop,
-        launch,
-        service,
-        |server| door.wait(stopped, || server.check()).map(drop),
-    );
-    drop(door);
-    crate::check_cancel(stopped)?;
-    result
+
+    fn speech_api(server: &Server) -> Result<Api> {
+        chat::api(server, Some(speech_catalog()), POCKET, false)
+    }
+
+    fn transcription_api(
+        server: &Server,
+        backend: TranscriptionBackend,
+        replaceable: bool,
+    ) -> Result<Api> {
+        let profile = match backend {
+            TranscriptionBackend::Whisper => Profile {
+                id: WHISPER_PROFILE,
+                ..POCKET
+            },
+            TranscriptionBackend::Parakeet => POCKET,
+        };
+        chat::api(server, None, profile, replaceable)
+    }
+
+    fn listen(
+        options: &Options,
+        cache: &Path,
+        stopped: &AtomicBool,
+        front: &impl Front,
+        service: Service,
+        run: impl FnOnce(&Door) -> Result<()>,
+    ) -> Result<()> {
+        let door = Door::open(options, cache, service)?;
+        front.announce(&door)?;
+        let result = run(&door);
+        drop(door);
+        crate::check_cancel(stopped)?;
+        result
+    }
+
+    pub fn serve_speech(
+        cache: &Path,
+        offline: bool,
+        options: &Options,
+        stopped: &AtomicBool,
+        front: &impl Front,
+    ) -> Result<()> {
+        let mut server = start_speech(cache, offline, stopped)?;
+        let service = Service::Speech(speech_api(&server)?);
+        listen(options, cache, stopped, front, service, |door| {
+            door.wait(stopped, || server.check())
+        })
+    }
+
+    pub fn serve_speech_transcription(
+        cache: &Path,
+        offline: bool,
+        options: &Options,
+        stopped: &AtomicBool,
+        front: &impl Front,
+    ) -> Result<()> {
+        let (mut pair, backend) = start_speech_transcription(cache, offline, stopped)?;
+        let service = Service::SpeechTranscription {
+            speech: speech_api(&pair.speech)?,
+            transcription: transcription_api(&pair.transcription, backend, false)?,
+            backend,
+        };
+        let mut check = || {
+            pair.speech.check()?;
+            pair.transcription.check()
+        };
+        crate::check_cancel(stopped)?;
+        check()?;
+        listen(options, cache, stopped, front, service, |door| {
+            door.wait(stopped, check)
+        })
+    }
+
+    pub fn serve_transcription(
+        cache: &Path,
+        offline: bool,
+        options: &Options,
+        stopped: &AtomicBool,
+        front: &impl Front,
+    ) -> Result<()> {
+        let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
+        let service = |server: &Server| {
+            let api = transcription_api(server, backend, true)?;
+            Ok(Service::Transcription(api, backend))
+        };
+        let initial = service(&server)?;
+        listen(options, cache, stopped, front, initial, |door| {
+            keep_serving(
+                door,
+                &mut server,
+                stopped,
+                Server::stop,
+                launch,
+                service,
+                |server| door.wait(stopped, || server.check()),
+            )
+        })
+    }
 }
 
 #[cfg(not(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 )))]
-pub fn serve_transcription(
-    _cache: &Path,
-    _offline: bool,
-    _options: &crate::http::Options,
-    _stopped: &std::sync::atomic::AtomicBool,
-    _front: &impl Front,
-) -> Result<()> {
-    anyhow::bail!("--apis transcription requires Apple Silicon or x86-64 Linux.")
+mod standalone {
+    use super::*;
+    use crate::http::Options;
+    use std::sync::atomic::AtomicBool;
+
+    pub fn serve_speech_transcription(
+        _cache: &Path,
+        _offline: bool,
+        _options: &Options,
+        _stopped: &AtomicBool,
+        _front: &impl Front,
+    ) -> Result<()> {
+        anyhow::bail!("--apis speech,transcription requires Apple Silicon or x86-64 Linux.")
+    }
+
+    pub fn serve_speech(
+        _cache: &Path,
+        _offline: bool,
+        _options: &Options,
+        _stopped: &AtomicBool,
+        _front: &impl Front,
+    ) -> Result<()> {
+        anyhow::bail!("--apis speech requires Apple Silicon or x86-64 Linux.")
+    }
+
+    pub fn serve_transcription(
+        _cache: &Path,
+        _offline: bool,
+        _options: &Options,
+        _stopped: &AtomicBool,
+        _front: &impl Front,
+    ) -> Result<()> {
+        anyhow::bail!("--apis transcription requires Apple Silicon or x86-64 Linux.")
+    }
 }
 
 /// Someone at a terminal reads the warning and talks without action decisions. A service asked
