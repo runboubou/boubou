@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC, LINUX = "boubou-1.2.3-beta.4-darwin-arm64.tar.gz", "boubou-1.2.3-beta.4-linux-x64.tar.gz"
+RUNNER, INSTALLER = "boubou-qwen-runner-1.2.3-beta.4-darwin-arm64.tar.gz", "BouBou.dmg"
 # It keeps the release in release.json and lists every change in calls.
 GH = f"""#!{sys.executable}
 import hashlib, json, pathlib, sys
@@ -82,21 +83,22 @@ class Publish(unittest.TestCase):
         (self.work / "bin/gh").write_text(GH)
         (self.work / "bin/gh").chmod(0o755)
         (self.work / "packaging/release-notes.md").write_bytes((ROOT / "packaging/release-notes.md").read_bytes())
-        for name in (MAC, LINUX):
+        for name in (RUNNER, INSTALLER):
             (self.work / "release" / name).write_bytes(name.encode())
 
     def publish(self, tag="v1.2.3-beta.4"):
         """Whether it succeeded, and what it changed."""
         (self.work / "calls").write_text("")
         result = subprocess.run(
-            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{MAC}", f"release/{LINUX}"], cwd=self.work,
+            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{RUNNER}", f"release/{INSTALLER}"],
+            cwd=self.work,
             env={"PATH": f"{self.work}/bin:{os.environ['PATH']}", "GITHUB_REF_NAME": tag, "GITHUB_REPOSITORY": "o/r"},
             capture_output=True)
         return result.returncode == 0, [line.split()[0] for line in (self.work / "calls").read_text().splitlines()]
 
     def existing(self, draft, **assets):
         (self.work / "release.json").write_text(json.dumps({"isDraft": draft, "assets": [
-            {"name": {"mac": MAC, "linux": LINUX}[key], "digest": f"sha256:{digest(data)}"}
+            {"name": {"runner": RUNNER, "installer": INSTALLER, "mac": MAC}[key], "digest": f"sha256:{digest(data)}"}
             for key, data in assets.items()]}))
 
     def release(self):
@@ -108,35 +110,39 @@ class Publish(unittest.TestCase):
         for flag in ("--draft", "--verify-tag", "--generate-notes", "--prerelease"):
             self.assertIn(flag, create.split())
         self.assertFalse(self.release()["isDraft"])
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [MAC, LINUX])
+        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
         notes = (self.work / "notes").read_text()
-        self.assertNotIn("VERSION", notes)
-        for name in (MAC, LINUX):
-            self.assertIn(f"https://github.com/runboubou/boubou/releases/download/v1.2.3-beta.4/{name}.sha256\n", notes)
+        self.assertIn("npm 12", notes)
+        self.assertNotIn(".tar.gz", notes)
 
     def test_a_stable_version_is_no_prerelease(self):
         self.assertEqual(self.publish("v1.2.3"), (True, ["create", "edit"]))
         self.assertNotIn("--prerelease", (self.work / "calls").read_text())
 
     def test_a_rerun_keeps_identical_files_and_completes_only_a_draft(self):
-        self.existing(True, mac=MAC.encode())
+        self.existing(True, runner=RUNNER.encode())
         self.assertEqual(self.publish(), (True, ["upload", "edit"]))
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [MAC, LINUX])
+        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
         self.assertEqual(self.publish(), (True, ["edit"]))
-        self.existing(False, mac=MAC.encode())
+        self.existing(False, runner=RUNNER.encode())
         self.assertEqual(self.publish(), (False, []))
+
+    def test_an_old_draft_with_a_native_archive_stays_private(self):
+        self.existing(True, mac=MAC.encode())
+        self.assertEqual(self.publish(), (False, []))
+        self.assertTrue(self.release()["isDraft"])
 
     def test_a_rerun_never_replaces_a_different_file(self):
         for draft in (True, False):
             with self.subTest(draft=draft):
-                self.existing(draft, mac=MAC.encode(), linux=b"other")
+                self.existing(draft, runner=RUNNER.encode(), installer=b"other")
                 before = self.release()
                 self.assertEqual(self.publish(), (False, []))
                 self.assertEqual(self.release(), before)
 
 
 class ReleaseJob(unittest.TestCase):
-    def test_its_steps_attach_exactly_the_archives_in_a_checkout(self):
+    def test_a_release_with_a_reused_runner_checks_but_withholds_the_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
 
         def commands(step):
@@ -166,8 +172,7 @@ class ReleaseJob(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             release = json.loads((checkout / "release.json").read_text())
         self.assertFalse(release["isDraft"])
-        self.assertEqual(sorted(asset["name"] for asset in release["assets"]),
-                         sorted([MAC, f"{MAC}.sha256", LINUX, f"{LINUX}.sha256"]))
+        self.assertEqual(release["assets"], [])
 
 
 if __name__ == "__main__":

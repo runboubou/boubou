@@ -5,14 +5,19 @@
 set -euo pipefail
 
 version=${GITHUB_REF_NAME#v}
-flags=()
-[[ "$version" == *-* ]] && flags+=(--prerelease)
 if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-  sed "s/VERSION/$version/g" packaging/release-notes.md |
-    gh release create "$GITHUB_REF_NAME" "$@" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-      --notes-file - --generate-notes "${flags[@]}"
+  if [[ "$version" == *-* ]]; then set -- "$@" --prerelease; fi
+  gh release create "$GITHUB_REF_NAME" "$@" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+    --notes-file - --generate-notes < packaging/release-notes.md
 else
   existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft)
+  # A retry can resume a draft created before the distribution hold.
+  jq -e --arg prefix "boubou-$version-" '
+    (.isDraft == false) or all(.assets[]; .name | startswith($prefix) | not)
+  ' <<< "$existing" > /dev/null || {
+    echo "::error::This draft contains standalone CLI assets pending distribution review."
+    exit 1
+  }
   for file in "$@"; do
     name=${file##*/}
     digest=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$existing")

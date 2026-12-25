@@ -1,8 +1,6 @@
 # Moving from npm to the native command line
 
-BouBou's command line also comes as an archive that needs no Node.js. This page shows how to move to that native copy, and back. You can also keep both: `npx boubou` and `npm install --global boubou` work as before.
-
-Archives are attached to releases after 0.1.0-beta.22. Look for your computer's archive under **Assets** on the [releases page](https://github.com/runboubou/boubou/releases). If there is none, keep using npm.
+Use `npx boubou` or `npm install --global boubou` while standalone archives await distribution review. If you already have a native build, you can keep both copies.
 
 The two copies have separate programs. Updating or removing one leaves the other alone. They share everything else:
 
@@ -22,8 +20,8 @@ The shell runs the first `boubou` in the list. A native copy installed as below 
 
 ## Install the native copy
 
-1. On the [releases page](https://github.com/runboubou/boubou/releases), follow the steps for your computer in the release's notes. They download, check and unpack the archive, and say what your computer needs. On a Mac, they also say what to know about its signature.
-2. In the same terminal, move the unpacked folder to a fixed place. Replace `VERSION`, and on a Mac also replace `linux-x64` with `darwin-arm64`:
+1. Start with a checked, unpacked archive for your computer.
+2. Move the unpacked folder to a fixed place. Replace `VERSION`, and on a Mac also replace `linux-x64` with `darwin-arm64`:
 
    ```sh
    folder=boubou-VERSION-linux-x64

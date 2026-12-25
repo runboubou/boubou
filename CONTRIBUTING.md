@@ -75,10 +75,9 @@ Linux packages, `boubou-darwin-arm64` and `boubou-linux-x64`, go first: the
 re-run only that job. Re-running everything builds different archives, which the
 release refuses.
 
-The same tag attaches the command line as `.tar.gz` archives for people without
-Node.js, each with a `.sha256` file. They are checked with the npm packages and
-attached before anything is public. [Every release's notes](packaging/release-notes.md)
-say how to install them.
+The tag also checks the [standalone CLI archives](packaging/native-archives.md).
+A failed check stops publication. The archives and their checksums stay out of
+GitHub Releases until the distribution review is complete.
 
 A release builds a new Qwen runner and attaches it to the GitHub release only
 when [the runner's sources changed](packaging/qwen/README.md). Otherwise the
