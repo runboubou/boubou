@@ -204,6 +204,43 @@ fn a_second_mod_in_game_storage_connects_without_registration() {
 }
 
 #[test]
+fn a_mod_with_an_old_file_clock_is_seen_among_more_than_one_page_of_leftovers() {
+    let home = Home::new();
+    let storage = home.0.0.join("Zomboid/mod_storage");
+    let mailboxes: Vec<_> = (0..=finder::LISTED)
+        .map(|n| {
+            let mailbox = Mailbox(storage.join(format!("Mod {n}")));
+            fs::create_dir_all(&mailbox.0).unwrap();
+            mailbox.app(&[hello_as("projectzomboid", "k3h9x0qa")]);
+            mailbox.date(-20_000);
+            mailbox
+        })
+        .collect();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let mut host = Scripted::default();
+    // The directory's order is unspecified. Only one mod keeps writing.
+    let live = &mailboxes[0];
+    for _ in 0..6 {
+        live.app(&[hello_as("projectzomboid", "k3h9x0qa")]);
+        live.date(-20_000);
+        desktop_pass(&mut group, &mut host);
+    }
+    assert_eq!(watching(&group), [true]);
+    assert_eq!(group.selected_lease(), None);
+    desktop_link(
+        &mut group,
+        &mut host,
+        live,
+        2,
+        hello_as("projectzomboid", "m4j0y1rb"),
+    );
+    assert_eq!(
+        group.selected_lease().unwrap().0,
+        live.0.canonicalize().unwrap()
+    );
+}
+
+#[test]
 fn mod_storage_only_accepts_direct_game_mailboxes() {
     let home = Home::new();
     let storage = home.0.0.join("Zomboid/mod_storage");
@@ -225,6 +262,46 @@ fn mod_storage_only_accepts_direct_game_mailboxes() {
     desktop_pass(&mut group, &mut host);
     let welcome = desktop_until(&mut group, &mut host, &wrong, |m| m["t"] == "welcome");
     assert_eq!(welcome["error"]["code"], "update_mod");
+    assert_eq!(group.selected_lease(), None);
+}
+
+#[test]
+fn a_linked_storage_root_cannot_grant_another_folder_a_game_identity() {
+    let home = Home::new();
+    let game = home.0.0.join("Zomboid");
+    fs::create_dir(&game).unwrap();
+    let outside = Mailbox::new();
+    let mailbox = Mailbox(outside.0.join("Radio"));
+    fs::create_dir(&mailbox.0).unwrap();
+    mailbox.app(&[hello_as("projectzomboid", "k3h9x0qa")]);
+    link(&outside.0, &game.join("mod_storage"));
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    desktop_pass(&mut group, &mut Scripted::default());
+    assert!(group.games.is_empty());
+}
+
+#[test]
+fn a_recreated_mod_folder_does_not_inherit_a_session() {
+    let home = Home::new();
+    let mailbox = Mailbox(home.0.0.join("Zomboid/mod_storage/Radio"));
+    fs::create_dir_all(&mailbox.0).unwrap();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let mut host = Scripted::default();
+    let greeting = hello_as("projectzomboid", "k3h9x0qa");
+    let ack = desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+    written(&mut group);
+    // The game can replace its file without losing the live session.
+    fs::remove_file(mailbox.0.join("to_boubou.txt")).unwrap();
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(group.games[0].reserved(), Some("k3h9x0qa"));
+    move_folder(&mailbox.0, &home.0.0.join("old"));
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [false]);
+    fs::create_dir(&mailbox.0).unwrap();
+    app(&mailbox, 2, [status("k3h9x0qa", 3, ack)]);
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [true]);
+    assert_eq!(group.games[0].reserved(), None);
     assert_eq!(group.selected_lease(), None);
 }
 

@@ -2,7 +2,7 @@
 use super::{HEARTBEAT, app::is_app_id, is_recent};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -11,6 +11,28 @@ use std::{
 
 /// Bound both the work per folder and the number of active dynamic mailboxes.
 pub(super) const LISTED: usize = 256;
+
+fn direct_directory(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
+/// A discovered mod keeps its identity only while both it and its storage root are direct.
+pub(super) fn still_a_mod(folder: &Path, real: Option<&Path>) -> bool {
+    real == Some(folder)
+        && folder.parent().is_some_and(direct_directory)
+        && direct_directory(folder)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum MailboxKind {
@@ -32,7 +54,8 @@ struct Root {
     /// The game for a mod directory, or None for the shared app directory.
     game: Option<String>,
     cursor: Option<fs::ReadDir>,
-    stamps: HashMap<OsString, (u64, SystemTime)>,
+    /// Old mailboxes to check for a second write on the next heartbeat.
+    stale: Vec<(PathBuf, (u64, SystemTime))>,
 }
 
 pub(crate) struct Mailboxes {
@@ -134,7 +157,7 @@ impl Mailboxes {
                 path,
                 game,
                 cursor: None,
-                stamps: HashMap::new(),
+                stale: Vec::new(),
             });
         }
     }
@@ -250,13 +273,13 @@ impl Mailboxes {
                 .or_else(|| (m.fixed && m.folder.is_dir()).then(|| m.folder.clone()));
             let Some(real) = &m.real else { return m.fixed };
             if !m.fixed {
+                if matches!(m.origin, MailboxKind::Mod(_)) && !still_a_mod(&m.folder, Some(real)) {
+                    return false;
+                }
                 let path = m.folder.join("to_boubou.txt");
                 if !fs::symlink_metadata(path).is_ok_and(|meta| {
                     meta.is_file() && (!full || meta.modified().is_ok_and(is_recent))
                 }) {
-                    return false;
-                }
-                if matches!(m.origin, MailboxKind::Mod(_)) && real != &m.folder {
                     return false;
                 }
             }
@@ -278,29 +301,35 @@ impl Mailboxes {
             true
         });
         'next_root: for root in &mut self.roots {
+            // An explicit game home may be linked, but its storage directory must be direct.
+            if root.game.is_some() && !direct_directory(&root.path) {
+                continue;
+            }
             let Ok(base) = root.path.canonicalize() else {
                 continue;
             };
-            // A storage root cannot point at the shared app folder or at an arbitrary target.
-            if root.game.is_some()
-                && (apps.as_ref().is_some_and(|a| base.starts_with(a))
-                    || !fs::symlink_metadata(&root.path).is_ok_and(|m| m.is_dir()))
-            {
+            if root.game.is_some() && apps.as_ref().is_some_and(|a| base.starts_with(a)) {
                 continue;
             }
             let Some(mut entries) = root.cursor.take().or_else(|| fs::read_dir(&base).ok()) else {
                 continue;
             };
-            let before = std::mem::take(&mut root.stamps);
+            // A directory can span many heartbeats. Compare old files once before
+            // advancing the cursor, charging both visits to the same listing budget.
+            let mut stale = std::mem::take(&mut root.stale).into_iter();
             for _ in 0..LISTED {
-                let Some(entry) = entries.next() else {
-                    continue 'next_root;
+                let (folder, before) = if let Some((folder, stamp)) = stale.next() {
+                    (folder, Some(stamp))
+                } else {
+                    let Some(entry) = entries.next() else {
+                        continue 'next_root;
+                    };
+                    let Ok(entry) = entry else { continue };
+                    (entry.path(), None)
                 };
-                let Ok(entry) = entry else { continue };
-                let (name, folder) = (entry.file_name(), entry.path());
                 // The entry may be from a previous pass. Skip links before inspecting a mod.
                 if folder.parent() != Some(&base)
-                    || root.game.is_some() && !entry.file_type().is_ok_and(|t| t.is_dir())
+                    || root.game.is_some() && !direct_directory(&folder)
                 {
                     continue;
                 }
@@ -312,12 +341,12 @@ impl Mailboxes {
                 else {
                     continue;
                 };
-                let stamp = (meta.len(), modified);
-                let changed = before.get(&name).is_some_and(|old| old != &stamp);
-                root.stamps.insert(name.clone(), stamp);
                 if watched.contains(&real) {
                     continue;
                 }
+                let Some(name) = folder.file_name() else {
+                    continue;
+                };
                 let origin = if let Some(game) = &root.game {
                     // Never follow another mod's link, including a junction on Windows.
                     if real != folder {
@@ -330,10 +359,20 @@ impl Mailboxes {
                     }
                     MailboxKind::Shared(id.into())
                 } else {
-                    ignore(&folder, name);
+                    ignore(&folder, name.into());
                     continue;
                 };
-                if (changed || is_recent(modified)) && self.watched.len() < LISTED {
+                if !is_recent(modified) {
+                    let stamp = (meta.len(), modified);
+                    let Some(old) = before else {
+                        root.stale.push((folder, stamp));
+                        continue;
+                    };
+                    if old == stamp {
+                        continue;
+                    }
+                }
+                if self.watched.len() < LISTED {
                     self.watched.push(Mailbox {
                         folder,
                         real: Some(real.clone()),

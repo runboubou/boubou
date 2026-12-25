@@ -118,11 +118,11 @@ pub(crate) fn find_games(
         .filter(|(_, game)| game.keeps_mailbox(now) || game.writer.pending())
         .filter_map(|(index, game)| {
             let folder = game.mailboxes.folders().next()?;
-            let real = folder.canonicalize().unwrap_or_else(|_| folder.into());
-            // A discovered mod must not keep its game identity across a redirect.
-            if real != folder && matches!(game.link.origin, MailboxKind::Mod(_)) {
+            let real = folder.canonicalize().ok();
+            if game.mailboxes.is_mod() && !finder::still_a_mod(folder, real.as_deref()) {
                 return None;
             }
+            let real = real.unwrap_or_else(|| folder.into());
             Some((real != folder, index, real))
         })
         .collect();
