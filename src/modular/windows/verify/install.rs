@@ -492,7 +492,7 @@ fn ensure_folder(path: &Path) -> Result<()> {
 }
 
 /// Whether it is a folder itself, not a link to one.
-fn is_folder(path: &Path) -> io::Result<bool> {
+pub(in crate::windows) fn is_folder(path: &Path) -> io::Result<bool> {
     let info = path.symlink_metadata()?;
     Ok(ordinary(&info) && info.is_dir())
 }
@@ -551,6 +551,12 @@ fn discard(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file with this name is a piece of a download, or tells which one.
+pub(in crate::windows) fn is_piece(name: &str) -> bool {
+    let piece = name.strip_suffix(".etag").unwrap_or(name);
+    piece == "index" || piece.starts_with("runner.tar.gz.")
+}
+
 /// Removes the pieces of downloads, except for the one that starts with `keep`.
 fn clear_working(folder: &Path, keep: Option<&str>) -> Result<()> {
     for item in fs::read_dir(folder)? {
@@ -558,7 +564,7 @@ fn clear_working(folder: &Path, keep: Option<&str>) -> Result<()> {
         let name = item.file_name();
         let name = name.to_str().unwrap_or_default();
         let piece = name.strip_suffix(".etag").unwrap_or(name);
-        if (piece == "index" || piece.starts_with("runner.tar.gz.")) && Some(piece) != keep {
+        if is_piece(name) && Some(piece) != keep {
             remove(&item.path())?;
         }
     }
@@ -578,4 +584,4 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::windows) mod tests;

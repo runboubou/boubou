@@ -1,0 +1,260 @@
+//! Removes the data of the desktop app when it is uninstalled (#181 §3.9). It deletes only what
+//! BouBou itself makes, by name, so everything else in the folder stays. Of a link it removes the
+//! link, never what that leads to. Nothing here needs Windows, so every platform runs its tests.
+
+use super::{
+    decision,
+    verify::{
+        CHECKED,
+        install::{INDEX, RUNNER, is_folder, is_piece},
+        ordinary,
+    },
+};
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+const RELEASES: &str = "runner";
+const DECISION: &str = "decision";
+const DECISION_DOWNLOAD: &str = "decision.download";
+/// The programs in an installed release. All else in it is models and what belongs to them.
+const PROGRAMS: [&str; 2] = ["py", "llm"];
+/// What Setup leaves if it is cut off, and its log.
+const SETUP: [&str; 5] = [
+    "previous",
+    "old",
+    "velopack-setup.exe",
+    "BouBou-Setup.exe",
+    "setup.log",
+];
+const LOGS: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
+/// `boubou run` uses these two and `LINK_LOCK` as well.
+const REPORTS: &str = "reports";
+const GPU_CACHE: &str = "cuda-cache";
+const LINK_LOCK: &str = "link.lock";
+/// The locks of the desktop app itself.
+const LOCKS: [&str; 2] = ["startup.lock", "desktop.lock"];
+
+/// The size of the downloaded models that `remove` can keep.
+pub(crate) fn models(data: &Path) -> u64 {
+    let mut total = size_of_all(decision_files(&data.join(DECISION)));
+    for release in releases(&data.join(RELEASES)).filter(|release| !partial(release)) {
+        let runner = release.join(RUNNER);
+        total += size_of_all(items(&runner).filter(|path| {
+            let name = path.file_name().unwrap_or_default();
+            name != CHECKED && PROGRAMS.iter().all(|program| name != *program)
+        }));
+    }
+    total
+}
+
+/// Removes the data in `data`, and returns what could not be deleted, usually because it is in
+/// use. Tries again for `wait` in total. Ends `claim`, which holds the app's lock, before it
+/// removes the locks.
+pub(crate) fn remove(
+    data: &Path,
+    keep_models: bool,
+    wait: Duration,
+    claim: impl Sized,
+) -> Vec<PathBuf> {
+    remove_with(data, keep_models, wait, claim, |path| {
+        // On Windows the second one also removes a link to a folder.
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    })
+}
+
+fn remove_with(
+    data: &Path,
+    keep_models: bool,
+    wait: Duration,
+    claim: impl Sized,
+    delete: impl Fn(&Path) -> io::Result<()>,
+) -> Vec<PathBuf> {
+    let mut sweep = Sweep {
+        until: Instant::now() + wait,
+        delete,
+        left: Vec::new(),
+    };
+    if !is_folder(data).unwrap_or(false) {
+        // Someone moved the folder and left a link. What it leads to is not ours to judge.
+        sweep.left.extend(data.exists().then(|| data.to_owned()));
+        return sweep.left;
+    }
+    let keep_models = keep_models && models(data) > 0;
+    for name in SETUP {
+        sweep.remove(&data.join(name));
+    }
+    sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
+    sweep.shared(data);
+
+    let home = data.join(RELEASES);
+    if sweep.enters(&home) {
+        for release in releases(&home) {
+            sweep.release(&release, keep_models && !partial(&release));
+        }
+        sweep.clear(&home, |name| ["lock", "tested"].contains(&name));
+    }
+    let files = decision::package().files;
+    sweep.clear(&data.join(DECISION_DOWNLOAD), |name| {
+        let stem = [".etag", ".bad"]
+            .iter()
+            .find_map(|end| name.strip_suffix(end));
+        let stem = stem.unwrap_or(name);
+        stem == "lock" || files.iter().any(|file| file.path == stem)
+    });
+    if !keep_models {
+        sweep.clear(&data.join(DECISION), |name| {
+            files.iter().any(|file| file.path == name)
+        });
+    }
+
+    drop(claim);
+    for name in LOCKS {
+        sweep.remove(&data.join(name));
+    }
+    // It stays while anything is in it.
+    let _ = fs::remove_dir(data);
+    sweep.left
+}
+
+struct Sweep<D> {
+    until: Instant,
+    delete: D,
+    left: Vec<PathBuf>,
+}
+
+impl<D: Fn(&Path) -> io::Result<()>> Sweep<D> {
+    /// Removes a file, a link or a folder with its contents. One that is in use costs the others
+    /// nothing.
+    fn remove(&mut self, path: &Path) {
+        if is_folder(path).unwrap_or(false) {
+            let before = self.left.len();
+            for item in items(path) {
+                self.remove(&item);
+            }
+            if self.left.len() > before {
+                return;
+            }
+        }
+        loop {
+            match (self.delete)(path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == ErrorKind::NotFound => return,
+                Err(_) if Instant::now() < self.until => thread::sleep(Duration::from_millis(100)),
+                Err(_) => return self.left.push(path.to_owned()),
+            }
+        }
+    }
+
+    /// Whether this is a folder to look into. A link in its place goes.
+    fn enters(&mut self, folder: &Path) -> bool {
+        match folder.symlink_metadata() {
+            Ok(info) if !ordinary(&info) => {
+                self.remove(folder);
+                false
+            }
+            Ok(info) => info.is_dir(),
+            Err(_) => false,
+        }
+    }
+
+    /// Removes what `ours` names in this folder, and the folder unless anything else is in it.
+    fn clear(&mut self, folder: &Path, ours: impl Fn(&str) -> bool) {
+        if !self.enters(folder) {
+            return;
+        }
+        for item in items(folder).filter(|item| ours(name(item))) {
+            self.remove(&item);
+        }
+        let _ = fs::remove_dir(folder);
+    }
+
+    /// Reports and the cache of the graphics driver. While `boubou run` answers games, they stay.
+    fn shared(&mut self, data: &Path) {
+        let lock = data.join(LINK_LOCK);
+        let held = File::options().write(true).open(&lock);
+        let free = match &held {
+            Ok(lock) => lock.try_lock().is_ok(),
+            Err(error) => error.kind() == ErrorKind::NotFound,
+        };
+        if !free {
+            let shared = [REPORTS, GPU_CACHE].map(|name| data.join(name));
+            (self.left).extend(shared.into_iter().filter(|path| path.exists()));
+            return;
+        }
+        self.clear(&data.join(REPORTS), |name| {
+            let time = name.strip_prefix("game-link-");
+            time.and_then(|time| time.strip_suffix(".txt"))
+                .is_some_and(|time| time.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+        self.remove(&data.join(GPU_CACHE));
+        drop(held);
+        self.remove(&lock);
+    }
+
+    /// A release with its index, or only its programs. The next installation takes the models from
+    /// what stays, after it has checked them against its own index.
+    fn release(&mut self, release: &Path, keep_models: bool) {
+        if !self.enters(release) {
+            return;
+        }
+        let runner = release.join(RUNNER);
+        if !keep_models {
+            self.remove(&runner);
+            self.clear(release, |name| name == INDEX || is_piece(name));
+        } else if self.enters(&runner) {
+            // Without the last one, the next installation hashes the models that stay.
+            for name in PROGRAMS.into_iter().chain([CHECKED]) {
+                self.remove(&runner.join(name));
+            }
+        }
+    }
+}
+
+/// The folders in the runner's home that are named like those of `install`.
+fn releases(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    items(home).filter(|path| {
+        let id = name(path);
+        let id = id.strip_suffix(".partial").unwrap_or(id);
+        id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn partial(release: &Path) -> bool {
+    name(release).ends_with(".partial")
+}
+
+fn decision_files(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let files = decision::package().files;
+    items(folder).filter(move |path| files.iter().any(|file| file.path == name(path)))
+}
+
+/// What is in this folder. Nothing if it is a link.
+fn items(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let list = is_folder(folder)
+        .unwrap_or(false)
+        .then(|| fs::read_dir(folder));
+    let list = list.and_then(Result::ok).into_iter().flatten().flatten();
+    list.map(|item| item.path())
+}
+
+/// Empty for a name that BouBou never gives.
+fn name(path: &Path) -> &str {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.unwrap_or_default()
+}
+
+fn size_of_all(paths: impl Iterator<Item = PathBuf>) -> u64 {
+    let size = |path: PathBuf| match path.symlink_metadata() {
+        Ok(info) if info.is_file() => info.len(),
+        _ => size_of_all(items(&path)),
+    };
+    paths.map(size).sum()
+}
+
+#[cfg(test)]
+mod tests;

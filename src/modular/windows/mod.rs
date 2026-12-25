@@ -5,6 +5,11 @@ mod decision;
 
 pub(crate) mod verify;
 
+// Only the desktop app is installed.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod uninstall;
+
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 #[path = "../chat/connection.rs"]

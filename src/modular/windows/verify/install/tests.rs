@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
+    time::Duration,
 };
 use tar::EntryType;
 
@@ -270,7 +271,7 @@ impl Drop for Fixture {
 }
 
 /// A link to a folder that needs no special right on Windows.
-fn link_folder(target: &Path, link: &Path) {
+pub(in crate::windows) fn link_folder(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
@@ -500,6 +501,46 @@ fn a_damaged_file_is_gone_before_its_replacement_needs_space() {
     f.install_with(&f.pin(), &|| Ok(()), &|_, _| assert!(!runner.exists()))
         .unwrap();
     f.complete(&files());
+}
+
+#[test]
+fn models_that_an_uninstall_kept_are_checked_and_reused() {
+    use crate::windows::uninstall;
+
+    let f = Fixture::new();
+    f.complete(&files());
+    let data = f.home.with_added_extension("data");
+    let uninstall = || {
+        fs::create_dir(&data).unwrap();
+        fs::rename(&f.home, data.join("runner")).unwrap();
+        assert!(uninstall::remove(&data, true, Duration::ZERO, ()).is_empty());
+        fs::rename(data.join("runner"), &f.home).unwrap();
+        fs::remove_dir(&data).unwrap();
+    };
+    uninstall();
+    assert_eq!(f.names(), [&f.pin()[..16]]);
+    let runner = f.installed().join(RUNNER);
+    assert!(!runner.join("py").exists() && !runner.join("llm").exists());
+    // The size stays, so only the content tells.
+    fs::write(runner.join("vad/smart-turn.onnx"), b"DETECTOR").unwrap();
+    f.complete(&files());
+    let (start, _) = f.site().entry(LONG);
+    let (last, size) = f.site().entry("py/python.exe");
+    let programs = format!("/archive bytes={start}-{}", last + size - 1);
+    let missing = [f.asked("llm/llama-server.exe"), programs];
+    assert_eq!(
+        f.log(),
+        [&missing[..], &[f.asked("vad/smart-turn.onnx")]].concat()
+    );
+
+    // Another version takes them too.
+    uninstall();
+    let mut new = files();
+    new.insert("py/python.exe", b"another python".to_vec());
+    f.site().publish(&new, regular);
+    f.complete(&new);
+    let asked = f.log().join(" ");
+    assert!(!asked.contains(&f.asked("model/qwen.gguf")), "{asked}");
 }
 
 #[test]
