@@ -323,9 +323,15 @@ test("a launcher without its platform package says how to reinstall", async (t) 
   assert.match(missing.stderr, new RegExp(`${platform}@0\\.1\\.0-beta\\.10\\) is missing.*--omit=optional`));
 });
 
+test("npm 12 puts the release tags in a list", async (t) => {
+  const f = await fixture(t);
+  assert.equal(result(await f.run(["list"], { FAKE_TAGS: `[${f.env.FAKE_TAGS}]` })).version, "0.1.0-beta.11");
+});
+
 test("malformed registry replies cannot become package paths or install arguments", async (t) => {
   const f = await fixture(t);
-  for (const tags of ["<html>Sign in</html>", "null", JSON.stringify({ latest: "../../outside", beta: "9.0.0-\\u001b[2J" })]) {
+  for (const tags of ["<html>Sign in</html>", "null", JSON.stringify({ latest: "../../outside", beta: "9.0.0-\\u001b[2J" }),
+    "[]", "[null]", `[[${f.env.FAKE_TAGS}]]`, `[${f.env.FAKE_TAGS},${f.env.FAKE_TAGS}]`]) {
     assert.equal(result(await f.run(["list"], { FAKE_TAGS: tags })).version, "0.1.0-beta.10");
   }
   assert.equal((await f.calls()).filter((args) => args[0] === "install").length, 0);
