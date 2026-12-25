@@ -13,20 +13,7 @@ Use the printed API URL as the base for the paths below. It already ends in `/v1
 
 Before asking for microphone access or sending personal content, request `GET /capabilities` with the [same credentials as `/models`](#choosing-a-connection). For a native client on the same computer, using the default port without `--require-key`, try `curl -fsS http://127.0.0.1:2682/v1/capabilities`.
 
-Liquid returns its catalog ID and the current phone status. For example, an idle LFM3 Audio server returns
-
-```json
-{
-  "object": "boubou.capabilities", "api_version": 1,
-  "profile": "liquid", "profile_id": "LFM3-Audio-2B", "state": "idle",
-  "components": null, "model": null, "queue": null,
-  "speech": null, "transcription": null, "realtime": null
-}
-```
-
-During a phone visit, `state` is `busy`. The read runs no inference and reserves no slot. In either state, `/models` lists no models and the three `null` operations are unavailable to apps. The phone page still works.
-
-A modular profile returns `model: "boubou"`, the current speech components and the operations available to this client. For example, an idle `boubou serve kokoro:82m` on Linux returns something like
+The read runs no inference and reserves no slot. It returns `model: "boubou"`, the current speech components and the operations available to this client. For example, an idle `boubou serve kokoro:82m` on Linux returns something like
 
 ```json
 {
@@ -115,9 +102,9 @@ with OpenAI(base_url="http://127.0.0.1:2682/v1", api_key="unused", max_retries=0
 
 ### Private voices
 
-If the owner starts `serve` with a cloned voice or supplies a reference recording to the speech pipeline, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page keeps its own sign-in rules and an authenticated `/talk` connection is refused too. An API key or a robot approval alone never gives access to a cloned voice. Only the owner can [share one](#share-a-local-voice). `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
+If the owner starts `serve` with a cloned voice or supplies a reference recording to the speech pipeline, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page connects through `/v1/realtime`, so it is refused too. An API key or a robot approval alone never gives access to a cloned voice. Only the owner can [share one](#share-a-local-voice). `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
 
-For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
+For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`.
 
 #### Share a local voice
 
@@ -152,13 +139,11 @@ Keep one lowercase pair, such as `sample.wav` and `sample.json`. Resolve conflic
 
 ## Choosing a connection
 
-Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](packaging/qwen/README.md#x86-64-linux-with-an-nvidia-gpu), LFM3 Audio and LFM3 Omni each use a private Unix socket per launch and expose no TCP port. The public API key and robot approvals work only at the gateway.
+Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](engines/README.md#x86-64-linux-with-an-nvidia-gpu) uses a private Unix socket per launch and exposes no TCP port. The public API key and robot approvals work only at the gateway.
 
 On a shared computer or behind a proxy, check that `boubou serve --help` lists `--require-key`. Run `boubou serve kokoro:82m --local --require-key`. Put BouBou options before any pipeline overrides such as `--tts`.
 
-With `--require-key`, every API client needs the printed key, including local apps and previously approved robots. This applies even to model discovery on Liquid. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights, the phone page and `/talk` keep their usual rules.
-
-On the Liquid phone page, keep the same `/talk` connection open for follow-ups. Context limits still apply, and LFM2.5 Audio can miss earlier spoken turns. Tapping **Stop** or losing the connection ends the visit, even during a reply. Starting again with the same link opens a fresh conversation.
+With `--require-key`, every API client needs the printed key, including local apps and previously approved robots. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights and the phone page keep their usual rules; the phone page connects through `/v1/realtime` with the key.
 
 - **On this computer**, use HTTP or WS on loopback. With the default port, the API base is `http://127.0.0.1:2682/v1` and the Realtime endpoint is `ws://127.0.0.1:2682/v1/realtime`. For [OpenAI Node 7.74.0](https://github.com/runboubou/boubou/issues/170), set the local Realtime base explicitly to `ws://127.0.0.1:2682/v1`. An HTTP base makes this client try WSS.
 - **On the LAN**, omit `--local`. Use the printed HTTPS base or WSS endpoint. The only plaintext exception is an approved address-only robot under the default rules below. A proxy connecting to Boubou over the LAN also needs TLS, even if it sends `X-Forwarded-Proto: https`.
@@ -170,13 +155,11 @@ On Apple Silicon and x86-64 Linux, [`--apis speech`](docs/service/speech.md) ser
 
 On macOS and Linux, add `realtime` to the list for an app that needs live conversation, with any preset that has a voice API and any built-in voice. For example, `boubou serve kokoro:82m --apis realtime` offers Realtime without the audio POSTs and the voice list. Add `speech` for `POST /audio/speech` and `GET /audio/voices`, and `transcription` for `POST /audio/transcriptions`, as in `--apis realtime,speech`. The order does not matter. These lists load the same models as the full service, because Realtime needs all of them, and take the same options. Discovery, robot approvals, the phone page and `--headless` also work the same. An operation left out is `null` in `GET /capabilities`, and its routes answer `400 unsupported_profile`.
 
-To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page or `/talk`. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. Liquid profiles have no voice API, so they cannot run headless. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
+To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
 
-A service never asks a question at startup. If it cannot start, it exits with status 1 before it listens, and its error begins with what to do. It checks the network address, the port and an existing key file before it downloads or loads any model. With `--offline`, a missing or damaged download of a model, voice or the runner fails with `Cannot prepare <name> offline. Run it once without --offline`. A service started with `--decision-model` does not start without the action decision package, while `run` and interactive `serve` warn and continue without it. If the voice engine stops before it is ready, the error says so first and then shows the engine's last output. If another Boubou using the same cache keeps one of its `serve` folders locked for 10 seconds, the error begins with `Stop the other Boubou that uses <folder>, then retry`.
+A service never asks a question at startup. If it cannot start, it exits with status 1 before it listens, and its error begins with what to do. It checks the network address, the port and an existing key file before it downloads or loads any model. With `--offline`, a missing or damaged download of a model, voice or the runner fails with `Cannot prepare <name> offline. Run it once without --offline`. A service started with `--decision-model` does not start without the action decision package, while interactive `serve` warns and continues without it. If the voice engine stops before it is ready, the error says so first and then shows the engine's last output. If another Boubou using the same cache keeps one of its `serve` folders locked for 10 seconds, the error begins with `Stop the other Boubou that uses <folder>, then retry`.
 
 Add `--lan` to also serve apps on the local network, for example `boubou serve kokoro:82m --headless --lan`. It needs `--headless` and cannot be combined with `--local`. Like interactive `serve`, it then listens on every IPv4 interface, so every peer with a private address can reach it, not only those on the reported network. If no Wi-Fi or Ethernet interface has a private IPv4 address, Boubou exits with an error. Every request from another computer needs HTTPS or WSS: plaintext requests get `403 tls_required`, even with the key, and HTTPS requests without the key get `401 invalid_api_key`. Nobody is at a terminal to approve a robot, so the address-only robot exception and remembered approvals are off. Apps on this computer keep their loopback access. The ready line also gives the network API base and the path of Boubou's own certificate for this computer's address, `serve/<address>/certificate.der` in Boubou's cache. When the names service certified a name, the line gives the named base first, then the address for networks whose router does not let the name reach a local address. Apps that use the address must trust that certificate.
-
-Add `--wyoming-port <port>` to offer the voices and the transcription through the Wyoming protocol as well, for [Home Assistant on this computer](docs/service.md#home-assistant).
 
 ### Migrating saved URLs
 
@@ -493,7 +476,7 @@ Wait for `"decision_turns_confirmed":true` in `session.updated`. Older runners m
 
 ### Optional decision model
 
-For Realtime, the operator provisions the [separate package](packaging/qwen/README.md#optional-action-decisions) of about 600 MB with `boubou serve <model> --decision-model`. Discovery and API requests cannot download weights or supply a model path. The [local desktop link](docs/link.md#optional-decision-model) can prepare the component automatically for a connected app.
+For Realtime, the operator provisions the [separate package](engines/README.md#optional-action-decisions) of about 600 MB with `boubou serve <model> --decision-model`. Discovery and API requests cannot download weights or supply a model path. The [local desktop link](docs/link.md#optional-decision-model) can prepare the component automatically for a connected app.
 
 On a fresh socket, request assistance before offering any tools. To change strategy later, finish outstanding work and clear the session tools first. A robot without access to discovery can use the same exchange.
 
@@ -639,7 +622,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 
 | Status and code | What to do |
 |---|---|
-| 404 `not_found` | Check the path. API paths start with `/v1`. For a robot without a key, check that the model offers Realtime. |
+| 404 `not_found` | Check the path. API paths start with `/v1`. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
 | 400 `invalid_request` | Keep the request head within 8 KiB and 64 header fields. Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each setting at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
 | 400 `invalid_input` | Put nonblank text in `input` that [the voice can read](#audio-posts). |
@@ -655,7 +638,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
 | 401 `invalid_api_key` | Use the key from `serve`. It prints the key or, as a service, the path of its key file. The two placeholders work only in Bearer headers under the default rules above. |
-| 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. On other models, `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
+| 400 `unsupported_profile` | `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
 | 409 `voice_unavailable` | The owner withdrew the [shared voice](#share-a-local-voice), its files changed, or the voice runner could not read it. Choose another one from [the list](#voice-access), or ask the owner to restart `boubou serve`. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |

@@ -224,7 +224,7 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
     checkout = sha(env['GITHUB_SHA'])
     actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
     require(actual == checkout, 'checked-out HEAD mismatch')
-    cargo_version = tomllib.loads((root / 'Cargo.toml').read_text())['package']['version']
+    cargo_version = tomllib.loads((root / 'Cargo.toml').read_text())['workspace']['package']['version']
     tag = config.get('tag', '')
     require(isinstance(tag, str), 'invalid tag')
     version = validate_version(cargo_version, config['version'], tag or 'v' + cargo_version)
@@ -258,7 +258,7 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
                                            checkout_sha=checkout, repository_id=repository_id, now=now)
     require(len({a['id'] for a in artifacts.values()}) == len(names), 'duplicate artifact id')
 
-    sys.path.insert(0, str(root / 'packaging/qwen'))
+    sys.path.insert(0, str(root / 'engines'))
     import smoke_native_cli as smoke
 
     archive_dir = Path(config['archives']).resolve(strict=True)

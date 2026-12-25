@@ -5,48 +5,40 @@ name: Qwen Windows CPU speech
 on:
   pull_request:
     paths:
-      - 'packaging/qwen/voice.py'
-      - 'packaging/qwen/pocket_speech.py'
+      - 'engines/voice.py'
+      - 'engines/pocket_speech.py'
       - '.github/scripts/check_windows_selected_speech.py'
       - '.github/scripts/test_windows_selected_speech.py'
       - '.github/scripts/check_windows_selected_transcription.py'
       - '.github/scripts/test_windows_selected_transcription.py'
       - '.github/scripts/check_windows_selected_combined.py'
       - '.github/scripts/test_windows_selected_combined.py'
-      - 'src/bin/boubou/main.rs'
-      - 'src/modular/windows/selected.rs'
-      - 'src/modular/windows/runner.rs'
-      - 'src/modular/windows/runner/key_file.rs'
-      - 'src/modular/windows/runner/process.rs'
-      - 'src/modular/windows/verify.rs'
-      - 'src/serve/vectors.json'
-      - 'packaging/qwen/boubou_*.py'
-      - 'packaging/qwen/test_actions.py'
-      - 'packaging/qwen/windows/**'
-      - '!packaging/qwen/windows/**/*.md'
+      - 'cli/**'
+      - 'desktop/host/**'
+      - 'server/http/vectors.json'
+      - 'engines/boubou_*.py'
+      - 'engines/test_actions.py'
+      - 'engines/windows/**'
+      - '!engines/windows/**/*.md'
       - '.github/workflows/qwen-windows.yml'
   push:
     branches: [main]
     paths:
-      - 'packaging/qwen/voice.py'
-      - 'packaging/qwen/pocket_speech.py'
+      - 'engines/voice.py'
+      - 'engines/pocket_speech.py'
       - '.github/scripts/check_windows_selected_speech.py'
       - '.github/scripts/test_windows_selected_speech.py'
       - '.github/scripts/check_windows_selected_transcription.py'
       - '.github/scripts/test_windows_selected_transcription.py'
       - '.github/scripts/check_windows_selected_combined.py'
       - '.github/scripts/test_windows_selected_combined.py'
-      - 'src/bin/boubou/main.rs'
-      - 'src/modular/windows/selected.rs'
-      - 'src/modular/windows/runner.rs'
-      - 'src/modular/windows/runner/key_file.rs'
-      - 'src/modular/windows/runner/process.rs'
-      - 'src/modular/windows/verify.rs'
-      - 'src/serve/vectors.json'
-      - 'packaging/qwen/boubou_*.py'
-      - 'packaging/qwen/test_actions.py'
-      - 'packaging/qwen/windows/**'
-      - '!packaging/qwen/windows/**/*.md'
+      - 'cli/**'
+      - 'desktop/host/**'
+      - 'server/http/vectors.json'
+      - 'engines/boubou_*.py'
+      - 'engines/test_actions.py'
+      - 'engines/windows/**'
+      - '!engines/windows/**/*.md'
       - '.github/workflows/qwen-windows.yml'
   workflow_dispatch:
 
@@ -84,25 +76,25 @@ jobs:
           Start-Process cargo -WindowStyle Hidden -ArgumentList 'build --locked --target x86_64-pc-windows-msvc --bin boubou --config profile.dev.package.sha2.opt-level=3'
       - name: Stage the private Python and Visual C++ libraries
         run: |
-          python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx" --downloads "$env:RUNNER_TEMP\downloads"
+          python -B engines/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx" --downloads "$env:RUNNER_TEMP\downloads"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Move-Item -LiteralPath "$env:RUNNER_TEMP\stage" -Destination "$env:RUNNER_TEMP\Moved 语音"
       # The release checks the complete runner. The Python packages are what a pull request usually changes.
       - name: Refuse a Python package without a license text or a reviewed gap
         if: matrix.part == 'tests'
         run: |
-          python -B packaging/qwen/windows/build_wheel_inventory.py "$env:RUNNER_TEMP\downloads\wheels" "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\review"
+          python -B engines/windows/build_wheel_inventory.py "$env:RUNNER_TEMP\downloads\wheels" "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\review"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B packaging/qwen/windows/build_licenses.py check "$env:RUNNER_TEMP\review"
+          python -B engines/windows/build_licenses.py check "$env:RUNNER_TEMP\review"
       - name: Check relocated DLLs, offline imports and ONNX CPU inference
         if: matrix.part == 'tests'
         run: |
-          $env:PYTHONPATH = "$env:GITHUB_WORKSPACE\packaging\qwen\windows"
-          & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B packaging/qwen/windows/check_runtime.py "$env:RUNNER_TEMP\mul_1.onnx"
+          $env:PYTHONPATH = "$env:GITHUB_WORKSPACE\engines\windows"
+          & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B engines/windows/check_runtime.py "$env:RUNNER_TEMP\mul_1.onnx"
       - name: Test staging and recognition without model weights
         if: matrix.part == 'tests'
         run: |
-          & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v
+          & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s engines/windows -v
       - name: Test the checks of the installed command
         if: matrix.part == 'tests'
         run: |
@@ -112,10 +104,10 @@ jobs:
           }
       - name: Check tool choices and session receipts
         if: matrix.part == 'tests'
-        run: '& "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B packaging/qwen/test_actions.py'
+        run: '& "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B engines/test_actions.py'
       - name: Stage the public English Pocket TTS files
         if: matrix.part != 'tests'
-        run: python -B packaging/qwen/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
+        run: python -B engines/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
       - name: Stage the Parakeet files
         if: matrix.part != 'tests'
         timeout-minutes: 20
@@ -129,7 +121,7 @@ jobs:
           $env:TORCHINDUCTOR_CACHE_DIR = "$env:RUNNER_TEMP\selected-torch"
           curl.exe --fail --location --retry 2 --retry-max-time 900 --connect-timeout 30 --max-time 900 --max-filesize 3221225472 --output "$source" "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo"
           if ($LASTEXITCODE) { throw "Parakeet source download failed" }
-          & "$runtime\python.exe" -I -B packaging/qwen/windows/build_parakeet.py "$source" "$env:RUNNER_TEMP\selected-stt"
+          & "$runtime\python.exe" -I -B engines/windows/build_parakeet.py "$source" "$env:RUNNER_TEMP\selected-stt"
           if ($LASTEXITCODE) { throw "Parakeet conversion failed" }
           Remove-Item -LiteralPath "$source" -Force
       - name: Finish building the CLI
@@ -159,7 +151,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Stage Silero and Smart Turn for CPU speech detection
         if: matrix.part == 'combined service'
-        run: python -B packaging/qwen/windows/build_vad.py "$env:RUNNER_TEMP\vad"
+        run: python -B engines/windows/build_vad.py "$env:RUNNER_TEMP\vad"
       - name: Read aloud and detect speech offline after relocation and restart
         if: matrix.part == 'combined service'
         run: |
@@ -168,6 +160,6 @@ jobs:
           Move-Item -LiteralPath "$env:RUNNER_TEMP\vad" -Destination "$runtime\vad"
           Get-ChildItem -LiteralPath "$runtime\vad" -File | ForEach-Object { $_.IsReadOnly = $true }
           foreach ($attempt in 1..2) {
-            & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py --pocket "$runtime\tts" --vad "$runtime\vad"
+            & "$runtime\python.exe" -I -B engines/windows/check_runtime.py --pocket "$runtime\tts" --vad "$runtime\vad"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

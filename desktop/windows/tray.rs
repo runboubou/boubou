@@ -9,7 +9,7 @@ use super::{
     voice, window,
 };
 use crate::{
-    shared::link,
+    link,
     windows::console::{
         ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status,
         Switch, Trouble, VoiceOff, shorten,
@@ -684,7 +684,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::console::ActionsOff;
+    use crate::host::console::ActionsOff;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYCOMMAND, MF_BYPOSITION,
     };

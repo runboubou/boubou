@@ -79,7 +79,7 @@ def notices(resources, data):
 
 
 def stage(source, output):
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     manifest = json.loads((source / "runtime.json").read_text())
     archive = source / "runner.tar.gz"
     if manifest["min_macos"] != "15.0" or digest(archive) != manifest["sha256"]:

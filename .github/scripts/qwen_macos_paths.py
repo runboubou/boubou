@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 
-PREFIXES = (b"src/modular/windows/", b"packaging/qwen/windows/")
+PREFIXES = (b"desktop/host/", b"engines/windows/")
 
 
 def git(*args):

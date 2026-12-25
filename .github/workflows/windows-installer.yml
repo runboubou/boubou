@@ -308,8 +308,8 @@ jobs:
         id: plan
         run: |
           set -euo pipefail
-          python -B packaging/qwen/windows/build_runtime.py runner/py
-          python -B packaging/qwen/windows/build_llama.py runner/llm
+          python -B engines/windows/build_runtime.py runner/py
+          python -B engines/windows/build_llama.py runner/llm
           python -B desktop/packaging/windows/runtime.py plan runner plan
           tar -cf runtime.tar -C plan .
           echo "sha256=$(sha256sum runtime.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -432,8 +432,8 @@ jobs:
       - name: Build the unsigned runtime again
         run: |
           set -euo pipefail
-          python -B packaging/qwen/windows/build_runtime.py runner/py --downloads downloads
-          python -B packaging/qwen/windows/build_llama.py runner/llm
+          python -B engines/windows/build_runtime.py runner/py --downloads downloads
+          python -B engines/windows/build_llama.py runner/llm
       - name: Add the models
         env:
           HF_HUB_OFFLINE: '1'
@@ -442,22 +442,22 @@ jobs:
           set -euo pipefail
           export PYTHONUSERBASE="$PWD/runner/py" NVTOOLSEXT_PATH="$PWD/runner/py" TORCHINDUCTOR_CACHE_DIR="$RUNNER_TEMP/torch"
           fetch() { curl --fail --location --retry 2 --retry-max-time 900 --connect-timeout 30 --max-time 900 --output "$@"; }
-          fetch qwen "$(cd packaging/qwen/windows && python -B -c 'import qwen; print(qwen.SOURCE, end="")')"
-          python -B packaging/qwen/windows/build_qwen.py qwen runner/model
+          fetch qwen "$(cd engines/windows && python -B -c 'import qwen; print(qwen.SOURCE, end="")')"
+          python -B engines/windows/build_qwen.py qwen runner/model
           rm qwen
-          fetch nemo "$(cd packaging/qwen/windows && python -B -c \
+          fetch nemo "$(cd engines/windows && python -B -c \
             'import os, parakeet as p; print(f"https://huggingface.co/{p.MODEL}/resolve/{p.REVISION}/{os.path.basename(p.MODEL)}.nemo", end="")')"
-          runner/py/python.exe -I -B packaging/qwen/windows/build_parakeet.py nemo runner/stt
+          runner/py/python.exe -I -B engines/windows/build_parakeet.py nemo runner/stt
           rm nemo
-          python -B packaging/qwen/windows/build_pocket.py runner/tts
-          python -B packaging/qwen/windows/build_vad.py runner/vad
+          python -B engines/windows/build_pocket.py runner/tts
+          python -B engines/windows/build_vad.py runner/vad
       # The inventory compares each file with its upstream digest, so it comes before our signatures.
       # It refuses an unknown, changed or missing file, and a license gap that licenses.json does not list.
       - name: Account for every file and add the license texts
         run: |
           set -euo pipefail
-          python -B packaging/qwen/windows/build_inventory.py downloads/wheels downloads/sources runner review
-          python -B packaging/qwen/windows/build_licenses.py collect review runner/py/licenses
+          python -B engines/windows/build_inventory.py downloads/wheels downloads/sources runner review
+          python -B engines/windows/build_licenses.py collect review runner/py/licenses
           rm -r downloads
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -490,7 +490,7 @@ jobs:
         run: |
           set -euo pipefail
           runner/llm/llama-server.exe --version
-          runner/py/python.exe -I -B packaging/qwen/windows/check_runtime.py --pocket runner/tts --vad runner/vad
+          runner/py/python.exe -I -B engines/windows/check_runtime.py --pocket runner/tts --vad runner/vad
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-runner
@@ -537,5 +537,5 @@ jobs:
             --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Refuse license texts that are still missing
         run: >-
-          python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
+          python -B engines/windows/build_licenses.py resolved engines/windows/licenses.json
           desktop/packaging/windows/licenses.json

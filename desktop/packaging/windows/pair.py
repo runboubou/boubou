@@ -38,13 +38,16 @@ def export_source(scratch):
 def set_fixture_version(source, manifest_template, lock_template, version):
     manifest = tomllib.loads(manifest_template)
     lock = tomllib.loads(lock_template)
-    stage.require(manifest["package"]["name"] == "boubou", "Unexpected root package")
-    original = manifest["package"]["version"]
-    local = [p for p in lock["package"] if p["name"] == "boubou" and "source" not in p]
-    stage.require(len(local) == 1 and local[0]["version"] == original,
-                  "Expected one matching local lock package")
-    # Restrict substitutions to the root package table and the selected lock entry.
-    pattern = r'(?m)^\[package\]\s*\n(?:(?!\[).*(?:\n|$))*'
+    original = manifest["workspace"]["package"]["version"]
+    members = {"boubou", "boubou-runtime", "boubou-desktop", "boubou-server"}
+
+    def member(p):
+        return p["name"] in members and "source" not in p
+
+    local = [p for p in lock["package"] if member(p)]
+    stage.require(len(local) == len(members) and {p["name"] for p in local} == members
+                  and all(p["version"] == original for p in local), "Unexpected local lock entries")
+    pattern = r'(?m)^\[workspace\.package\]\s*\n(?:(?!\[).*(?:\n|$))*'
     tables = list(re.finditer(pattern, manifest_template))
     stage.require(len(tables) == 1, "Expected one root package table")
     def replace_version(text):
@@ -56,14 +59,15 @@ def set_fixture_version(source, manifest_template, lock_template, version):
     updated_manifest = (manifest_template[:table.start()] + replace_version(table.group())
                         + manifest_template[table.end():])
     blocks = list(re.finditer(r'(?ms)^\[\[package\]\]\s*\n.*?(?=^\[\[package\]\]|\Z)', lock_template))
-    matching = [m for m in blocks if (lambda p: p.get("name") == "boubou" and "source" not in p)(
-        tomllib.loads(m.group())["package"][0])]
-    stage.require(len(matching) == 1, "Expected one local lock package")
-    block = matching[0]
-    updated_lock = lock_template[:block.start()] + replace_version(block.group()) + lock_template[block.end():]
+    updated_lock = lock_template
+    for block in reversed(blocks):
+        if member(tomllib.loads(block.group())["package"][0]):
+            updated_lock = updated_lock[:block.start()] + replace_version(block.group()) + updated_lock[block.end():]
     expected_manifest, expected_lock = copy.deepcopy(manifest), copy.deepcopy(lock)
-    expected_manifest["package"]["version"] = version
-    next(p for p in expected_lock["package"] if p["name"] == "boubou" and "source" not in p)["version"] = version
+    expected_manifest["workspace"]["package"]["version"] = version
+    for package in expected_lock["package"]:
+        if member(package):
+            package["version"] = version
     stage.require(tomllib.loads(updated_manifest) == expected_manifest and tomllib.loads(updated_lock) == expected_lock,
                   "Version rewrite changed other metadata")
     (source / "Cargo.toml").write_text(updated_manifest, encoding="utf-8", newline="\n")

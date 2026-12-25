@@ -615,9 +615,10 @@ class Pair(unittest.TestCase):
             pair.set_fixture_version(Path(folder), manifest, lock, pair.VERSIONS[0])
 
     def test_scoped_version_rewrite(self):
-        manifest = '[package]\nname = "boubou"\nversion = "1.0.0"\n\n[workspace]\nmembers = []\n'
-        lock = ('version = 4\n\n[[package]]\nname = "boubou"\nversion = "1.0.0"\n'
-                '\n[[package]]\nname = "unrelated"\nversion = "1.0.0"\n')
+        manifest = '[workspace.package]\nversion = "1.0.0"\n\n[workspace]\nmembers = []\n'
+        lock = "version = 4\n" + "".join(
+            f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n'
+            for name in ("boubou", "boubou-runtime", "boubou-desktop", "boubou-server", "unrelated"))
         with TemporaryDirectory() as folder:
             source = Path(folder)
             pair.set_fixture_version(source, manifest, lock, pair.VERSIONS[0])

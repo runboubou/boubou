@@ -1,0 +1,36 @@
+[package]
+name = "boubou"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The BouBou command line."
+
+[[bin]]
+name = "boubou"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+
+boubou-runtime.workspace = true
+boubou-server.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+crossterm.workspace = true
+ctrlc.workspace = true
+dirs.workspace = true
+libc.workspace = true
+qrcode.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+boubou-runtime = { workspace = true, features = ["test-support"] }
+flate2.workspace = true
+tar.workspace = true
