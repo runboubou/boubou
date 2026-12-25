@@ -10,6 +10,7 @@ on:
       - 'runtime/**'
       - 'server/**'
       - 'desktop/**'
+      - 'game-link/**'
       - 'cli/**'
       - 'tests/*.rs'
       - 'packaging/build-macos.py'

@@ -50,7 +50,8 @@ pub fn start_transcription(
     let (entry, cache) = (install::entry(&install::release_dir()?)?, cache.to_owned());
     // Prepared once. A replacement starts from the same files.
     let launch = move || {
-        let command = transcription_command(&installed, &entry, &cache, &paths, BACKEND);
+        let mut command = transcription_command(&installed, &entry, &cache, &paths, BACKEND);
+        install::reserve(&mut command, Model::Transcription, &cache)?;
         Server::start_transcription(command, Duration::from_secs(300), stopped)
     };
     Ok((launch()?, BACKEND, launch))

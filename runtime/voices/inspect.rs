@@ -1,8 +1,6 @@
 //! Read just the selected pair. Neither migration nor the editor's repairs belong here.
 
-use super::{
-    LARGEST, NOTICE, SETTING, Voice, built_in, data, digest, named, parts, recording, saved_path,
-};
+use super::{LARGEST, SETTING, Voice, built_in, data, digest, named, parts, recording, saved_path};
 use crate::profiles::{Reader, reader};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -304,25 +302,19 @@ pub fn read(chosen: Option<PathBuf>, name: &str) -> Result<Pinned> {
 pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
     let voice = read(chosen, name)?;
     let (code, title) = voice.language;
-    let (reader, terms) = (
-        voice.reader_name(),
-        (voice.reader == Reader::OmniVoice).then_some(NOTICE),
-    );
+    let reader = voice.reader_name();
     let (entry_id, revision) = (voice.entry_id, voice.revision);
     if json {
         println!(
             "{}",
             json!({
                 "entry_id": entry_id, "revision": revision, "language": code,
-                "reader": reader, "terms": terms, "grants_access": false,
+                "reader": reader, "grants_access": false,
                 "export_includes": ["recording", "reference_words"],
             })
         );
     } else {
         println!("Language  {title} ({code})\nReader    {reader}");
-        if let Some(terms) = terms {
-            println!("Terms required before use\n{terms}");
-        }
         println!("Local ID  {entry_id}\nRevision  {revision}");
         println!(
             "Inspection grants no access. An export includes the recording and reference words."

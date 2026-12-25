@@ -18,7 +18,7 @@ fn cancelled_start_does_not_read_an_index_or_claim_a_runner() {
         Path::new("absent"),
         "",
         false,
-        false,
+        &Pool::new(u64::MAX),
         Arc::new(AtomicBool::new(true)),
     );
     assert_eq!(result.unwrap_err().to_string(), "T1 startup cancelled.");
@@ -118,13 +118,13 @@ fn selected_gpu_realtime() -> Result<()> {
     let index = env::var_os("BOUBOU_TEST_T1_INDEX").context("Set BOUBOU_TEST_T1_INDEX.")?;
     let pin = env::var("BOUBOU_TEST_T1_PIN").context("Set BOUBOU_TEST_T1_PIN.")?;
     let mut owner: Owner = Owner::default();
-    owner.start(
+    owner.start_with(
         Path::new(&root),
         Path::new(&index),
         &pin,
         false,
-        false,
         Arc::default(),
+        || adapter::select(false, &|| Ok(())),
     )?;
     owner.connect(Duration::from_secs(300))?;
     owner.stop()

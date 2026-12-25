@@ -1,0 +1,5 @@
+[
+  {"folder": "~/Zomboid", "mailboxes": ["Lua/Someone"],
+   "apps": [{"id": "projectzomboid", "name": "Project Zomboid",
+             "storage": "mod_storage", "log": "console.txt", "programs": ["ProjectZomboid64.exe"]}]}
+]

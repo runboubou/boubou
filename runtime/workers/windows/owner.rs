@@ -11,7 +11,10 @@ use crate::{
         decision::{self, Package},
         windows as verify,
     },
-    workers::connection::Connection,
+    workers::{
+        connection::Connection,
+        pool::{Pool, Unavailable},
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -21,7 +24,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf, absolute},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -40,12 +43,7 @@ impl Adapter {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum SelectedMode {
-    Speech,
-    Transcription,
-    SpeechTranscription,
-}
+pub use verify::SelectedMode;
 
 enum Launch {
     Realtime(Adapter),
@@ -98,32 +96,63 @@ impl Endpoint {
 }
 
 // Even a new owner in this process must wait for confirmed retirement of its role's job.
-// Leave the slot closed if job accounting fails or the watcher panics.
-static OCCUPIED: AtomicBool = AtomicBool::new(false);
-static SPEECH: AtomicBool = AtomicBool::new(false);
-static TRANSCRIPTION: AtomicBool = AtomicBool::new(false);
+// A watcher panic leaves the slot active. A timeout keeps the exact job for a later check.
+enum Slot {
+    Free,
+    Active(Footprint),
+    Retiring(Arc<Job>),
+}
 
-fn component_slot(component: verify::Component) -> &'static AtomicBool {
+impl Slot {
+    fn occupied(&mut self) -> bool {
+        if let Self::Retiring(job) = self
+            && job.exited()
+        {
+            *self = Self::Free;
+        }
+        !matches!(self, Self::Free)
+    }
+}
+
+static OCCUPIED: Mutex<Slot> = Mutex::new(Slot::Free);
+static SPEECH: Mutex<Slot> = Mutex::new(Slot::Free);
+static TRANSCRIPTION: Mutex<Slot> = Mutex::new(Slot::Free);
+
+fn component_slot(component: verify::Component) -> &'static Mutex<Slot> {
     match component {
         verify::Component::Speech => &SPEECH,
         verify::Component::Transcription => &TRANSCRIPTION,
     }
 }
 
-fn retire(job: &Job, slot: &AtomicBool) -> Result<()> {
-    job.retire()?;
-    slot.store(false, Ordering::Release);
-    Ok(())
+fn retire(job: &Arc<Job>, slot: &Mutex<Slot>) -> Result<()> {
+    let result = job.retire();
+    *slot.lock().unwrap() = if result.is_ok() {
+        Slot::Free
+    } else {
+        Slot::Retiring(job.clone())
+    };
+    result
 }
 
 /// Whether the Realtime or selected T1 job of this process has not been retired yet.
 pub fn occupied() -> bool {
-    OCCUPIED.load(Ordering::Acquire)
+    OCCUPIED.lock().unwrap().occupied()
+}
+
+/// Before spawn, account for the entire foreground worker. Afterwards the OS
+/// has already charged its resident bytes against available memory.
+pub(in crate::workers) fn foreground() -> Option<u64> {
+    let mut slot = OCCUPIED.lock().unwrap();
+    slot.occupied().then(|| match &*slot {
+        Slot::Active(footprint) => footprint.resident(),
+        _ => 0,
+    })
 }
 
 /// Whether this component's T1 job of this process has not been retired yet.
 pub fn component_occupied(component: verify::Component) -> bool {
-    component_slot(component).load(Ordering::Acquire)
+    component_slot(component).lock().unwrap().occupied()
 }
 
 /// The caller cancelled the runner, and its processes are gone.
@@ -191,18 +220,23 @@ impl<S> Owner<S> {
 
     /// Verify and send one handoff. The same cancellation flag covers hashing
     /// and model startup without installing a terminal or process-wide handler.
-    /// `floors` refuses an unsupported Windows, a card with too little memory or an old driver.
+    /// Check the GPU and the active speech workers before loading T1.
     pub fn start(
         &mut self,
         root: &Path,
         index: &Path,
         pin: &str,
         link: bool,
-        floors: bool,
+        pool: &Pool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<()> {
         self.start_with(root, index, pin, link, cancelled.clone(), || {
-            adapter::select(floors, &|| check_startup(&cancelled))
+            let check = || check_startup(&cancelled);
+            let card = adapter::select(true, &check)?;
+            // start_verified has reserved the foreground slot, so every new
+            // component will account for this start even before spawn.
+            pool.admit_game(&check)?;
+            Ok(card)
         })
     }
 
@@ -245,13 +279,7 @@ impl<S> Owner<S> {
         let root = absolute(root)?;
         let index = absolute(index)?;
         let check = || check_startup(&cancelled);
-        match mode {
-            SelectedMode::Speech => verify::speech_until(&root, &index, pin, check)?,
-            SelectedMode::Transcription => verify::transcription_until(&root, &index, pin, check)?,
-            SelectedMode::SpeechTranscription => {
-                verify::speech_transcription_until(&root, &index, pin, check)?
-            }
-        };
+        verify::selected_until(&root, &index, pin, check, mode)?;
         self.start_verified(&root, None, false, &OCCUPIED, cancelled, || {
             Ok(Launch::Selected(mode))
         })
@@ -292,7 +320,7 @@ impl<S> Owner<S> {
         root: &Path,
         decision: Option<verify::DecisionTarget>,
         link: bool,
-        slot: &'static AtomicBool,
+        slot: &'static Mutex<Slot>,
         cancelled: Arc<AtomicBool>,
         select: impl FnOnce() -> Result<Launch>,
     ) -> Result<()> {
@@ -300,17 +328,18 @@ impl<S> Owner<S> {
         let socket = Reservation::new()?;
         let endpoint = Endpoint::new(socket.address()?, link)?;
         let job = Arc::new(Job::new()?);
-        ensure!(
-            !slot.swap(true, Ordering::AcqRel),
-            "A previous T1 job has not retired."
-        );
+        {
+            let mut state = slot.lock().unwrap();
+            ensure!(!state.occupied(), "A previous T1 job has not retired.");
+            *state = Slot::Active(Footprint::default());
+        }
         let launched = Running::launch(
             &job, root, decision, socket, endpoint, slot, cancelled, self.ended, select,
         );
         self.running = match launched {
             Ok(running) => Some(running),
             Err(error) => {
-                if !error.is::<Cancelled>() {
+                if !error.is::<Cancelled>() && !error.is::<Unavailable>() {
                     verify::recheck(root);
                 }
                 retire(&job, slot)?;
@@ -532,7 +561,7 @@ impl Running {
         decision: Option<verify::DecisionTarget>,
         socket: Reservation,
         endpoint: Endpoint,
-        slot: &'static AtomicBool,
+        slot: &'static Mutex<Slot>,
         cancelled: Arc<AtomicBool>,
         ended: fn(Option<u32>),
         select: impl FnOnce() -> Result<Launch>,
@@ -559,6 +588,7 @@ impl Running {
             stop: AtomicBool::new(false),
             ended,
         });
+        *slot.lock().unwrap() = Slot::Active(Footprint(Arc::downgrade(&child)));
         let watcher = thread::Builder::new().spawn({
             let child = child.clone();
             let job = job.clone();

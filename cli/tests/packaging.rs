@@ -40,6 +40,7 @@ impl Package {
     fn command(&self) -> Command {
         let mut command = Command::new(self.0.join("boubou"));
         command
+            .env("HOME", &self.0)
             .env("BOUBOU_HOME", self.0.join("cache"))
             .env("BOUBOU_VOICES_DIR", self.0.join("voices"));
         command
@@ -370,10 +371,9 @@ fn qwen_package_lists_its_models_and_doctor_is_read_only() {
     .unwrap();
     let models = package.run(&["list"]);
     let model_list = String::from_utf8(models.stdout).unwrap();
-    let pocket = model_list.lines().filter(|l| l.starts_with("pocket-tts:"));
-    assert_eq!(pocket.count(), 26);
-    let kitten = model_list.lines().filter(|l| l.starts_with("kitten-tts:"));
-    assert_eq!(kitten.count(), 7);
+    for id in &boubou_runtime::profiles::catalog().profiles {
+        assert!(model_list.lines().any(|line| line == *id), "{id}");
+    }
     let cache = package.0.join("unused-cache");
     for (id, language) in ids {
         assert!(model_list.lines().any(|line| line == id));

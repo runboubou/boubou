@@ -182,10 +182,10 @@ class HandoffTest(unittest.TestCase):
     def test_speech_reservation_rejects_nonloopback_listening_or_connected_socket(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            boubou_runner._speech_reservation(sock)
+            boubou_runner.check_reservation(sock, "speech")
             sock.listen()
             with self.assertRaisesRegex(ValueError, "Invalid Windows speech socket"):
-                boubou_runner._speech_reservation(sock)
+                boubou_runner.check_reservation(sock, "speech")
 
         sock = Mock(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
         sock.getsockname.return_value = ("127.0.0.1", 1234)
@@ -195,15 +195,15 @@ class HandoffTest(unittest.TestCase):
                                  ("proto", socket.IPPROTO_UDP)):
             with self.subTest(attribute=attribute), patch.object(sock, attribute, value):
                 with self.assertRaisesRegex(ValueError, "Invalid Windows speech socket"):
-                    boubou_runner._speech_reservation(sock)
+                    boubou_runner.check_reservation(sock, "speech")
         sock.getsockname.return_value = ("192.0.2.1", 1234)
         with self.assertRaisesRegex(ValueError, "Invalid Windows speech socket"):
-            boubou_runner._speech_reservation(sock)
+            boubou_runner.check_reservation(sock, "speech")
         sock.getsockname.return_value = ("127.0.0.1", 1234)
         sock.getpeername.side_effect = None
         sock.getpeername.return_value = ("127.0.0.1", 4321)
         with self.assertRaisesRegex(ValueError, "Invalid Windows speech socket"):
-            boubou_runner._speech_reservation(sock)
+            boubou_runner.check_reservation(sock, "speech")
 
     def test_only_one_decimal_handle(self):
         inherit = self.enterContext(patch.object(os, "set_handle_inheritable", create=True))

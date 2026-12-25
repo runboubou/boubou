@@ -542,15 +542,6 @@ pub(super) fn receive(socket: &mut WebSocket<TcpStream>) -> Value {
     serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
 }
 
-pub(super) fn audio(id: &str, samples: &[i16]) -> Value {
-    let bytes: Vec<u8> = samples.iter().copied().flat_map(i16::to_le_bytes).collect();
-    json!({"type":"response.output_audio.delta","response_id":id,"delta":STANDARD.encode(bytes)})
-}
-
-pub(super) fn heard(text: &str) -> Value {
-    json!({"type":"conversation.item.input_audio_transcription.completed","transcript":text})
-}
-
 #[allow(clippy::result_large_err)] // tungstenite fixes the callback's error type.
 fn accept(listener: &TcpListener) -> WebSocket<TcpStream> {
     let (stream, _) = listener.accept().unwrap();
@@ -586,169 +577,33 @@ fn set_up(socket: &mut WebSocket<TcpStream>) -> Value {
     audio["input"]["turn_detection"].clone()
 }
 
-/// Accepts one client, completes session setup, then runs `script`.
-pub(super) fn session(
-    script: impl FnOnce(&mut WebSocket<TcpStream>) + Send + 'static,
-) -> (Session, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let mut socket = accept(&listener);
-        // Open-mic turns end at the runner's own pauses.
-        assert!(set_up(&mut socket).get("silence_duration_ms").is_none());
-        script(&mut socket);
-    });
-    let stream = TcpStream::connect(address).unwrap();
-    let session = Session::connect(
-        stream,
-        address,
-        "private-test-key",
-        false,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    (session, server)
-}
-
-fn next(session: &mut Session) -> Output {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(event) = session.poll().unwrap() {
-            return event;
-        }
-        assert!(Instant::now() < deadline, "No event arrived");
-    }
-}
-
 #[test]
-fn local_gate_streams_preroll_then_silence_after_thirty_seconds_of_speech() {
-    use crate::voice::{MAX_TURN_SAMPLES, Voice};
-    let (mut session, server) = session(|socket| {
-        // Four held onset frames, the complete turn, then six frames of continuing noise.
-        let mut heard = Vec::new();
-        for _ in 0..(MAX_TURN_SAMPLES + 10 * FRAME) / APPEND_SAMPLES {
-            let append = receive(socket);
-            let bytes = STANDARD.decode(append["audio"].as_str().unwrap()).unwrap();
-            heard.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(i16::from_le_bytes),
-            );
-        }
-        assert_eq!(heard.len(), MAX_TURN_SAMPLES + 10 * FRAME);
-        assert!(heard[..4 * FRAME].iter().all(|&s| s == 0));
-        assert!(
-            heard[4 * FRAME..4 * FRAME + MAX_TURN_SAMPLES]
-                .iter()
-                .all(|&s| s == 9)
-        );
-        assert!(
-            heard[4 * FRAME + MAX_TURN_SAMPLES..]
-                .iter()
-                .all(|&s| s == 0)
-        );
-    });
-    let mut voice = Voice::default();
-    for _ in 0..MAX_TURN_SAMPLES / FRAME + 6 {
-        session
-            .capture(voice.push(vec![9; FRAME], true).unwrap())
-            .unwrap();
-    }
-    server.join().unwrap();
-}
-
-#[test]
-fn a_route_boundary_flushes_the_old_microphone_before_the_new_one() {
-    let (mut session, server) = session(|socket| {
-        let pcm = |socket: &mut WebSocket<TcpStream>| {
-            let event = receive(socket);
-            assert_eq!(event["type"], "input_audio_buffer.append");
-            STANDARD.decode(event["audio"].as_str().unwrap()).unwrap()
-        };
-        assert_eq!(pcm(socket), [1, 0, 2, 0]);
-        for _ in 0..2 {
-            assert_eq!(receive(socket)["type"], "boubou.input_audio_boundary");
-        }
-        assert_eq!(pcm(socket), [3, 0].repeat(APPEND_SAMPLES));
-    });
-    session.capture(Some(Segment::End(vec![1, 2]))).unwrap();
-    session.end_input().unwrap();
-    session.end_input().unwrap();
-    session.send(&[3; APPEND_SAMPLES]).unwrap();
-    server.join().unwrap();
-}
-
-#[test]
-fn push_to_talk_sends_silence_until_the_key_is_held_and_ends_the_turn_on_release() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let runner = thread::spawn(move || {
-        let mut socket = accept(&listener);
-        // No pause can end a held turn, which lasts at most 30 s.
-        assert_eq!(set_up(&mut socket)["silence_duration_ms"], 30_000);
-        let next = |socket: &mut WebSocket<TcpStream>| {
-            let event = receive(socket);
-            let pcm = event["audio"]
-                .as_str()
-                .map(|audio| STANDARD.decode(audio).unwrap());
-            (event["type"].as_str().unwrap().to_owned(), pcm)
-        };
-        let append = |pcm: Vec<u8>| ("input_audio_buffer.append".to_owned(), Some(pcm));
-        let boundary = ("boubou.input_audio_boundary".to_owned(), None);
-        assert_eq!(next(&mut socket), append(vec![0; 2 * APPEND_SAMPLES]));
-        // The reply to an earlier turn, created after key-down.
-        send(
-            &mut socket,
-            json!({"type":"response.created","response":{"id":"r1"}}),
-        );
-        send(&mut socket, audio("r1", &[1]));
-        assert_eq!(next(&mut socket), ("response.cancel".to_owned(), None));
-        assert_eq!(next(&mut socket), append([7, 0].repeat(FRAME)));
-        assert_eq!(next(&mut socket), boundary, "Release ends the turn");
-        assert_eq!(next(&mut socket), boundary, "Pausing ends a held turn too");
-    });
-    let stream = TcpStream::connect(address).unwrap();
-    let mut session = Session::connect(
-        stream,
-        address,
-        "private-test-key",
-        true,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    for _ in 0..APPEND_SAMPLES / FRAME {
-        session.capture(None).unwrap();
-    }
-    session.capture(Some(Segment::Start(Vec::new()))).unwrap();
-    for _ in 0..20 {
-        assert!(session.poll().unwrap().is_none(), "Never heard");
-    }
-    session
-        .capture(Some(Segment::Continue(vec![7; FRAME])))
-        .unwrap();
-    session.capture(Some(Segment::End(Vec::new()))).unwrap();
-    session.pause().unwrap();
-    runner.join().unwrap();
-}
-
-#[test]
-fn a_new_conversation_waits_for_the_runner_to_let_go_of_the_last_one() {
+fn a_restart_ends_the_conversation_and_waits_for_the_runner_to_let_go_of_it() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let socket = listener.try_clone().unwrap().into();
     let runner = thread::spawn(move || {
-        for busy in [true, true, false] {
-            let mut socket = accept(&listener);
-            if busy {
-                let slots = json!({"message":"All 1 session slots are in use."});
-                send(&mut socket, json!({"type":"error","error":slots}));
-            } else {
-                set_up(&mut socket);
-            }
+        let mut first = accept(&listener);
+        // No pause can end a held turn, which lasts at most 30 s.
+        assert_eq!(set_up(&mut first)["silence_duration_ms"], 30_000);
+        assert_eq!(receive(&mut first), json!({"type":"response.create"}));
+        send(&mut first, json!({"type":"response.created"}));
+        let closed = first.read().unwrap_err();
+        assert!(
+            !matches!(&closed, tungstenite::Error::Io(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "The last conversation is still open"
+        );
+        for _ in 0..2 {
+            let slots = json!({"message":"All 1 session slots are in use."});
+            send(
+                &mut accept(&listener),
+                json!({"type":"error","error":slots}),
+            );
         }
+        // Open-mic turns end at the runner's own pauses.
+        let detection = set_up(&mut accept(&listener));
+        assert!(detection.get("silence_duration_ms").is_none());
     });
     let child = Command::new("sleep")
         .arg("30")
@@ -767,249 +622,23 @@ fn a_new_conversation_waits_for_the_runner_to_let_go_of_the_last_one() {
         stopped: false,
         stuck: Arc::default(),
     };
-    server.session(false, &AtomicBool::new(false)).unwrap();
+    let stopped = AtomicBool::new(false);
+    let mut session = server.session(true, &stopped).unwrap();
+    session
+        .send_event(json!({"type":"response.create"}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let event = loop {
+        if let Some(event) = session.read().unwrap() {
+            break event;
+        }
+        assert!(Instant::now() < deadline, "No event arrived");
+    };
+    assert_eq!(event, json!({"type":"response.created"}));
+    session.restart(&mut server, false, &stopped).unwrap();
     runner.join().unwrap();
 }
 
-#[test]
-fn microphone_audio_is_streamed_in_100_ms_appends_and_replies_decoded() {
-    let (mut session, server) = session(|socket| {
-        let append = receive(socket);
-        assert_eq!(append["type"], "input_audio_buffer.append");
-        let bytes = STANDARD.decode(append["audio"].as_str().unwrap()).unwrap();
-        assert_eq!(bytes.len(), APPEND_SAMPLES * 2);
-        assert_eq!(&bytes[..4], &[5, 0, 5, 0]);
-        for event in [
-            heard(" What is two plus two? "),
-            json!({"type":"response.created","response":{"id":"r1"}}),
-            json!({"type":"response.output_audio_transcript.delta","response_id":"r1","delta":"Four."}),
-            audio("r1", &[1, -2]),
-            json!({"type":"response.done","response":{"id":"r1","status":"completed"}}),
-        ] {
-            send(socket, event);
-        }
-    });
-    for _ in 0..4 {
-        session.send(&[5; FRAME]).unwrap();
-    }
-    session.send(&[5; FRAME + 10]).unwrap();
-    assert_eq!(session.outgoing.len(), 10);
-    assert_eq!(
-        next(&mut session),
-        Output::Heard("What is two plus two?".into())
-    );
-    assert_eq!(next(&mut session), Output::Text("Four.".into()));
-    assert_eq!(next(&mut session), Output::Audio(vec![1, -2]));
-    assert_eq!(next(&mut session), Output::Done);
-    assert!(
-        !session.interrupt(false).unwrap(),
-        "A finished reply cannot be cancelled"
-    );
-    server.join().unwrap();
-}
-
-#[test]
-fn interrupted_reply_is_cancelled_and_its_late_output_discarded() {
-    let (mut session, server) = session(|socket| {
-        send(
-            socket,
-            json!({"type":"response.created","response":{"id":"r1"}}),
-        );
-        send(socket, audio("r1", &[1]));
-        assert_eq!(receive(socket)["type"], "response.cancel");
-        for event in [
-            audio("r1", &[2]),
-            json!({"type":"response.output_audio_transcript.delta","response_id":"r1","delta":"late"}),
-            json!({"type":"response.done","response":{"id":"r1","status":"cancelled"}}),
-            json!({"type":"response.created","response":{"id":"r2"}}),
-            audio("r2", &[3]),
-        ] {
-            send(socket, event);
-        }
-    });
-    assert_eq!(next(&mut session), Output::Audio(vec![1]));
-    assert!(session.interrupt(false).unwrap());
-    assert!(
-        !session.interrupt(false).unwrap(),
-        "Cancel is sent once per reply"
-    );
-    assert_eq!(next(&mut session), Output::Audio(vec![3]));
-    server.join().unwrap();
-}
-
-#[test]
-fn a_refused_position_does_not_end_the_conversation() {
-    let (mut session, server) = session(|socket| {
-        let refused = json!({"message":"No such item.","event_id":HEARD});
-        send(socket, json!({"type":"error","error":refused}));
-        send(socket, heard("Go on."));
-    });
-    assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
-    server.join().unwrap();
-}
-
-#[test]
-fn removed_old_turns_do_not_end_the_conversation() {
-    let (mut session, server) = session(|socket| {
-        send(socket, heard("Go on."));
-        for id in ["old-question", "old-answer"] {
-            let removed = json!({"type":"conversation.item.deleted","item_id":id});
-            send(socket, removed);
-        }
-        send(socket, created("r1"));
-        send(socket, audio("r1", &[1]));
-        send(socket, done("r1", "completed"));
-    });
-    assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
-    assert_eq!(next(&mut session), Output::Audio(vec![1]));
-    assert_eq!(next(&mut session), Output::Done);
-    server.join().unwrap();
-}
-
-#[test]
-fn server_detected_speech_silences_the_active_reply() {
-    let (mut session, server) = session(|socket| {
-        for event in [
-            json!({"type":"response.created","response":{"id":"r1"}}),
-            json!({"type":"input_audio_buffer.speech_started"}),
-            audio("r1", &[1]),
-            json!({"type":"response.done","response":{"id":"r1","status":"cancelled"}}),
-            heard("Stop."),
-        ] {
-            send(socket, event);
-        }
-    });
-    assert_eq!(next(&mut session), Output::SpeechStarted);
-    assert_eq!(next(&mut session), Output::Heard("Stop.".into()));
-    server.join().unwrap();
-}
-
-#[test]
-fn errors_that_the_next_reply_would_meet_too_end_the_session() {
-    for (event, message, reported) in [
-        (
-            json!({"type":"error","error":{"message":"bad event"}}),
-            "bad event",
-            true,
-        ),
-        // Not a report but a broken protocol, so a service does not go on with this runner.
-        (
-            json!({"type":"response.done","response":{"id":"r1","status":"odd"}}),
-            "status: odd",
-            false,
-        ),
-        (
-            json!({"type":"response.output_audio.delta","response_id":"r1","delta":"AA=="}),
-            "incomplete PCM16",
-            false,
-        ),
-    ] {
-        let (mut session, server) = session(move |socket| send(socket, event));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let error = loop {
-            match session.poll() {
-                Err(error) => break error,
-                Ok(_) => assert!(Instant::now() < deadline, "No error surfaced"),
-            }
-        };
-        assert!(format!("{error:#}").contains(message), "{error:#}");
-        assert_eq!(error.is::<ReplyFailed>(), reported, "{error:#}");
-        server.join().unwrap();
-    }
-}
-
-fn created(id: &str) -> Value {
-    json!({"type":"response.created","response":{"id":id}})
-}
-
-fn done(id: &str, status: &str) -> Value {
-    json!({"type":"response.done","response":{"id":id,"status":status}})
-}
-
-fn no_voice() -> Value {
-    json!({"type":"error","error":{"type":"response_failed","message":"No voice."}})
-}
-
-#[test]
-fn a_failed_reply_is_told_once_and_the_next_one_works() {
-    let told = "Modular runtime: \"No voice.\"";
-    let long =
-        "That did not fit. Say it in fewer words. If that does not help, start Boubou again.";
-    let ended = "The modular runtime could not answer (status: failed)";
-    let mut too_long = no_voice();
-    too_long["error"]["code"] = "input_too_long".into();
-    for (failure, message) in [
-        (vec![no_voice(), done("r1", "failed")], told),
-        (vec![too_long, done("r1", "failed")], long),
-        (vec![done("r1", "failed")], ended),
-        // The end comes late, during the next reply.
-        (vec![no_voice(), created("r2"), done("r1", "failed")], told),
-    ] {
-        let (mut session, server) = session(move |socket| {
-            let next = !failure.contains(&created("r2"));
-            send(socket, created("r1"));
-            for event in failure {
-                send(socket, event);
-            }
-            if next {
-                send(socket, created("r2"));
-            }
-            send(socket, audio("r2", &[2]));
-            send(socket, done("r2", "completed"));
-            // Speech that starts after the failure cancels nothing.
-            assert_eq!(receive(socket)["type"], "input_audio_buffer.append");
-        });
-        assert_eq!(next(&mut session), Output::Failed(message.into()));
-        if message != ended {
-            assert!(!session.interrupt(false).unwrap());
-        }
-        assert_eq!(next(&mut session), Output::Audio(vec![2]));
-        assert_eq!(next(&mut session), Output::Done);
-        session.send(&[5; APPEND_SAMPLES]).unwrap();
-        server.join().unwrap();
-    }
-}
-
-#[test]
-fn a_stopped_reply_that_then_fails_says_nothing() {
-    let (mut session, server) = session(|socket| {
-        send(socket, created("r1"));
-        send(socket, audio("r1", &[1]));
-        assert_eq!(receive(socket)["type"], "response.cancel");
-        for event in [no_voice(), done("r1", "failed"), heard("Go on.")] {
-            send(socket, event);
-        }
-    });
-    assert_eq!(next(&mut session), Output::Audio(vec![1]));
-    assert!(session.interrupt(false).unwrap());
-    assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
-    server.join().unwrap();
-
-    // The reply that failed before the stopped one ends only now.
-    let (mut session, server) = self::session(|socket| {
-        for event in [created("r1"), no_voice(), created("r2"), audio("r2", &[2])] {
-            send(socket, event);
-        }
-        assert_eq!(receive(socket)["type"], "response.cancel");
-        for event in [
-            done("r1", "failed"),
-            done("r2", "cancelled"),
-            heard("Go on."),
-        ] {
-            send(socket, event);
-        }
-    });
-    assert_eq!(
-        next(&mut session),
-        Output::Failed("Modular runtime: \"No voice.\"".into())
-    );
-    assert_eq!(next(&mut session), Output::Audio(vec![2]));
-    assert!(session.interrupt(false).unwrap());
-    assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
-    server.join().unwrap();
-}
-
-/// The first reply fails after some speech. The user talks again before the runner has ended it.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_packaged_language_model_is_private_to_its_linux_runner() {
@@ -1241,8 +870,14 @@ sys.exit(71)
         if ready {
             let (mut server, probe) = started.unwrap();
             drop(probe);
-            server.await_exit(&stopped);
-            let error = server.check().unwrap_err();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let error = loop {
+                if let Err(error) = server.check() {
+                    break error;
+                }
+                assert!(Instant::now() < deadline, "The runner did not exit");
+                thread::sleep(Duration::from_millis(20));
+            };
             assert_eq!(error.to_string(), "The local model stopped.");
         } else {
             let error = started.err().expect("a failed start").to_string();

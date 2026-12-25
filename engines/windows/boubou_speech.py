@@ -264,44 +264,31 @@ def _public_selected_app(speech, transcription, key, port):
                 "id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}],
             }]})
         if path == "/v1/capabilities":
-            if transcription is not None:
-                result = {
-                    "object": "boubou.capabilities", "api_version": 1,
-                    "state": "busy" if admitted else "idle", "profile": "modular",
-                    "profile_id": "pocket-tts:english_2026-10", "model": "boubou",
-                    "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": None, "tts": None},
-                    "queue": {"max_waiters": SPEECH_MAX_WAITERS,
-                              "max_wait_seconds": SPEECH_QUEUE_TIMEOUT},
-                    "speech": None, "realtime": None,
-                    "transcription": {
-                        "ready": True, "input_formats": ["wav", "flac", "ogg", "mp3"],
-                        "formats": ["json", "text", "verbose_json"], "stream": False,
-                        "language_hint": False, "max_file_bytes": 25 * 1024 * 1024,
-                        "max_body_bytes": TRANSCRIPTION_MAX_BODY, "max_seconds": 600,
-                    },
-                }
-                if speech is not None:
-                    result["components"]["tts"] = "pocket-tts:english_2026-10"
-                    result["speech"] = {
-                        "ready": True, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
-                        "stream": True, "strict_voice": True, "voice_selection": False,
-                        "default_voice": "alba", "max_input_chars": 4096,
-                        "max_body_bytes": SPEECH_MAX_BODY,
-                    }
-                return await reply(send, 200, result)
-            return await reply(send, 200, {
+            profile = "pocket-tts:english_2026-10"
+            result = {
                 "object": "boubou.capabilities", "api_version": 1,
                 "state": "busy" if admitted else "idle", "profile": "modular",
-                "profile_id": "pocket-tts:english_2026-10", "model": "boubou",
-                "components": {"stt": None, "llm": None, "tts": "pocket-tts:english_2026-10"},
-                "queue": {"max_waiters": SPEECH_MAX_WAITERS,
-                          "max_wait_seconds": SPEECH_QUEUE_TIMEOUT},
-                "speech": {"ready": True, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
-                           "stream": True, "strict_voice": True, "voice_selection": False,
-                           "default_voice": "alba", "max_input_chars": 4096,
-                           "max_body_bytes": SPEECH_MAX_BODY},
-                "transcription": None, "realtime": None,
-            })
+                "profile_id": profile, "model": "boubou",
+                "components": {"stt": None, "llm": None, "tts": None},
+                "queue": {"max_waiters": SPEECH_MAX_WAITERS, "max_wait_seconds": SPEECH_QUEUE_TIMEOUT},
+                "speech": None, "transcription": None, "realtime": None,
+            }
+            if transcription is not None:
+                result["components"]["stt"] = "parakeet-tdt-0.6b-v3"
+                result["transcription"] = {
+                    "ready": True, "input_formats": ["wav", "flac", "ogg", "mp3"],
+                    "formats": ["json", "text", "verbose_json"], "stream": False,
+                    "language_hint": False, "max_file_bytes": 25 * 1024 * 1024,
+                    "max_body_bytes": TRANSCRIPTION_MAX_BODY, "max_seconds": 600,
+                }
+            if speech is not None:
+                result["components"]["tts"] = profile
+                result["speech"] = {
+                    "ready": True, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                    "stream": True, "strict_voice": True, "voice_selection": False,
+                    "default_voice": "alba", "max_input_chars": 4096, "max_body_bytes": SPEECH_MAX_BODY,
+                }
+            return await reply(send, 200, result)
         is_transcription = path == "/v1/audio/transcriptions"
         private = transcription if is_transcription else speech
 

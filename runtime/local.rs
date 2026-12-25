@@ -7,8 +7,8 @@ use crate::{
     profiles,
     voices::{Share, registry::Registry},
     workers::{
-        pool::{Lease, Pool},
-        unix::Server,
+        pool::{Lease, Pool, Unavailable},
+        unix::{Server, Session},
     },
 };
 use anyhow::{Context, Result};
@@ -71,35 +71,64 @@ impl Runtime {
         crate::check_cancel(stop)?;
         let cache = &self.cache;
         let offline = self.offline;
-        let (_, files) = self.files.state(model);
-        let bytes = match model {
-            Model::Realtime(id) => {
-                files.max(profiles::Model(id).memory_gib().unwrap_or_default() << 30)
-            }
-            _ => files,
-        };
+        let (_, bytes) = self.files.state(model);
         self.pool.acquire(model, bytes, || {
-            crate::check_cancel(stop)?;
-            match model {
-                Model::Speech => crate::tts::start_speech(cache, offline, stop),
-                Model::Transcription => {
-                    Ok(crate::stt::start_transcription(cache, offline, stop)?.0)
+            self.with_capacity(|| {
+                crate::check_cancel(stop)?;
+                match model {
+                    Model::Speech => crate::tts::start_speech(cache, offline, stop),
+                    Model::Transcription => {
+                        Ok(crate::stt::start_transcription(cache, offline, stop)?.0)
+                    }
+                    Model::PrivateVoice => crate::tts::start_clone(
+                        cache,
+                        offline,
+                        voice.context("Missing voice grant")?,
+                        stop,
+                    ),
+                    Model::Realtime(id) => {
+                        let voices = Voices::serve(profiles::Model(id), None, None, &[], cache);
+                        let installed = install::prepare(id, &voices, cache, offline)?;
+                        let dir = profiles::release_dir()?;
+                        let command = install::conversation(
+                            &installed,
+                            &dir,
+                            id,
+                            cache,
+                            &voices,
+                            false,
+                            &[],
+                        )?;
+                        Ok(Server::start(command, Duration::from_secs(300), false, stop)?.0)
+                    }
                 }
-                Model::PrivateVoice => crate::tts::start_clone(
-                    cache,
-                    offline,
-                    voice.context("Missing voice grant")?,
-                    stop,
-                ),
-                Model::Realtime(id) => {
-                    let voices = Voices::serve(profiles::Model(id), None, None, &[], cache);
-                    let installed = install::prepare(id, &voices, cache, offline)?;
-                    let dir = profiles::release_dir()?;
-                    let command =
-                        install::conversation(&installed, &dir, id, cache, &voices, false, &[])?;
-                    Ok(Server::start(command, Duration::from_secs(300), false, stop)?.0)
-                }
-            }
+            })
         })
+    }
+
+    /// Open an exclusive connection. The caller prepares its private settings. Only
+    /// idle public workers may be displaced, never another caller's live session.
+    pub fn open_session(
+        &self,
+        command: impl FnMut() -> Result<std::process::Command>,
+        stop: &AtomicBool,
+    ) -> Result<(Server, Session)> {
+        crate::check_cancel(stop)?;
+        let command = self.with_capacity(command)?;
+        Server::start(command, Duration::from_secs(300), true, stop)
+    }
+
+    /// Another process may hold memory outside this pool. Release idle workers once,
+    /// and retry only capacity errors, which always occur before a worker starts.
+    fn with_capacity<T>(&self, mut start: impl FnMut() -> Result<T>) -> Result<T> {
+        match start() {
+            Err(error)
+                if matches!(error.downcast_ref(), Some(Unavailable::Capacity))
+                    && self.pool.evict_idle() =>
+            {
+                start()
+            }
+            result => result,
+        }
     }
 }

@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub(crate) mod budget;
 pub mod connection;
 pub mod pool;
 #[cfg(unix)]

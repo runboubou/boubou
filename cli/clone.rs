@@ -1,7 +1,7 @@
 //! The local voice editor.
 use crate::progress;
 use anyhow::{Context, Result};
-use boubou_runtime::{assets, voices as library};
+use boubou_runtime::{assets, models::install, voices as library};
 use boubou_server::host::{CLONE, OMNIVOICE, Server, VOXCPM, Voices, base, prepare, release_dir};
 use std::{fs, path::Path, process::Command, time::Duration};
 /// Open the local editor until Ctrl+C.
@@ -32,6 +32,7 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
         .env("BOUBOU_OMNIVOICE", OMNIVOICE)
         .env("BOUBOU_BIN", std::env::current_exe()?)
         .env("BOUBOU_KEY", &key);
+    install::reserve_conversation(&mut command, CLONE, setup, cache)?;
     let (mut server, _) = Server::launch(command, Duration::from_secs(300), &stopped)?;
     let link = format!("http://127.0.0.1:{}/#{key}", server.address.port());
     let opened = Command::new("open").arg(&link).status();

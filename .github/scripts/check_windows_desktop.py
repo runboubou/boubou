@@ -1229,7 +1229,7 @@ def check_log(data):
     finds the log through LOCALAPPDATA, so a log that this user has is not touched."""
     folder = data / "BouBou/logs"
     parts = {path.name: path.read_bytes() for path in folder.iterdir()}
-    # desktop/host/log.rs
+    # game-link/host/log.rs
     if not parts.keys() <= {"boubou.log", "boubou.1.log", "boubou.2.log"} \
             or any(len(part) > 256 << 10 for part in parts.values()):
         raise AssertionError(f"The log must keep to its parts and their size, not {parts.keys()}")

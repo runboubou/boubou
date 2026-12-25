@@ -4,11 +4,8 @@ use crate::workers::unix::{PrivateApi, Server};
 mod incremental;
 mod local;
 use crate::models::{decision, integrity};
-#[cfg(test)]
-use crate::profiles::speaks_now;
 pub use crate::profiles::{
-    LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, unaccepted,
-    whisper,
+    LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, whisper,
 };
 pub use crate::stt::{TranscriptionBackend, start_transcription};
 pub use crate::tts::start_speech;
@@ -20,13 +17,15 @@ use crate::{
     progress::{self, Step},
 };
 use anyhow::{Context, Result, ensure};
-pub(crate) use local::Inventory;
-pub(crate) use local::{bundled, interpreter, prepare_model};
+pub use local::reserve_conversation;
+pub(crate) use local::{Inventory, bundled, interpreter, prepare_model, reserve};
 use local::{host, prepare_bundled};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -297,36 +296,23 @@ fn verified_model_paths(
     offline: bool,
     preparation: Preparation,
 ) -> Result<Vec<PathBuf>> {
-    if preparation == Preparation::SpeechTranscription {
+    let transcription = match preparation {
+        Preparation::SpeechTranscription => Some((WHISPER_PROFILE, WHISPER_INVENTORY.len())),
+        Preparation::LinuxSpeechTranscription => Some((POCKET_SPEECH_PROFILE, 1)),
+        _ => None,
+    };
+    if let Some((owner, count)) = transcription {
         ensure!(
             matches!(owners, [id] if id == POCKET_SPEECH_PROFILE),
             "Unsupported speech and transcription profile"
         );
         ensure!(
-            selected.len() == POCKET_SPEECH_ASSET_COUNT + 10,
+            selected.len() == POCKET_SPEECH_ASSET_COUNT + count,
             "Incomplete speech and transcription inventory"
         );
         let (speech, transcription) = selected.split_at(POCKET_SPEECH_ASSET_COUNT);
         verified_models(owners, root, files, speech, offline)?;
-        verified_models(
-            &[WHISPER_PROFILE.to_owned()],
-            root,
-            files,
-            transcription,
-            offline,
-        )?;
-    } else if preparation == Preparation::LinuxSpeechTranscription {
-        ensure!(
-            matches!(owners, [id] if id == POCKET_SPEECH_PROFILE),
-            "Unsupported speech and transcription profile"
-        );
-        ensure!(
-            selected.len() == POCKET_SPEECH_ASSET_COUNT + 1,
-            "Incomplete speech and transcription inventory"
-        );
-        let (speech, transcription) = selected.split_at(POCKET_SPEECH_ASSET_COUNT);
-        verified_models(owners, root, files, speech, offline)?;
-        verified_models(owners, root, files, transcription, offline)?;
+        verified_models(&[owner.to_owned()], root, files, transcription, offline)?;
     } else {
         verified_models(owners, root, files, selected, offline)?;
     }
@@ -515,7 +501,7 @@ fn combined_commands(
     backend: TranscriptionBackend,
 ) -> Result<(Command, Command)> {
     let count = match backend {
-        TranscriptionBackend::Whisper => 10,
+        TranscriptionBackend::Whisper => WHISPER_INVENTORY.len(),
         TranscriptionBackend::Parakeet => 1,
     };
     ensure!(
@@ -619,7 +605,7 @@ pub fn start_speech_transcription(
         preparation,
     )?;
     crate::check_cancel(stopped)?;
-    let (speech, transcription) = combined_commands(
+    let (mut speech, mut transcription) = combined_commands(
         &installed,
         &dir.join(host.speech_entry()),
         &dir.join(host.entry()),
@@ -627,6 +613,8 @@ pub fn start_speech_transcription(
         &paths,
         backend,
     )?;
+    reserve(&mut speech, Model::Speech, cache)?;
+    reserve(&mut transcription, Model::Transcription, cache)?;
     let patience = std::time::Duration::from_secs(300);
     let pair = start_private_pair(speech, transcription, patience, stopped)?;
     Ok((pair, backend))
@@ -637,7 +625,7 @@ pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Pa
     let dir = release_dir()?;
     let runner = runner(&dir)?;
     let root = cache.join("qwen");
-    let preset = profiles::presets().iter().find(|preset| preset.id == id);
+    let preset = profiles::preset(id);
     let name = |pick: fn(&profiles::Preset) -> &'static str, fallback: &str| {
         preset.map_or_else(|| fallback.to_owned(), |preset| pick(preset).to_owned())
     };
@@ -687,9 +675,6 @@ pub fn doctor(id: &str, cache: &Path) -> Result<()> {
         "Profile: {id} · {} voice chat · speech-to-speech",
         language(id)
     );
-    if let Some(weights) = profiles::noncommercial(id) {
-        println!("{}", weights.notice());
-    }
     let runner = runner(&dir)?;
     check_host(&runner)?;
     let root = cache.join("qwen");
@@ -755,7 +740,7 @@ fn owners(id: &str, voices: &Voices) -> Vec<String> {
     let preset = profiles::pocket(id)
         .zip(voices.selected.as_ref())
         .filter(|((_, own), (name, _))| own != name)
-        .map(|(_, (name, _))| format!("{id}/{name}"));
+        .map(|(_, (name, _))| format!("{}/{name}", profiles::tts(id)));
     [id.to_owned()]
         .into_iter()
         .chain(
@@ -775,8 +760,21 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 // Only this preset and these two revisions have an isolated Whisper receipt.
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
 pub const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
+const WHISPER_INVENTORY: [&str; 10] = [
+    "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/config.json",
+    "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/weights.safetensors",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/added_tokens.json",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/merges.txt",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/normalizer.json",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/preprocessor_config.json",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
+    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/vocab.json",
+];
 pub use super::POCKET_SPEECH_PROFILE;
 const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
+const PARAKEET_README: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md";
 
 const POCKET_SPEECH_INVENTORY: [&str; 3] = [
     "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
@@ -790,166 +788,92 @@ fn selected_model_files<'a>(
     owner_ids: &[String],
     preparation: Preparation,
 ) -> Result<Vec<&'a ModelFile>> {
-    if preparation == Preparation::Full {
-        return Ok(files
-            .iter()
-            .filter(|file| applies_to_any(file, owner_ids))
-            .collect());
-    }
-
-    if preparation == Preparation::SpeechTranscription {
-        ensure!(
-            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
-            "Unsupported speech and transcription profile"
-        );
-        let mut speech = selected_model_files(files, owner_ids, Preparation::PocketSpeech)?;
-        let transcription = selected_model_files(
-            files,
-            &[WHISPER_PROFILE.to_owned()],
-            Preparation::WhisperOnly,
-        )?;
-        ensure!(
-            speech
+    let (owner, component, name, inventory): (_, _, _, &[&str]) = match preparation {
+        Preparation::Full => {
+            return Ok(files
                 .iter()
-                .all(|s| transcription.iter().all(|t| s.path != t.path)),
-            "Overlapping speech and transcription assets"
-        );
-        speech.extend(transcription);
-        return Ok(speech);
-    }
-
-    if preparation == Preparation::LinuxSpeechTranscription {
-        ensure!(
-            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
-            "Unsupported speech and transcription profile"
-        );
-        let mut speech = selected_model_files(files, owner_ids, Preparation::PocketSpeech)?;
-        let transcription = selected_model_files(files, owner_ids, Preparation::ParakeetOnly)?;
-        ensure!(
-            speech
-                .iter()
-                .all(|s| transcription.iter().all(|t| s.path != t.path)),
-            "Overlapping speech and transcription assets"
-        );
-        speech.extend(transcription);
-        return Ok(speech);
-    }
-
-    if preparation == Preparation::ParakeetOnly {
-        ensure!(
-            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
-            "Unsupported Parakeet profile"
-        );
-        let mut selected = None;
-        for file in files
-            .iter()
-            .filter(|file| file.applies_to(POCKET_SPEECH_PROFILE))
-        {
-            let tags = file.components.as_ref().and_then(|v| v.as_array());
-            if file.path.as_os_str() == std::ffi::OsStr::new(PARAKEET_ASSET) {
-                ensure!(
-                    tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
-                    "Invalid Parakeet component tags"
-                );
-                ensure!(selected.replace(file).is_none(), "Duplicate Parakeet asset");
-            } else if file.path.as_os_str()
-                == std::ffi::OsStr::new(
-                    "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md",
-                )
-            {
-                ensure!(
-                    tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
-                    "Invalid Parakeet component tags"
-                );
-            } else {
-                ensure!(
-                    !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "stt")),
-                    "Unexpected Parakeet asset"
-                );
-            }
+                .filter(|file| applies_to_any(file, owner_ids))
+                .collect());
         }
-        return Ok(vec![selected.context("Missing Parakeet asset")?]);
-    }
-
-    if preparation == Preparation::PocketSpeech {
-        ensure!(
-            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
-            "Unsupported Pocket speech profile"
-        );
-        let mut seen = [false; POCKET_SPEECH_ASSET_COUNT];
-        let mut selected = Vec::new();
-        for file in files
-            .iter()
-            .filter(|file| file.applies_to(POCKET_SPEECH_PROFILE))
-        {
-            let tags = file.components.as_ref().and_then(|v| v.as_array());
-            if let Some(index) = POCKET_SPEECH_INVENTORY
-                .iter()
-                .position(|path| file.path.as_os_str() == std::ffi::OsStr::new(path))
-            {
-                ensure!(
-                    tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "tts")),
-                    "Invalid Pocket speech component tags"
-                );
-                ensure!(!seen[index], "Duplicate Pocket speech asset");
-                seen[index] = true;
-                selected.push(file);
-            } else {
-                ensure!(
-                    !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "tts")),
-                    "Unexpected Pocket speech asset"
-                );
-            }
-        }
-        ensure!(
-            seen.into_iter().all(|found| found),
-            "Incomplete Pocket speech inventory"
-        );
-        return Ok(selected);
-    }
-
-    const INVENTORY: [&str; 10] = [
-        "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/config.json",
-        "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/weights.safetensors",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/added_tokens.json",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/merges.txt",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/normalizer.json",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/preprocessor_config.json",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
-        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/vocab.json",
-    ];
-    ensure!(
-        matches!(owner_ids, [id] if id == WHISPER_PROFILE),
-        "Unsupported Whisper-only profile"
-    );
-    let mut seen = [false; 10];
-    let mut selected = Vec::new();
-    for file in files.iter().filter(|file| file.applies_to(WHISPER_PROFILE)) {
-        let tags = file.components.as_ref().and_then(|v| v.as_array());
-        if let Some(index) = INVENTORY
-            .iter()
-            .position(|path| file.path.as_os_str() == std::ffi::OsStr::new(path))
-        {
+        Preparation::SpeechTranscription | Preparation::LinuxSpeechTranscription => {
             ensure!(
-                tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
-                "Invalid Whisper component tags"
+                matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
+                "Unsupported speech and transcription profile"
             );
-            ensure!(!seen[index], "Duplicate Whisper asset");
-            seen[index] = true;
-            selected.push(file);
+            let mut speech = selected_model_files(files, owner_ids, Preparation::PocketSpeech)?;
+            let transcription = if preparation == Preparation::SpeechTranscription {
+                selected_model_files(
+                    files,
+                    &[WHISPER_PROFILE.to_owned()],
+                    Preparation::WhisperOnly,
+                )?
+            } else {
+                selected_model_files(files, owner_ids, Preparation::ParakeetOnly)?
+            };
+            ensure!(
+                speech
+                    .iter()
+                    .all(|s| transcription.iter().all(|t| s.path != t.path)),
+                "Overlapping speech and transcription assets"
+            );
+            speech.extend(transcription);
+            return Ok(speech);
+        }
+        Preparation::WhisperOnly => (WHISPER_PROFILE, "stt", "Whisper", &WHISPER_INVENTORY),
+        Preparation::PocketSpeech => (
+            POCKET_SPEECH_PROFILE,
+            "tts",
+            "Pocket speech",
+            &POCKET_SPEECH_INVENTORY,
+        ),
+        Preparation::ParakeetOnly => (POCKET_SPEECH_PROFILE, "stt", "Parakeet", &[PARAKEET_ASSET]),
+    };
+    ensure!(
+        matches!(owner_ids, [id] if id == owner),
+        "Unsupported {} profile",
+        if preparation == Preparation::WhisperOnly {
+            "Whisper-only"
         } else {
+            name
+        }
+    );
+
+    // Match the exact manifest spelling, including separators, and retain manifest order.
+    let mut selected: Vec<&ModelFile> = Vec::with_capacity(inventory.len());
+    for file in files.iter().filter(|file| file.applies_to(owner)) {
+        let path = file.path.as_os_str();
+        let tags = file.components.as_ref().and_then(|v| v.as_array());
+        let required = inventory.iter().any(|pin| path == OsStr::new(pin));
+        // The tagged Parakeet README is permitted but never passed to the recognizer.
+        let readme =
+            preparation == Preparation::ParakeetOnly && path == OsStr::new(PARAKEET_README);
+        if !required && !readme {
             ensure!(
-                !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "stt")),
-                "Unexpected Whisper asset"
+                !tags.is_some_and(|tags| tags.iter().any(|tag| tag == component)),
+                "Unexpected {name} asset"
             );
+            continue;
+        }
+        ensure!(
+            tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == component)),
+            "Invalid {name} component tags"
+        );
+        if required {
+            ensure!(
+                !selected.iter().any(|prior| prior.path.as_os_str() == path),
+                "Duplicate {name} asset"
+            );
+            selected.push(file);
         }
     }
-    ensure!(
-        seen.into_iter().all(|found| found),
-        "Incomplete Whisper inventory"
-    );
+    if preparation == Preparation::ParakeetOnly {
+        ensure!(!selected.is_empty(), "Missing Parakeet asset");
+    } else {
+        ensure!(
+            selected.len() == inventory.len(),
+            "Incomplete {name} inventory"
+        );
+    }
     Ok(selected)
 }
 
@@ -1124,6 +1048,7 @@ pub fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
     Ok(root.join(snapshot))
 }
 
+/// The command that serves `id`. It holds the model's memory from here on.
 pub fn conversation(
     installed: &Path,
     dir: &Path,
@@ -1143,6 +1068,7 @@ pub fn conversation(
     command
         .env("HF_HUB_OFFLINE", "1")
         .env_remove("BOUBOU_DECISION_MODEL");
+    reserve_conversation(&mut command, id, voices, cache)?;
     Ok(command)
 }
 

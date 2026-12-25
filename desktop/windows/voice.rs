@@ -2,7 +2,7 @@
 //! for one. BouBou adds to them only after a choice in that dialog.
 
 use super::startup::{Keys, delete, texts, wide, write_text};
-use crate::host::console::{self, Approvals};
+use boubou_game_link::windows::{self as console, Approvals};
 use std::{
     ffi::OsString,
     io, mem,
@@ -192,7 +192,7 @@ fn stand_in(answer: &Path) -> Option<PathBuf> {
 mod tests {
     use super::super::startup::{tests::Scratch, write};
     use super::*;
-    use crate::host::console::Approved;
+    use boubou_game_link::windows::Approved;
     use windows_sys::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ};
 
     const READER: &str = "com.example.reader";

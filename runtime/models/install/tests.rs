@@ -171,6 +171,24 @@ fn linux_combined_inventory_and_host_guards() -> Result<()> {
     assert_eq!(selected.len(), 4);
     assert_eq!(selected[3].path, Path::new(PARAKEET_ASSET));
     assert!(selected[..3].iter().all(|f| f.path != selected[3].path));
+    let mut with_readme = records.clone();
+    let mut readme = records.last().unwrap().clone();
+    readme["path"] = json!(Path::new(PARAKEET_ASSET).with_file_name("README.md"));
+    with_readme.push(readme);
+    let parakeet = |records: &[serde_json::Value]| -> Result<usize> {
+        Ok(selected_model_files(&parse(records)?, &owners, Preparation::ParakeetOnly)?.len())
+    };
+    assert_eq!(parakeet(&with_readme)?, 1);
+    with_readme.remove(records.len() - 1);
+    assert_eq!(
+        parakeet(&with_readme).unwrap_err().to_string(),
+        "Missing Parakeet asset"
+    );
+    with_readme.last_mut().unwrap()["components"] = json!(["stt", "tts"]);
+    assert_eq!(
+        parakeet(&with_readme).unwrap_err().to_string(),
+        "Invalid Parakeet component tags"
+    );
     for index in [0, records.len() - 1] {
         let mut missing = records.clone();
         missing.remove(index);
@@ -992,7 +1010,7 @@ fn a_model_lists_the_voices_a_text_can_name_with_its_own_first() {
     };
     let small = "qwen3-tts:0.6b-customvoice";
     let whisper = "qwen3-tts:0.6b-customvoice-whisper";
-    assert_eq!(ids(small, None).len(), 9);
+    assert_eq!(ids(small, None).len(), profiles::VOICES.len());
     assert_eq!(ids(small, None)[..3], ["aiden", "ryan", "ono_anna"]);
     assert_eq!(ids(whisper, None)[..2], ["vivian", "aiden"]);
     let anna = ids(whisper, Some(("Ono_Anna", "Japanese")));
@@ -1139,16 +1157,36 @@ fn an_app_gets_only_voices_that_the_running_model_can_change_to() {
     };
     let small = "qwen3-tts:0.6b-customvoice";
     let kitten = "kitten-tts:nano-0.8-int8";
+    let qwen = profiles::VOICES.len();
+    let kittens = profiles::KITTEN_VOICES.len() * 2;
+    let catalog = profiles::catalog();
+    let kokoro = |codes: &[char]| {
+        catalog
+            .kokoro
+            .iter()
+            .filter(|name| name.starts_with(codes))
+            .count()
+    };
+    let en = kokoro(&['a', 'b']);
+    let es = kokoro(&['e']);
+    let phonon = catalog.phonon.len();
     for (id, voice, language, pipeline, startup, count) in [
-        (small, None, None, "", "aiden", 9),
-        (small, Some("ONO_ANNA"), None, "", "ono_anna", 9),
-        (small, Some("ryan"), Some("de"), "", "ryan", 9),
-        (small, None, None, "--qwen3_tts_speaker serena", "serena", 9),
+        (small, None, None, "", "aiden", qwen),
+        (small, Some("ONO_ANNA"), None, "", "ono_anna", qwen),
+        (small, Some("ryan"), Some("de"), "", "ryan", qwen),
+        (
+            small,
+            None,
+            None,
+            "--qwen3_tts_speaker serena",
+            "serena",
+            qwen,
+        ),
         // Only the voices of the language that the run speaks, British English included.
-        ("kokoro:82m", None, None, "", "default", 28),
-        ("kokoro:82m-9b", Some("bf_emma"), None, "", "bf_emma", 28),
-        ("kokoro:82m", Some("ef_dora"), None, "", "ef_dora", 3),
-        ("kokoro:82m-whisper", None, None, "", "default", 28),
+        ("kokoro:82m", None, None, "", "default", en),
+        ("kokoro:82m-9b", Some("bf_emma"), None, "", "bf_emma", en),
+        ("kokoro:82m", Some("ef_dora"), None, "", "ef_dora", es),
+        ("kokoro:82m-whisper", None, None, "", "default", en),
         (
             "kokoro:82m",
             None,
@@ -1158,16 +1196,16 @@ fn an_app_gets_only_voices_that_the_running_model_can_change_to() {
             0,
         ),
         // Each by its name and by its ID.
-        (kitten, None, None, "", "default", 16),
+        (kitten, None, None, "", "default", kittens),
         (
             kitten,
             Some("Kiki"),
             None,
             "--kitten-voice=Luna",
             "luna",
-            16,
+            kittens,
         ),
-        ("phonon:31m-en", None, None, "", "default", 37),
+        ("phonon:31m-en", None, None, "", "default", phonon),
         // These speak with the voice they started with, whatever a session asks for.
         ("pocket-tts:english_2026-10", None, None, "", "alba", 0),
         ("pocket-tts:french_24l", None, None, "", "estelle", 0),
@@ -1545,6 +1583,86 @@ print(script["kind"](script["cloned"](script["OWN"])), *options)
 }
 
 #[test]
+fn preset_and_explicit_voices_reach_the_packaged_runners() -> Result<()> {
+    let cache = Path::new("");
+    for (id, default, other) in [
+        ("pocket-tts:english_2026-10", "marius", "lola"),
+        ("kokoro:82m-9b", "bf_emma", "af_sky"),
+    ] {
+        let model = profiles::Model(id);
+        for requested in [None, Some(other)] {
+            let (_, selected) = match requested {
+                Some(_) => model.voiced(requested, None, cache)?,
+                None => model.stock_voice(default, None)?,
+            };
+            let voices = Voices::serve(model, selected, None, &[], cache);
+            let expected = requested.unwrap_or(default);
+            if let Some((_, stock)) = profiles::pocket(id) {
+                assert_ne!(stock, expected);
+                assert_eq!(
+                    owners(id, &voices),
+                    [id.to_owned(), format!("{id}/{expected}")]
+                );
+            }
+            let mut worker = Command::new("python3");
+            worker.args(["-I", "-B", "-c", r#"
+import json, os, runpy, sys, tempfile
+from pathlib import Path
+
+model, default, expected, *extra = sys.argv[1:]
+assert json.loads(os.environ["BOUBOU_PUBLIC_VOICES"])["voices"][0]["id"] == expected
+assert not set(os.environ).intersection({"BOUBOU_KEY", "BOUBOU_LINK_KEY", "BOUBOU_VOICE", "BOUBOU_VOICES"})
+cuda = runpy.run_path("../engines/cuda.py")
+voice = cuda["voice"]
+preset = next(p for p in json.loads(Path("../engines/runtimes.json").read_text()) if p["id"] == model)
+pocket = preset["tts"].startswith("pocket-tts:")
+def asset(repo, name="config.json"):
+    return f"hub/{repo}/snapshots/pinned/{name}"
+
+# The Mac runner also supports aliases. The CUDA runner ships only the base profiles.
+for mac in (True, False):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        profile = "reader" if mac else preset["tts"]
+        voice.__file__ = str(root / "voice.py")
+        (root / "runtimes.json").write_text(json.dumps([dict(preset, id=profile, voice=default)]))
+        files = ([asset("models--mlx-community--" + preset["llm"]), asset("models--mlx-community--" + preset["stt"])]
+                 if mac else [asset(cuda["LLM"], "model.gguf")])
+        files.append(asset("models--kyutai--pocket-tts-without-voice-cloning",
+                           "languages/english_2026-10/embeddings/alba.safetensors") if pocket else
+                     asset("models--mlx-community--Kokoro-82M-bf16" if mac else "models--hexgrad--Kokoro-82M"))
+        manifest = root / "models.json"
+        manifest.write_text(json.dumps([dict(path=path, profiles=[profile]) for path in files]))
+        args = (profile, root / "cache", manifest, root)
+        options = voice.arguments(*args) if mac else cuda["arguments"](*args)[0]
+        flag = "--pocket-tts-voice" if pocket else "--kokoro-voice"
+        assert sum(arg.replace("_", "-") == flag for arg in options) == 1
+        assert sum(arg.replace("_", "-") == flag for arg in extra) == 1
+        assert voice.option([*options, *extra], flag) == expected
+        if not pocket:
+            assert voice.option([*options, *extra], "--kokoro-lang-code") == expected[0]
+"#, id, default, expected]);
+            for key in [
+                "BOUBOU_KEY",
+                "BOUBOU_LINK_KEY",
+                "BOUBOU_VOICE",
+                "BOUBOU_VOICES",
+            ] {
+                worker.env(key, "private");
+            }
+            voices.configure(&mut worker, id, cache, false, &[]);
+            let output = worker.output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_voice_reaches_the_pipeline_with_its_language() {
     let cache = std::env::temp_dir().join(format!("boubou-speech-{}", std::process::id()));
     library::keep(&cache.join("voices"), "mom", "zh");
@@ -1663,34 +1781,13 @@ fn cloned_voices_are_listed_and_bring_the_base_weights_of_their_size() {
         }
     }
     assert_eq!(local(small), [small, VOXCPM]);
+    library::keep(&voices, "kat", "yue");
+    assert!(clones(&cache).contains(&("kat".into(), "Cantonese")));
+    assert_eq!(local(small), [small, VOXCPM, OMNIVOICE]);
     assert_eq!(
         ["Chinese", "Thai", "Cantonese"].map(reader),
         [Reader::Qwen, Reader::VoxCpm, Reader::OmniVoice]
     );
-    // A conversation that brings OmniVoice for a cloned voice shows its terms, like its profile.
-    let with_clone = Voices {
-        readers: vec![("BOUBOU_VOXCPM", VOXCPM), ("BOUBOU_OMNIVOICE", OMNIVOICE)],
-        ..Voices::default()
-    };
-    let stock = Voices::default().terms("omnivoice:0.6b");
-    assert_eq!(stock.len(), 1);
-    assert_eq!(with_clone.terms("qwen3-tts:0.6b-customvoice"), stock);
-    assert!(
-        Voices::default()
-            .terms("qwen3-tts:0.6b-customvoice")
-            .is_empty()
-    );
-    // The cloning page may need OmniVoice before any voice does.
-    for voices in [Voices::default(), with_clone] {
-        let shown = voices.terms(CLONE);
-        assert!(
-            shown.len() == 1 && shown[0].ends_with(&stock[0]),
-            "{shown:?}"
-        );
-    }
-    // OmniVoice's voices speak once its noncommercial terms are accepted; the others always.
-    assert!(!speaks_now("Cantonese", false) && speaks_now("Cantonese", true));
-    assert!(speaks_now("Thai", false) && speaks_now("Chinese", false));
     // Every language Whisper hears has a title, and each reader the share it was given.
     let readers = LANGUAGES.map(|(_, title)| reader(title));
     let count = |which| readers.iter().filter(|r| **r == which).count();

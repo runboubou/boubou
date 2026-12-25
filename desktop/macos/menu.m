@@ -72,20 +72,16 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     }
     BOOL login = [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent
                   paramDescriptorForKeyword:keyAELaunchedAsLogInItem] != nil;
-    if (NSProcessInfo.processInfo.physicalMemory < (12ULL << 30)) {
-        [self update:@"Needs memory" detail:@"BouBou needs at least 12 GB of unified memory." done:0 total:0];
+    bou_start(![NSUserDefaults.standardUserDefaults boolForKey:@"DisableAssistance"]);
+    _started = YES;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"Paused"]) {
+        [self update:@"Paused" detail:@"" done:0 total:0];
+        bou_action('p');
+    } else if (login) {
+        [self update:@"Standby" detail:@"Open BouBou to check local files." done:0 total:0];
     } else {
-        bou_start(![NSUserDefaults.standardUserDefaults boolForKey:@"DisableAssistance"]);
-        _started = YES;
-        if ([NSUserDefaults.standardUserDefaults boolForKey:@"Paused"]) {
-            [self update:@"Paused" detail:@"" done:0 total:0];
-            bou_action('p');
-        } else if (login) {
-            [self update:@"Standby" detail:@"Open BouBou to check local files." done:0 total:0];
-        } else {
-            [self update:@"Checking" detail:@"" done:0 total:0];
-            bou_action('s');
-        }
+        [self update:@"Checking" detail:@"" done:0 total:0];
+        bou_action('s');
     }
     if (!login) {
         _initial = YES;

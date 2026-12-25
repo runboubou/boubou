@@ -289,10 +289,9 @@ def only_language(tts, rule):
 
 def arguments(model_id, cache, manifest, work):
     cache = Path(cache).resolve()
-    bundle = Path(__file__).resolve().parent
     files = json.loads(Path(manifest).read_text())
-    presets = json.loads((bundle / "runtimes.json").read_text())
-    preset = next((preset for preset in presets if preset["id"] == model_id), None)
+    presets = json.loads(Path(__file__).with_name("runtimes.json").read_text())
+    preset = next((entry for entry in presets if entry["id"] == model_id), None)
     tts_id = preset["tts"] if preset else model_id
     multilingual = multilingual_profile(model_id)
     tiny = preset is not None and preset["stt"] == "whisper-tiny"
@@ -346,7 +345,7 @@ def arguments(model_id, cache, manifest, work):
     else:
         stt = ["--stt", "parakeet-tdt", "--parakeet_tdt_model_name", snapshots[recognizer]]
     speech = TTS[tts_id.split(":")[0]](tts)
-    if multilingual and model_id.startswith("qwen3-tts:"):
+    if multilingual and tts_id.startswith("qwen3-tts:"):
         speech[speech.index("--qwen3_tts_language") + 1] = "auto"
         speech[speech.index("--qwen3_tts_speaker") + 1] = "Vivian"
     return [
@@ -5201,9 +5200,10 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
             options, provider = prepare(model, cache, manifest, work)
         if option(extra, "--init-chat-prompt") is None:
             options += ["--init_chat_prompt", PROMPT]
-        if model.startswith(("kokoro:", "kitten-tts:")):
+        tts = option(extra, "--tts") or option(options, "--tts")
+        if tts in ("kokoro", "kitten"):
             link_espeak_data(work)
-        rule, tts = reply_rule(model, options, extra), option(extra, "--tts") or option(options, "--tts")
+        rule = reply_rule(model, options, extra)
         set_reply_language(rule, kokoro=tts == "kokoro")
         # The SDK tries to download missing NLTK data at import. BouBou splits sentences
         # itself and ships its tagger, so this step must work offline.

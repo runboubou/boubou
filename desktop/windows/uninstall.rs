@@ -9,10 +9,8 @@ use super::{
     startup::{self, Keys, delete, delete_empty, texts, wide, write_text},
     voice,
 };
-use crate::host::{
-    uninstall::{models, remove},
-    verify::size,
-};
+use crate::data::{models, remove};
+use boubou_runtime::models::windows::size;
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Write},

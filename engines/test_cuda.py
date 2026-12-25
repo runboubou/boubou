@@ -1373,22 +1373,14 @@ class Options(unittest.TestCase):
 class ModelMetadata(unittest.TestCase):
     def test_every_advertised_profile_and_voice_has_assets(self):
         catalog = lock_models.CATALOG
-        entries = [*lock_models.PHONON, lock_models.SUPERTONIC, lock_models.CHATTTS, *lock_models.KITTEN,
-                   lock_models.MMS, lock_models.OMNIVOICE]
-        owners = {profile for *_, profile, _ in lock_models.MODELS if profile}
-        owners |= {profile for *_, profile in entries}
+        sources = lock_models.SOURCES
+        owners = {source["profile"] for source in [*sources["mac"], *sources["shared"]] if "profile" in source}
         owners |= {f"pocket-tts:{config}" for config in lock_models.POCKET_CONFIGS}
         self.assertLessEqual(set(lock_models.WHISPER_PROFILES), owners)
         owners |= set(lock_models.WHISPER_PROFILES.values())
         self.assertEqual(sorted(catalog["profiles"]), sorted(owners))
         runtimes = json.loads((Path(lock_models.__file__).parent / "runtimes.json").read_text())
         self.assertLessEqual({preset["tts"] for preset in runtimes}, owners)
-
-        # Each profile that runs noncommercial weights shows their terms.
-        owners_of = {entry[0]: {entry[-1]} for entry in (lock_models.CHATTTS, lock_models.MMS, lock_models.OMNIVOICE)}
-        owners_of["2Noise/ChatTTS"].add(lock_models.WHISPER_PROFILES["chattts:en"])
-        owners_of["k2-fsa/OmniVoice"].add(lock_models.OMNIVOICE_CLONE)
-        self.assertEqual({weights["repo"]: set(weights["profiles"]) for weights in catalog["noncommercial"]}, owners_of)
 
         for name in ("profiles", "kokoro", "supertonic", "pocket"):
             self.assertEqual(len(catalog[name]), len(set(catalog[name])), name)
@@ -1399,19 +1391,38 @@ class ModelMetadata(unittest.TestCase):
         self.assertEqual({config.split("_")[0] for config in lock_models.POCKET_CONFIGS}, set(lock_models.POCKET_VOICES))
         self.assertLessEqual(set(lock_models.POCKET_VOICES.values()), set(catalog["pocket"]))
 
-        def files(entries, profile):
-            return set().union(*(only for *_, only, owner in entries if owner == profile))
+        def files(group, profile):
+            return set().union(*(lock_models.file_names(source) for source in sources[group]
+                                 if source.get("profile") == profile))
 
         self.assertLessEqual({f"voice_styles/{voice}.json" for voice in catalog["supertonic"]},
-                             files(entries, "supertonic:3"))
+                             files("shared", "supertonic:3"))
         self.assertLessEqual({f"voices/{voice['id']}.safetensors" for voice in catalog["phonon"]},
-                             files(entries, "phonon:31m-en"))
-        mac = next(only for _, _, profile, only in lock_models.MODELS if profile == "kokoro:82m")
-        self.assertLessEqual({f"voices/{voice}.safetensors" for voice in catalog["kokoro"]}, mac)
-        linux = next(only for _, _, only, profile, _ in lock_models.CUDA if profile == "kokoro:82m")
+                             files("shared", "phonon:31m-en"))
+        self.assertLessEqual({f"voices/{voice}.safetensors" for voice in catalog["kokoro"]},
+                             files("mac", "kokoro:82m"))
         # Without Whisper, Linux hears no Hindi, Japanese or Mandarin.
         self.assertEqual({f"voices/{voice}.pt" for voice in catalog["kokoro"] if voice[0] not in "hjz"},
-                         {name for name in linux if name.startswith("voices/")})
+                         {name for name in files("linux", "kokoro:82m") if name.startswith("voices/")})
+
+    def test_every_source_is_pinned_and_spelled_correctly(self):
+        groups = {name: group for name, group in lock_models.SOURCES.items()
+                  if name not in ("revisions", "whisper_profiles")}
+        for name, group in groups.items():
+            repos = [source["repo"] for source in group]
+            self.assertEqual(len(repos), len(set(repos)), name)
+            for source in group:
+                self.assertEqual("voices" in source, "voice_file" in source)
+                if "voices" in source:
+                    self.assertIn("files", source)
+                if "files" in source:
+                    self.assertTrue(lock_models.file_names(source), source["repo"])
+                self.assertLessEqual(set(source), {"repo", "profile", "files", "voices", "voice_file", "component",
+                                                   "attribution"}, source["repo"])
+        used = {source["repo"] for group in groups.values() for source in group}
+        self.assertEqual(used | {lock_models.POCKET}, set(lock_models.REVISIONS))
+        for repo, revision in lock_models.REVISIONS.items():
+            self.assertRegex(revision, r"\A[0-9a-f]{40}\Z", repo)
 
     def test_mac_whisper_components_preserve_records_and_clone_owners(self):
         control = {"path": "other/voice", "url": "voice-url", "size": 1, "sha256": "voice-hash",
@@ -1426,8 +1437,7 @@ class ModelMetadata(unittest.TestCase):
             originals.extend(records)
             return iter(records)
 
-        with (patch.object(lock_models, "snapshot", side_effect=snapshot),
-              patch.object(lock_models, "BASE", [])):
+        with patch.object(lock_models, "snapshot", side_effect=snapshot):
             files = lock_models.with_cloning(lock_models.with_whisper_profiles([control]))
 
         profiles = list(lock_models.WHISPER_PROFILES.values())
@@ -1492,14 +1502,13 @@ class ModelMetadata(unittest.TestCase):
 
         everyone = sorted({item["profile"] for item in expected_pocket + [extra]
                            if "/" not in item["profile"]} | {"kokoro:82m"})
-        revisions = {repo: revision for repo, revision, _, _, _ in lock_models.CUDA}
-        original = next(revision for repo, revision, _, _ in lock_models.ORIGINALS if repo == "Qwen/Qwen3.5-4B")
+        revisions = lock_models.REVISIONS
         expected_cuda = [
             entry(f"hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/{revisions['nvidia/parakeet-tdt-0.6b-v3']}/fixture"),
             entry(f"hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/{revisions['unsloth/Qwen3.5-4B-GGUF']}/fixture"),
             entry(f"hub/models--hexgrad--Kokoro-82M/snapshots/{revisions['hexgrad/Kokoro-82M']}/fixture",
                   "kokoro:82m"),
-            entry(f"licenses/Qwen/Qwen3.5-4B/{original}/fixture"),
+            entry(f"licenses/Qwen/Qwen3.5-4B/{revisions['Qwen/Qwen3.5-4B']}/fixture"),
             *expected_pocket,
             extra,
         ]
@@ -3207,7 +3216,7 @@ class Context(Fixture):
         other = ("--responses_api_base_url", "http://127.0.0.1:1")
         changes = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
                    "drop_failure_text", "speak_by_sentence", "use_listener", "set_spoken_rules", "end_input_on_request",
-                   "speak_at_24k", "read_aloud", "set_reply_language", "wait_for_speech")
+                   "speak_at_24k", "read_aloud", "set_reply_language", "wait_for_speech", "link_espeak_data")
         for options, extra, pictures in (
                 (linux, (), False), (linux, ("--tts", "kokoro"), False), (linux, other, True),
                 (linux, ("--llm-backend", "chat-completions"), False), (linux, ("--model-name=other",), False),

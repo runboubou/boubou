@@ -147,9 +147,14 @@ fn a_file_is_transcribed_on_its_own_worker_while_realtime_talks() {
     );
     let mut again = once_free(|| talk(&link));
     assert!(read(&mut again).contains(&talker));
+    // Closing the gateway ends the conversation before its worker can report idle.
+    let stopping = thread::spawn(move || drop(door));
+    assert!(matches!(
+        again.read().unwrap(),
+        tungstenite::Message::Close(_)
+    ));
     drop(again);
-
-    drop(door);
+    stopping.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Arc::strong_count(&runtime) > 1 {
         assert!(Instant::now() < deadline, "The service kept the runtime");

@@ -94,7 +94,7 @@ fn tone(folder: &Path) {
 }
 
 #[test]
-fn inspection_reports_the_reader_without_moving_repairing_or_accepting_anything() {
+fn inspection_reports_the_reader_without_changing_the_library() {
     let home = Home::new("reader");
     let cache = home.0.join("cache/voices");
     tone(&cache);
@@ -122,8 +122,7 @@ fn inspection_reports_the_reader_without_moving_repairing_or_accepting_anything(
             inspected["export_includes"],
             json!(["recording", "reference_words"])
         );
-        assert_eq!(inspected["terms"].is_null(), code != "yue");
-        assert_eq!(inspected.as_object().unwrap().len(), 7);
+        assert_eq!(inspected.as_object().unwrap().len(), 6);
         let out = home.run(&["--inspect=sample"]);
         assert!(out.status.success() && out.stderr.is_empty());
         let shown = String::from_utf8(out.stdout).unwrap();
@@ -136,7 +135,6 @@ fn inspection_reports_the_reader_without_moving_repairing_or_accepting_anything(
         assert_ne!(inspected["entry_id"], inspected["revision"]);
         for display in [&shown, &inspected.to_string()] {
             assert!(!display.contains("private") && !display.contains(&checksum));
-            assert_eq!(display.contains("CC BY-NC 4.0"), code == "yue");
         }
         assert_eq!(
             fs::read_to_string(folder.join("sample.json")).unwrap(),
@@ -144,7 +142,6 @@ fn inspection_reports_the_reader_without_moving_repairing_or_accepting_anything(
         );
     }
     assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
-    assert!(!home.data().join("noncommercial.json").exists());
 }
 
 #[test]
@@ -321,7 +318,6 @@ fn inspection_rejects_partial_sync_invalid_input_and_other_actions() {
         &["--inspect", "ryan"],
         &["--inspect", "sample", "--export", "private"],
         &["--inspect", "sample", "--folder", "private"],
-        &["--inspect", "sample", "--accept-noncommercial", "--yes"],
     ] {
         home.rejects(args);
     }

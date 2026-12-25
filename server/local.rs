@@ -4,13 +4,60 @@ use anyhow::Result;
 use boubou_runtime::Runtime;
 use std::{
     io,
+    net::{Ipv4Addr, TcpStream},
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
-pub fn desktop(cache: &Path, stopped: &AtomicBool) -> Result<()> {
-    serve(cache, false, &loopback(DEFAULT_PORT), stopped)
+/// How long the desktop leaves a taken port alone before it looks again.
+const RETRY: Duration = Duration::from_millis(500);
+
+/// Serves the default port until `stopped` is set. While another process has the port, such as
+/// `boubou serve`, apps keep using that one and the desktop takes over once it closes.
+pub fn desktop(cache: &Path, runtime: Arc<Runtime>, stopped: &AtomicBool) -> Result<()> {
+    let pause = || thread::sleep(RETRY);
+    match claim(cache, &runtime, DEFAULT_PORT, stopped, pause)? {
+        Some(door) => attend(&door, &runtime, stopped),
+        None => Ok(()),
+    }
+}
+
+/// Opens `port` once no one else listens there, or returns nothing if `stopped` is set first.
+fn claim(
+    cache: &Path,
+    runtime: &Arc<Runtime>,
+    port: u16,
+    stopped: &AtomicBool,
+    mut pause: impl FnMut(),
+) -> Result<Option<Door>> {
+    while !stopped.load(Ordering::SeqCst) {
+        if vacant(port) {
+            match Door::open(&loopback(port), cache, Service::Local(runtime.clone())) {
+                Err(error) if taken(&error) => {}
+                door => return door.map(Some),
+            }
+        }
+        pause();
+    }
+    Ok(None)
+}
+
+/// Binding alone cannot tell: macOS lets a loopback listener take local traffic from one on every
+/// address, such as `boubou serve --lan`.
+fn vacant(port: u16) -> bool {
+    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), RETRY)
+        .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+}
+
+fn taken(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
 }
 
 fn loopback(port: u16) -> Options {
@@ -59,9 +106,7 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
                 && !options.require_key
                 && !options.lan
                 && !offline
-                && error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+                && taken(&error)
                 && running(options.port) =>
         {
             eprintln!("BouBou is already serving at http://127.0.0.1:{DEFAULT_PORT}/v1");
@@ -69,6 +114,10 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
         }
         Err(error) => return Err(error),
     };
+    attend(&door, &runtime, stopped)
+}
+
+fn attend(door: &Door, runtime: &Runtime, stopped: &AtomicBool) -> Result<()> {
     eprintln!("{}", door.ready());
     let mut last = Instant::now();
     door.wait(stopped, || {
@@ -83,23 +132,52 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn port(door: &Door) -> u16 {
+        let (_, address) = door.ready().split_once("127.0.0.1:").unwrap();
+        address.split_once("/v1").unwrap().0.parse().unwrap()
+    }
+
+    #[test]
+    fn the_desktop_serves_once_the_other_boubou_closes() {
+        let cache = std::env::temp_dir().join(format!("boubou-handover-{}", std::process::id()));
+        let runtime = Arc::new(Runtime::new(&cache, false));
+        let other = Door::open(&loopback(0), &cache, Service::Local(runtime.clone())).unwrap();
+        let port = port(&other);
+        let mut other = Some(other);
+        let door = claim(&cache, &runtime, port, &AtomicBool::new(false), || {
+            assert!(running(port));
+            drop(other.take().expect("the port is free after one wait"));
+        })
+        .unwrap();
+        assert!(other.is_none(), "the desktop did not wait");
+        assert!(running(port));
+        drop(door);
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_desktop_leaves_a_listener_on_every_address_alone() {
+        let cache = std::env::temp_dir().join(format!("boubou-waiting-{}", std::process::id()));
+        let runtime = Arc::new(Runtime::new(&cache, false));
+        let other = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let stopped = AtomicBool::new(false);
+        let door = claim(&cache, &runtime, port, &stopped, || {
+            stopped.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert!(door.is_none());
+        assert!(!vacant(port));
+    }
 
     #[test]
     fn desktop_service_is_discoverable_before_any_model_loads() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
         let door = Door::open(&loopback(0), &cache, Service::Local(runtime)).unwrap();
-        let port = door
-            .ready()
-            .split_once("127.0.0.1:")
-            .unwrap()
-            .1
-            .split_once("/v1")
-            .unwrap()
-            .0
-            .parse()
-            .unwrap();
-        assert!(running(port));
+        assert!(running(port(&door)));
         assert!(!cache.join("qwen").exists());
         drop(door);
         std::fs::remove_dir_all(cache).unwrap();

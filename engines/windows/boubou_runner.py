@@ -60,10 +60,12 @@ def _owner_open(handle):
     return True
 
 
-def _speech_reservation(sock):
-    """Require the assigned, bound loopback TCP socket before loading speech."""
+def check_reservation(sock: socket.socket, service="Realtime"):
+    """Require a private, bound IPv4 loopback TCP socket that has not started listening."""
     try:
+        sock.set_inheritable(False)
         host, port = sock.getsockname()
+        # A socket wrapped around an existing handle can have a caller-supplied type.
         if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
                 or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
                 or sock.proto not in (0, socket.IPPROTO_TCP) or host != "127.0.0.1" or not port
@@ -76,7 +78,7 @@ def _speech_reservation(sock):
         else:
             raise ValueError
     except (OSError, ValueError):
-        raise ValueError("Invalid Windows speech socket") from None
+        raise ValueError(f"Invalid Windows {service} socket") from None
 
 
 def _run(handle):
@@ -91,7 +93,7 @@ def _run(handle):
         platform._syscmd_ver = lambda system="": (system, "", "")
         speech_only = version in (b"BBS1", b"BBT1", b"BBC1")
         if speech_only:
-            _speech_reservation(sock)
+            check_reservation(sock, "speech")
         else:
             import boubou_realtime
 

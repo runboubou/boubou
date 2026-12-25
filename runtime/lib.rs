@@ -14,17 +14,16 @@ pub mod trace;
 pub mod tts;
 pub mod vad;
 pub mod workers;
-pub use audio::{gaps, voice};
+pub use audio::gaps;
 pub use trace::trace;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(unix)]
 pub mod voices;
+use anyhow::Result;
 pub use models::assets;
 #[cfg(unix)]
 pub use models::profiles;
-pub mod realtime;
-use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug)]
 pub struct Cancelled;

@@ -214,6 +214,16 @@ impl Fixture {
         check: Check,
         progress: &dyn Fn(u64, u64),
     ) -> Result<PathBuf> {
+        self.while_reading(pin, check, progress, || Ok(()))
+    }
+
+    fn while_reading(
+        &self,
+        pin: &str,
+        check: Check,
+        progress: &dyn Fn(u64, u64),
+        before_repair: impl FnOnce() -> Result<()>,
+    ) -> Result<PathBuf> {
         let index_size = self.site().index.len() as u64;
         self.site().log.clear();
         install(
@@ -226,6 +236,7 @@ impl Fixture {
             },
             check,
             progress,
+            before_repair,
         )
     }
 
@@ -312,7 +323,12 @@ fn a_new_runner_is_downloaded_once() {
     fs::remove_file(root.join("model/qwen.gguf")).unwrap();
     assert!(f.install().is_err());
     assert!(f.log().is_empty());
-    drop(reading);
+    f.while_reading(&f.pin(), &|| Ok(()), &|_, _| (), || {
+        drop(reading);
+        Ok(())
+    })
+    .unwrap();
+    assert!(root.join("model/qwen.gguf").exists());
     f.complete(&files());
 }
 
@@ -593,7 +609,7 @@ fn a_second_setup_is_refused_while_one_runs() {
             index_size: 0,
             index_sha256: &"0".repeat(64),
         };
-        let error = install(&f.home, &release, &|| Ok(()), &|_, _| ()).unwrap_err();
+        let error = install(&f.home, &release, &|| Ok(()), &|_, _| (), || Ok(())).unwrap_err();
         assert_eq!(error.to_string(), "Another setup is still stopping.");
     })
     .unwrap();

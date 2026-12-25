@@ -13,6 +13,7 @@ from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 import boubou_responses
+from boubou_runner import check_reservation
 import boubou_speech
 import boubou_voice
 import launch_llama
@@ -213,27 +214,6 @@ def _server(runner, stopping, failed):
     config.load()
     config.lifespan_class = Lifespan
     return Server(config)
-
-
-def check_reservation(sock: socket.socket):
-    """Require a private, bound IPv4 loopback TCP socket that has not started listening."""
-    try:
-        sock.set_inheritable(False)
-        host, port = sock.getsockname()
-        # A socket wrapped around an existing handle can have a caller-supplied type.
-        if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
-                or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
-                or sock.proto not in (0, socket.IPPROTO_TCP) or host != "127.0.0.1" or not port
-                or sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
-            raise ValueError
-        try:
-            sock.getpeername()
-        except OSError:
-            pass
-        else:
-            raise ValueError
-    except (OSError, ValueError):
-        raise ValueError("Invalid Windows Realtime socket") from None
 
 
 def serve(sock: socket.socket, owner_stop: Event, **options):

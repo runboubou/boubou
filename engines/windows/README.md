@@ -433,7 +433,7 @@ and the MSVC toolchain. The driver uses pip to download the hash-pinned
 isolated fixture. The tests need no GPU, speech packages or model files.
 
 ```powershell
-cargo test --locked --target x86_64-pc-windows-msvc --bin boubou-desktop
+cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link -p boubou-desktop -p boubou-runtime
 python -B .github/scripts/check_windows_runner.py
 ```
 
@@ -766,7 +766,7 @@ The Windows host owns process creation and job assignment.
    and three null standard handles. Pass only the inheritable read handle
    in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` and its decimal value for `HANDLE`.
    Assign the job at creation with `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
-3. Close the host's read end. The [Rust owner](../../desktop/host/runner.rs)
+3. Close the host's read end. The [Rust owner](../../runtime/workers/windows/owner.rs)
    confirms job membership before resuming the interpreter. If assignment
    fails, close the pipe and socket and end the child. Otherwise call
    `WSADuplicateSocketW` for the child PID, close the original socket and
@@ -867,8 +867,7 @@ publishing the files together in a new directory. Pocket TTS 4.0.1 uses
 the public non-cloning `english_2026-10` model, its English voices and the
 `english_2026-09` tokenizer. The runner starts with `alba`. An app can
 [choose another voice](https://runboubou.com/docs/mailbox-speech/#voice-length-and-language) for its session.
-They are listed in [pocket_voices.json](pocket_voices.json). Pocket's `cosette`
-and `jean` are missing, because their recordings allow noncommercial use only.
+The available voices are listed in [pocket_voices.json](pocket_voices.json).
 
 [build_vad.py](build_vad.py) stages the [verified](vad.py) Silero JIT and
 Smart Turn v3.2 CPU graph together in a new directory. After the private

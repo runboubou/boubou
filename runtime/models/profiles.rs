@@ -1,27 +1,6 @@
+pub use super::definitions::*;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::{path::Path, sync::OnceLock};
-
-/// Complete English speech pipelines, shared with asset locking and the packaged runner.
-#[derive(Deserialize)]
-pub struct Preset {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub guided: bool,
-    pub tts: &'static str,
-    pub stt: &'static str,
-    pub llm: &'static str,
-    pub recommended_memory_gib: u64,
-    pub memory_gib: u64,
-}
-
-pub fn presets() -> &'static [Preset] {
-    static PRESETS: OnceLock<Vec<Preset>> = OnceLock::new();
-    PRESETS.get_or_init(|| {
-        serde_json::from_str(include_str!("../../engines/runtimes.json"))
-            .expect("valid bundled runtime catalog")
-    })
-}
+use std::path::Path;
 
 /// Whether the CUDA runner has this profile of the [`Catalog`]. It packages Parakeet and
 /// Qwen3.5-4B only: no Whisper entries and none of the macOS presets with other model sizes.
@@ -31,103 +10,38 @@ pub fn on_linux(id: &str) -> bool {
     !(whisper(id) || id.starts_with("qwen3-tts:") || id.starts_with("chattts:"))
 }
 
-/// The packaged runner's profiles and their stock voices, which `lock_models.py` reads too, so
-/// that Boubou offers only what a runner's `models.json` can download.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "'de: 'static"))]
-pub struct Catalog {
-    /// Profiles served by the packaged speech-to-speech runner. Pocket TTS profiles name a stock
-    /// config.
-    pub profiles: Vec<&'static str>,
-    /// Kokoro-82M's voices. The first letter of a name is the language Kokoro speaks with it, as
-    /// `KOKORO_LANGUAGES` names them.
-    pub kokoro: Vec<&'static str>,
-    /// Supertonic 3's voice styles, five male and five female. Each speaks every language.
-    pub supertonic: Vec<&'static str>,
-    /// The English voices of Phonon's voice catalog, which its English checkpoint speaks with.
-    pub phonon: Vec<PhononVoice>,
-    /// Pocket TTS's preset voices. Every stock config has a voice state for each, which speaks the
-    /// config's language.
-    pub pocket: Vec<&'static str>,
-    pub pocket_languages: Vec<PocketLanguage>,
-    pub noncommercial: Vec<Weights>,
-}
-
-/// Model weights at the revision Boubou downloads, whose card allows noncommercial use only.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Weights {
-    pub model: &'static str,
-    pub repo: &'static str,
-    pub revision: &'static str,
-    /// As the card names it.
-    pub license: &'static str,
-    /// The profiles that run these weights. `omnivoice:clone` reads cloned voices.
-    pub profiles: Vec<&'static str>,
-}
-
-impl Weights {
-    pub fn notice(&self) -> String {
-        format!(
-            "{} allows noncommercial use only ({}). Terms: https://huggingface.co/{}/blob/{}/README.md",
-            self.model, self.license, self.repo, self.revision
+/// Stock entries first, then additional presets, in publication order.
+pub(super) fn supported() -> impl Iterator<Item = &'static str> {
+    let stock = &catalog().profiles;
+    let linux = cfg!(target_os = "linux");
+    stock
+        .iter()
+        .copied()
+        .filter(move |id| !linux || on_linux(id))
+        .chain(
+            presets()
+                .iter()
+                .map(|p| p.id)
+                .filter(move |id| !linux && !stock.contains(id)),
         )
-    }
 }
 
-/// The weights of the profile or preset `id` that allow noncommercial use only.
-pub fn noncommercial(id: &str) -> Option<&'static Weights> {
-    let voice = presets()
-        .iter()
-        .find(|preset| preset.id == id)
-        .map_or(id, |preset| preset.tts);
-    catalog()
-        .noncommercial
-        .iter()
-        .find(|weights| weights.profiles.contains(&voice))
-}
-
-/// The first model in `asked` that an app can get and that fits `memory`, in bytes. If none fits,
-/// the error has the least memory that one of them needs, in GiB. An app cannot accept the terms
-/// of a noncommercial model for a person, so it gets none.
+/// Choose the first app preference that fits, reporting the minimum GiB if none fits.
 pub fn for_app(asked: &[String], memory: Option<u64>) -> Result<&'static str, Option<u64>> {
-    let offered: Vec<_> = (asked.iter())
-        .filter_map(|asked| {
-            let presets = presets().iter().map(|preset| preset.id);
-            let mut ids = catalog().profiles.iter().copied().chain(presets);
-            ids.find(|id| id == asked && noncommercial(id).is_none())
-        })
-        .collect();
-    let needs = |id: &&'static str| Model(id).memory_gib();
-    let fits = |id: &&&'static str| {
-        (needs(id).zip(memory)).is_none_or(|(needs, memory)| needs << 30 <= memory)
-    };
-    let fitting = offered.iter().find(fits).copied();
-    fitting.ok_or_else(|| offered.iter().filter_map(needs).min())
-}
-
-/// The catalog also has the `id` that names the voice's file, which only `lock_models.py` needs.
-#[derive(Deserialize)]
-pub struct PhononVoice {
-    pub name: &'static str,
-}
-
-/// The language of the Pocket TTS stock configs whose names start with the word `config`, and the
-/// preset voice they start with.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PocketLanguage {
-    pub config: &'static str,
-    pub language: &'static str,
-    pub voice: &'static str,
-}
-
-pub fn catalog() -> &'static Catalog {
-    static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("../../engines/catalog.json"))
-            .expect("valid bundled voice catalog")
-    })
+    let mut least = None;
+    for id in asked
+        .iter()
+        .filter_map(|name| supported().find(|id| id == name))
+    {
+        if let Some((gib, bytes)) = Model(id).memory_gib().zip(memory)
+            && gib > bytes >> 30
+        {
+            least = Some(least.map_or(gib, |min: u64| min.min(gib)));
+        } else {
+            return Ok(id);
+        }
+    }
+    Err(least)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -193,16 +107,6 @@ pub fn parakeet_languages() -> impl Iterator<Item = &'static str> {
     codes.chain(["mt"])
 }
 
-/// The language a Pocket TTS profile speaks, and the voice it starts with.
-pub fn pocket(id: &str) -> Option<(&'static str, &'static str)> {
-    let config = id.strip_prefix("pocket-tts:")?;
-    let found = catalog()
-        .pocket_languages
-        .iter()
-        .find(|entry| config.split('_').next() == Some(entry.config))?;
-    Some((found.language, found.voice))
-}
-
 /// Kokoro's language codes, and whether Parakeet hears the language: American and British
 /// English, Spanish, French, Hindi, Italian, Japanese, Brazilian Portuguese and Mandarin.
 const KOKORO_LANGUAGES: [(char, &str, bool); 9] = [
@@ -238,17 +142,7 @@ impl Model {
 
     pub fn all() -> impl Iterator<Item = Self> {
         let packaged = packaged();
-        let linux = cfg!(target_os = "linux");
-        let modular = catalog()
-            .profiles
-            .iter()
-            .copied()
-            .filter(move |id| packaged && (!linux || on_linux(id)));
-        let presets = presets()
-            .iter()
-            .filter(move |preset| packaged && !linux && !catalog().profiles.contains(&preset.id))
-            .map(|preset| preset.id);
-        modular.chain(presets).map(Self)
+        supported().filter(move |_| packaged).map(Self)
     }
 
     pub fn find(id: &str) -> Option<Self> {
@@ -260,16 +154,31 @@ impl Model {
     /// conversation, its runner peaked at 9.1 GB against the preset's 10 GB.
     pub fn memory_gib(self) -> Option<u64> {
         let id = self.id();
-        presets()
-            .iter()
-            .find(|preset| preset.id == id.strip_suffix("-whisper").unwrap_or(id))
-            .map(|preset| preset.memory_gib)
+        preset(id.strip_suffix("-whisper").unwrap_or(id)).map(|preset| preset.memory_gib)
+    }
+
+    /// A bundled default must resolve without access to private voices.
+    pub(super) fn stock_voice(
+        self,
+        name: &str,
+        language: Option<&str>,
+    ) -> Result<(Self, Option<Voice>)> {
+        ensure!(
+            !self.library_voice(Some(name)),
+            "A preset must use a built-in voice."
+        );
+        let choice = self.voiced(Some(name), language, Path::new(""))?;
+        ensure!(
+            language.is_some() || choice.0.id() == self.id(),
+            "The default voice needs a different recognizer."
+        );
+        Ok(choice)
     }
 
     /// Only Qwen3-TTS can name a library entry. Its own speakers are reserved even if
     /// someone puts a file with the same name in the folder.
     pub fn library_voice(self, voice: Option<&str>) -> bool {
-        self.id().starts_with("qwen3-tts:")
+        tts(self.id()).starts_with("qwen3-tts:")
             && voice.is_some_and(|name| !crate::voices::built_in(name))
     }
 
@@ -285,10 +194,15 @@ impl Model {
         language: Option<&str>,
         cache: &Path,
     ) -> Result<(Self, Option<Voice>)> {
-        if voice.is_none() && language.is_none() {
-            return Ok((self, None));
+        if voice.is_none() {
+            if let Some(name) = preset(self.id()).and_then(|p| p.voice) {
+                return self.stock_voice(name, language);
+            }
+            if language.is_none() {
+                return Ok((self, None));
+            }
         }
-        let id = self.id();
+        let id = tts(self.id());
         // The language `--language` names among those a model speaks, by its code or its name.
         let named = |spoken: &[(&str, &'static str)]| {
             let Some(language) = language else {
@@ -367,7 +281,7 @@ impl Model {
                 })?;
             return Ok((self, Some((name.to_owned(), "English"))));
         }
-        if self.id().starts_with("kokoro:") {
+        if id.starts_with("kokoro:") {
             let name = catalog()
                 .kokoro
                 .iter()
@@ -390,9 +304,9 @@ impl Model {
             );
             return self.hearing((name.to_owned(), speaks), parakeet, "kokoro:82m");
         }
-        if self.id().starts_with("kitten-tts:") {
+        if id.starts_with("kitten-tts:") {
             // A 0.8 checkpoint names its voices; earlier ones know only the IDs.
-            let named = self.id().contains("-0.8");
+            let named = id.contains("-0.8");
             let pick = |(name, id): (&'static str, &'static str)| if named { name } else { id };
             let names: Vec<_> = KITTEN_VOICES.map(pick).map(str::to_lowercase).into();
             let name = KITTEN_VOICES
@@ -419,24 +333,14 @@ impl Model {
         let names: Vec<_> = voices.iter().map(|(name, _)| name.to_lowercase()).collect();
         let names = names.join(", ");
         ensure!(
-            self.id().starts_with("qwen3-tts:"),
+            id.starts_with("qwen3-tts:"),
             "{} has one voice. Qwen3-TTS models take --voice: {names}. So do Kokoro, KittenTTS, Supertonic, Pocket TTS and Phonon models.",
             self.id()
         );
         let (name, own) = voices
             .into_iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(voice))
-            .with_context(|| {
-                // A voice OmniVoice reads speaks once the person accepted its terms.
-                let unaccepted = unaccepted(cache);
-                if unaccepted.iter().any(|name| name.eq_ignore_ascii_case(voice)) {
-                    format!(
-                        "{voice} is read by OmniVoice, whose model allows noncommercial use only. Read and accept its terms first: boubou voices --accept-noncommercial"
-                    )
-                } else {
-                    format!("No voice is named {voice}. Choose from: {names}.")
-                }
-            })?;
+            .with_context(|| format!("No voice is named {voice}. Choose from: {names}."))?;
         let speaker = (name, named(&LANGUAGES[..10])?.unwrap_or(own));
         let parakeet = speaker.1 == "English";
         self.hearing(
@@ -469,6 +373,15 @@ impl Model {
             })?;
         Ok((Self(hears), Some(speaker)))
     }
+}
+
+/// Defaults come only from the embedded catalog, checked against the same stock list as explicit requests.
+pub(crate) fn preset_voice(id: &str) -> Option<Voice> {
+    let preset = preset(id)?;
+    Model(preset.id)
+        .stock_voice(preset.voice?, None)
+        .expect("valid bundled voice")
+        .1
 }
 
 /// Physical memory, in bytes, for model eligibility.
@@ -639,8 +552,7 @@ pub const LANGUAGES: [(&str, &str); 100] = [
 /// sentences.
 pub const VOXCPM: &str = "voxcpm2:2b";
 /// OmniVoice's weights, the ones its own entry runs, which read the voices cloned in the other
-/// languages Whisper hears. Its model allows noncommercial use only, so its voices speak once
-/// the person accepted that (`crate::voices::accepted`).
+/// languages Whisper hears.
 pub const OMNIVOICE: &str = "omnivoice:clone";
 
 /// What reads a voice cloned in a language.
@@ -650,7 +562,7 @@ pub enum Reader {
     Qwen,
     /// VoxCPM2, for the next twenty.
     VoxCpm,
-    /// OmniVoice, for the rest, for noncommercial use only.
+    /// OmniVoice, for the rest.
     OmniVoice,
 }
 
@@ -663,25 +575,8 @@ pub fn reader(speaks: &str) -> Reader {
     }
 }
 
-/// The voices cloned on this computer that can speak, by name, each with the language it speaks.
-/// A recording renamed in the folder is found by its new name. A voice OmniVoice reads speaks
-/// once the person accepted its noncommercial terms.
+/// Voices cloned on this computer, by current recording name and language.
 pub fn clones(cache: &Path) -> Vec<Voice> {
-    let accepted = crate::voices::accepted();
-    every_clone(cache)
-        .into_iter()
-        .filter(|(_, speaks)| speaks_now(speaks, accepted))
-        .collect()
-}
-
-/// Whether a voice in the language `speaks` can speak, once the person `accepted` OmniVoice's
-/// noncommercial terms or not.
-pub fn speaks_now(speaks: &str, accepted: bool) -> bool {
-    accepted || reader(speaks) != Reader::OmniVoice
-}
-
-/// Every voice cloned on this computer, whether it can speak yet or not.
-fn every_clone(cache: &Path) -> Vec<Voice> {
     let folder = crate::voices::folder(cache);
     // A folder Boubou cannot write to still lists the voices it holds.
     let _ = crate::voices::tidy(&folder);
@@ -692,20 +587,9 @@ fn every_clone(cache: &Path) -> Vec<Voice> {
         .collect()
 }
 
-/// The voices cloned on this computer that wait for the person to accept OmniVoice's
-/// noncommercial terms.
-pub fn unaccepted(cache: &Path) -> Vec<String> {
-    let accepted = crate::voices::accepted();
-    let every = every_clone(cache).into_iter();
-    every
-        .filter(|(_, speaks)| !speaks_now(speaks, accepted))
-        .map(|(name, _)| name)
-        .collect()
-}
-
 /// The Base weights of a Qwen3-TTS entry's size, which clone. CustomVoice weights cannot.
 pub fn base(id: &str) -> Option<&'static str> {
-    match id.get(..14)? {
+    match tts(id).get(..14)? {
         "qwen3-tts:0.6b" => Some("qwen3-tts:0.6b-base"),
         "qwen3-tts:1.7b" => Some("qwen3-tts:1.7b-base"),
         _ => None,
@@ -718,56 +602,49 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn noncommercial_weights_are_named_with_their_pinned_terms() {
-        for (id, model, license) in [
-            ("chattts:en", "ChatTTS", "(CC BY-NC 4.0)"),
-            ("chattts:whisper", "ChatTTS", "(CC BY-NC 4.0)"),
-            ("mms-tts:eng", "MMS English", "(CC BY-NC 4.0)"),
-            ("omnivoice:0.6b", "OmniVoice", "(CC BY-NC)"),
-            (OMNIVOICE, "OmniVoice", "(CC BY-NC)"),
-        ] {
-            let weights = noncommercial(id).expect(id);
-            let notice = weights.notice();
-            assert!(
-                notice.starts_with(model)
-                    && notice.contains(license)
-                    && notice.ends_with(&format!("/blob/{}/README.md", weights.revision)),
-                "{notice}"
-            );
-        }
-        for id in &catalog().profiles {
-            let named = ["chattts:", "mms-tts:", "omnivoice:"];
-            let expected = named.iter().any(|family| id.starts_with(family));
-            assert_eq!(noncommercial(id).is_some(), expected, "{id}");
-        }
-        // A preset runs the weights of the voice it names.
-        for preset in presets() {
-            let expected = noncommercial(preset.tts).map(|weights| weights.repo);
-            assert_eq!(
-                noncommercial(preset.id).map(|weights| weights.repo),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn an_app_gets_the_first_model_it_names_that_this_computer_can_run() {
         let ask = |ids: &[&str], gib: u64| {
             let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
             for_app(&ids, Some(gib << 30))
         };
         let sizes = ["kokoro:82m-27b", "kokoro:82m-9b", "kokoro:82m"];
-        assert_eq!(ask(&sizes, 32), Ok("kokoro:82m-27b"));
-        assert_eq!(ask(&sizes, 31), Ok("kokoro:82m-9b"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(ask(&sizes, 32), Ok("kokoro:82m"));
+        } else {
+            assert_eq!(ask(&sizes, 32), Ok("kokoro:82m-27b"));
+            assert_eq!(ask(&sizes, 31), Ok("kokoro:82m-9b"));
+        }
         assert_eq!(ask(&sizes, 16), Ok("kokoro:82m"));
         assert_eq!(ask(&sizes, 8), Err(Some(12)));
         assert_eq!(ask(&["pocket-tts:german"], 8), Ok("pocket-tts:german"));
-        // An unknown model and one whose terms a person has to accept.
-        let others = ["future:1b", "mms-tts:eng"];
-        assert_eq!(ask(&others, 512), Err(None));
+        assert_eq!(ask(&["future:1b"], 512), Err(None));
+        for id in [
+            "chattts:en",
+            "chattts:whisper",
+            "mms-tts:eng",
+            "omnivoice:0.6b",
+        ] {
+            let expected = if cfg!(target_os = "linux") && !on_linux(id) {
+                "kokoro:82m"
+            } else {
+                id
+            };
+            assert_eq!(ask(&["future:1b", id, "kokoro:82m"], 512), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn preset_voices_are_stock_choices_on_the_requested_profile() {
+        for preset in presets() {
+            let voice = preset_voice(preset.id);
+            assert_eq!(voice.is_some(), preset.voice.is_some(), "{}", preset.id);
+        }
+        let model = Model("qwen3-tts:0.6b-customvoice");
+        assert!(model.stock_voice("private", None).is_err());
+        assert!(model.stock_voice("Vivian", None).is_err());
         assert_eq!(
-            ask(&[&others[..], &["kokoro:82m"]].concat(), 512),
-            Ok("kokoro:82m")
+            model.stock_voice("Ryan", Some("de")).unwrap().0.id(),
+            "qwen3-tts:0.6b-customvoice-whisper"
         );
     }
 

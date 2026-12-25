@@ -13,7 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -79,7 +79,7 @@ impl Drop for Work {
 pub(super) struct Job {
     handle: OwnedHandle,
     work: Work,
-    unconfirmed_exit: AtomicBool,
+    unassigned: OnceLock<Process>,
 }
 
 impl Job {
@@ -111,7 +111,7 @@ impl Job {
         Ok(Self {
             handle,
             work: Work(path),
-            unconfirmed_exit: AtomicBool::new(false),
+            unassigned: OnceLock::new(),
         })
     }
 
@@ -146,7 +146,9 @@ impl Job {
                 TerminateProcess(info.hProcess, 1);
                 WaitForSingleObject(info.hProcess, 5000)
             };
-            self.record_unassigned_exit(wait);
+            if wait != WAIT_OBJECT_0 {
+                let _ = self.unassigned.set(child);
+            }
             bail!("The T1 runner did not join its job.");
         }
         // SAFETY: the sole initial thread was created suspended.
@@ -157,10 +159,15 @@ impl Job {
         Ok((child, info.dwProcessId, writer))
     }
 
-    fn record_unassigned_exit(&self, wait: u32) {
-        // An empty job cannot prove that a child outside it exited.
-        self.unconfirmed_exit
-            .store(wait != WAIT_OBJECT_0, Ordering::Relaxed);
+    // An empty job cannot prove that a child outside it exited.
+    fn unassigned_exited(&self) -> bool {
+        self.unassigned
+            .get()
+            .is_none_or(|child| matches!(child.wait(0), Ok(Some(_))))
+    }
+
+    pub(super) fn exited(&self) -> bool {
+        self.unassigned_exited() && self.empty().unwrap_or(false)
     }
 
     fn empty(&self) -> Result<bool> {
@@ -184,14 +191,15 @@ impl Job {
     pub(super) fn retire(&self) -> Result<()> {
         self.terminate_members()?;
         ensure!(
-            !self.unconfirmed_exit.load(Ordering::Relaxed),
+            self.unassigned_exited(),
             "Cannot confirm that the unassigned T1 runner exited."
         );
         Ok(())
     }
 
     fn terminate_members(&self) -> Result<()> {
-        if self.empty()? {
+        // A failed accounting query cannot stand in the way of signalling our job.
+        if self.empty().unwrap_or(false) {
             return Ok(());
         }
         // SAFETY: only this launch and its descendants belong to the job.
@@ -211,13 +219,23 @@ impl Job {
 
 #[test]
 fn empty_job_requires_proof_of_unassigned_child_exit() {
-    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use std::{
+        os::windows::io::AsHandle,
+        process::{Command, Stdio},
+    };
 
-    for wait in [WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED] {
-        let job = Job::new().unwrap();
-        job.record_unassigned_exit(wait);
-        assert_eq!(job.retire().is_ok(), wait == WAIT_OBJECT_0);
-    }
+    let job = Job::new().unwrap();
+    let mut child = Command::new("cmd.exe")
+        .args(["/d", "/q", "/c", "set /p line="])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let handle = child.as_handle().try_clone_to_owned().unwrap();
+    assert!(job.unassigned.set(Process(handle)).is_ok());
+    assert!(job.retire().is_err());
+    assert!(!job.exited());
+    child.wait().unwrap();
+    assert!(job.exited());
 }
 
 #[test]

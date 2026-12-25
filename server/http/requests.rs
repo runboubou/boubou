@@ -22,6 +22,14 @@ pub(super) struct Request<'a, 'h> {
     pub access: Access,
 }
 
+struct Working<'a>(&'a AtomicUsize);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn models(runtime: &Runtime) -> Vec<Value> {
     let mut data = vec![input::model(DETECTOR, "detection", true, true)];
     for model in Model::supported() {
@@ -40,8 +48,7 @@ fn models(runtime: &Runtime) -> Vec<Value> {
         if let Model::Realtime(id) = model {
             let (stt, llm, tts) = components(id);
             item["components"] = json!({"tts": tts, "stt": stt, "llm": llm});
-            let offered =
-                boubou_runtime::models::install::Voices::default().for_apps(id, false, &[]);
+            let offered = boubou_runtime::offered::Conversation::app(id).voices;
             item["realtime_voices"] =
                 json!(offered.choices().map(|(id, _)| id).collect::<Vec<_>>());
         }
@@ -49,35 +56,13 @@ fn models(runtime: &Runtime) -> Vec<Value> {
     data
 }
 
-fn realtime_model(query: &str) -> Option<Model> {
-    let mut fields = std::collections::HashMap::new();
-    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        if name == "key" {
-            continue;
-        }
-        if !matches!(name.as_ref(), "model" | "tts" | "stt" | "llm")
-            || fields.insert(name, value).is_some()
-        {
-            return None;
-        }
-    }
-    if fields.is_empty() {
-        return None;
-    }
-    let mut matches = Model::supported().filter(|model| {
-        let Model::Realtime(id) = *model else {
-            return false;
-        };
-        let (stt, llm, tts) = components(id);
-        [("model", id), ("stt", stt), ("llm", llm), ("tts", tts)]
-            .iter()
-            .all(|(name, actual)| fields.get(*name).is_none_or(|asked| asked == actual))
-    });
-    let selected = matches.next()?;
-    matches.next().is_none().then_some(selected)
-}
-
 impl Request<'_, '_> {
+    // Register before checking admission so shutdown either waits for us or refuses us.
+    fn begin(&self) -> Option<Working<'_>> {
+        self.desk.working.fetch_add(1, Ordering::SeqCst);
+        (!self.desk.closing()).then_some(Working(&self.desk.working))
+    }
+
     fn send(&self, stream: &mut impl Write, status: &str, body: Value) -> Result<()> {
         respond(
             stream,
@@ -98,6 +83,9 @@ impl Request<'_, '_> {
 
     fn failure(&self, stream: &mut impl Write, error: anyhow::Error) -> Result<()> {
         match error.downcast_ref::<Unavailable>() {
+            None if error.is::<boubou_runtime::Cancelled>() => {
+                Refusal::ShuttingDown.send(stream, self.cors, false)
+            }
             Some(Unavailable::Busy) => Refusal::Busy.send(stream, self.cors, false),
             Some(Unavailable::Capacity) => {
                 let error = json!({"code":"insufficient_capacity", "type":"server_error",
@@ -154,7 +142,9 @@ impl Request<'_, '_> {
                 return self.send(&mut client, "200 OK", list);
             }
             Route::Realtime => {
-                let Some(model) = realtime_model(query) else {
+                let fields =
+                    form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "key");
+                let Some(model) = Model::realtime(fields) else {
                     return self.invalid(&mut client, MODEL_ERROR);
                 };
                 return self.realtime(client, model);
@@ -180,7 +170,7 @@ impl Request<'_, '_> {
             &mut client,
             self.socket,
             self.early,
-            &self.desk.cancelled,
+            &self.desk.closing,
         ) {
             Ok(body) => body,
             Err(end) => return finish(end, &mut client, self.socket, self.cors),
@@ -300,10 +290,15 @@ impl Request<'_, '_> {
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
         }
-        let lease = match self.runtime.run(model, share, stop) {
+        let Some(working) = self.begin() else {
+            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+        };
+        let lease = match self.runtime.run(model, share, &self.desk.closing) {
             Ok(lease) => lease,
             Err(error) => return self.failure(&mut client, error),
         };
+        // Finish draining before a discarded lease waits for its worker to exit.
+        let _working = working;
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
         }
@@ -318,13 +313,24 @@ impl Request<'_, '_> {
     }
 
     fn realtime(&self, mut client: impl Stream + 'static, model: Model) -> Result<()> {
+        let Some(working) = self.begin() else {
+            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+        };
         let stop = &self.desk.cancelled;
-        let lease = match self.runtime.run(model, None, stop) {
+        let lease = match self.runtime.run(model, None, &self.desk.closing) {
             Ok(lease) => lease,
             Err(error) => return self.failure(&mut client, error),
         };
+        // Finish draining before a discarded lease waits for its worker to exit.
+        let _working = working;
         let api = chat::api(lease.worker(), None, profile(model), false)?;
-        if !api.idle(stop, Instant::now() + CONFIRMING).unwrap_or(false) {
+        if !api
+            .idle(&self.desk.closing, Instant::now() + CONFIRMING)
+            .unwrap_or(false)
+        {
+            if self.desk.closing() {
+                return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+            }
             return Refusal::RunnerUnavailable.send(&mut client, self.cors, false);
         }
         let Ok(runner) = api.connect() else {

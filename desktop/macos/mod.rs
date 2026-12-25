@@ -1,9 +1,4 @@
 //! AppKit owns the main thread. No UI callback waits for a download or a model.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-pub(crate) mod host;
 
 use std::{
     sync::{
@@ -46,16 +41,13 @@ impl Background {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
-    use super::{
-        Background,
-        host::{self, Action, Status},
-    };
+    use super::Background;
+    use boubou_game_link::macos::{self as host, Action, Status};
     use boubou_runtime::trace::trace;
     use std::{
         ffi::{CString, c_char},
         process::ExitCode,
         sync::{OnceLock, mpsc},
-        time::Duration,
     };
 
     unsafe extern "C" {
@@ -64,8 +56,8 @@ mod menu {
     }
 
     static EVENTS: OnceLock<mpsc::Sender<Action>> = OnceLock::new();
-    /// The local server that apps call by request, as `boubou serve` would.
-    static LOCAL: OnceLock<Background> = OnceLock::new();
+    /// One shutdown deadline for the local API and game sessions.
+    static BACKGROUND: OnceLock<Background> = OnceLock::new();
 
     #[unsafe(no_mangle)]
     extern "C" fn bou_action(action: u8) {
@@ -82,9 +74,9 @@ mod menu {
         if let Some(sender) = EVENTS.get() {
             let _ = sender.send(action);
         }
-        if quit && let Some(local) = LOCAL.get() {
+        if quit && let Some(background) = BACKGROUND.get() {
             // AppKit exits once this returns.
-            local.stop(Duration::from_secs(5));
+            background.stop(boubou_server::http::SHUTDOWN_WAIT);
         }
     }
 
@@ -99,6 +91,12 @@ mod menu {
             ),
             Status::Download(done, total) => (c"Preparing", "", done, total),
             Status::Waiting => (c"Waiting", "BouBou continues by itself.", 0, 0),
+            Status::WaitingForMemory => (
+                c"Waiting for memory",
+                "BouBou will continue when another session finishes.",
+                0,
+                0,
+            ),
             Status::Testing => (c"Testing", "", 0, 0),
             Status::Paused => (c"Paused", "", 0, 0),
             Status::Ready => (c"Ready", "", 0, 0),
@@ -123,30 +121,35 @@ mod menu {
         if EVENTS.set(send).is_err() {
             return;
         }
-        // The CLI's cache, so the CLI and this app serve the same models and share one server.
-        if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) {
-            let local = Background::start(move |stopped| {
-                if let Err(error) = boubou_server::local::desktop(&cache, stopped) {
-                    trace("local_server_failed", format_args!("{error:#}"));
+        let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) else {
+            show(Status::Attention("Cannot locate the model cache.".into()));
+            return;
+        };
+        let runtime = std::sync::Arc::new(boubou_runtime::Runtime::new(&cache, false));
+        let background = Background::start(move |stopped| {
+            std::thread::scope(|scope| {
+                let api = runtime.clone();
+                scope.spawn(move || {
+                    if let Err(error) = boubou_server::local::desktop(&cache, api, stopped) {
+                        trace("local_server_failed", format_args!("{error:#}"));
+                    }
+                });
+                let mut retry = false;
+                let mut automatic = automatic;
+                while let Err(error) = host::run(&runtime, &receive, retry, &mut automatic, show) {
+                    show(Status::Attention(error.to_string()));
+                    loop {
+                        match receive.recv() {
+                            Ok(Action::Start) => break,
+                            Ok(Action::Assistance(enabled)) => automatic = enabled,
+                            _ => return,
+                        }
+                    }
+                    retry = true;
                 }
             });
-            let _ = LOCAL.set(local);
-        }
-        std::thread::spawn(move || {
-            let mut retry = false;
-            let mut automatic = automatic;
-            while let Err(error) = host::run(&receive, retry, &mut automatic, show) {
-                show(Status::Attention(error.to_string()));
-                loop {
-                    match receive.recv() {
-                        Ok(Action::Start) => break,
-                        Ok(Action::Assistance(enabled)) => automatic = enabled,
-                        _ => return,
-                    }
-                }
-                retry = true;
-            }
         });
+        let _ = BACKGROUND.set(background);
     }
 
     pub fn main() -> ExitCode {
