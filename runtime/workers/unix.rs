@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -41,34 +41,40 @@ impl Channel {
         let (reader, mut writer) = io::pipe()?;
         writer.write_all(key.as_bytes())?;
         drop(writer);
-        // The lifetime watcher uses fd 3. Stage both handles above their destinations so
-        // mapping the first cannot overwrite the second, even with other threads opening files.
         for (name, source, target) in [
             ("BOUBOU_RUNNER_FD", reader.as_raw_fd(), 4),
             ("BOUBOU_RUNNER_SOCKET", socket.as_raw_fd(), 5),
         ] {
-            let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 6) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            // SAFETY: fcntl returned a new descriptor owned by the command. Only dup2
-            // runs after fork, so no unrelated process inherits either handle.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            inherit(command, source, target)?;
             command.env(name, target.to_string());
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::dup2(fd.as_raw_fd(), target) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
         }
         Ok(Self {
             socket: Arc::new(socket),
             key,
         })
     }
+}
+
+/// Gives the process that `command` starts a copy of `source` as `target`. The lifetime watcher
+/// uses fd 3, a [`Channel`] 4 and 5, and the memory record 6. Staging every handle above them
+/// keeps one mapping from overwriting another, even with other threads opening files.
+pub(super) fn inherit(command: &mut Command, source: RawFd, target: RawFd) -> io::Result<()> {
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 7) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor owned by the command. Only dup2
+    // runs after fork, so no unrelated process inherits the handle.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(fd.as_raw_fd(), target) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +163,7 @@ impl Server {
         // The shell execs Python as group leader. Only the watcher reads the lifetime pipe;
         // Python still gets /dev/null, and the watcher cannot hold its log pipes open.
         // The watcher survives SIGTERM in case Rust dies while waiting for graceful shutdown.
+        // It keeps fd 6, so the memory stays reserved until the whole group is killed.
         let mut command = Command::new("/bin/sh");
         command
             .args([

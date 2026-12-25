@@ -43,12 +43,18 @@ impl Inventory {
         }
     }
 
+    /// Whether `model` is installed, and the memory in bytes that its worker is expected to need.
     pub fn state(&self, model: Model) -> (bool, u64) {
         let (id, mode) = selection(model);
-        let Ok(selected) = selected_model_files(&self.files, &[id.to_owned()], mode) else {
-            return (false, 0);
+        let selected =
+            selected_model_files(&self.files, &[id.to_owned()], mode).unwrap_or_default();
+        let files: u64 = selected.iter().map(|f| f.size).sum();
+        let bytes = match model {
+            Model::Realtime(id) => {
+                files.max(profiles::Model(id).memory_gib().unwrap_or_default() << 30)
+            }
+            _ => files,
         };
-        let bytes = selected.iter().map(|f| f.size).sum();
         let installed = !selected.is_empty()
             && require_model_profile(id, &self.files).is_ok()
             && selected.iter().all(|f| {
@@ -59,6 +65,13 @@ impl Inventory {
             });
         (installed, bytes)
     }
+}
+
+/// Holds the memory of `model` for the worker that `command` starts, until that worker is gone.
+/// Fails with `Unavailable::Capacity` if it does not fit beside this user's other workers.
+pub fn reserve(command: &mut Command, model: Model, cache: &Path) -> Result<()> {
+    let (_, bytes) = Inventory::new(cache).state(model);
+    crate::workers::budget::reserve(command, bytes)
 }
 
 pub(crate) fn bundled(dir: &Path) -> Option<PathBuf> {

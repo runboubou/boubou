@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 pub(crate) use local::Inventory;
+pub use local::reserve;
 pub(crate) use local::{bundled, interpreter, prepare_model};
 use local::{host, prepare_bundled};
 use serde::Deserialize;
@@ -616,7 +617,7 @@ pub fn start_speech_transcription(
         preparation,
     )?;
     crate::check_cancel(stopped)?;
-    let (speech, transcription) = combined_commands(
+    let (mut speech, mut transcription) = combined_commands(
         &installed,
         &dir.join(host.speech_entry()),
         &dir.join(host.entry()),
@@ -624,6 +625,8 @@ pub fn start_speech_transcription(
         &paths,
         backend,
     )?;
+    reserve(&mut speech, Model::Speech, cache)?;
+    reserve(&mut transcription, Model::Transcription, cache)?;
     let patience = std::time::Duration::from_secs(300);
     let pair = start_private_pair(speech, transcription, patience, stopped)?;
     Ok((pair, backend))
@@ -1118,6 +1121,7 @@ pub fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
     Ok(root.join(snapshot))
 }
 
+/// The command that serves `id`. It holds the model's memory from here on.
 pub fn conversation(
     installed: &Path,
     dir: &Path,
@@ -1137,6 +1141,7 @@ pub fn conversation(
     command
         .env("HF_HUB_OFFLINE", "1")
         .env_remove("BOUBOU_DECISION_MODEL");
+    reserve(&mut command, Model::Realtime(id), cache)?;
     Ok(command)
 }
 

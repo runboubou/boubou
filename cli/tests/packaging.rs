@@ -40,6 +40,7 @@ impl Package {
     fn command(&self) -> Command {
         let mut command = Command::new(self.0.join("boubou"));
         command
+            .env("HOME", &self.0)
             .env("BOUBOU_HOME", self.0.join("cache"))
             .env("BOUBOU_VOICES_DIR", self.0.join("voices"));
         command

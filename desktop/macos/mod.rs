@@ -116,19 +116,22 @@ mod menu {
         if EVENTS.set(send).is_err() {
             return;
         }
-        // The CLI's cache, so the CLI and this app serve the same models and share one server.
-        if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) {
-            let local = Background::start(move |stopped| {
-                if let Err(error) = boubou_server::local::desktop(&cache, stopped) {
-                    trace("local_server_failed", format_args!("{error:#}"));
-                }
-            });
-            let _ = LOCAL.set(local);
-        }
+        let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) else {
+            show(Status::Attention("Cannot locate the model cache.".into()));
+            return;
+        };
+        let runtime = std::sync::Arc::new(boubou_runtime::Runtime::new(&cache, false));
+        let api = runtime.clone();
+        let local = Background::start(move |stopped| {
+            if let Err(error) = boubou_server::local::desktop(&cache, api, stopped) {
+                trace("local_server_failed", format_args!("{error:#}"));
+            }
+        });
+        let _ = LOCAL.set(local);
         std::thread::spawn(move || {
             let mut retry = false;
             let mut automatic = automatic;
-            while let Err(error) = host::run(&receive, retry, &mut automatic, show) {
+            while let Err(error) = host::run(&runtime, &receive, retry, &mut automatic, show) {
                 show(Status::Attention(error.to_string()));
                 loop {
                     match receive.recv() {

@@ -19,8 +19,7 @@ const RETRY: Duration = Duration::from_millis(500);
 
 /// Serves the default port until `stopped` is set. While another process has the port, such as
 /// `boubou serve`, apps keep using that one and the desktop takes over once it closes.
-pub fn desktop(cache: &Path, stopped: &AtomicBool) -> Result<()> {
-    let runtime = Arc::new(Runtime::new(cache, false));
+pub fn desktop(cache: &Path, runtime: Arc<Runtime>, stopped: &AtomicBool) -> Result<()> {
     let pause = || thread::sleep(RETRY);
     match claim(cache, &runtime, DEFAULT_PORT, stopped, pause)? {
         Some(door) => attend(&door, &runtime, stopped),

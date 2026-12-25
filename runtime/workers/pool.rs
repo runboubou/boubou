@@ -135,6 +135,15 @@ impl Pool {
 
     pub fn expire(&self, now: Instant) {
         self.reap();
+        self.retire_idle(|at| now.saturating_duration_since(at) >= KEEP_ALIVE);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn evict_idle(&self) -> bool {
+        self.retire_idle(|_| true)
+    }
+
+    fn retire_idle(&self, eligible: impl Fn(Instant) -> bool) -> bool {
         let retired: Vec<_> = self
             .entries
             .lock()
@@ -142,13 +151,14 @@ impl Pool {
             .iter_mut()
             .filter_map(|(&id, entry)| {
                 let (_, at) = entry.idle.as_ref()?;
-                (now.saturating_duration_since(*at) >= KEEP_ALIVE)
-                    .then(|| (id, entry.idle.take().unwrap().0))
+                eligible(*at).then(|| (id, entry.idle.take().unwrap().0))
             })
             .collect();
+        let any = !retired.is_empty();
         for (id, worker) in retired {
             self.retire(id, worker);
         }
+        any
     }
 
     pub fn acquire(

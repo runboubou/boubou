@@ -15,7 +15,9 @@ pub fn start_speech(cache: &Path, offline: bool, stopped: &AtomicBool) -> Result
     let (installed, paths) = install::prepare_model(Model::Speech, cache, offline)?;
     crate::check_cancel(stopped)?;
     let entry = install::speech_entry(&install::release_dir()?)?;
-    let command = install::private_command(&installed, &entry, cache, &paths, PrivateApi::Speech);
+    let mut command =
+        install::private_command(&installed, &entry, cache, &paths, PrivateApi::Speech);
+    install::reserve(&mut command, Model::Speech, cache)?;
     Server::start_speech(command, Duration::from_secs(300), stopped)
 }
 
@@ -46,5 +48,6 @@ pub fn start_clone(
         .env("HF_HUB_OFFLINE", "1")
         .env_remove("BOUBOU_LINK_KEY")
         .env_remove("BOUBOU_DECISION_MODEL");
+    install::reserve(&mut command, Model::PrivateVoice, cache)?;
     Server::start_speech(command, Duration::from_secs(300), stopped)
 }

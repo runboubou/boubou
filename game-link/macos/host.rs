@@ -5,14 +5,14 @@ use crate::{
     check_cancel,
     link::{self, Game, desktop::PROFILE, desktop::Waiting},
     live::Speaker,
-    modular::{ModelFile, Voices, decision_files, needed},
+    modular::{self, ModelFile, Voices, decision_files, needed},
     owner::MailboxWriter,
     profiles::{self, Download},
     talk::Panel,
 };
 use anyhow::{Context, Result, bail, ensure};
-use boubou_runtime::models::integrity;
 use boubou_runtime::workers::unix::{Server, Session};
+use boubou_runtime::{Runtime, models::integrity};
 use serde_json::json;
 use std::{
     env, fs,
@@ -79,7 +79,8 @@ pub(crate) trait Setup: Sync {
 /// Holds the ID of the model set that `prepare` last began to download.
 const CHOSEN: &str = "profile";
 
-struct Installation {
+struct Installation<'a> {
+    runtime: &'a Runtime,
     contents: PathBuf,
     root: PathBuf,
 }
@@ -103,7 +104,7 @@ fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
     Ok(total)
 }
 
-impl Setup for Installation {
+impl Setup for Installation<'_> {
     fn begun(&self) -> Option<&'static str> {
         match fs::read_to_string(self.root.join(CHOSEN)) {
             Ok(id) => profiles::for_app(&[id], None).ok(),
@@ -156,26 +157,30 @@ impl Setup for Installation {
     ) -> Result<(Server, Session)> {
         let runtime = self.contents.join("Helpers/BouBou Runtime.app/Contents");
         let dir = self.contents.join("Resources/qwen");
-        let mut command = Server::command(runtime.join("MacOS/python3.11"));
-        // Only the sealed Python home and package scripts participate in imports.
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", dirs::home_dir().context("No home directory.")?)
-            .env("TMPDIR", env::temp_dir())
-            .env("PYTHONHOME", runtime.join("Resources"))
-            .env("HF_HUB_OFFLINE", "1")
-            .env("BOUBOU_LINK_KEY", key)
-            .env("BOUBOU_TYPED_ONLY", "1")
-            // Only an acknowledged, locally verified session can ask the private
-            // runner to open this path. It may not exist when chat starts.
-            .env("BOUBOU_DECISION_MODEL", self.root.join(decision_files().0))
-            .args(["-s", "-P", "-B"])
-            .arg(dir.join("mac.py"))
-            .arg(profile)
-            .arg(&self.root)
-            .arg(dir.join("models.json"));
-        Server::start(command, Duration::from_secs(300), true, stop)
+        let cache = self.root.parent().context("Missing model directory.")?;
+        let home = dirs::home_dir().context("No home directory.")?;
+        self.runtime.open_session(
+            || {
+                let mut command = modular::conversation(
+                    &runtime,
+                    &dir,
+                    profile,
+                    cache,
+                    &Voices::default(),
+                    false,
+                    &[],
+                )?;
+                // Only a verified game session can use the private connection or the
+                // optional action model. Mac games currently accept typed turns.
+                command
+                    .env("HOME", &home)
+                    .env("BOUBOU_LINK_KEY", key)
+                    .env("BOUBOU_TYPED_ONLY", "1")
+                    .env("BOUBOU_DECISION_MODEL", self.root.join(decision_files().0));
+                Ok(command)
+            },
+            stop,
+        )
     }
 
     fn remove(&self) -> Result<()> {
@@ -189,7 +194,7 @@ impl Setup for Installation {
 // Tests wait a tenth of the time.
 const STEP: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 100 });
 
-impl Installation {
+impl Installation<'_> {
     /// After a lost connection, tries again up to `retries` times without a new byte. A bad
     /// digest, a full drive or a refusal needs the person, not another automatic download.
     fn install(
@@ -282,7 +287,12 @@ pub(crate) fn fetch_files(
 ) -> Result<()> {
     let files: Vec<ModelFile> = serde_json::from_value(files)?;
     let (contents, root) = (PathBuf::new(), root.to_owned());
-    Installation { contents, root }.install(&files, stop, retries, show)
+    Installation {
+        runtime: &Runtime::new(&root, true),
+        contents,
+        root,
+    }
+    .install(&files, stop, retries, show)
 }
 
 /// Starts a test's runner script the way `launch` starts the packaged one.
@@ -349,6 +359,7 @@ enum Assistance {
 }
 
 pub fn run(
+    runtime: &Runtime,
     actions: &Receiver<Action>,
     retry: bool,
     automatic: &mut bool,
@@ -360,6 +371,7 @@ pub fn run(
         .join("boubou");
     integrity::safe_destination(&data, Path::new("desktop/qwen/install.lock"))?;
     let install = Installation {
+        runtime,
         contents: env::current_exe()?
             .parent()
             .and_then(Path::parent)
