@@ -128,7 +128,8 @@ const OTHERS_ELSEWHERE: [&str; 23] = [
     "decision/0123456789abcdef0123456789abcdef0123456/NOTICE",
     "decision/abcdef0123456789abcdef0123456789abcdef01/NOTICE/mine.txt",
     "decision/abcdef0123456789abcdef0123456789abcdef01.download/lock/mine.txt",
-    "decision/0123456789ABCDEF0123456789ABCDEF01234567/NOTICE",
+    // Not the same digits as a revision above, because Windows ignores the case of a name.
+    "decision/0123456789ABCDEF0123456789ABCDEF01234568/NOTICE",
     "decision/0123456789abcdef0123456789abcdef01234567.old/NOTICE",
     "decision/0123456789abcdef0123456789abcdef01234567.old.download/NOTICE",
     "decision.download/model.safetensors",
