@@ -195,6 +195,8 @@ struct Out {
     report: Option<Report>,
 }
 
+// Only the Mac app shows them.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Shown {
     Note(String),
     Input(String),
@@ -3433,12 +3435,12 @@ pub(crate) trait Host {
     fn silence(&mut self) -> Result<Vec<Value>>;
     /// The next reply answers a turn or an event of the app, not held speech.
     fn asked(&mut self) {}
-    fn show(&mut self, shown: Shown);
+    /// Only the Mac app shows anything.
+    fn show(&mut self, _shown: Shown) {}
 }
 
-/// There is no conversation to hand over yet. Keeps the notes to print.
-#[derive(Default)]
-struct Loading(Vec<String>);
+/// There is no conversation to hand over yet.
+struct Loading;
 
 impl Host for Loading {
     fn talking(&self) -> bool {
@@ -3471,13 +3473,6 @@ impl Host for Loading {
 
     fn silence(&mut self) -> Result<Vec<Value>> {
         Ok(Vec::new())
-    }
-
-    fn show(&mut self, shown: Shown) {
-        // A game that waits has no turns.
-        if let Shown::Note(text) = shown {
-            self.0.push(text);
-        }
     }
 }
 
@@ -3525,13 +3520,10 @@ impl Game {
         })
     }
 
-    /// One pass while the runner loads. A game that says hello is told to wait. Returns the notes
-    /// for the player.
+    /// One pass while the runner loads. A game that says hello is told to wait.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    pub(crate) fn wait(&mut self) -> Result<Vec<String>> {
-        let mut loading = Loading::default();
-        self.tick_with(&mut loading, false)?;
-        Ok(loading.0)
+    pub(crate) fn wait(&mut self) -> Result<()> {
+        self.tick_with(&mut Loading, false).map(drop)
     }
 
     /// The runner has loaded. Later apps link at once, and the one that was told to wait is

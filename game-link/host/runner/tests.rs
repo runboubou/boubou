@@ -1,10 +1,10 @@
 use super::*;
 use crate::host::capture::hold::{Outcome, next_identity};
 use crate::host::console::{
-    self,
-    held::{Edge, Hands, Held, Scripted},
+    self, Floor, Guest,
+    held::{Edge, Hands, Held, Scripted, Voice},
 };
-use crate::host::turn::{Conversation, FakeSink, Output, Spoken};
+use crate::host::turn::{Conversation, FakeSink, Output, Sink, Spoken, queue::Queue};
 use crate::link::{Game, Ready};
 use anyhow::{bail, ensure};
 use boubou_runtime::models::windows as verify;
@@ -464,24 +464,21 @@ fn discarded_fixture_holds(owner: &mut Owner) -> Result<()> {
     Ok(())
 }
 
-/// Console output shared with a watcher thread.
-#[derive(Clone, Default)]
-struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+/// Releases the runner once the game is no longer linked.
+struct UntilUnlinked<'a>(&'a mut Game);
 
-impl Shared {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+impl<S: Sink> Guest<Owner, S> for UntilUnlinked<'_> {
+    fn tick(
+        &mut self,
+        runner: &mut Owner,
+        sink: &mut S,
+        queue: &mut Queue,
+        voice: &mut impl Voice,
+    ) -> Result<Floor> {
+        Ok(match self.0.tick(runner, sink, queue, voice)? {
+            Floor::Waiting => Floor::Release,
+            floor => floor,
+        })
     }
 }
 
@@ -531,16 +528,14 @@ impl Hands for Gated {
     fn previous(&self) -> Option<Instant> {
         self.hands.as_ref()?.previous()
     }
-
-    fn notice(&mut self) -> Option<&'static str> {
-        None
-    }
 }
 
 fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
     use serde_json::Value;
     use std::{
+        cell::Cell,
         fs,
+        rc::Rc,
         time::{Duration, Instant},
     };
 
@@ -622,16 +617,15 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         };
         player.hello(1, "k3h9x0qa")?;
         let player = thread::spawn(move || player.play());
-        let mut out = Vec::new();
         let loaded = console::beside(
             &cancelled,
-            || console::game::wait(&mut game, &mut out),
+            || game.wait(),
             || {
                 wait(&folder.join("told"))?;
                 owner.connect(budget)
             },
         );
-        waited = Some((game, player, out));
+        waited = Some((game, player));
         loaded
     } else {
         owner.connect(budget)
@@ -751,88 +745,68 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         pcm.extend([7; 4_800]);
         pcm.extend([-7; 2_401]);
     };
+    let counted = || Spoken {
+        text: "One, two.".into(),
+        interrupted: false,
+    };
     if name == "session-recording" {
         // The runner answers the recordings without a request. The next request
         // the fixture receives must be the typed turn below.
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut outputs = Vec::new();
-        while outputs.len() < 3 || !talk.idle(&speaker)? {
+        while outputs.len() < 2 || !talk.idle(&speaker)? {
             ensure!(Instant::now() < deadline, "Missing fixture reply.");
             let event = owner.read()?;
             outputs.extend(talk.step(event.as_ref(), &mut speaker, Instant::now())?);
         }
         assert_eq!(
             outputs,
-            [
-                Output::Heard("Count to two.".into()),
-                Output::Text("One".into()),
-                Output::Text(", two.".into()),
-            ]
+            [Output::Text("One".into()), Output::Text(", two.".into())]
         );
         turn();
     }
     if name == "session-typed" {
-        // Two lines typed at once, then the end of input, in one read.
-        let (lines, input) = std::sync::mpsc::channel();
-        lines.send(Ok("Count to two.".to_owned()))?;
-        lines.send(Ok("Count to two.".to_owned()))?;
-        drop(lines);
-        let mut out = Vec::new();
-        console::converse(
-            &mut None::<Game>,
-            owner,
-            &mut speaker,
-            &mut None::<Held<Gated>>,
-            &input,
-            &mut out,
-            Instant::now,
-        )?;
-        assert_eq!(out, b"One, two.\nOne, two.\n");
-        turn();
-        turn();
+        // Two turns on one session.
+        for _ in 0..2 {
+            let spoken = talk.speak(owner, &mut speaker, "Count to two.")?;
+            assert_eq!(spoken, counted());
+            turn();
+        }
     } else if name == "session-held" {
-        // A tap interrupts the typed reply and sends nothing. A held take is
-        // heard and answered. Typed input closes once the answer has printed.
-        let out = Shared::default();
-        // The key goes down once the console shows the first reply text.
-        let shown = out.clone();
+        // A tap interrupts the typed reply and sends nothing. A held take is answered.
+        // The key goes down once the first reply text has come.
+        let began = Rc::new(Cell::new(false));
+        let start = began.clone();
         let mut voice = Held::new(
             Gated {
-                start: Box::new(move || shown.text().contains("One")),
+                start: Box::new(move || start.get()),
                 hands: None,
             },
             capture(),
             SOURCE,
         );
-        let expected = "One [interrupted]\nYou: Count to two.\nOne, two.\n";
-        let (lines, input) = std::sync::mpsc::channel();
-        lines.send(Ok("Count to two.".to_owned()))?;
-        let result = thread::scope(|scope| {
-            let watched = out.clone();
-            scope.spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !watched.text().contains(expected) && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                drop(lines);
-            });
-            console::converse(
-                &mut None::<Game>,
-                owner,
-                &mut speaker,
-                &mut voice,
-                &input,
-                &mut out.clone(),
-                Instant::now,
-            )
-        });
-        result?;
-        assert_eq!(out.text(), expected);
+        talk.say(owner, &speaker, "Count to two.", Instant::now())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut outputs = Vec::new();
+        while outputs.len() < 4 || voice.busy() || !talk.idle(&speaker)? {
+            ensure!(Instant::now() < deadline, "Missing fixture reply.");
+            outputs.extend(voice.tick(&mut talk, owner, &mut speaker, Instant::now())?);
+            outputs.extend(talk.poll(owner, &mut speaker, Instant::now())?);
+            began.set(!outputs.is_empty());
+        }
+        assert_eq!(
+            outputs,
+            [
+                Output::Text("One".into()),
+                Output::Interrupted,
+                Output::Text("One".into()),
+                Output::Text(", two.".into()),
+            ]
+        );
         turn();
         pcm.splice(0..0, [5; 2_880]);
     } else if name == "session-link" {
-        // The typed line and the end of input wait until the game has gone.
-        let (mut game, player, mut out) = waited.take().unwrap();
+        let (mut game, player) = waited.take().unwrap();
         hand_over(&mut game, owner)?;
         let speak = case.join("mailbox/speak");
         let mut voice = Held::new(
@@ -843,31 +817,18 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             capture(),
             SOURCE,
         );
-        let (lines, input) = std::sync::mpsc::channel();
-        lines.send(Ok("Count to two.".to_owned()))?;
-        drop(lines);
         let talked = console::converse(
-            &mut game,
+            &mut UntilUnlinked(&mut game),
             owner,
             &mut speaker,
             &mut voice,
-            &input,
-            &mut out,
             Instant::now,
         );
         player.join().unwrap()?;
         talked?;
-        let out = String::from_utf8(out)?;
-        assert!(out.contains("Game link: example 1 is waiting."), "{out}");
-        assert!(out.contains("Game link: Linked with example 1"), "{out}");
-        assert!(out.contains("\nMara: One, two.\n"), "{out}");
-        assert!(out.contains("Game link: Hold Right Ctrl"), "{out}");
-        assert!(
-            out.contains("\nYou: Come with me.\nMara: One, two.\n"),
-            "{out}"
-        );
-        assert!(!out.contains("Press Enter"), "{out}");
-        assert!(out.ends_with("\nOne, two.\n"), "{out}");
+        // The session that replaced the game's works.
+        let spoken = talk.speak(owner, &mut speaker, "Count to two.")?;
+        assert_eq!(spoken, counted());
         turn();
         turn();
         turn();
@@ -901,13 +862,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             assert!(owner.stop().unwrap_err().is::<exit::ModelStopped>());
             return Ok(());
         }
-        assert_eq!(
-            spoken?,
-            Spoken {
-                text: "One, two.".into(),
-                interrupted: false,
-            }
-        );
+        assert_eq!(spoken?, counted());
         turn();
     }
     assert_eq!(speaker.played, pcm);

@@ -23,9 +23,9 @@ pub(in crate::host) mod packets;
 
 #[cfg(windows)]
 use super::turn::device::DefaultDevice;
-use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
+use super::turn::{Runner, STALL, Sink, playback, queue::Queue};
 use crate::gaps;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 #[cfg(windows)]
 pub use desktop_assistance::ActionsOff;
 #[cfg(windows)]
@@ -44,23 +44,17 @@ pub use key::front::{
     Approvals, Approved,
     win::{approve, choose, restore},
 };
-use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Who has the runner after a pass of the game link.
 #[derive(Clone, Copy)]
 pub(in crate::host) enum Floor {
-    /// The console. No game is linked.
-    Free,
-    /// A game that cannot take held speech yet. Nothing else may read the runner.
+    /// A game that cannot take held speech yet.
     Game,
-    /// A game that has just run the talk key. Nothing else may read the runner.
+    /// A game that has just run the talk key.
     Speech,
-    /// The console again, on a session that has just replaced the game's.
-    Back,
     /// A desktop lease remains while the game waits for readiness, or while it is quiet but
     /// still runs.
     Waiting,
@@ -68,7 +62,7 @@ pub(in crate::host) enum Floor {
     Release,
 }
 
-/// A game that can take the runner over, as the console loop drives it.
+/// A game that can take the runner over, as `converse` drives it.
 pub(in crate::host) trait Guest<R, S> {
     /// Watches for a game, and talks for the linked one. Its speech goes to `queue`.
     /// Runs `voice` for a game that can take held speech, and returns `Speech`.
@@ -78,77 +72,43 @@ pub(in crate::host) trait Guest<R, S> {
         sink: &mut S,
         queue: &mut Queue,
         voice: &mut impl Voice,
-        console: &mut Console<'_, impl Write>,
     ) -> Result<Floor>;
 }
 
-/// `None` is no game link, as when another BouBou answers games.
-impl<R, S, G: Guest<R, S>> Guest<R, S> for Option<G> {
-    fn tick(
-        &mut self,
-        runner: &mut R,
-        sink: &mut S,
-        queue: &mut Queue,
-        voice: &mut impl Voice,
-        console: &mut Console<'_, impl Write>,
-    ) -> Result<Floor> {
-        match self {
-            Some(guest) => guest.tick(runner, sink, queue, voice, console),
-            None => Ok(Floor::Free),
-        }
-    }
-}
-
-/// Sends each typed line once the conversation is idle and no hold is open,
-/// unsent or unanswered, so lines typed during a reply or a hold wait in order.
-/// Prints reply text as it arrives. What the runner heard from a held recording
-/// prints on its own line, as does a notice from the voice or about a hold that came
-/// to nothing. Ends once the input has closed, no hold is pending and the
-/// conversation is idle. While a game is linked, only the game talks: typed lines and
-/// the end of the input wait, and the talk key goes to the game.
-pub(in crate::host) fn converse<R: Holds, S: Sink>(
+/// Runs the game link until it releases the runner. Plays the game's speech, and drops the talk
+/// key's presses while no game can take them.
+pub(in crate::host) fn converse<R: Runner, S: Sink>(
     guest: &mut impl Guest<R, S>,
     runner: &mut R,
     sink: &mut S,
     voice: &mut impl Voice,
-    input: &Receiver<io::Result<String>>,
-    out: &mut impl Write,
     now: impl FnMut() -> Instant,
 ) -> Result<()> {
-    let result = take_turns(guest, runner, sink, voice, input, out, now);
-    // An error, such as Ctrl+C, also ends the reply that still plays.
+    let result = take_turns(guest, runner, sink, voice, now);
+    // An error, such as Quit, also ends the reply that still plays.
     let cleared = sink.clear().map_err(playback);
     gaps::report(|| sink.take_stats());
     result.and(cleared)
 }
 
-fn take_turns<R: Holds, S: Sink>(
+fn take_turns<R: Runner, S: Sink>(
     guest: &mut impl Guest<R, S>,
     runner: &mut R,
     sink: &mut S,
     voice: &mut impl Voice,
-    input: &Receiver<io::Result<String>>,
-    out: &mut impl Write,
     mut now: impl FnMut() -> Instant,
 ) -> Result<()> {
-    let mut talk = Conversation::new(now());
-    let mut console = Console { out, open: false };
     // The game's speech, and since when none of it has played.
     let mut queue = Queue::default();
     let mut stuck = None;
     let mut closed = false;
-    let mut sound = !sink.silent();
     loop {
-        // First, so nothing below uses a session that has just been replaced.
-        match guest.tick(runner, sink, &mut queue, voice, &mut console)? {
-            Floor::Free => {}
-            floor @ (Floor::Game | Floor::Speech) => {
-                let at = now();
+        let floor = guest.tick(runner, sink, &mut queue, voice)?;
+        let at = now();
+        match floor {
+            Floor::Game | Floor::Speech => {
                 if matches!(floor, Floor::Game) {
                     voice.discard(at);
-                }
-                if let Some(line) = voice.notice() {
-                    console.line(line)?;
                 }
                 if closed {
                     sink.reopen(at).map_err(playback)?;
@@ -161,133 +121,24 @@ fn take_turns<R: Holds, S: Sink>(
                 if played || queue.idle(sink)? {
                     stuck = None;
                 }
-                if let Some(line) = sound_line(&mut sound, sink) {
-                    console.line(line)?;
-                }
                 ensure!(
                     at.saturating_duration_since(*stuck.get_or_insert(at)) < STALL,
                     "Reply playback stopped making progress. Check the output device and restart."
                 );
-                continue;
-            }
-            Floor::Back => {
-                talk = Conversation::new(now());
-                stuck = None;
-                // Presses made while the session was being replaced are dropped too.
-                voice.discard(now());
             }
             Floor::Waiting => {
                 // No game can take a hold now, and the next link needs a fresh press.
-                voice.discard(now());
+                voice.discard(at);
                 // The player may change the sound output before the next link.
                 sink.close();
                 closed = true;
                 thread::sleep(Duration::from_millis(100));
-                continue;
             }
             Floor::Release => {
-                voice.discard(now());
+                voice.discard(at);
                 return Ok(());
             }
         }
-        // Key edges first, so a press cuts the reply before more of it is read.
-        let output = voice.tick(&mut talk, runner, sink, now())?;
-        console.show(output)?;
-        for line in [voice.notice(), talk.notice()].into_iter().flatten() {
-            console.line(line)?;
-        }
-        if !voice.busy() && talk.idle(sink)? {
-            console.close()?;
-            match input.try_recv() {
-                Ok(Ok(line)) => {
-                    let text = line.trim();
-                    if !text.is_empty() {
-                        talk.say(runner, sink, text, now())?;
-                    }
-                    continue;
-                }
-                // The error could repeat what was typed.
-                Ok(Err(_)) => bail!("Cannot read typed input."),
-                Err(TryRecvError::Disconnected) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        // The runner waits briefly for an event, so this loop does not spin.
-        let output = talk.poll(runner, sink, now())?;
-        console.show(output)?;
-        if let Some(line) = sound_line(&mut sound, sink) {
-            console.line(line)?;
-        }
-    }
-}
-
-/// What to tell the person once the sound output has gone or come back. A change from one device
-/// to another needs no words.
-fn sound_line(sound: &mut bool, sink: &impl Sink) -> Option<&'static str> {
-    if sink.silent() != *sound {
-        return None;
-    }
-    *sound = !*sound;
-    Some(if *sound {
-        "There is a sound output now. The next reply plays on it."
-    } else {
-        NO_SOUND
-    })
-}
-
-const NO_SOUND: &str =
-    "Cannot open a Windows sound output. Replies show as text only until there is one.";
-
-/// `text` on one line without control characters. Names and text from a game or the
-/// model could otherwise carry terminal commands, or fake a line of their own.
-fn plain(text: &str) -> String {
-    text.replace(char::is_control, " ")
-}
-
-pub(in crate::host) struct Console<'a, W> {
-    out: &'a mut W,
-    /// Reply text has been printed without its closing newline.
-    open: bool,
-}
-
-impl<W: Write> Console<'_, W> {
-    fn show(&mut self, output: Option<Output>) -> Result<()> {
-        match output {
-            Some(Output::Text(text)) => {
-                // A model may break its reply into lines.
-                let lines: Vec<_> = text.split('\n').map(plain).collect();
-                write!(self.out, "{}", lines.join("\n"))?;
-                self.open = true;
-            }
-            Some(Output::Heard(text)) => {
-                return self.line(&format!("You: {text}"));
-            }
-            Some(Output::Interrupted) => {
-                let space = if self.open { " " } else { "" };
-                writeln!(self.out, "{space}[interrupted]")?;
-                self.open = false;
-            }
-            None => return Ok(()),
-        }
-        self.out.flush()?;
-        Ok(())
-    }
-
-    /// Prints on its own line, even in the middle of reply text.
-    fn line(&mut self, text: &str) -> Result<()> {
-        self.close()?;
-        writeln!(self.out, "{}", plain(text))?;
-        self.out.flush()?;
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<()> {
-        if self.open {
-            writeln!(self.out)?;
-            self.out.flush()?;
-            self.open = false;
-        }
-        Ok(())
     }
 }
 
@@ -374,7 +225,7 @@ impl Source {
             )
         };
         let folder = desktop_setup::run(controls, stop, work, |fix| {
-            group.wait(fix, |game| game::wait(game, &mut io::sink()))?;
+            group.wait(fix, crate::link::Game::wait)?;
             Ok(group.holds())
         })?;
         Ok(folder.map(|folder| {
@@ -388,9 +239,8 @@ impl Source {
 /// live game, and a game that says hello while it loads is told to wait. The player types in the
 /// game or, if it was offered voice, holds Right Ctrl in it. The first press opens the microphone,
 /// which closes with the runner session (#181 §3.6). Replies play on the default output device while
-/// there is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
-/// Otherwise the error says why games get no answer, as when another BouBou already answers them.
-/// `source` is prepared first, and `controls` are for that.
+/// there is one. Ends when `stop` is set. Otherwise the error says why games get no answer, as when
+/// another BouBou already answers them. `source` is prepared first, and `controls` are for that.
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
 /// with the runner has come. `actions` gives a game that asks for it action assistance. Only
 /// `approvals` gives an app in the shared folder voice, and it can change any time.
@@ -402,7 +252,6 @@ pub fn serve(
     game_folders: Vec<std::path::PathBuf>,
     approvals: &std::sync::Arc<Approvals>,
     stop: std::sync::Arc<AtomicBool>,
-    typed: Receiver<io::Result<String>>,
     voice_off: &'static std::sync::Mutex<Option<VoiceOff>>,
     state: &'static std::sync::Mutex<Option<State>>,
     actions: &mut Actions,
@@ -438,12 +287,11 @@ pub fn serve(
         approvals: approvals.clone(),
     };
     let mut lifecycle = Lifecycle::default();
-    let mut out = io::sink();
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        game.wait(&mut out)?;
+        game.wait()?;
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -455,7 +303,6 @@ pub fn serve(
             stop.load(Ordering::Acquire),
         );
         let Some(Action::Start { folder, attempt }) = action else {
-            // The desktop holds an unused sender; Quit sets `stop`.
             thread::sleep(Duration::from_millis(100));
             continue;
         };
@@ -470,7 +317,7 @@ pub fn serve(
         let startup = beside(
             &cancel,
             || {
-                game.wait(&mut out)?;
+                game.wait()?;
                 let lease = game.selected_lease();
                 lifecycle.watch(
                     lease.map(|(folder, _)| folder),
@@ -488,7 +335,7 @@ pub fn serve(
                 owner.connect(Duration::from_secs(300))
             },
         );
-        game.wait(&mut out)?;
+        game.wait()?;
         let lease = game.selected_lease();
         let lost = matches!(
             lifecycle.observe(
@@ -524,8 +371,6 @@ pub fn serve(
             &mut owner,
             &mut speaker,
             &mut speech,
-            &typed,
-            &mut out,
             Instant::now,
         );
         // First, so the microphone does not stay open while the runner stops.

@@ -311,21 +311,16 @@ fn a_failed_microphone_discards_the_hold_and_opens_no_more() {
     let hand = Hand::hold(ms(100), ms(600));
     bench.run(&hand, ms(300));
     assert!(bench.held.busy());
-    assert_eq!(bench.held.notice(), None);
     bench.fail();
     // The hold needs audio past the failure, so it goes at once.
     bench.run(&hand, ms(320));
     assert!(!bench.held.busy());
     bench.run(&hand, ms(700));
     assert!(bench.runner.recordings.is_empty());
-    // The player is told once.
-    assert!(bench.held.notice().is_some());
-    assert_eq!(bench.held.notice(), None);
     // The key still reaches the conversation, but opens no hold.
     let first = bench.runner.expected.as_ref().map(|permit| permit.press());
     let hand = Hand::hold(ms(800), ms(1_200));
     bench.run(&hand, ms(1_000));
-    // Typed input waits, because a reply asked for now would be cut off.
     assert!(bench.held.busy());
     assert_eq!(
         bench.runner.expected.as_ref().map(|permit| permit.press()),
@@ -385,22 +380,6 @@ fn a_key_thread_gone_mid_hold_discards_it() {
     bench.run(&hand, ms(500));
     assert!(bench.runner.recordings.is_empty());
     assert!(!bench.held.busy());
-}
-
-#[test]
-fn a_long_hold_without_a_microphone_says_to_restart() {
-    let mut bench = Bench::new(ms(5));
-    bench.run(&Hand::hold(ms(100), ms(1_000)), ms(700));
-    bench.fail();
-    bench.run(&Hand::hold(ms(100), ms(1_000)), ms(1_100));
-    // This hold has the microphone's own notice.
-    assert_eq!(bench.held.notice(), Some(STOPPED));
-    assert_eq!(bench.talk.notice(), None);
-    bench.run(&Hand::hold(ms(1_200), ms(1_300)), ms(1_400));
-    assert_eq!(bench.talk.notice(), None);
-    bench.run(&Hand::hold(ms(1_500), ms(2_100)), ms(2_200));
-    assert_eq!(bench.talk.notice(), Some(STOPPED));
-    assert_eq!(bench.held.notice(), None);
 }
 
 #[test]

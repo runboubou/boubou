@@ -5,7 +5,7 @@ use super::super::key::front::{Image, approved::tests::Folder};
 use super::super::key::raw::{self, Reader, Report};
 use super::super::key::{Gate, POLL, Sample, watch};
 use super::super::packets::Capture;
-use super::super::{Console, Floor, Guest, converse};
+use super::super::{Floor, Guest, converse};
 use super::*;
 use crate::gaps::Stats;
 use crate::host::log::tests::logged;
@@ -14,7 +14,6 @@ use anyhow::bail;
 use cpal::{InputStreamTimestamp, StreamInstant};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::rc::Rc;
@@ -813,7 +812,6 @@ impl<R: Holds, S: Sink> Guest<R, S> for Steps {
         sink: &mut S,
         _: &mut Queue,
         voice: &mut impl Voice,
-        _: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
         let now = Instant::now();
         self.counted
@@ -848,8 +846,6 @@ fn the_talk_key_counts_only_while_the_game_takes_held_speech() {
         // It is no longer linked.
         (Floor::Waiting, true),
         talks,
-        (Floor::Back, true),
-        talks,
         // Another game is selected, or BouBou quits.
         (Floor::Release, true),
     ];
@@ -858,19 +854,16 @@ fn the_talk_key_counts_only_while_the_game_takes_held_speech() {
         grant: Arc::clone(&grant),
         counted: Vec::new(),
     };
-    let (_lines, typed) = mpsc::channel();
     converse(
         &mut link,
         &mut rig.runner,
         &mut rig.sink,
         &mut rig.speech,
-        &typed,
-        &mut io::sink(),
         Instant::now,
     )
     .unwrap();
     let (t, f) = (true, false);
-    assert_eq!(link.counted, [f, t, f, t, f, t, f, t, f, t]);
+    assert_eq!(link.counted, [f, t, f, t, f, t, f, t]);
     assert!(!grant.allows(Instant::now(), || Some(&*PROGRAM)));
 }
 

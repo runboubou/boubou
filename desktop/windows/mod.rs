@@ -33,7 +33,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -324,15 +323,12 @@ impl GameLink {
                 let approvals =
                     tray::APPROVALS.get_or_init(|| Approvals::new(runner.approved, stored).into());
                 attempts::run(&tray::TROUBLE, &flag, Trouble::Failed, || {
-                    // The desktop types no lines. `flag` alone ends the host.
-                    let (_typing, typed) = mpsc::channel();
                     let served = console::serve(
                         &runner.source,
                         &tray::CONTROLS,
                         runner.game_folders.clone(),
                         approvals,
                         flag.clone(),
-                        typed,
                         &tray::VOICE_OFF,
                         &tray::STATE,
                         &mut actions,

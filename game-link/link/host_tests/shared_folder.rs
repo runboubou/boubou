@@ -1020,7 +1020,7 @@ fn an_app_hears_why_a_desktop_has_no_runner_yet_and_then_links_in_the_same_epoch
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 group.mailboxes.expire();
-                group.wait(fix, |game| game.wait().map(drop)).unwrap();
+                group.wait(fix, Game::wait).unwrap();
                 let welcomes = mailbox.host().into_iter().filter(|m| m["t"] == "welcome");
                 if let Some(newest) = welcomes.max_by_key(|m| m["s"].as_u64())
                     && newest["error"]["fix"] == told

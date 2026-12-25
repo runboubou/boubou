@@ -1,5 +1,5 @@
 //! The game link in the desktop app. A linked game takes the runner for
-//! typed, spoken and tool turns, and its replies play on the console's speaker.
+//! typed, spoken and tool turns, and its replies play on the default output device.
 
 use super::super::log;
 use super::super::runner::{Cancelled, Owner};
@@ -7,13 +7,12 @@ use super::super::turn::{
     Requirement, Runner, Sink, Talk,
     queue::{Outcome, Queue},
 };
-use super::{Actions, Approvals, Console, Floor, Guest, Output, Voice, plain};
+use super::{Actions, Approvals, Floor, Guest, Voice};
 use crate::link::app::{App, Button};
-use crate::link::{DeliveryStatus, Game, Host, Shown, desktop::DesktopGroup};
+use crate::link::{DeliveryStatus, Game, Host, desktop::DesktopGroup};
 use crate::trace::Refusal;
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::io::Write;
 use std::time::{Duration, Instant};
 
 pub(in crate::host) enum Games<'a> {
@@ -27,10 +26,11 @@ pub(in crate::host) enum Games<'a> {
 }
 
 impl Games<'_> {
-    pub(in crate::host) fn wait(&mut self, out: &mut impl Write) -> Result<()> {
+    /// One pass while the runner loads. A game that says hello is told to wait.
+    pub(in crate::host) fn wait(&mut self) -> Result<()> {
         let Self::Desktop { group, .. } = self;
         group.poll(|game, _| {
-            wait(game, out)?;
+            game.wait()?;
             Ok(None::<()>)
         })?;
         Ok(())
@@ -59,7 +59,6 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
         sink: &mut S,
         queue: &mut Queue,
         voice: &mut impl Voice,
-        console: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
         match self {
             Self::Desktop {
@@ -77,12 +76,12 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                 }
                 let result = group.poll(|game, selected| {
                     let Some(epoch) = selected else {
-                        wait(game, &mut *console.out)?;
+                        game.wait()?;
                         return Ok(None);
                     };
                     runner.check()?;
                     if !game.linked() {
-                        wait(game, &mut *console.out)?;
+                        game.wait()?;
                         if !game.eligible() {
                             return Ok(Some(Floor::Waiting));
                         }
@@ -93,7 +92,7 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                             .context("The T1 runner was started without a game link.")?;
                         game.activate_desktop(epoch, key, |app| voice.offers_first(app));
                     }
-                    let floor = tick_game(game, runner, sink, queue, voice, console, true)?;
+                    let floor = tick_game(game, runner, sink, queue, voice, true)?;
                     actions.tick(game, runner);
                     Ok(Some(floor))
                 })?;
@@ -108,25 +107,11 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                         let switch = group.asks_to_talk().and_then(|app| voice.switch(app));
                         showing.tell(group.connected(), switch, sink);
                     }
-                    Ok(match result {
-                        Some(Floor::Game) => Floor::Game,
-                        Some(Floor::Speech) => Floor::Speech,
-                        _ => Floor::Waiting,
-                    })
+                    Ok(result.unwrap_or(Floor::Waiting))
                 }
             }
         }
     }
-}
-
-/// One pass while the runner loads. A game that says hello is told to wait.
-pub(in crate::host) fn wait(game: &mut Game, out: &mut impl Write) -> Result<()> {
-    let notes = game.wait()?;
-    let mut console = Console { out, open: false };
-    for note in notes {
-        console.line(&format!("Game link: {note}"))?;
-    }
-    Ok(())
 }
 
 struct Desk<'a, S> {
@@ -134,8 +119,6 @@ struct Desk<'a, S> {
     sink: &'a mut S,
     queue: &'a mut Queue,
     desktop: bool,
-    /// Printed after the pass, where a closed console can end the run.
-    shown: Vec<Shown>,
 }
 
 impl<S: Sink> Host for Desk<'_, S> {
@@ -160,7 +143,7 @@ impl<S: Sink> Host for Desk<'_, S> {
         self.runner.read()
     }
 
-    // The console loop replaces a lost speaker after every pass, and drops what it had left.
+    // `converse` replaces a lost speaker after every pass, and drops what it had left.
     fn playing(&self) -> bool {
         !self.queue.idle(&*self.sink).unwrap_or(false) || self.sink.check().is_err()
     }
@@ -187,10 +170,6 @@ impl<S: Sink> Host for Desk<'_, S> {
 
     fn asked(&mut self) {
         log::released(None);
-    }
-
-    fn show(&mut self, shown: Shown) {
-        self.shown.push(shown);
     }
 }
 
@@ -278,13 +257,12 @@ impl<S: Sink> Guest<Owner, S> for Game {
         sink: &mut S,
         queue: &mut Queue,
         voice: &mut impl Voice,
-        console: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
-        tick_game(self, runner, sink, queue, voice, console, false)
+        tick_game(self, runner, sink, queue, voice, false)
     }
 }
 
-/// One pass of the talk key. A reply that its press stops is gone before the console refills
+/// One pass of the talk key. A reply that its press stops is gone before `converse` refills
 /// the speaker, which would otherwise play more of it until the next pass.
 fn tick_voice<S: Sink>(
     game: &mut Game,
@@ -315,7 +293,6 @@ fn tick_game<S: Sink>(
     sink: &mut S,
     queue: &mut Queue,
     voice: &mut impl Voice,
-    console: &mut Console<'_, impl Write>,
     desktop: bool,
 ) -> Result<Floor> {
     let mut desk = Desk {
@@ -323,7 +300,6 @@ fn tick_game<S: Sink>(
         sink,
         queue,
         desktop,
-        shown: Vec::new(),
     };
     if desktop {
         game.offer_desktop_voice(|app| voice.offers(app));
@@ -356,10 +332,10 @@ fn tick_game<S: Sink>(
         if desktop {
             game.show_mic(voice.mic(Instant::now()));
         }
-        Ok((changed, speech))
+        Ok(speech)
     });
-    let (changed, speech) = match pass {
-        Ok(pass) => pass,
+    let speech = match pass {
+        Ok(speech) => speech,
         Err(error) => {
             // The runner has stopped by now, which can take ten seconds. Judge the
             // game's last status by when the pass began, or its messages are held back.
@@ -369,39 +345,17 @@ fn tick_game<S: Sink>(
             return Err(error);
         }
     };
-    for shown in desk.shown {
-        match shown {
-            Shown::Note(text) => console.line(&format!("Game link: {text}"))?,
-            Shown::Input(text) => console.line(&format!("You: {text}"))?,
-            Shown::Reply(who, text) => {
-                let name = if console.open {
-                    String::new()
-                } else {
-                    format!("{}: ", plain(&who))
-                };
-                console.show(Some(Output::Text(name + &text)))?;
-            }
-            Shown::ReplyDone => console.close()?,
-        }
-    }
-    Ok(match (game.linked(), changed) {
-        (true, true) => {
-            console.line(
-                "Type in the game. Lines typed here wait until it unlinks. Press Ctrl+C to quit.",
-            )?;
-            Floor::Game
-        }
-        (true, false) if speech => Floor::Speech,
+    Ok(match (game.linked(), speech) {
+        (true, true) => Floor::Speech,
         (true, false) => Floor::Game,
-        (false, true) => Floor::Back,
-        (false, false) => Floor::Free,
+        (false, _) => Floor::Waiting,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::turn::{FakeSink, Holds, Script, device::only};
+    use crate::host::turn::{FakeSink, Holds, Output, Script, device::only};
     use crate::link::DesktopKeyFixture;
 
     /// Presses once. Like `Lazy`, it clears the speaker but cannot reach the queue, and then opens
@@ -445,7 +399,6 @@ mod tests {
                 sink: &mut sink,
                 queue: &mut queue,
                 desktop,
-                shown: Vec::new(),
             };
             let mut voice = Pressed(Duration::ZERO);
             tick_voice(&mut fixture.game, &mut desk, &mut voice, desktop).unwrap();
@@ -494,7 +447,6 @@ mod tests {
                 sink: &mut sink,
                 queue: &mut queue,
                 desktop,
-                shown: Vec::new(),
             };
             let stop = recorder.now();
             let mut voice = Pressed(Duration::from_millis(60));
@@ -535,7 +487,6 @@ mod tests {
                 sink: &mut sink,
                 queue: &mut queue,
                 desktop: true,
-                shown: Vec::new(),
             };
             assert!(!desk.playing());
             assert_eq!(desk.playback_outcome(), status);
@@ -554,7 +505,6 @@ mod tests {
             sink: &mut sink,
             queue: &mut queue,
             desktop: false,
-            shown: Vec::new(),
         };
         for _ in 0..2 {
             desk.play(vec![1; 480], None);

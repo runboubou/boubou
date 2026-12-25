@@ -10,8 +10,6 @@ use serde_json::Value;
 
 #[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(in crate::host) enum ReplyEvent {
-    /// What the runner recognized from a held recording.
-    Heard(String),
     Text(String),
     /// 24 kHz mono PCM16 for the speaker.
     Audio(Vec<i16>),
@@ -70,11 +68,6 @@ impl Reply {
                 }
                 Some(ReplyEvent::SpeechStarted)
             }
-            "conversation.item.input_audio_transcription.completed" => event["transcript"]
-                .as_str()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| ReplyEvent::Heard(text.to_owned())),
             "response.created" => {
                 self.response = id.map(str::to_owned);
                 (self.held && self.interrupt()).then_some(ReplyEvent::Cancel)
@@ -275,17 +268,6 @@ mod tests {
         reply.set_held(false);
         assert_eq!(reply.process(&created("r2")).unwrap(), None);
         assert!(reply.busy());
-    }
-
-    #[test]
-    fn heard_text_is_trimmed_and_blank_transcripts_are_dropped() {
-        let mut reply = Reply::default();
-        let heard = |text: &str| json!({"type":"conversation.item.input_audio_transcription.completed","transcript":text});
-        assert_eq!(
-            reply.process(&heard("  Stop. ")).unwrap(),
-            Some(Heard("Stop.".into()))
-        );
-        assert_eq!(reply.process(&heard(" \n")).unwrap(), None);
     }
 
     #[test]

@@ -6,7 +6,6 @@
 use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Holds, Output, Requirement, Sink, Talk};
 use super::desktop_state::Switch;
-use super::live::STOPPED;
 use super::packets::Losses;
 use crate::host::log;
 use crate::link::app::App;
@@ -69,8 +68,6 @@ pub(in crate::host) trait Hands {
     fn bound(&self, at: Instant) -> Option<StreamInstant>;
     /// Pushes the captured packets that are ready into the hold. Never blocks.
     fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant);
-    /// A line for the player, reported once.
-    fn notice(&mut self) -> Option<&'static str>;
     /// The microphone has stopped for good. Only a new session opens one again.
     fn stopped(&self) -> bool {
         false
@@ -88,17 +85,6 @@ pub(in crate::host) trait Hands {
 /// A shorter recording, 150 ms at 16 kHz, is a tap. The runner hears no speech in it and
 /// would say nothing about it.
 const TAP: usize = 2_400;
-/// The person is told when a hold of this length comes to nothing. A shorter one may be a tap
-/// that stops a reply.
-const LONG: Duration = Duration::from_millis(500);
-const UNSENT: &str = "Nothing was sent. Hold the key and say that again.";
-
-/// Tells `talk` that the press at `start` ended at `end`, if it was long.
-fn end_hold(talk: &mut impl Talk, start: Instant, end: Instant, unsent: Option<&'static str>) {
-    if end.saturating_duration_since(start) >= LONG {
-        talk.long_hold(unsent);
-    }
-}
 
 /// Why a finished hold sends nothing, for the trace. It tells nothing of the audio
 /// but that it was short or silent.
@@ -212,7 +198,7 @@ impl Waiting {
 
 /// The talk key as the console loop drives it.
 pub(in crate::host) trait Voice {
-    /// A hold is open or its recording is unsent. Typed input waits meanwhile.
+    /// A hold is open or its recording is unsent.
     fn busy(&self) -> bool;
     /// Applies key edges and captured audio. Reports `Interrupted` when a press
     /// cut a reply off.
@@ -223,10 +209,6 @@ pub(in crate::host) trait Voice {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>>;
-    /// A line for the console, reported once. The desktop app has none.
-    fn notice(&mut self) -> Option<&'static str> {
-        None
-    }
     /// A game took the runner, or the session was replaced. Drops every edge so far
     /// and the open hold with its audio. A key still down needs a fresh press.
     fn discard(&mut self, now: Instant);
@@ -258,7 +240,7 @@ pub(in crate::host) trait Voice {
     }
 }
 
-/// `None` is no talk key: typed input only.
+/// `None` is no talk key.
 impl<V: Voice> Voice for Option<V> {
     fn busy(&self) -> bool {
         self.as_ref().is_some_and(V::busy)
@@ -275,10 +257,6 @@ impl<V: Voice> Voice for Option<V> {
             Some(voice) => voice.tick(talk, runner, sink, now),
             None => Ok(None),
         }
-    }
-
-    fn notice(&mut self) -> Option<&'static str> {
-        self.as_mut().and_then(V::notice)
     }
 
     fn stopped(&self) -> bool {
@@ -324,10 +302,6 @@ impl<H: Hands> Voice for Held<H> {
         Self::tick(self, talk, runner, sink, now)
     }
 
-    fn notice(&mut self) -> Option<&'static str> {
-        self.hands.notice()
-    }
-
     fn stopped(&self) -> bool {
         self.hands.stopped()
     }
@@ -348,7 +322,6 @@ impl<H: Hands> Voice for Held<H> {
         self.trace_open(INTERRUPTED);
         self.drop_hold();
         self.muted = false;
-        self.pressed = None;
         self.drop_waiting(INTERRUPTED);
         self.refused = false;
     }
@@ -362,9 +335,7 @@ pub(in crate::host) struct Held<H> {
     /// A press cancels replies, with or without a hold, until its recording is
     /// sent or it ends without one.
     muted: bool,
-    /// The accepted press, until its hold is over.
-    pressed: Option<Instant>,
-    /// When its key went up or was lost.
+    /// When the key of the last hold went up.
     released: Option<Instant>,
     /// The newest press, while it may not talk. An earlier recording still finishes.
     waiting: Option<Waiting>,
@@ -380,7 +351,6 @@ impl<H: Hands> Held<H> {
             source,
             state: State::Idle,
             muted: false,
-            pressed: None,
             released: None,
             waiting: None,
             refused: false,
@@ -398,7 +368,7 @@ impl<H: Hands> Held<H> {
         self.hands
     }
 
-    /// The last press that may talk still cancels replies. Typed input waits meanwhile.
+    /// The last press that may talk still cancels replies.
     pub(in crate::host) fn busy(&self) -> bool {
         self.muted
     }
@@ -557,18 +527,6 @@ impl<H: Hands> Held<H> {
         self.refused |= self.drop_waiting(UNSEEN);
     }
 
-    /// Tells the person that the accepted press ends without a hold.
-    fn tell_unopened(&mut self, talk: &mut impl Talk, end: Instant) {
-        if let Some(start) = self.pressed.take() {
-            let line = if self.hands.stopped() {
-                STOPPED
-            } else {
-                UNSENT
-            };
-            end_hold(talk, start, end, Some(line));
-        }
-    }
-
     /// Drops the press that waits and traces why. False if none does.
     fn drop_waiting(&mut self, reason: &str) -> bool {
         let dropped = self.waiting.take();
@@ -594,7 +552,7 @@ impl<H: Hands> Held<H> {
     /// Starts a hold whose talk permission was already committed before opening.
     pub(super) fn accept(&mut self, runner: &mut impl Holds, at: Instant) -> Result<()> {
         self.muted = true;
-        (self.pressed, self.released) = (Some(at), None);
+        self.released = None;
         log::released(None);
         let Some((start, ceiling)) = self.hands.interval(at) else {
             // A new press ends any earlier hold, as an accepted press would.
@@ -628,12 +586,10 @@ impl<H: Hands> Held<H> {
             State::Released(permit) => State::Released(permit),
             State::Limited(press) => {
                 self.rearm(press, at);
-                self.tell_unopened(talk, at);
                 self.unmute(talk);
                 State::Idle
             }
             State::Idle => {
-                self.tell_unopened(talk, at);
                 self.unmute(talk);
                 State::Idle
             }
@@ -646,20 +602,14 @@ impl<H: Hands> Held<H> {
         match &self.state {
             State::Holding(permit) | State::Released(permit) => {
                 self.hold.input_lost(permit.press());
-                // No release may follow.
-                self.released.get_or_insert(now);
             }
             State::Limited(press) => {
                 self.rearm(*press, now);
                 self.state = State::Idle;
-                self.tell_unopened(talk, now);
                 self.unmute(talk);
             }
             // No release may follow a loss, so a press without a hold lets go too.
-            State::Idle => {
-                self.tell_unopened(talk, now);
-                self.unmute(talk);
-            }
+            State::Idle => self.unmute(talk),
         }
     }
 
@@ -712,7 +662,6 @@ impl<H: Hands> Held<H> {
         // then go up before the next press.
         let limited =
             matches!(self.state, State::Holding(_)) && !matches!(outcome, Outcome::Discarded(..));
-        let mut sent = false;
         if let Outcome::Recording(recording) = outcome
             && recording.samples() >= TAP
         {
@@ -721,25 +670,12 @@ impl<H: Hands> Held<H> {
             if runner.send_recording(recording, || Some(press))? == Delivery::Written {
                 talk.take_sent(now);
                 log::released(self.released);
-                sent = true;
             } else {
                 trace_unsent("Revoked", self.hands.losses());
             }
         } else {
             // A tap, digital silence, lost input or invalid timing sends nothing.
             permit.revoke();
-        }
-        let end = self.released.unwrap_or(now);
-        let stopped = self.hands.stopped();
-        // A gap can end a hold early while the key is down. Then its release tells the person.
-        let over = |start: &mut Instant| {
-            self.released.is_some() || stopped || end.saturating_duration_since(*start) >= LONG
-        };
-        // A microphone that stopped has its own notice.
-        if let Some(start) = self.pressed.take_if(over)
-            && (sent || !stopped)
-        {
-            end_hold(talk, start, end, (!sent).then_some(UNSENT));
         }
         self.state = if limited {
             State::Limited(press)
@@ -761,7 +697,6 @@ pub(in crate::host) struct Scripted {
     pub(in crate::host) packets: std::collections::VecDeque<(std::time::Duration, Vec<i16>)>,
     /// The clocks cannot be mapped.
     pub(in crate::host) unmapped: bool,
-    pub(in crate::host) notice: Option<&'static str>,
     /// The last press returned and the one before it.
     presses: (Option<Instant>, Option<Instant>),
 }
@@ -776,7 +711,6 @@ impl Scripted {
             edges: Default::default(),
             packets: Default::default(),
             unmapped: false,
-            notice: None,
             presses: (None, None),
         }
     }
@@ -849,10 +783,6 @@ impl Hands for Scripted {
             hold.push(press, pcm, &info, now);
             self.packets.pop_front();
         }
-    }
-
-    fn notice(&mut self) -> Option<&'static str> {
-        self.notice.take()
     }
 }
 

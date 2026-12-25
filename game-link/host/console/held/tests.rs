@@ -212,7 +212,7 @@ fn the_limit_sends_the_hold_and_the_next_press_needs_its_release() {
     assert_eq!(cancels(&rig.runner.sent), 0);
 
     // A press before the release is refused, and the release re-arms the key.
-    // Until then it still cancels replies, so typed input waits.
+    // Until then it still cancels replies.
     rig.press(30_100);
     rig.tick(30_100);
     assert!(rig.held.busy());
@@ -276,7 +276,6 @@ fn a_press_without_a_clock_mapping_interrupts_but_holds_nothing() {
     rig.press(10);
     assert_eq!(rig.tick(10), Some(Output::Interrupted));
     assert_eq!(cancels(&rig.runner.sent), 1);
-    // Typed input waits, because its reply would be cancelled too.
     assert!(rig.held.busy());
     assert!(rig.runner.expected.is_none());
     // Its release lets the next reply play.
@@ -365,7 +364,7 @@ fn a_press_without_a_clock_mapping_still_ends_the_open_hold() {
     rig.press(200);
     rig.tick(200);
     assert!(open.revoked());
-    // Typed input waits for the release, because its reply would be cut off.
+    // Replies are cancelled until the release.
     assert!(rig.held.busy());
     rig.held.hands.unmapped = false;
     rig.release(400);
@@ -707,161 +706,6 @@ fn every_hold_that_sends_nothing_traces_one_reason() {
     });
     assert_eq!(rig.runner.recordings.len(), 1);
     assert_eq!(lines, [""; 0]);
-}
-
-#[test]
-fn only_a_long_hold_that_sends_nothing_tells_the_person() {
-    /// Ends the hold that began at 0, at about this time.
-    type Script = fn(&mut Rig, u64);
-    let ends: [(Script, bool); 9] = [
-        // No audio, digital silence and a revoked permit.
-        (|rig, at| rig.release(at), true),
-        (
-            |rig, at| {
-                rig.capture(0, &vec![0; samples(ms(at))]);
-                rig.release(at);
-            },
-            true,
-        ),
-        (
-            |rig, at| {
-                rig.capture(0, &speech(samples(ms(at))));
-                rig.release(at);
-                rig.permit().revoke();
-            },
-            true,
-        ),
-        // The clocks cannot be mapped at the release.
-        (
-            |rig, at| {
-                rig.release(at);
-                rig.held.hands.unmapped = true;
-            },
-            true,
-        ),
-        // Nor at a press, which then gets no hold.
-        (
-            |rig, at| {
-                rig.held.hands.unmapped = true;
-                rig.press(20);
-                rig.release(at + 20);
-            },
-            true,
-        ),
-        // A newer press replaces the hold and is sent.
-        (
-            |rig, at| {
-                rig.press(at);
-                rig.capture(at, &speech(samples(ms(600))));
-                rig.release(at + 600);
-            },
-            false,
-        ),
-        // The hold is sent.
-        (
-            |rig, at| {
-                rig.capture(0, &speech(samples(ms(at))));
-                rig.release(at);
-            },
-            false,
-        ),
-        // A game takes the runner, and the key goes up later.
-        (
-            |rig, at| {
-                rig.held.discard(rig.base + ms(at));
-                rig.release(at + 600);
-            },
-            false,
-        ),
-        // The limit sends the hold, and the next press comes without a release between.
-        (
-            |rig, at| {
-                rig.capture(0, &speech(samples(ms(30_000))));
-                rig.press(30_100);
-                rig.release(30_100 + at);
-            },
-            true,
-        ),
-    ];
-    for (index, (script, tells)) in ends.into_iter().enumerate() {
-        for (length, long) in [(100, false), (480, false), (500, true)] {
-            let mut rig = rig();
-            rig.press(0);
-            rig.tick(0);
-            script(&mut rig, length);
-            let mut told = Vec::new();
-            for at in (20..=31_000).step_by(20) {
-                rig.tick(at);
-                told.extend(rig.talk.notice());
-            }
-            let expected: &[&str] = if tells && long { &[UNSENT] } else { &[] };
-            assert_eq!(told, expected, "{index} {length}");
-        }
-    }
-    // Lost input ends a hold, or a press without one, and a late release adds nothing.
-    for unmapped in [false, true] {
-        for (length, long) in [(480, false), (500, true)] {
-            let mut rig = rig();
-            rig.held.hands.unmapped = unmapped;
-            rig.press(0);
-            rig.tick(0);
-            rig.lose();
-            rig.tick(length);
-            assert_eq!(rig.talk.notice(), long.then_some(UNSENT));
-            rig.release(length + 100);
-            rig.tick(length + 100);
-            assert_eq!(rig.talk.notice(), None);
-        }
-    }
-    // The same for a press that the limit refused.
-    let mut rig = rig();
-    rig.press(0);
-    rig.capture(0, &speech(samples(ms(30_000))));
-    for at in (0..=30_000).step_by(1_000) {
-        rig.tick(at);
-    }
-    rig.press(30_100);
-    rig.tick(30_100);
-    rig.lose();
-    rig.tick(30_600);
-    assert_eq!(rig.talk.notice(), Some(UNSENT));
-}
-
-#[test]
-fn a_gap_early_in_a_long_hold_tells_the_person_once() {
-    /// Ends the press that began at 0 at this time.
-    type End = fn(&mut Rig, u64);
-    let ends: [End; 2] = [
-        |rig, at| rig.release(at),
-        |rig, at| {
-            rig.tick(at - 20);
-            rig.lose();
-        },
-    ];
-    for end in ends {
-        for gap in [200, 700] {
-            for (length, long) in [(480, false), (500, true), (2_000, true)] {
-                if length <= gap {
-                    continue;
-                }
-                let mut rig = rig();
-                rig.press(0);
-                rig.capture(0, &speech(samples(ms(gap))));
-                rig.capture(gap + 60, &speech(samples(ms(2_000))));
-                let mut told = Vec::new();
-                for at in (0..=3_000).step_by(20) {
-                    if at == length {
-                        end(&mut rig, at);
-                    }
-                    rig.tick(at);
-                    told.extend(rig.talk.notice());
-                }
-                let expected: &[&str] = if long { &[UNSENT] } else { &[] };
-                assert_eq!(told, expected, "{gap} {length}");
-                assert!(rig.runner.recordings.is_empty());
-            }
-        }
-    }
 }
 
 #[test]

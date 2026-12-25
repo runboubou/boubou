@@ -31,8 +31,6 @@ const SPEECH_WAIT: Duration = Duration::from_secs(5);
 /// announces the reply with its first audio. Shorter than `STALL`, so a take
 /// that never gets a reply does not end the session.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
-/// Tells the person that a long hold was sent, but gave no turn.
-const NO_WORDS: &str = "No words were recognized. Hold the key and say that again.";
 
 /// Where reply audio goes: the Windows speaker, or a recorder in tests.
 pub(in crate::host) trait Sink {
@@ -198,9 +196,6 @@ pub(in crate::host) trait Talk {
     fn opening(&mut self) {}
     /// The recording was delivered. `now` is from before the write. `release` follows.
     fn take_sent(&mut self, now: Instant);
-    /// A hold long enough for words is over, and no newer press replaced it. `unsent` is what to
-    /// tell the person if nothing was sent. A game shows its own text.
-    fn long_hold(&mut self, _unsent: Option<&'static str>) {}
     /// The press is over, with or without a recording. Can come twice for one press.
     fn release(&mut self);
     /// The game that takes held speech now, its talk key, and until when without a newer
@@ -226,13 +221,6 @@ impl Talk for Conversation {
 
     fn take_sent(&mut self, now: Instant) {
         Self::take_sent(self, now);
-    }
-
-    fn long_hold(&mut self, unsent: Option<&'static str>) {
-        match unsent {
-            None => self.takes.long = true,
-            line => self.takes.notice = line,
-        }
     }
 
     fn release(&mut self) {
@@ -264,11 +252,9 @@ pub(in crate::host) struct Spoken {
     pub(in crate::host) interrupted: bool,
 }
 
-/// What one step of the conversation reports to the player.
+/// What one step of the conversation reports.
 #[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(in crate::host) enum Output {
-    /// What the runner recognized from a held recording. Its reply follows unrequested.
-    Heard(String),
     /// Reply text from a reply that has not been talked over.
     Text(String),
     /// Detected speech cut off an open reply or audio that had not played.
@@ -289,10 +275,6 @@ struct Takes {
     until: Option<Instant>,
     /// Takes without reported speech, for the trace: when to give each up, and its reason then.
     quiet: Vec<(Instant, &'static str)>,
-    /// The last press gave a long take, and nothing is known of its words yet.
-    long: bool,
-    /// A line for the person, reported once.
-    notice: Option<&'static str>,
 }
 
 /// Traces why a delivered take gave no turn.
@@ -313,8 +295,6 @@ impl Takes {
     /// `asked` means that a typed request still waits for its own reply.
     fn follow(&mut self, event: &Value, asked: bool, now: Instant) {
         let item = event["item_id"].as_str();
-        // The item of the last take, once its speech was reported.
-        let last = self.unheard.is_none() && self.items.last().map(String::as_str) == item;
         match (event["type"].as_str().unwrap_or_default(), item) {
             ("input_audio_buffer.speech_started", Some(item)) => {
                 self.unheard = None;
@@ -331,7 +311,6 @@ impl Takes {
                     .is_some_and(|text| !text.trim().is_empty());
                 if words {
                     // The runner joins a take to an unanswered one without reporting its speech.
-                    self.long &= !last && self.unheard.is_none();
                     for (_, reason) in &mut self.quiet {
                         *reason = "NoSpeechOrJoined";
                     }
@@ -341,14 +320,12 @@ impl Takes {
                         self.owed += 1;
                     } else {
                         trace_unheard("NoWords");
-                        self.no_words(last);
                     }
                 }
             }
             ("conversation.item.input_audio_transcription.failed", Some(item)) => {
                 if self.end(item) {
                     trace_unheard("Failed");
-                    self.no_words(last);
                 }
             }
             ("response.created", _) if !asked => self.owed = self.owed.saturating_sub(1),
@@ -359,13 +336,6 @@ impl Takes {
         self.until = Some(now + ANSWER_WAIT);
     }
 
-    /// Tells the person once, if this was the last take and a long one.
-    fn no_words(&mut self, last: bool) {
-        if last && std::mem::take(&mut self.long) {
-            self.notice = Some(NO_WORDS);
-        }
-    }
-
     /// Whether the item was still being transcribed.
     fn end(&mut self, item: &str) -> bool {
         let before = self.items.len();
@@ -374,13 +344,11 @@ impl Takes {
     }
 
     fn expire(&mut self, now: Instant) {
-        let quiet = self.unheard.take_if(|until| *until <= now).is_some();
-        self.no_words(quiet);
+        self.unheard.take_if(|until| *until <= now);
         for (_, reason) in self.quiet.extract_if(.., |(until, _)| *until <= now) {
             trace_unheard(reason);
         }
         if self.until.take_if(|until| *until <= now).is_some() {
-            self.no_words(self.unheard.is_none() && !self.items.is_empty());
             for _ in self.items.drain(..) {
                 trace_unheard("NoTranscript");
             }
@@ -463,7 +431,7 @@ impl Conversation {
 
     /// The player pressed the talk key. Stops the current reply: a reply still
     /// being generated is cancelled once, and queued speech is dropped. Returns
-    /// whether anything was cut off.does.
+    /// whether anything was cut off.
     pub(in crate::host) fn press(
         &mut self,
         runner: &mut impl Runner,
@@ -481,13 +449,7 @@ impl Conversation {
         }
         self.reply.set_held(true);
         self.superseded |= self.awaiting;
-        self.takes.long = false;
         Ok(cut)
-    }
-
-    /// A line for the person about a hold that came to nothing, reported once.
-    pub(in crate::host) fn notice(&mut self) -> Option<&'static str> {
-        self.takes.notice.take()
     }
 
     /// A recording was delivered. The runner answers it unasked, unless it hears
@@ -587,7 +549,6 @@ impl Conversation {
                 self.heard.append(&mut self.queue.clear(sink)?);
                 cut.then_some(Output::Interrupted)
             }
-            Some(ReplyEvent::Heard(text)) => Some(Output::Heard(text)),
             // A reply was created while the key is held. The reader has muted it.
             Some(ReplyEvent::Cancel) => {
                 self.cancel_due = true;
@@ -611,7 +572,7 @@ impl Conversation {
             match self.poll(runner, sink, Instant::now())? {
                 Some(Output::Text(text)) => spoken.text.push_str(&text),
                 Some(Output::Interrupted) => spoken.interrupted = true,
-                Some(Output::Heard(_)) | None => {}
+                None => {}
             }
             if self.idle(sink)? {
                 return Ok(spoken);

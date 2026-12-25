@@ -8,13 +8,8 @@ use super::held::{Edge, Hands};
 use super::key::{Keys, Through};
 use super::packets::{Capture, Feeder, Losses, Upto};
 use cpal::StreamInstant;
-use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
-
-/// What a console tells the player when the microphone fails.
-pub(super) const STOPPED: &str = "The microphone stopped or the default one changed. \
-     Restart BouBou to talk again. Typing still works.";
 
 pub(in crate::host) struct Live {
     anchor: Anchor,
@@ -24,8 +19,6 @@ pub(in crate::host) struct Live {
     /// The microphone failed. Edges still reach the console, so a press still
     /// cuts a reply and a release lets replies play, but no hold opens.
     lost: bool,
-    /// The player has been told about the failure.
-    told: bool,
     close_on_loss: bool,
 }
 
@@ -43,7 +36,6 @@ impl Live {
             keys,
             feeder,
             lost: false,
-            told: false,
             close_on_loss: false,
         }
     }
@@ -138,10 +130,6 @@ impl Hands for Live {
         if self.feeder.feed(&self.capture, hold, press, upto, now) && dead {
             hold.input_lost(press);
         }
-    }
-
-    fn notice(&mut self) -> Option<&'static str> {
-        (self.lost && !mem::replace(&mut self.told, true)).then_some(STOPPED)
     }
 
     fn stopped(&self) -> bool {
