@@ -347,6 +347,43 @@ impl Service {
             Self::SpeechTranscription { speech, .. } => Some(speech),
         }
     }
+
+    /// Select once after authentication. The combined service sends only transcription
+    /// requests to the second runner. Discovery describes the entire service.
+    fn fixed_api(&self, route: &Route) -> Result<&Api, Refusal> {
+        match self {
+            Self::Local(_) => unreachable!("Local requests select their own model"),
+            Self::Modular(api) => {
+                if !api.profile.beside.offers(route) {
+                    return Err(Refusal::NotSelected);
+                }
+                if self.private_voice()
+                    && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
+                {
+                    return Err(Refusal::VoiceAccessDenied);
+                }
+                Ok(api)
+            }
+            Self::Transcription(api, _) => match route {
+                Route::Voices | Route::Speech | Route::Realtime => Err(Refusal::TranscriptionOnly),
+                _ => Ok(api),
+            },
+            Self::Speech(api) => match route {
+                Route::Transcriptions | Route::Realtime => Err(Refusal::SpeechOnly),
+                _ => Ok(api),
+            },
+            Self::SpeechTranscription {
+                speech,
+                transcription,
+                ..
+            } => match route {
+                Route::Realtime => Err(Refusal::SpeechTranscriptionOnly),
+                Route::Transcriptions => Ok(transcription),
+                _ => Ok(speech),
+            },
+        }
+    }
+
     fn runners(&self) -> impl Iterator<Item = &Api> {
         let second = match self {
             Self::SpeechTranscription { transcription, .. } => Some(transcription),
@@ -2310,49 +2347,25 @@ fn answer(
             };
             return response.handle(stream, path, query, route);
         }
-        let shared = service
-            .api()
-            .and_then(|api| api.share.as_deref())
-            .filter(|_| access == Access::Key);
-        if matches!(*service, Service::Transcription(_, _))
-            && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
-        {
-            return refuse(Refusal::TranscriptionOnly, &mut stream);
-        }
-        if matches!(*service, Service::Speech(_))
-            && matches!(route, Route::Transcriptions | Route::Realtime)
-        {
-            return refuse(Refusal::SpeechOnly, &mut stream);
-        }
-        if matches!(*service, Service::SpeechTranscription { .. })
-            && matches!(route, Route::Realtime)
-        {
-            return refuse(Refusal::SpeechTranscriptionOnly, &mut stream);
-        }
-        if let Service::Modular(api) = &*service
-            && !api.profile.beside.offers(&route)
-        {
-            return refuse(Refusal::NotSelected, &mut stream);
-        }
-        if service.private_voice()
-            && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
-        {
-            return refuse(Refusal::VoiceAccessDenied, &mut stream);
-        }
+        let api = match service.fixed_api(&route) {
+            Ok(api) => api,
+            Err(reason) => return refuse(reason, &mut stream),
+        };
+        let shared = api.share.as_deref().filter(|_| access == Access::Key);
         if desk.closing() {
             return refuse(Refusal::ShuttingDown, &mut stream);
         }
         // Reads need no seat. A text waits for the texts before it. A visitor never waits.
         let mut json =
             |body: &str| respond(&mut stream, "200 OK", "application/json", cors, Some(body));
-        let api = match (route, &*service) {
-            (Route::Capabilities, service) => {
+        match route {
+            Route::Capabilities => {
                 let state = if desk.seated.load(Ordering::SeqCst) {
                     "busy"
                 } else {
                     "idle"
                 };
-                let capabilities = match service {
+                let capabilities = match &*service {
                     Service::Local(_) => unreachable!(),
                     Service::Modular(api) => api.capabilities(state),
                     Service::Transcription(api, backend) => {
@@ -2367,46 +2380,19 @@ fn answer(
                 };
                 return json(&capabilities.to_string());
             }
-            (Route::Models, _) => {
+            Route::Models => {
                 let model = serde_json::json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"});
                 let models = serde_json::json!({"object": "list", "data": [model]});
                 return json(&models.to_string());
             }
-            (
-                Route::Voices,
-                Service::Modular(Api {
-                    voices: Some(list), ..
-                })
-                | Service::Speech(Api {
-                    voices: Some(list), ..
-                })
-                | Service::SpeechTranscription {
-                    speech:
-                        Api {
-                            voices: Some(list), ..
-                        },
-                    ..
-                },
-            ) => {
+            Route::Voices => {
+                let list = api.voices.as_deref().expect("public speech has a catalog");
                 return match shared.filter(|voice| voice.on()) {
                     Some(voice) => json(&voice.listed(list)),
                     None => json(list),
                 };
             }
-            (
-                Route::Voices | Route::Speech | Route::Realtime,
-                Service::Modular(Api { voices: None, .. }),
-            ) => unreachable!("Refused above"),
-            (Route::Speech | Route::Transcriptions, Service::Modular(api))
-            | (Route::Transcriptions, Service::Transcription(api, _))
-            | (Route::Speech, Service::Speech(api))
-            | (Route::Speech, Service::SpeechTranscription { speech: api, .. })
-            | (
-                Route::Transcriptions,
-                Service::SpeechTranscription {
-                    transcription: api, ..
-                },
-            ) => {
+            Route::Speech | Route::Transcriptions => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed, shared) {
                     if post.too_large() {
                         return refuse(Refusal::BodyTooLarge, &mut stream);
@@ -2434,14 +2420,8 @@ fn answer(
                 // The turn and seat are free even if the client is still writing.
                 return requests::finish(end, &mut stream, socket, cors);
             }
-            (Route::Realtime, Service::Modular(api)) => api,
-            (_, Service::Transcription(_, _))
-            | (_, Service::Local(_))
-            | (_, Service::Speech(_))
-            | (_, Service::SpeechTranscription { .. }) => {
-                unreachable!("Refused above or voice catalog missing")
-            }
-        };
+            Route::Realtime => {}
+        }
         // Only ask about a robot that can use this run's Realtime voice.
         let mut early = Vec::new();
         let approval = match access {

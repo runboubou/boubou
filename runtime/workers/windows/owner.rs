@@ -43,12 +43,7 @@ impl Adapter {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum SelectedMode {
-    Speech,
-    Transcription,
-    SpeechTranscription,
-}
+pub use verify::SelectedMode;
 
 enum Launch {
     Realtime(Adapter),
@@ -284,13 +279,7 @@ impl<S> Owner<S> {
         let root = absolute(root)?;
         let index = absolute(index)?;
         let check = || check_startup(&cancelled);
-        match mode {
-            SelectedMode::Speech => verify::speech_until(&root, &index, pin, check)?,
-            SelectedMode::Transcription => verify::transcription_until(&root, &index, pin, check)?,
-            SelectedMode::SpeechTranscription => {
-                verify::speech_transcription_until(&root, &index, pin, check)?
-            }
-        };
+        verify::selected_until(&root, &index, pin, check, mode)?;
         self.start_verified(&root, None, false, &OCCUPIED, cancelled, || {
             Ok(Launch::Selected(mode))
         })

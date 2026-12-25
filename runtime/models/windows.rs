@@ -661,11 +661,16 @@ fn component_expected(index: &Index, component: Component) -> Result<Tree<'_>> {
 }
 
 #[derive(Clone, Copy)]
-enum IndexProfile {
-    T1,
+pub enum SelectedMode {
     Speech,
     Transcription,
     SpeechTranscription,
+}
+
+#[derive(Clone, Copy)]
+enum IndexProfile {
+    T1,
+    Selected(SelectedMode),
     Component(Component),
 }
 
@@ -694,38 +699,14 @@ pub fn runner_until(
     verify_until(root, index, pin, check, IndexProfile::T1, true)
 }
 
-pub fn speech_until(
+pub fn selected_until(
     root: &Path,
     index: &Path,
     pin: &str,
     check: impl Fn() -> Result<()> + Sync,
+    mode: SelectedMode,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::Speech, true)
-}
-
-pub fn transcription_until(
-    root: &Path,
-    index: &Path,
-    pin: &str,
-    check: impl Fn() -> Result<()> + Sync,
-) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::Transcription, true)
-}
-
-pub fn speech_transcription_until(
-    root: &Path,
-    index: &Path,
-    pin: &str,
-    check: impl Fn() -> Result<()> + Sync,
-) -> Result<usize> {
-    verify_until(
-        root,
-        index,
-        pin,
-        check,
-        IndexProfile::SpeechTranscription,
-        true,
-    )
+    verify_until(root, index, pin, check, IndexProfile::Selected(mode), true)
 }
 
 /// Checks a speech, transcription, combined or T1 layout that holds `component`, whole, before
@@ -811,14 +792,16 @@ fn verify_until(
     check()?;
     let tree = match profile {
         IndexProfile::T1 => expected(&index).context(Unverified("Invalid T1 index."))?,
-        IndexProfile::Speech => {
+        IndexProfile::Selected(SelectedMode::Speech) => {
             speech_expected(&index).context(Unverified("Invalid speech index."))?
         }
-        IndexProfile::Transcription => {
+        IndexProfile::Selected(SelectedMode::Transcription) => {
             transcription_expected(&index).context(Unverified("Invalid transcription index."))?
         }
-        IndexProfile::SpeechTranscription => speech_transcription_expected(&index)
-            .context(Unverified("Invalid speech-transcription index."))?,
+        IndexProfile::Selected(SelectedMode::SpeechTranscription) => {
+            speech_transcription_expected(&index)
+                .context(Unverified("Invalid speech-transcription index."))?
+        }
         IndexProfile::Component(component) => component_expected(&index, component).context(
             Unverified("The index does not hold the requested component."),
         )?,
@@ -849,13 +832,15 @@ fn verify_until(
     }
     result.context(Unverified(match profile {
         IndexProfile::T1 => "The installed T1 runner does not match the index.",
-        IndexProfile::Speech | IndexProfile::Component(Component::Speech) => {
+        IndexProfile::Selected(SelectedMode::Speech)
+        | IndexProfile::Component(Component::Speech) => {
             "The installed speech runner does not match the index."
         }
-        IndexProfile::Transcription | IndexProfile::Component(Component::Transcription) => {
+        IndexProfile::Selected(SelectedMode::Transcription)
+        | IndexProfile::Component(Component::Transcription) => {
             "The installed transcription runner does not match the index."
         }
-        IndexProfile::SpeechTranscription => {
+        IndexProfile::Selected(SelectedMode::SpeechTranscription) => {
             "The installed speech-transcription runner does not match the index."
         }
     }))?;

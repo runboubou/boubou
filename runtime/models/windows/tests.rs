@@ -249,9 +249,13 @@ fn a_component_check_hashes_the_whole_t1_layout() {
 #[test]
 fn combined_index_requires_exact_selected_components_and_files() {
     assert!(
-        speech_transcription_until(Path::new("."), Path::new("absent"), "", || anyhow::bail!(
-            "cancelled"
-        ))
+        selected_until(
+            Path::new("."),
+            Path::new("absent"),
+            "",
+            || anyhow::bail!("cancelled"),
+            SelectedMode::SpeechTranscription
+        )
         .is_err()
     );
     let mut good = speech_index();
@@ -309,9 +313,13 @@ fn combined_index_requires_exact_selected_components_and_files() {
 #[test]
 fn transcription_index_requires_exact_stt_files_and_profile() {
     assert!(
-        transcription_until(Path::new("."), Path::new("absent"), "", || anyhow::bail!(
-            "cancelled"
-        ))
+        selected_until(
+            Path::new("."),
+            Path::new("absent"),
+            "",
+            || anyhow::bail!("cancelled"),
+            SelectedMode::Transcription
+        )
         .is_err()
     );
     let mut good = speech_index();
@@ -411,23 +419,25 @@ fn speech_verification_pins_index_and_checks_installed_bytes() {
     let path = f.home.join("speech-index.json");
     fs::write(&path, &bytes).unwrap();
     let pin = hex(&Sha256::digest(&bytes));
-    assert_eq!(speech_until(&root, &path, &pin, || Ok(())).unwrap(), 5);
+    let verify_speech =
+        |pin: &str| selected_until(&root, &path, pin, || Ok(()), SelectedMode::Speech);
+    assert_eq!(verify_speech(&pin).unwrap(), 5);
     let verify = |component| component_until(&root, &path, &pin, || Ok(()), component);
     assert_eq!(verify(Component::Speech).unwrap(), 5);
     assert!(verify(Component::Transcription).is_err());
     assert!(installed(&root, &path, &pin, Component::Speech));
     assert!(!installed(&root, &path, &pin, Component::Transcription));
     assert!(runner(&root, &path, &pin).is_err());
-    assert!(speech_until(&root, &path, &"0".repeat(64), || Ok(())).is_err());
+    assert!(verify_speech(&"0".repeat(64)).is_err());
     recheck(&root);
     fs::write(root.join("tts/model.safetensors"), b"MODEL").unwrap();
-    assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
+    assert!(verify_speech(&pin).is_err());
     fs::write(root.join("tts/model.safetensors"), b"model").unwrap();
     fs::remove_file(root.join("tts/tokenizer.json")).unwrap();
-    assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
+    assert!(verify_speech(&pin).is_err());
     fs::write(root.join("tts/tokenizer.json"), b"tokenizer").unwrap();
     fs::write(root.join("tts/extra"), b"extra").unwrap();
-    assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
+    assert!(verify_speech(&pin).is_err());
 }
 
 #[test]
