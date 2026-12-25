@@ -432,15 +432,13 @@ def arguments(model_id, cache, manifest, work):
         "HF_HUB_DISABLE_TELEMETRY": "1",
         "NLTK_DATA": str(voice.RUNNER / "nltk_data"),
     })
-    speech = TTS[family](tts)
-    speech += voice.preset_voice(voice.runtime_preset(model_id), speech)
     return [
         "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
         "--stt", "parakeet-tdt", "--parakeet_tdt_device", "cuda",
         "--llm_backend", "responses-api", "--model_name", "qwen",
         "--responses_api_base_url", MODEL_URL, "--responses_api_api_key", "",
         "--stream_batch_sentences", "1",
-        *speech,
+        *TTS[family](tts),
     ], local_models(model, cache, work)
 
 

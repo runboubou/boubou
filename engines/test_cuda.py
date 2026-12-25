@@ -1369,59 +1369,6 @@ class Options(unittest.TestCase):
         self.assertEqual(options[options.index("--stream_batch_sentences") + 1], "1")
         self.assertEqual(options[options.index("--phonon_tts_max_trailing_silence_ms") + 1], "120")
 
-    def test_a_kokoro_preset_starts_with_its_voice_and_a_chosen_one_still_wins(self):
-        option, model = cuda.voice.option, "kokoro:82m"
-        mlx = "models--mlx-community--"
-        for prepare, repo, suffix, others in (
-                (cuda.voice.arguments, mlx + "Kokoro-82M-bf16", "safetensors",
-                 [(mlx + "parakeet-tdt-0.6b-v3", "config.json"), (mlx + "Qwen3.5-4B-4bit", "config.json")]),
-                (lambda *args: cuda.arguments(*args)[0], "models--hexgrad--Kokoro-82M", "pt",
-                 [(cuda.LLM, "model.gguf")])):
-            with self.subTest(repo), tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), \
-                    patch.object(cuda.voice, "__file__", str(Path(folder, "voice.py"))):
-                root = Path(folder)
-                (root / "models.json").write_text(json.dumps([
-                    {"path": f"hub/{name}/snapshots/pinned/{file}", "profiles": [model]}
-                    for name, file in [*others, (repo, "config.json")]]))
-                voices = root / f"cache/hub/{repo}/snapshots/pinned/voices"
-                voices.mkdir(parents=True)
-                for name in ("af_sky", "bf_emma", "ef_dora"):
-                    (voices / f"{name}.{suffix}").touch()
-
-                def start(**preset):
-                    preset = {"id": model, "tts": model, "stt": "parakeet-tdt-0.6b-v3", "llm": "Qwen3.5-4B-4bit", **preset}
-                    (root / "runtimes.json").write_text(json.dumps([preset]))
-                    with tempfile.TemporaryDirectory(dir=root) as work:
-                        return prepare(model, root / "cache", root / "models.json", Path(work))
-
-                plain = start()
-                self.assertEqual(plain.count("--kokoro_voice"), 1)
-                self.assertEqual(Path(option(plain, "--kokoro-voice")).name, f"af_heart.{suffix}")
-                for name, language in (("af_sky", "a"), ("bf_emma", "b")):
-                    options = start(voice=name)
-                    self.assertEqual(Path(option(options, "--kokoro-voice")).name, f"{name}.{suffix}")
-                    self.assertEqual(option(options, "--kokoro-lang-code"), language)
-                    # run() puts the options of --voice after these.
-                    self.assertEqual(option([*options, "--kokoro_voice", "am_adam"], "--kokoro-voice"), "am_adam")
-                # No preset hears Spanish, and the last file is missing.
-                for name in ("ef_dora", "af_missing"):
-                    with self.assertRaisesRegex(ValueError, f"{model} cannot start with the voice {name}"):
-                        start(voice=name)
-
-    def test_a_preset_voice_reaches_each_engine_that_has_it(self):
-        def start(tts, name, path="model"):
-            speech = cuda.TTS[tts.split(":")[0]](path)
-            return cuda.voice.preset_voice({"id": tts, "tts": tts, "voice": name}, speech)
-
-        pocket = "pocket-tts:english_2026-10", "languages/english_2026-10/embeddings/alba.safetensors"
-        self.assertEqual(start("qwen3-tts:0.6b-customvoice", "Ryan"), ["--qwen3_tts_speaker", "Ryan"])
-        self.assertEqual(start("phonon:31m-en", "Old Mortlake"), ["--phonon_tts_voice", "Old Mortlake"])
-        self.assertEqual(start(pocket[0], "alba", pocket[1]), [])
-        # The preset does not download this voice, and MMS has only one.
-        for tts, name, path in ((pocket[0], "marius", pocket[1]), ("mms-tts:eng", "alba", "model")):
-            with self.assertRaisesRegex(ValueError, f"{tts} cannot start with the voice {name}"):
-                start(tts, name, path)
-
 
 class ModelMetadata(unittest.TestCase):
     def test_every_advertised_profile_and_voice_has_assets(self):

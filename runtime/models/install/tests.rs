@@ -992,7 +992,7 @@ fn a_model_lists_the_voices_a_text_can_name_with_its_own_first() {
     };
     let small = "qwen3-tts:0.6b-customvoice";
     let whisper = "qwen3-tts:0.6b-customvoice-whisper";
-    assert_eq!(ids(small, None).len(), 9);
+    assert_eq!(ids(small, None).len(), profiles::VOICES.len());
     assert_eq!(ids(small, None)[..3], ["aiden", "ryan", "ono_anna"]);
     assert_eq!(ids(whisper, None)[..2], ["vivian", "aiden"]);
     let anna = ids(whisper, Some(("Ono_Anna", "Japanese")));
@@ -1139,16 +1139,36 @@ fn an_app_gets_only_voices_that_the_running_model_can_change_to() {
     };
     let small = "qwen3-tts:0.6b-customvoice";
     let kitten = "kitten-tts:nano-0.8-int8";
+    let qwen = profiles::VOICES.len();
+    let kittens = profiles::KITTEN_VOICES.len() * 2;
+    let catalog = profiles::catalog();
+    let kokoro = |codes: &[char]| {
+        catalog
+            .kokoro
+            .iter()
+            .filter(|name| name.starts_with(codes))
+            .count()
+    };
+    let en = kokoro(&['a', 'b']);
+    let es = kokoro(&['e']);
+    let phonon = catalog.phonon.len();
     for (id, voice, language, pipeline, startup, count) in [
-        (small, None, None, "", "aiden", 9),
-        (small, Some("ONO_ANNA"), None, "", "ono_anna", 9),
-        (small, Some("ryan"), Some("de"), "", "ryan", 9),
-        (small, None, None, "--qwen3_tts_speaker serena", "serena", 9),
+        (small, None, None, "", "aiden", qwen),
+        (small, Some("ONO_ANNA"), None, "", "ono_anna", qwen),
+        (small, Some("ryan"), Some("de"), "", "ryan", qwen),
+        (
+            small,
+            None,
+            None,
+            "--qwen3_tts_speaker serena",
+            "serena",
+            qwen,
+        ),
         // Only the voices of the language that the run speaks, British English included.
-        ("kokoro:82m", None, None, "", "default", 28),
-        ("kokoro:82m-9b", Some("bf_emma"), None, "", "bf_emma", 28),
-        ("kokoro:82m", Some("ef_dora"), None, "", "ef_dora", 3),
-        ("kokoro:82m-whisper", None, None, "", "default", 28),
+        ("kokoro:82m", None, None, "", "default", en),
+        ("kokoro:82m-9b", Some("bf_emma"), None, "", "bf_emma", en),
+        ("kokoro:82m", Some("ef_dora"), None, "", "ef_dora", es),
+        ("kokoro:82m-whisper", None, None, "", "default", en),
         (
             "kokoro:82m",
             None,
@@ -1158,16 +1178,16 @@ fn an_app_gets_only_voices_that_the_running_model_can_change_to() {
             0,
         ),
         // Each by its name and by its ID.
-        (kitten, None, None, "", "default", 16),
+        (kitten, None, None, "", "default", kittens),
         (
             kitten,
             Some("Kiki"),
             None,
             "--kitten-voice=Luna",
             "luna",
-            16,
+            kittens,
         ),
-        ("phonon:31m-en", None, None, "", "default", 37),
+        ("phonon:31m-en", None, None, "", "default", phonon),
         // These speak with the voice they started with, whatever a session asks for.
         ("pocket-tts:english_2026-10", None, None, "", "alba", 0),
         ("pocket-tts:french_24l", None, None, "", "estelle", 0),
@@ -1542,6 +1562,86 @@ print(script["kind"](script["cloned"](script["OWN"])), *options)
         }
     }
     fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn preset_and_explicit_voices_reach_the_packaged_runners() -> Result<()> {
+    let cache = Path::new("");
+    for (id, default, other) in [
+        ("pocket-tts:english_2026-10", "marius", "lola"),
+        ("kokoro:82m-9b", "bf_emma", "af_sky"),
+    ] {
+        let model = profiles::Model(id);
+        for requested in [None, Some(other)] {
+            let (_, selected) = match requested {
+                Some(_) => model.voiced(requested, None, cache)?,
+                None => model.stock_voice(default, None)?,
+            };
+            let voices = Voices::serve(model, selected, None, &[], cache);
+            let expected = requested.unwrap_or(default);
+            if let Some((_, stock)) = profiles::pocket(id) {
+                assert_ne!(stock, expected);
+                assert_eq!(
+                    owners(id, &voices),
+                    [id.to_owned(), format!("{id}/{expected}")]
+                );
+            }
+            let mut worker = Command::new("python3");
+            worker.args(["-I", "-B", "-c", r#"
+import json, os, runpy, sys, tempfile
+from pathlib import Path
+
+model, default, expected, *extra = sys.argv[1:]
+assert json.loads(os.environ["BOUBOU_PUBLIC_VOICES"])["voices"][0]["id"] == expected
+assert not set(os.environ).intersection({"BOUBOU_KEY", "BOUBOU_LINK_KEY", "BOUBOU_VOICE", "BOUBOU_VOICES"})
+cuda = runpy.run_path("../engines/cuda.py")
+voice = cuda["voice"]
+preset = next(p for p in json.loads(Path("../engines/runtimes.json").read_text()) if p["id"] == model)
+pocket = preset["tts"].startswith("pocket-tts:")
+def asset(repo, name="config.json"):
+    return f"hub/{repo}/snapshots/pinned/{name}"
+
+# The Mac runner also supports aliases. The CUDA runner ships only the base profiles.
+for mac in (True, False):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        profile = "reader" if mac else preset["tts"]
+        voice.__file__ = str(root / "voice.py")
+        (root / "runtimes.json").write_text(json.dumps([dict(preset, id=profile, voice=default)]))
+        files = ([asset("models--mlx-community--" + preset["llm"]), asset("models--mlx-community--" + preset["stt"])]
+                 if mac else [asset(cuda["LLM"], "model.gguf")])
+        files.append(asset("models--kyutai--pocket-tts-without-voice-cloning",
+                           "languages/english_2026-10/embeddings/alba.safetensors") if pocket else
+                     asset("models--mlx-community--Kokoro-82M-bf16" if mac else "models--hexgrad--Kokoro-82M"))
+        manifest = root / "models.json"
+        manifest.write_text(json.dumps([dict(path=path, profiles=[profile]) for path in files]))
+        args = (profile, root / "cache", manifest, root)
+        options = voice.arguments(*args) if mac else cuda["arguments"](*args)[0]
+        flag = "--pocket-tts-voice" if pocket else "--kokoro-voice"
+        assert sum(arg.replace("_", "-") == flag for arg in options) == 1
+        assert sum(arg.replace("_", "-") == flag for arg in extra) == 1
+        assert voice.option([*options, *extra], flag) == expected
+        if not pocket:
+            assert voice.option([*options, *extra], "--kokoro-lang-code") == expected[0]
+"#, id, default, expected]);
+            for key in [
+                "BOUBOU_KEY",
+                "BOUBOU_LINK_KEY",
+                "BOUBOU_VOICE",
+                "BOUBOU_VOICES",
+            ] {
+                worker.env(key, "private");
+            }
+            voices.configure(&mut worker, id, cache, false, &[]);
+            let output = worker.output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -157,18 +157,22 @@ impl Model {
         preset(id.strip_suffix("-whisper").unwrap_or(id)).map(|preset| preset.memory_gib)
     }
 
-    /// A bundled default must resolve within this profile, without access to private voices.
-    fn stock_voice(self, name: &str, language: Option<&str>) -> Result<Voice> {
+    /// A bundled default must resolve without access to private voices.
+    pub(super) fn stock_voice(
+        self,
+        name: &str,
+        language: Option<&str>,
+    ) -> Result<(Self, Option<Voice>)> {
         ensure!(
             !self.library_voice(Some(name)),
             "A preset must use a built-in voice."
         );
-        let (model, voice) = self.voiced(Some(name), language, Path::new(""))?;
+        let choice = self.voiced(Some(name), language, Path::new(""))?;
         ensure!(
-            model.id() == self.id(),
+            language.is_some() || choice.0.id() == self.id(),
             "The default voice needs a different recognizer."
         );
-        voice.context("Missing preset voice")
+        Ok(choice)
     }
 
     /// Only Qwen3-TTS can name a library entry. Its own speakers are reserved even if
@@ -192,7 +196,7 @@ impl Model {
     ) -> Result<(Self, Option<Voice>)> {
         if voice.is_none() {
             if let Some(name) = preset(self.id()).and_then(|p| p.voice) {
-                return Ok((self, Some(self.stock_voice(name, language)?)));
+                return self.stock_voice(name, language);
             }
             if language.is_none() {
                 return Ok((self, None));
@@ -374,12 +378,10 @@ impl Model {
 /// Defaults come only from the embedded catalog, checked against the same stock list as explicit requests.
 pub(crate) fn preset_voice(id: &str) -> Option<Voice> {
     let preset = preset(id)?;
-    let name = preset.voice?;
-    Some(
-        Model(preset.id)
-            .stock_voice(name, None)
-            .expect("valid bundled voice"),
-    )
+    Model(preset.id)
+        .stock_voice(preset.voice?, None)
+        .expect("valid bundled voice")
+        .1
 }
 
 /// Physical memory, in bytes, for model eligibility.
@@ -639,9 +641,10 @@ mod tests {
         }
         let model = Model("qwen3-tts:0.6b-customvoice");
         assert!(model.stock_voice("private", None).is_err());
+        assert!(model.stock_voice("Vivian", None).is_err());
         assert_eq!(
-            Model("kokoro:82m").stock_voice("af_sky", None).unwrap().0,
-            "af_sky"
+            model.stock_voice("Ryan", Some("de")).unwrap().0.id(),
+            "qwen3-tts:0.6b-customvoice-whisper"
         );
     }
 

@@ -78,21 +78,21 @@ own version, which answers 404 until that release uploads the runner. The
 **Qwen Mac runtime** workflow does the same. Its `native_evidence` summary lists
 the archive, manifest and runner digests to quote in a hardware check.
 
-The [runtime catalog](runtimes.json) is
-shared by the client, asset locking and runner arguments. Its curated entries
-are Qwen 0.6B CustomVoice with fixed Aiden, Pocket TTS English
-(`english_2026-10`, Alba) and Phonon 31M English. All use Parakeet and
-Qwen3.5-4B.
+The [runtime catalog](runtimes.json) combines speech, recognition and language
+models. On macOS a preset can have its own `id`. The CUDA runner uses the
+base profiles that it packages.
 
-An entry can set `voice` to the stock voice it starts with, spelled as in the
-[catalog](catalog.json), or a Qwen CustomVoice speaker such as `Ryan`. `--voice`
-still replaces it. Kokoro entries take American and British voices, and Pocket
-TTS entries only their config's default voice.
+A preset may name a stock `voice` supported by its `tts` component and recognizer.
+For example, set `"voice": "marius"` on a Pocket TTS English preset or
+`"voice": "bf_emma"` on a Kokoro preset. The runtime uses the selected voice
+for downloads, discovery and launch. An explicit `--voice` overrides the preset.
+For Pocket TTS, a different voice requires the matching state for the same
+language config. This applies to conversation presets. Standalone speech and
+the Windows runner have separate voice assets.
 
-The [profiles and stock voices](catalog.json) are shared by the client and asset
-locking. Add or rename a profile, a Kokoro, Supertonic, Phonon or Pocket TTS
-voice, or a Pocket TTS language there. A new voice needs no other data if the
-pinned revision has its file.
+The client and asset locking share [profiles and stock voices](catalog.json).
+Add a profile, a Kokoro, Supertonic, Phonon or Pocket TTS voice, or a Pocket TTS
+language there. Check that the pinned model and engine support it.
 
 A model that an engine already runs also needs its pinned repository in
 [model-sources.json](model-sources.json). For another KittenTTS checkpoint, add
@@ -109,16 +109,28 @@ its files to `shared`, which both runners use:
 ```
 
 Then run `python3 -I -B engines/test_cuda.py ModelMetadata`. `lock_models.py` reads
-sizes and SHA-256 hashes from that commit and stops if a file is missing. Some Rust
-tests count voices and checkpoints, so update those counts. A new engine family
-needs runner code.
+sizes and SHA-256 hashes from that commit and stops if a file is missing. A new
+engine family needs runner code.
 
 Other voices, including Qwen 1.7B CustomVoice, the Whisper language modes
 and the 2B, 9B and 27B LLM combinations, require explicit developer selection.
 Memory groups and budgets are estimates for device
 testing. More parameters do not imply better replies or voice quality.
 
-`kokoro:82m` and its larger-LLM variants speak with the American English `af_heart` voice, or with `--voice` any of Kokoro's 37 voices in American or British English, Spanish, French, Italian or Brazilian Portuguese, the languages Parakeet hears. On a Mac, `kokoro:82m` also takes the 17 Hindi, Japanese and Mandarin voices and starts `kokoro:82m-whisper`, which hears them. A voice's first letter is its language; Qwen CustomVoice English entries use `Aiden`. The 2B entry uses Whisper tiny; other curated English entries use Parakeet. `phonon:31m-en` speaks on the CPU with its checkpoint's voice, or with `--voice` any of the 37 English voices in Phonon's voice catalog, named with dashes for spaces (`zoey`, `captain-silas-blackwater`), `supertonic:3` uses Supertonic 3's `M1` voice on ONNX Runtime's CPU provider, or with `--voice` any of its ten voice styles, `m1` to `m5` and `f1` to `f5`, and `chattts:en` uses one fixed ChatTTS speaker on the CPU. Each `pocket-tts:<config>` runs one Pocket TTS 4.0.1 stock config with its default voice on the CPU, or with `--voice` any of the SDK's 27 preset voices, which then speaks the config's language. Boubou downloads another preset's voice state for that config only when `--voice` names it. Each `kitten-tts:<checkpoint>` runs its ONNX checkpoint with `expr-voice-3-m` on the CPU, or with `--voice` any of its eight voices: by name on 0.8 checkpoints, where `expr-voice-3-m` is Bruno, and by ID on earlier ones. `boubou list` shows supported IDs.
+`boubou list` shows supported IDs. The bundled conversation profiles use these
+voices unless a preset or `--voice` selects another.
+
+- Kokoro uses `af_heart`. Parakeet hears American and British English, Spanish,
+  French, Italian and Brazilian Portuguese. On a Mac, `kokoro:82m` also takes
+  Hindi, Japanese and Mandarin voices and switches to `kokoro:82m-whisper`.
+- Qwen CustomVoice English profiles use `Aiden`. The 2B entry uses Whisper tiny.
+- Phonon uses its checkpoint's voice. Replace spaces with dashes in voice names
+  such as `captain-silas-blackwater`.
+- Supertonic uses `M1`. ChatTTS uses a single fixed speaker.
+- Pocket TTS uses the default voice of each config. Other stock voices speak
+  the same config's language.
+- KittenTTS uses `expr-voice-3-m`. Use a name on 0.8 checkpoints, where that
+  voice is Bruno, or a voice ID on earlier ones.
 
 Test the archive from outside the checkout on an idle Mac. Use the same new cache for every command. Test multi-turn conversation in the profile's language through the served page or Realtime API, audible interruption, a new turn, offline restart, and Ctrl+C for each model. Report the machine and measurements in [#5](https://github.com/runboubou/boubou/issues/5).
 
