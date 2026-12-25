@@ -238,7 +238,7 @@ fn ordinary_attributes(attributes: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn ordinary(info: &fs::Metadata) -> bool {
+pub(crate) fn ordinary(info: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     ordinary_attributes(info.file_attributes())
 }
