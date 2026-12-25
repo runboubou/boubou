@@ -31,7 +31,6 @@ REDIST_URL = (
 REDIST_DIR = "Contents/VC/Redist/MSVC/14.52.37025/x64/Microsoft.VC145"
 NLTK = "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/"
 ARCHIVES = {
-    "tokenizers/punkt_tab": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
     "taggers/averaged_perceptron_tagger_eng": "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
 }
 # Whole import packages only. Some pure wheels still open files relative to __file__.

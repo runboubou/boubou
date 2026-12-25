@@ -27,7 +27,7 @@ LICENSE_FILES = (
 # IDLE's history includes a copyright section and Tk ships logo usage terms with the images.
 CANDIDATES = (
     "py/Lib/ctypes/macholib/README.ctypes", "py/Lib/idlelib/CREDITS.txt", "py/Lib/idlelib/HISTORY.txt",
-    "py/Lib/idlelib/Icons/README.txt", "py/tcl/tk8.6/images/README", "py/nltk_data/tokenizers/punkt_tab/README",
+    "py/Lib/idlelib/Icons/README.txt", "py/tcl/tk8.6/images/README",
 )
 
 

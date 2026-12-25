@@ -29,7 +29,6 @@ REDIST = {
 
 # SHA-256 over the sorted relative names and binary file digests in each pinned zip.
 DATA = {
-    "tokenizers/punkt_tab": "c8826dbc8b867cb5d9482ebf7adb19a9fb1de4f206056eb936be31c2c974bcf8",
     "taggers/averaged_perceptron_tagger_eng": "23ec4dc45dceb41b05388544caa693adfcec99aa1f4f123fd056b7c7b93048ec",
 }
 
@@ -78,7 +77,9 @@ def _compiler_cache():
 
 
 def _missing(name):
-    raise LookupError(f"Missing bundled NLTK data: {name}")
+    # speech-to-speech asks for this sentence splitter on import. BouBou has its own and does not ship it.
+    if name != "punkt_tab":
+        raise LookupError(f"Missing bundled NLTK data: {name}")
 
 
 def _prepare_torch(root):
