@@ -100,7 +100,7 @@ const ADMITTING: Duration = Duration::from_millis(5);
 /// How long stopping gives admitted requests to answer before the runner stops and Boubou
 /// exits. Each notices the stop within `WAITING`.
 const LEAVING: Duration = Duration::from_secs(1);
-/// How long stopping lets an audio POST at the runner finish before cancelling it. With
+/// How long stopping lets audio POSTs and leased workers finish before cancelling them. With
 /// `LEAVING` and the runner's own 10 seconds, Boubou stops within launchd's 20.
 #[cfg(not(test))]
 const DRAIN: Duration = Duration::from_secs(5);
@@ -151,7 +151,9 @@ struct Desk {
     closing: Arc<AtomicBool>,
     /// Connections being answered, each counted by its [`Connection`].
     connections: AtomicUsize,
-    /// Set once stopping has waited long enough for the audio POST at the runner.
+    /// Local workers have independent leases and never take the shared seat.
+    working: AtomicUsize,
+    /// Set once stopping has waited long enough for running requests.
     cancelled: AtomicBool,
     /// Styles for what the gateway reports on stderr.
     ink: Ink,
@@ -1087,7 +1089,7 @@ pub struct Door {
 impl Drop for Door {
     fn drop(&mut self) {
         self.stop_admission();
-        // Let the audio POST at the runner finish, but not for long: then tell its program.
+        // Closing a conversation still leaves its worker to confirm idle.
         if let Some(desk) = self.desk.upgrade() {
             let until = Instant::now() + DRAIN;
             let posting = || {
@@ -1102,7 +1104,8 @@ impl Drop for Door {
                     DRAIN.as_secs()
                 );
             }
-            while posting() && Instant::now() < until {
+            while (posting() || desk.working.load(Ordering::SeqCst) != 0) && Instant::now() < until
+            {
                 thread::sleep(ADMITTING);
             }
             desk.cancelled.store(true, Ordering::SeqCst);
@@ -1319,6 +1322,7 @@ impl Door {
             headless,
             closing: Arc::default(),
             connections: AtomicUsize::new(0),
+            working: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             ink: ink.clone(),
         });

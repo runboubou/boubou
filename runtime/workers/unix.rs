@@ -570,7 +570,7 @@ impl Server {
         self.stopped = true;
         let deadline = Instant::now() + EXITING;
         loop {
-            if matches!(self.child.try_wait(), Ok(Some(_))) && group_gone(group) {
+            if self.exited() {
                 return Ok(());
             }
             ensure!(
@@ -579,6 +579,10 @@ impl Server {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    pub(super) fn exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_))) && group_gone(self.child.id() as libc::pid_t)
     }
 
     /// Stops a runner that was not stopped yet, and only prints a failure.

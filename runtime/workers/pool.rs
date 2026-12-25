@@ -17,10 +17,15 @@ pub struct Pool {
     capacity: u64,
     entries: Mutex<HashMap<Model, Entry>>,
 }
+
+type ExitCheck = Box<dyn FnMut() -> bool + Send>;
+
+#[derive(Default)]
 struct Entry {
     bytes: u64,
     idle: Option<(Server, Instant)>,
     loaded: bool,
+    pending: Option<ExitCheck>,
     #[cfg(windows)]
     footprint: super::windows::Footprint,
 }
@@ -71,17 +76,47 @@ impl Pool {
     }
 
     /// Keep the reservation while the process and its descendants are shutting down.
-    fn retire(&self, model: Model, mut worker: Server) {
+    fn retire(&self, model: Model, worker: Server) {
         #[cfg(windows)]
-        {
-            worker.cancel_component();
-            let _ = worker.stop();
+        worker.cancel_component();
+        if self.stop(model, worker).is_ok() {
+            self.forget(model);
         }
-        #[cfg(unix)]
-        if worker.stop().is_err() {
-            return;
+    }
+
+    fn stop(&self, model: Model, mut worker: Server) -> Result<()> {
+        worker.stop().inspect_err(|_| {
+            #[cfg(unix)]
+            self.defer(model, Box::new(move || worker.exited()));
+            #[cfg(windows)]
+            self.forget(model);
+        })
+    }
+
+    fn defer(&self, model: Model, check: ExitCheck) {
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get_mut(&model).unwrap();
+        entry.loaded = false;
+        entry.pending = Some(check);
+    }
+
+    // Only the thread that took the check can free the slot. Never repeat the
+    // stop signal: the original process group number may have been reused.
+    fn reap(&self) {
+        let pending: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|(&model, entry)| Some((model, entry.pending.take()?)))
+            .collect();
+        for (model, mut check) in pending {
+            if check() {
+                self.entries.lock().unwrap().remove(&model);
+            } else {
+                self.defer(model, check);
+            }
         }
-        self.forget(model);
     }
 
     fn forget(&self, model: Model) {
@@ -89,13 +124,17 @@ impl Pool {
         // start can leave a job behind even though no worker was returned.
         #[cfg(windows)]
         if super::windows::component_occupied(model) {
-            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
+            self.defer(
+                model,
+                Box::new(move || !super::windows::component_occupied(model)),
+            );
             return;
         }
         self.entries.lock().unwrap().remove(&model);
     }
 
     pub fn expire(&self, now: Instant) {
+        self.reap();
         let retired: Vec<_> = self
             .entries
             .lock()
@@ -118,6 +157,7 @@ impl Pool {
         bytes: u64,
         launch: impl FnOnce() -> Result<Server>,
     ) -> Result<Lease<'_>> {
+        self.reap();
         let mut worker = loop {
             let mut entries = self.entries.lock().unwrap();
             if entries.get(&model).is_some_and(|e| e.idle.is_none()) {
@@ -152,10 +192,7 @@ impl Pool {
                     model,
                     Entry {
                         bytes,
-                        idle: None,
-                        loaded: false,
-                        #[cfg(windows)]
-                        footprint: Default::default(),
+                        ..Entry::default()
                     },
                 );
                 break None;
@@ -173,9 +210,9 @@ impl Pool {
             self.retire(oldest, retired);
         };
         if worker.as_mut().is_none_or(|w| w.check().is_err()) {
-            if let Some(mut stale) = worker.take() {
+            if let Some(stale) = worker.take() {
                 self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
-                stale.stop()?;
+                self.stop(model, stale)?;
             }
             let started = launch().inspect_err(|_| self.forget(model))?;
             let mut entries = self.entries.lock().unwrap();
@@ -229,6 +266,41 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_exit_blocks_replacement_and_holds_capacity_only_until_confirmed() {
+        for expire in [false, true] {
+            let pool = Pool::new(8);
+            let model = Model::Speech;
+            pool.entries.lock().unwrap().insert(
+                model,
+                Entry {
+                    bytes: 5,
+                    loaded: true,
+                    ..Entry::default()
+                },
+            );
+            let (exited, check) = std::sync::mpsc::channel();
+            pool.defer(model, Box::new(move || check.try_recv().is_ok()));
+            let request = |id| pool.acquire(id, 4, || bail!("started")).err().unwrap();
+            assert!(!pool.loaded(model));
+            pool.expire(Instant::now() + KEEP_ALIVE);
+            assert!(matches!(
+                request(model).downcast_ref(),
+                Some(Unavailable::Busy)
+            ));
+            assert!(matches!(
+                request(Model::Transcription).downcast_ref(),
+                Some(Unavailable::Capacity)
+            ));
+            exited.send(()).unwrap();
+            if expire {
+                pool.expire(Instant::now());
+                assert!(pool.entries.lock().unwrap().is_empty());
+            }
+            assert_eq!(request(model).to_string(), "started");
+        }
+    }
 
     #[test]
     fn available_memory_already_excludes_resident_weights() {

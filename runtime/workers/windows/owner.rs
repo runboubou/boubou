@@ -21,7 +21,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf, absolute},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -98,32 +98,53 @@ impl Endpoint {
 }
 
 // Even a new owner in this process must wait for confirmed retirement of its role's job.
-// Leave the slot closed if job accounting fails or the watcher panics.
-static OCCUPIED: AtomicBool = AtomicBool::new(false);
-static SPEECH: AtomicBool = AtomicBool::new(false);
-static TRANSCRIPTION: AtomicBool = AtomicBool::new(false);
+// A watcher panic leaves the slot active. A timeout keeps the exact job for a later check.
+enum Slot {
+    Free,
+    Active,
+    Retiring(Arc<Job>),
+}
 
-fn component_slot(component: verify::Component) -> &'static AtomicBool {
+impl Slot {
+    fn occupied(&mut self) -> bool {
+        if let Self::Retiring(job) = self
+            && job.exited()
+        {
+            *self = Self::Free;
+        }
+        !matches!(self, Self::Free)
+    }
+}
+
+static OCCUPIED: Mutex<Slot> = Mutex::new(Slot::Free);
+static SPEECH: Mutex<Slot> = Mutex::new(Slot::Free);
+static TRANSCRIPTION: Mutex<Slot> = Mutex::new(Slot::Free);
+
+fn component_slot(component: verify::Component) -> &'static Mutex<Slot> {
     match component {
         verify::Component::Speech => &SPEECH,
         verify::Component::Transcription => &TRANSCRIPTION,
     }
 }
 
-fn retire(job: &Job, slot: &AtomicBool) -> Result<()> {
-    job.retire()?;
-    slot.store(false, Ordering::Release);
-    Ok(())
+fn retire(job: &Arc<Job>, slot: &Mutex<Slot>) -> Result<()> {
+    let result = job.retire();
+    *slot.lock().unwrap() = if result.is_ok() {
+        Slot::Free
+    } else {
+        Slot::Retiring(job.clone())
+    };
+    result
 }
 
 /// Whether the Realtime or selected T1 job of this process has not been retired yet.
 pub fn occupied() -> bool {
-    OCCUPIED.load(Ordering::Acquire)
+    OCCUPIED.lock().unwrap().occupied()
 }
 
 /// Whether this component's T1 job of this process has not been retired yet.
 pub fn component_occupied(component: verify::Component) -> bool {
-    component_slot(component).load(Ordering::Acquire)
+    component_slot(component).lock().unwrap().occupied()
 }
 
 /// The caller cancelled the runner, and its processes are gone.
@@ -292,7 +313,7 @@ impl<S> Owner<S> {
         root: &Path,
         decision: Option<verify::DecisionTarget>,
         link: bool,
-        slot: &'static AtomicBool,
+        slot: &'static Mutex<Slot>,
         cancelled: Arc<AtomicBool>,
         select: impl FnOnce() -> Result<Launch>,
     ) -> Result<()> {
@@ -300,10 +321,11 @@ impl<S> Owner<S> {
         let socket = Reservation::new()?;
         let endpoint = Endpoint::new(socket.address()?, link)?;
         let job = Arc::new(Job::new()?);
-        ensure!(
-            !slot.swap(true, Ordering::AcqRel),
-            "A previous T1 job has not retired."
-        );
+        {
+            let mut state = slot.lock().unwrap();
+            ensure!(!state.occupied(), "A previous T1 job has not retired.");
+            *state = Slot::Active;
+        }
         let launched = Running::launch(
             &job, root, decision, socket, endpoint, slot, cancelled, self.ended, select,
         );
@@ -532,7 +554,7 @@ impl Running {
         decision: Option<verify::DecisionTarget>,
         socket: Reservation,
         endpoint: Endpoint,
-        slot: &'static AtomicBool,
+        slot: &'static Mutex<Slot>,
         cancelled: Arc<AtomicBool>,
         ended: fn(Option<u32>),
         select: impl FnOnce() -> Result<Launch>,

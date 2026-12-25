@@ -22,6 +22,14 @@ pub(super) struct Request<'a, 'h> {
     pub access: Access,
 }
 
+struct Working<'a>(&'a AtomicUsize);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn models(runtime: &Runtime) -> Vec<Value> {
     let mut data = vec![input::model(DETECTOR, "detection", true, true)];
     for model in Model::supported() {
@@ -78,6 +86,12 @@ fn realtime_model(query: &str) -> Option<Model> {
 }
 
 impl Request<'_, '_> {
+    // Register before checking admission so shutdown either waits for us or refuses us.
+    fn begin(&self) -> Option<Working<'_>> {
+        self.desk.working.fetch_add(1, Ordering::SeqCst);
+        (!self.desk.closing()).then_some(Working(&self.desk.working))
+    }
+
     fn send(&self, stream: &mut impl Write, status: &str, body: Value) -> Result<()> {
         respond(
             stream,
@@ -98,6 +112,9 @@ impl Request<'_, '_> {
 
     fn failure(&self, stream: &mut impl Write, error: anyhow::Error) -> Result<()> {
         match error.downcast_ref::<Unavailable>() {
+            None if error.is::<boubou_runtime::Cancelled>() => {
+                Refusal::ShuttingDown.send(stream, self.cors, false)
+            }
             Some(Unavailable::Busy) => Refusal::Busy.send(stream, self.cors, false),
             Some(Unavailable::Capacity) => {
                 let error = json!({"code":"insufficient_capacity", "type":"server_error",
@@ -180,7 +197,7 @@ impl Request<'_, '_> {
             &mut client,
             self.socket,
             self.early,
-            &self.desk.cancelled,
+            &self.desk.closing,
         ) {
             Ok(body) => body,
             Err(end) => return finish(end, &mut client, self.socket, self.cors),
@@ -300,7 +317,10 @@ impl Request<'_, '_> {
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
         }
-        let lease = match self.runtime.run(model, share, stop) {
+        let Some(_working) = self.begin() else {
+            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+        };
+        let lease = match self.runtime.run(model, share, &self.desk.closing) {
             Ok(lease) => lease,
             Err(error) => return self.failure(&mut client, error),
         };
@@ -318,8 +338,11 @@ impl Request<'_, '_> {
     }
 
     fn realtime(&self, mut client: impl Stream + 'static, model: Model) -> Result<()> {
+        let Some(_working) = self.begin() else {
+            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+        };
         let stop = &self.desk.cancelled;
-        let lease = match self.runtime.run(model, None, stop) {
+        let lease = match self.runtime.run(model, None, &self.desk.closing) {
             Ok(lease) => lease,
             Err(error) => return self.failure(&mut client, error),
         };
