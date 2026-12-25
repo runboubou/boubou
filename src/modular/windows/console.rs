@@ -38,7 +38,7 @@ pub(crate) use desktop_setup::{Action as SetupAction, Bar, Controls, Page, Setup
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
-pub(crate) use desktop_state::{SILENT, Switch};
+pub(crate) use desktop_state::{SILENT, Switch, shorten};
 #[cfg(windows)]
 #[allow(unused_imports)] // The desktop app uses more of it.
 pub(crate) use desktop_trouble::{ATTENTION, Trouble, VoiceOff};
@@ -464,11 +464,17 @@ impl Source {
             Self::Download(home, release) => (home.clone(), *release),
         };
         let pin = release.index_sha256;
+        let shown = controls.card;
         let work = move |work: &desktop_setup::Work| {
             work.prepare(
                 &home,
                 pin,
-                |check| adapter::select(true, &check).map(|_| ()),
+                |check| {
+                    let card = adapter::find(true, &check);
+                    *(shown.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        card.as_ref().ok().map(ToString::to_string);
+                    card?.check(true)
+                },
                 |check, progress| install::install(&home, &release, check, progress),
                 |folder| {
                     let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));

@@ -6,7 +6,7 @@ use crate::shared::link::app::App;
 use crate::windows::log::{Event, Phase, note};
 use std::sync::{Mutex, PoisonError};
 
-/// The longest app ID that the menu shows in full, about as long as its other lines.
+/// The longest app ID that the switch shows in full, about as long as the menu's other lines.
 const LONGEST: usize = 48;
 
 /// Fixed words and names, or the checked ID of an app in the shared folder. No other text that a
@@ -47,7 +47,7 @@ pub(crate) struct Switch {
 impl Switch {
     /// The row in the menu. The dots say that a dialog follows.
     pub(crate) fn label(&self) -> String {
-        let app_id = shorten(&self.app_id);
+        let app_id = shorten(&self.app_id, LONGEST);
         if self.on {
             return format!("Voice in {app_id}");
         }
@@ -70,7 +70,7 @@ impl Showing {
     pub(super) fn tell(&self, app: Option<App>, switch: Option<Switch>, sink: &impl Sink) {
         let state = app.map_or(State::Preparing, |app| {
             let name = match app {
-                App::Shared(id) => Some(shorten(id)),
+                App::Shared(id) => Some(id.into()),
                 App::Named(game) => name(game).map(Into::into),
             };
             State::Connected(name, switch, !sink.silent())
@@ -96,12 +96,12 @@ impl Drop for Showing {
     }
 }
 
-/// An app ID is ASCII, so it can be cut anywhere.
-fn shorten(app_id: &str) -> String {
-    if app_id.len() <= LONGEST {
-        return app_id.into();
+/// At most this many characters of a name.
+pub(crate) fn shorten(name: &str, longest: usize) -> String {
+    if name.chars().count() <= longest {
+        return name.into();
     }
-    format!("{}…", &app_id[..LONGEST - 1])
+    name.chars().take(longest - 1).chain(['…']).collect()
 }
 
 #[cfg(test)]
@@ -121,8 +121,7 @@ mod tests {
         let menu: Menu = Box::leak(Box::default());
         let showing = Showing::new(menu);
         assert_eq!(says(menu), Some(State::Preparing));
-        let (full, long) = ("x".repeat(48), "x".repeat(64));
-        let short = format!("{}…", "x".repeat(47));
+        let long = "x".repeat(64);
         for (app, name) in [
             (App::Named("projectzomboid"), Some("Project Zomboid")),
             (App::Named("com.example.reader"), None),
@@ -133,8 +132,7 @@ mod tests {
             ),
             // Any app can take this ID.
             (App::Shared("projectzomboid"), Some("projectzomboid")),
-            (App::Shared(&full), Some(&*full)),
-            (App::Shared(&long), Some(&*short)),
+            (App::Shared(&long), Some(&*long)),
         ] {
             showing.tell(Some(app), None, &FakeSink::default());
             let connected = State::Connected(name.map(Into::into), None, true);

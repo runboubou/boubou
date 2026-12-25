@@ -47,6 +47,7 @@ impl Desk {
                 menu: Box::leak(Box::default()),
                 complete: Box::leak(Box::default()),
                 trouble: Box::leak(Box::default()),
+                card: Box::leak(Box::default()),
             },
             stop: AtomicBool::new(false),
             game: AtomicBool::new(false),
@@ -491,12 +492,15 @@ fn only_a_failed_connection_blames_the_internet() {
 }
 
 #[test]
-fn a_small_repair_has_a_size() {
-    let small = Setup::Downloading {
-        done: 100_000,
-        total: 300_000,
-    };
-    assert_eq!(small.line().unwrap(), "Downloading: 0 of 1 MB");
+fn a_download_shows_its_size_in_the_unit_of_its_total() {
+    for (done, total, line) in [
+        (100_000, 300_000, "Downloading: 0 of 1 MB"),
+        (12_900_000, 597_000_000, "Downloading: 12 of 597 MB"),
+        (12_000_000, 6_287_000_000, "Downloading: 0.0 of 6.3 GB"),
+        (2_389_000_000, 6_287_000_000, "Downloading: 2.4 of 6.3 GB"),
+    ] {
+        assert_eq!(Setup::Downloading { done, total }.line().unwrap(), line);
+    }
 }
 
 #[test]
@@ -551,92 +555,127 @@ fn a_test_reply_needs_words_and_sound() {
 }
 
 #[test]
-fn the_window_says_what_the_menu_says() {
-    let total = 4_300_000_000;
+fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
     let half = Setup::Downloading {
-        done: total / 2,
-        total,
+        done: 3_200_000_000,
+        total: 6_400_000_000,
     };
     let keep = "You can keep using your computer.";
     let pause = Some((Action::Pause, "Pause"));
-    for (setup, heading, detail, bar, amount, action) in [
+    let resume = Some((Action::Resume, "Resume"));
+    let step = |heading, detail: &str, bar, startup, action| Page {
+        card: "Example Card · 12 GB".into(),
+        heading,
+        detail: detail.into(),
+        bar,
+        startup,
+        action,
+        ..Page::default()
+    };
+    let done = |heading, detail| Page {
+        done: true,
+        ..step(heading, detail, Bar::Hidden, false, None)
+    };
+    let ready = done(
+        "BouBou is ready.",
+        "Go back to your app. You can reopen BouBou from the Start menu.",
+    );
+    let connected = |app: Option<&str>| State::Connected(app.map(Into::into), None, true);
+    let long = "x".repeat(64);
+    let card = || Some("Example Card · 12 GB".into());
+    for (setup, state, page) in [
         (
-            Setup::Checking,
-            "Checking your computer",
-            keep,
-            Bar::Busy,
-            "",
-            pause,
-        ),
-        (
-            Setup::Standby,
-            "BouBou is installed.",
-            "Open an app that uses BouBou. The download starts then.",
-            Bar::Hidden,
-            "",
+            Some(Setup::Checking),
             None,
+            step("Checking your computer", keep, Bar::Busy, true, pause),
         ),
         (
-            Setup::CheckingFiles,
-            "Checking files",
-            keep,
-            Bar::Busy,
-            "",
-            pause,
-        ),
-        (
-            half,
-            "Getting ready",
-            keep,
-            Bar::Percent(50),
-            "Downloading: 2150 of 4300 MB (50%)",
-            pause,
-        ),
-        (
-            Setup::Testing,
-            "Trying a local reply",
-            keep,
-            Bar::Busy,
-            "",
-            pause,
-        ),
-        (
-            Setup::Paused,
-            "Paused",
-            "Your progress is saved.",
-            Bar::Hidden,
-            "",
-            Some((Action::Resume, "Resume")),
-        ),
-        (
-            Setup::Ready,
-            "BouBou is ready.",
-            "You can reopen BouBou from the notification area or the Start menu.",
-            Bar::Hidden,
-            "",
+            Some(Setup::Standby),
             None,
+            step(
+                "BouBou is installed.",
+                "Open an app that uses BouBou. The download starts then.",
+                Bar::Hidden,
+                true,
+                None,
+            ),
+        ),
+        (
+            Some(Setup::CheckingFiles),
+            None,
+            step("Checking files", keep, Bar::Busy, true, pause),
+        ),
+        (
+            Some(half),
+            None,
+            Page {
+                amount: "3.2 of 6.4 GB".into(),
+                ..step("Getting ready", keep, Bar::Percent(50), true, pause)
+            },
+        ),
+        (
+            Some(Setup::Paused),
+            None,
+            step(
+                "Paused",
+                "Your progress is saved.",
+                Bar::Hidden,
+                true,
+                resume,
+            ),
+        ),
+        (
+            Some(Setup::Testing),
+            None,
+            step(
+                "Trying a local reply",
+                "Sound and microphone are off.",
+                Bar::Busy,
+                false,
+                pause,
+            ),
+        ),
+        (Some(Setup::Ready), None, ready),
+        (
+            None,
+            None,
+            done(
+                "BouBou is running.",
+                "You can reopen it from the Start menu.",
+            ),
+        ),
+        (
+            Some(Setup::Ready),
+            Some(State::Preparing),
+            done("Preparing", "BouBou is loading for your app."),
+        ),
+        (
+            Some(Setup::Ready),
+            Some(connected(Some(&long))),
+            done("Connected", &long),
+        ),
+        (
+            None,
+            Some(connected(None)),
+            done("Connected", "An app is using BouBou."),
         ),
     ] {
-        let page = Page {
-            heading,
-            detail: detail.into(),
-            bar,
-            amount: amount.into(),
-            action,
-            closes: setup == Setup::Ready,
-        };
-        assert_eq!(Page::new(None, setup), page);
+        assert_eq!(Page::new(None, setup, state.as_ref(), card()), page);
         for (trouble, retry) in [
             (Trouble::Damaged, "Repair"),
             (Trouble::Space(NoSpace(1)), "Try again"),
         ] {
-            let page = Page {
-                heading: "Needs attention",
-                detail: format!("{}\n{}", trouble.cause(), trouble.advice()),
-                action: Some((Action::TryAgain, retry)),
-                ..Page::default()
-            };
-            assert_eq!(Page::new(Some(trouble), setup), page);
+            let page = step(
+                "Needs attention",
+                &format!("{}\n{}", trouble.cause(), trouble.advice()),
+                Bar::Hidden,
+                false,
+                Some((Action::TryAgain, retry)),
+            );
+            assert_eq!(
+                Page::new(Some(trouble), setup, state.as_ref(), card()),
+                page
+            );
         }
     }
 }

@@ -205,18 +205,20 @@ steps, error codes, the runner's exit status, where a panic happened and how lon
 replies took. It has no speech, text, app names or paths, and BouBou uploads
 nothing.
 
-Until the runner is ready, a small window shows the same with a progress bar. It
+Until the runner is ready, a small window shows the same with a progress bar, the
+graphics card, also one that BouBou cannot run on, and **Start with Windows**. It
 opens when a person starts the app, but not when Windows or a silent Setup does,
 which pass `--background`. **Run in background**, Esc and closing hide it, and
 the setup goes on. Start the app again or choose **Show setup** in the menu to
-bring it back. It closes by itself once BouBou is ready.
+bring it back. It closes by itself once BouBou is ready. From then on that row is
+**Show status**, with the connected app beside it, and the window has the full name.
 
 An ordinary launch offers typing and spoken replies, but
 [no voice](#answer-games-from-the-desktop-app).
 
 ### Uninstall the desktop app
 
-Quit the game, then open Windows Settings > Apps > Installed apps > BouBouApp and
+Quit the game, then open Windows Settings > Apps > Installed apps > BouBou and
 choose **Uninstall**. BouBou says how large the downloaded models are and asks
 whether to keep them. **Cancel** changes nothing. While a game uses BouBou, it
 refuses to uninstall.

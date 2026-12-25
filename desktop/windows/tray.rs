@@ -12,7 +12,7 @@ use crate::{
     shared::link,
     windows::console::{
         ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status,
-        Switch, Trouble, VoiceOff,
+        Switch, Trouble, VoiceOff, shorten,
     },
 };
 use std::{
@@ -72,9 +72,11 @@ const TRY_ACTIONS_AGAIN: usize = 6;
 const VOICE: usize = 7;
 const PAUSE: usize = 8;
 const RESUME: usize = 9;
-const SHOW_SETUP: usize = 10;
+const SHOW: usize = 10;
 const OPEN_REPORTS: usize = 11;
 const LICENSES: usize = 12;
+/// The longest app name beside **Show status**. The window shows all of it.
+const LONGEST: usize = 24;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -93,6 +95,8 @@ pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
 /// Whether that runner was complete at the last check.
 static COMPLETE: AtomicBool = AtomicBool::new(false);
+/// The graphics card that setup found.
+static CARD: Mutex<Option<String>> = Mutex::new(None);
 /// Whether the person paused that setup.
 pub(super) static PAUSED: AtomicBool = AtomicBool::new(false);
 pub(super) const CONTROLS: Controls = Controls {
@@ -100,6 +104,7 @@ pub(super) const CONTROLS: Controls = Controls {
     menu: &SETUP,
     complete: &COMPLETE,
     trouble: &TROUBLE,
+    card: &CARD,
 };
 /// Whether the person allows action assistance. Off until the stored choice is read.
 pub(super) static ASSISTANCE: AtomicBool = AtomicBool::new(false);
@@ -128,7 +133,7 @@ pub(super) fn explain(trouble: Trouble) {
 }
 
 /// Shows the icon and runs the message loop until Quit or the end of the session. A `check` quits
-/// at once. An app that prepares its runner shows that in a window, but not by itself in the
+/// at once. An app that prepares its runner shows that in the window, but not by itself in the
 /// `background`.
 pub(super) fn run(check: bool, background: bool) -> io::Result<()> {
     let class = wide(CLASS);
@@ -179,13 +184,7 @@ pub(super) fn run(check: bool, background: bool) -> io::Result<()> {
         if check {
             PostMessageW(window, WM_CLOSE, 0, 0);
         }
-        if SETUP
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-        {
-            window::start(background);
-        }
+        window::start(background);
         let mut message: MSG = mem::zeroed();
         loop {
             match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
@@ -295,9 +294,10 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
-/// The rows: the name and state, the connected game, what is wrong and what to do about it, the
-/// switches, the reports folder, the license texts, then Quit. A connected app in the shared folder
-/// that asks for voice has a switch too. `unfinished` adds a row for the setup window.
+/// The rows: the name and state, what is wrong and what to do about it, the window with the connected
+/// app beside it, the switches, the reports folder, the license texts, then Quit. A connected app in
+/// the shared folder that asks for voice has a switch too. While the setup is `unfinished`, the
+/// window is called after it.
 /// While games get no answer, `trouble` hides `state` and `voice_off`. `setup` shows without both.
 /// `actions` shows only while a game is connected.
 #[allow(clippy::too_many_arguments)]
@@ -322,15 +322,13 @@ unsafe fn fill(
             (None, None, Some(setup)) => format!("BouBou\t{}", setup.name()),
             (None, None, None) => "BouBou".into(),
         };
-        let name = wide(&name);
-        let quit = wide("Quit BouBou");
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
         let say = |lines: &[&str]| {
             for line in lines {
-                // Nothing to choose, but not grayed, so it stays easy to read.
+                // Nothing to choose. Windows 11 draws it gray, as any row that is off.
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
             }
         };
+        say(&[&name]);
         if let Some(trouble) = trouble {
             say(&[trouble.cause(), &trouble.advice()]);
             if let Some(retry) = trouble.retry() {
@@ -350,13 +348,8 @@ unsafe fn fill(
                     AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
                 }
             }
-            if let Some(State::Connected(game, _, sound)) = state {
-                if let Some(game) = game {
-                    say(&[game]);
-                }
-                if !sound {
-                    say(&SILENT);
-                }
+            if let Some(State::Connected(_, _, false)) = state {
+                say(&SILENT);
             }
             if let Some(voice_off) = voice_off {
                 say(&[voice_off.cause(), voice_off.advice()]);
@@ -375,10 +368,15 @@ unsafe fn fill(
                 }
             }
         }
-        if unfinished {
-            AppendMenuW(menu, MF_STRING, SHOW_SETUP, wide("Show setup").as_ptr());
-        }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let show = match (trouble, state) {
+            _ if unfinished => "Show setup".into(),
+            (None, Some(State::Connected(Some(app), ..))) => {
+                format!("Show status\t{}", shorten(app, LONGEST))
+            }
+            _ => "Show status".into(),
+        };
+        AppendMenuW(menu, MF_STRING, SHOW, wide(&show).as_ptr());
         let switch = |id, text, on| {
             let checked = if on { MF_CHECKED } else { 0 };
             AppendMenuW(menu, MF_STRING | checked, id, wide(text).as_ptr());
@@ -397,7 +395,7 @@ unsafe fn fill(
         AppendMenuW(menu, MF_STRING, OPEN_REPORTS, reports.as_ptr());
         AppendMenuW(menu, MF_STRING, LICENSES, wide("Licenses").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
+        AppendMenuW(menu, MF_STRING, QUIT, wide("Quit BouBou").as_ptr());
     }
 }
 
@@ -467,7 +465,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             // The window comes to the front.
-            SHOW_SETUP if window::show() => {}
+            SHOW if window::show() => {}
             // Settings comes to the front. If it can't open, this ends like Escape.
             START_WITH_WINDOWS if toggle_startup(window, &keys, startup) => {}
             MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
@@ -532,7 +530,7 @@ fn change_voice(window: HWND, state: Option<State>, from: From, previous: HWND) 
 
 /// The menu shows the result the next time it opens. Windows settings keep a choice made there,
 /// so BouBou opens them instead. `true` if they come to the front.
-fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
+pub(super) fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
     let _ = match current {
         Startup::On => startup::turn_off(keys),
         Startup::Off => startup::command().and_then(|command| startup::turn_on(keys, &command)),
@@ -759,6 +757,7 @@ mod tests {
             [
                 row("BouBou", 0),
                 row("", 0),
+                row("Show status", SHOW),
                 row("Start with Windows", START_WITH_WINDOWS),
                 row("Action assistance", ACTION_ASSISTANCE),
                 row("", 0),
@@ -802,31 +801,40 @@ mod tests {
             row(VoiceOff::Missing.cause(), 0),
             row(VoiceOff::Missing.advice(), 0),
         ];
-        for (state, said) in [
-            (State::Preparing, vec![row("BouBou\tPreparing", 0)]),
+        let connected = |app: Option<&str>| State::Connected(app.map(Into::into), None, true);
+        let (full, long) = ("x".repeat(24), "x".repeat(64));
+        let short = format!("Show status\t{}…", "x".repeat(23));
+        for (state, name, below, show) in [
+            (State::Preparing, "Preparing", vec![], "Show status"),
+            (connected(None), "Connected", vec![], "Show status"),
             (
-                State::Connected(None, None, true),
-                vec![row("BouBou\tConnected", 0)],
+                connected(Some("Project Zomboid")),
+                "Connected",
+                vec![],
+                "Show status\tProject Zomboid",
             ),
             (
-                State::Connected(Some("Project Zomboid".into()), None, true),
-                vec![row("BouBou\tConnected", 0), row("Project Zomboid", 0)],
+                connected(Some(&full)),
+                "Connected",
+                vec![],
+                &*format!("Show status\t{full}"),
             ),
+            (connected(Some(&long)), "Connected", vec![], &*short),
             (
                 State::Connected(None, None, false),
-                vec![
-                    row("BouBou\tConnected", 0),
-                    row(SILENT[0], 0),
-                    row(SILENT[1], 0),
-                ],
+                "Connected",
+                vec![row(SILENT[0], 0), row(SILENT[1], 0)],
+                "Show status",
             ),
         ] {
             let mut expected = rows(None, None, None);
-            let below = said.len();
-            expected.splice(..1, said);
+            expected[0] = row(&format!("BouBou\t{name}"), 0);
+            // Nothing else moves when an app connects.
+            expected[2] = row(show, SHOW);
+            let after = 1 + below.len();
+            expected.splice(1..1, below);
             assert_eq!(rows(None, Some(&state), None), expected);
-            // Why the game has no voice comes after its name.
-            expected.splice(below..below, voice.clone());
+            expected.splice(after..after, voice.clone());
             assert_eq!(rows(None, Some(&state), voice_off), expected);
 
             assert_eq!(
@@ -839,33 +847,24 @@ mod tests {
     #[test]
     fn the_menu_says_how_far_the_setup_is_until_a_game_or_a_trouble_comes() {
         let total = 4_300_000_000;
-        let done = 12_000_000;
-        let show = row("Show setup", SHOW_SETUP);
+        let done = 1_200_000_000;
         for (setup, said) in [
             (
                 Setup::Checking,
-                vec![
-                    row("BouBou\tChecking", 0),
-                    row("Pause", PAUSE),
-                    show.clone(),
-                ],
+                vec![row("BouBou\tChecking", 0), row("Pause", PAUSE)],
             ),
-            (
-                Setup::Standby,
-                vec![row("BouBou\tStandby", 0), show.clone()],
-            ),
+            (Setup::Standby, vec![row("BouBou\tStandby", 0)]),
             (
                 Setup::Downloading { done, total },
                 vec![
                     row("BouBou\tPreparing", 0),
-                    row("Downloading: 12 of 4300 MB", 0),
+                    row("Downloading: 1.2 of 4.3 GB", 0),
                     row("Pause", PAUSE),
-                    show.clone(),
                 ],
             ),
             (
                 Setup::Testing,
-                vec![row("BouBou\tTesting", 0), row("Pause", PAUSE), show.clone()],
+                vec![row("BouBou\tTesting", 0), row("Pause", PAUSE)],
             ),
             (
                 Setup::Paused,
@@ -873,20 +872,23 @@ mod tests {
                     row("BouBou\tPaused", 0),
                     row("Your progress is saved.", 0),
                     row("Resume", RESUME),
-                    show.clone(),
                 ],
             ),
             (Setup::Ready, vec![row("BouBou\tReady", 0)]),
         ] {
+            let show = if setup == Setup::Ready {
+                "Show status"
+            } else {
+                "Show setup"
+            };
             let mut expected = rows(None, None, None);
+            expected[2] = row(show, SHOW);
             expected.splice(..1, said);
             assert_eq!(rows_of(None, Some(setup), None, None, None), expected);
             // The window stays in reach when the setup fails.
             let trouble = Some(Trouble::Download);
             let mut expected = rows(trouble, None, None);
-            if setup != Setup::Ready {
-                expected.insert(4, show.clone());
-            }
+            expected[5] = row(show, SHOW);
             assert_eq!(rows_of(trouble, Some(setup), None, None, None), expected);
             // A game comes only after the setup.
             let state = Some(&State::Preparing);
@@ -927,8 +929,8 @@ mod tests {
                 said.push(row("Try again", TRY_ACTIONS_AGAIN));
             }
             let mut expected = rows(None, connected, voice_off);
-            // After the header, the game and the two rows about voice.
-            expected.splice(4..4, said);
+            // After the header and the two rows about voice.
+            expected.splice(3..3, said);
             let actions = Some(actions);
             assert_eq!(rows_with(None, connected, voice_off, actions), expected);
 
