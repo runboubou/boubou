@@ -290,12 +290,12 @@ fn an_embedded_host_serves_only_its_requested_text_session() {
     let epoch = "k3h9x0qa";
     let mut greeting = hello(epoch);
     greeting["talk_key"] = json!(true);
-    greeting["profiles"] = json!([desktop::PROFILE]);
+    greeting["profiles"] = json!([boubou_runtime::offered::default_profile()]);
     app(&mailbox, 2, [greeting]);
     assert_eq!(link.poll(None).unwrap(), None);
     app(&mailbox, 2, [status(epoch, 2, 0)]);
     let profile = link.poll(None).unwrap().unwrap();
-    assert_eq!(profile, desktop::PROFILE);
+    assert_eq!(profile, boubou_runtime::offered::default_profile());
     assert_eq!(
         link.poll(Some(("unrelated", &mut host))).unwrap(),
         Some(profile)

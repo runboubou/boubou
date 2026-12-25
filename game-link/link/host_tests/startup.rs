@@ -433,11 +433,11 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
             }
             thread::sleep(Duration::from_millis(500));
             assert!(mac::Setup::begun(setup).is_none());
-            let window = window.lock().unwrap();
+            let initial = window.lock().unwrap();
             let said = [Status::Checking, Status::Standby];
-            assert!(window.chunks(2).all(|shown| *shown == said));
-            assert_eq!(window.len(), if opened { 4 } else { 0 });
-            drop(window);
+            assert!(initial.chunks(2).all(|shown| *shown == said));
+            assert_eq!(initial.len(), if opened { 4 } else { 0 });
+            drop(initial);
 
             let reader = home.add(READER);
             let mut reading = App::hello(&reader, 2, READER, EPOCH);
