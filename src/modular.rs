@@ -4193,7 +4193,7 @@ with open(folder + "/copies", "a") as copies:
             .unwrap();
         assert_eq!(
             weights.sha256,
-            "0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936"
+            "86c141694f902d927814f99f10480cb5ef509126ae59d11db040e43013af75df"
         );
         assert_eq!(files.len(), 9);
         assert_eq!(decision_part(&cache).files.len(), files.len());

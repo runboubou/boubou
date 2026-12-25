@@ -1,5 +1,5 @@
 {
-  "revision": "f50347678cee47873fd48798b8ccfbcca63b3414",
+  "revision": "c728641eaf1cd3f1be77503b41378a517d3ccbdf",
   "files": [
     {
       "path": "LICENSE",
@@ -8,17 +8,17 @@
     },
     {
       "path": "NOTICE",
-      "sha256": "3a7ede26a8797f1aafebb32f8947ab6eb293e0f7a5d0e08ccb00be89c139a883",
+      "sha256": "acdf1612c84cfe1332235e19f324ba81c7861f24b9f3ba65cdb40a237bbfad4e",
       "size": 567
     },
     {
       "path": "README.md",
-      "sha256": "10b3f0ba786f216d01543e653a084a3d0f8009f346834d6039a2947858d8e0ce",
-      "size": 3751
+      "sha256": "7e833ab80fba915a9c00484a7c19a63e9146e1af4c3de51957a2048e3986c532",
+      "size": 4194
     },
     {
       "path": "boubou.json",
-      "sha256": "ce788e0678e48716471b8eff544d2e01bf05f52a8e9e024f130bb40c30a1f69d",
+      "sha256": "887d73fad0f48401972d49cc9f5a3b6386c7ae8ae1321ae551f9f0cbc65d3add",
       "size": 843
     },
     {
@@ -33,7 +33,7 @@
     },
     {
       "path": "model.safetensors",
-      "sha256": "0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936",
+      "sha256": "86c141694f902d927814f99f10480cb5ef509126ae59d11db040e43013af75df",
       "size": 596074556
     },
     {

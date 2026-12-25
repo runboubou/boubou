@@ -57,7 +57,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.state = self.service._state(self.session)
         self.cfg = self.state.runtime_config
         self.unit = SimpleNamespace(service=self.service, cancel_scope=CancelScope(), text_prompt_queue=prompts)
-        self.model = Mock(threshold=0.13)
+        self.model = Mock(threshold=0.16)
         self.load = Mock(return_value=self.model)
         self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load)
 
@@ -201,7 +201,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.model.score.return_value = (0.01, 0)
         self.assertEqual(actions.resolve(self.pending(revision=1)), ([], "none"))
         chat.replace_user_message_text(user.id, "Start the speaker.")
-        self.model.score.return_value = (0.13, 0)
+        self.model.score.return_value = (0.16, 0)
         self.assertEqual(actions.resolve(self.pending(revision=2)), ([TALK], "assisted"))
         self.assertEqual(self.model.score.call_args.args[2], "Platform 5.")
         for revision in (2, 1, None):
