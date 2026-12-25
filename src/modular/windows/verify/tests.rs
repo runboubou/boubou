@@ -564,13 +564,14 @@ fn answer(listener: &TcpListener, response: &str) -> (String, TcpStream) {
 fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
     for changed in [false, true] {
         let f = Fixture::new();
-        let root = f.home.join("Action");
-        fs::create_dir(&root)?;
+        let revision = crate::windows::decision::package().revision;
+        let root = prepare::folder(&f.home.join("decision"), &revision);
+        fs::create_dir_all(&root)?;
         let package = install_fixture(&root);
         let notice = root.join("NOTICE");
         fs::write(&notice, b"BROKEN")?;
         // An earlier job has received this file, but it is damaged.
-        let staging = f.home.join("Action.download");
+        let staging = prepare::staging(&root);
         fs::create_dir(&staging)?;
         fs::rename(root.join("LICENSE"), staging.join("LICENSE"))?;
         fs::write(staging.join("LICENSE"), b"DAMAGED")?;
