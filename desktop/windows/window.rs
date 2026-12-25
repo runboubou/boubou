@@ -613,6 +613,9 @@ mod tests {
     /// One test, because all windows of a process share what they show.
     #[test]
     fn a_real_window_shows_each_page() {
+        // On a scaled monitor, Windows would give this thread other sizes than the window has.
+        // SAFETY: the call changes only this thread, which ends with the test.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let window = create();
         assert!(!window.is_null());
         let (done, total) = (999_000_000_000, 1_000_000_000_000);
@@ -673,10 +676,19 @@ mod tests {
                 to.bottom = to.top + size_there.cy;
                 let both = dpi << 16 | dpi;
                 SendMessageW(window, WM_DPICHANGED, both, (&raw const to) as LPARAM);
-                let mut content: RECT = mem::zeroed();
-                GetClientRect(window, &mut content);
-                let (width, height) = size(LINE.load(Ordering::Relaxed));
-                assert!(content.right >= width && content.bottom >= height, "{dpi}");
+                let line = LINE.load(Ordering::Relaxed);
+                let mut place: RECT = mem::zeroed();
+                GetWindowRect(window, &mut place);
+                let there = (place.right - place.left, place.bottom - place.top);
+                let (width, height) = outer(line, dpi as u32);
+                assert!(there.0 >= width && there.1 >= height, "{dpi}: {there:?}");
+                // The message alone does not change the frame, which keeps the scale of the real monitor.
+                if dpi as u32 == GetDpiForWindow(window) {
+                    let mut content: RECT = mem::zeroed();
+                    GetClientRect(window, &mut content);
+                    let (width, height) = size(line);
+                    assert!(content.right >= width && content.bottom >= height, "{dpi}");
+                }
             }
             // Opened again with nothing new to say, it still closes by itself.
             *CONTROLS.menu.lock().unwrap() = Some(Setup::Ready);

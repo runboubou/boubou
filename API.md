@@ -519,7 +519,15 @@ Stop playback. Send `response.cancel` once for an active reply and wait for its 
 - If it finished with a function call, return a `function_call_output` for each `call_id`. `response.create` fails with `function_call_output_pending` only while the conversation ends with a result and another call since the user's last message has none. Otherwise the reply starts, and the model is told which calls still run.
 - With the decision model on, a cancel can arrive before `response.created`. No event follows for that request, and you can send the next one.
 
-If the user stops a reply before any of it was heard, the next reply is told that the request was cancelled, so it answers only the new message. This applies to typed requests, and to spoken ones if your app ends each turn itself with `turn_detection: null`. When the runner detects the end of speech, a cancel can also mean that the user paused and went on. Then the next reply answers both messages. To withdraw a request completely, delete its message with `conversation.item.delete`.
+If the user stops a reply before any of it was heard, the next reply is told that the request was cancelled, so it answers only the new message. This applies to typed requests, and to spoken ones if your app ends each turn itself with `turn_detection: null`. When the runner detects the end of speech, a cancel can also mean that the user paused and went on. Then the next reply answers both messages.
+
+If the user really stopped the reply, for example with a stop button, say so with this exact `event_id`:
+
+```json
+{"type": "response.cancel", "event_id": "boubou-stopped"}
+```
+
+Then the next reply is told that this request was cancelled too. Keep the plain cancel for a user who goes on speaking. To withdraw a request completely, delete its message with `conversation.item.delete`.
 
 On modular profiles, you can send the next `response.create` as soon as the cancelled reply ends. Generation waits for the previous model and speech workers to finish, even for text-only requests outside the conversation. You can cancel a waiting reply the same way.
 
