@@ -34,7 +34,6 @@ fn noncommercial_terms_come_first_and_stay_out_of_stdout() {
             .env("HOME", &home)
             .env("BOUBOU_HOME", home.join("cache"))
             .env("BOUBOU_VOICES_DIR", home.join("voices"))
-            .env("BOUBOU_NO_UPDATE_CHECK", "1")
             .output()
             .unwrap()
     };

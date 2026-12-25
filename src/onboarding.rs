@@ -2,7 +2,7 @@ use crate::tui::{self, BOLD, DIM, Paint, RESET, REVERSE};
 use crate::{
     Cancelled, modular,
     profiles::{self, Model, Profile},
-    progress, update,
+    progress,
 };
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::{
@@ -392,7 +392,7 @@ impl Setup {
                 format!("{stt} → {} → {}", preset.llm, preset.tts)
             },
         );
-        let mut command = format!("{} run {id}", update::program());
+        let mut command = format!("boubou run {id}");
         if let Some(language) = self.language {
             command.push_str(&format!(" --language {language}"));
         }
@@ -570,30 +570,7 @@ fn parse_selection(text: &str, cache: &Path) -> Result<Selection> {
     let words =
         shlex::split(text).context("The command has an unfinished quote. Paste it again.")?;
     let mut args = words.as_slice();
-    if args.first().is_some_and(|s| s == "npx") {
-        args = &args[1..];
-        while let Some(option) = args.first() {
-            match option.as_str() {
-                "--yes" | "-y" => args = &args[1..],
-                "--cache" if args.len() >= 2 => args = &args[2..],
-                _ => break,
-            }
-        }
-        let package = args.first().context("The command is missing boubou.")?;
-        ensure!(
-            package == "boubou"
-                || package
-                    .strip_prefix("boubou@")
-                    .is_some_and(|s| !s.is_empty()),
-            "Paste a Boubou command from the model library."
-        );
-        args = &args[1..];
-        ensure!(
-            args.first().is_some_and(|s| s == "run"),
-            "Use a model name or a boubou run command."
-        );
-        args = &args[1..];
-    } else if args.first().is_some_and(|s| s == "boubou") {
+    if args.first().is_some_and(|s| s == "boubou") {
         ensure!(
             args.get(1).is_some_and(|s| s == "run"),
             "Use a model name or a boubou run command."
@@ -770,14 +747,13 @@ pub fn explain_failure(error: anyhow::Error) -> anyhow::Error {
     }
     error.context(format!(
         "Voice chat could not start or continue. Close other apps if memory is low. \
-         Check the connection for download failures, or {}. Then run `{}` again to recheck \
+         Check the connection for download failures, or {}. Then run `boubou` again to recheck \
          this {COMPUTER} and resume verified downloads. Details below",
         if cfg!(target_os = "macos") {
             "microphone access in System Settings > Privacy & Security > Microphone"
         } else {
             "that a microphone is connected"
-        },
-        update::program()
+        }
     ))
 }
 
@@ -807,7 +783,6 @@ fn wrap_details(details: &[String], columns: usize, mut spare: usize) -> Vec<Str
 struct Screen {
     signals: Vec<(libc::c_int, libc::sigaction)>,
     paint: Paint,
-    update_notice: Option<String>,
 }
 
 /// Where the last frame put clickable things.
@@ -836,7 +811,6 @@ impl Screen {
         let mut screen = Self {
             signals: Vec::new(),
             paint: Paint::detect(),
-            update_notice: None,
         };
         // Only the prompt temporarily owns these handlers; run retains its existing Ctrl+C path.
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -890,7 +864,6 @@ impl Screen {
         title: &str,
         details: &[String],
     ) -> Result<()> {
-        self.update_notice = update::message();
         let lines = tui::header(
             self.paint,
             size.0 as usize,
@@ -911,25 +884,10 @@ impl Screen {
             self.put(out, size.1, y, &line)?;
         }
         self.put(out, size.1, y, "")?;
-        if let Some(notice) = self.update_notice.as_deref() {
-            let (version, command) = notice.split_once(". Run: ").unwrap_or((notice, ""));
-            for line in [version.to_owned(), format!("Run: {command}")] {
-                self.put(
-                    out,
-                    size.1,
-                    y,
-                    &format!(
-                        "  {}{}",
-                        self.paint.fg(tui::ACCENT),
-                        tui::fit(&line, usize::from(size.0).saturating_sub(4))
-                    ),
-                )?;
-            }
-        }
         Ok(())
     }
 
-    fn event(&self) -> Result<Option<Event>> {
+    fn event(&self) -> Result<Event> {
         loop {
             if INTERRUPTED.load(Ordering::Relaxed) {
                 return Err(Cancelled.into());
@@ -945,10 +903,7 @@ impl Screen {
                         return Err(Cancelled.into());
                     }
                 }
-                return Ok(Some(event));
-            }
-            if update::message() != self.update_notice {
-                return Ok(None);
+                return Ok(event);
             }
         }
     }
@@ -1125,7 +1080,7 @@ impl Screen {
                     .is_some_and(|(top, bottom)| (top..=bottom).contains(&y))
             };
             match self.event()? {
-                Some(Event::Key(key)) => match key.code {
+                Event::Key(key) => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         selected = (selected + rows.len() - 1) % rows.len()
                     }
@@ -1138,7 +1093,7 @@ impl Screen {
                     KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
                     _ => {}
                 },
-                Some(Event::Mouse(mouse)) => {
+                Event::Mouse(mouse) => {
                     hover = hit_row(mouse.row);
                     confirm_hover = on_confirm(mouse.row);
                     match mouse.kind {
@@ -1154,7 +1109,7 @@ impl Screen {
                         _ => {}
                     }
                 }
-                Some(Event::Resize(..)) => execute!(io::stdout(), Clear(ClearType::All))?,
+                Event::Resize(..) => execute!(io::stdout(), Clear(ClearType::All))?,
                 _ => {}
             }
         }
@@ -1232,7 +1187,7 @@ impl Screen {
             stdout.flush()?;
             drop(stdout);
             match self.event()? {
-                Some(Event::Key(key)) => match key.code {
+                Event::Key(key) => match key.code {
                     KeyCode::Enter => return Ok(true),
                     KeyCode::Esc => return Ok(false),
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1250,10 +1205,10 @@ impl Screen {
                     }
                     _ => {}
                 },
-                Some(Event::Paste(paste)) if text.len() + paste.len() <= 1024 => {
+                Event::Paste(paste) if text.len() + paste.len() <= 1024 => {
                     text.extend(paste.chars().filter(|c| !c.is_control()));
                 }
-                Some(Event::Resize(..)) => execute!(io::stdout(), Clear(ClearType::All))?,
+                Event::Resize(..) => execute!(io::stdout(), Clear(ClearType::All))?,
                 _ => {}
             }
         }
@@ -1378,9 +1333,8 @@ mod tests {
         let screen = Screen {
             signals: Vec::new(),
             paint: Paint::detect(),
-            update_notice: None,
         };
-        let mandarin = "npx boubou@beta run qwen3-tts:0.6b-customvoice-whisper --language zh";
+        let mandarin = "boubou run qwen3-tts:0.6b-customvoice-whisper --language zh";
         for (command, lines) in [("boubou run pocket-tts:english_2026-10", 3), (mandarin, 4)] {
             let row = Row {
                 command: Some(command.into()),
@@ -1525,12 +1479,7 @@ mod tests {
 
     #[test]
     fn accepts_model_and_website_commands_without_running_a_shell() {
-        for command in [
-            "LFM3-Audio-2B",
-            "boubou run LFM3-Audio-2B",
-            "npx boubou@beta run LFM3-Audio-2B",
-            "npx --yes --cache \"$HOME/a cache\" boubou@beta run LFM3-Audio-2B",
-        ] {
+        for command in ["LFM3-Audio-2B", "boubou run LFM3-Audio-2B"] {
             let selection = parse_selection(command, Path::new("/missing")).unwrap();
             assert_eq!(selection.model.id(), DEFAULT.id);
             assert!(!selection.offline);
@@ -1551,7 +1500,7 @@ mod tests {
         };
         for command in [
             "LFM3-Audio-2B --voice ryan",
-            "npx boubou@beta run LFM3-Audio-2B --offline --voice ryan",
+            "boubou run LFM3-Audio-2B --offline --voice ryan",
         ] {
             assert!(error(command).starts_with("LFM3-Audio-2B has one voice."));
         }
@@ -1564,7 +1513,7 @@ mod tests {
         ] {
             assert!(error(command).contains("[--voice NAME] [--language CODE] [--offline]"));
         }
-        let error = error("npx boubou@beta run LFM3-Audio-2B --language fr");
+        let error = error("boubou run LFM3-Audio-2B --language fr");
         assert!(
             error.starts_with("LFM3-Audio-2B speaks one language"),
             "{error}"
@@ -1579,8 +1528,7 @@ mod tests {
             "boubou",
             "boubou pull LFM3-Audio-2B",
             "boubou run LFM3-Audio-2B --input personal.wav",
-            "npx other-app run LFM3-Audio-2B",
-            "npx --cache",
+            "other-app run LFM3-Audio-2B",
             "'unfinished",
             "LFM3-Audio-2B; echo bad",
             "LFM3-Audio-2B | cat",

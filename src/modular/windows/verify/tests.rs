@@ -690,7 +690,7 @@ fn a_transfer_that_cannot_recover_is_not_tried_again() -> Result<()> {
             None,
             "The downloaded decision file failed verification.",
         ),
-        (cut, Some(1), "Free up 1 MB and try again."),
+        (cut, Some(1), "Free up 1 MB, then try again."),
         (cut, Some(10), "no storage space"),
     ] {
         let f = Fixture::new();
@@ -751,10 +751,16 @@ fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Resul
     .unwrap_err();
     let free = size - error.downcast_ref::<NoSpace>().unwrap().0;
     assert!((1..=fs2::total_space(&root)?).contains(&free));
-    for (lacking, megabytes) in [(1, 1), (1_000_000, 1), (1_000_001, 2)] {
+    for (lacking, size) in [
+        (1, "1 MB"),
+        (1_000_001, "2 MB"),
+        (999_000_000, "999 MB"),
+        (999_000_001, "1.0 GB"),
+        (3_200_000_001, "3.3 GB"),
+    ] {
         assert_eq!(
             NoSpace(lacking).to_string(),
-            format!("Free up {megabytes} MB and try again.")
+            format!("Free up {size}, then try again.")
         );
     }
     Ok(())

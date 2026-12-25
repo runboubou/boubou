@@ -7,6 +7,7 @@ import runpy
 import shutil
 import subprocess
 import tarfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -78,7 +79,7 @@ def notices(resources, data):
 
 
 def stage(source, output):
-    version = json.loads((ROOT / "packaging/package.json").read_text())["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     manifest = json.loads((source / "runtime.json").read_text())
     archive = source / "runner.tar.gz"
     if manifest["min_macos"] != "15.0" or digest(archive) != manifest["sha256"]:
