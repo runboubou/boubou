@@ -794,7 +794,7 @@ def check_shared_folder(exe, apps, env, options):
     quiet(exe, env, owner, "without a shared folder")
 
     def connected(app_id, *voice):
-        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:-2], *voice, *CONNECTED[-2:]])
+        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:-4], *voice, *CONNECTED[-4:]])
 
     def app(app_id, epoch, **asks):
         (apps / app_id).mkdir(parents=True, exist_ok=True)
