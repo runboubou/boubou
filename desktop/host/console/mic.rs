@@ -1,0 +1,250 @@
+//! The default Windows microphone for held turns (#181 §3.6). The stream opens
+//! in the device's own format, and the audio thread hands each packet to the
+//! capture ring, which downmixes it to mono. Capture without automatic format
+//! conversion is all cpal offers, so only rates the converter takes are used.
+
+use super::clock::Anchor;
+use super::packets::Capture;
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+#[cfg(windows)]
+use {
+    super::super::capture::hold::next_identity,
+    super::clock::DEVICE_SLACK,
+    cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
+    cpal::{FromSample, InputCallbackInfo, SizedSample},
+    std::time::Instant,
+};
+
+/// Paired clock reads tried when anchoring the stream to `Instant`.
+#[cfg(windows)]
+const ANCHOR_TRIES: usize = 32;
+
+/// Why the microphone did not open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Tests build the pure parts without a device, so nothing opens a stream.
+#[cfg_attr(any(not(windows), test), allow(dead_code))]
+pub(in crate::host) enum MicError {
+    /// No default input device.
+    NoDevice,
+    /// The device's rate or sample format is one the converter does not take.
+    Unsupported,
+    /// Memory for the capture ring could not be reserved.
+    Storage,
+    /// The stream clock could not be anchored to `Instant`.
+    Clock,
+    /// Windows keeps the microphone from desktop apps. Its settings say so, or it
+    /// refused to open the microphone. One that opens anyway may deliver only silence.
+    Denied,
+    /// WASAPI refused the device or the stream for another reason.
+    Failed,
+}
+
+/// Whether Windows keeps the microphone from this program, by its settings or a group
+/// policy. Asks on every call, and neither opens the microphone nor shows a prompt. A
+/// missing answer denies nothing: opening the microphone tells.
+#[cfg(windows)]
+pub(in crate::host) fn denied() -> bool {
+    use windows::Security::Authorization::AppCapabilityAccess::{
+        AppCapability, AppCapabilityAccessStatus as Access,
+    };
+    AppCapability::Create(&"microphone".into())
+        .and_then(|microphone| microphone.CheckAccess())
+        .is_ok_and(|access| matches!(access, Access::DeniedBySystem | Access::DeniedByUser))
+}
+
+/// Runs `open` unless Windows keeps the microphone from desktop apps.
+pub(in crate::host) fn unless_denied<T>(
+    denied: bool,
+    open: impl FnOnce() -> Result<T, MicError>,
+) -> Result<T, MicError> {
+    if denied {
+        Err(MicError::Denied)
+    } else {
+        open()
+    }
+}
+
+/// Runs `work` on a thread of its own, since Windows can be slow to answer while
+/// devices change. Each call returns what it found, or `None` while it runs. The call
+/// after an answer starts it again.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(in crate::host) fn aside(
+    work: impl Fn() -> Result<(), MicError> + Clone + Send + 'static,
+) -> impl FnMut() -> Option<Result<(), MicError>> {
+    let mut thread: Option<JoinHandle<_>> = None;
+    move || {
+        if let Some(done) = thread.take_if(|thread| thread.is_finished()) {
+            return Some(done.join().unwrap_or(Err(MicError::Failed)));
+        }
+        if thread.is_none() {
+            let started = thread::Builder::new()
+                .name("microphone check".into())
+                .spawn(work.clone());
+            let Ok(started) = started else {
+                return Some(Err(MicError::Failed));
+            };
+            thread = Some(started);
+        }
+        None
+    }
+}
+
+/// What Windows returns for a microphone that its privacy settings deny.
+const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+
+/// Why cpal did not open the microphone. cpal 0.18.2 reports a refusal by Windows as a
+/// general error, with the code only in its text, after words in the display language.
+fn refusal(error: cpal::Error) -> MicError {
+    let code = format!("(os error {E_ACCESSDENIED})");
+    if error.kind() == cpal::ErrorKind::PermissionDenied || error.to_string().contains(&code) {
+        MicError::Denied
+    } else {
+        MicError::Failed
+    }
+}
+
+/// Whether the converter takes the device's audio. The ring downmixes any
+/// channel count.
+pub(in crate::host) fn supported(config: &SupportedStreamConfig) -> bool {
+    matches!(config.sample_rate(), 16_000 | 44_100 | 48_000 | 96_000)
+        && config.channels() > 0
+        && matches!(
+            config.sample_format(),
+            SampleFormat::U8
+                | SampleFormat::I16
+                | SampleFormat::I24
+                | SampleFormat::I32
+                | SampleFormat::I64
+                | SampleFormat::F32
+                | SampleFormat::F64
+        )
+}
+
+/// The device's own format, with room for 200 milliseconds in WASAPI's buffer. Its
+/// default can be as short as two packets, so a short delay of the capture thread
+/// would lose audio and drop the hold. Packets still arrive as often.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stream_config(config: &SupportedStreamConfig) -> StreamConfig {
+    StreamConfig {
+        buffer_size: BufferSize::Fixed(config.sample_rate() / 5),
+        ..config.config()
+    }
+}
+
+/// The format the hold receives: mono `f32` at the device's rate.
+pub(in crate::host) fn hold_config(rate: u32) -> SupportedStreamConfig {
+    SupportedStreamConfig::new(1, rate, SupportedBufferSize::Unknown, SampleFormat::F32)
+}
+
+/// What a stream error does to the capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reaction {
+    /// Audio was dropped: leave a hole. `Feeder` decides what it does to a hold.
+    Gap,
+    /// The stream keeps running as it was.
+    Ignore,
+    /// The stream has stopped for good. A change of default input device
+    /// reports this too: cpal keeps capturing the old device but never
+    /// rebinds, so the capture counts as lost until the microphone reopens.
+    Fail,
+}
+
+fn reaction(kind: cpal::ErrorKind) -> Reaction {
+    match kind {
+        cpal::ErrorKind::Xrun => Reaction::Gap,
+        cpal::ErrorKind::RealtimeDenied => Reaction::Ignore,
+        _ => Reaction::Fail,
+    }
+}
+
+/// An open microphone. Tests put a fake in place of the stream.
+pub(in crate::host) struct Microphone<S = cpal::Stream> {
+    /// Captures until dropped.
+    pub(in crate::host) stream: S,
+    pub(in crate::host) capture: Arc<Capture>,
+    pub(in crate::host) anchor: Anchor,
+    pub(in crate::host) rate: u32,
+    /// Tags this stream's holds.
+    pub(in crate::host) source: u64,
+}
+
+#[cfg(windows)]
+impl Microphone {
+    /// Whether `open` could work. Reads the default device and its format, and opens no
+    /// stream.
+    pub(in crate::host) fn check() -> Result<(), MicError> {
+        unless_denied(denied(), || Self::find().map(|_| ()))
+    }
+
+    fn find() -> Result<(cpal::Device, SupportedStreamConfig), MicError> {
+        let device = cpal::default_host()
+            .default_input_device()
+            .ok_or(MicError::NoDevice)?;
+        let config = device.default_input_config().map_err(refusal)?;
+        if supported(&config) {
+            Ok((device, config))
+        } else {
+            Err(MicError::Unsupported)
+        }
+    }
+
+    pub(in crate::host) fn open() -> Result<Self, MicError> {
+        let (device, config) = unless_denied(denied(), Self::find)?;
+        let rate = config.sample_rate();
+        let capture =
+            Arc::new(Capture::new(rate, config.channels()).map_err(|_| MicError::Storage)?);
+        let stream = match config.sample_format() {
+            SampleFormat::U8 => build::<u8>(&device, &config, &capture),
+            SampleFormat::I16 => build::<i16>(&device, &config, &capture),
+            SampleFormat::I24 => build::<cpal::I24>(&device, &config, &capture),
+            SampleFormat::I32 => build::<i32>(&device, &config, &capture),
+            SampleFormat::I64 => build::<i64>(&device, &config, &capture),
+            SampleFormat::F32 => build::<f32>(&device, &config, &capture),
+            SampleFormat::F64 => build::<f64>(&device, &config, &capture),
+            _ => return Err(MicError::Unsupported),
+        }
+        .map_err(refusal)?;
+        stream.play().map_err(|_| MicError::Failed)?;
+        let anchor = Anchor::sample(
+            || (Instant::now(), stream.now(), Instant::now()),
+            ANCHOR_TRIES,
+            DEVICE_SLACK,
+        )
+        .ok_or(MicError::Clock)?;
+        Ok(Self {
+            stream,
+            capture,
+            anchor,
+            rate,
+            source: next_identity().map_err(|_| MicError::Failed)?,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn build<T>(
+    device: &cpal::Device,
+    config: &SupportedStreamConfig,
+    capture: &Arc<Capture>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: SizedSample + Send + 'static,
+    f64: FromSample<T>,
+{
+    let (packets, errors) = (Arc::clone(capture), Arc::clone(capture));
+    device.build_input_stream(
+        stream_config(config),
+        move |pcm: &[T], info: &InputCallbackInfo| packets.write(pcm, info.timestamp()),
+        move |error: cpal::Error| match reaction(error.kind()) {
+            Reaction::Gap => errors.gap(),
+            Reaction::Ignore => {}
+            Reaction::Fail => errors.fail(),
+        },
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests;

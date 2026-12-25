@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 WINDOWS = REPO / "desktop/packaging/windows"
-SPEECH = REPO / "packaging/qwen/windows"
+SPEECH = REPO / "engines/windows"
 sys.path[:0] = [str(WINDOWS), str(SPEECH)]
 import verify_signatures as verifier
 from boubou_speech import REDIST

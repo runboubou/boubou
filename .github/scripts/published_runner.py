@@ -10,7 +10,7 @@ import sys
 import tempfile
 from urllib.request import Request, urlopen
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines"))
 from build_runner import digest, download
 
 ASSET = re.compile(r"boubou-qwen-runner-[0-9A-Za-z.-]+-darwin-arm64\.tar\.gz")

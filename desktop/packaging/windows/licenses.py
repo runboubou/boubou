@@ -1,7 +1,7 @@
 """Collect the license texts of what the Windows app package installs: BouBou, Velopack and the Rust crates in both.
 
 licenses.json is the reviewed list of the texts that a crate or a tool does not bring itself, like the runner's list
-in packaging/qwen/windows. A gap that it does not have stops the build. No check here approves redistribution.
+in engines/windows. A gap that it does not have stops the build. No check here approves redistribution.
 
 `build` runs code of the crates on its machine. The job that signs therefore takes the texts only through `unpack`.
 """
@@ -16,7 +16,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "packaging/qwen/windows"))
+sys.path.insert(0, str(ROOT / "engines/windows"))
 import build_licenses
 from build_licenses import NAMES, accept
 
@@ -105,7 +105,7 @@ def collect(packages, reviewed, rust, output):
 
 def build(output):
     subprocess.run(["cargo", "fetch", "--locked", "--target", TARGET], cwd=ROOT, check=True, timeout=300)
-    packages = runpy.run_path(str(ROOT / "packaging/build-macos.py"))["reachable_packages"](TARGET)
+    packages = runpy.run_path(str(ROOT / "packaging/build-macos.py"))["reachable_packages"](TARGET, "boubou-desktop")
     sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=ROOT, text=True).strip()
     collect(packages, json.loads(LIST.read_bytes()), Path(sysroot, "share/doc/rust/COPYRIGHT-library.html"), output)
 

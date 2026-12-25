@@ -38,18 +38,13 @@ request loads no real model. Those run later:
   [qwen-windows.yml](.github/workflows/qwen-windows.yml) with real models.
 - **Before a release**, every listed voice runs.
 - **By hand**, [qwen-macos.yml](.github/workflows/qwen-macos.yml) checks all
-  voices and [liquid-macos.yml](.github/workflows/liquid-macos.yml) runs the
-  Liquid tests marked `#[ignore]`. A release runs the Liquid tests too when
-  their code changed. After a change to how Windows plays or stops replies,
+  voices. After changing how Windows plays or stops replies,
   start [windows-sound.yml](.github/workflows/windows-sound.yml) on your branch
   with `gh workflow run windows-sound.yml --ref <branch>`. It listens to a
   virtual output.
   [mac-updates.yml](.github/workflows/mac-updates.yml) shows how Sparkle
   updates a tiny test app on a Mac. BouBou does not use Sparkle yet.
 
-Three ignored tests stay on a real Mac: `speaker_echo_probe` needs speakers and
-a microphone, and the long Liquid conversation and context renewal tests are too
-slow on hosted runners.
 Changes to echo handling, audio, models or interruption still need a short test
 on a real Mac.
 
@@ -78,7 +73,7 @@ The archives and their checksums stay out of GitHub Releases until the
 distribution review is complete.
 
 A release attaches the Mac's voice runner only when no earlier release has
-[an identical one](packaging/qwen/README.md). Otherwise the archive names the
+[an identical one](engines/README.md). Otherwise the archive names the
 runner of that earlier release, so never delete a release or its runner.
 
 ## Privacy

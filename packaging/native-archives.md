@@ -28,7 +28,7 @@ Leave Gatekeeper on. Nothing here needs it switched off.
 
 ### Linux on x86-64
 
-It needs glibc 2.39 or newer, as in Ubuntu 24.04, and the ALSA library `libasound.so.2`.
+It needs glibc 2.39 or newer, as in Ubuntu 24.04.
 
 ```sh
 curl -fLO https://github.com/runboubou/boubou/releases/download/vVERSION/boubou-VERSION-linux-x64.tar.gz

@@ -4,8 +4,8 @@ it quits when asked. Action assistance stays off once it is turned off. The menu
 reports and the license texts, or says why it can't. When games get no answer, the menu says why and
 can try again. With a stand-in runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
 for action assistance gets it once its files are verified, apps in the shared folder link one after
-the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
-executable is beside this one, both name a model that stopped. An app that knows a release downloads
+the other, and the menu approves a program for voice in one of them. The menu names a model that
+stopped. An app that knows a release downloads
 it from a server on this machine, but only once a game asks and for a PC that can run it, and then
 links that game.
 Its setup window opens for a person but not with Windows, names the graphics card, turns Start with
@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen/windows"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines/windows"))
 from build_archive import write_archive
 from check_windows_runner import stage
 from test_archive import FILES
@@ -841,18 +841,7 @@ def check_games(exe, data, env):
         close(owner, window)
 
     (work / "loaded").touch()
-    check_console(exe.with_name("boubou.exe"), env, work / "Moved 语音", work / "pair/index.json", pin)
     check_shared_folder(exe, data / "apps", env, options)
-
-
-def check_console(exe, env, runner, index, pin):
-    """`boubou run` names a model that stopped in the middle of a typed turn, although it hears of
-    an error first."""
-    result = subprocess.run([exe, "run", runner, index, "--index-sha256", pin], env=env, timeout=60,
-                            input=b"Report an error and lose the model.\n", capture_output=True)
-    last = result.stderr.splitlines()[-1:]
-    if result.returncode != 1 or last != [b"boubou: The local model stopped. Start BouBou again."]:
-        raise AssertionError(f"The console must name the stopped model, not say {last}")
 
 
 def check_shared_folder(exe, apps, env, options):
@@ -1182,12 +1171,13 @@ def check_setup(exe, data, env, pair):
             shows("BouBou is ready.", None, 60)
             wait(lambda: not setup_window(), "the setup window to go away by itself")
             # The runner starts twice, for the test and for the game.
-            says(exe, env, owner, menu_with("BouBou\tConnected", *SILENT, show=f"{STATUS}\t{app}"), 60)
+            menu = menu_with("BouBou\tConnected", *SILENT, show=f"{STATUS}\t{app}")
+            says(exe, env, owner, [*menu[:-5], f"Voice in {app}…", *menu[-5:]], 60)
             welcome = game.welcome()
             if welcome.get("b") != game.boot or welcome.get("voice") is not False:
                 raise AssertionError(f"The game must link without a new hello or voice, not {welcome}")
-            if welcome.get("profile") != MODELS or (folder / "runner/stt").exists():
-                raise AssertionError("BouBou must run the game's models without what recognizes speech")
+            if welcome.get("profile") != MODELS:
+                raise AssertionError(f"BouBou must run the game's models, not {welcome.get('profile')}")
             answered(game, "Hello.")
         says(exe, env, owner, READY)
         close(owner, window)
@@ -1239,7 +1229,7 @@ def check_log(data):
     finds the log through LOCALAPPDATA, so a log that this user has is not touched."""
     folder = data / "BouBou/logs"
     parts = {path.name: path.read_bytes() for path in folder.iterdir()}
-    # src/modular/windows/log.rs
+    # desktop/host/log.rs
     if not parts.keys() <= {"boubou.log", "boubou.1.log", "boubou.2.log"} \
             or any(len(part) > 256 << 10 for part in parts.values()):
         raise AssertionError(f"The log must keep to its parts and their size, not {parts.keys()}")

@@ -10,23 +10,27 @@ name: Packages
 on:
   pull_request:
     paths:
-      - 'packaging/qwen/**'
-      - '!packaging/qwen/**/*.md'
+      - 'engines/**'
+      - '!engines/**/*.md'
       - 'docs/realtime-examples.json'
       - 'packaging/build-macos.py'
-      - 'src/modular.rs'
-      - 'src/modular/**'
+      - 'runtime/**'
+      - 'server/**'
+      - 'desktop/host/**'
+      - 'cli/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
   push:
     branches: [main]
     paths:
-      - 'packaging/qwen/**'
-      - '!packaging/qwen/**/*.md'
+      - 'engines/**'
+      - '!engines/**/*.md'
       - 'docs/realtime-examples.json'
       - 'packaging/build-macos.py'
-      - 'src/modular.rs'
-      - 'src/modular/**'
+      - 'runtime/**'
+      - 'server/**'
+      - 'desktop/host/**'
+      - 'cli/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
 
@@ -65,11 +69,11 @@ jobs:
       - name: Build the Linux CLI and lock its model files
         run: |
           set -euo pipefail
-          python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
+          python3 -I -B engines/test_cuda.py ModelMetadata
           mkdir -p "$RUNNER_TEMP/linux/qwen"
-          cp packaging/qwen/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
-          cp packaging/qwen/runner-linux-x64-cpu.json "$RUNNER_TEMP/linux/qwen/runtime-cpu.json"
-          python3 -B packaging/qwen/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json" & lock=$!
+          cp engines/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
+          cp engines/runner-linux-x64-cpu.json "$RUNNER_TEMP/linux/qwen/runtime-cpu.json"
+          python3 -B engines/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json" & lock=$!
           cargo fetch --locked
           cargo build --locked --release --bin boubou
           cp target/release/boubou "$RUNNER_TEMP/linux/"
@@ -78,12 +82,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B packaging/build-macos.py --linux "$RUNNER_TEMP/linux"
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           # The archive must not need the folder that built it.
           mv target "$RUNNER_TEMP/"
           dist="$RUNNER_TEMP/target/dist/$(git rev-parse HEAD | cut -c 1-7)"
           read -r -a locks <<< "$(cd "$RUNNER_TEMP/linux/qwen" && sha256sum runtime.json models.json | cut -d ' ' -f 1 | paste -sd ' ' -)"
-          python3 -B packaging/qwen/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
+          python3 -B engines/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
 
   # Whether a hosted Mac has to run the checks.
   scope:

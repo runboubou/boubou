@@ -15,17 +15,12 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "packaging/qwen"))
+sys.path.insert(0, str(ROOT / "engines"))
 from build_runner import LINUX_RUNNERS, ship_app, sources_digest  # noqa: E402
 # CLI candidates carry the app, not the runner or model weights.
 MAX_PACKED = 32 * 1024 * 1024
 NATIVE_TARGETS = {"darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu"}
 LICENSES = [
-    (
-        "LFM-Open-License.txt",
-        "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/02355c1a141e464a064f2ab2c276638dbcb7f38a/LICENSE",
-        "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c",
-    ),
     (
         "llama.cpp-MIT.txt",
         "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/LICENSE",
@@ -57,18 +52,21 @@ def fetch_license(path, url, expected):
         raise SystemExit(f"Upstream license checksum mismatch: {path.name}")
 
 
-def reachable_packages(target):
+def reachable_packages(target, package="boubou"):
     """Cargo packages compiled into the binary for this target, other than Boubou itself."""
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
                                  "--filter-platform", target))
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    seen, pending = set(), [metadata["resolve"]["root"]]
+    roots = [p["id"] for p in metadata["packages"] if p["name"] == package and not p["source"]]
+    if len(roots) != 1:
+        raise SystemExit(f"Expected one local package named {package}")
+    seen, pending = set(), roots
     while pending:
         node = pending.pop()
         if node not in seen:
             seen.add(node)
             pending.extend(dep["pkg"] for dep in nodes[node]["deps"])
-    return [p for p in metadata["packages"] if p["id"] in seen and p["name"] != "boubou"]
+    return [p for p in metadata["packages"] if p["id"] in seen and p["id"] not in metadata["workspace_members"]]
 
 
 def write_licenses(folder, packages):
@@ -148,7 +146,7 @@ def stage_platform(folder, key, executable, qwen):
         ship_app(folder / "qwen")
     dependencies = write_licenses(folder, reachable_packages(target))
     (folder / "THIRD_PARTY_NOTICES.txt").write_text(
-        "Third-party license texts are under licenses/. Dependency versions and declared licenses are in BUILD.json. Liquid model weights and the llama.cpp backend are downloaded and verified by the existing runtime on first use, not bundled in this archive. Public distribution review remains pending.\n"
+        "Third-party license texts are under licenses/. Dependency versions and declared licenses are in BUILD.json. BouBou downloads and verifies model weights on first use. Public distribution review remains pending.\n"
     )
     profiles = {}
     if key == "darwin-arm64":
@@ -203,7 +201,7 @@ def main():
         binary = args.linux / "boubou"
     version = output(str(binary), "--version").split()[1]
     source = output("git", "rev-parse", "HEAD")
-    if tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"] != version:
+    if tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"] != version:
         raise SystemExit("Cargo and binary versions must match.")
     destination = ROOT / "target/dist" / source[:7]
     if args.linux:
@@ -232,7 +230,7 @@ def main():
             if runtime.get("sources_sha256") != sources_digest(target):
                 raise SystemExit(
                     f"The runner of {published.name} is older than its sources. Rebuild and publish it "
-                    "as packaging/qwen/README.md describes."
+                    "as engines/README.md describes."
                 )
     build = {
         "version": version,

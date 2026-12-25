@@ -303,7 +303,7 @@ def pack(exe, scratch, *, version, tool, texts):
 
 
 def cargo_version():
-    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 
 
 def build(exe, scratch):
