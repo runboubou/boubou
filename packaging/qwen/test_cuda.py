@@ -963,8 +963,9 @@ class SharedVoice(unittest.TestCase):
 
     def speak(self, text, *how):
         self.asked.append((text, *how))
-        yield SimpleNamespace(audio=self.sound, sample_rate=24000, token_count=12)
-        self.during(text)
+        for _ in range(self.parts):
+            yield SimpleNamespace(audio=self.sound, sample_rate=24000, token_count=12 / self.parts)
+            self.during(text)
 
     def clone(self, text, ref_audio, ref_text, lang_code, **options):
         self.base._icl_cache[ref_audio] = ref_text
@@ -983,6 +984,7 @@ class SharedVoice(unittest.TestCase):
         from starlette.testclient import TestClient
 
         self.shared = mac.voice.Shared(*self.keep())
+        self.parts = 1
         self.asked, self.during, self.sound = [], lambda text: None, np.full(24000, 0.5, dtype=np.float32)
 
         class Qwen(qwen3_tts_handler.Qwen3TTSHandler):
@@ -1208,12 +1210,151 @@ class SharedVoice(unittest.TestCase):
         self.assertEqual(self.asked[-1], ("Hello there.", "Aiden", "auto"))
 
     def test_what_cannot_be_cleared_is_never_read_again(self):
+        import mac
+
         self.start()
         self.cleared.side_effect = RuntimeError
         self.refused(self.read())
         self.refused(self.read())
-        self.cleared_up()
         self.assertEqual(len(self.asked), 1)
+        # Only Boubou, which then replaces the runner, can still clear it for certain.
+        with patch.object(mac.voice, "IDLE_PATIENCE", 0.2):
+            self.assertEqual(self.forget(), 503)
+        self.cleared.side_effect = None
+        self.assertEqual(self.read(voice="aiden").status_code, 200)
+        self.cleared_up()
+        self.assertEqual(self.forget(), 204)
+
+    def forget(self):
+        """Withdraw the voice as the gateway does, and return the runner's answer."""
+        from starlette.testclient import TestClient
+
+        return TestClient(self.app).post("/private/forget").status_code
+
+    def withdraw_during(self, text):
+        """While the voice speaks, withdraw the shared one and keep what the runner answers."""
+        if not self.shared.gone:
+            self.withdrawing = threading.Thread(target=lambda: self.answers.append(self.forget()))
+            self.withdrawing.start()
+            deadline = time.monotonic() + 5
+            while not self.shared.gone and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+    def withdrawn(self):
+        self.withdrawing.join(5)
+        self.assertEqual(self.answers, [204])
+        # The runner has answered, so everything is already gone.
+        self.assertFalse(self.shared.kept)
+        self.cleared_up()
+
+    def test_withdrawing_it_stops_its_reading_in_a_sentence_or_after_one(self):
+        for parts in (1, 100):
+            for stream in (False, True):
+                with self.subTest(parts=parts, stream=stream):
+                    self.start()
+                    self.answers, heard = [], []
+                    self.parts = parts
+
+                    def during(text):
+                        heard.append(text)
+                        if stream:
+                            self.assertTrue(self.answering.wait(5))
+                        self.withdraw_during(text)
+                        time.sleep(0.01)
+
+                    self.during = during
+                    text = "The first sentence. The second sentence."
+                    if stream:
+                        with self.assertRaisesRegex(RuntimeError, "^The reading failed.$"):
+                            self.read(text, stream=True)
+                    else:
+                        self.refused(self.read(text))
+                    self.withdrawn()
+                    self.assertEqual([text for text, *_ in self.asked], ["The first sentence."])
+                    self.assertLess(len(heard), 50)
+                    # No request gets it again, and other voices still read.
+                    self.refused(self.read(strict_voice=True))
+                    self.parts = 1
+                    self.assertEqual(self.read(voice="aiden").status_code, 200)
+
+    def test_withdrawing_it_waits_for_no_client(self):
+        import asyncio
+
+        self.start()
+        body = json.dumps({"input": "The first sentence. The second sentence.", "voice": "shared-1a2b3c4d",
+                           "stream": True}).encode()
+
+        async def stuck():
+            messages, blocked = [{"type": "http.request", "body": body, "more_body": False}], asyncio.Event()
+
+            async def receive():
+                return messages.pop() if messages else await asyncio.Event().wait()
+
+            async def send(message):
+                if message.get("body"):
+                    blocked.set()
+                    await asyncio.Event().wait()
+
+            reading = asyncio.create_task(self.app(
+                {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
+                 "headers": [(b"content-type", b"application/json"), (b"boubou-shared-voice", b"live")]},
+                receive, send))
+            await asyncio.wait_for(blocked.wait(), 5)
+            # The voice fills its queue and waits.
+            await asyncio.sleep(0.3)
+            self.assertTrue(self.shared.kept)
+            started = time.monotonic()
+            answer = await asyncio.to_thread(self.forget)
+            self.assertLess(time.monotonic() - started, 2)
+            reading.cancel()
+            return answer
+
+        self.assertEqual(asyncio.run(stuck()), 204)
+        self.cleared_up()
+
+    def test_withdrawing_it_disturbs_no_other_reading(self):
+        self.start()
+        self.answers = []
+        whole = self.read("The first sentence. The second sentence.", voice="vivian").content
+        self.during = self.withdraw_during
+        reply = self.read("The first sentence. The second sentence.", voice="vivian")
+        self.assertEqual((reply.status_code, reply.content), (200, whole))
+        self.withdrawing.join(5)
+        self.assertEqual(self.answers, [204])
+
+    def test_withdrawing_it_while_its_files_are_opened_waits_until_they_are_cleared(self):
+        import mac
+
+        self.start()
+        lstat, early = os.lstat, []
+
+        def opening(path):
+            if not self.shared.gone and not early:
+                self.answers = []
+                self.withdraw_during("")
+                self.withdrawing.join(0.3)
+                early.extend(self.answers or ["none"])
+            return lstat(path)
+
+        with patch.object(mac.voice.os, "lstat", opening):
+            self.refused(self.read())
+        self.withdrawn()
+        self.assertEqual(early, ["none"])
+        self.assertEqual(self.asked, [])
+
+    def test_a_later_runner_refuses_a_withdrawn_voice(self):
+        self.start()
+        self.refused(self.read(headers={"Boubou-Shared-Voice": "withdrawn"}))
+        self.assertFalse(self.shared.kept)
+        self.assertEqual(self.asked, [])
+
+    def test_a_stop_ends_the_wait_for_clearing(self):
+        self.start()
+        self.shared.kept = True
+        self.voice.stop_event.set()
+        started = time.monotonic()
+        self.assertEqual(self.forget(), 503)
+        self.assertLess(time.monotonic() - started, 2)
 
 
 class Options(unittest.TestCase):
