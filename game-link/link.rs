@@ -355,6 +355,16 @@ enum Next {
     },
 }
 
+impl Next {
+    fn reading(subtitle_for: Option<String>, r#gen: u64, text: String) -> Self {
+        Self::Reading {
+            subtitle_for,
+            r#gen,
+            text,
+        }
+    }
+}
+
 /// What a `rejected` is about.
 enum Origin {
     Message(u64),
@@ -616,31 +626,8 @@ impl Link {
         let mut welcome = Welcome {
             b: self.b.clone(),
             boubou: env!("CARGO_PKG_VERSION").into(),
-            voice: None,
-            text: None,
-            tier: None,
-            model: None,
             error: refusal.clone(),
-            decision_model: None,
-            decision_turns: None,
-            silent_failure: None,
-            app_reply: None,
-            review_offers: None,
-            event_reply: None,
-            talk_key: None,
-            mic_state: None,
-            named_key: None,
-            tool_choice: None,
-            turn_tool_choice: None,
-            context_budget: None,
-            max_output_tokens: None,
-            ask_timeout: None,
-            exact_instructions: None,
-            app_reply_length: None,
-            long_reply: None,
-            rejections: None,
-            voice_id: None,
-            profile: None,
+            ..Welcome::default()
         };
         let session = if let (Ready::Talk { offer, voice }, None) = (&self.ready, &refusal) {
             welcome.offer(&hello, offer, *voice);
@@ -837,10 +824,7 @@ impl Link {
                     && epoch.welcome.decision_model == Some(DecisionStatus::Enabled)
                     && epoch.awaiting_state.is_some_and(|s| ack >= s)
                     // One still waiting is the first to say that assistance is on.
-                    && !epoch
-                        .waiting
-                        .iter()
-                        .any(|body| matches!(body, Body::Welcome(_)))
+                    && !epoch.welcome_pending()
                 {
                     epoch.decision_gate = DecisionGate::Open;
                 }
@@ -1340,6 +1324,12 @@ impl Epoch {
         }
     }
 
+    fn welcome_pending(&self) -> bool {
+        self.waiting
+            .iter()
+            .any(|body| matches!(body, Body::Welcome(_)))
+    }
+
     fn configuring(&self) -> bool {
         self.promoting
             || (self.version == 2 && self.talking && self.welcome.decision_model.is_none())
@@ -1822,10 +1812,7 @@ impl Epoch {
             return;
         };
         // A newer welcome takes this one's place.
-        let newer = self
-            .waiting
-            .iter()
-            .any(|body| matches!(body, Body::Welcome(_)));
+        let newer = self.welcome_pending();
         #[cfg(any(windows, test))]
         let staged_key_sample = self.staged_key_sample.take();
         match receipt {
@@ -1917,10 +1904,7 @@ impl Epoch {
             && !self.deciding()
             && !self.promoting
             && self.provisional_welcome.is_none()
-            && !self
-                .waiting
-                .iter()
-                .any(|body| matches!(body, Body::Welcome(_)))
+            && !self.welcome_pending()
             && self.key_welcome.is_some_and(|s| {
                 self.game.as_ref().is_some_and(|game| {
                     !game.paused
@@ -1938,10 +1922,7 @@ impl Epoch {
             && game.ack >= s
             && !game.paused
             && now.duration_since(game.at) <= STALE
-            && !self
-                .waiting
-                .iter()
-                .any(|body| matches!(body, Body::Welcome(_)))
+            && !self.welcome_pending()
         {
             self.awaiting_state = None;
             return true;
@@ -2021,12 +2002,7 @@ impl Epoch {
         match self.interrupt(stopped, out, now) {
             Some(Target::Ask(id)) => self.queue(Body::Answer(Answer::Cancelled { id })),
             Some(Target::Reply(reply)) if self.welcome.decision_turns.is_some() => {
-                self.end(
-                    reply.turn,
-                    reply.r#gen,
-                    String::new(),
-                    Some(DeliveryStatus::Interrupted),
-                );
+                self.end_empty(reply.turn, reply.r#gen, DeliveryStatus::Interrupted);
             }
             _ => {}
         }
@@ -2087,11 +2063,7 @@ impl Epoch {
         max_output_tokens: Option<u64>,
     ) -> Result<Next, Fault> {
         if let Some(text) = reply {
-            return Ok(Next::Reading {
-                subtitle_for: Some(turn),
-                r#gen,
-                text,
-            });
+            return Ok(Next::reading(Some(turn), r#gen, text));
         }
         if max_output_tokens.is_some() && self.welcome.max_output_tokens.is_none() {
             return Err(Fault::at("max_output_tokens", UNCONFIRMED));
@@ -2465,22 +2437,14 @@ impl Epoch {
             return;
         }
         if let Some(text) = outcome.reply {
-            self.next.push_back(Next::Reading {
-                subtitle_for: Some(call.turn),
-                r#gen: call.r#gen,
-                text,
-            });
+            self.next
+                .push_back(Next::reading(Some(call.turn), call.r#gen, text));
             return;
         }
         match outcome.status {
             Ending::Silent => {
                 if !call.spoke {
-                    self.end(
-                        call.turn,
-                        call.r#gen,
-                        String::new(),
-                        Some(DeliveryStatus::Silent),
-                    );
+                    self.end_empty(call.turn, call.r#gen, DeliveryStatus::Silent);
                 }
             }
             Ending::Started | Ending::Cancelled => {}
@@ -2514,17 +2478,13 @@ impl Epoch {
     fn fallback(&mut self, turn: String, r#gen: u64, which: usize) {
         let silent = self.welcome.silent_failure.is_some();
         let Some(fallback) = self.hello.fallback.as_ref().filter(|_| !silent) else {
-            return self.end(turn, r#gen, String::new(), Some(DeliveryStatus::Failed));
+            return self.end_empty(turn, r#gen, DeliveryStatus::Failed);
         };
         let lines = [&fallback.no_answer, &fallback.refused][which];
         let text = lines[self.lines[which] % lines.len()].clone();
         self.lines[which] += 1;
         self.say(turn, r#gen, text.clone(), true);
-        self.next.push_front(Next::Reading {
-            subtitle_for: None,
-            r#gen,
-            text,
-        });
+        self.next.push_front(Next::reading(None, r#gen, text));
     }
 
     /// End a turn that got no answer. The player hears a no_answer line, while the reply
@@ -2534,12 +2494,7 @@ impl Epoch {
     /// with an empty final say.
     fn unanswered(&mut self, reply: ReplyTo, failed: bool) {
         if self.welcome.decision_turns.is_some() {
-            return self.end(
-                reply.turn,
-                reply.r#gen,
-                String::new(),
-                Some(DeliveryStatus::Failed),
-            );
+            return self.end_empty(reply.turn, reply.r#gen, DeliveryStatus::Failed);
         }
         if reply.after_action && !failed {
             return;
@@ -2549,6 +2504,10 @@ impl Epoch {
         } else {
             self.fallback(reply.turn, reply.r#gen, 0);
         }
+    }
+
+    fn end_empty(&mut self, turn: String, r#gen: u64, status: DeliveryStatus) {
+        self.end(turn, r#gen, String::new(), Some(status));
     }
 
     fn end(&mut self, turn: String, r#gen: u64, text: String, status: Option<DeliveryStatus>) {
@@ -2677,11 +2636,8 @@ impl Epoch {
                     }
                     self.write(Write::Item, user_message(&item), out, now);
                     if let Some(text) = event.reply {
-                        self.next.push_front(Next::Reading {
-                            subtitle_for: Some(event.id),
-                            r#gen: event.r#gen,
-                            text,
-                        });
+                        self.next
+                            .push_front(Next::reading(Some(event.id), event.r#gen, text));
                         return;
                     }
                     self.next.push_front(Next::Reply(ReplyTo {
@@ -3972,10 +3928,7 @@ fn publish_current(writer: &Writer, link: &mut Link, now: Instant) {
                 .game
                 .as_ref()
                 .is_some_and(|game| !game.paused && now.duration_since(game.at) <= STALE)
-            && !epoch
-                .waiting
-                .iter()
-                .any(|body| matches!(body, Body::Welcome(_)));
+            && !epoch.welcome_pending();
         if !wanted {
             writer.retire_guarded(ticket);
         }

@@ -3,7 +3,7 @@
 
 use super::app::Button;
 pub use boubou_runtime::models::definitions::Tier;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, ser::CharEscape};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -19,11 +19,12 @@ pub const REPLY_CHARACTERS: usize = 256;
 /// Game facts: a flat object of strings, numbers and booleans.
 pub type Flat = BTreeMap<String, Value>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Message {
     pub v: u64,
     pub e: String,
     pub s: u64,
+    #[serde(flatten)]
     pub body: Body,
 }
 
@@ -48,7 +49,7 @@ pub enum Body {
 }
 
 /// Readers ignore the fields a later version adds, so this one alone accepts unknown fields.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
     pub game: String,
     pub game_version: String,
@@ -145,30 +146,7 @@ impl Hello {
             mod_version: text("mod_version"),
             save: text("save"),
             name: text("name"),
-            instructions: String::new(),
-            tools: Vec::new(),
-            voices: BTreeMap::new(),
-            fallback: None,
-            decision_turns: None,
-            silent_failure: None,
-            decision_model: None,
-            app_reply: None,
-            review_offers: None,
-            event_reply: None,
-            talk_key: None,
-            mic_state: None,
-            named_key: None,
-            tool_choice: None,
-            turn_tool_choice: None,
-            context_budget: None,
-            max_output_tokens: None,
-            ask_timeout: None,
-            exact_instructions: None,
-            app_reply_length: None,
-            long_reply: None,
-            rejections: None,
-            voice_id: None,
-            profiles: None,
+            ..Self::default()
         }
     }
 }
@@ -886,26 +864,31 @@ impl Message {
         if hello && (reader == 1 || v == 1) {
             object.remove("decision_model");
         }
+        let flags = [
+            "decision_turns",
+            "silent_failure",
+            "app_reply",
+            "event_reply",
+            "talk_key",
+            "mic_state",
+            "named_key",
+            "turn_tool_choice",
+            "exact_instructions",
+            "app_reply_length",
+            "rejections",
+        ];
+        let requests = ["ask_timeout", "long_reply", "voice_id"];
         if hello && (reader == 1 || v != 2) {
-            object.remove("decision_turns");
-            object.remove("silent_failure");
-            object.remove("app_reply");
-            object.remove("review_offers");
-            object.remove("event_reply");
-            object.remove("talk_key");
-            object.remove("mic_state");
-            object.remove("named_key");
-            object.remove("tool_choice");
-            object.remove("turn_tool_choice");
-            object.remove("context_budget");
-            object.remove("max_output_tokens");
-            object.remove("ask_timeout");
-            object.remove("exact_instructions");
-            object.remove("app_reply_length");
-            object.remove("long_reply");
-            object.remove("rejections");
-            object.remove("voice_id");
-            object.remove("profiles");
+            let settings = [
+                "review_offers",
+                "tool_choice",
+                "context_budget",
+                "max_output_tokens",
+                "profiles",
+            ];
+            for key in flags.into_iter().chain(requests).chain(settings) {
+                object.remove(key);
+            }
         }
         let id = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty());
         if hello
@@ -919,7 +902,7 @@ impl Message {
                 "list one or more model IDs, otherwise omit it",
             ));
         }
-        for key in ["ask_timeout", "long_reply", "voice_id"] {
+        for key in requests {
             if hello && object.get(key).is_some_and(|flag| flag != true) {
                 return Err(Fault::at(key, "request this with true, otherwise omit it"));
             }
@@ -939,19 +922,7 @@ impl Message {
                 });
             }
         }
-        for key in [
-            "decision_turns",
-            "silent_failure",
-            "app_reply",
-            "event_reply",
-            "talk_key",
-            "mic_state",
-            "named_key",
-            "turn_tool_choice",
-            "exact_instructions",
-            "app_reply_length",
-            "rejections",
-        ] {
+        for key in flags {
             if (hello || welcome) && object.get(key).is_some_and(|flag| flag != true) {
                 return Err(Fault::at(
                     key,
@@ -1476,21 +1447,6 @@ impl Message {
                 )
             }
         }
-    }
-}
-
-impl Serialize for Message {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            v: u64,
-            e: &'a str,
-            s: u64,
-            #[serde(flatten)]
-            body: &'a Body,
-        }
-        let (v, e, s, body) = (self.v, &self.e, self.s, &self.body);
-        Wire { v, e, s, body }.serialize(serializer)
     }
 }
 
