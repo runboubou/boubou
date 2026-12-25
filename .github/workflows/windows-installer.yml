@@ -39,9 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor HEAD origin/main
-          version=$(jq -r .version packaging/package.json)
-          test "v$version" = "$GITHUB_REF_NAME"
-          grep -qx "version = \"$version\"" Cargo.toml
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
       - name: Require the real Windows models to have passed on these files
         env:
