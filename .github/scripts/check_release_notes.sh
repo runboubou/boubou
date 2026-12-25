@@ -8,8 +8,8 @@ platform=$1 version=$2 archives=$(cd "$3" && pwd)
 notes="$PWD/packaging/native-archives.md"
 folder="boubou-$version-$platform"
 case "$platform" in
-  darwin-arm64) title='### Mac with Apple silicon' ;;
-  linux-x64) title='### Linux on x86-64' ;;
+  darwin-arm64) title='### Mac with Apple silicon'; launch=3 ;;
+  linux-x64) title='### Linux on x86-64'; launch=2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -26,7 +26,7 @@ block() {
 }
 
 install=$(block 1)
-start=$(block 2)
+start=$(block "$launch")
 starts() { test "$(bash -c "$start")" = "boubou $version"; }
 
 mkdir "$work/curl"
@@ -36,16 +36,30 @@ starts
 echo "The commands for $platform install and start $version"
 [ "$platform" = darwin-arm64 ] || exit 0
 
-unmark=$(block 3)
+unmark=$(block 2)
 mkdir "$work/browser"
 cd "$work/browser"
 cp "$archives/$folder.tar.gz" "$archives/$folder.tar.gz.sha256" .
 xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$folder.tar.gz"
-bash -c "$(grep -v '^curl ' <<< "$install")"
-# Unpacking passes the mark on. Without it the rest would prove nothing.
-xattr -p com.apple.quarantine "$folder/boubou"
+unpack() {
+  bash -c "$(grep -v '^curl ' <<< "$install")"
+  # Without the mark this would just repeat the curl test.
+  xattr -p com.apple.quarantine "$folder/boubou"
+}
+unpack
 
-# This only reports, because a hosted Mac has nobody to answer a dialog and may have other settings.
+# Try the documented sequence before the first launch. A blocked launch can leave a dialog open.
+bash -c "$unmark"
+if xattr -r "$folder" | grep com.apple.quarantine; then
+  exit 1
+fi
+starts
+echo "The browser copy started after the download mark was removed." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+# Only the hosted runner probes a blocked launch. Use a separate copy for that observation.
+[ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || exit 0
+mv "$folder" "$work/checked"
+unpack
 "$folder/boubou" --version > "$work/marked.log" 2>&1 & pid=$!
 for _ in {1..30}; do
   kill -0 "$pid" 2> /dev/null || break
@@ -62,12 +76,5 @@ fi
   echo "### The Mac program with the mark of a browser download"
   echo "- macOS $(sw_vers -productVersion), Gatekeeper: $(spctl --status 2>&1 || true)"
   echo "- Gatekeeper's verdict: $(spctl --assess --type execute --verbose=4 "$folder/boubou" 2>&1 | paste -sd ' ' - || true)"
-  echo "- Before the mark was removed, the program $result."
+  echo "- A separate copy with the mark $result."
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
-
-bash -c "$unmark"
-if xattr -r "$folder" | grep com.apple.quarantine; then
-  exit 1
-fi
-starts
-echo "- After the command in the release notes, it started." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
