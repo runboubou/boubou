@@ -873,12 +873,8 @@ impl Session {
             "error" => {
                 let error = &event["error"];
                 let message = format!("Modular runtime: {}", error["message"]);
-                // The runner drops old turns to make room. If a spoken turn still does not fit,
-                // every later reply fails as well.
-                ensure!(
-                    error["type"] == "response_failed" && error["code"] != "input_too_long",
-                    ReplyFailed(message)
-                );
+                // The next reply can work, also after one that did not fit the context.
+                ensure!(error["type"] == "response_failed", ReplyFailed(message));
                 // It names no reply, but only the current one can fail. The end of that one follows.
                 let muted = self.response.is_some() && self.muted == self.response;
                 self.muted = self.response.clone();
@@ -2092,12 +2088,6 @@ time.sleep(20)
                 "bad event",
                 true,
             ),
-            (
-                json!({"type":"error","error":{"type":"response_failed","code":"input_too_long",
-                    "message":"no room"}}),
-                "no room",
-                true,
-            ),
             // Not a report but a broken protocol, so a service does not go on with this runner.
             (
                 json!({"type":"response.done","response":{"id":"r1","status":"odd"}}),
@@ -2140,8 +2130,11 @@ time.sleep(20)
     fn a_failed_reply_is_told_once_and_the_next_one_works() {
         let told = "Modular runtime: \"No voice.\"";
         let ended = "The modular runtime could not answer (status: failed)";
+        let mut too_long = no_voice();
+        too_long["error"]["code"] = "input_too_long".into();
         for (failure, message) in [
             (vec![no_voice(), done("r1", "failed")], told),
+            (vec![too_long, done("r1", "failed")], told),
             (vec![done("r1", "failed")], ended),
             // The end comes late, during the next reply.
             (vec![no_voice(), created("r2"), done("r1", "failed")], told),
