@@ -96,7 +96,7 @@ impl fmt::Display for Event<'_> {
                 // The compiler names our own files relative to the repository, and the files of
                 // other packages by where they were on the machine that built this.
                 let file = at.file().replace('\\', "/");
-                if ["runtime/", "server/", "desktop/"]
+                if ["runtime/", "server/", "desktop/", "game-link/"]
                     .iter()
                     .any(|own| file.starts_with(own))
                 {

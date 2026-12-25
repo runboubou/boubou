@@ -45,11 +45,16 @@ impl Inventory {
 
     /// Whether `model` is installed, and the memory in bytes that its worker is expected to need.
     pub fn state(&self, model: Model) -> (bool, u64) {
-        let (id, mode) = selection(model);
-        let owners = match model {
-            Model::Realtime(_) => owners(id, &Voices::preset(id)),
-            _ => vec![id.to_owned()],
+        let voices = match model {
+            Model::Realtime(id) => Voices::preset(id),
+            _ => Voices::default(),
         };
+        self.selected_state(model, &voices)
+    }
+
+    fn selected_state(&self, model: Model, voices: &Voices) -> (bool, u64) {
+        let (id, mode) = selection(model);
+        let owners = owners(id, voices);
         let selected = selected_model_files(&self.files, &owners, mode).unwrap_or_default();
         let files: u64 = selected.iter().map(|f| f.size).sum();
         let bytes = match model {
@@ -74,8 +79,20 @@ impl Inventory {
 
 /// Holds the memory of `model` for the worker that `command` starts, until that worker is gone.
 /// Fails with `Unavailable::Capacity` if it does not fit beside this user's other workers.
-pub fn reserve(command: &mut Command, model: Model, cache: &Path) -> Result<()> {
+pub(crate) fn reserve(command: &mut Command, model: Model, cache: &Path) -> Result<()> {
     let (_, bytes) = Inventory::new(cache).state(model);
+    crate::workers::budget::reserve(command, bytes)
+}
+
+/// Reserve the actual voice state and readers selected for this launch, including the
+/// Base weights that the clone editor opens alongside its recognizer.
+pub fn reserve_conversation(
+    command: &mut Command,
+    id: &'static str,
+    voices: &Voices,
+    cache: &Path,
+) -> Result<()> {
+    let (_, bytes) = Inventory::new(cache).selected_state(Model::Realtime(id), voices);
     crate::workers::budget::reserve(command, bytes)
 }
 
@@ -146,4 +163,31 @@ pub(crate) fn interpreter(installed: &Path) -> Command {
         command.args(["-I", "-B"]);
         command
     }
+}
+
+#[test]
+fn the_editor_reserves_its_reader_and_recognizer_once() {
+    let root = env::temp_dir().join(format!("boubou-clone-inventory-{}", std::process::id()));
+    let voices = Voices::local(CLONE, None, &root);
+    let base = base(crate::voices::model()).unwrap();
+    let file = |profiles: &[&str], size| {
+        serde_json::from_value(
+            json!({"path": format!("weights-{size}"), "url": "https://example.invalid",
+            "sha256": "digest", "size": size, "profiles": profiles}),
+        )
+        .unwrap()
+    };
+    let inventory = Inventory {
+        root,
+        files: vec![
+            file(&[CLONE], 1),
+            file(&[base], 2),
+            file(&[CLONE, base], 4),
+            file(&["other"], 8),
+        ],
+    };
+    assert_eq!(
+        inventory.selected_state(Model::Realtime(CLONE), &voices).1,
+        7
+    );
 }

@@ -1799,7 +1799,7 @@ voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready())
             pass
 
         steps = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
-                 "drop_failure_text", "speak_by_sentence", "use_listener", "set_reply_language")
+                 "drop_failure_text", "speak_by_sentence", "use_listener", "set_reply_language", "link_espeak_data")
         # Kokoro and Supertonic read each reply in its own language, also if their rule names one.
         for profile, extra, rule, kokoro, language in (
                 ("kokoro", (), "Always reply in English.", True, None),
@@ -1821,6 +1821,7 @@ voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready())
                 with self.assertRaises(Installed):
                     voice.run("serve", "test", "cache", "manifest", *extra,
                               prepare=lambda *_: (["--tts", profile], nullcontext()))
+                self.assertEqual(voice.link_espeak_data.called, kokoro)
                 voice.set_reply_language.assert_called_once_with(rule, kokoro=kokoro)
                 self.assertEqual(wait.call_args.kwargs["language"], language)
 

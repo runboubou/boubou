@@ -180,7 +180,7 @@ fn a_panic_and_a_quit_are_written_before_the_process_ends() {
         let place = panic.strip_prefix("panic=").unwrap();
         let place = place.strip_suffix(thread).unwrap();
         let (file, line) = place.split_once(':').unwrap();
-        assert!(file.ends_with("desktop/host/log/tests.rs"), "{panic}");
+        assert!(file.ends_with("game-link/host/log/tests.rs"), "{panic}");
         assert!(line.parse::<u32>().is_ok(), "{panic}");
     }
 }

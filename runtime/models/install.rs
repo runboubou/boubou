@@ -17,9 +17,8 @@ use crate::{
     progress::{self, Step},
 };
 use anyhow::{Context, Result, ensure};
-pub(crate) use local::Inventory;
-pub use local::reserve;
-pub(crate) use local::{bundled, interpreter, prepare_model};
+pub use local::reserve_conversation;
+pub(crate) use local::{Inventory, bundled, interpreter, prepare_model, reserve};
 use local::{host, prepare_bundled};
 use serde::Deserialize;
 use serde_json::json;
@@ -1141,7 +1140,7 @@ pub fn conversation(
     command
         .env("HF_HUB_OFFLINE", "1")
         .env_remove("BOUBOU_DECISION_MODEL");
-    reserve(&mut command, Model::Realtime(id), cache)?;
+    reserve_conversation(&mut command, id, voices, cache)?;
     Ok(command)
 }
 

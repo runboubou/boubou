@@ -448,7 +448,11 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
             // One attempt encountered a competing API worker. No second prepare or Retry.
             assert_eq!(setup.begun.lock().unwrap().len(), 1);
             assert_eq!(
-                window.lock().unwrap().contains(&Status::WaitingForMemory),
+                window
+                    .lock()
+                    .unwrap()
+                    .windows(2)
+                    .any(|states| states == [Status::WaitingForMemory, Status::Testing]),
                 opened
             );
             assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");

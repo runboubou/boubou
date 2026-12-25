@@ -72,8 +72,8 @@ impl Runtime {
         let cache = &self.cache;
         let offline = self.offline;
         let (_, bytes) = self.files.state(model);
-        self.with_capacity(|| {
-            self.pool.acquire(model, bytes, || {
+        self.pool.acquire(model, bytes, || {
+            self.with_capacity(|| {
                 crate::check_cancel(stop)?;
                 match model {
                     Model::Speech => crate::tts::start_speech(cache, offline, stop),

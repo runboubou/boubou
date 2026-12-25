@@ -85,6 +85,12 @@ impl GameLink {
                 }
             }
             game.tick_with(host, false)?;
+            // A runner event can close the epoch after tick_with selected its session.
+            // Release that host before exposing a different model to the caller.
+            if game.linked() && game.link.session().is_none() {
+                host.restart(false)?;
+                game.linked = None;
+            }
         } else {
             anyhow::ensure!(
                 !game.linked(),

@@ -3216,7 +3216,7 @@ class Context(Fixture):
         other = ("--responses_api_base_url", "http://127.0.0.1:1")
         changes = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
                    "drop_failure_text", "speak_by_sentence", "use_listener", "set_spoken_rules", "end_input_on_request",
-                   "speak_at_24k", "read_aloud", "set_reply_language", "wait_for_speech")
+                   "speak_at_24k", "read_aloud", "set_reply_language", "wait_for_speech", "link_espeak_data")
         for options, extra, pictures in (
                 (linux, (), False), (linux, ("--tts", "kokoro"), False), (linux, other, True),
                 (linux, ("--llm-backend", "chat-completions"), False), (linux, ("--model-name=other",), False),

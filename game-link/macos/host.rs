@@ -664,6 +664,7 @@ pub(crate) fn answer(
                     if setup {
                         show(Status::Testing);
                     }
+                    let mut waited = false;
                     let (server, mut session) = loop {
                         match install.launch(profile, &key, stop) {
                             Err(error)
@@ -674,7 +675,10 @@ pub(crate) fn answer(
                             {
                                 // A CLI or API session can release the memory on its own.
                                 // Keep the verified files and this game's position in line.
-                                show(Status::WaitingForMemory);
+                                if !waited {
+                                    show(Status::WaitingForMemory);
+                                    waited = true;
+                                }
                                 for _ in 0..10 {
                                     thread::sleep(Duration::from_millis(100));
                                     check_cancel(stop)?;
@@ -685,6 +689,13 @@ pub(crate) fn answer(
                             }
                         }
                     };
+                    if waited {
+                        show(if setup {
+                            Status::Testing
+                        } else {
+                            Status::Loading
+                        });
+                    }
                     if setup {
                         self_test(&mut session, stop)
                             .context("BouBou could not complete a local reply. Try again.")?;

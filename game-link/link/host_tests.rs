@@ -282,6 +282,10 @@ fn until(
 fn an_embedded_host_serves_only_its_requested_text_session() {
     use crate::{GameLink, owner::MailboxWriter};
 
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let (mailbox, data) = (Mailbox::new(), Mailbox::new());
     let claim = || MailboxWriter::claim_in(&data.0).unwrap();
     let mut link = GameLink::with_owner(&mailbox.0, "example", claim().unwrap()).unwrap();
@@ -323,6 +327,36 @@ fn an_embedded_host_serves_only_its_requested_text_session() {
     assert!(host.sent.iter().all(|e| e.get("key").is_none()));
     drop(link);
     assert!(claim().is_some());
+}
+
+#[test]
+fn a_rejected_session_returns_the_embedded_host_before_choosing_another_model() {
+    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
+    let owner = crate::owner::MailboxWriter::claim_in(&data.0)
+        .unwrap()
+        .unwrap();
+    let mut link = crate::GameLink::with_owner(&mailbox.0, "example", owner).unwrap();
+    let mut host = Scripted {
+        withheld: true,
+        ..Scripted::default()
+    };
+    let epoch = "k3h9x0qa";
+    let mut greeting = hello(epoch);
+    greeting["profiles"] = json!(["kokoro:82m", boubou_runtime::offered::default_profile()]);
+    app(&mailbox, 2, [greeting]);
+    link.poll(None).unwrap();
+    app(&mailbox, 2, [status(epoch, 2, 0)]);
+    let profile = link.poll(None).unwrap().unwrap();
+    link.poll(Some((profile, &mut host))).unwrap();
+    let rejected = &host.sent[0]["event_id"];
+    assert!(rejected.is_string());
+    host.events.clear();
+    host.events
+        .push_back(json!({"type":"error","error":{"event_id": rejected}}));
+    host.withheld = false;
+    assert_eq!(link.poll(Some((profile, &mut host))).unwrap(), None);
+    assert_eq!(host.restarts, [true, false]);
+    assert_eq!(link.poll(None).unwrap(), None);
 }
 
 #[test]
