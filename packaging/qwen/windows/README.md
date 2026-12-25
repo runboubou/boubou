@@ -608,6 +608,10 @@ them with the [list](../../../desktop/packaging/windows/licenses.json) for a cra
 without a text. The Setup checks on a pull request and the release both refuse a
 package with other members or bytes than these. `resolved` reads this list too.
 
+[LICENSE-windows.txt](../../../desktop/packaging/windows/LICENSE-windows.txt) in the app
+package holds what users accept for the files of Microsoft, Intel and NVIDIA. Link it
+wherever people download BouBou for Windows, and update it when such a file is added.
+
 **Licenses** in the BouBou menu opens the folder beside the app, and `py/licenses`
 of the runner once it is installed.
 
