@@ -315,6 +315,7 @@ fn frame_length(head: &[u8]) -> Option<u64> {
 /// Add CORS after the status line and negotiate the public WebSocket subprotocol once.
 pub(super) struct Stamped<S: Write> {
     pub(super) stream: S,
+    pub(super) model: Option<&'static str>,
     header: Option<&'static [u8]>,
     /// For WebSockets, whether the client offered the realtime subprotocol.
     realtime: Option<bool>,
@@ -328,6 +329,7 @@ impl<S: Write> Stamped<S> {
     pub(super) fn new(stream: S, header: Option<&'static [u8]>, realtime: Option<bool>) -> Self {
         Self {
             stream,
+            model: None,
             header,
             realtime,
             head: Vec::new(),
@@ -390,6 +392,9 @@ impl<S: Write> Stamped<S> {
                 return Ok(None);
             };
             if response.code == Some(101) {
+                if let Some(model) = self.model {
+                    write!(reply, "Boubou-Model: {model}\r\n")?;
+                }
                 if realtime {
                     reply.extend_from_slice(b"Sec-WebSocket-Protocol: realtime\r\n");
                 }

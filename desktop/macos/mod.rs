@@ -5,13 +5,57 @@
 )]
 pub(crate) mod host;
 
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::Duration,
+};
+
+/// Work on its own thread beside the menu, until the app quits.
+pub(crate) struct Background {
+    stopped: Arc<AtomicBool>,
+    /// Disconnects when the work ends, however it ends.
+    ended: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Background {
+    pub(crate) fn start(work: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (ended, receiver) = mpsc::channel();
+        let flag = stopped.clone();
+        thread::spawn(move || {
+            let _ended = ended;
+            work(&flag);
+        });
+        let ended = Mutex::new(receiver);
+        Self { stopped, ended }
+    }
+
+    /// Asks the work to stop and waits up to `wait`, so that it cannot hold up quitting.
+    /// Returns whether it ended.
+    pub(crate) fn stop(&self, wait: Duration) -> bool {
+        self.stopped.store(true, Ordering::Release);
+        let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        ended.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected)
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
-    use super::host::{self, Action, Status};
+    use super::{
+        Background,
+        host::{self, Action, Status},
+    };
+    use boubou_runtime::trace::trace;
     use std::{
         ffi::{CString, c_char},
         process::ExitCode,
         sync::{OnceLock, mpsc},
+        time::Duration,
     };
 
     unsafe extern "C" {
@@ -20,6 +64,8 @@ mod menu {
     }
 
     static EVENTS: OnceLock<mpsc::Sender<Action>> = OnceLock::new();
+    /// The local server that apps call by request, as `boubou serve` would.
+    static LOCAL: OnceLock<Background> = OnceLock::new();
 
     #[unsafe(no_mangle)]
     extern "C" fn bou_action(action: u8) {
@@ -32,8 +78,13 @@ mod menu {
             b'q' => Action::Quit,
             _ => return,
         };
+        let quit = matches!(action, Action::Quit);
         if let Some(sender) = EVENTS.get() {
             let _ = sender.send(action);
+        }
+        if quit && let Some(local) = LOCAL.get() {
+            // AppKit exits once this returns.
+            local.stop(Duration::from_secs(5));
         }
     }
 
@@ -72,6 +123,15 @@ mod menu {
         if EVENTS.set(send).is_err() {
             return;
         }
+        // The CLI's cache, so the CLI and this app serve the same models and share one server.
+        if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) {
+            let local = Background::start(move |stopped| {
+                if let Err(error) = boubou_server::local::desktop(&cache, stopped) {
+                    trace("local_server_failed", format_args!("{error:#}"));
+                }
+            });
+            let _ = LOCAL.set(local);
+        }
         std::thread::spawn(move || {
             let mut retry = false;
             let mut automatic = automatic;
@@ -97,3 +157,32 @@ mod menu {
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use menu::main;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn quitting_stops_the_local_server_without_waiting_for_one_that_hangs() {
+        // A server that answers requests until the app quits.
+        let (serving, answering) = mpsc::channel();
+        let server = Background::start(move |stopped| {
+            while !stopped.load(Ordering::Acquire) {
+                let _ = serving.send(());
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        answering.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(server.stop(Duration::from_secs(5)));
+
+        let (release, held) = mpsc::channel::<()>();
+        let hung = Background::start(move |_| {
+            let _ = held.recv();
+        });
+        let quit = Instant::now();
+        assert!(!hung.stop(Duration::from_millis(50)));
+        assert!(quit.elapsed() < Duration::from_secs(5));
+        drop(release);
+    }
+}

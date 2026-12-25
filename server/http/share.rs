@@ -149,7 +149,7 @@ impl Sharing {
         let mut replacing = false;
         while let Some(desk) = self.desk() {
             let service = desk.service();
-            let api = service.api();
+            let Some(api) = service.api() else { return };
             let until = Instant::now() + CONFIRMING;
             if let Ok(true) = api.ask("POST /private/forget", &desk.closing, until) {
                 let _ = self.news.send(CLEARED);

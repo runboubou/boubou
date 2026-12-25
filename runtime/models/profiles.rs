@@ -505,15 +505,22 @@ pub fn memory() -> Option<u64> {
 }
 
 pub fn release_dir() -> Result<std::path::PathBuf> {
-    Ok(std::env::current_exe()?
-        .parent()
-        .context("Cannot locate the Boubou package")?
-        .join("qwen"))
+    let exe = std::env::current_exe()?;
+    let bin = exe.parent().context("Cannot locate the BouBou package")?;
+    if let Some(contents) = bin.parent()
+        && bin.ends_with("MacOS")
+        && contents.ends_with("Contents")
+    {
+        return Ok(contents.join("Resources/qwen"));
+    }
+    Ok(bin.join("qwen"))
 }
 
 pub fn packaged() -> bool {
-    release_dir()
-        .is_ok_and(|dir| dir.join("runtime.json").is_file() && dir.join("models.json").is_file())
+    release_dir().is_ok_and(|dir| {
+        dir.join("models.json").is_file()
+            && (dir.join("runtime.json").is_file() || super::install::bundled(&dir).is_some())
+    })
 }
 
 /// Whisper entries hear languages Parakeet does not, such as Chinese; the others use Parakeet.

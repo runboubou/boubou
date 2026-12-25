@@ -241,10 +241,6 @@ exec "$@" </dev/null
         self.ready(mode, patience, stopped, health).map(|_| ())
     }
 
-    #[allow(
-        dead_code,
-        reason = "The speech launcher is not yet exposed by the public service."
-    )]
     pub fn start_speech(
         command: Command,
         patience: Duration,

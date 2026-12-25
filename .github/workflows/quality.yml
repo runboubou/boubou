@@ -165,7 +165,7 @@ jobs:
       - name: Runner tests
         run: |
           set -o pipefail
-          for tests in test_cuda test_transcription_route test_pocket_stream; do
+          for tests in test_cuda test_transcription_route test_pocket_stream test_private_speech; do
             python -I -B "engines/$tests.py" -v 2>&1 | tee "$RUNNER_TEMP/$tests.log"
             # Python 3.11 also succeeds when it runs no test or skips some. Only a full run ends in a bare OK.
             grep -q '^Ran [1-9]' "$RUNNER_TEMP/$tests.log" && grep -qx OK "$RUNNER_TEMP/$tests.log" ||
