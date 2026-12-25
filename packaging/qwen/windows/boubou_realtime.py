@@ -80,10 +80,7 @@ def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
         ):
             del os.environ[name]
     pipeline = boubou_speech.prepare(pocket_dir=Path(pocket_dir), vad_dir=vad_dir)
-    if Path(parakeet_dir).exists():
-        parakeet.install(parakeet_dir)
-    else:
-        boubou_voice.leave_out_recognition()
+    parakeet.install(parakeet_dir)
     # The host owns the display even without Link. Rich parses markup before
     # checking its quiet flag, so skip the conversation printer altogether.
     pipeline.console.print = lambda *args, **kwargs: None

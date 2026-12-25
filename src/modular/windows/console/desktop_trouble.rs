@@ -292,7 +292,7 @@ mod tests {
         type Check = fn() -> Result<()>;
         let (go, cancelled): (Check, Check) = (|| Ok(()), || bail!("T1 startup cancelled."));
         let absent = Path::new("absent");
-        let files = |pin: &str, check| runner_until(absent, absent, pin, true, check).unwrap_err();
+        let files = |pin: &str, check| runner_until(absent, absent, pin, check).unwrap_err();
         let card =
             |current, check: Check| select_card(&[], |_| Ok(1), || current, &check).unwrap_err();
         let digest = "0".repeat(64);
