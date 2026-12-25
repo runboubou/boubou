@@ -283,7 +283,12 @@ fn a_real_output_that_goes_away_is_reported_and_opens_again() {
     let start = Instant::now();
     drop(hidden);
     let mut speaker = loop {
-        match Speaker::open() {
+        let opened = Speaker::open().and_then(|speaker| {
+            // Windows may announce the new default output only now, and then this stream is lost.
+            sleep(Duration::from_millis(200));
+            speaker.check().map(|()| speaker)
+        });
+        match opened {
             Ok(speaker) => break speaker,
             Err(error) if start.elapsed() > Duration::from_secs(10) => panic!("{error}"),
             Err(_) => sleep(Duration::from_millis(10)),
