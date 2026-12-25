@@ -1207,9 +1207,9 @@ pub struct Door {
     input: RefCell<approval::Input>,
     menu: RefCell<approval::Menu>,
     headless: bool,
-    /// Tells the desk, and the thread that admits connections, that Boubou is stopping.
+    /// Tells the desk, and the threads that admit connections, that Boubou is stopping.
     closing: Arc<AtomicBool>,
-    admitting: RefCell<Option<thread::JoinHandle<()>>>,
+    admitting: RefCell<Vec<thread::JoinHandle<()>>>,
     /// Every admitted request holds the desk, so stopping can wait for them. Also lets tests see
     /// the line without holding a request's place.
     desk: Weak<Desk>,
@@ -1436,36 +1436,21 @@ impl Door {
         let closing = desk.closing.clone();
         let weak = Arc::downgrade(&desk);
         let (admitted, arrivals) = mpsc::channel();
-        // Waiting without blocking lets the thread see Boubou stop, then close the listener.
-        listener.set_nonblocking(true)?;
-        let admitting = thread::Builder::new()
-            .name("boubou-serve".into())
-            .spawn(move || {
-                while !desk.closing() {
-                    let Ok((stream, _)) = listener.accept() else {
-                        // Also out of file descriptors: try again shortly.
-                        thread::sleep(ADMITTING);
-                        continue;
-                    };
-                    // macOS gives an accepted socket the listener's nonblocking mode.
-                    if stream.set_nonblocking(false).is_err() {
-                        continue;
-                    }
-                    // Dropping the stream closes a connection over the limit.
-                    let Some(connection) = Connection::count(&desk) else {
-                        continue;
-                    };
-                    let admitted = admitted.clone();
-                    // Browsers open connections they leave idle; each waits on its own thread.
-                    thread::spawn(move || {
-                        // A failed request costs only its own connection.
-                        if let Ok(Some(mut arrival)) = accept(stream, &connection.0) {
-                            arrival.1.1 = Some(connection);
-                            let _ = admitted.send(arrival);
-                        }
-                    });
+        let admitting = admit("boubou-serve", listener, desk, move |stream, desk| {
+            // Dropping the stream closes a connection over the limit.
+            let Some(connection) = Connection::count(desk) else {
+                return;
+            };
+            let admitted = admitted.clone();
+            // Browsers open connections they leave idle; each waits on its own thread.
+            thread::spawn(move || {
+                // A failed request costs only its own connection.
+                if let Ok(Some(mut arrival)) = accept(stream, &connection.0) {
+                    arrival.1.1 = Some(connection);
+                    let _ = admitted.send(arrival);
                 }
-            })?;
+            });
+        })?;
         Ok(Self {
             arrivals,
             returning: Cell::new(false),
@@ -1476,7 +1461,7 @@ impl Door {
             menu: RefCell::default(),
             headless,
             closing,
-            admitting: RefCell::new(Some(admitting)),
+            admitting: RefCell::new(vec![admitting]),
             desk: weak,
         })
     }
@@ -1517,7 +1502,7 @@ impl Door {
     /// waiting for an answer, are told that Boubou is stopping.
     fn stop_admission(&self) {
         close(&self.closing, &self.asks);
-        if let Some(admitting) = self.admitting.take() {
+        for admitting in self.admitting.take() {
             let _ = admitting.join();
         }
     }
@@ -1707,7 +1692,32 @@ impl Door {
     }
 }
 
-/// Tells the thread that admits connections to release the port, and drops the open questions.
+/// Hands each connection to `answer` until Boubou stops, then closes the listener.
+fn admit(
+    name: &str,
+    listener: TcpListener,
+    desk: Arc<Desk>,
+    answer: impl Fn(TcpStream, &Arc<Desk>) + Send + 'static,
+) -> Result<thread::JoinHandle<()>> {
+    // Waiting without blocking lets the thread see Boubou stop.
+    listener.set_nonblocking(true)?;
+    let admitting = thread::Builder::new().name(name.into()).spawn(move || {
+        while !desk.closing() {
+            let Ok((stream, _)) = listener.accept() else {
+                // Also out of file descriptors: try again shortly.
+                thread::sleep(ADMITTING);
+                continue;
+            };
+            // macOS gives an accepted socket the listener's nonblocking mode.
+            if stream.set_nonblocking(false).is_ok() {
+                answer(stream, &desk);
+            }
+        }
+    })?;
+    Ok(admitting)
+}
+
+/// Tells the threads that admit connections to release their ports, and drops the open questions.
 fn close(closing: &AtomicBool, asks: &Prompts) {
     // Before the questions go, so that a waiting robot is not told it was denied.
     closing.store(true, Ordering::SeqCst);
