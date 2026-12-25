@@ -284,8 +284,7 @@ American man.
 Use `boubou pull ID`, `boubou doctor ID`, then `boubou serve ID --offline`.
 MMS currently exposes only the English checkpoint; this does not establish
 support for the full MMS language catalog in Issue #34. Model cards and license
-texts supplied upstream are retained with the pinned weights. Review their terms
-before redistribution or commercial use.
+texts supplied upstream are retained with the pinned weights.
 
 ## Choose a speech recognizer
 

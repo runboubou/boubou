@@ -225,8 +225,11 @@ impl Pool {
             .unwrap()
             .iter_mut()
             .filter_map(|(&id, entry)| {
-                let (_, at) = entry.idle.as_ref()?;
-                eligible(*at).then(|| (id, entry.idle.take().unwrap().0))
+                let idle = entry.idle.as_mut()?;
+                let retire = eligible(idle.1);
+                #[cfg(unix)]
+                let retire = retire || idle.0.finished();
+                retire.then(|| (id, entry.idle.take().unwrap().0))
             })
             .collect();
         let any = !retired.is_empty();

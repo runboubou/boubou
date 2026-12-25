@@ -38,7 +38,7 @@ impl Channel {
             ("BOUBOU_RUNNER_FD", reader.as_raw_fd(), 4),
             ("BOUBOU_RUNNER_SOCKET", socket.as_raw_fd(), 5),
         ] {
-            inherit(command, source, target)?;
+            inherit(command, source, Some(target))?;
             command.env(name, target.to_string());
         }
         Ok(Self {
@@ -48,26 +48,34 @@ impl Channel {
     }
 }
 
-/// Gives the process that `command` starts a copy of `source` as `target`. The lifetime watcher
-/// uses fd 3, a [`Channel`] 4 and 5, and the memory record 6. Staging every handle above them
-/// keeps one mapping from overwriting another, even with other threads opening files.
-pub(super) fn inherit(command: &mut Command, source: RawFd, target: RawFd) -> io::Result<()> {
-    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 7) };
+/// Keep private handles above the watcher and channel descriptors (3 to 5). Only the
+/// channel needs fixed numbers so the watcher can close both of its handles.
+pub(super) fn inherit(
+    command: &mut Command,
+    source: RawFd,
+    target: Option<RawFd>,
+) -> io::Result<RawFd> {
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 6) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: fcntl returned a new descriptor owned by the command. Only dup2
-    // runs after fork, so no unrelated process inherits the handle.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: the command owns this new descriptor. Only async-signal-safe operations
+    // run after fork, so unrelated children cannot inherit it.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     unsafe {
         command.pre_exec(move || {
-            if libc::dup2(fd.as_raw_fd(), target) < 0 {
+            let fd = owned.as_raw_fd();
+            let result = match target {
+                Some(to) => libc::dup2(fd, to),
+                None => libc::fcntl(fd, libc::F_SETFD, 0),
+            };
+            if result < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    Ok(())
+    Ok(target.unwrap_or(fd))
 }
 
 #[derive(Clone, Copy)]
@@ -156,7 +164,7 @@ impl Server {
         // The shell execs Python as group leader. Only the watcher reads the lifetime pipe;
         // Python still gets /dev/null, and the watcher cannot hold its log pipes open.
         // The watcher survives SIGTERM in case Rust dies while waiting for graceful shutdown.
-        // It keeps fd 6, so the memory stays reserved until the whole group is killed.
+        // It keeps the memory reservation until the group exits.
         let mut command = Command::new("/bin/sh");
         command
             .args([
@@ -474,6 +482,10 @@ exec "$@" </dev/null
         }
     }
 
+    pub(super) fn finished(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     pub fn check(&mut self) -> Result<()> {
         if let Some(status) = self.child.try_wait()? {
             // Collect its final lines, unless a descendant still holds the pipes.
@@ -550,7 +562,7 @@ impl Server {
     }
 
     pub(super) fn exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_))) && group_gone(self.child.id() as libc::pid_t)
+        self.finished() && group_gone(self.child.id() as libc::pid_t)
     }
 
     /// Stops a runner that was not stopped yet, and only prints a failure.
