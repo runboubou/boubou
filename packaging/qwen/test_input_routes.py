@@ -1714,6 +1714,15 @@ async def check_mlx_context(voice, handler, lookup):
         await send("session.update", session={
             "type": "realtime", "reply_language": None, "exact_instructions": False})
         assert [await system(**response) for response in (*others, isolated)] == before
+        # The setting makes the request longer, so it needs room as well.
+        history, size = config.chat.copy(deep=True), await room({})
+        created, = await send("conversation.item.create", item=user("字" * size))
+        assert created.type == "conversation.item.created", created
+        for code in ("es", " ES "):
+            refused, = await send("session.update", session={"type": "realtime", "reply_language": code})
+            assert (refused.error.code, refused.error.param) == ("input_too_long", "session"), refused
+        assert config.session.reply_language is None
+        config.chat = history
 
         # An app that sets the length of its replies loses one rule, only for speech.
         rule = voice["UPSTREAM_LENGTH_RULE"]

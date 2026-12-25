@@ -73,6 +73,7 @@ def flags_for_prompt(session, response):
 
     isolated_text = is_out_of_band(response) and not response_wants_audio(response)
     exact = isolated_text and getattr(session, "exact_instructions", False)
+    # fit_context() counts an update before negotiate() has normalized its code.
     return _PromptFlags(getattr(session, "decision_turns", False), exact, getattr(session, "app_reply_length", False),
                         None if exact else actions.language_code(getattr(session, "reply_language", None)))
 
@@ -2676,7 +2677,7 @@ def fit_context(dispatch):
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
     SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities",
-              "context_budget"}
+              "context_budget", "reply_language"}
 
     def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.

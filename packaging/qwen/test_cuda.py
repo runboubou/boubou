@@ -4691,11 +4691,12 @@ class Context(Fixture):
             self.assertEqual(receipt.type, "session.updated")
             return receipt
 
-        def sent():
+        def sent(generate=self.prompted):
             """The system message and the user messages of the queued reply, which are also the ones counted."""
-            system = self.prompted()
-            return system, [part["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"
-                            for part in item["content"]]
+            generate()
+            system, *rest = self.replies()[-1]["input"]
+            return system["content"][0]["text"], [
+                part["text"] for item in rest if item.get("role") == "user" for part in item["content"]]
 
         def ask(*items, **response):
             for item in items:
@@ -4751,8 +4752,8 @@ class Context(Fixture):
                 choose(exact_instructions=False)
                 # A queued reply keeps the prompt that was counted.
                 self.accept("response.create", "response.created", response=isolated)
-                choose(reply_language=None)
-                self.assertEqual(sent(), after[-1])
+                choose(reply_language=None)  # Counts the request after this one.
+                self.assertEqual(sent(self.events), after[-1])
                 # Without the setting, all is as before.
                 self.assertEqual(ask(**isolated), before[-1])
                 self.assertEqual(ask()[0], before[0][0])
@@ -4765,6 +4766,24 @@ class Context(Fixture):
 
     def test_a_chosen_reply_language_takes_the_place_of_the_rule_that_follows_the_user(self):
         self.check_chosen_language(cuda.voice.KOKORO_RULE, kokoro=True)
+
+    def test_a_reply_language_that_makes_the_request_too_long_is_refused(self):
+        self.keep_prompt_rules()
+        self.connect(instructions="You are Mara.")
+        self.service.reply_languages = ["en", "es"]
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello."))
+
+        def count(**request):
+            text = json.dumps(request)
+            return 10 ** 6 if "Always reply in Spanish." in text and "Hello.\\n\\nReply in Spanish." in text else 100
+
+        with patch.object(self.model.client, "count_tokens", side_effect=count):
+            for code in ("es", " ES "):
+                self.refuse("session.update", "session", session={"type": "realtime", "reply_language": code})
+            self.accept("session.update", "session.updated", session={"type": "realtime", "reply_language": "en"})
+            self.accept("response.create", "response.created")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertIn("Always reply in English.", self.replies()[-1]["input"][0]["content"][0]["text"])
 
     def test_a_reply_to_a_tool_result_keeps_the_chosen_language(self):
         self.keep_prompt_rules()
