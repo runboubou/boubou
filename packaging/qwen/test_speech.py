@@ -534,7 +534,7 @@ async def check_transcriptions(app, unit):
 def pipeline(stop, ears, voice, scope):
     model = SimpleNamespace(stop_event=stop, queue_in=Queue(), queue_out=Queue(), process=None, _generate=None)
     processor = SimpleNamespace(queue_in=model.queue_out, queue_out=voice.queue_in)
-    return SimpleNamespace(handlers=[ears, model, processor, voice],
+    return SimpleNamespace(handlers=[ears, model, processor, voice], service=SimpleNamespace(),
                            text_prompt_queue=model.queue_in, output_queue=voice.queue_out,
                            session=None, cancel_scope=scope)
 
