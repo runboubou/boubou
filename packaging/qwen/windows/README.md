@@ -450,8 +450,9 @@ with spaces has no quotes. Correct it and start the app again.
 
 Native tools require only the six base components. For a host that also
 offers [decision assistance](https://github.com/runboubou/boubou/issues/305),
-stage the files of [the decision model](../decision-model.json) in a separate
-directory. Each is at `https://dl.runboubou.com/models/<sha256>`. Include the notices.
+stage the files from [the pinned revision](../decision-model.json) of
+[the decision model](https://huggingface.co/runboubou/action-decider-149m)
+in a separate directory. Include the notices and no cache metadata.
 The check skips `desktop.ini` and `Thumbs.db` there, which Explorer may add.
 Any other extra file fails it.
 To verify both installations offline, add the directory to the check.

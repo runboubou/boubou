@@ -498,7 +498,7 @@ impl DecisionTarget {
             if offline || verified.is_ok() {
                 verified?;
             } else {
-                let url = super::decision::File::url;
+                let url = super::decision::url;
                 prepare::install(&root, package, &check, progress, url, download::STALL)?;
                 decision_until(&root, package, check)?;
             }

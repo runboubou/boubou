@@ -139,18 +139,6 @@ pub struct Download<'a> {
     pub sha256: &'a str,
 }
 
-/// A file at BouBou's own address, which `.github/workflows/copy-models.yml` fills.
-macro_rules! stored {
-    ($name:literal, $size:literal, $sha256:literal) => {
-        Download {
-            name: $name,
-            url: concat!("https://dl.runboubou.com/models/", $sha256),
-            size: $size,
-            sha256: $sha256,
-        }
-    };
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Runtime {
     pub label: &'static str,
@@ -164,11 +152,12 @@ pub struct Runtime {
 const LLAMA_CPP_MACOS: Runtime = Runtime {
     label: "llama.cpp b11960",
     host: ("macos", "aarch64"),
-    archive: stored!(
-        "llama-b11960-bin-macos-arm64.tar.gz",
-        16_465_074,
-        "58e5a5e1d7c2bf66cedd9c29e0323f3e570660a70a1e2156d32eed08f4cc1e3c"
-    ),
+    archive: Download {
+        name: "llama-b11960-bin-macos-arm64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-macos-arm64.tar.gz",
+        size: 16_465_074,
+        sha256: "58e5a5e1d7c2bf66cedd9c29e0323f3e570660a70a1e2156d32eed08f4cc1e3c",
+    },
     directory: "runtimes/b11960-macos-arm64",
     server: "llama-b11960/llama-server",
 };
@@ -178,21 +167,23 @@ const LLAMA_CPP: &[Runtime] = &[
     LLAMA_CPP_MACOS,
     Runtime {
         host: ("linux", "x86_64"),
-        archive: stored!(
-            "llama-b11960-bin-ubuntu-x64.tar.gz",
-            22_686_210,
-            "31cc3a6bc638ac6c48dc4b1b74888f1eaadf3d14227c1e5f67daf9a49541d97a"
-        ),
+        archive: Download {
+            name: "llama-b11960-bin-ubuntu-x64.tar.gz",
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-ubuntu-x64.tar.gz",
+            size: 22_686_210,
+            sha256: "31cc3a6bc638ac6c48dc4b1b74888f1eaadf3d14227c1e5f67daf9a49541d97a",
+        },
         directory: "runtimes/b11960-linux-x64",
         ..LLAMA_CPP_MACOS
     },
     Runtime {
         host: ("linux", "aarch64"),
-        archive: stored!(
-            "llama-b11960-bin-ubuntu-arm64.tar.gz",
-            18_411_465,
-            "0065ecfbffe8a790bb0d28059a3320cdc8f723b7f3f248cdc8bfc04790927715"
-        ),
+        archive: Download {
+            name: "llama-b11960-bin-ubuntu-arm64.tar.gz",
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-ubuntu-arm64.tar.gz",
+            size: 18_411_465,
+            sha256: "0065ecfbffe8a790bb0d28059a3320cdc8f723b7f3f248cdc8bfc04790927715",
+        },
         directory: "runtimes/b11960-linux-arm64",
         ..LLAMA_CPP_MACOS
     },
@@ -203,33 +194,36 @@ const LIQUID_AUDIO: &[Runtime] = &[
     Runtime {
         label: "Liquid Audio 8256 (22e8cd6f6)",
         host: ("macos", "aarch64"),
-        archive: stored!(
-            "liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-macos-arm64.zip",
-            7_280_738,
-            "e59b7be254b6386960fc1d3cf51851709220202a4fdf7f83eb29953987992c9b"
-        ),
+        archive: Download {
+            name: "liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-macos-arm64.zip",
+            url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-JP-GGUF/resolve/64b96718b341dbd5650f9e85627cecdcbd4ac61b/runners/llama-liquid-audio-macos-arm64.zip",
+            size: 7_280_738,
+            sha256: "e59b7be254b6386960fc1d3cf51851709220202a4fdf7f83eb29953987992c9b",
+        },
         directory: "runtimes/liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-macos-arm64",
         server: "llama-liquid-audio-macos-arm64/llama-liquid-audio-server",
     },
     Runtime {
         label: "Liquid Audio 8256 (22e8cd6f6)",
         host: ("linux", "x86_64"),
-        archive: stored!(
-            "liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-ubuntu-x64.zip",
-            14_127_918,
-            "1104d54e8bca5faabd6de28d27f17283a4b7ef464f0ab6c0f1f5eb9a5a143e91"
-        ),
+        archive: Download {
+            name: "liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-ubuntu-x64.zip",
+            url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-JP-GGUF/resolve/64b96718b341dbd5650f9e85627cecdcbd4ac61b/runners/llama-liquid-audio-ubuntu-x64.zip",
+            size: 14_127_918,
+            sha256: "1104d54e8bca5faabd6de28d27f17283a4b7ef464f0ab6c0f1f5eb9a5a143e91",
+        },
         directory: "runtimes/liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-linux-x64",
         server: "llama-liquid-audio-ubuntu-x64/llama-liquid-audio-server",
     },
     Runtime {
         label: "Liquid Audio 8256 (22e8cd6f6)",
         host: ("linux", "aarch64"),
-        archive: stored!(
-            "liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-ubuntu-arm64.zip",
-            9_243_426,
-            "c04db9ffb88bd9648d89a875814a52a71f763132cee858bb0dad200ebcc47357"
-        ),
+        archive: Download {
+            name: "liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-ubuntu-arm64.zip",
+            url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-JP-GGUF/resolve/64b96718b341dbd5650f9e85627cecdcbd4ac61b/runners/llama-liquid-audio-ubuntu-arm64.zip",
+            size: 9_243_426,
+            sha256: "c04db9ffb88bd9648d89a875814a52a71f763132cee858bb0dad200ebcc47357",
+        },
         directory: "runtimes/liquid-audio-jp-64b96718b341dbd5650f9e85627cecdcbd4ac61b-linux-arm64",
         server: "llama-liquid-audio-ubuntu-arm64/llama-liquid-audio-server",
     },
@@ -300,21 +294,24 @@ pub static DEFAULT: Profile = Profile {
     model_directory: "models/lfm3-audio-2b/02355c1a141e464a064f2ab2c276638dbcb7f38a",
     quantization: "Q4_K_M + Q8_0 audio",
     voice_chat_language: "English",
-    model: stored!(
-        "LFM3-Audio-2B-Q4_K_M.gguf",
-        1_099_626_016,
-        "9a773289bd321ed879cd3a76545f6aca506e403851a45fb315420aee45625be2"
-    ),
-    projector: stored!(
-        "mmproj-LFM3-Audio-2B-Q8_0.gguf",
-        303_811_840,
-        "2b6648b1fd48af16aa0877b0592b144d15070783673e038a379fdbc51d40e365"
-    ),
-    license: stored!(
-        "LICENSE",
-        10_574,
-        "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"
-    ),
+    model: Download {
+        name: "LFM3-Audio-2B-Q4_K_M.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/02355c1a141e464a064f2ab2c276638dbcb7f38a/LFM3-Audio-2B-Q4_K_M.gguf",
+        size: 1_099_626_016,
+        sha256: "9a773289bd321ed879cd3a76545f6aca506e403851a45fb315420aee45625be2",
+    },
+    projector: Download {
+        name: "mmproj-LFM3-Audio-2B-Q8_0.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/02355c1a141e464a064f2ab2c276638dbcb7f38a/mmproj-LFM3-Audio-2B-Q8_0.gguf",
+        size: 303_811_840,
+        sha256: "2b6648b1fd48af16aa0877b0592b144d15070783673e038a379fdbc51d40e365",
+    },
+    license: Download {
+        name: "LICENSE",
+        url: "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/02355c1a141e464a064f2ab2c276638dbcb7f38a/LICENSE",
+        size: 10_574,
+        sha256: "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c",
+    },
     runtimes: LLAMA_CPP,
     protocol: Protocol::Realtime,
     media_cli: None,
@@ -345,16 +342,22 @@ pub static DEFAULT: Profile = Profile {
 pub static OMNI: Profile = Profile {
     id: "LFM3-Omni-2B",
     model_directory: "models/lfm3-omni-2b/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72",
-    model: stored!(
-        "LFM3-Omni-2B-Q4_K_M.gguf",
-        1_099_630_080,
-        "9f8d30e9d4fd7a9349d586e077988229b3ca0a0e4ad730897563d1eccc9893e2"
-    ),
-    projector: stored!(
-        "mmproj-LFM3-Omni-2B-Q8_0.gguf",
-        506_842_528,
-        "8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1"
-    ),
+    model: Download {
+        name: "LFM3-Omni-2B-Q4_K_M.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72/LFM3-Omni-2B-Q4_K_M.gguf",
+        size: 1_099_630_080,
+        sha256: "9f8d30e9d4fd7a9349d586e077988229b3ca0a0e4ad730897563d1eccc9893e2",
+    },
+    projector: Download {
+        name: "mmproj-LFM3-Omni-2B-Q8_0.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72/mmproj-LFM3-Omni-2B-Q8_0.gguf",
+        size: 506_842_528,
+        sha256: "8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1",
+    },
+    license: Download {
+        url: "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72/LICENSE",
+        ..DEFAULT.license
+    },
     media_cli: Some("llama-b11960/llama-mtmd-cli"),
     // Omni is non-reasoning; audio sampling defaults are embedded in its GGUF.
     backend_args: &["--reasoning", "off", "--temp", "0"],
@@ -368,33 +371,38 @@ pub static LFM25: Profile = Profile {
     model_directory: "models/lfm2.5-audio-1.5b/7d525f883a077e20afb782f2ff618edcae0e39e4",
     quantization: "Q4_0 + Q8_0 audio",
     voice_chat_language: "English",
-    model: stored!(
-        "LFM2.5-Audio-1.5B-Q4_0.gguf",
-        695_750_880,
-        "3583bee853be20331ca342b0593fefd8acc43fb61a41ec6f1a1dc7465823e0d8"
-    ),
-    projector: stored!(
-        "mmproj-LFM2.5-Audio-1.5B-Q8_0.gguf",
-        293_443_936,
-        "8f943619aa95cfb6218347ffd97edc4c485e76b6a839c899a4d9617db1939c67"
-    ),
-    license: stored!(
-        "LICENSE",
-        10_596,
-        "5188f2b355da20647257a3156db5834c794e5fb5e6d8dc4d4cdbb3180e75b85b"
-    ),
+    model: Download {
+        name: "LFM2.5-Audio-1.5B-Q4_0.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-GGUF/resolve/7d525f883a077e20afb782f2ff618edcae0e39e4/LFM2.5-Audio-1.5B-Q4_0.gguf",
+        size: 695_750_880,
+        sha256: "3583bee853be20331ca342b0593fefd8acc43fb61a41ec6f1a1dc7465823e0d8",
+    },
+    projector: Download {
+        name: "mmproj-LFM2.5-Audio-1.5B-Q8_0.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-GGUF/resolve/7d525f883a077e20afb782f2ff618edcae0e39e4/mmproj-LFM2.5-Audio-1.5B-Q8_0.gguf",
+        size: 293_443_936,
+        sha256: "8f943619aa95cfb6218347ffd97edc4c485e76b6a839c899a4d9617db1939c67",
+    },
+    license: Download {
+        name: "LICENSE",
+        url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-GGUF/resolve/7d525f883a077e20afb782f2ff618edcae0e39e4/LICENSE",
+        size: 10_596,
+        sha256: "5188f2b355da20647257a3156db5834c794e5fb5e6d8dc4d4cdbb3180e75b85b",
+    },
     runtimes: LIQUID_AUDIO,
     protocol: Protocol::LiquidAudio {
-        tokenizer: stored!(
-            "tokenizer-LFM2.5-Audio-1.5B-Q8_0.gguf",
-            76_957_632,
-            "74f7f648699dcd819bb1eca8e80dfeed5a83684395c443d876b25bb3bcac15e3"
-        ),
-        vocoder: stored!(
-            "vocoder-LFM2.5-Audio-1.5B-Q8_0.gguf",
-            205_742_272,
-            "3063b8ebfe08e231353506a23e765a4016db31fbb9cdd2881f3283a390313f23"
-        ),
+        tokenizer: Download {
+            name: "tokenizer-LFM2.5-Audio-1.5B-Q8_0.gguf",
+            url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-GGUF/resolve/7d525f883a077e20afb782f2ff618edcae0e39e4/tokenizer-LFM2.5-Audio-1.5B-Q8_0.gguf",
+            size: 76_957_632,
+            sha256: "74f7f648699dcd819bb1eca8e80dfeed5a83684395c443d876b25bb3bcac15e3",
+        },
+        vocoder: Download {
+            name: "vocoder-LFM2.5-Audio-1.5B-Q8_0.gguf",
+            url: "https://huggingface.co/LiquidAI/LFM2.5-Audio-1.5B-GGUF/resolve/7d525f883a077e20afb782f2ff618edcae0e39e4/vocoder-LFM2.5-Audio-1.5B-Q8_0.gguf",
+            size: 205_742_272,
+            sha256: "3063b8ebfe08e231353506a23e765a4016db31fbb9cdd2881f3283a390313f23",
+        },
     },
     // Direct selection is available; automatic recommendations require memory profiling.
     memory_budget: None,

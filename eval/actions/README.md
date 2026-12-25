@@ -31,7 +31,7 @@ The recipe has produced two checkpoints. The runner uses R2-S1, pinned in [`deci
 
 | Checkpoint | Cases in `train.json` | Epoch selection / training | Seed | Threshold | Weights SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| R2-S1 | the first 6,156 | 1,010 / 5,130 | 1 | 0.13 | `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936` |
+| [R2-S1](https://huggingface.co/runboubou/action-decider-149m) | the first 6,156 | 1,010 / 5,130 | 1 | 0.13 | `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936` |
 | R3-S3 | all 6,950 | 1,130 / 5,804 | 3 | 0.16 | `86c141694f902d927814f99f10480cb5ef509126ae59d11db040e43013af75df` |
 
 The 794 newer cases have IDs that start with `s-`. In all of them the assistant has just spoken, mostly to report a finished or failed action, to offer one or to ask for a detail.

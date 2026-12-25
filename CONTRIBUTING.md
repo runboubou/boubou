@@ -77,20 +77,18 @@ release refuses.
 The archives and their checksums stay unpublished until the distribution review
 is complete.
 
-Everything that people download is at `https://dl.runboubou.com`:
+BouBou's own downloads are at `https://dl.runboubou.com`. Models come from their Hugging Face pages.
 
 | Address | Content |
 | --- | --- |
 | `mac/<version>/BouBou.dmg`, `windows/<version>/BouBou-Setup.exe` | Installers |
 | `mac/stable.json`, `mac/beta.json` and the same for `windows` | The current version |
 | `runners/<SHA-256>.tar.gz` | [Voice runners](packaging/qwen/README.md), for Windows with a `.json` index |
-| `models/<SHA-256>` | Models, except those for noncommercial use only, which come from their authors |
 
 Only workflows upload there, with [downloads.sh](.github/scripts/downloads.sh). Never
 replace or delete a file: installed versions still download it. The same holds for the
 runners in older GitHub releases. To take a release back, run **Current version** with
-the previous version. When you change the model lists, run **Copy models** on your
-branch first.
+the previous version.
 
 ## Privacy
 

@@ -4,7 +4,7 @@ use super::{
     download::{Item, Transfer, lock, work_file},
     matches_file, open,
 };
-use crate::windows::decision::{self, Package};
+use crate::windows::decision::Package;
 use anyhow::{Result, ensure};
 use std::{
     fs::{self, File},
@@ -44,7 +44,7 @@ pub(super) fn install(
     package: &Package,
     check: &dyn Fn() -> Result<()>,
     progress: &dyn Fn(u64, u64),
-    url: impl Fn(&decision::File) -> String,
+    url: impl Fn(&str, &str) -> String,
     stall: Duration,
 ) -> Result<()> {
     check()?;
@@ -106,7 +106,7 @@ pub(super) fn install(
             )
         };
         let wanted = Item {
-            url: url(item),
+            url: url(&package.revision, &item.path),
             name: &item.path,
             size: item.size,
             range: 0..item.size,

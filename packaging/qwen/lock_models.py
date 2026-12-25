@@ -391,8 +391,14 @@ def cuda():
              "profiles": [file["profile"]] if "profile" in file else everyone} for file in files]
 
 
-def mac():
-    """List the Mac runner's files and the profiles each one serves."""
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, help="output path for models.json")
+    parser.add_argument("--cuda", action="store_true", help="lock the x86-64 Linux CUDA runner's models")
+    args = parser.parse_args()
+    if args.cuda:
+        args.output.write_text(json.dumps(cuda(), indent=2) + "\n")
+        return
     files = []
     for name, revision, profile, only in MODELS:
         directory = f"hub/models--mlx-community--{name}/snapshots/{revision}"
@@ -400,29 +406,7 @@ def mac():
     for repo, revision, only, profile in ORIGINALS:
         files.extend(snapshot(repo, revision, f"licenses/{repo}/{revision}", profile, only))
     files.extend(shared())
-    return with_cloning(with_runtime_profiles(with_whisper_profiles(files)))
-
-
-def stored(file):
-    """Whether BouBou has a copy. Weights for noncommercial use only come from their authors."""
-    return not file["url"].startswith(tuple(f"https://huggingface.co/{repo}/" for repo in NONCOMMERCIAL))
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="output path for models.json")
-    parser.add_argument("--cuda", action="store_true", help="lock the x86-64 Linux CUDA runner's models")
-    parser.add_argument("--sources", action="store_true",
-                        help="write the SHA-256 and the original address of each file that BouBou has a copy of instead")
-    args = parser.parse_args()
-    files = cuda() if args.cuda else mac()
-    if args.sources:
-        args.output.write_text("".join(sorted({f"{file['sha256']} {file['url']}\n" for file in files if stored(file)})))
-        return
-    for file in files:
-        if stored(file):
-            file["url"] = f"https://dl.runboubou.com/models/{file['sha256']}"
-    args.output.write_text(json.dumps(files, indent=2) + "\n")
+    args.output.write_text(json.dumps(with_cloning(with_runtime_profiles(with_whisper_profiles(files))), indent=2) + "\n")
 
 
 if __name__ == "__main__":
