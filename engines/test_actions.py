@@ -1277,13 +1277,12 @@ class SpeechPieces(unittest.TestCase):
 
     def loops(self):
         """The runners' own loops with Boubou's splitter, and without the removal of Markdown."""
-        from speech_to_speech.LLM import base_openai_compatible_language_model, language_model
+        from speech_to_speech.LLM import base_openai_compatible_language_model, language_model, utils
 
-        for module in (base_openai_compatible_language_model, language_model):
+        for module in (base_openai_compatible_language_model, language_model, utils):
             for name in ("sent_tokenize_preserving_markdown_code", "remove_markdown", "remove_unspeechable"):
                 self.enterContext(patch.object(module, name, str))
-        with patch.object(sys, "platform", "darwin"):
-            voice.speak_by_sentence()
+        voice.speak_by_sentence()
         return self.openai_loop, self.mlx_loop
 
     @staticmethod
@@ -1753,34 +1752,38 @@ class HeardPauses(unittest.TestCase):
 
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")
 class Startup(unittest.TestCase):
-    def test_a_start_creates_nothing_in_the_installed_runner(self):
-        """A new folder there makes the runner fail its integrity check."""
+    def test_a_start_needs_no_nltk_sentence_data_and_creates_nothing_in_the_runner(self):
+        """Starting offline must not fetch sentence data or change the verified runner."""
         script = """
 import os, socket, sys
 from contextlib import contextmanager
 from pathlib import Path
-import soundfile  # Loads its library by platform.
+from unittest.mock import Mock
+import nltk
 
+nltk.data.path.clear()
+blocked = nltk.download = nltk.sent_tokenize = Mock(side_effect=AssertionError("Unexpected NLTK access"))
 sys.path.insert(0, sys.argv[1])
 created = []
 sys.addaudithook(lambda event, args: event == "os.mkdir" and created.append(os.path.realpath(args[0])))
 import voice
 
-def split_as_on_a_mac(split=voice.speak_by_sentence, platform=sys.platform):
-    sys.platform = "darwin"
-    split()
-    sys.platform = platform
-
 @contextmanager
 def ready():
-    import speech_to_speech, torch._dynamo
-    package = str(Path(speech_to_speech.__file__).resolve().parent)
+    assert nltk.download is blocked
+    # The packaged model on Linux must not wait for this import.
+    assert "speech_to_speech.LLM.language_model" not in sys.modules
+    # Every reply is split in one of these, and `transformers` and `mlx-lm` are imported only now.
+    from speech_to_speech.LLM import base_openai_compatible_language_model, language_model
+    for llm in (base_openai_compatible_language_model, language_model):
+        assert llm.sent_tokenize_preserving_markdown_code("I am here. Go on. It is", llm.sent_tokenize) == [
+            "I am here.", "Go on. It is"]
+    package = str(Path(language_model.__file__).resolve().parents[1])
     assert not [path for path in created if path.startswith(package)], created
     assert os.path.realpath(os.environ["TORCH_HOME"] + "/../inductor") in created, created
     raise SystemExit("ready")
     yield
 
-voice.speak_by_sentence = split_as_on_a_mac
 voice.private_channel = lambda: (socket.socket(), "a" * 64)
 voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready()))
 """

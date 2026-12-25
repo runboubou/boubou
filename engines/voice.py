@@ -821,13 +821,11 @@ def drop_failure_text():
 
 def speak_by_sentence():
     """Split replies with Boubou's rules, so that a voice gets each sentence as soon as it is complete."""
-    from importlib import import_module
+    from speech_to_speech.LLM import base_openai_compatible_language_model, utils
 
-    names = ["base_openai_compatible_language_model"]
-    if sys.platform == "darwin":
-        names.append("language_model")
-    for name in names:
-        llm = import_module(f"speech_to_speech.LLM.{name}")
+    # Later imports take the splitter from utils. Avoid loading MLX or Transformers just to set it.
+    local = sys.modules.get("speech_to_speech.LLM.language_model")
+    for llm in filter(None, (base_openai_compatible_language_model, local, utils)):
         if not callable(getattr(llm, "sent_tokenize_preserving_markdown_code", None)):
             raise RuntimeError("The runner's sentence splitter changed.")
         llm.sent_tokenize_preserving_markdown_code = lambda text, tokenizer: actions.speech_pieces(text)
@@ -5207,7 +5205,15 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
             link_espeak_data(work)
         rule, tts = reply_rule(model, options, extra), option(extra, "--tts") or option(options, "--tts")
         set_reply_language(rule, kokoro=tts == "kokoro")
-        from speech_to_speech.s2s_pipeline import run_pipeline_command
+        # The SDK tries to download missing NLTK data at import. BouBou splits sentences
+        # itself and ships its tagger, so this step must work offline.
+        import nltk
+        download = nltk.download
+        try:
+            nltk.download = lambda name: False
+            from speech_to_speech.s2s_pipeline import run_pipeline_command
+        finally:
+            nltk.download = download
         # That import points PyTorch's cache at the installed package. Correct it before the calls below:
         # they import modules that create the folder at once, and the runner would fail its integrity check.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
