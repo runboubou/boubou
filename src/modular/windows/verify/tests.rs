@@ -59,7 +59,6 @@ fn speech_index() -> Value {
         }
     }
     for (path, data) in [
-        ("tts/eve.safetensors", b"eve".as_slice()),
         ("tts/model.safetensors", b"model".as_slice()),
         ("tts/tokenizer.json", b"tokenizer".as_slice()),
     ] {
@@ -83,6 +82,13 @@ fn recalculate(value: &mut Value) {
     }
     value["size"] = json!(offset);
     value["installed_size"] = json!(installed);
+}
+
+fn add_voice(index: &mut Value) {
+    let mut entry = index["entries"][0].clone();
+    entry["path"] = json!("tts/another.safetensors");
+    index["entries"].as_array_mut().unwrap().push(entry);
+    recalculate(index);
 }
 
 fn valid_speech(value: Value) -> bool {
@@ -123,7 +129,6 @@ fn combined_index_requires_exact_selected_components_and_files() {
         "stt/tokenizer.model",
         "tts/model.safetensors",
         "tts/alba.safetensors",
-        "tts/eve.safetensors",
         "tts/tokenizer.json",
     ] {
         let mut changed = good.clone();
@@ -148,6 +153,9 @@ fn combined_index_requires_exact_selected_components_and_files() {
         recalculate(&mut changed);
         assert!(!valid_combined(changed), "{extra}");
     }
+    let mut voices = good.clone();
+    add_voice(&mut voices);
+    assert!(valid_combined(voices));
     let mut duplicate = good.clone();
     let entry = duplicate["entries"][0].clone();
     duplicate["entries"].as_array_mut().unwrap().push(entry);
@@ -222,7 +230,6 @@ fn speech_index_requires_only_the_complete_pinned_component_shapes() {
         "py/pythonw.exe",
         "tts/model.safetensors",
         "tts/alba.safetensors",
-        "tts/eve.safetensors",
         "tts/tokenizer.json",
     ] {
         let mut changed = good.clone();
@@ -241,6 +248,9 @@ fn speech_index_requires_only_the_complete_pinned_component_shapes() {
         recalculate(&mut changed);
         assert!(!valid_speech(changed), "{extra}");
     }
+    let mut voices = good.clone();
+    add_voice(&mut voices);
+    assert!(valid_speech(voices));
     let mut changed = good;
     changed["profile"] = json!("T1");
     assert!(!valid_speech(changed));
@@ -257,7 +267,6 @@ fn speech_verification_pins_index_and_checks_installed_bytes() {
             "py/Lib/.libs/script (dev)+.tmpl" => b"".as_slice(),
             "py/pythonw.exe" => b"python",
             "tts/alba.safetensors" => b"voice",
-            "tts/eve.safetensors" => b"eve",
             "tts/model.safetensors" => b"model",
             "tts/tokenizer.json" => b"tokenizer",
             _ => panic!("unexpected fixture path"),
@@ -270,7 +279,7 @@ fn speech_verification_pins_index_and_checks_installed_bytes() {
     let path = f.home.join("speech-index.json");
     fs::write(&path, &bytes).unwrap();
     let pin = hex(&Sha256::digest(&bytes));
-    assert_eq!(speech_until(&root, &path, &pin, || Ok(())).unwrap(), 6);
+    assert_eq!(speech_until(&root, &path, &pin, || Ok(())).unwrap(), 5);
     assert!(runner(&root, &path, &pin).is_err());
     assert!(speech_until(&root, &path, &"0".repeat(64), || Ok(())).is_err());
     recheck(&root);

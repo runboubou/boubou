@@ -512,7 +512,8 @@ class ReviewedListTest(unittest.TestCase):
             "CPython": build_runtime.PYTHON_SHA256, "Visual C++": build_runtime.REDIST_SHA256,
             **{f"NLTK {Path(name).name}": digest for name, digest in build_runtime.ARCHIVES.items()},
             "llama.cpp": llama, "CUDA": cuda, "Qwen3.5-4B Q4_K_M": qwen.SHA256, parakeet.MODEL: parakeet.SOURCE_SHA256,
-            **{f"Pocket TTS {name}": pin[3] for name, pin in pocket.FILES.items()},
+            **{f"Pocket TTS {name}": pocket.FILES[name][3] for name in ("model.safetensors", "tokenizer.json")},
+            "Pocket TTS voices": pocket.VOICES_SHA256,
             "Silero VAD": vad.FILES[vad.SILERO][1], "Smart Turn": vad.FILES[vad.SMART_TURN][1],
         }
         reviewed = json.loads(build_licenses.LIST.read_bytes())

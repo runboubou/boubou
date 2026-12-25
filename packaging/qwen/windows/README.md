@@ -918,9 +918,11 @@ Run [build_pocket.py](build_pocket.py) on the build machine with Python
 3.11 and network access. The standard library builder works on Windows and
 Linux. It checks the [pinned sizes and SHA-256 hashes](pocket.py) before
 publishing the files together in a new directory. Pocket TTS 4.0.1 uses
-the public non-cloning `english_2026-10` model, its `alba` and `eve` voices and
-the `english_2026-09` tokenizer. The runner starts with `alba`. An app can
-[choose `eve`](../../../docs/link.md#choose-a-voice) for its session.
+the public non-cloning `english_2026-10` model, its English voices and the
+`english_2026-09` tokenizer. The runner starts with `alba`. An app can
+[choose another voice](../../../docs/link.md#choose-a-voice) for its session.
+They are listed in [pocket_voices.json](pocket_voices.json). Pocket's `cosette`
+and `jean` are missing, because their recordings allow noncommercial use only.
 
 [build_vad.py](build_vad.py) stages the [verified](vad.py) Silero JIT and
 Smart Turn v3.2 CPU graph together in a new directory. After the private

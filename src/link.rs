@@ -97,6 +97,15 @@ pub(crate) enum Ready {
 /// Picks a model set from those that an app names, or says why it cannot have any.
 type Choose = fn(&[String]) -> Result<&'static str, Refusal>;
 
+/// Pocket's voices in the Windows runner, which reads the same file.
+#[cfg(any(windows, test))]
+fn pocket_voices() -> impl Iterator<Item = &'static str> {
+    let voices = include_str!("../packaging/qwen/windows/pocket_voices.json");
+    let voices: std::collections::BTreeMap<_, serde::de::IgnoredAny> =
+        serde_json::from_str(voices).expect("the voices are JSON");
+    voices.into_keys()
+}
+
 /// The voices an app can get in this run. Its own words never go further than `choose`.
 pub(crate) struct AppVoices {
     /// The public ID of the voice that speaks unless the app chooses another.
@@ -176,7 +185,7 @@ impl Ready {
             engine: "pocket-tts".into(),
             voices: AppVoices {
                 startup: "alba".into(),
-                others: vec![("eve", "eve".into())],
+                others: pocket_voices().map(|name| (name, name.into())).collect(),
             },
             voice,
         }

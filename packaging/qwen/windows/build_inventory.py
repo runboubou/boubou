@@ -200,9 +200,12 @@ class Runner:
 
         pocket.verify(self.root / "tts")
         for name, (source, revision, size, digest) in pocket.FILES.items():
-            owner = f"Pocket TTS {name}"
+            owner, reviewed = f"Pocket TTS {name}", digest
             url = f"https://huggingface.co/{pocket.REPO}/resolve/{revision}/languages/{source}"
-            self.components[owner] = origin(url, digest, revision)
+            if Path(name).stem in pocket.VOICES:  # They share one review.
+                owner, reviewed = "Pocket TTS voices", pocket.VOICES_SHA256
+                url = url.replace("/resolve/", "/tree/").rpartition("/")[0]
+            self.components[owner] = origin(url, reviewed, revision)
             self.record(f"tts/{name}", owner, size, digest)
 
         vad.verify(self.root / "vad")

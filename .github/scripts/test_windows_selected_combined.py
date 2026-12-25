@@ -60,8 +60,7 @@ class CombinedFixtureTest(unittest.TestCase):
         self.assertIn(b'\r\n\r\nverbose_json\r\n', uploads[1][4])
 
     def test_combined_unpack_checks_both_pins_and_profile(self):
-        speech = {"model.safetensors": b"tts", "alba.safetensors": b"alba", "eve.safetensors": b"eve",
-                  "tokenizer.json": b"tts-token"}
+        speech = {"model.safetensors": b"tts", "alba.safetensors": b"alba", "tokenizer.json": b"tts-token"}
         transcription = {"model.safetensors": b"stt", "tokenizer.model": b"stt-token"}
         speech_pins = {name: ("unused", "revision", len(value), hashlib.sha256(value).hexdigest())
                        for name, value in speech.items()}

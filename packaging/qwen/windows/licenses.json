@@ -136,21 +136,8 @@
       }
     }
   },
-  "Pocket TTS alba.safetensors": {
-    "sha256": "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
-    "texts": {
-      "README.md": {
-        "url": "https://huggingface.co/kyutai/tts-voices/resolve/323332d33f997de8394f24a193e1a76df720e01a/README.md",
-        "sha256": "47c610f38e0e0bfb4b353a2afa84a5277b748b1b808d5f77fb8ef74fb836689b"
-      },
-      "CC-BY-4.0.txt": {
-        "url": "https://raw.githubusercontent.com/creativecommons/cc-legal-tools-data/07c5be40c481b193df1211c98dc417a640a4a2e8/docs/licenses/by/4.0/legalcode.txt",
-        "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
-      }
-    }
-  },
-  "Pocket TTS eve.safetensors": {
-    "sha256": "4444e6c2671a068ce385bba95fa6dd079e6432e51979ad1bfccd48d618363412",
+  "Pocket TTS voices": {
+    "sha256": "8eb96cda3b2d5ad5d959eb198836bb4b9d01bc2bc3da4f7083948954824d0c00",
     "texts": {
       "README.md": {
         "url": "https://huggingface.co/kyutai/tts-voices/resolve/323332d33f997de8394f24a193e1a76df720e01a/README.md",
