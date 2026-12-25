@@ -189,11 +189,11 @@ build. Without the variables, an ordinary launch prepares nothing and answers no
 game.
 
 [windows-installer.yml](../../../.github/workflows/windows-installer.yml) signs and
-packs the runner first, and then builds the app for exactly that runner. Its
-`RUNNER_ADDRESS` names the host. While that is empty, the app gets no runner and the
-workflow's last job fails. To publish a run, upload `runner.tar.gz` and `index.json`
-unchanged to the address in the run's summary. Its last folder is the index's
-SHA-256, so a later run never replaces them.
+packs the runner first, and then builds the app for exactly that runner at
+`https://dl.runboubou.com/windows/<version>/`. To publish a version, upload
+`BouBou-Setup.exe`, `runner.tar.gz` and `index.json` of one run there, and never
+change them: an app refuses the runner of another run. The archive is over 5 GiB, so
+Cloudflare R2 needs a multipart upload.
 
 The app checks the PC first and requests nothing if BouBou cannot run on it. It
 then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a

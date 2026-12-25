@@ -16,9 +16,8 @@ concurrency:
 
 env:
   TARGET: x86_64-pc-windows-msvc
-  # The https address, without a slash at its end, that will host the runners. The desktop of this run gets its runner
-  # from <address>/<SHA-256 of index.json>/. While this is empty it gets none, and the last job fails.
-  RUNNER_ADDRESS: ''
+  # Players get BouBou-Setup.exe, runner.tar.gz and index.json from <this>/<version>/.
+  DOWNLOADS: https://dl.runboubou.com/windows
 
 defaults:
   run:
@@ -80,16 +79,12 @@ jobs:
       - name: Build the desktop and collect its license texts
         id: build
         env:
-          INDEX: ${{ needs.pack-runner.outputs.index }}
-          INDEX_SIZE: ${{ needs.pack-runner.outputs.index-size }}
+          BOUBOU_WINDOWS_RUNNER_INDEX_SHA256: ${{ needs.pack-runner.outputs.index }}
+          BOUBOU_WINDOWS_RUNNER_INDEX_SIZE: ${{ needs.pack-runner.outputs.index-size }}
         run: |
           set -euo pipefail
-          if [ -n "$RUNNER_ADDRESS" ]; then
-            export BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL="$RUNNER_ADDRESS/$INDEX/runner.tar.gz"
-            export BOUBOU_WINDOWS_RUNNER_INDEX_URL="$RUNNER_ADDRESS/$INDEX/index.json"
-            export BOUBOU_WINDOWS_RUNNER_INDEX_SIZE="$INDEX_SIZE" BOUBOU_WINDOWS_RUNNER_INDEX_SHA256="$INDEX"
-            echo "The desktop gets its runner from $RUNNER_ADDRESS/$INDEX/" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          export BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL="$DOWNLOADS/${GITHUB_REF_NAME#v}/runner.tar.gz"
+          export BOUBOU_WINDOWS_RUNNER_INDEX_URL="$DOWNLOADS/${GITHUB_REF_NAME#v}/index.json"
           rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
           cargo build --locked --release --target "$TARGET" --bin boubou-desktop
@@ -508,8 +503,7 @@ jobs:
           overwrite: true
 
   # Rehearses the choice of public files with the exact bytes of this run. A job that publishes must run this check
-  # on the whole release, with the Mac files and those already uploaded to a draft, and on the address that the
-  # player's page is about to use.
+  # on everything that the version's folder will hold, and on the address that the player's page is about to use.
   public:
     needs: [sign, check, pack-runner]
     runs-on: ubuntu-24.04
@@ -540,13 +534,10 @@ jobs:
         run: |
           set -euo pipefail
           python -B desktop/packaging/windows/public_files.py public \
-            --target "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou-Setup.exe" \
+            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
             --signatures evidence/windows-signatures.json \
             --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Refuse license texts that are still missing
         run: >-
           python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
           desktop/packaging/windows/licenses.json
-      - name: Refuse a desktop that does not know where to get its runner
-        if: ${{ !cancelled() }}
-        run: test -n "$RUNNER_ADDRESS"
