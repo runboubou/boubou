@@ -106,6 +106,9 @@ class RealtimeTest(unittest.TestCase):
             self.assertEqual(user["content"][0]["text"], "private-fixture")
         self.assertIn("Call a tool only when the user asks you", str(spoken["input"]))
         self.assertIn("Keep replies brief by default", str(spoken["input"]))
+        # Only the spoken prompt says what the context marks mean.
+        for body, count in ((spoken, 1), (text, 0)):
+            self.assertEqual(body["input"][0]["content"][0]["text"].count("never read them out"), count)
 
     def test_link_speech_skips_the_model(self):
         warmup, = self.run_case("linked")
