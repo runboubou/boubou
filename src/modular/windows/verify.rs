@@ -117,6 +117,14 @@ fn expected(index: &Index) -> Result<Tree<'_>> {
     expected_for(index, "T1", &["py", "llm", "model", "stt", "tts", "vad"])
 }
 
+/// The folder of the files that recognize speech.
+const SPEECH: &str = "stt";
+
+/// Forgets the files that recognize speech, for a host whose apps only send typed turns.
+fn leave_out_speech(tree: &mut Tree) {
+    tree.retain(|path, _| path.split('/').next() != Some(SPEECH));
+}
+
 // Check aliases at every level, including parents
 // spelled differently by two otherwise distinct file names.
 fn expected_for<'a>(index: &'a Index, profile: &str, required: &[&str]) -> Result<Tree<'a>> {
@@ -614,7 +622,10 @@ fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
 
 #[derive(Clone, Copy)]
 enum IndexProfile {
-    T1,
+    T1 {
+        /// Whether the files that recognize speech have to be there. Without that, they may be.
+        speech: bool,
+    },
     Speech,
     Transcription,
     SpeechTranscription,
@@ -622,7 +633,8 @@ enum IndexProfile {
 
 /// Hashes every file. If one does not match, the next launch hashes them all too.
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
-    verify_until(root, index, pin, || Ok(()), IndexProfile::T1, false)
+    let profile = IndexProfile::T1 { speech: true };
+    verify_until(root, index, pin, || Ok(()), profile, false)
 }
 
 /// A launch leaves this in the runner after it hashed every file. It holds a digest of the index
@@ -640,9 +652,10 @@ pub(super) fn runner_until(
     root: &Path,
     index: &Path,
     pin: &str,
+    speech: bool,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::T1, true)
+    verify_until(root, index, pin, check, IndexProfile::T1 { speech }, true)
 }
 
 pub(super) fn speech_until(
@@ -717,8 +730,8 @@ fn verify_until(
     );
     let index = read_index(index, pin)?;
     check()?;
-    let tree = match profile {
-        IndexProfile::T1 => expected(&index).context(Unverified("Invalid T1 index."))?,
+    let mut tree = match profile {
+        IndexProfile::T1 { .. } => expected(&index).context(Unverified("Invalid T1 index."))?,
         IndexProfile::Speech => {
             speech_expected(&index).context(Unverified("Invalid speech index."))?
         }
@@ -730,6 +743,9 @@ fn verify_until(
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
+    if matches!(profile, IndexProfile::T1 { speech: false }) && !root.join(SPEECH).exists() {
+        leave_out_speech(&mut tree);
+    }
     let result = list(root, tree, &[CHECKED], &check).and_then(|files| {
         let mut listing = Sha256::new_with_prefix(pin);
         for file in &files {
@@ -753,7 +769,7 @@ fn verify_until(
         recheck(root);
     }
     result.context(Unverified(match profile {
-        IndexProfile::T1 => "The installed T1 runner does not match the index.",
+        IndexProfile::T1 { .. } => "The installed T1 runner does not match the index.",
         IndexProfile::Speech => "The installed speech runner does not match the index.",
         IndexProfile::Transcription => {
             "The installed transcription runner does not match the index."
