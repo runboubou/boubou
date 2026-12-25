@@ -36,6 +36,7 @@ OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current
         f"{RELEASE}/runner/py/python.exe", f"{RELEASE}/runner/llm/llama-server.exe",
         "runner/fedcba9876543210.partial/runner.tar.gz.0", "decision.download/model.safetensors"]
 MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf",
+          f"{RELEASE}/runner/py/licenses/Qwen/LICENSE",
           "runner/fedcba9876543210.partial/index.json",
           "runner/fedcba9876543210.partial/runner/model/qwen.gguf", "decision/NOTICE",
           "decision/model.safetensors"]
