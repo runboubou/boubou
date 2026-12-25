@@ -52,7 +52,8 @@ def sha256(path):
 
 def fetch_license(path, url, expected):
     subprocess.run(
-        ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "40", "--output", str(path), url],
+        ["curl", "-fsSL", "--retry", "5", "--retry-all-errors", "--connect-timeout", "10", "--max-time", "40",
+         "--output", str(path), url],
         check=True,
     )
     if sha256(path) != expected:
