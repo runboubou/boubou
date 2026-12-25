@@ -68,7 +68,7 @@ def main():
         else:
             raise AssertionError("Velopack's own Setup passed as a public file")
 
-        # The first run with our real profile ends like this, and shows what belongs in release.SIGNER.
+        # The test certificate has our name. Without our EKU and root it is still not ours.
         release.lay_out(setup, packed, texts, scratch / "other", release.SIGNER)
         result = verify(scratch / "other", scratch / "other.json")
         print(result.stderr)

@@ -13,7 +13,7 @@ import winreg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import check_windows_desktop as smoke
-from check_windows_installer import APP, LOCAL_APP_DATA, PACKAGE, UNINSTALL, known_folder, require
+from check_windows_installer import APP, LOCAL_APP_DATA, PACKAGE, UNINSTALL, known_folder, require, verify_icon
 import pair
 import stage
 
@@ -40,6 +40,7 @@ def build(scratch):
         setups.append(scratch / f"BouBou-Setup-{slot}.exe")
         pair.build_setup(scratch / "src", scratch / "target", pair.VERSIONS[1],
                          scratch / slot / "pack" / stage.SETUP, setups[-1])
+        verify_icon(setups[-1])
     return setups
 
 
