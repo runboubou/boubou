@@ -1,10 +1,12 @@
 //! Dispatch a validated local request to one model. Public credentials terminate here.
 use super::*;
-use crate::host::chat;
+use crate::{
+    host::chat,
+    input::{self, MODEL_ERROR},
+};
 use boubou_runtime::{
     Runtime,
     models::catalog::{CLONER, DETECTOR, Model, RECOGNIZER, components},
-    vad,
     voices::registry::Registered,
     workers::pool::Unavailable,
 };
@@ -21,23 +23,20 @@ pub(super) struct Request<'a, 'h> {
 }
 
 fn models(runtime: &Runtime) -> Vec<Value> {
-    let mut data = vec![json!({
-       "id": DETECTOR, "object": "model", "owned_by": "boubou", "created": 0,
-       "capabilities": ["detection"], "installed": {"detection": true}, "loaded": {"detection": true}
-    })];
+    let mut data = vec![input::model(DETECTOR, "detection", true, true)];
     for model in Model::supported() {
         let (installed, loaded) = runtime.state(model);
-        let pos = data.iter().position(|item| item["id"] == model.id());
-        let item = if let Some(pos) = pos {
-            &mut data[pos]
+        let op = model.operation();
+        let item = if let Some(pos) = data.iter().position(|item| item["id"] == model.id()) {
+            let item = &mut data[pos];
+            item["capabilities"].as_array_mut().unwrap().push(op.into());
+            item["installed"][op] = installed.into();
+            item["loaded"][op] = loaded.into();
+            item
         } else {
-            data.push(json!({"id":model.id(),"object":"model","owned_by":"boubou","created":0,"capabilities":[]}));
+            data.push(input::model(model.id(), op, installed, loaded));
             data.last_mut().unwrap()
         };
-        let op = model.operation();
-        item["capabilities"].as_array_mut().unwrap().push(op.into());
-        item["installed"][op] = installed.into();
-        item["loaded"][op] = loaded.into();
         if let Model::Realtime(id) = model {
             let (stt, llm, tts) = components(id);
             item["components"] = json!({"tts": tts, "stt": stt, "llm": llm});
@@ -89,19 +88,11 @@ impl Request<'_, '_> {
         )
     }
 
-    fn invalid(&self, stream: &mut impl Write, code: &str, detail: &str) -> Result<()> {
+    fn invalid(&self, stream: &mut impl Write, (code, detail): (&str, &str)) -> Result<()> {
         self.send(
             stream,
             "400 Bad Request",
             json!({"error":{"type":"invalid_request_error","message":detail,"code":code}}),
-        )
-    }
-
-    fn model_error(&self, client: &mut impl Write) -> Result<()> {
-        self.invalid(
-            client,
-            "unsupported_model",
-            "Choose a supported model for this operation from /v1/models.",
         )
     }
 
@@ -136,15 +127,8 @@ impl Request<'_, '_> {
     ) -> Result<()> {
         match route {
             Route::Capabilities => {
-                let details = json!({
-                    "object": "boubou.capabilities", "api_version": 1,
-                    "service": "boubou", "selection": "request", "models": "/v1/models",
-                    "detection": {"model": DETECTOR, "format": "wav", "channels": 1, "sample_rate_hz": 16000, "max_seconds": vad::MAX_SECONDS},
-                    "speech": {"model": Model::Speech.id(), "formats": ["wav", "pcm"], "max_input_chars": MAX_INPUT_CHARS},
-                    "transcription": {"model": RECOGNIZER},
-                    "voice_registration": Model::select("speech", CLONER).is_some(),
-                    "realtime": {"model": "query", "turn_detection": ["manual", "server_vad"]}
-                });
+                let cloner = Model::select("speech", CLONER).is_some();
+                let details = input::capabilities(RECOGNIZER, cloner, true);
                 return self.send(&mut client, "200 OK", details);
             }
             Route::Models => {
@@ -158,20 +142,20 @@ impl Request<'_, '_> {
                 let id = match pairs.as_slice() {
                     [] => Model::Speech.id(),
                     [(k, v)] if k == "model" => v.as_ref(),
-                    _ => return self.model_error(&mut client),
+                    _ => return self.invalid(&mut client, MODEL_ERROR),
                 };
                 let list = if id == Model::Speech.id() {
-                    json!({"voices": [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]})
+                    input::voices()
                 } else if let Some(model) = Model::select("realtime", id) {
                     serde_json::from_str(&crate::host::voices(model.id(), None))?
                 } else {
-                    return self.model_error(&mut client);
+                    return self.invalid(&mut client, MODEL_ERROR);
                 };
                 return self.send(&mut client, "200 OK", list);
             }
             Route::Realtime => {
                 let Some(model) = realtime_model(query) else {
-                    return self.model_error(&mut client);
+                    return self.invalid(&mut client, MODEL_ERROR);
                 };
                 return self.realtime(client, model);
             }
@@ -208,37 +192,12 @@ impl Request<'_, '_> {
     }
 
     fn speech(&self, mut client: impl Stream, kind: &str, body: &[u8]) -> Result<()> {
-        if !kind
-            .split(';')
-            .next()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
-        {
-            return self.invalid(
-                &mut client,
-                "invalid_content_type",
-                "Use application/json for speech.",
-            );
-        }
-        let Ok(mut data) = serde_json::from_slice::<Value>(body) else {
-            return self.invalid(&mut client, "invalid_json", "Expected a JSON object.");
+        let private_voice = Model::select("speech", CLONER).is_some();
+        let mut data = match input::speech(kind, body, private_voice) {
+            Ok(data) => data,
+            Err(error) => return self.invalid(&mut client, error),
         };
-        let Some(model) = data["model"]
-            .as_str()
-            .and_then(|id| Model::select("speech", id))
-        else {
-            return self.model_error(&mut client);
-        };
-        if data["input"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > MAX_INPUT_CHARS)
-        {
-            return self.invalid(
-                &mut client,
-                "invalid_input",
-                "Provide between 1 and 4096 characters.",
-            );
-        }
-        let grant = if model == Model::PrivateVoice {
+        let grant = if data["model"] == CLONER {
             let Some(voice) = data["voice"]
                 .as_str()
                 .and_then(|id| self.runtime.voices.get(id, self.field("Boubou-Voice-Key")?))
@@ -250,17 +209,12 @@ impl Request<'_, '_> {
             }
             Some(voice)
         } else {
-            if data["voice"] == "alba" {
-                data["voice"] = "default".into();
-            }
-            if !data["voice"].is_null() && data["voice"] != "default" {
-                return self.invalid(
-                    &mut client,
-                    "unsupported_voice",
-                    "Choose a voice offered by this model.",
-                );
-            }
             None
+        };
+        let model = if grant.is_some() {
+            Model::PrivateVoice
+        } else {
+            Model::Speech
         };
         data["model"] = MODEL.into();
         self.post(client, model, &serde_json::to_vec(&data)?, kind, grant)
@@ -276,52 +230,43 @@ impl Request<'_, '_> {
         let Some(form) = form::parse(kind, body) else {
             return self.invalid(
                 &mut client,
-                "invalid_audio",
-                "Send a multipart file and its model.",
+                ("invalid_audio", "Send a multipart file and its model."),
             );
         };
         let model = form.fields.get("model").copied().unwrap_or("");
         if path == "/v1/audio/detections" {
-            if model != DETECTOR {
-                return self.model_error(&mut client);
-            }
-            let Ok(spans) = vad::detect(form.file) else {
-                return self.invalid(
-                    &mut client,
-                    "invalid_audio",
-                    "Send a mono PCM16 WAV at 16000 Hz, up to 600 seconds.",
-                );
+            return match input::detection(model, form.file) {
+                Ok(spans) => self.send(&mut client, "200 OK", spans),
+                Err(error) => self.invalid(&mut client, error),
             };
-            return self.send(
-                &mut client,
-                "200 OK",
-                json!({"model":model,"segments":spans}),
-            );
         }
         if path == "/v1/audio/voices" {
             if model != CLONER || Model::select("speech", model).is_none() {
-                return self.model_error(&mut client);
+                return self.invalid(&mut client, MODEL_ERROR);
             }
             let (Some(text), Some(lang)) = (form.fields.get("text"), form.fields.get("language"))
             else {
                 return self.invalid(
                     &mut client,
-                    "invalid_voice",
-                    "Provide a reference recording, text and language.",
+                    (
+                        "invalid_voice",
+                        "Provide a reference recording, text and language.",
+                    ),
                 );
             };
             if form.fields.get("consent") != Some(&"true") {
                 return self.invalid(
                     &mut client,
-                    "consent_required",
-                    "Confirm permission to use this voice.",
+                    ("consent_required", "Confirm permission to use this voice."),
                 );
             }
             let Ok(reg) = self.runtime.voices.enroll(form.file, text, lang) else {
                 return self.invalid(
                     &mut client,
-                    "invalid_voice",
-                    "Check the recording, words and language or revoke unused voices.",
+                    (
+                        "invalid_voice",
+                        "Check the recording, words and language or revoke unused voices.",
+                    ),
                 );
             };
             return self.send(
@@ -331,7 +276,7 @@ impl Request<'_, '_> {
             );
         }
         if model != RECOGNIZER {
-            return self.model_error(&mut client);
+            return self.invalid(&mut client, MODEL_ERROR);
         }
         self.post(
             client,

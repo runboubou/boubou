@@ -1,11 +1,13 @@
 //! One audio POST. Only its body and the information needed to read it reach the runner.
 
-use super::{
-    Api, MAX_HTTP_HEAD, MAX_MESSAGE, Share, Stamped, Stream, VoiceAccess, receive, relay_timeouts,
-};
+#[cfg(unix)]
+use super::{Api, MAX_MESSAGE, Share, Stamped, VoiceAccess, relay_timeouts};
+use crate::{MAX_HTTP_HEAD, Stream, receive};
+#[cfg(unix)]
+use std::{io, net::Shutdown};
 use std::{
-    io::{self, Write},
-    net::{Shutdown, TcpStream},
+    io::Write,
+    net::TcpStream,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -22,13 +24,16 @@ pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 }
 /// How long a recognition may take, from the last byte of the recording to the start of the
 /// result. The runner shows no progress. After this it stops at the next part of the recording, or
 /// at the end if its recognizer takes the whole recording at once.
+#[cfg(unix)]
 pub(super) const RECOGNITION: Duration = RUNNER_IDLE;
 /// How long a runner that stopped taking the request has to answer it. It may already have
 /// refused the request without reading it all.
+#[cfg(unix)]
 const RUNNER_GRACE: Duration = Duration::from_secs(1);
 
 const SPEECH: &str = "/v1/audio/speech";
 
+#[cfg(unix)]
 pub(super) struct Post<'a> {
     api: &'a Api,
     /// The private voice that this reading may use.
@@ -42,19 +47,25 @@ pub(super) struct Post<'a> {
 }
 
 pub(super) enum End {
+    #[cfg(unix)]
     Done,
+    #[cfg(unix)]
     EarlyReply,
     BadFraming,
     TooLarge,
     /// The body stopped arriving before it was complete.
     UploadTimeout,
     /// The runner stayed silent partway through its response. Closing shows the reply is cut short.
+    #[cfg(unix)]
     Stalled,
     /// The runner had the whole recording and did not start its response in time.
+    #[cfg(unix)]
     RunnerTimeout,
     /// The runner could not be reached, or failed before a final status reached the client.
+    #[cfg(unix)]
     Unavailable,
     /// The shared voice was withdrawn before the runner's final status reached the client.
+    #[cfg(unix)]
     Withdrawn,
     /// Boubou stopped before the runner's final status reached the client.
     ShuttingDown,
@@ -131,7 +142,7 @@ pub(super) fn collect(
     let Head {
         expect_continue,
         mut body,
-        ..
+        content_type: _kind,
     } = head(path, request, false).ok_or(End::BadFraming)?;
     if body.too_large() {
         return Err(End::TooLarge);
@@ -174,6 +185,7 @@ pub(super) fn collect(
     Ok(payload)
 }
 
+#[cfg(unix)]
 impl<'a> Post<'a> {
     pub(super) fn new(
         api: &'a Api,
@@ -566,6 +578,7 @@ impl Body {
 
 /// A runner failure before the final status leaves room to tell the client. After it, closing
 /// shows the reply is incomplete.
+#[cfg(unix)]
 fn lost<S: Write>(client: &mut Stamped<S>, error: io::Error) -> io::Result<End> {
     if client.final_started() {
         return Err(error);

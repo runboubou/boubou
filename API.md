@@ -26,6 +26,19 @@ For Realtime, you can also supply `tts`, `stt` and `llm` as query parameters. Th
 
 Unknown or ambiguous models return `400 unsupported_model`. A busy worker returns `409 busy`. Insufficient memory returns `503 insufficient_capacity`. A failed start returns `503 runner_unavailable`. Independent workers can run together. Idle workers are eligible for reuse for five minutes and can be evicted earlier for capacity. Avoid automatic retries of interrupted audio requests.
 
+### Windows
+
+Open BouBou or run `boubou serve`. The first to start owns `http://127.0.0.1:2682/v1`. Send the key from `%LOCALAPPDATA%\BouBou\api-key` as a Bearer token on every request. The service runs offline. Check `/models` for installed components. A missing model returns `503 runner_unavailable`.
+
+```powershell
+$headers = @{ Authorization = "Bearer " + (Get-Content "$env:LOCALAPPDATA\BouBou\api-key" -Raw).Trim() }
+Invoke-RestMethod http://127.0.0.1:2682/v1/models -Headers $headers
+```
+
+Use `pocket-tts:english_2026-10` for speech, `parakeet-tdt-0.6b-v3` for transcription and `earshot:1.2` for detection. Detection needs no installed runner. Public Realtime and private voice registration remain unavailable on Windows.
+
+A build with a pinned release uses the desktop installation. For an unpacked runner, pass `--runner <directory> --index <file> --index-sha256 <trusted-digest>` together. The fixed-profile `--apis` command keeps its own address, key and queue.
+
 ### Register and withdraw a private voice
 
 On Apple Silicon, send a multipart `POST /v1/audio/voices` with `Authorization: Bearer <service-key>`. Include a 3 to 30 second WAV `file`, up to 500 characters of reference `text`, a `language` code, `model=qwen3-tts:0.6b-base` and `consent=true` to confirm permission. The response contains `id`, `model` and a one-time display of `voice_key`. Keep both keys private.

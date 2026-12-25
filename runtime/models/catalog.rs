@@ -1,12 +1,11 @@
 //! Resolve operation and model together. A named preset is the entire Realtime chain.
-use super::install::POCKET_SPEECH_PROFILE;
+use super::{PARAKEET, POCKET_SPEECH_PROFILE};
 use crate::profiles;
 
-pub const DETECTOR: &str = "earshot:1.2";
-pub const CLONER: &str = "qwen3-tts:0.6b-base";
+pub use super::{CLONER, DETECTOR};
 pub const RECOGNIZER: &str = match crate::stt::BACKEND {
     crate::stt::TranscriptionBackend::Whisper => "whisper-large-v3-turbo",
-    crate::stt::TranscriptionBackend::Parakeet => "parakeet-tdt-0.6b-v3",
+    crate::stt::TranscriptionBackend::Parakeet => PARAKEET,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,14 +68,14 @@ pub fn components(id: &str) -> (&str, &str, &str) {
     if id == "custom" {
         ("custom", "custom", "custom")
     } else if cfg!(target_os = "linux") {
-        ("parakeet-tdt-0.6b-v3", "Qwen3.5-4B-Q4_K_M", id)
+        (PARAKEET, "Qwen3.5-4B-Q4_K_M", id)
     } else if let Some(preset) = profiles::presets().iter().find(|p| p.id == id) {
         (preset.stt, preset.llm, preset.tts)
     } else {
         let stt = if profiles::whisper(id) {
             "whisper-large-v3-turbo"
         } else {
-            "parakeet-tdt-0.6b-v3"
+            PARAKEET
         };
         (stt, "Qwen3.5-4B-4bit", id)
     }

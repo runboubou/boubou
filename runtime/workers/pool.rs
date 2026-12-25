@@ -1,17 +1,19 @@
 //! A worker belongs to one request until it confirms idle. Launching or stopping a
 //! worker never holds the pool lock.
-use super::unix::Server;
-use crate::models::catalog::Model;
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use {super::unix::Server, crate::models::catalog::Model};
+#[cfg(windows)]
+use {super::windows::Owner as Server, crate::models::windows::Component as Model};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 
-pub(crate) struct Pool {
+pub struct Pool {
     capacity: u64,
     entries: Mutex<HashMap<Model, Entry>>,
 }
@@ -19,6 +21,8 @@ struct Entry {
     bytes: u64,
     idle: Option<(Server, Instant)>,
     loaded: bool,
+    #[cfg(windows)]
+    footprint: super::windows::Footprint,
 }
 
 #[derive(Debug)]
@@ -42,6 +46,14 @@ pub struct Lease<'a> {
     worker: Option<Server>,
 }
 
+/// Free RAM already excludes the working sets. Reserve only the growth still possible.
+#[cfg(any(windows, test))]
+fn additional(bytes: u64, reused: u64, active: impl Iterator<Item = (u64, u64)>) -> u64 {
+    active.fold(bytes.saturating_sub(reused), |need, (budget, resident)| {
+        need.saturating_add(budget.saturating_sub(resident))
+    })
+}
+
 impl Pool {
     pub fn new(capacity: u64) -> Self {
         Self {
@@ -60,8 +72,24 @@ impl Pool {
 
     /// Keep the reservation while the process and its descendants are shutting down.
     fn retire(&self, model: Model, mut worker: Server) {
+        #[cfg(windows)]
+        {
+            worker.cancel_component();
+            let _ = worker.stop();
+        }
+        #[cfg(unix)]
         if worker.stop().is_err() {
-            // Never start a replacement on top of a process that may still own its weights.
+            return;
+        }
+        self.forget(model);
+    }
+
+    fn forget(&self, model: Model) {
+        // An exit error can still mean the whole Windows job retired. Conversely a failed
+        // start can leave a job behind even though no worker was returned.
+        #[cfg(windows)]
+        if super::windows::component_occupied(model) {
+            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
             return;
         }
         self.entries.lock().unwrap().remove(&model);
@@ -92,8 +120,8 @@ impl Pool {
     ) -> Result<Lease<'_>> {
         let mut worker = loop {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&model) {
-                break Some(entry.idle.take().ok_or(Unavailable::Busy)?.0);
+            if entries.get(&model).is_some_and(|e| e.idle.is_none()) {
+                bail!(Unavailable::Busy)
             }
             let (used, busy) = entries.values().fold((0, 0), |(used, busy), entry| {
                 (
@@ -101,16 +129,33 @@ impl Pool {
                     busy + if entry.idle.is_none() { entry.bytes } else { 0 },
                 )
             });
-            if self.capacity - busy < bytes {
+            if self.capacity.saturating_sub(busy) < bytes {
                 bail!(Unavailable::Capacity)
             }
-            if self.capacity - used >= bytes {
+            let fits = entries.contains_key(&model) || self.capacity.saturating_sub(used) >= bytes;
+            #[cfg(windows)]
+            let fits = fits && {
+                let available = super::windows::capacity(busy > 0);
+                let reused = entries.get(&model).map_or(0, |e| e.footprint.resident());
+                let active = entries
+                    .values()
+                    .filter(|e| e.idle.is_none())
+                    .map(|e| (e.bytes, e.footprint.resident()));
+                available > 0 && additional(bytes, reused, active) <= available
+            };
+            if fits {
+                if let Some(entry) = entries.get_mut(&model) {
+                    entry.bytes = bytes;
+                    break Some(entry.idle.take().unwrap().0);
+                }
                 entries.insert(
                     model,
                     Entry {
                         bytes,
                         idle: None,
                         loaded: false,
+                        #[cfg(windows)]
+                        footprint: Default::default(),
                     },
                 );
                 break None;
@@ -118,9 +163,10 @@ impl Pool {
             // A verified idle worker may make room for this model. Leave active ones alone.
             let oldest = entries
                 .iter()
+                .filter(|&(&id, _)| id != model)
                 .filter_map(|(&id, e)| Some((id, e.idle.as_ref()?.1)))
                 .min_by_key(|(_, at)| *at)
-                .unwrap()
+                .ok_or(Unavailable::Capacity)?
                 .0;
             let retired = entries.get_mut(&oldest).unwrap().idle.take().unwrap().0;
             drop(entries);
@@ -131,10 +177,14 @@ impl Pool {
                 self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
                 stale.stop()?;
             }
-            let started = launch().inspect_err(|_| {
-                self.entries.lock().unwrap().remove(&model);
-            })?;
-            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = true;
+            let started = launch().inspect_err(|_| self.forget(model))?;
+            let mut entries = self.entries.lock().unwrap();
+            let entry = entries.get_mut(&model).unwrap();
+            entry.loaded = true;
+            #[cfg(windows)]
+            {
+                entry.footprint = started.footprint();
+            }
             worker = Some(started);
         }
         Ok(Lease {
@@ -146,17 +196,25 @@ impl Pool {
 }
 
 impl Lease<'_> {
+    #[cfg(windows)]
+    pub fn endpoint(&mut self) -> Result<&super::windows::Endpoint> {
+        self.worker.as_mut().expect("worker started").check()
+    }
+
+    #[cfg(unix)]
     pub fn worker(&self) -> &Server {
         self.worker.as_ref().expect("worker started")
     }
 
     /// Only a worker that has confirmed idle may return to the pool.
     pub fn release(mut self) {
-        if self.model != Model::PrivateVoice {
-            let mut entries = self.pool.entries.lock().unwrap();
-            entries.get_mut(&self.model).unwrap().idle =
-                self.worker.take().map(|w| (w, Instant::now()));
+        #[cfg(unix)]
+        if self.model == Model::PrivateVoice {
+            return;
         }
+        let mut entries = self.pool.entries.lock().unwrap();
+        entries.get_mut(&self.model).unwrap().idle =
+            self.worker.take().map(|w| (w, Instant::now()));
     }
 }
 
@@ -171,6 +229,15 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_memory_already_excludes_resident_weights() {
+        // A resident 8 GiB transcription leaves the whole 8 GiB of free RAM available.
+        assert_eq!(additional(2, 0, [(8, 8)].into_iter()), 2);
+        // During a cold start its pending allocation still counts, even on reuse.
+        assert_eq!(additional(4, 3, [(8, 0)].into_iter()), 9);
+        assert_eq!(additional(2, 3, [(8, 5)].into_iter()), 3);
+    }
 
     #[test]
     fn a_starting_worker_owns_capacity_until_failure() {

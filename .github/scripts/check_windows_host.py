@@ -1,8 +1,11 @@
 """Exercise the Windows executable against real indexes without downloading models."""
 
 import hashlib
+import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines/windows"))
 from build_archive import write_archive
 import pocket
 from test_archive import FILES
+from check_windows_selected_speech import allocated_console, check_acl, json_response, require
 
 
 def check(exe, work):
@@ -43,7 +47,7 @@ def check(exe, work):
                 "--runner", root, "--index", manifest, "--index-sha256", digest]
 
     def run(args, expected):
-        result = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL)
+        result = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
         if b"private" in result.stdout + result.stderr:
             raise AssertionError("The host printed a private path")
         if result.returncode != expected:
@@ -91,8 +95,30 @@ def check(exe, work):
     run([exe, "run", "--help"], 2)
     run([exe, "run", runner, index, "--index-sha256", pin], 2)
 
-    # `serve` verifies the selected installation before it spawns the runner.
-    run([exe, "serve"], 2)
+    # Discovery works before the first download. A second CLI leaves this listener alone.
+    allocated_console()
+    key_path = work / "BouBou" / "api-key"
+    with subprocess.Popen([exe, "serve"], env=dict(os.environ, LOCALAPPDATA=str(work)),
+                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as service:
+        try:
+            until = time.monotonic() + 20
+            while not key_path.is_file() or key_path.stat().st_size != 65:
+                require(service.poll() is None and time.monotonic() < until, "local API did not start")
+                time.sleep(0.05)
+            check_acl(key_path)
+            run([exe, "serve"], 1)
+            json_response(2682, "GET", "/v1/models", 401)
+            models = json_response(2682, "GET", "/v1/models", 200, key_path.read_text().strip())
+            speech = next(item for item in models["data"] if "speech" in item["capabilities"])
+            require(not speech["installed"]["speech"] and not speech["loaded"]["speech"],
+                    "discovery started or installed a model")
+            service.send_signal(signal.CTRL_BREAK_EVENT)
+            require(service.wait(timeout=30) == 0, "local API did not stop cleanly")
+        finally:
+            if service.poll() is None:
+                service.kill()
+
+    # The fixed profile still verifies the selected installation before starting a runner.
     run([exe, "serve", "--help"], 0)
     run(serve(model="private"), 2)
     run(serve(apis="private"), 2)

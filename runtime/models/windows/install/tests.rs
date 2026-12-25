@@ -304,9 +304,16 @@ fn a_new_runner_is_downloaded_once() {
     assert_eq!(seen.last(), Some(&(size, size)));
     assert!(seen.is_sorted());
     // The first launch does not hash the files again.
-    assert!(f.installed().join(RUNNER).join("checked").exists());
+    let root = f.installed().join(RUNNER);
+    assert!(root.join("checked").exists());
+    let reading = hold(&root, &f.pin()).unwrap().unwrap();
     f.complete(&files());
     assert_eq!(f.log(), [""; 0]);
+    fs::remove_file(root.join("model/qwen.gguf")).unwrap();
+    assert!(f.install().is_err());
+    assert!(f.log().is_empty());
+    drop(reading);
+    f.complete(&files());
 }
 
 #[test]

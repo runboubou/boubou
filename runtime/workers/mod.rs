@@ -1,5 +1,4 @@
 pub mod connection;
-#[cfg(unix)]
 pub mod pool;
 #[cfg(unix)]
 pub mod unix;

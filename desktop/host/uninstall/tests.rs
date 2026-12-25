@@ -41,7 +41,8 @@ static OURS: LazyLock<Vec<&str>> = LazyLock::new(|| {
     }
     ours
 });
-const OURS_ELSEWHERE: [&str; 25] = [
+const OURS_ELSEWHERE: [&str; 26] = [
+    "api-key",
     "desktop.lock",
     "startup.lock",
     "link.lock",

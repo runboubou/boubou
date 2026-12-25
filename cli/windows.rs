@@ -1,4 +1,4 @@
-//! `boubou` on Windows: checks an unpacked runner and serves the selected Pocket APIs locally.
+//! `boubou` on Windows: checks an unpacked runner and serves the local API.
 
 use boubou_runtime::{
     models::windows as verify,
@@ -10,23 +10,26 @@ use std::{io::Write, path::PathBuf, process::ExitCode};
 #[derive(Parser)]
 #[command(name = "boubou", bin_name = "boubou", version)]
 enum Cli {
-    /// Serve the installed Pocket speech profile locally.
+    /// Serve the local API on loopback, offline and with a key. Each request picks its models.
     Serve {
-        model: String,
+        /// Serve only this installed Pocket speech profile instead.
+        #[arg(requires_all = ["apis", "headless", "local", "require_key", "runner"])]
+        model: Option<String>,
+        #[arg(long, requires = "model")]
+        apis: Option<String>,
         #[arg(long)]
-        apis: String,
-        #[arg(long, required = true)]
         headless: bool,
-        #[arg(long, required = true)]
+        #[arg(long)]
         local: bool,
-        #[arg(long, required = true)]
+        #[arg(long)]
         require_key: bool,
-        #[arg(long)]
-        runner: PathBuf,
-        #[arg(long)]
-        index: PathBuf,
-        #[arg(long)]
-        index_sha256: String,
+        /// An installed runner instead of the release one.
+        #[arg(long, value_name = "DIR", requires_all = ["index", "index_sha256"])]
+        runner: Option<PathBuf>,
+        #[arg(long, value_name = "FILE", requires = "runner")]
+        index: Option<PathBuf>,
+        #[arg(long, value_name = "DIGEST", requires = "runner")]
+        index_sha256: Option<String>,
         #[arg(long)]
         offline: bool,
     },
@@ -48,20 +51,34 @@ pub fn main() -> ExitCode {
         Ok(Cli::Serve {
             model,
             apis,
-            headless: _,
-            local: _,
-            require_key: _,
             runner,
             index,
             index_sha256,
-            offline: _,
+            ..
         }) => {
-            let mode = match (model.as_str(), apis.as_str()) {
-                ("pocket-tts:english_2026-10", "speech") => SelectedMode::Speech,
-                ("pocket-tts:english_2026-10", "transcription") => SelectedMode::Transcription,
-                ("pocket-tts:english_2026-10", "speech,transcription" | "transcription,speech") => {
-                    SelectedMode::SpeechTranscription
+            let source = runner
+                .zip(index)
+                .zip(index_sha256)
+                .map(|((runner, index), pin)| (runner, index, pin));
+            let mode = apis.as_deref().and_then(|apis| match apis {
+                "speech" => Some(SelectedMode::Speech),
+                "transcription" => Some(SelectedMode::Transcription),
+                "speech,transcription" | "transcription,speech" => {
+                    Some(SelectedMode::SpeechTranscription)
                 }
+                _ => None,
+            });
+            let served = match (model.as_deref(), mode, source) {
+                (None, _, source) => interrupt::watch().and_then(|stopped| {
+                    boubou_server::windows::local(source, stopped, std::io::stdout())
+                }),
+                (
+                    Some(boubou_runtime::models::POCKET_SPEECH_PROFILE),
+                    Some(mode),
+                    Some((runner, index, pin)),
+                ) => interrupt::watch().and_then(|stopped| {
+                    boubou_server::windows::serve(&runner, &index, &pin, mode, stopped)
+                }),
                 _ => {
                     let _ = writeln!(
                         std::io::stderr(),
@@ -70,9 +87,6 @@ pub fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let served = interrupt::watch().and_then(|stopped| {
-                boubou_server::windows::serve(&runner, &index, &index_sha256, mode, stopped)
-            });
             return match served {
                 Ok(()) => ExitCode::SUCCESS,
                 // Ctrl+C, as on macOS and Linux.
@@ -94,7 +108,7 @@ pub fn main() -> ExitCode {
             // Parser errors can include the argument that failed.
             let _ = writeln!(
                 std::io::stderr(),
-                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou serve pocket-tts:english_2026-10 --apis speech --headless --local --require-key --runner <DIR> --index <FILE> --index-sha256 <DIGEST> [--offline]"
+                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou serve [--offline] [--runner <DIR> --index <FILE> --index-sha256 <DIGEST>]\n       boubou serve pocket-tts:english_2026-10 --apis speech --headless --local --require-key --runner <DIR> --index <FILE> --index-sha256 <DIGEST> [--offline]"
             );
             return ExitCode::from(2);
         }
@@ -117,6 +131,41 @@ pub fn main() -> ExitCode {
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "boubou: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_needs_no_profile_and_takes_a_whole_runner_or_none() {
+        let runner = "--runner r --index i --index-sha256 d";
+        let profile = "pocket-tts:english_2026-10 --apis speech";
+        let flags = "--headless --local --require-key";
+        for (args, parses) in [
+            (String::new(), true),
+            (format!("{flags} --offline"), true),
+            (runner.into(), true),
+            ("--runner r".into(), false),
+            ("--runner r --index i".into(), false),
+            ("--index i --index-sha256 d".into(), false),
+            ("--apis speech".into(), false),
+            (format!("{profile} {flags} {runner}"), true),
+            (format!("{profile} {runner}"), false),
+            (format!("{profile} {flags}"), false),
+            (
+                format!("pocket-tts:english_2026-10 {flags} {runner}"),
+                false,
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(
+                ["boubou", "serve"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            );
+            assert_eq!(parsed.is_ok(), parses, "{args}");
         }
     }
 }

@@ -186,21 +186,6 @@ pub(super) fn pass(
     Ok(true)
 }
 
-/// An empty slice means no data yet. EOF ends the relay.
-pub(super) fn receive<'a>(
-    from: &mut impl Read,
-    buffer: &'a mut [u8],
-) -> io::Result<Option<&'a [u8]>> {
-    match from.read(buffer) {
-        Ok(0) => Ok(None),
-        Ok(read) => Ok(Some(&buffer[..read])),
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Ok(Some(&[]))
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Counts each incoming message's payload across its frames, so a message over
 /// [`MAX_MESSAGE`] stops before its oversized frame reaches the runner.
 #[derive(Default)]

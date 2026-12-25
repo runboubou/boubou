@@ -10,6 +10,9 @@ use self::{
     access::Access,
     approval::{Approval, Approvals},
 };
+use crate::{
+    MAX_HEADERS, MAX_HTTP_HEAD, MAX_INPUT_CHARS, MAX_REQUESTS, MODEL, Stream, receive, same,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::{
@@ -67,9 +70,6 @@ const APP_HERE: &str = if cfg!(target_os = "macos") {
     "Native app on this computer"
 };
 const APP_ELSEWHERE: &str = "Web app, proxy or another device";
-/// The one model `GET /v1/models` lists. The model server reads with the model it started with,
-/// whatever a text names.
-const MODEL: &str = "boubou";
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
 const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
@@ -77,12 +77,6 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
 /// The largest incoming WebSocket message on /v1/realtime. Far above a 20 ms
 /// frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
-/// Bound the initial request and the parts of a runner response kept for parsing.
-const MAX_HTTP_HEAD: usize = 8192;
-/// Header fields in one request head.
-const MAX_HEADERS: usize = 64;
-/// Connections answered at once. Beyond this, a new connection is closed unread.
-const MAX_REQUESTS: usize = 32;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Apple's browsers reject server certificates valid for more than 398 days. The first of
 /// these days is yesterday, for devices whose clocks run behind.
@@ -124,15 +118,10 @@ const QUEUE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { RELE
 /// The seconds [`QUEUE_WAIT`] lasts outside tests, which discovery reports.
 const RELEASE_QUEUE_WAIT: u64 = 30;
 // The runner enforces these. Discovery publishes them, and a test keeps them equal.
-const MAX_INPUT_CHARS: usize = 4096;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_SECONDS: u64 = 600;
 const MAX_TURN_SECONDS: u64 = 60;
 const MIN_INPUT_MS: u64 = 32;
-
-/// A plain or TLS connection.
-trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
 
 /// What answering a request takes.
 struct Desk {
@@ -786,8 +775,7 @@ impl Drop for Seat {
     }
 }
 
-/// The port the gateway listens on unless told otherwise.
-pub const DEFAULT_PORT: u16 = 2682;
+pub use crate::DEFAULT_PORT;
 
 /// Where the gateway listens and whom it admits. The CLI parses these from `boubou serve`.
 pub struct Options {
@@ -2551,14 +2539,5 @@ fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
 }
 
 /// Compares without stopping at the first difference.
-fn same(given: &str, key: &str) -> bool {
-    given.len() == key.len()
-        && given
-            .bytes()
-            .zip(key.bytes())
-            .fold(0, |difference, (a, b)| difference | (a ^ b))
-            == 0
-}
-
 #[cfg(test)]
 mod tests;
