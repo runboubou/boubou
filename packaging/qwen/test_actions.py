@@ -748,6 +748,30 @@ class Decisions(unittest.TestCase):
         )
         return model
 
+    def test_both_published_checkpoints_load_with_their_own_threshold(self):
+        import torch
+        from boubou_decision import Decider
+
+        config = SimpleNamespace(hidden_size=1, sliding_window=128)
+        weights = {"scorer.weight": torch.zeros(1, 1), "scorer.bias": torch.zeros(1)}
+        with (tempfile.TemporaryDirectory() as folder, patch("tokenizers.Tokenizer"),
+              patch("transformers.AutoConfig.from_pretrained", return_value=config),
+              patch("transformers.AutoModel.from_config", return_value=torch.nn.Identity()),
+              patch("safetensors.torch.load_file", return_value=weights)):
+            def load(checkpoint, threshold):
+                Path(folder, "boubou.json").write_text(json.dumps({
+                    "checkpoint": checkpoint, "input_format": "boubou-action-v1", "threshold": threshold,
+                    "context_tokens": 256, "option_tokens": 64}), encoding="utf-8")
+                model = Decider(folder, "cpu", gate=Mock())
+                model.worker.shutdown()
+                return model
+
+            for checkpoint, threshold in (("R2-S1", 0.13), ("R3-S3", 0.16)):
+                with self.subTest(checkpoint):
+                    self.assertEqual(load(checkpoint, threshold).threshold, threshold)
+            with self.assertRaisesRegex(ValueError, "Unsupported action model"):
+                load("R4-S1", 0.16)
+
     def test_all_assisted_options_compete_with_one_speech_score(self):
         import time
         import torch

@@ -30,7 +30,7 @@ class MessageTooLong(ValueError):
 
 
 class Decider:
-    """Score one turn with the pinned R2-S1 encoder. The first option is always private."""
+    """Score one turn with the host's pinned encoder. The first option is always private."""
 
     _cold = True
 
@@ -42,7 +42,8 @@ class Decider:
 
         path = Path(directory)
         settings = json.loads((path / "boubou.json").read_text(encoding="utf-8"))
-        if settings["input_format"] != "boubou-action-v1" or settings["checkpoint"] != "R2-S1":
+        # A host from before R3-S3 still provides R2-S1. Each checkpoint brings its own threshold.
+        if settings["input_format"] != "boubou-action-v1" or settings["checkpoint"] not in ("R2-S1", "R3-S3"):
             raise ValueError("Unsupported action model")
         self.threshold = settings["threshold"]
         self.context_limit = settings["context_tokens"]
