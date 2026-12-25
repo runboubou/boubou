@@ -33,6 +33,9 @@ pub(super) fn retries() -> Retries {
     [2, 4, 8, 16, 32].into_iter()
 }
 
+/// Added to the name of a file, for the validator of its download.
+pub(in crate::windows) const VALIDATOR: &str = ".etag";
+
 // Never truncate or append to a pre-existing file before checking it for
 // links, aliases and non-local attributes just as we do for installed files.
 pub(super) fn work_file(path: &Path) -> Result<File> {
@@ -156,7 +159,7 @@ impl<'a> Transfer<'a> {
         part: &mut File,
         observe: &dyn Fn(u64) -> Result<()>,
     ) -> Result<()> {
-        let mut validator = work_file(&self.staging.join(format!("{}.etag", item.name)))?;
+        let mut validator = work_file(&self.staging.join(format!("{}{VALIDATOR}", item.name)))?;
         let mut bytes = Vec::new();
         Read::by_ref(&mut validator)
             .take(257)

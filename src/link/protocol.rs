@@ -115,6 +115,9 @@ pub struct Hello {
     /// Request the ID of the voice that speaks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<bool>,
+    /// The model sets that the app works with, best first. A desktop app downloads one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<String>>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -160,6 +163,7 @@ impl Hello {
             long_reply: None,
             rejections: None,
             voice_id: None,
+            profiles: None,
         }
     }
 }
@@ -286,6 +290,9 @@ pub struct Welcome {
     /// Only for an app that sent `voice_id`. Never a private name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<String>,
+    /// The model set that runs, only for an app that sent `profiles`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 /// How long an exact `reply` can be.
@@ -895,6 +902,19 @@ impl Message {
             object.remove("long_reply");
             object.remove("rejections");
             object.remove("voice_id");
+            object.remove("profiles");
+        }
+        let id = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty());
+        if hello
+            && !(object.get("profiles").is_none_or(|ids| {
+                ids.as_array()
+                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(id))
+            }))
+        {
+            return Err(Fault::at(
+                "profiles",
+                "list one or more model IDs, otherwise omit it",
+            ));
         }
         for key in ["ask_timeout", "long_reply", "voice_id"] {
             if hello && object.get(key).is_some_and(|flag| flag != true) {
@@ -1125,13 +1145,18 @@ impl Message {
                         && welcome.app_reply_length.is_none()
                         && welcome.long_reply.is_none()
                         && welcome.rejections.is_none()
-                        && welcome.voice_id.is_none())
+                        && welcome.voice_id.is_none()
+                        && welcome.profile.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
                 rule(
                     welcome.voice_id.as_deref() != Some(""),
                     "voice_id names a voice",
+                )?;
+                rule(
+                    welcome.profile.as_deref() != Some(""),
+                    "profile names a model",
                 )?;
                 rule(
                     welcome.turn_tool_choice.is_none()

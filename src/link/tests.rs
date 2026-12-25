@@ -21,6 +21,7 @@ fn vectors(name: &str) -> Value {
 
 fn talk() -> Ready {
     Ready::Talk {
+        profile: "kokoro:82m-27b".into(),
         model: "qwen3.5-9b".into(),
         tier: Tier::T3,
         engine: "kokoro".into(),
@@ -335,6 +336,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["long_reply"] = json!(false);
     hello["rejections"] = json!(false);
     hello["voice_id"] = json!(false);
+    hello["profiles"] = json!([]);
     hello["max_output_tokens"] = json!("60");
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -356,6 +358,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("long_reply").is_none());
     assert!(welcome.get("rejections").is_none());
     assert!(welcome.get("voice_id").is_none());
+    assert!(welcome.get("profile").is_none());
     assert!(welcome.get("max_output_tokens").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
@@ -410,6 +413,8 @@ fn the_runner_and_the_welcome_get_only_a_voice_that_this_run_offers() {
             hello["v"] = json!(version);
             if wants {
                 hello["voice_id"] = json!(true);
+                // The person chose this run's models, so the app only learns which they are.
+                hello["profiles"] = json!(["future:1b"]);
             }
             hello["voices"] = json!({"kokoro": asked, "pocket-tts": "af_heart"});
             let ready = if waits { Ready::waiting() } else { talk() };
@@ -431,6 +436,8 @@ fn the_runner_and_the_welcome_get_only_a_voice_that_this_run_offers() {
             let welcome = mail.iter().find(ready).expect("a successful welcome");
             let id = (version == 2 && wants).then(|| json!(sent.unwrap_or("default")));
             assert_eq!(welcome.get("voice_id"), id.as_ref(), "{asked}");
+            let profile = id.map(|_| json!("kokoro:82m-27b"));
+            assert_eq!(welcome.get("profile"), profile.as_ref());
             // The log has one line about a declined voice, without the app's text.
             let log = game.link.out.log.iter();
             let declined = log.filter(|line| line.contains("does not offer")).count();
@@ -7385,7 +7392,7 @@ fn desktop_request() -> (super::Game, Runner, Instant) {
     live.link.read(&message("hello"), now);
     live.link.file(now);
     live.link.read(&message("empty"), now);
-    live.activate_text("pocket-tts:english_2026-10");
+    live.activate_text();
     let mut runner = Runner::default();
     runner.exchange(&mut live.link, now);
     assert!(runner.decision_model.is_none());
@@ -7532,7 +7539,7 @@ fn desktop_promotes_only_live_text_sessions_after_the_runner_receipt() {
         assert!(!live.eligible());
         live.link.read(&status(3, 1, false), now);
         assert!(live.eligible());
-        live.activate_text("pocket-tts:english_2026-10");
+        live.activate_text();
         assert!(live.configuring());
         assert_eq!(live.link.file(now).trim(), "[]");
         let mut turn = vectors("valid.json")[8].clone();

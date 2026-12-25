@@ -2,13 +2,12 @@
 //! BouBou itself makes, by name, so everything else in the folder stays. Of a link it removes the
 //! link, never what that leads to. Nothing here needs Windows, so every platform runs its tests.
 
-use super::{
-    decision,
-    verify::{
-        CHECKED,
-        install::{INDEX, RUNNER, is_folder, is_piece},
-        ordinary,
-    },
+use super::verify::{
+    CHECKED,
+    download::VALIDATOR,
+    install::{INDEX, RUNNER, is_folder, is_piece},
+    ordinary,
+    prepare::{BAD, LOCK, STAGING},
 };
 use std::{
     fs::{self, File},
@@ -19,8 +18,21 @@ use std::{
 };
 
 const RELEASES: &str = "runner";
-const DECISION: &str = "decision";
-const DECISION_DOWNLOAD: &str = "decision.download";
+/// The home of the action model, with a folder for each revision.
+pub(crate) const DECISION: &str = "decision";
+/// Every file name that any revision has had. An update leaves older revisions on the disk, so a
+/// name stays here when a new revision drops it.
+const DECISION_FILES: [&str; 9] = [
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "boubou.json",
+    "config.json",
+    "decider_config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+];
 /// The programs in an installed release. All else in it is models and what belongs to them.
 const PROGRAMS: [&str; 2] = [PYTHON, SERVER];
 const PYTHON: &str = "py";
@@ -107,18 +119,23 @@ fn remove_with(
         }
         sweep.clear(&home, |name| ["lock", "tested"].contains(&name));
     }
-    let files = decision::package().files;
-    sweep.clear(&data.join(DECISION_DOWNLOAD), |name| {
-        let stem = [".etag", ".bad"]
-            .iter()
-            .find_map(|end| name.strip_suffix(end));
-        let stem = stem.unwrap_or(name);
-        stem == "lock" || files.iter().any(|file| file.path == stem)
-    });
-    if !keep_models {
-        sweep.clear(&data.join(DECISION), |name| {
-            files.iter().any(|file| file.path == name)
-        });
+    let home = data.join(DECISION);
+    if sweep.enters(&home) {
+        for folder in revisions(&home) {
+            if is_staging(&folder) {
+                sweep.clear(&folder, |name| {
+                    let stem = [VALIDATOR, BAD]
+                        .iter()
+                        .find_map(|end| name.strip_suffix(end));
+                    name == LOCK || DECISION_FILES.contains(&stem.unwrap_or(name))
+                });
+            } else {
+                sweep.clear(&folder, |name| {
+                    !keep_models && DECISION_FILES.contains(&name)
+                });
+            }
+        }
+        let _ = fs::remove_dir(home);
     }
 
     drop(claim);
@@ -171,12 +188,13 @@ impl<D: Fn(&Path) -> io::Result<()>> Sweep<D> {
         }
     }
 
-    /// Removes what `ours` names in this folder, and the folder unless anything else is in it.
+    /// Removes the files that `ours` names in this folder, and the folder unless anything else is
+    /// in it.
     fn clear(&mut self, folder: &Path, ours: impl Fn(&str) -> bool) {
         if !self.enters(folder) {
             return;
         }
-        for item in items(folder).filter(|item| ours(name(item))) {
+        for item in files(folder).filter(|item| ours(name(item))) {
             self.remove(&item);
         }
         let _ = fs::remove_dir(folder);
@@ -238,13 +256,37 @@ fn releases(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     items(home).filter(|path| {
         let id = name(path);
         let id = id.strip_suffix(".partial").unwrap_or(id);
-        id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        is_hex(id, 16)
     })
 }
 
-fn decision_files(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    let files = decision::package().files;
-    items(folder).filter(move |path| files.iter().any(|file| file.path == name(path)))
+/// The folders in the home of the action model that are named after a revision, which is a Git
+/// commit, and those of their downloads.
+fn revisions(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    items(home).filter(|path| {
+        let id = path.file_stem().and_then(|id| id.to_str());
+        id.is_some_and(|id| is_hex(id, 40)) && (path.extension().is_none() || is_staging(path))
+    })
+}
+
+fn is_staging(folder: &Path) -> bool {
+    folder.extension().is_some_and(|end| end == STAGING)
+}
+
+/// The installed files of every revision.
+fn decision_files(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let installed = revisions(home).filter(|folder| !is_staging(folder));
+    let all = installed.flat_map(|folder| files(&folder));
+    all.filter(|path| DECISION_FILES.contains(&name(path)))
+}
+
+fn is_hex(id: &str, length: usize) -> bool {
+    id.len() == length && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The items of this folder that are no folders themselves.
+fn files(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    items(folder).filter(|path| !is_folder(path).unwrap_or(false))
 }
 
 /// What is in this folder. Nothing if it is a link.
