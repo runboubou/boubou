@@ -41,7 +41,7 @@ hf upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1
 
 `requirements-macos.lock`, `requirements-linux.lock` and `windows/requirements.lock`
 name the wheel by the URL of the commit that upload created. Never replace an uploaded
-wheel. `requirements-linux-cpu.lock` does not need it.
+wheel. `requirements-linux-cpu.lock` does not use this wheel.
 
 The runner archive holds the interpreter, native wheels, Silero, NLTK and
 phonemizer data. The Release workflow publishes it at that URL, and the Mac
@@ -413,8 +413,8 @@ python3 -B packaging/qwen/build_runner.py --cpu "$cpu"
 ```
 
 `requirements-linux-cpu.lock` repeats the versions of `requirements-linux.lock`,
-with PyTorch's CPU build. Change both together. To serve from a source build without
-the full runner, copy `runner-linux-x64-cpu.json` to `$out/runtime-cpu.json`.
+with PyTorch's CPU build. Change both together. A source build whose full runner is
+not installed yet needs `runner-linux-x64-cpu.json` as `$out/runtime-cpu.json` for `--apis`.
 
 The full runner is one 3.6 GB archive, 6.2 GB unpacked, shared by every profile.
 PyTorch and its CUDA libraries are 2.7 GB of its 3.3 GB of wheels, and all
