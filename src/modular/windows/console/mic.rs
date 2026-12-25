@@ -62,20 +62,17 @@ pub(in crate::windows) fn message(error: MicError) -> &'static str {
     }
 }
 
-/// What the group policy `LetAppsAccessMicrophone` forces. Any other value leaves
-/// the choice to the person.
-const FORCE_ALLOW: u32 = 1;
-const FORCE_DENY: u32 = 2;
-
-/// Whether Windows keeps the microphone from desktop apps. They need every switch
-/// in Windows Settings on, and the policy outranks the switches. Only an explicit
-/// denial counts, so a setting that is missing or unknown denies nothing.
-fn denies(policy: Option<u32>, switches: &[Option<String>]) -> bool {
-    match policy {
-        Some(FORCE_DENY) => true,
-        Some(FORCE_ALLOW) => false,
-        _ => switches.iter().flatten().any(|switch| switch == "Deny"),
-    }
+/// Whether Windows keeps the microphone from this program, by its settings or a group
+/// policy. Asks on every call, and neither opens the microphone nor shows a prompt. A
+/// missing answer denies nothing: opening the microphone tells.
+#[cfg(windows)]
+pub(in crate::windows) fn denied() -> bool {
+    use windows::Security::Authorization::AppCapabilityAccess::{
+        AppCapability, AppCapabilityAccessStatus as Access,
+    };
+    AppCapability::Create(&"microphone".into())
+        .and_then(|microphone| microphone.CheckAccess())
+        .is_ok_and(|access| matches!(access, Access::DeniedBySystem | Access::DeniedByUser))
 }
 
 /// Runs `open` unless Windows keeps the microphone from desktop apps.
@@ -112,22 +109,6 @@ pub(in crate::windows) fn aside(
             thread = Some(started);
         }
         None
-    }
-}
-
-/// The line that `boubou run` adds when the privacy settings deny the microphone. It
-/// opens the microphone anyway, because an old denial may stay behind in them (#579).
-/// `failure` is the line that says why talking is off, which may already say the same.
-pub(in crate::windows) fn warning(denied: bool, failure: Option<&str>) -> Option<&'static str> {
-    let privacy = message(MicError::Denied);
-    match failure {
-        _ if !denied => None,
-        None => Some(
-            "Windows privacy settings deny desktop apps the microphone. \
-             If BouBou cannot hear you, allow it there.",
-        ),
-        Some(line) if line == privacy => None,
-        Some(_) => Some(privacy),
     }
 }
 
@@ -212,16 +193,10 @@ pub(in crate::windows) struct Microphone<S = cpal::Stream> {
 
 #[cfg(windows)]
 impl Microphone {
-    /// `open` for the desktop app, which must not try a microphone that Windows
-    /// denies.
-    pub(in crate::windows) fn open_unless_denied() -> Result<Self, MicError> {
-        unless_denied(consent::denied(), Self::open)
-    }
-
-    /// Whether `open_unless_denied` could work. Reads the default device and its
-    /// format, and opens no stream.
+    /// Whether `open` could work. Reads the default device and its format, and opens no
+    /// stream.
     pub(in crate::windows) fn check() -> Result<(), MicError> {
-        unless_denied(consent::denied(), || Self::find().map(|_| ()))
+        unless_denied(denied(), || Self::find().map(|_| ()))
     }
 
     fn find() -> Result<(cpal::Device, SupportedStreamConfig), MicError> {
@@ -237,7 +212,7 @@ impl Microphone {
     }
 
     pub(in crate::windows) fn open() -> Result<Self, MicError> {
-        let (device, config) = Self::find()?;
+        let (device, config) = unless_denied(denied(), Self::find)?;
         let rate = config.sample_rate();
         let capture =
             Arc::new(Capture::new(rate, config.channels()).map_err(|_| MicError::Storage)?);
@@ -291,9 +266,6 @@ where
         None,
     )
 }
-
-#[cfg(windows)]
-pub(in crate::windows) mod consent;
 
 #[cfg(test)]
 mod tests;

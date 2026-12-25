@@ -24,8 +24,10 @@ use windows_sys::Win32::System::Threading::{
     SetWaitableTimer, TIMER_MODIFY_STATE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_LBUTTON,
-    VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_ADD, VK_DECIMAL,
+    VK_LBUTTON, VK_MBUTTON, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5,
+    VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_RBUTTON, VK_SUBTRACT, VK_XBUTTON1,
+    VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
@@ -251,7 +253,8 @@ impl Keyboard for Window {
     fn held(&self) -> bool {
         // SAFETY: GetAsyncKeyState takes a virtual-key code and reads key
         // state. The most significant bit is set while the key is down.
-        (self.button).is_some_and(|button| unsafe { GetAsyncKeyState(virtual_key(button)) < 0 })
+        let down = |key| unsafe { GetAsyncKeyState(key) < 0 };
+        (self.button).is_some_and(|button| down(virtual_key(button)) || down(digit(button)))
     }
 
     fn take(&mut self) -> Option<Message> {
@@ -297,6 +300,32 @@ fn virtual_key(button: Button) -> i32 {
     unsafe {
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut());
         MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(thread)) as i32
+    }
+}
+
+/// The virtual key of a number pad key while Num Lock is on. `MapVirtualKeyExW` only
+/// names the one it has while Num Lock is off. It is 0, which is never down, for every
+/// other key.
+fn digit(button: Button) -> i32 {
+    /// From scan code 0x47.
+    const PAD: [u16; 13] = [
+        VK_NUMPAD7,
+        VK_NUMPAD8,
+        VK_NUMPAD9,
+        VK_SUBTRACT,
+        VK_NUMPAD4,
+        VK_NUMPAD5,
+        VK_NUMPAD6,
+        VK_ADD,
+        VK_NUMPAD1,
+        VK_NUMPAD2,
+        VK_NUMPAD3,
+        VK_NUMPAD0,
+        VK_DECIMAL,
+    ];
+    match button {
+        Button::Key(key @ 0x47..=0x53) => i32::from(PAD[usize::from(key - 0x47)]),
+        _ => 0,
     }
 }
 
@@ -558,6 +587,26 @@ mod tests {
             (Button::Mouse(5), VK_XBUTTON2),
         ] {
             assert_eq!(virtual_key(button), i32::from(key), "{button:?}");
+        }
+    }
+
+    #[test]
+    fn the_state_of_a_number_pad_key_is_read_with_num_lock_on_and_off() {
+        const NUM_LOCK: Button = Button::Key(0x45);
+        let _raw = raw();
+        let mut window = Window::open().unwrap();
+        // The second press of Num Lock puts it back.
+        for _ in 0..2 {
+            for button in (0x47..=0x53).map(Button::Key) {
+                window.button = Some(button);
+                assert!(!window.held(), "{button:?}");
+                let pressed = Pressed::new(button);
+                let seen = until(|| window.held());
+                drop(pressed);
+                assert!(seen, "{button:?}");
+                assert!(until(|| !window.held()), "{button:?}");
+            }
+            Pressed::new(NUM_LOCK);
         }
     }
 

@@ -37,6 +37,7 @@ cpal = { version = "0.18", features = ["realtime"] }
 dirs = "7"
 sonora-common-audio = "0.3"
 windows = { version = "0.62.2", default-features = false, features = [
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Graphics_Dxgi",
     "Wdk_Graphics_Direct3D",
 ] }

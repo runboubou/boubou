@@ -59,9 +59,9 @@ impl Speech {
             Self::new(
                 menu,
                 approvals,
-                super::mic::consent::denied(),
+                super::mic::denied(),
                 |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
-                Microphone::open_unless_denied,
+                Microphone::open,
                 super::mic::aside(Microphone::check),
                 Instant::now,
             )

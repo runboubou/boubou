@@ -2051,7 +2051,7 @@ fn the_real_microphone_fits() {
     let (_link, keys) = link();
     let voice = Lazy::new(
         keys,
-        || Microphone::open_unless_denied().map(Some),
+        || Microphone::open().map(Some),
         aside(Microphone::check),
     );
     assert!(!voice.busy() && !voice.stopped());
