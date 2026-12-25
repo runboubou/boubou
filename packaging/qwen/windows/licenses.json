@@ -275,7 +275,36 @@
         "url": "https://raw.githubusercontent.com/huggingface/tokenizers/301277072263fb3830eb66eec7e47adadf76f1dc/LICENSE",
         "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
       }
-    }
+    },
+    "missing": "This wheel links Rust crates into its library and holds no license text of theirs. Its SBOM in dist-info/sboms names the crates."
+  },
+  "hf_xet-1.8.2-cp38-abi3-win_amd64.whl": {
+    "sha256": "314b8ad7f03acfa754cbe42f4e3776da9b5f5e53ee833a5de529ed098cceaaa2",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "jiter-0.19.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "7b9107bb4ec6889f943c948d69cee0f0ef64f5c5a7f6a8a6a6c5f23e8ff5f557",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "lingua_language_detector-2.1.1-cp311-cp311-win_amd64.whl": {
+    "sha256": "fa3c9cfe7f7d9dc857ba22f14c2dfc7834e2dac131afaa737f3a59adae3ea553",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. It has no SBOM, but paths in the library name crates."
+  },
+  "orjson-3.13.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "a0377d6962fa431c93ecd78fdea771bb62ec545b24ee0c5d4e32acf2260af259",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "pydantic_core-2.50.5-cp311-cp311-win_amd64.whl": {
+    "sha256": "d4ebf349b1b60049e80df5d9ea6725b1b7e434a7d006474b0f664fa72a6b3c75",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "rpds_py-2026.9.1-cp311-cp311-win_amd64.whl": {
+    "sha256": "ce4d4f52e2a4324396caddbd45a97d8d7be5f42edd25d2355282a9c34f9b2f7f",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
+  },
+  "safetensors-0.8.0-cp310-abi3-win_amd64.whl": {
+    "sha256": "096ec1a98435df7beb08853bb5aa9081a84f23d0adc67ed1a0a10550f608373f",
+    "missing": "This wheel links Rust crates into its library and holds only its own license text. Its SBOM in dist-info/sboms names the crates."
   },
   "py/Lib/site-packages/_sounddevice_data/portaudio-binaries/libportaudio64bit.dll": {
     "sha256": "ec080194f01e4095c7fb43dbd7ed05af922c5b34295056a9ff56782741d65481",

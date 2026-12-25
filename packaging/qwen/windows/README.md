@@ -535,7 +535,8 @@ runner. The last job runs `resolved`. On a pull request,
 [qwen-windows.yml](../../../.github/workflows/qwen-windows.yml) checks only the
 Python packages. To add an entry, read the terms at the source of the exact pinned
 version. An entry is not an approval to redistribute. The check does not find
-libraries linked into a file, so look for them when a pin changes.
+libraries linked into a file, so look for them when a pin changes. For a wheel with
+Rust code, its SBOM in `dist-info/sboms` names the crates.
 
 ## Stage and check the CUDA server
 
