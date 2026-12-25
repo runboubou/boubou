@@ -1591,7 +1591,7 @@
             ]
           },
           "409": {
-            "description": "Conflict. `busy`: the voice is held by a Realtime visit or phone call; `voice_unavailable`: the files of the shared private voice changed.",
+            "description": "Conflict. `busy`: the voice is held by a Realtime visit or phone call; `voice_unavailable`: the shared private voice was withdrawn or its files changed.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
