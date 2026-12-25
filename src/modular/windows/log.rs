@@ -28,9 +28,6 @@ const PART_SIZE: u64 = 256 << 10;
 const QUEUED: usize = 64;
 /// How long a panic or Quit waits for the disk.
 const FLUSH: Duration = Duration::from_secs(1);
-/// A hold in which the runner hears no words gets no reply. One that comes later than this after
-/// the release most likely answers something else.
-const REPLY_WAIT: Duration = Duration::from_secs(30);
 /// The threads that a panic may name.
 const THREADS: [&str; 10] = [
     "main",
@@ -247,7 +244,8 @@ thread_local! {
     static RELEASED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// A recording was sent, and its key went up at `released`. `None` if a new press begins.
+/// A recording was sent, and its key went up at `released`. `None` if the next reply does not answer
+/// it, because a new press begins or something else is asked.
 pub(super) fn released(released: Option<Instant>) {
     RELEASED.set(released);
 }
@@ -255,10 +253,7 @@ pub(super) fn released(released: Option<Instant>) {
 /// The first sound of a reply plays.
 pub(super) fn first_audio(now: Instant) {
     if let Some(released) = RELEASED.take() {
-        let after = now.saturating_duration_since(released);
-        if after <= REPLY_WAIT {
-            note(Event::FirstAudio(after));
-        }
+        note(Event::FirstAudio(now.saturating_duration_since(released)));
     }
 }
 

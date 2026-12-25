@@ -1229,9 +1229,16 @@ fn the_log_times_a_reply_from_the_release_of_its_key() {
         rig.release(15_020);
         rig.tick(15_200);
         rig.reply(16_000);
-        // This comes too late to be the answer.
+        // Nothing answers this one either, and the reply is to the typed turn after it.
         hold(&mut rig, 20_000);
-        rig.reply(51_000);
+        rig.talk
+            .step(None, &mut rig.sink, rig.base + ms(26_000))
+            .unwrap();
+        let typed = rig.base + ms(30_000);
+        (rig.talk)
+            .say(&mut rig.runner, &rig.sink, "Hi.", typed)
+            .unwrap();
+        rig.reply(31_000);
         hold(&mut rig, 60_000);
         rig.reply(61_300);
     });

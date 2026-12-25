@@ -145,7 +145,7 @@ pub fn main() -> ExitCode {
         .transpose()
     {
         Ok(link) => link,
-        Err(_) => return ExitCode::FAILURE,
+        Err(_) => return failed(),
     };
     let result = tray::run(false, background);
     if let Some(link) = link {
@@ -153,8 +153,14 @@ pub fn main() -> ExitCode {
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(_) => failed(),
     }
+}
+
+/// Without this line, the log would show an ordinary Quit.
+fn failed() -> ExitCode {
+    log::note(log::Event::Trouble(Trouble::Failed));
+    ExitCode::FAILURE
 }
 
 #[derive(Debug, PartialEq, Eq)]
