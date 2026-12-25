@@ -85,13 +85,12 @@ class InventoryTest(unittest.TestCase):
 
         for key in build_runtime.ARCHIVES:
             name = Path(key).name
-            path = "README" if name == "punkt_tab" else "data.json"
             data = name.encode()
             package = self.sources / f"{name}.zip"
             with zipfile.ZipFile(package, "w") as archive:
-                archive.writestr(f"{name}/{path}", data)
-            self.install(f"py/nltk_data/{key}/{path}", data)
-            checksum = sha256(path.encode() + hashlib.sha256(data).digest())
+                archive.writestr(f"{name}/data.json", data)
+            self.install(f"py/nltk_data/{key}/data.json", data)
+            checksum = sha256(b"data.json" + hashlib.sha256(data).digest())
             self.enterContext(patch.dict(build_runtime.ARCHIVES, {key: sha256(package.read_bytes())}))
             self.enterContext(patch.dict(boubou_speech.DATA, {key: checksum}))
 
@@ -194,7 +193,8 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(python["replaces"]["sha256"], sha256(b"old"))
             self.assertNotIn("replaces", server)
         self.assertIn(".OpenMP/", runner.entries["py/vcomp140.dll"]["member"])
-        self.assertEqual(runner.entries["py/nltk_data/tokenizers/punkt_tab/README"]["member"], "punkt_tab/README")
+        self.assertEqual(runner.entries["py/nltk_data/taggers/averaged_perceptron_tagger_eng/data.json"]["member"],
+                         "averaged_perceptron_tagger_eng/data.json")
 
     def test_sources_are_pinned_and_exhaustive(self):
         for path in self.sources.iterdir():
@@ -247,7 +247,7 @@ class InventoryTest(unittest.TestCase):
         self.build()
         data = json.loads((self.output / "inventory.json").read_bytes())
         components = data["components"]
-        self.assertIn("NLTK punkt_tab", data["without_license_file"])
+        self.assertIn("NLTK averaged_perceptron_tagger_eng", data["without_license_file"])
         self.assertIn("CUDA", data["without_license_file"])
         self.assertNotIn("CPython", data["without_license_file"])
         licenses = (
@@ -259,14 +259,13 @@ class InventoryTest(unittest.TestCase):
             "py/Lib/idlelib/Icons/README.txt", "py/tcl/tk8.6/images/README",
         )
         self.assertCountEqual([t["path"] for t in components["CPython"]["notice_candidates"]], python_notices)
-        candidates = (*python_notices, "py/nltk_data/tokenizers/punkt_tab/README")
-        for field, names in (("license_files", licenses), ("notice_candidates", candidates)):
+        for field, names in (("license_files", licenses), ("notice_candidates", python_notices)):
             texts = [t for component in components.values() for t in component[field]]
             self.assertCountEqual([t["path"] for t in texts], names)
             for item in texts:
                 self.assertEqual((self.output / "texts" / item["sha256"]).read_bytes(),
                                  (self.root / item["path"]).read_bytes())
-        self.assertEqual(len(snapshot(self.output / "texts")), 9)
+        self.assertEqual(len(snapshot(self.output / "texts")), 8)
         first = self.output.rename(self.work / "first")
         self.assertEqual(before, {k: v for k, v in snapshot(self.work).items() if k.parts[0] != "first"})
         self.sources = self.sources.rename(self.work / "sources moved")
@@ -277,7 +276,7 @@ class InventoryTest(unittest.TestCase):
     def test_changed_files_and_noncanonical_generated_manifest(self):
         for name in (
             "py/Lib/os.py", "py/python311._pth", "py/vcruntime140.dll", "llm/vcruntime140.dll",
-            "py/nltk_data/tokenizers/punkt_tab/README", "llm/LICENSE-llama.cpp", "llm/cudart.dll",
+            "py/nltk_data/taggers/averaged_perceptron_tagger_eng/data.json", "llm/LICENSE-llama.cpp", "llm/cudart.dll",
             "model/qwen.gguf", "vad/silero.jit", "tts/tokenizer.json", "stt/tokenizer.model",
             "stt/model.safetensors", "py/Lib/site-packages/boubou_runner.py", "py/deps.zip",
         ):
