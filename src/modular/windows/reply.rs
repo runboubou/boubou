@@ -6,7 +6,7 @@
 use crate::gaps::HEARD;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(in crate::windows) enum ReplyEvent {
@@ -52,7 +52,7 @@ impl Reply {
     }
 
     pub(in crate::windows) fn cancel_event() -> Value {
-        json!({"type":"response.cancel"})
+        crate::gaps::cancel(true)
     }
 
     pub(in crate::windows) fn process(&mut self, event: &Value) -> Result<Option<ReplyEvent>> {
@@ -119,6 +119,7 @@ impl Reply {
 mod tests {
     use super::*;
     use ReplyEvent::*;
+    use serde_json::json;
 
     fn created(id: &str) -> Value {
         json!({"type":"response.created","response":{"id":id}})
@@ -267,7 +268,10 @@ mod tests {
         reply.set_held(true);
         assert_eq!(reply.process(&created("r1")).unwrap(), Some(Cancel));
         assert!(!reply.interrupt());
-        assert_eq!(Reply::cancel_event(), json!({"type":"response.cancel"}));
+        assert_eq!(
+            Reply::cancel_event(),
+            json!({"type":"response.cancel","event_id":"boubou-stopped"})
+        );
         reply.set_held(false);
         assert_eq!(reply.process(&created("r2")).unwrap(), None);
         assert!(reply.busy());
