@@ -214,7 +214,7 @@ An ordinary launch offers typing and spoken replies, but
 
 ### Uninstall the desktop app
 
-Quit the game, then open Windows Settings > Apps > Installed apps > BouBouApp and
+Quit the game, then open Windows Settings > Apps > Installed apps > BouBou and
 choose **Uninstall**. BouBou says how large the downloaded models are and asks
 whether to keep them. **Cancel** changes nothing. While a game uses BouBou, it
 refuses to uninstall.

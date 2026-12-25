@@ -1,4 +1,4 @@
-"""Make the notification-area icon from the BouBou logo: the white around the toucan becomes
+"""Make the Windows icon from the BouBou logo: the white around the toucan becomes
 transparent, the toucan keeps its white body and gets a thin light rim so its dark outline still
 reads on a dark taskbar, and each size is a PNG inside one .ico.
 
@@ -10,7 +10,7 @@ import sys
 import zlib
 from collections import deque
 
-SIZES = (16, 20, 24, 32, 40, 48, 64)
+SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 
 
 def read_png(path):
