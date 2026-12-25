@@ -1,6 +1,7 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
-it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
+it quits when asked. Action assistance stays off once it is turned off. The menu opens the folder for
+reports, or says why it can't. When games get no answer, the menu says why and can try again. With a stand-in
 runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
 for action assistance gets it once its files are verified, apps in the shared folder link one after
 the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
@@ -61,7 +62,8 @@ MF_HILITE = 0x0080
 MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
-QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", "Quit BouBou"]
+REPORTS = "Open reports folder"
+QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", REPORTS, "", "Quit BouBou"]
 PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
 # A hosted runner has no sound output, and the menu then says so for a connected game.
 SILENT = [] if ctypes.WinDLL("winmm").waveOutGetNumDevs() else [
@@ -393,6 +395,74 @@ def check_assistance(exe, env):
         raise AssertionError("A later launch must not turn action assistance back on")
     close(owner, window)
     restore(OWN, ASSISTANCE, None)
+
+
+def folder_windows(folder, close=False):
+    """How many Explorer windows show `folder`. It can also close them, and no others."""
+    script = ("$shown = @((New-Object -ComObject Shell.Application).Windows() |"
+              " Where-Object { $_.Document.Folder.Self.Path -eq $env:BOUBOU_FOLDER }); "
+              + ("$shown | ForEach-Object { $_.Quit() }; " if close else "") + "$shown.Count")
+    shown = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                           env=dict(os.environ, BOUBOU_FOLDER=str(folder)), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, text=True, check=True, timeout=60)
+    return int(shown.stdout)
+
+
+def removed(folder):
+    """Remove an empty folder or a junction. Only a later call finds it gone, because Windows can
+    keep it until the last program lets go."""
+    try:
+        folder.rmdir()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+@contextmanager
+def no_reports():
+    """Move this user's own reports away for a while. The app asks Windows where they are and
+    ignores LOCALAPPDATA."""
+    folder = Path(os.environ["LOCALAPPDATA"], "boubou", "reports")
+    kept = folder.with_name("reports-kept-by-check")
+    if existed := os.path.lexists(folder):
+        folder.rename(kept)
+    try:
+        yield folder
+    finally:
+        wait(lambda: removed(folder), "the check's own reports folder to go")
+        if existed:
+            kept.rename(folder)
+
+
+def check_reports(exe, data, env):
+    """The menu creates and opens the reports folder, but does not follow a link in its place."""
+    with no_reports() as folder:
+        if folder_windows(folder):
+            raise AssertionError("A window already shows the reports folder")
+        owner, window = launch(exe, env)
+        if os.path.lexists(folder):
+            raise AssertionError("A launch must not create the reports folder")
+        try:
+            choose(exe, env, owner, REPORTS)
+            wait(folder.is_dir, "the menu to create the reports folder")
+            wait(lambda: folder_windows(folder), "a window that shows the reports folder", 60)
+        finally:
+            folder_windows(folder, close=True)
+        wait(lambda: not folder_windows(folder), "the window of the reports folder to close")
+        wait(lambda: removed(folder), "the empty reports folder to go")
+
+        elsewhere = data / "elsewhere"
+        elsewhere.mkdir()
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", folder, elsewhere], check=True,
+                       stdout=subprocess.DEVNULL)
+        choose(exe, env, owner, REPORTS)
+        said = wait(lambda: notice(owner), "the reason why the reports folder stays closed")
+        if "could not open the reports folder" not in said:
+            raise AssertionError(f"The message must name the reports folder, not say {said!r}")
+        quiet(exe, env, owner, "after a folder that did not open")
+        close(owner, window)
 
 
 def quiet(exe, env, owner, when):
@@ -1122,6 +1192,7 @@ def check(exe, data):
     close(owner, window)
 
     check_assistance(exe, env)
+    check_reports(exe, data, env)
     check_troubles(exe, data, env)
     check_games(exe, data, env)
     check_setup(exe, data, env, data / "stand-in/pair")
@@ -1164,6 +1235,7 @@ def main():
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
           " answer, tried again when asked, remembered the choice about action assistance,"
+          " opened the reports folder but no link in its place,"
           " gave a game assistance with verified files, linked apps in the shared folder one after"
           " the other, approved a program for voice in one of them, downloaded a runner only for a"
           " PC that can run it, paused, resumed and repaired that, showed it in a window that only a"
