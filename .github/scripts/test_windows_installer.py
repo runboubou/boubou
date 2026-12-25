@@ -11,7 +11,8 @@ import warnings
 import zipfile
 import zlib
 
-from check_windows_installer import APP, PACKAGE, run_uninstaller, stage, verify_file, verify_receipt
+from check_windows_installer import (APP, MODELS, OTHERS, OURS, PACKAGE, files_in, lay, run_uninstaller, stage,
+                                     verify_file, verify_receipt)
 import pair
 import release
 
@@ -448,6 +449,18 @@ class InstalledIdentity(unittest.TestCase):
             fixture.setup.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
             with self.assertRaisesRegex(AssertionError, "Setup.exe differs"):
                 verify_file(fixture.scratch, entry["path"], entry)
+
+
+class PlayerData(unittest.TestCase):
+    def test_lists_the_data_folder_without_what_a_link_leads_to(self):
+        with TemporaryDirectory() as folder:
+            home = Path(folder) / "BouBou"
+            outside = lay(home)
+            (home / "link").symlink_to(home.parent / "elsewhere", target_is_directory=True)
+            self.assertEqual(files_in(home), sorted(OURS + MODELS + OTHERS))
+            for path, contents in outside.items():
+                self.assertFalse(path.is_relative_to(home))
+                self.assertEqual(path.read_bytes(), contents)
 
 
 class Receipt(unittest.TestCase):
