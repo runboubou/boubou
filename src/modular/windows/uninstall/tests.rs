@@ -363,6 +363,8 @@ fn what_a_running_command_line_copy_uses_stays() {
         "cuda-cache/a/b/kernel",
     ];
     assert_eq!(data.files(), sorted(&[&kept]));
+    // A program that another test is starting can still hold a copy of the file.
+    lock.unlock().unwrap();
     drop(lock);
     assert!(data.remove(false).is_empty());
     assert!(!data.folder.exists());

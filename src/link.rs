@@ -26,6 +26,7 @@ use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
 #[cfg(any(windows, test))]
 use app::App;
+use app::Button;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use finder::Mailboxes;
 pub(crate) use protocol::DeliveryStatus;
@@ -363,6 +364,8 @@ struct GameStatus {
     paused: bool,
     state: Flat,
     offered: Vec<Offer>,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    talk_key: Option<Button>,
 }
 
 /// Items echo their ID. Session updates are acknowledged in order without a client ID.
@@ -705,6 +708,7 @@ impl Link {
             event_reply: None,
             talk_key: None,
             mic_state: None,
+            named_key: None,
             tool_choice: None,
             turn_tool_choice: None,
             context_budget: None,
@@ -895,6 +899,12 @@ impl Link {
                     0
                 };
                 let paused = status.paused == Some(true);
+                let talk_key = if epoch.welcome.named_key == Some(true) {
+                    status.talk_key
+                } else {
+                    // Released apps that cannot name a key expect Right Ctrl.
+                    Some(Button::Key(157))
+                };
                 #[cfg(any(windows, test))]
                 if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
                     if let Some(sample) = desktop::key::Sample::now()
@@ -906,7 +916,11 @@ impl Link {
                     }
                 }
                 #[cfg(any(windows, test))]
-                if epoch.guarded_promotion && (paused || epoch.key_welcome.is_some_and(|s| ack < s))
+                if epoch.guarded_promotion
+                    && (paused
+                        || epoch.key_welcome.is_some_and(|s| ack < s)
+                        // A press of one key never counts for another.
+                        || (epoch.game.as_ref()).is_some_and(|g| g.talk_key != talk_key))
                 {
                     epoch.reset_key();
                 }
@@ -928,6 +942,7 @@ impl Link {
                     paused,
                     state: status.state.unwrap_or_default(),
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
+                    talk_key,
                 };
                 if let Some(review) = status.review
                     && !game.paused
@@ -1055,6 +1070,7 @@ impl Link {
             state: None,
             offered: None,
             review: None,
+            talk_key: None,
         }));
     }
 
@@ -1428,6 +1444,7 @@ impl Epoch {
     fn confirm_talk_key(&mut self, voice: bool) {
         self.welcome.talk_key = voice.then_some(true);
         self.welcome.mic_state = self.hello.mic_state.filter(|_| voice);
+        self.welcome.named_key = self.hello.named_key.filter(|_| voice);
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {
@@ -1992,7 +2009,10 @@ impl Epoch {
                 .any(|body| matches!(body, Body::Welcome(_)))
             && self.key_welcome.is_some_and(|s| {
                 self.game.as_ref().is_some_and(|game| {
-                    !game.paused && game.ack >= s && now.saturating_duration_since(game.at) <= STALE
+                    !game.paused
+                        && game.talk_key.is_some()
+                        && game.ack >= s
+                        && now.saturating_duration_since(game.at) <= STALE
                 })
             })
     }

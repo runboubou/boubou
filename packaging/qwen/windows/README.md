@@ -300,9 +300,9 @@ BouBou knows and for apps with an [approved program](#let-an-app-in-the-shared-f
 A game started through `java.exe` is not recognized, and its runner stops with
 the conversation.
 
-Type in the game, or hold Right Ctrl there to speak and release it when done.
+Type in the game, or hold the game's talk key to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
-here too. Voice requires a mod that supports [talk-key reports](../../../docs/link.md#report-the-talk-key)
+here too. Voice requires a mod that [names its talk key](../../../docs/link.md#name-and-report-the-talk-key)
 and the app's own program in front. For Project Zomboid that is
 `ProjectZomboid64.exe`. An app in the shared folder needs an
 [approved program](#let-an-app-in-the-shared-folder-use-voice). BouBou offers voice
@@ -360,7 +360,7 @@ A game can ask for [action assistance](../../../docs/link.md#optional-decision-m
 After the first request from a game that is not paused, the app downloads about
 600 MB in the background. The game can chat meanwhile and gets assistance when
 the files are verified and loaded. While they load, for up to ten seconds,
-Right Ctrl does nothing. They stay in
+the talk key does nothing. They stay in
 `%LOCALAPPDATA%\BouBou\decision`, so later sessions need no download.
 
 On a card older than RTX 30, the graphics driver compiles the model's GPU code
