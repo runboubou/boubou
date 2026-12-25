@@ -207,6 +207,46 @@ bring it back. It closes by itself once BouBou is ready.
 An ordinary launch offers typing and spoken replies, but
 [no voice](#answer-games-from-the-desktop-app).
 
+### Uninstall the desktop app
+
+Quit the game, then open Windows Settings > Apps > Installed apps > BouBouApp and
+choose **Uninstall**. BouBou says how large the downloaded models are and asks
+whether to keep them. **Cancel** changes nothing. While a game uses BouBou, it
+refuses to uninstall.
+
+The app, its settings, logs, reports, caches and unfinished downloads are removed.
+Kept models stay in `%LOCALAPPDATA%\BouBou` with their notices. A new installation
+checks them and downloads only what is missing. Your games, saves, personal voices,
+`~/.boubou/apps` and files that BouBou did not make are never touched. If you turned
+BouBou off in Windows Startup apps, Windows remembers that.
+
+A script can uninstall without a window. It keeps the models unless told otherwise:
+
+```powershell
+& "$env:LOCALAPPDATA\BouBouApp\current\boubou-desktop.exe" --uninstall --silent --remove-models | Out-Host
+```
+
+| Option | Effect |
+| --- | --- |
+| `--silent` | Asks nothing. Keeps the models. |
+| `--keep-models` | Keeps the models without asking. |
+| `--remove-models` | Deletes the models without asking. |
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Uninstalled. |
+| 1 | A game uses BouBou. Nothing was changed. |
+| 2 | BouBou is busy or not installed there, or an option is wrong. Nothing was changed. |
+| 3 | Uninstalled, but some files could not be deleted, usually because they are in use. `--silent` prints their paths. |
+| 4 | The data is removed, but not the program. |
+| 5 | You chose **Cancel**. Nothing was changed. |
+
+The program itself goes a few seconds after the command ends. If `boubou run`
+answers games meanwhile, reports and the graphics driver's cache stay, because
+both copies share them, and the exit code is 3. If `%LOCALAPPDATA%\BouBou` is a
+link to another folder, nothing in it is deleted. `Update.exe --uninstall` is not
+for direct use: it removes the program and leaves all data.
+
 ### Answer games from the desktop app
 
 The desktop app can answer games with a runner that you installed by hand:
