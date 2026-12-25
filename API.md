@@ -13,20 +13,7 @@ Use the printed API URL as the base for the paths below. It already ends in `/v1
 
 Before asking for microphone access or sending personal content, request `GET /capabilities` with the [same credentials as `/models`](#choosing-a-connection). For a native client on the same computer, using the default port without `--require-key`, try `curl -fsS http://127.0.0.1:2682/v1/capabilities`.
 
-Liquid returns its catalog ID and the current phone status. For example, an idle LFM3 Audio server returns
-
-```json
-{
-  "object": "boubou.capabilities", "api_version": 1,
-  "profile": "liquid", "profile_id": "LFM3-Audio-2B", "state": "idle",
-  "components": null, "model": null, "queue": null,
-  "speech": null, "transcription": null, "realtime": null
-}
-```
-
-During a phone visit, `state` is `busy`. The read runs no inference and reserves no slot. In either state, `/models` lists no models and the three `null` operations are unavailable to apps. The phone page still works.
-
-A modular profile returns `model: "boubou"`, the current speech components and the operations available to this client. For example, an idle `boubou serve kokoro:82m` on Linux returns something like
+The read runs no inference and reserves no slot. It returns `model: "boubou"`, the current speech components and the operations available to this client. For example, an idle `boubou serve kokoro:82m` on Linux returns something like
 
 ```json
 {
@@ -115,9 +102,9 @@ with OpenAI(base_url="http://127.0.0.1:2682/v1", api_key="unused", max_retries=0
 
 ### Private voices
 
-If the owner starts `serve` with a cloned voice or supplies a reference recording to the speech pipeline, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page keeps its own sign-in rules and an authenticated `/talk` connection is refused too. An API key or a robot approval alone never gives access to a cloned voice. Only the owner can [share one](#share-a-local-voice). `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
+If the owner starts `serve` with a cloned voice or supplies a reference recording to the speech pipeline, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page connects through `/v1/realtime`, so it is refused too. An API key or a robot approval alone never gives access to a cloned voice. Only the owner can [share one](#share-a-local-voice). `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
 
-For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
+For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`.
 
 #### Share a local voice
 
@@ -152,13 +139,11 @@ Keep one lowercase pair, such as `sample.wav` and `sample.json`. Resolve conflic
 
 ## Choosing a connection
 
-Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](packaging/qwen/README.md#x86-64-linux-with-an-nvidia-gpu), LFM3 Audio and LFM3 Omni each use a private Unix socket per launch and expose no TCP port. The public API key and robot approvals work only at the gateway.
+Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](engines/README.md#x86-64-linux-with-an-nvidia-gpu) uses a private Unix socket per launch and exposes no TCP port. The public API key and robot approvals work only at the gateway.
 
 On a shared computer or behind a proxy, check that `boubou serve --help` lists `--require-key`. Run `boubou serve kokoro:82m --local --require-key`. Put BouBou options before any pipeline overrides such as `--tts`.
 
-With `--require-key`, every API client needs the printed key, including local apps and previously approved robots. This applies even to model discovery on Liquid. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights, the phone page and `/talk` keep their usual rules.
-
-On the Liquid phone page, keep the same `/talk` connection open for follow-ups. Context limits still apply, and LFM2.5 Audio can miss earlier spoken turns. Tapping **Stop** or losing the connection ends the visit, even during a reply. Starting again with the same link opens a fresh conversation.
+With `--require-key`, every API client needs the printed key, including local apps and previously approved robots. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights and the phone page keep their usual rules; the phone page connects through `/v1/realtime` with the key.
 
 - **On this computer**, use HTTP or WS on loopback. With the default port, the API base is `http://127.0.0.1:2682/v1` and the Realtime endpoint is `ws://127.0.0.1:2682/v1/realtime`. For [OpenAI Node 7.74.0](https://github.com/runboubou/boubou/issues/170), set the local Realtime base explicitly to `ws://127.0.0.1:2682/v1`. An HTTP base makes this client try WSS.
 - **On the LAN**, omit `--local`. Use the printed HTTPS base or WSS endpoint. The only plaintext exception is an approved address-only robot under the default rules below. A proxy connecting to Boubou over the LAN also needs TLS, even if it sends `X-Forwarded-Proto: https`.
@@ -170,13 +155,11 @@ On Apple Silicon and x86-64 Linux, [`--apis speech`](docs/service/speech.md) ser
 
 On macOS and Linux, add `realtime` to the list for an app that needs live conversation, with any preset that has a voice API and any built-in voice. For example, `boubou serve kokoro:82m --apis realtime` offers Realtime without the audio POSTs and the voice list. Add `speech` for `POST /audio/speech` and `GET /audio/voices`, and `transcription` for `POST /audio/transcriptions`, as in `--apis realtime,speech`. The order does not matter. These lists load the same models as the full service, because Realtime needs all of them, and take the same options. Discovery, robot approvals, the phone page and `--headless` also work the same. An operation left out is `null` in `GET /capabilities`, and its routes answer `400 unsupported_profile`.
 
-To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page or `/talk`. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. Liquid profiles have no voice API, so they cannot run headless. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
+To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
 
-A service never asks a question at startup. If it cannot start, it exits with status 1 before it listens, and its error begins with what to do. It checks the network address, the port and an existing key file before it downloads or loads any model. With `--offline`, a missing or damaged download of a model, voice or the runner fails with `Cannot prepare <name> offline. Run it once without --offline`. A service started with `--decision-model` does not start without the action decision package, while `run` and interactive `serve` warn and continue without it. If the voice engine stops before it is ready, the error says so first and then shows the engine's last output. If another Boubou using the same cache keeps one of its `serve` folders locked for 10 seconds, the error begins with `Stop the other Boubou that uses <folder>, then retry`.
+A service never asks a question at startup. If it cannot start, it exits with status 1 before it listens, and its error begins with what to do. It checks the network address, the port and an existing key file before it downloads or loads any model. With `--offline`, a missing or damaged download of a model, voice or the runner fails with `Cannot prepare <name> offline. Run it once without --offline`. A service started with `--decision-model` does not start without the action decision package, while interactive `serve` warns and continues without it. If the voice engine stops before it is ready, the error says so first and then shows the engine's last output. If another Boubou using the same cache keeps one of its `serve` folders locked for 10 seconds, the error begins with `Stop the other Boubou that uses <folder>, then retry`.
 
 Add `--lan` to also serve apps on the local network, for example `boubou serve kokoro:82m --headless --lan`. It needs `--headless` and cannot be combined with `--local`. Like interactive `serve`, it then listens on every IPv4 interface, so every peer with a private address can reach it, not only those on the reported network. If no Wi-Fi or Ethernet interface has a private IPv4 address, Boubou exits with an error. Every request from another computer needs HTTPS or WSS: plaintext requests get `403 tls_required`, even with the key, and HTTPS requests without the key get `401 invalid_api_key`. Nobody is at a terminal to approve a robot, so the address-only robot exception and remembered approvals are off. Apps on this computer keep their loopback access. The ready line also gives the network API base and the path of Boubou's own certificate for this computer's address, `serve/<address>/certificate.der` in Boubou's cache. When the names service certified a name, the line gives the named base first, then the address for networks whose router does not let the name reach a local address. Apps that use the address must trust that certificate.
-
-Add `--wyoming-port <port>` to offer the voices and the transcription through the Wyoming protocol as well, for [Home Assistant on this computer](docs/service.md#home-assistant).
 
 ### Migrating saved URLs
 
@@ -338,7 +321,7 @@ These values are accepted, and so is leaving a field out or sending `null`:
 | Field | Accepts | `error.code` for other values |
 | --- | --- | --- |
 | `session.temperature`, `response.temperature` | Only `null` | `unsupported_parameter` |
-| `session.truncation` | `"auto"`, which is the same as leaving it out. Not `"disabled"` or a retention ratio | `unsupported_parameter` |
+| `session.truncation` | `"auto"`, which is the same as leaving it out. On macOS and Linux also `"disabled"`. Not a retention ratio | `unsupported_parameter` |
 | `response.truncation` | Only `null` | `unsupported_parameter` |
 | `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the session's [context budget](#choose-the-context-budget) | `invalid_value` |
 
@@ -348,13 +331,27 @@ Boubou cannot see pictures. It refuses a `conversation.item.create` or `response
 
 A `max_output_tokens` in `response.create` overrides the session's for that reply, also when it is `"inf"`. [Realtime context limit](#realtime-context-limit) describes what the value does on macOS and Linux.
 
-With `truncation: "auto"`, Boubou shortens a conversation by its number of user messages. Unlike OpenAI, it removes nothing to make a request fit:
+On macOS and Linux, with `truncation: "auto"`, an automatic reply to speech that does not fit the [context](#realtime-context-limit) removes the oldest whole turns from the conversation until it fits:
 
-- On macOS and Linux, when a reply completes and the conversation has more than 30 user messages, the language model summarizes it in the background. The summary replaces everything before the latest user message, except function calls that still wait for a result. No event reports this.
-- If the summary fails, the history stays and Boubou tries again after the next reply.
-- On Windows there is no summary. When a reply completes, the oldest turns above 30 user messages are removed, without an event.
-- On every platform, above 60 user messages each new one removes the oldest turn, again without an event.
-- When the context is full on macOS or Linux, [events are refused and automatic replies fail](#realtime-context-limit) until you make room. The Windows runner does not check this yet.
+- Your app gets `conversation.item.deleted` with the `item_id` of each removed item. The model no longer sees them. The event can arrive before `input_audio_buffer.speech_stopped`, even in a short pause of the speech, because Boubou prepares the reply early. The items stay removed if the user then goes on speaking.
+- A turn is what your app and the user added since the last reply, with that reply, its calls and their results. The instructions, your input since the last reply and the turn of a result that came since then always stay. There is one exception: an assistant message or a function call that your app adds itself ends a turn too. Boubou keeps the turns that it ends longer than older ones, but removes them if the rest does not fit.
+- Boubou removes more than it must, usually down to about three quarters of the room, so that not every reply has to remove something.
+- A call whose result you have not sent yet can be removed too. The model still knows that it runs, and it comes back when you send the result. When there is no room, Boubou forgets such calls, the oldest first: above 16, or if removing old turns is not enough. The result of a forgotten call is refused, so send a result for every call.
+- If the latest turn does not fit even alone, the reply fails with `input_too_long` and nothing is removed. A later turn that fits is answered, and can remove the one that failed.
+- With `truncation: "disabled"`, nothing is removed to make room. The reply fails with `input_too_long` until you delete items yourself.
+
+Unlike OpenAI, `"auto"` covers only automatic replies to speech. A `session.update`, `conversation.item.create` or `response.create` that does not fit is [refused](#realtime-context-limit) and removes nothing. Near the limit, that can be the result of a call. Delete old items, then send it again. An app that requests its replies with `response.create` and never deletes items gets `input_too_long` once the context is full. That includes typed input and [committed speech](#requesting-a-reply-to-committed-speech) with `turn_detection: null`.
+
+Until then every message stays word for word, however many there are. Earlier versions summarized a conversation above 30 user messages without an event. To keep old facts, summarize them yourself before the context is full:
+
+1. Request a summary with a [text reply outside the conversation](docs/link.md#realtime-mapping). Put the old text in its `input`.
+2. Delete the old items with `conversation.item.delete`. Delete a call together with its result.
+3. Add the summary with `conversation.item.create`. It joins the end of the conversation, so say in its text that it is a summary of what came before.
+
+The Windows runner does not check the context yet, and refuses `"disabled"`. So do the other runners with a language model that they cannot check, such as another model server from the pipeline options, and with a vision model on a Mac, whose pictures they cannot count. They still check the text of that vision model: a reply to speech that does not fit fails with `input_too_long`, so delete old items yourself. All of these shorten a conversation by its number of user messages, without an event:
+
+- When a reply completes, Windows removes the oldest turns above 30 user messages. The others let the language model summarize everything before the latest user message in the background, except function calls that still wait for a result. If that fails, they try again after the next reply.
+- Above 60 user messages, each new one removes the oldest turn.
 
 ## Exact instructions
 
@@ -479,7 +476,7 @@ Wait for `"decision_turns_confirmed":true` in `session.updated`. Older runners m
 
 ### Optional decision model
 
-For Realtime, the operator provisions the [separate package](packaging/qwen/README.md#optional-action-decisions) of about 600 MB with `boubou serve <model> --decision-model`. Discovery and API requests cannot download weights or supply a model path. The [local desktop link](docs/link.md#optional-decision-model) can prepare the component automatically for a connected app.
+For Realtime, the operator provisions the [separate package](engines/README.md#optional-action-decisions) of about 600 MB with `boubou serve <model> --decision-model`. Discovery and API requests cannot download weights or supply a model path. The [local desktop link](docs/link.md#optional-decision-model) can prepare the component automatically for a connected app.
 
 On a fresh socket, request assistance before offering any tools. To change strategy later, finish outstanding work and clear the session tools first. A robot without access to discovery can use the same exchange.
 
@@ -573,7 +570,7 @@ If the request and its reply do not fit the model's context or the session's [co
 
 A `max_output_tokens` as large as the whole context or [context budget](#choose-the-context-budget) leaves no room for any request. Boubou rejects an event that sets one with `invalid_value` in `error.code` and `session.max_output_tokens` or `response.max_output_tokens` in `error.param`. The message contains that size. The earlier settings stay in effect.
 
-Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
+Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou [removes the oldest turns](#realtime-reply-settings). If that is off or not enough, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
 
 With the decision model enabled and `tool_choice: "auto"`, the model chooses before a reply is counted, on Linux and macOS. If it chooses words, no tool counts. If it chooses a function, every offered tool counts, not only the chosen one. One large tool can then push a request for a small one over the limit. Name the function in `tool_choice` to count only that one.
 
@@ -613,11 +610,11 @@ Wait for the server-only receipt in `session.updated`. Older runners may echo th
 
 Leave the field out to keep the session's budget. Send `"context_budget":{}` to restore the default. A `response.create` cannot set it. A new connection starts with the default.
 
-Boubou uses the number exactly or refuses it. The smallest budget is one token more than the room kept for a reply: 1,025 on macOS and 257 on Linux without a numeric `max_output_tokens`. If the same update sets a number, the smallest is 2, and that number must be below the budget. Any other value returns `invalid_value` for `session.context_budget.total_tokens`, with the range in the message and in `error.minimum` and `error.maximum`. A budget too small for the conversation and the other settings in the update returns `input_too_long`. In both cases nothing in the update applies. Boubou never drops turns to fit a budget.
+Boubou uses the number exactly or refuses it. The smallest budget is one token more than the room kept for a reply: 1,025 on macOS and 257 on Linux without a numeric `max_output_tokens`. If the same update sets a number, the smallest is 2, and that number must be below the budget. Any other value returns `invalid_value` for `session.context_budget.total_tokens`, with the range in the message and in `error.minimum` and `error.maximum`. A budget too small for the conversation and the other settings in the update returns `input_too_long`. In both cases nothing in the update applies. An update never drops turns to fit a budget. A later automatic reply to speech [can](#realtime-reply-settings).
 
 The budget applies to every later request. A reply that you already requested keeps the budget it was requested with. On Linux, a session that sets a budget has each request counted again just before generation. If that count fails, the reply fails.
 
-The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools, or after a [history summary](#realtime-reply-settings). In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, but it drops old turns to make room.
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools or after old turns were removed. In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, and drops old turns for its typed turns and events too.
 
 ## Request errors
 
@@ -625,7 +622,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 
 | Status and code | What to do |
 |---|---|
-| 404 `not_found` | Check the path. API paths start with `/v1`. For a robot without a key, check that the model offers Realtime. |
+| 404 `not_found` | Check the path. API paths start with `/v1`. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
 | 400 `invalid_request` | Keep the request head within 8 KiB and 64 header fields. Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each setting at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
 | 400 `invalid_input` | Put nonblank text in `input` that [the voice can read](#audio-posts). |
@@ -641,7 +638,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
 | 401 `invalid_api_key` | Use the key from `serve`. It prints the key or, as a service, the path of its key file. The two placeholders work only in Bearer headers under the default rules above. |
-| 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. On other models, `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
+| 400 `unsupported_profile` | `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
 | 409 `voice_unavailable` | The owner withdrew the [shared voice](#share-a-local-voice), its files changed, or the voice runner could not read it. Choose another one from [the list](#voice-access), or ask the owner to restart `boubou serve`. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |

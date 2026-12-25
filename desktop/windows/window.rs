@@ -7,7 +7,7 @@ use super::{
     startup::{self, Keys, Startup, wide},
     tray::{self, CONTROLS, STATE},
 };
-use crate::windows::console::{Bar, Page};
+use crate::host::console::{Bar, Page};
 use std::{
     ffi::c_void,
     mem, ptr,
@@ -605,7 +605,7 @@ unsafe extern "system" fn procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::console::{Setup, State, Trouble};
+    use crate::host::console::{Setup, State, Trouble};
     use windows_sys::Win32::{
         Graphics::Gdi::{DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW},
         UI::{

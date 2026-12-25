@@ -294,7 +294,7 @@ def websocket_fixture(sock, stop, case, key, link):
                     pcm = struct.pack("<2880h", *[5] * 2880)  # Enough to start the reply.
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
                     await send("response.output_audio_transcript.delta", delta="One", **part)
-                    assert await receive() == {"type": "response.cancel"}
+                    assert await receive() == {"type": "response.cancel", "event_id": "boubou-stopped"}
                     count("cancels")
                     pcm = struct.pack("<10h", *[9] * 10)
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
@@ -319,7 +319,7 @@ def websocket_fixture(sock, stop, case, key, link):
                     pcm = struct.pack("<2880h", *[5] * 2880)  # Enough to start the reply.
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
                     await send("response.output_audio_transcript.delta", delta="One", **part)
-                    assert await receive() == {"type": "response.cancel"}
+                    assert await receive() == {"type": "response.cancel", "event_id": "boubou-stopped"}
                     count("cancels")
                     pcm = struct.pack("<10h", *[9] * 10)
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
@@ -421,7 +421,7 @@ def serve(sock, stop, **options):
 
 def stage(work, realtime=__file__):
     """Pack and install a runner that uses the file `realtime` as boubou_realtime."""
-    source = Path(__file__).resolve().parents[2] / "packaging/qwen/windows"
+    source = Path(__file__).resolve().parents[2] / "engines/windows"
     sys.path.insert(0, str(source))
     from build_archive import write_archive
     from test_archive import FILES
@@ -588,7 +588,7 @@ def check(exe, work):
                    BOUBOU_TEST_CASES=" ".join(CASES), TEMP=str(work), TMP=str(work),
                    PYTHONPATH="private-fixture", OPENAI_API_KEY="private-fixture", CUDA_VISIBLE_DEVICES="-1")
         host = subprocess.Popen(
-            [exe, "--ignored", "--exact", "windows::runner::tests::owner_fixture"],
+            [exe, "--ignored", "--exact", "host::runner::tests::owner_fixture"],
             cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -611,10 +611,10 @@ def check(exe, work):
 def test_executable():
     result = subprocess.check_output([
         "cargo", "test", "--locked", "--target", "x86_64-pc-windows-msvc",
-        "--bin", "boubou", "--no-run", "--message-format=json",
+        "--bin", "boubou-desktop", "--no-run", "--message-format=json",
     ])
     exe, = (item["executable"] for item in map(json.loads, result.splitlines())
-            if item.get("executable") and item["target"]["kind"] == ["bin"] and item["profile"]["test"])
+            if item.get("executable") and item["target"]["name"] == "boubou-desktop" and item["target"]["kind"] == ["bin"] and item["profile"]["test"])
     return Path(exe)
 
 

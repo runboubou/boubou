@@ -16,14 +16,14 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 key() {
-  (cd packaging/qwen && shasum -a 256 build_runner.py bundle_data.py smoke.py requirements-macos.lock \
+  (cd engines && shasum -a 256 build_runner.py bundle_data.py smoke.py requirements-macos.lock \
     lock_models.py catalog.json runtimes.json) | shasum -a 256 | cut -c 1-64
 }
 [ "$1" != key ] || { key; exit; }
 
 mkdir -p "$2"
 work=$(cd "$2" && pwd -P)
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 dist="target/dist/$(git rev-parse HEAD | cut -c 1-7)"
 archive="$dist/boubou-$version-darwin-arm64.tar.gz"
 cli="$work/cli/boubou"
@@ -51,9 +51,9 @@ keep() {
 }
 
 runner() {
-  [ -f "$work/qwen/models.json" ] || python3 -B packaging/qwen/lock_models.py "$work/qwen/models.json"
+  [ -f "$work/qwen/models.json" ] || python3 -B engines/lock_models.py "$work/qwen/models.json"
   # The archive leaves out the runner. The Release workflow uploads a new one to this address.
-  python3 -B packaging/qwen/build_runner.py "$work/qwen" \
+  python3 -B engines/build_runner.py "$work/qwen" \
     --url "https://github.com/runboubou/boubou/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
 }
 binary() {
@@ -102,8 +102,8 @@ voices() {
   local status=0
   for id in "${profiles[@]}"; do
     "$cli" pull "$id" --offline || { status=1; continue; }
-    python "$root/packaging/qwen/smoke.py" "$id" "$BOUBOU_HOME/qwen" "$bundle/models.json" || status=1
-    python "$root/packaging/qwen/smoke_stopped_reply.py" "$cli" "$id" || status=1
+    python "$root/engines/smoke.py" "$id" "$BOUBOU_HOME/qwen" "$bundle/models.json" || status=1
+    python "$root/engines/smoke_stopped_reply.py" "$cli" "$id" || status=1
     "$cli" doctor "$id" || status=1
   done
   bash .github/scripts/check_native_pocket.sh "$root/$dist" "$(locks)" "$BOUBOU_HOME" || status=1
@@ -124,20 +124,20 @@ model_files() {
 locks() { (cd "$work/qwen" && shasum -a 256 runtime.json models.json | cut -c 1-64 | paste -sd ' ' -); }
 runtime() { echo "$BOUBOU_HOME/qwen/runtimes/$(jq -er .sha256 "$bundle/runtime.json")"; }
 installed() {
-  (cd packaging/qwen && python3 -B -c 'import json, sys; from pathlib import Path; from build_runner import tree_digest
+  (cd engines && python3 -B -c 'import json, sys; from pathlib import Path; from build_runner import tree_digest
 sys.exit(tree_digest(Path(sys.argv[1])) != json.load(open(sys.argv[2]))["tree_sha256"])' \
     "$(runtime)/installed" "$bundle/runtime.json")
 }
 python() { (cd "$work" && "$(runtime)/installed/bin/python3" -I -B "$@"); }
-imports() { python3 -B packaging/qwen/build_runner.py --check "$(runtime)/installed"; }
-actions() { python "$root/packaging/qwen/test_actions.py"; }
-routes() { python "$root/packaging/qwen/test_input_routes.py" "$bundle/voice.py"; }
-prompts() { python "$root/packaging/qwen/test_prompt_cache.py" "$bundle/voice.py"; }
-speech() { python "$root/packaging/qwen/test_speech.py" "$bundle/mac.py"; }
+imports() { python3 -B engines/build_runner.py --check "$(runtime)/installed"; }
+actions() { python "$root/engines/test_actions.py"; }
+routes() { python "$root/engines/test_input_routes.py" "$bundle/voice.py"; }
+prompts() { python "$root/engines/test_prompt_cache.py" "$bundle/voice.py"; }
+speech() { python "$root/engines/test_speech.py" "$bundle/mac.py"; }
 smoke() {
   local locks
   read -r -a locks <<< "$(locks)"
-  python3 -B packaging/qwen/smoke_native_cli.py "$@" --manifest-sha256 "${locks[@]}"
+  python3 -B engines/smoke_native_cli.py "$@" --manifest-sha256 "${locks[@]}"
 }
 native() { smoke "$work/$archive"; }
 

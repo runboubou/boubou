@@ -29,7 +29,7 @@ IDCANCEL, IDYES, IDNO = 2, 6, 7
 # desktop/windows/uninstall.rs
 LEFT, CANCELLED = 3, 5
 
-# In the data folder. src/modular/windows/uninstall/tests.rs has the complete list.
+# In the data folder. desktop/host/uninstall/tests.rs has the complete list.
 RELEASE = "runner/0123456789abcdef"
 ACTIONS = "decision/0123456789abcdef0123456789abcdef01234567"
 OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
