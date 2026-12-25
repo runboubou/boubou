@@ -1,11 +1,47 @@
 use super::*;
-use crate::windows::verify::install::tests::link_folder;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::windows::verify::{install::tests::link_folder, prepare};
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 const ID: &str = "0123456789abcdef";
 
+/// A revision of the action model that is not the one this build uses.
+const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Where the app keeps the revisions of the action model, below the data folder.
+fn revision_folders() -> [PathBuf; 2] {
+    let pinned = crate::windows::decision::package().revision;
+    [&pinned, OTHER].map(|revision| prepare::folder(Path::new(DECISION), revision))
+}
+
+/// This file in the folder of each revision, or in those of their downloads.
+fn in_revisions(staging: bool, file: &str) -> Vec<&'static str> {
+    let path = |folder: PathBuf| {
+        let folder = if staging {
+            prepare::staging(&folder)
+        } else {
+            folder
+        };
+        let path = folder.join(file).into_os_string().into_string().unwrap();
+        &*path.replace('\\', "/").leak()
+    };
+    revision_folders().map(path).into()
+}
+
 /// Everything that BouBou makes, and is gone after every uninstall.
-const OURS: [&str; 30] = [
+static OURS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let mut ours = OURS_ELSEWHERE.to_vec();
+    ours.extend(in_revisions(true, prepare::LOCK));
+    for file in DECISION_FILES {
+        for end in ["", VALIDATOR, BAD] {
+            ours.extend(in_revisions(true, &format!("{file}{end}")));
+        }
+    }
+    ours
+});
+const OURS_ELSEWHERE: [&str; 25] = [
     "desktop.lock",
     "startup.lock",
     "link.lock",
@@ -31,23 +67,24 @@ const OURS: [&str; 30] = [
     "runner/fedcba9876543210.partial/runner.tar.gz.64",
     "runner/fedcba9876543210.partial/runner.tar.gz.64.etag",
     "runner/fedcba9876543210.partial/runner/py/python.exe",
-    "decision.download/lock",
-    "decision.download/model.safetensors",
-    "decision.download/model.safetensors.etag",
-    "decision.download/tokenizer.json.bad",
-    "decision.download/NOTICE",
 ];
 
 /// Five bytes each, with the notices and the index that belong to them.
-const MODELS: [&str; 8] = [
+static MODELS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let mut models = RUNNER_MODELS.to_vec();
+    models.extend(
+        DECISION_FILES
+            .iter()
+            .flat_map(|file| in_revisions(false, file)),
+    );
+    models
+});
+const RUNNER_MODELS: [&str; 5] = [
     "runner/0123456789abcdef/runner/model/qwen.gguf",
     "runner/0123456789abcdef/runner/stt/model.safetensors",
     "runner/0123456789abcdef/runner/tts/alba.safetensors",
     "runner/0123456789abcdef/runner/notices/LICENSE",
     "runner/fedcba9876543210.partial/runner/model/qwen.gguf",
-    "decision/LICENSE",
-    "decision/NOTICE",
-    "decision/model.safetensors",
 ];
 /// They stay with the models, but are no part of their size.
 const TEXTS: [&str; 2] = [
@@ -60,7 +97,18 @@ const INDEXES: [&str; 2] = [
 ];
 
 /// Beside and between them, and not made by BouBou.
-const OTHERS: [&str; 16] = [
+static OTHERS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let mut others = OTHERS_ELSEWHERE.to_vec();
+    for file in ["mine.txt", "lock.bad", "model.safetensors.old"] {
+        others.extend(in_revisions(true, file));
+    }
+    // The app gives these names only in the folder of a download.
+    for file in ["mine.txt", "lock", "NOTICE.bad", "model.safetensors.etag"] {
+        others.extend(in_revisions(false, file));
+    }
+    others
+});
+const OTHERS_ELSEWHERE: [&str; 23] = [
     "notes.txt",
     "BouBou-Setup.exe.txt",
     "voices/mine.wav",
@@ -76,7 +124,14 @@ const OTHERS: [&str; 16] = [
     "runner/fedcba9876543210.partial/desktop.ini",
     "runner/0123456789abcdef/desktop.ini",
     "decision/mine.txt",
-    "decision.download/mine.txt",
+    "decision/model.safetensors",
+    "decision/0123456789abcdef0123456789abcdef0123456/NOTICE",
+    "decision/abcdef0123456789abcdef0123456789abcdef01/NOTICE/mine.txt",
+    "decision/abcdef0123456789abcdef0123456789abcdef01.download/lock/mine.txt",
+    "decision/0123456789ABCDEF0123456789ABCDEF01234567/NOTICE",
+    "decision/0123456789abcdef0123456789abcdef01234567.old/NOTICE",
+    "decision/0123456789abcdef0123456789abcdef01234567.old.download/NOTICE",
+    "decision.download/model.safetensors",
 ];
 
 /// A data folder, removed with its surroundings afterwards.
@@ -183,6 +238,8 @@ fn without_models_there_is_nothing_to_keep() {
 #[test]
 fn a_link_goes_and_what_it_leads_to_stays() {
     // In place of each folder that BouBou makes, and inside of those that go as a whole.
+    let [revision, download] =
+        [false, true].map(|staging| in_revisions(staging, "")[0].trim_end_matches('/'));
     for link in [
         "previous",
         "old",
@@ -196,7 +253,8 @@ fn a_link_goes_and_what_it_leads_to_stays() {
         "runner/0123456789abcdef/runner/model",
         "runner/fedcba9876543210.partial",
         "decision",
-        "decision.download",
+        revision,
+        download,
     ] {
         let data = Data::new(&[&OURS, &MODELS, &INDEXES]);
         let target = data.outside.join("target");

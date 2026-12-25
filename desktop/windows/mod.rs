@@ -19,6 +19,7 @@ mod window;
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
     log,
+    uninstall::DECISION,
     verify::install::{RUNNER, Release},
 };
 use clap::Parser;
@@ -144,7 +145,7 @@ pub fn main() -> ExitCode {
     }
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
-        folder.join("decision"),
+        folder.join(DECISION),
         &tray::ASSISTANCE,
         &tray::RETRY_ACTIONS,
         &tray::ACTIONS,

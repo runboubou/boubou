@@ -1,4 +1,5 @@
 use super::*;
+use crate::windows::uninstall;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -565,7 +566,7 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
     for changed in [false, true] {
         let f = Fixture::new();
         let revision = crate::windows::decision::package().revision;
-        let root = prepare::folder(&f.home.join("decision"), &revision);
+        let root = prepare::folder(&f.home.join(uninstall::DECISION), &revision);
         fs::create_dir_all(&root)?;
         let package = install_fixture(&root);
         let notice = root.join("NOTICE");
@@ -641,6 +642,11 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
         assert_eq!(fs::read(&notice)?, b"NOTICE");
         assert_eq!(fs::read(staging.join("NOTICE.bad"))?, b"BROKEN");
         decision_until(&root, &package, || Ok(()))?;
+        // An uninstall knows all of these files.
+        let size: u64 = package.files.iter().map(|file| file.size).sum();
+        assert_eq!(uninstall::models(&f.home), size);
+        assert!(uninstall::remove(&f.home, false, Duration::ZERO, ()).is_empty());
+        assert!(!f.home.join(uninstall::DECISION).exists());
     }
     Ok(())
 }
