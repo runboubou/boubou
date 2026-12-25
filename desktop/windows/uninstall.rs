@@ -13,8 +13,8 @@ use crate::windows::uninstall::{models, remove};
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Write},
-    path::PathBuf,
-    process::{Command, ExitCode},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
     ptr,
     time::Duration,
 };
@@ -154,11 +154,15 @@ fn uninstall(request: Request) -> Result<(), Ended> {
     forget(&keys);
     let left = remove(&data, keep_models, FILE_WAIT, owner);
     if !left.is_empty() {
-        report(&left, request.silent);
+        report(&left, &data, request.silent);
     }
     // It ends every program in this folder, so this one cannot wait for it.
     let velopack = Command::new(root.join("Update.exe"))
-        .args(["--uninstall", "--silent"])
+        // By default it leaves a log in the user's folder and writes the same to our output.
+        .args(["--uninstall", "--silent", "--log", "NUL"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         // The working directory cannot be deleted.
         .current_dir(root.parent().ok_or(Ended::Program)?)
         .spawn();
@@ -214,13 +218,21 @@ fn size(bytes: u64) -> String {
 }
 
 /// Names what could not be deleted.
-fn report(left: &[PathBuf], silent: bool) {
+fn report(left: &[PathBuf], data: &Path, silent: bool) {
     const SHOWN: usize = 5;
     if silent {
         let mut out = io::stdout().lock();
         for path in left {
             let _ = writeln!(out, "Not deleted: {}", path.display());
         }
+        return;
+    }
+    if left == [data] {
+        let text = format!(
+            "BouBou's data is in another folder, and this is a link to it:\n\n{}\n\nNothing in that folder was deleted.",
+            data.display()
+        );
+        ask(&text, MB_OK | MB_ICONINFORMATION);
         return;
     }
     let mut text = "BouBou could not delete these files. Restart Windows after BouBou is gone, then delete them:\n".to_owned();
@@ -244,7 +256,6 @@ fn ask(text: &str, style: MESSAGEBOX_STYLE) -> i32 {
 mod tests {
     use super::super::startup::{read, tests::Scratch, write};
     use super::*;
-    use std::path::Path;
     use windows_sys::Win32::System::Registry::{REG_DWORD, RRF_RT_ANY};
 
     #[test]

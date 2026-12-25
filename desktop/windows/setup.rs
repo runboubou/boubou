@@ -280,7 +280,8 @@ impl Setup {
     /// Velopack removes only the program. What the player already had in the data folder stays.
     fn uninstall(&self) {
         let removed = Command::new(self.app.join("Update.exe"))
-            .args(["--uninstall", "--silent"])
+            .args(["--uninstall", "--silent", "--log"])
+            .arg(self.data.join("setup.log"))
             .status()
             .is_ok();
         // Velopack removes the folder again three seconds later, with whatever is in it then.

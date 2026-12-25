@@ -118,6 +118,8 @@ def check(machine, a, b, broken, game_folder):
     machine.setup(broken, REMOVED)
     require(machine.installed() is None and smoke.value(UNINSTALL, "DisplayVersion") is None,
             "Setup kept a first version that does not start")
+    require(not (machine.root.parent / f"velopack/velopack_{PACKAGE}.log").exists(),
+            "Setup left a log of Velopack")
     machine.untouched("after a first version that does not start")
     machine.setup(a, DONE)
     machine.settled(old, "after the first install")

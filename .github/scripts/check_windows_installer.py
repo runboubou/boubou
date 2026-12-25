@@ -35,7 +35,9 @@ OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current
         "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index", "runner/tested",
         f"{RELEASE}/runner/py/python.exe", f"{RELEASE}/runner/llm/llama-server.exe",
         "runner/fedcba9876543210.partial/runner.tar.gz.0", "decision.download/model.safetensors"]
-MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf", "decision/NOTICE",
+MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf",
+          "runner/fedcba9876543210.partial/index.json",
+          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", "decision/NOTICE",
           "decision/model.safetensors"]
 OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "runner/notes.txt"]
 
@@ -263,6 +265,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
     saved = [(key, name, smoke.value(key, name)) for key, name in settings]
     log = scratch / "setup.log"
     uninstall_log = scratch / "uninstall.log"
+    velopack_log = root.parent / f"velopack/velopack_{PACKAGE}.log"
     uninstalling = False
 
     def uninstall():
@@ -290,7 +293,6 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         if press:
             box, said = smoke.wait(lambda: smoke.message(process), "the question about the models")
             smoke.user32.PostMessageW(box, smoke.WM_COMMAND, press, 0)
-        # Velopack has the same output, so this waits for it too.
         output, errors = process.communicate(timeout=90)
         require((process.returncode, errors) == (code, b""),
                 f"--uninstall {options} ended with {process.returncode}, not {code}: {errors}")
@@ -345,6 +347,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
             kept = OTHERS + MODELS * keep + ["reports/game-link-1766600000.txt"] * in_use
             require(files_in(home) == sorted(kept), f"{what} left {files_in(home)}")
             require(not os.path.lexists(junction), f"{what} left a junction")
+            require(not velopack_log.exists(), f"{what} left {velopack_log}")
             for path, contents in outside.items():
                 require(path.read_bytes() == contents, f"{what} changed {path}")
             left = [entry for entry in settings if smoke.value(*entry) is not None]
