@@ -6,13 +6,15 @@
 
 1. Choose the service's command, for example `boubou serve kokoro:82m --headless --offline`. Add `--lan` to serve other computers on the network over HTTPS. Add `--port <port>` if 2682 is taken. Keep `--headless`: without it `serve` needs a terminal and refuses to start. A service cannot [share a cloned voice](../API.md#share-a-local-voice), because it would share it again after every restart. Keep `--offline`, so the service never downloads or checks for updates.
 2. In a terminal, run that command once without `--offline`. It downloads everything the command needs, including voices, other languages and pipeline options, which `boubou pull` does not fetch. Wait for its `Ready.` line, then stop it with Ctrl+C.
-3. Find the paths the service needs. `command -v boubou` gives the npm launcher. The launcher is a node script, so the service also needs the directory of `command -v node` on its `PATH`.
+3. Find the paths the service needs. They depend on [which copy of Boubou you use](native.md#see-which-copy-runs):
+   - **npm.** `command -v boubou` gives the npm launcher. The launcher is a node script, so the service also needs the directory of `command -v node` on its `PATH`.
+   - **Native.** Use the full path of the program, such as `/home/USER/.local/opt/boubou/boubou` on Linux or `/Users/USER/.local/opt/boubou/boubou` on a Mac. It needs neither Node.js nor the `PATH` setting of the example file.
 
 The service keeps models and its key in Boubou's cache. That is `$XDG_CACHE_HOME/boubou` or `~/.cache/boubou` on Linux, and `~/Library/Caches/boubou` on macOS. A service manager may not pass on your shell's `XDG_CACHE_HOME`. If you set it, also set `BOUBOU_HOME` to the same `boubou` folder in the service file, so that the service and step 2 use one cache. The key file is `serve/key` in that folder. Keep it readable only by its owner.
 
 ## systemd (Linux)
 
-Copy [boubou.service](service/boubou.service) to `~/.config/systemd/user/boubou.service`. Replace the `PATH` and `ExecStart` values with yours, then run:
+Copy [boubou.service](service/boubou.service) to `~/.config/systemd/user/boubou.service`. Replace the `PATH` and `ExecStart` values with yours. For a native copy, use the other `ExecStart` line in the file and delete the `PATH` line. Then run:
 
 ```sh
 systemctl --user daemon-reload
@@ -28,7 +30,7 @@ To keep it running after you log out, run `loginctl enable-linger` once. Stop it
 
 ## launchd (macOS)
 
-Copy [com.runboubou.boubou.plist](service/com.runboubou.boubou.plist) to `~/Library/LaunchAgents/`. Replace the paths and `USER` with yours, then run:
+Copy [com.runboubou.boubou.plist](service/com.runboubou.boubou.plist) to `~/Library/LaunchAgents/`. Replace the paths and `USER` with yours. For a native copy, put its path in `ProgramArguments` and delete `EnvironmentVariables`. Then run:
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runboubou.boubou.plist
@@ -37,9 +39,9 @@ tail -f ~/Library/Logs/boubou.log
 
 Stop it with `launchctl bootout gui/$(id -u)/com.runboubou.boubou`. `bootout` unloads the job, and Boubou stops as described above.
 
-- **`KeepAlive` with `SuccessfulExit` false.** launchd starts Boubou again whenever it exits with anything but status 0. Through the npm launcher even a requested stop ends by SIGTERM, so `launchctl stop` or `launchctl kill` leads to a restart. Use `bootout` to stop it.
+- **`KeepAlive` with `SuccessfulExit` false.** launchd starts Boubou again whenever it exits with anything but status 0. Through the npm launcher even a requested stop ends by SIGTERM, so `launchctl stop` or `launchctl kill` leads to a restart. Use `bootout` to stop it. A native copy exits with status 0 after a requested stop, so launchd leaves it stopped.
 - **`ThrottleInterval` 10.** launchd starts the job at most once every 10 seconds, counted from the previous start. A service that ran longer than that before failing starts again at once.
-- **`ExitTimeOut` 20.** Same budget as on systemd. launchd signals only the launcher, which passes the stop to Boubou, and Boubou stops its voice runner itself.
+- **`ExitTimeOut` 20.** Same budget as on systemd. launchd signals only the program it started. The npm launcher passes the stop to Boubou, and Boubou stops its voice runner itself.
 - **`StandardErrorPath`.** Boubou writes its ready line and errors to stderr. launchd needs an absolute path here.
 
 ## If the voice runner exits or gets stuck
