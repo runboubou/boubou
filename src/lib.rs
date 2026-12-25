@@ -196,9 +196,9 @@ enum Action {
         /// config's language; Phonon has zoey, miles, old-mortlake and 34 more.
         #[arg(long)]
         voice: Option<String>,
-        /// Also let every app with the key read text aloud in this cloned voice, until Boubou
-        /// stops. Apps see a random ID instead of its name. Needs a Qwen3-TTS model on Apple
-        /// Silicon.
+        /// Also let every app with the key read text aloud in this cloned voice, until you press
+        /// W or Boubou stops. Apps see a random ID instead of its name. Needs a Qwen3-TTS model
+        /// on Apple Silicon.
         #[arg(long, value_name = "NAME")]
         share_voice: Option<String>,
         /// The language to talk in, as a code such as fr, for a model whose voices speak

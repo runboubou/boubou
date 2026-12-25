@@ -1,6 +1,6 @@
 //! One audio POST. Only its body and the information needed to read it reach the runner.
 
-use super::{Api, MAX_HTTP_HEAD, MAX_MESSAGE, Stamped, Stream, receive, relay_timeouts};
+use super::{Api, MAX_HTTP_HEAD, MAX_MESSAGE, Share, Stamped, Stream, receive, relay_timeouts};
 use std::{
     io::{self, Write},
     net::{Shutdown, TcpStream},
@@ -27,6 +27,8 @@ const RUNNER_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) struct Post<'a> {
     api: &'a Api,
+    /// The private voice that this reading may use.
+    share: Option<&'a Share>,
     expect_continue: bool,
     output: Vec<u8>,
     remaining: u64,
@@ -52,6 +54,8 @@ pub(super) enum End {
     RunnerTimeout,
     /// The runner could not be reached, or failed before a final status reached the client.
     Unavailable,
+    /// The shared voice was withdrawn before the runner's final status reached the client.
+    Withdrawn,
     /// Boubou stopped before the runner's final status reached the client.
     ShuttingDown,
 }
@@ -69,7 +73,7 @@ impl<'a> Post<'a> {
         api: &'a Api,
         path: &str,
         request: &httparse::Request<'_, '_>,
-        shares: bool,
+        share: Option<&'a Share>,
     ) -> Option<Self> {
         let field = |name: &str| {
             let mut values = request
@@ -84,10 +88,6 @@ impl<'a> Post<'a> {
             format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n")
                 .into_bytes();
         api.authorize(&mut output);
-        // The runner reads the shared voice only with this. A client's own header is left out.
-        if shares && path == "/v1/audio/speech" {
-            output.extend_from_slice(b"Boubou-Shared-Voice: live\r\n");
-        }
         if let Some(value) = field("Content-Type")? {
             output.extend_from_slice(b"Content-Type: ");
             output.extend_from_slice(value);
@@ -128,6 +128,7 @@ impl<'a> Post<'a> {
         };
         Some(Self {
             api,
+            share: share.filter(|_| path == "/v1/audio/speech"),
             expect_continue,
             output,
             remaining,
@@ -165,6 +166,12 @@ impl<'a> Post<'a> {
         cors: &'static str,
         cancelled: &AtomicBool,
     ) -> io::Result<End> {
+        if let Some(share) = self.share {
+            // The runner reads the shared voice only with this. A client's own header is left out.
+            // The voice may have been withdrawn while this request waited for its turn.
+            self.output.truncate(self.output.len() - b"\r\n".len());
+            write!(self.output, "{}\r\n", share.header())?;
+        }
         if self.append(early).is_none() {
             return Ok(self.failure());
         }
@@ -179,6 +186,8 @@ impl<'a> Post<'a> {
         // Even a native client with no CORS headers needs the final status identified.
         let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
         let mut early_reply = false;
+        // The start of the runner's reply, whose head names the voice.
+        let mut reply_head = Vec::new();
         let mut buffer = [0; 16 * 1024];
         // When the client last sent body bytes, counting from its turn rather than its arrival,
         // and when the runner last sent part of a response it has started.
@@ -255,6 +264,21 @@ impl<'a> Post<'a> {
                 Ok(None) => return lost(&mut client, io::ErrorKind::UnexpectedEof.into()),
                 Err(error) => return lost(&mut client, error),
             };
+            if let Some(share) = self.share {
+                if reply_head.len() < MAX_HTTP_HEAD {
+                    reply_head.extend_from_slice(reply);
+                }
+                share.note_refusal(&reply_head);
+                // Checked before each write. Much audio can still be between the runner and a slow
+                // client. Closing keeps it back, and shows the reading is cut short.
+                if share.withdrawn_from(&reply_head) {
+                    if client.final_started() {
+                        return Ok(End::Stalled);
+                    }
+                    client.head.clear();
+                    return Ok(End::Withdrawn);
+                }
+            }
             if !reply.is_empty() {
                 client.write_all(reply)?;
                 client.flush()?;
@@ -420,7 +444,7 @@ mod tests {
         let mut headers = [httparse::EMPTY_HEADER; 2];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
-        let mut post = Post::new(&API, request.path.unwrap(), &request, false).unwrap();
+        let mut post = Post::new(&API, request.path.unwrap(), &request, None).unwrap();
         post.output.clear();
         post
     }

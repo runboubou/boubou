@@ -3881,13 +3881,14 @@ class Abandoned(Exception):
 
 
 class VoiceUnavailable(RuntimeError):
-    """A file of the shared voice changed, or cannot be read."""
+    """The shared voice was withdrawn, or one of its files changed or cannot be read."""
 
 
 class Shared:
     """The private voice that the person shares for this run, as both files were when Boubou started.
 
-    Only the voice's thread opens and closes it. After one failure it stays `gone`. No error names a file."""
+    Only the voice's thread opens and closes it. After one failure, or once the person withdraws it, it stays
+    `gone`. While it is `kept`, something of it can be in memory or on the disk. No error names a file."""
 
     def __init__(self, pinned, work):
         self.id, self.code, self.language = pinned["id"], pinned["code"], pinned["language"]
@@ -3900,6 +3901,8 @@ class Shared:
         """Return a copy of the recording, its words and its language, if both files are still the same.
 
         The copy holds the bytes that were checked, so it is the same voice until `close`."""
+        # Before looking at `gone`. Whoever sets `gone` and then sees nothing kept knows that nothing follows.
+        self.kept = True
         try:
             if self.gone:
                 raise VoiceUnavailable
@@ -3908,8 +3911,7 @@ class Shared:
                 if file["version"] != [now.st_ino, now.st_size, *divmod(now.st_mtime_ns, 10**9),
                                        *divmod(now.st_ctime_ns, 10**9)]:
                     raise VoiceUnavailable
-            if not self.kept:
-                self.kept = True
+            if not self.clone:
                 recording, words = (Path(file["path"]).read_bytes() for file in self.files)
                 if [hashlib.sha256(read).hexdigest() for read in (recording, words)] != [
                         file["sha256"] for file in self.files]:
@@ -3922,14 +3924,18 @@ class Shared:
             self.gone = True
             raise VoiceUnavailable from None
 
-    def close(self):
-        """Forget the words and delete the copy."""
+    def close(self, cleared):
+        """Forget the words and delete the copy. `cleared` says whether the models forgot the voice too."""
         self.clone = None
         try:
             self.copy.unlink(missing_ok=True)
         except OSError:
+            cleared = False
+        if cleared:
+            self.kept = False
+        else:
+            # Never read again what cannot be cleared.
             self.gone = True
-        self.kept = False
 
 
 # The voice that `boubou serve --share-voice` names. run() sets it.
@@ -4360,8 +4366,9 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, reada
             return invalid("strict_voice", "Set strict_voice to true or false.")
         selected = name.lower() if name.isascii() else ""
         # The gateway sends this header for clients with the key. To others the ID is unknown.
-        if shared and selected == shared.id and request.headers.get("boubou-shared-voice") == "live":
-            if shared.gone:
+        sharing = request.headers.get("boubou-shared-voice")
+        if shared and selected == shared.id and sharing in ("live", "withdrawn"):
+            if shared.gone or sharing == "withdrawn":
                 return unavailable()
             speaker = shared.id
         elif selected not in voices:
@@ -4505,7 +4512,7 @@ def read_aloud(*, whisper_model=None):
     import numpy as np
     import soundfile
     import soxr
-    from fastapi.responses import JSONResponse, PlainTextResponse
+    from fastapi.responses import JSONResponse, PlainTextResponse, Response
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -4772,7 +4779,7 @@ def read_aloud(*, whisper_model=None):
             key, spoken = f"speech-{next(readings)}", queue.Queue(maxsize=32)
             take_turn(unit)
             generation, done = scope.generation, False
-            mouth.reading = key, spoken
+            mouth.reading = key, spoken, speaker
             try:
                 for sentence in sentences:
                     voice.queue_in.put(Sentence(text=sentence, speaker=speaker, cancel_generation=generation,
@@ -4784,14 +4791,16 @@ def read_aloud(*, whisper_model=None):
                     try:
                         chunk = await asyncio.to_thread(spoken.get, timeout=0.1)
                     except queue.Empty:
-                        if scope.is_stale(generation):
-                            raise RuntimeError("The voice did not finish.") from None
-                        if time.monotonic() >= deadline:
-                            raise Stalled("The voice made no progress.") from None
-                        continue
-                    # Not even audio that was ready before the voice changed.
+                        chunk = None
+                    # Not even audio that was ready before the voice changed or was withdrawn.
                     if shared and speaker == shared.id and shared.gone:
                         raise VoiceUnavailable
+                    if chunk is None:
+                        if scope.is_stale(generation):
+                            raise RuntimeError("The voice did not finish.")
+                        if time.monotonic() >= deadline:
+                            raise Stalled("The voice made no progress.")
+                        continue
                     deadline = time.monotonic() + INFERENCE_IDLE
                     audio = getattr(chunk, "audio", None)
                     if audio is None or chunk.cleanup_only or scope.is_stale(generation):
@@ -4819,6 +4828,26 @@ def read_aloud(*, whisper_model=None):
         # waits for this answer. Boubou would kill the runner first.
         register_idle(app, lambda: wait_for_idle(unit, options["stop_event"],
                                                  speaking=lambda: mouth.unfinished is not None))
+
+        def cleared():
+            patience = time.monotonic() + IDLE_PATIENCE
+            while shared.kept and time.monotonic() < patience and not options["stop_event"].is_set():
+                time.sleep(0.05)
+            return not shared.kept
+
+        if shared:
+            @app.post("/private/forget")
+            async def forget():
+                """Withdraw the shared voice and confirm that nothing of it is left. Like /private/idle, only the
+                gateway can ask."""
+                shared.gone = True
+                key, _, speaker = mouth.reading or (None, None, None)
+                if speaker == shared.id:
+                    # A client that takes no audio would hold up the voice, and so the clearing.
+                    mouth.failed = key
+                    unit.cancel_scope.cancel()
+                    unit.cancel_scope.reset()
+                return Response(status_code=204 if await asyncio.to_thread(cleared) else 503)
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 

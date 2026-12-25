@@ -1591,7 +1591,7 @@
             ]
           },
           "409": {
-            "description": "Conflict. `busy`: the voice is held by a Realtime visit or phone call; `voice_unavailable`: the files of the shared private voice changed.",
+            "description": "Conflict. `busy`: the voice is held by a Realtime visit or phone call; `voice_unavailable`: the shared private voice was withdrawn, its files changed or the voice runner could not read it.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -3142,7 +3142,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "Stable machine-readable code. Gateway codes: not_found, method_not_allowed, invalid_request, tls_required, device_denied, voice_access_denied, key_in_url, invalid_api_key, ambiguous_credentials, unsupported_profile, busy, body_too_large, queue_full, queue_timeout, upload_timeout, runner_unavailable, runner_timeout, shutting_down. Voice runner codes: invalid_request, runner_unavailable, unsupported_media_type, invalid_input, input_too_long, invalid_format, unsupported_parameter, voice_not_found, voice_unavailable, file_too_large, invalid_audio, audio_too_long, empty_audio, runner_timeout, inference_failed.",
+        "description": "Stable machine-readable code. Gateway codes: not_found, method_not_allowed, invalid_request, tls_required, device_denied, voice_access_denied, key_in_url, invalid_api_key, ambiguous_credentials, unsupported_profile, busy, voice_unavailable, body_too_large, queue_full, queue_timeout, upload_timeout, runner_unavailable, runner_timeout, shutting_down. Voice runner codes: invalid_request, runner_unavailable, unsupported_media_type, invalid_input, input_too_long, invalid_format, unsupported_parameter, voice_not_found, voice_unavailable, file_too_large, invalid_audio, audio_too_long, empty_audio, runner_timeout, inference_failed.",
         "enum": [
           "not_found",
           "method_not_allowed",

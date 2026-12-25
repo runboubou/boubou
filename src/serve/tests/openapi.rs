@@ -55,6 +55,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::QueueFull
         | Refusal::QueueTimeout => &[SPEECH, TRANSCRIPTIONS],
         Refusal::RunnerTimeout => &[TRANSCRIPTIONS],
+        Refusal::VoiceUnavailable => &[SPEECH],
         Refusal::Busy | Refusal::RunnerUnavailable => &[SPEECH, TRANSCRIPTIONS, REALTIME],
     }
 }
@@ -81,6 +82,7 @@ fn refusals() -> Vec<Refusal> {
         Refusal::SpeechTranscriptionOnly,
         Refusal::NotSelected,
         Refusal::Busy,
+        Refusal::VoiceUnavailable,
         Refusal::QueueFull,
         Refusal::QueueTimeout,
         Refusal::BodyTooLarge,
@@ -109,6 +111,7 @@ fn refusals() -> Vec<Refusal> {
             | Refusal::SpeechTranscriptionOnly
             | Refusal::NotSelected
             | Refusal::Busy
+            | Refusal::VoiceUnavailable
             | Refusal::QueueFull
             | Refusal::QueueTimeout
             | Refusal::BodyTooLarge

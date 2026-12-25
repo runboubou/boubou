@@ -170,7 +170,13 @@ impl Key {
 }
 
 impl Input {
-    pub(super) fn read(&mut self, keys: &[u8], mut manage: impl FnMut(u8) -> bool) -> Key {
+    /// `sharing` says whether W is a command too.
+    pub(super) fn read(
+        &mut self,
+        keys: &[u8],
+        sharing: bool,
+        mut manage: impl FnMut(u8) -> bool,
+    ) -> Key {
         if keys.contains(&b'\x03') {
             return Key::Plain(b'\x03');
         }
@@ -180,8 +186,11 @@ impl Input {
             let plain = match self {
                 Self::Plain => !matches!(key, b'\x1b' | 0x9b | 0x8f),
                 // Esc pauses a phone. Keep watching for a split CSI or SS3,
-                // but allow the owner to resume or list after a standalone Esc.
-                Self::Escape => matches!(key, b'\r' | b'\n' | b'l' | b'L'),
+                // but allow the owner to resume, list or stop sharing after a standalone Esc.
+                Self::Escape => {
+                    matches!(key, b'\r' | b'\n' | b'l' | b'L')
+                        || sharing && matches!(key, b'w' | b'W')
+                }
                 _ => false,
             };
             let advance = |rest: &'static [u8]| rest.strip_prefix(&[key]).unwrap_or_default();
