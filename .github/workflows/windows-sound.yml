@@ -76,12 +76,12 @@ jobs:
           shared-key: windows
           save-if: false
       - name: Build the tests
-        run: cargo test --locked --target x86_64-pc-windows-msvc --bin boubou --no-run
+        run: cargo test --locked --target x86_64-pc-windows-msvc --bin boubou-desktop --no-run
       # One after the other, because one of them takes the output away.
       - name: Play, stop and lose the output
         timeout-minutes: 5
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc --bin boubou -- --ignored --nocapture --test-threads=1 a_real_output |
+          cargo test --locked --target x86_64-pc-windows-msvc --bin boubou-desktop -- --ignored --nocapture --test-threads=1 a_real_output |
             Tee-Object "$env:RUNNER_TEMP\sound.log"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # A renamed test must not pass by not running.

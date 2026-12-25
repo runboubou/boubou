@@ -1,109 +1,41 @@
-[package]
-name = "boubou"
+[workspace]
+members = ["runtime", "server", "cli", "desktop"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0-beta.22"
 edition = "2024"
 rust-version = "1.91"
-description = "Run voice AI locally with open-source models. Bring it to any device with one command."
-repository = "https://github.com/runboubou/boubou"
 license = "MIT"
 publish = false
 
-[workspace]
-members = ["names"]
-
-[[bin]]
-name = "boubou-desktop"
-path = "desktop/main.rs"
-
-[[bin]]
-name = "boubou-setup"
-path = "desktop/setup.rs"
-
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 base64 = "0.23"
+boubou-runtime = { path = "runtime" }
+boubou-server = { path = "server" }
 clap = { version = "4.5", features = ["derive", "env"] }
-flate2 = "1"
-fs2 = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-tar = "0.4"
-tungstenite = "0.30"
-
-[target.'cfg(windows)'.dependencies]
-cpal = { version = "0.18", features = ["realtime"] }
-dirs = "7"
-sonora-common-audio = "0.3"
-windows = { version = "0.62.2", default-features = false, features = [
-    "Security_Authorization_AppCapabilityAccess",
-    "Win32_Graphics_Dxgi",
-    "Wdk_Graphics_Direct3D",
-] }
-windows-sys = { version = "0.61", features = [
-    "Wdk_System_SystemServices",
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Networking_WinSock",
-    "Win32_Security_Cryptography",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Pipes",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Controls",
-    "Win32_UI_Controls_Dialogs",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(unix)'.dependencies]
 crossterm = "0.29"
 ctrlc = { version = "3.4", features = ["termination"] }
 dirs = "7"
-# Speech detection on echo-cancelled audio when the device has no speech indicator.
-earshot = "1.2"
+flate2 = "1"
 form_urlencoded = "1"
+fs2 = "0.4"
 hound = "3.5"
-http-body-util = "0.1"
 httparse = "1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 shlex = "2"
 socket2 = "0.6"
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tar = "0.4"
+tungstenite = "0.30"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
-
-# Linux plays and records through the default ALSA devices (PipeWire or PulseAudio)
-# and cancels the reply's echo with WebRTC AEC3, all in-process. A device that a run chooses
-# by name opens through the sound server itself, which can keep the stream on that device.
-[target.'cfg(target_os = "linux")'.dependencies]
-cpal = "0.18"
-futures-executor = "0.3"
-pulseaudio = "0.3.2"
-sonora = "0.3"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-sonora-common-audio = "0.3"
-
-[target.'cfg(unix)'.dev-dependencies]
-# Reads signing requests in tests, as the names service does.
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 
 [profile.release]
 lto = "thin"

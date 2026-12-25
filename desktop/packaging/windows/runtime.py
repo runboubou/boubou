@@ -109,7 +109,7 @@ def pack(signed, runner, output):
     checked = {path.relative_to(signed / "tree").as_posix() for path in (signed / "tree").rglob("*") if path.is_file()}
     stage.require(found == checked, f"Missing signed files: {sorted(checked - found)}")
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packaging/qwen/windows"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "engines/windows"))
     import build_archive
 
     build_archive.write_archive(runner, output)

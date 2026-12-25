@@ -1,6 +1,7 @@
 //! The Windows owner. It claims this user's desktop lock before touching anything else, so a second
 //! launch only asks the first one to show itself. It turns Start with Windows on at the first
-//! launch, then waits in the notification area until Quit. A build that knows where to get the
+//! launch, then waits in the notification area until Quit, serving the local API that apps call
+//! by request, as `boubou serve` does. A build that knows where to get the
 //! runner prepares it, shows that in a small window, and then answers games with it until Quit.
 //! Another build does that only with a developer's runner. When it can't, its menu says why, and
 //! the person can try again from there.
@@ -16,11 +17,11 @@ mod uninstall;
 mod voice;
 mod window;
 
-use crate::windows::{
+use crate::host::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
     log,
     uninstall::DECISION,
-    verify::install::{RUNNER, Release},
+    verify::install::{RELEASE, RUNNER, Release},
 };
 use clap::Parser;
 use owner::{Owner, data_folder};
@@ -36,17 +37,6 @@ use std::{
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
-};
-
-/// The runner that this build downloads, if all four are set.
-const RELEASE: Option<Release<'static>> = match Release::read(
-    option_env!("BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL"),
-    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_URL"),
-    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_SIZE"),
-    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_SHA256"),
-) {
-    Ok(release) => release,
-    Err(wrong) => panic!("{}", wrong),
 };
 
 fn release() -> Option<Release<'static>> {
@@ -143,6 +133,10 @@ pub fn main() -> ExitCode {
     if let Some(runner) = &runner {
         let _ = tray::RUNNER_LICENSES.set(runner.licenses());
     }
+    let installed = runner.as_ref().map(|runner| match &runner.source {
+        Source::Installed(root, index, pin) => (root.clone(), index.clone(), pin.clone()),
+        Source::Download(home, release) => release.files(home),
+    });
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
         folder.join(DECISION),
@@ -157,9 +151,24 @@ pub fn main() -> ExitCode {
         Ok(link) => link,
         Err(_) => return failed(),
     };
+    // The API also answers discovery before any runner is installed.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let api = thread::Builder::new()
+        .name("local service".into())
+        .spawn(move || {
+            // Another entry point may already own the service.
+            let _ = boubou_server::windows::local(installed, flag, std::io::sink());
+        });
     let result = tray::run(false, background);
+    let deadline = Instant::now() + QUIT_WAIT;
+    stop.store(true, Ordering::Release);
     if let Some(link) = link {
-        link.stop();
+        link.stop.store(true, Ordering::Release);
+        join_until(link.thread, deadline);
+    }
+    if let Ok(api) = api {
+        join_until(api, deadline);
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -338,17 +347,14 @@ impl GameLink {
             })?;
         Ok(Self { stop, thread })
     }
+}
 
-    /// Stops the runner, after the game's last messages are out, waiting at most `QUIT_WAIT`.
-    fn stop(self) {
-        self.stop.store(true, Ordering::Release);
-        let deadline = Instant::now() + QUIT_WAIT;
-        while !self.thread.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
-        }
-        if self.thread.is_finished() {
-            let _ = self.thread.join();
-        }
+fn join_until(thread: JoinHandle<()>, deadline: Instant) {
+    while !thread.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if thread.is_finished() {
+        let _ = thread.join();
     }
 }
 

@@ -16,14 +16,14 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "packaging/qwen"))
+sys.path.insert(0, str(ROOT / "engines"))
 import smoke_native_cli as smoke
 
 BUILDER = smoke.BUILD["main"].__globals__
 MAC = "darwin-arm64"
 LINUX = "linux-x64"
 SOURCE = "a" * 40
-VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 LICENSE_TEXT = b"A fixture upstream license\n"
 LICENSES = [(name, url, hashlib.sha256(LICENSE_TEXT).hexdigest()) for name, url, _ in BUILDER["LICENSES"]]
 
@@ -146,7 +146,7 @@ class Candidate(unittest.TestCase):
 case "$1" in
   --version) echo 'boubou {VERSION}';;
   list) printf '%s\\n' {profiles};;
-  run) echo 'Usage: boubou run [OPTIONS]';;
+  serve) echo 'Usage: boubou serve [OPTIONS]';;
   *) exit 2;;
 esac
 ''')

@@ -1,24 +1,30 @@
 //! The first Mac profile accepts typed turns. No audio device or terminal is opened.
-use super::*;
-pub(crate) use crate::link::desktop::PROFILE;
 use crate::{
-    audio::Device,
+    assets,
+    audio::Captions,
     check_cancel,
-    gaps::Stats,
-    link::{self, Game, desktop::Waiting},
+    link::{self, Game, desktop::PROFILE, desktop::Waiting},
     live::Speaker,
+    modular::{ModelFile, Voices, decision_files, needed},
     owner::MailboxWriter,
+    profiles::{self, Download},
     talk::Panel,
 };
-use anyhow::bail;
+use anyhow::{Context, Result, bail, ensure};
+use boubou_runtime::models::integrity;
+use boubou_runtime::workers::unix::{Server, Session};
+use serde_json::json;
 use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::Receiver,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub enum Action {
@@ -330,29 +336,6 @@ fn self_test(session: &mut Session, stop: &AtomicBool) -> Result<()> {
     bail!("The local reply timed out.")
 }
 
-struct Captions;
-
-impl Device for Captions {
-    fn enqueue(&mut self, _: &[i16]) -> Result<()> {
-        Ok(())
-    }
-    fn finish(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn clear(&mut self) -> Result<usize> {
-        Ok(0)
-    }
-    fn pending_samples(&self) -> usize {
-        0
-    }
-    fn take_stats(&mut self) -> Option<Stats> {
-        None
-    }
-    fn check_error(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// One preparation for the selected app. The download can outlive the
 /// selection briefly, but its result cannot authorize another session.
 #[derive(Clone, Copy, PartialEq)]
@@ -398,9 +381,8 @@ pub(crate) fn answer(
     show: impl Fn(Status) + Sync,
 ) -> Result<()> {
     let mut games: Vec<Game> = Vec::new();
-    let mut panel = Panel::new(true);
-    let mut speaker = Speaker::new();
-    let (_sender, captured) = mpsc::channel();
+    let mut panel = Panel::default();
+    let mut speaker = Speaker::default();
     let stop = AtomicBool::new(false);
     // Whether the job sets BouBou up, which goes on after its app has left.
     let setting_up = AtomicBool::new(false);
@@ -507,7 +489,7 @@ pub(crate) fn answer(
                 let talk = running
                     .as_mut()
                     .filter(|_| owns)
-                    .map(|(server, session)| (server, session, &captured));
+                    .map(|(server, session)| (server, session));
                 let talks = talk.is_some();
                 let result = game.tick(
                     talk,

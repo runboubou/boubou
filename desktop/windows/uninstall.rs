@@ -9,7 +9,7 @@ use super::{
     startup::{self, Keys, delete, delete_empty, texts, wide, write_text},
     voice,
 };
-use crate::windows::{
+use crate::host::{
     uninstall::{models, remove},
     verify::size,
 };

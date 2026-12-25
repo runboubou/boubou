@@ -24,7 +24,7 @@ import wave
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-SOURCE = Path(__file__).resolve().parents[2] / "packaging" / "qwen" / "windows"
+SOURCE = Path(__file__).resolve().parents[2] / "engines" / "windows"
 sys.path.insert(0, str(SOURCE))
 import build_archive
 import parakeet

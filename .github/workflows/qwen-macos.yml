@@ -7,13 +7,13 @@ on:
   push:
     branches: [main]
     paths:
-      - 'packaging/qwen/build_runner.py'
-      - 'packaging/qwen/bundle_data.py'
-      - 'packaging/qwen/smoke.py'
-      - 'packaging/qwen/requirements-macos.lock'
-      - 'packaging/qwen/lock_models.py'
-      - 'packaging/qwen/catalog.json'
-      - 'packaging/qwen/runtimes.json'
+      - 'engines/build_runner.py'
+      - 'engines/bundle_data.py'
+      - 'engines/smoke.py'
+      - 'engines/requirements-macos.lock'
+      - 'engines/lock_models.py'
+      - 'engines/catalog.json'
+      - 'engines/runtimes.json'
       - 'Cargo.lock'
       - '.github/workflows/qwen-macos.yml'
   # A change to this workflow builds the packages with it, also without models.
@@ -102,7 +102,7 @@ jobs:
         env:
           TAG: ${{ github.event.inputs.native_candidate_tag }}
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$TAG" = "v$version"
       - name: Rust toolchain
         run: |
@@ -124,7 +124,7 @@ jobs:
       - name: Build the Linux CLI
         run: |
           set -e
-          python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
+          python3 -I -B engines/test_cuda.py ModelMetadata
           cargo build --locked --release --bin boubou
       - name: Hash the Linux CLI
         id: binary
@@ -172,11 +172,11 @@ jobs:
           set -euo pipefail
           target="$RUNNER_TEMP/qwen"
           mkdir -p "$target"
-          python -B packaging/qwen/lock_models.py "$target/models.json"
+          python -B engines/lock_models.py "$target/models.json"
           # The archives leave out the runner. The Release workflow uploads a new one to this URL.
-          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
-          python -B packaging/qwen/build_runner.py "$target" --url "$url"
+          python -B engines/build_runner.py "$target" --url "$url"
       - name: Keep the runner and the model list for pull requests
         id: kept
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -228,13 +228,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/linux/qwen"
-          cp packaging/qwen/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
-          python -B packaging/qwen/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json"
+          cp engines/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
+          python -B engines/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json"
       - name: Build the candidate
         id: pack
         run: |
           set -euo pipefail
-          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           locks() {
             printf '%s-locks=%s\n' "$1" "$(shasum -a 256 "$2/runtime.json" "$2/models.json" | awk '{print $1}' | paste -sd ' ' -)"
@@ -328,16 +328,16 @@ jobs:
             test ! -e /proc/driver/nvidia
             test ! -e /dev/nvidiactl
             test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 12582912
-            test "$(sha256sum packaging/qwen/runner-linux-x64.json | cut -d ' ' -f 1)" = "$runtime"
+            test "$(sha256sum engines/runner-linux-x64.json | cut -d ' ' -f 1)" = "$runtime"
             export TMPDIR="$RUNNER_TEMP"
             args+=(--archive-sha256 "$ARCHIVE_SHA" --binary-sha256 "$BINARY_SHA" --cold-linux-pocket)
           fi
-          python3 -B packaging/qwen/smoke_native_cli.py "${args[@]}"
+          python3 -B engines/smoke_native_cli.py "${args[@]}"
           if [ "$COLD" = true ]; then
             {
               echo '### Linux native cold Pocket and offline restart passed'
               printf 'Commit: `%s`  \nArchive SHA-256: `%s`  \nBinary SHA-256: `%s`  \nRuntime manifest SHA-256: `%s`  \nModels manifest SHA-256: `%s`  \n' "$GITHUB_SHA" "$ARCHIVE_SHA" "$BINARY_SHA" "$runtime" "$models"
-              python3 -c 'import json; r=json.load(open("packaging/qwen/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
+              python3 -c 'import json; r=json.load(open("engines/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Install it as the release notes say
@@ -373,7 +373,7 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/whisper-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
           read -r runtime models <<< "$LOCKS"
-          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli" "$RUNNER_TEMP/native-runner/runner.tar.gz"
           cli="$work/cli/boubou"
           sha=$(jq -r .sha256 "$work/cli/qwen/runtime.json")
@@ -383,7 +383,7 @@ jobs:
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
           sw_vers -productVersion
           uname -m
-          python3 -B packaging/qwen/smoke_transcription_api.py \
+          python3 -B engines/smoke_transcription_api.py \
             --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
 
   speech_acceptance:
@@ -413,7 +413,7 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/speech-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
           read -r runtime models <<< "$LOCKS"
-          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli" "$RUNNER_TEMP/native-runner/runner.tar.gz"
           cli="$work/cli/boubou"
           sha=$(jq -r .sha256 "$work/cli/qwen/runtime.json")
@@ -422,7 +422,7 @@ jobs:
           sw_vers -productVersion
           test "$(uname -m)" = arm64
           uname -m
-          python3 -B packaging/qwen/smoke_speech_api.py \
+          python3 -B engines/smoke_speech_api.py \
             --boubou "$cli" --cache "$work/cache"
           bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$work/cache"
 
@@ -453,7 +453,7 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/speech-transcription-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
           read -r runtime models <<< "$LOCKS"
-          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli" "$RUNNER_TEMP/native-runner/runner.tar.gz"
           cli="$work/cli/boubou"
           sha=$(jq -r .sha256 "$work/cli/qwen/runtime.json")
@@ -464,7 +464,7 @@ jobs:
           sw_vers -productVersion
           test "$(uname -m)" = arm64
           uname -m
-          python3 -B packaging/qwen/smoke_speech_transcription_api.py \
+          python3 -B engines/smoke_speech_transcription_api.py \
             --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
           bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$work/cache"
 
@@ -518,7 +518,7 @@ jobs:
         run: |
           set -euo pipefail
           read -r runtime models <<< "$LOCKS"
-          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$RUNNER_TEMP/qwen-native" "$RUNNER_TEMP/native-runner/runner.tar.gz"
           {
             echo "CLI=$RUNNER_TEMP/qwen-native/boubou"
@@ -537,7 +537,7 @@ jobs:
           cli="$CLI"
           # It offers every voice in the catalog.
           "$cli" list | LC_ALL=C sort > list
-          jq -r '.profiles[]' "$GITHUB_WORKSPACE/packaging/qwen/catalog.json" | LC_ALL=C sort | LC_ALL=C comm -23 - list > missing
+          jq -r '.profiles[]' "$GITHUB_WORKSPACE/engines/catalog.json" | LC_ALL=C sort | LC_ALL=C comm -23 - list > missing
           cat missing
           test ! -s missing
           # Downloads resume from the partial file, so a dropped connection only costs a retry.
@@ -569,15 +569,15 @@ jobs:
           sha=$(jq -r .sha256 "$BUNDLE/runtime.json")
           python="$root/runtimes/$sha/installed/bin/python3"
           cd "$RUNNER_TEMP"
-          "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_actions.py"
-          "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_input_routes.py" "$BUNDLE/voice.py"
-          "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/test_speech.py" "$BUNDLE/mac.py"
+          "$python" -I -B "$GITHUB_WORKSPACE/engines/test_actions.py"
+          "$python" -I -B "$GITHUB_WORKSPACE/engines/test_input_routes.py" "$BUNDLE/voice.py"
+          "$python" -I -B "$GITHUB_WORKSPACE/engines/test_speech.py" "$BUNDLE/mac.py"
           sw_vers -productVersion
           sysctl hw.model hw.memsize
           status=0
           for id in $PROFILES; do
             "$cli" pull "$id" --offline || { status=1; continue; }
-            "$python" -I -B "$GITHUB_WORKSPACE/packaging/qwen/smoke.py" "$id" "$root" "$manifest" || status=1
+            "$python" -I -B "$GITHUB_WORKSPACE/engines/smoke.py" "$id" "$root" "$manifest" || status=1
             "$cli" doctor "$id" || status=1
           done
           exit "$status"
@@ -587,7 +587,7 @@ jobs:
           BOUBOU_HOME: ${{ runner.temp }}/qwen-cache
         run: |
           set -euo pipefail
-          python3 -B packaging/qwen/smoke_shared_voice.py "$CLI"
+          python3 -B engines/smoke_shared_voice.py "$CLI"
       - name: Check native Pocket speech and offline restart with the same warm cache
         if: contains(matrix.profiles, 'pocket-tts:english_2026-10')
         env:

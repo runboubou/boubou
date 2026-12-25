@@ -1,6 +1,6 @@
 # The native command line
 
-BouBou's command line comes as one folder with the program and the files it needs. There is one for a Mac with Apple silicon and one for Linux on x86-64. The folders are not on the releases page until [their distribution review](https://github.com/runboubou/boubou/issues/1167) is complete. Until then, [build one yourself](../packaging/qwen/README.md). For the desktop app, use the [download page](https://runboubou.com/download/).
+BouBou's command line comes as one folder with the program and the files it needs. There is one for a Mac with Apple silicon and one for Linux on x86-64. The folders are not on the releases page until [their distribution review](https://github.com/runboubou/boubou/issues/1167) is complete. Until then, [build one yourself](../engines/README.md). For the desktop app, use the [download page](https://runboubou.com/download/).
 
 ## Install
 
@@ -50,12 +50,3 @@ This keeps your models and voices:
 
 - **Models, the voice runner and the service key** are in the cache folder: `~/.cache/boubou` on Linux (or `$XDG_CACHE_HOME/boubou`) and `~/Library/Caches/boubou` on a Mac, unless you set `BOUBOU_HOME` or `--cache-dir`. Delete it to free that space.
 - **Cloned voices** are in `~/.local/share/boubou` on Linux (or `$XDG_DATA_HOME/boubou`) and `~/Library/Application Support/boubou` on a Mac, unless you chose another folder.
-
-## The retired npm package
-
-The `boubou` package on npm gets no new versions. The last one is 0.1.0-beta.22. The native command line uses the same models and voices. To remove the npm copy, with the updates it keeps in the cache folder (`~/Library/Caches/boubou/npm` on a Mac):
-
-```sh
-npm uninstall --global boubou
-rm -rf ~/.cache/boubou/npm
-```

@@ -4,7 +4,7 @@
     "title": "boubou serve",
     "version": "1",
     "summary": "Local OpenAI-style voice API of `boubou serve`.",
-    "description": "HTTP API and Realtime handshake of `boubou serve`, matching `api_version` 1 and API.md. Every final HTTP response except the Realtime handshake answers relayed from the voice runner has `Connection: close`; the Realtime 101 has `Connection: Upgrade`, and an interim `100 Continue` has no header fields. Peers outside loopback and private IPv4 are disconnected without a reply, and connections beyond 32 at once are closed unread. A request head that is malformed, or not complete within 5 seconds, closes the connection without a reply. Boubou checks the request head (at most 8 KiB and 64 header fields, else 400 `invalid_request`), then the path (404 `not_found`), method (405), upgrade (400), transport and credentials, profile and voice access, then `shutting_down`. Any other path under `/v1` gets 404 `not_found`, and a known path without `/v1` gets 404 with advice to add it; that 404 carries `Access-Control-Allow-Origin` when `Origin` was sent, but no `Access-Control-Expose-Headers`. A `HEAD` request gets the refusal the same path would get with a wrong method (405 with `Allow` on a documented route, 404 on any other path, 400 for an overlong head), with headers only and no `Content-Length`. `OPTIONS` on each documented route returns the 204 preflight modelled as its `options` operation, without checking access; `OPTIONS` on any other path gets 404. A refused POST under `/v1`, and a request whose head is too long, gets its refusal without waiting for the rest of the body. Boubou then closes its side and discards the rest of the upload for up to 30 seconds. A path outside `/v1` gets its 404 without that draining."
+    "description": "HTTP API and Realtime handshake of `boubou serve <profile>`, matching `api_version` 1 and API.md. Every final HTTP response except the Realtime handshake answers relayed from the voice runner has `Connection: close`; the Realtime 101 has `Connection: Upgrade`, and an interim `100 Continue` has no header fields. Peers outside loopback and private IPv4 are disconnected without a reply, and connections beyond 32 at once are closed unread. A request head that is malformed, or not complete within 5 seconds, closes the connection without a reply. Boubou checks the request head (at most 8 KiB and 64 header fields, else 400 `invalid_request`), then the path (404 `not_found`), method (405), upgrade (400), transport and credentials, profile and voice access, then `shutting_down`. Any other path under `/v1` gets 404 `not_found`, and a known path without `/v1` gets 404 with advice to add it; that 404 carries `Access-Control-Allow-Origin` when `Origin` was sent, but no `Access-Control-Expose-Headers`. A `HEAD` request gets the refusal the same path would get with a wrong method (405 with `Allow` on a documented route, 404 on any other path, 400 for an overlong head), with headers only and no `Content-Length`. `OPTIONS` on each documented route returns the 204 preflight modelled as its `options` operation, without checking access; `OPTIONS` on any other path gets 404. A refused POST under `/v1`, and a request whose head is too long, gets its refusal without waiting for the rest of the body. Boubou then closes its side and discards the rest of the upload for up to 30 seconds. A path outside `/v1` gets its 404 without that draining."
   },
   "servers": [
     {
@@ -26,7 +26,7 @@
       "get": {
         "operationId": "getCapabilities",
         "summary": "Identify the profile, its operations and limits, and check capacity",
-        "description": "Runs no inference and reserves no slot. Answered on Liquid too.",
+        "description": "Runs no inference and reserves no slot.",
         "tags": [
           "Discovery"
         ],
@@ -690,7 +690,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -990,7 +990,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -1046,7 +1046,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation.",
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: `--apis` leaves out this operation.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -1294,7 +1294,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -1374,7 +1374,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation; `invalid_input`: missing, blank or invalid input, including lone UTF-16 surrogates; `invalid_format`: unknown response_format; `unsupported_parameter`: a setting Boubou cannot apply; `voice_not_found`: strict_voice with a missing, blank or unlisted voice. Framing problems come from the gateway; body checks come from the voice runner.",
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: `--apis` leaves out this operation; `invalid_input`: missing, blank or invalid input, including lone UTF-16 surrogates; `invalid_format`: unknown response_format; `unsupported_parameter`: a setting Boubou cannot apply; `voice_not_found`: strict_voice with a missing, blank or unlisted voice. Framing problems come from the gateway; body checks come from the voice runner.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -1914,7 +1914,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -1996,7 +1996,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation; `unsupported_parameter`: a setting Boubou cannot apply; `invalid_format`: unknown response_format; `invalid_audio`: file cannot be decoded as audio, or exceeds 192 kHz or 8 channels; `empty_audio`: file has no audio frames. Framing problems come from the gateway; body checks come from the voice runner.",
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: `--apis` leaves out this operation; `unsupported_parameter`: a setting Boubou cannot apply; `invalid_format`: unknown response_format; `invalid_audio`: file cannot be decoded as audio, or exceeds 192 kHz or 8 channels; `empty_audio`: file has no audio frames. Framing problems come from the gateway; body checks come from the voice runner.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -2534,7 +2534,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -2701,7 +2701,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request or WebSocket handshake (not HTTP/1.1, or a `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-*` field breaking the rules of its parameter); `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation.",
+            "description": "Bad Request. `invalid_request`: malformed request or WebSocket handshake (not HTTP/1.1, or a `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-*` field breaking the rules of its parameter); `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: `--apis` leaves out this operation.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -2831,7 +2831,7 @@
             ]
           },
           "404": {
-            "description": "Not Found. `not_found`: unknown path. Only a robot awaiting approval on a Liquid profile gets this.",
+            "description": "Not Found. `not_found`: unknown path.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -3042,7 +3042,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -3178,7 +3178,7 @@
       },
       "Capabilities": {
         "type": "object",
-        "description": "What this server and client can use. A modular profile fills the operations it permits. A Liquid profile sets every operation, `components`, `model` and `queue` to null. `queue` is also null when neither audio POST is offered. Stop on an unknown `api_version`. Treat missing flags as unsupported.",
+        "description": "What this server and client can use. Fills the operations it permits. `queue` is null when neither audio POST is offered. Stop on an unknown `api_version`. Treat missing flags as unsupported.",
         "required": [
           "object",
           "api_version",
@@ -3202,13 +3202,12 @@
           "profile": {
             "type": "string",
             "enum": [
-              "modular",
-              "liquid"
+              "modular"
             ]
           },
           "profile_id": {
             "type": "string",
-            "description": "Profile or catalog ID, such as `kokoro:82m` or `LFM3-Audio-2B`."
+            "description": "Profile or catalog ID, such as `kokoro:82m`."
           },
           "state": {
             "type": "string",
@@ -3220,21 +3219,11 @@
             "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner, and until the runner confirms that it has finished that work. `unavailable` when the gateway has lost the private modular runner reservation."
           },
           "model": {
-            "type": ["string", "null"],
-            "enum": [
-              "boubou",
-              null
-            ]
+            "type": "string",
+            "const": "boubou"
           },
           "components": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/Components"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/components/schemas/Components"
           },
           "queue": {
             "oneOf": [
@@ -3255,7 +3244,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null on Liquid, when the voice is private and when `--apis` leaves out `speech`."
+            "description": "Null when the voice is private or when `--apis` leaves out `speech`."
           },
           "transcription": {
             "oneOf": [
@@ -3266,7 +3255,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null on Liquid and when `--apis` leaves out `transcription`."
+            "description": "Null when `--apis` leaves out `transcription`."
           },
           "realtime": {
             "oneOf": [
@@ -3277,7 +3266,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null on Liquid, when the voice is private and when `--apis` leaves out `realtime`."
+            "description": "Null when the voice is private or when `--apis` leaves out `realtime`."
           }
         },
         "additionalProperties": false
@@ -3514,7 +3503,7 @@
       },
       "ModelList": {
         "type": "object",
-        "description": "`data` lists `boubou` on a modular profile and is empty on Liquid.",
+        "description": "`data` lists `boubou`.",
         "required": [
           "object",
           "data"

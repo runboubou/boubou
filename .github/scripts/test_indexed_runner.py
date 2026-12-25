@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines"))
 import build_runner
 from build_runner import indexed_archive, tree_digest
 
