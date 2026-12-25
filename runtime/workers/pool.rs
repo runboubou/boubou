@@ -63,12 +63,23 @@ impl Pool {
     /// Keep the reservation while the process and its descendants are shutting down.
     fn retire(&self, model: Model, mut worker: Server) {
         #[cfg(windows)]
-        worker.cancel_component();
-        let stopped = worker.stop().is_ok();
-        // Windows reports an unexpected exit even when the entire job is already gone.
+        {
+            worker.cancel_component();
+            let _ = worker.stop();
+        }
+        #[cfg(unix)]
+        if worker.stop().is_err() {
+            return;
+        }
+        self.forget(model);
+    }
+
+    fn forget(&self, model: Model) {
+        // An exit error can still mean the whole Windows job retired. Conversely a failed
+        // start can leave a job behind even though no worker was returned.
         #[cfg(windows)]
-        let stopped = stopped || !super::windows::component_occupied(model);
-        if !stopped {
+        if super::windows::component_occupied(model) {
+            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
             return;
         }
         self.entries.lock().unwrap().remove(&model);
@@ -146,9 +157,7 @@ impl Pool {
                 self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
                 stale.stop()?;
             }
-            let started = launch().inspect_err(|_| {
-                self.entries.lock().unwrap().remove(&model);
-            })?;
+            let started = launch().inspect_err(|_| self.forget(model))?;
             self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = true;
             worker = Some(started);
         }

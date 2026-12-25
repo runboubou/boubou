@@ -360,7 +360,7 @@ impl Service {
             }
         };
         if cancelled.load(Ordering::Acquire) {
-            if lease.endpoint().is_ok_and(|endpoint| idle(endpoint)) {
+            if lease.endpoint().is_ok_and(idle) {
                 lease.release();
             }
             return Ok(());

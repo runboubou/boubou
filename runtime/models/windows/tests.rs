@@ -123,6 +123,22 @@ fn valid_component(value: &Value, component: Component) -> bool {
 }
 
 #[test]
+fn long_and_compressed_recordings_reserve_more_than_the_model() {
+    use Component::Transcription;
+    let bytes = |seconds: u32| {
+        let mut header =
+            *b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data....";
+        let size = seconds * 32_000;
+        header[4..8].copy_from_slice(&(size + 36).to_le_bytes());
+        header[40..].copy_from_slice(&size.to_le_bytes());
+        Transcription.memory(&header)
+    };
+    assert!(bytes(60) < bytes(540));
+    assert!(bytes(540) > 13 << 30);
+    assert_eq!(Transcription.memory(b"fLaC"), bytes(600));
+}
+
+#[test]
 fn a_component_uses_any_layout_whose_pinned_index_holds_all_its_files() {
     use Component::{Speech, Transcription};
     let mut t1 = index();
