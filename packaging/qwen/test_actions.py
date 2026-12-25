@@ -15,6 +15,7 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import nltk
 from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCall, RealtimeConversationItemFunctionCallOutput,
 )
@@ -27,6 +28,9 @@ from speech_to_speech.pipeline.messages import GenerateResponseRequest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boubou_actions as actions
 import voice
+
+# On import, speech-to-speech downloads the NLTK data that the runner lacks. Later tests would then find it.
+nltk.download = Mock()
 
 LOOKUP = {"type": "function", "name": "lookup", "description": "Look up an entry.",
           "parameters": {"type": "object", "properties": {"n": {"type": "integer"}},
@@ -905,7 +909,9 @@ class Decisions(unittest.TestCase):
                                block_regex=lm.build_block_regex(), enter_code=lm.ENTER_CODE, end_code=lm.END_CODE)
         response = RealtimeResponseCreateParams(output_modalities=[modality])
         text, calls, model = "", [], Model()
-        with (patch.object(lm, "find_json_tool_call_end", lm.find_json_tool_call_end),
+        # As voice.speak_by_sentence() does on a Mac.
+        with (patch.object(lm, "sent_tokenize_preserving_markdown_code", lambda text, _: actions.speech_pieces(text)),
+              patch.object(lm, "find_json_tool_call_end", lm.find_json_tool_call_end),
               patch.object(lm, "parse_json_tool_call_block", lm.parse_json_tool_call_block)):
             actions.read_text_calls(lm)
             try:
