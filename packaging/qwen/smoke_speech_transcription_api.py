@@ -65,7 +65,7 @@ def main():
     with args.wav.open("rb") as file:
         wav = file.read(shared.MAX_WAV + 1)
     require(0 < len(wav) <= shared.MAX_WAV, "invalid WAV size")
-    qwen = shared.package(args.boubou, platform=args.platform)
+    qwen = args.boubou.resolve(strict=True).parent / "qwen"
     expected = selected_models(shared.read_json(qwen / "models.json"), platform_name=args.platform)
     cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=args.platform)
     linux = args.platform == "linux-x64"
