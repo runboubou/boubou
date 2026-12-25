@@ -198,8 +198,7 @@ The app checks the PC first and requests nothing if BouBou cannot run on it. Its
 menu then says **Standby**, and it downloads nothing until a game says hello and
 sends a status. From then on, also after a restart, it downloads what is missing
 to `%LOCALAPPDATA%\BouBou\runner` and, after a download, tries one reply without
-a microphone or sound. It leaves out `stt/`, about 2.5 GB unpacked, because it
-offers no held speech. Games that say hello meanwhile are told to wait and link
+a microphone or sound. Games that say hello meanwhile are told to wait and link
 afterwards. The app shows no notification. Its menu says **Checking**,
 **Preparing** with the size of the download, **Testing** or **Ready**, and offers
 **Pause** and **Resume**. A pause lasts until **Resume**, also after a restart.
@@ -219,8 +218,8 @@ the setup goes on. Start the app again or choose **Show setup** in the menu to
 bring it back. It closes by itself once BouBou is ready. From then on that row is
 **Show status**, with the connected app beside it, and the window has the full name.
 
-An ordinary launch offers typing and spoken replies, but
-[no voice](#answer-games-from-the-desktop-app).
+From then on, an ordinary launch
+[answers games](#answer-games-from-the-desktop-app) as a developer's launch does.
 
 ### Uninstall the desktop app
 
@@ -327,11 +326,9 @@ BouBou can take a second to notice that you paused, or that you play again. Hold
 the key only after that. A cold microphone takes a moment to open after
 confirmation, so the first syllable can be lost.
 
-A confirmed press cannot prove continuous keyboard ownership. Steam can open
-and close entirely within one hold without BouBou noticing. This developer
-launch can still record and send that hold, so only it offers voice. An ordinary
-launch must not: it reads no key, opens no microphone and shows nothing about
-voice in its menu. Typing, captions and spoken replies do not need it.
+A confirmed press cannot prove that the game keeps the keyboard. If Steam's
+overlay opens during a hold, BouBou does not notice, and still records and sends
+what you say until you release the key.
 
 When a hold ends, its audio goes to the runner on this PC. All other sound
 passes through a two-second buffer in memory and is dropped. BouBou saves no
@@ -405,10 +402,10 @@ While there is no output, the app's menu says so for a connected game, and
 
 ### Let an app in the shared folder use voice
 
-In the developer launch, BouBou's menu has a switch for a connected app that asks
-for voice, such as **Voice in com.example.reader…**. Choose it, then choose the
-program that the app runs in. BouBou suggests none. Bring that program to the front,
-and the app can use voice in the same conversation. The choice belongs to that app
+While an app that asks for voice is connected, BouBou's menu has a switch for it,
+such as **Voice in com.example.reader…**. Choose it, then choose the program that
+the app runs in. BouBou suggests none. Bring that program to the front, and
+the app can use voice in the same conversation. The choice belongs to that app
 ID and that path. BouBou remembers it for your Windows user, under
 `HKCU\Software\BouBou\VoicePrograms`. If you move the program, choose it
 again, after clearing the switch if it is still on.

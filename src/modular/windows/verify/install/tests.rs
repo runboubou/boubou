@@ -212,16 +212,6 @@ impl Fixture {
         check: Check,
         progress: &dyn Fn(u64, u64),
     ) -> Result<PathBuf> {
-        self.install_for(pin, true, check, progress)
-    }
-
-    fn install_for(
-        &self,
-        pin: &str,
-        speech: bool,
-        check: Check,
-        progress: &dyn Fn(u64, u64),
-    ) -> Result<PathBuf> {
         let index_size = self.site().index.len() as u64;
         self.site().log.clear();
         install(
@@ -232,7 +222,6 @@ impl Fixture {
                 index_size,
                 index_sha256: pin,
             },
-            speech,
             check,
             progress,
         )
@@ -593,52 +582,10 @@ fn a_second_setup_is_refused_while_one_runs() {
             index_size: 0,
             index_sha256: &"0".repeat(64),
         };
-        let error = install(&f.home, &release, true, &|| Ok(()), &|_, _| ()).unwrap_err();
+        let error = install(&f.home, &release, &|| Ok(()), &|_, _| ()).unwrap_err();
         assert_eq!(error.to_string(), "Another setup is still stopping.");
     })
     .unwrap();
-}
-
-#[test]
-fn what_recognizes_speech_is_only_downloaded_for_a_host_that_takes_speech() {
-    let f = Fixture::new();
-    let pin = f.pin();
-    let total = Mutex::new(0);
-    let typed = || {
-        f.install_for(&pin, false, &|| Ok(()), &|_, all| {
-            *total.lock().unwrap() = all;
-        })
-    };
-    let installed = typed().unwrap();
-    let (offset, size) = f.site().entry("stt/model.safetensors");
-    let archive = f.site().archive.len();
-    let ranges = [
-        "/index".to_owned(),
-        format!("/archive bytes=0-{}", offset - 1),
-        format!("/archive bytes={}-{}", offset + size, archive - 1),
-    ];
-    assert_eq!(f.log(), ranges);
-    assert_eq!(*total.lock().unwrap(), (archive - size) as u64);
-    let speech = installed.join(RUNNER).join("stt");
-    assert!(!speech.exists());
-    let launch = |speech| {
-        let (root, index) = (installed.join(RUNNER), installed.join(INDEX));
-        runner_until(&root, &index, &pin, speech, || Ok(()))
-    };
-    launch(false).unwrap();
-    assert!(launch(true).is_err());
-    typed().unwrap();
-    assert!(f.log().is_empty());
-
-    // One that is there already may stay, and has to be sound.
-    f.complete(&files());
-    assert_eq!(f.log(), [f.asked("stt/model.safetensors")]);
-    typed().unwrap();
-    assert!(f.log().is_empty() && speech.exists());
-    fs::write(speech.join("model.safetensors"), b"damage").unwrap();
-    assert!(launch(false).is_err());
-    typed().unwrap();
-    assert!(f.log().is_empty() && !speech.exists());
 }
 
 #[test]

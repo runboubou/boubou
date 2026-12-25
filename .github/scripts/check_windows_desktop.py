@@ -1182,12 +1182,13 @@ def check_setup(exe, data, env, pair):
             shows("BouBou is ready.", None, 60)
             wait(lambda: not setup_window(), "the setup window to go away by itself")
             # The runner starts twice, for the test and for the game.
-            says(exe, env, owner, menu_with("BouBou\tConnected", *SILENT, show=f"{STATUS}\t{app}"), 60)
+            menu = menu_with("BouBou\tConnected", *SILENT, show=f"{STATUS}\t{app}")
+            says(exe, env, owner, [*menu[:-5], f"Voice in {app}…", *menu[-5:]], 60)
             welcome = game.welcome()
             if welcome.get("b") != game.boot or welcome.get("voice") is not False:
                 raise AssertionError(f"The game must link without a new hello or voice, not {welcome}")
-            if welcome.get("profile") != MODELS or (folder / "runner/stt").exists():
-                raise AssertionError("BouBou must run the game's models without what recognizes speech")
+            if welcome.get("profile") != MODELS:
+                raise AssertionError(f"BouBou must run the game's models, not {welcome.get('profile')}")
             answered(game, "Hello.")
         says(exe, env, owner, READY)
         close(owner, window)

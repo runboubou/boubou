@@ -149,8 +149,6 @@ pub(in crate::windows) fn pinned() -> Package {
 pub(crate) struct Owner {
     running: Option<Running>,
     decision_model: Option<PathBuf>,
-    /// Whether its clients send no speech. Its files may then lack what recognizes it.
-    pub(in crate::windows) typed_only: bool,
     /// What the desktop app's menu says, until this runner is told to stop.
     pub(in crate::windows) showing: Option<Showing>,
 }
@@ -160,7 +158,6 @@ impl Owner {
         Self {
             running: None,
             decision_model: Some(directory),
-            typed_only: false,
             showing: None,
         }
     }
@@ -195,7 +192,7 @@ impl Owner {
         log::note(Event::Loading(log::version(pin)));
         let root = absolute(root)?;
         let check = || check_startup(&cancelled);
-        verify::runner_until(&root, &absolute(index)?, pin, !self.typed_only, check)?;
+        verify::runner_until(&root, &absolute(index)?, pin, check)?;
         // Link can start chatting before its selected folder has any weights.
         // Other launches retain the check before spawning the interpreter.
         let decision = self

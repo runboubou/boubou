@@ -7,8 +7,7 @@
 use super::{
     Entry, Listed, MAX_INDEX, NoSpace, Tree, copy_matching, digest,
     download::{Item, STALL, Transfer, explain, lock, pause, retries, work_file},
-    expected, hash_each, hex, leave_out_speech, matches_file, open, ordinary, read_index,
-    runner_until,
+    expected, hash_each, hex, matches_file, open, ordinary, read_index, runner_until,
 };
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
@@ -132,15 +131,13 @@ const fn lower_digest(text: &str) -> bool {
 /// Returns the folder of the complete release in `home`, which only this app may use. Transfers
 /// nothing if the release is complete already. Otherwise fetches only the files that no runner in
 /// `home` has, complete or not, and reports the received and the total bytes to `progress`. An
-/// error from `check` ends the job, and a later call continues it. Without `speech`, it leaves out
-/// the files that recognize speech.
+/// error from `check` ends the job, and a later call continues it.
 ///
 /// An older release stays until a call finds this one complete. No runner in `home` may be in use
 /// during a call.
 pub(crate) fn install(
     home: &Path,
     release: &Release,
-    speech: bool,
     check: Check,
     progress: &dyn Fn(u64, u64),
 ) -> Result<PathBuf> {
@@ -155,10 +152,8 @@ pub(crate) fn install(
     let id = &pin[..16];
     let installed = release.folder(home);
     let staging = home.join(format!("{id}.partial"));
-    let verify = |folder: &Path| {
-        let (root, index) = (folder.join(RUNNER), folder.join(INDEX));
-        runner_until(&root, &index, pin, speech, check)
-    };
+    let verify =
+        |folder: &Path| runner_until(&folder.join(RUNNER), &folder.join(INDEX), pin, check);
     let complete = verify(&installed).is_ok();
     check()?;
     let (mut useless, older) = tidy(home, id, complete)?;
@@ -170,7 +165,7 @@ pub(crate) fn install(
     ensure_folder(&staging)?;
     useless.push(installed.clone());
     assemble(
-        &installed, &staging, &useless, &older, release, speech, check, progress,
+        &installed, &staging, &useless, &older, release, check, progress,
     )?;
     verify(&staging)?;
     // From here on, a call finds everything in `staging` and transfers nothing.
@@ -197,14 +192,12 @@ pub(crate) fn install(
 
 /// Gathers the runner's files in `staging`. Empties the `useless` releases, and leaves the `older`
 /// ones as they are.
-#[allow(clippy::too_many_arguments)]
 fn assemble(
     installed: &Path,
     staging: &Path,
     useless: &[PathBuf],
     older: &[PathBuf],
     release: &Release,
-    speech: bool,
     check: Check,
     progress: &dyn Fn(u64, u64),
 ) -> Result<()> {
@@ -212,9 +205,6 @@ fn assemble(
     let index = obtain_index(&mut transfer, installed, staging, release, check)?;
     // This refuses every path that is not a plain one below `root`.
     let mut missing = expected(&index).context("Invalid T1 index.")?;
-    if !speech {
-        leave_out_speech(&mut missing);
-    }
     let root = staging.join(RUNNER);
     ensure_folder(&root)?;
     // What an earlier call gathered. Nothing else belongs there.
