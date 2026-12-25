@@ -1550,7 +1550,7 @@ fn two_sessions_in_turn_start_the_real_key_thread() {
     for _ in 0..2 {
         let mut speech = Speech::start(true, menu(), Arc::default()).unwrap();
         in_front(&mut speech);
-        assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
+        assert_eq!(speech.offers(GAME), !super::super::mic::denied());
     }
 }
 

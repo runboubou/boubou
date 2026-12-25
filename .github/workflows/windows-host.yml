@@ -125,6 +125,9 @@ jobs:
           -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Verify a relocated fixture from the T1 builder
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
+      # Voice needs it. Windows 11 allows it from the start, and this Windows Server does not.
+      - name: Allow the microphone
+        run: reg add HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /d Allow /f
       - name: Run one desktop owner in the notification area
         run: python -B .github/scripts/check_windows_desktop.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       # Hosted runner only: no standard-user or interactive UAC proof (W6, runboubou/boubou#181).
