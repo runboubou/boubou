@@ -445,6 +445,8 @@ stage the files from [the pinned revision](../decision-model.json) of
 in a separate directory. Include the notices and no cache metadata.
 The check skips `desktop.ini` and `Thumbs.db` there, which Explorer may add.
 Any other extra file fails it.
+A runner built before R3-S3 refuses these files when a session enables
+assistance, so rebuild it first.
 To verify both installations offline, add the directory to the check.
 
 ```powershell

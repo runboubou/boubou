@@ -27,12 +27,12 @@ The system frame uses the [speech-to-speech 1.1.0 voice template](https://github
 
 All corpora are synthetic. `train.json` contains 6,950 English cases across 24 invented apps. Skip 16 with no offers. Use the 1,130 cases from drone controller, strategy advisor, camera and lab arm for epoch selection. Train on the remaining 5,804. Set A has 420 cases for threshold selection. Set B has 500 cases in three other apps. B was already used in development. Reserve `paired.json` and [`reports.json`](#words-after-a-report) for acceptance.
 
-The recipe has produced two checkpoints. The runner uses R2-S1, pinned in [`decision-model.json`](../../packaging/qwen/decision-model.json), and rejects any other checkpoint name. The R3-S3 weights are not published.
+The recipe has produced two checkpoints. BouBou uses R3-S3, pinned in [`decision-model.json`](../../packaging/qwen/decision-model.json). The runner also loads R2-S1, for a host that still pins it, and rejects any other checkpoint name.
 
 | Checkpoint | Cases in `train.json` | Epoch selection / training | Seed | Threshold | Weights SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| [R2-S1](https://huggingface.co/runboubou/action-decider-149m) | the first 6,156 | 1,010 / 5,130 | 1 | 0.13 | `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936` |
-| R3-S3 | all 6,950 | 1,130 / 5,804 | 3 | 0.16 | `86c141694f902d927814f99f10480cb5ef509126ae59d11db040e43013af75df` |
+| [R2-S1](https://huggingface.co/runboubou/action-decider-149m/tree/f50347678cee47873fd48798b8ccfbcca63b3414) | the first 6,156 | 1,010 / 5,130 | 1 | 0.13 | `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936` |
+| [R3-S3](https://huggingface.co/runboubou/action-decider-149m/tree/c728641eaf1cd3f1be77503b41378a517d3ccbdf) | all 6,950 | 1,130 / 5,804 | 3 | 0.16 | `86c141694f902d927814f99f10480cb5ef509126ae59d11db040e43013af75df` |
 
 The 794 newer cases have IDs that start with `s-`. In all of them the assistant has just spoken, mostly to report a finished or failed action, to offer one or to ask for a detail.
 
@@ -60,7 +60,7 @@ HF_HUB_OFFLINE=1 python3 "$out/r2/encoder.py" train "$out/base" "$out/trained-r2
 - Put current words first, followed by earlier turns and compact sorted JSON state. The research recipe keeps the first 256 context tokens and 64 per option, followed by a separator. Pool only the option tokens and separator. Softmax over the private speech option at index zero and all offered options. The app can use names such as `talk` and `other`.
 - In FP32 on A, select the threshold on 0.05 through 0.99 in steps of 0.01 minimizing (misses + wrong functions) / requests + calls / negatives. Break ties by closeness to 0.5, then by lower threshold. Route when one minus the speech probability reaches the threshold. Score B once with that threshold. Report wrong functions divided by requests **with calls** for the release check.
 - For R3, seeds 1, 2 and 3 were trained. Each got its own threshold on A, and the seed with the lowest cost on A was taken. The costs were 0.1641, 0.1937 and 0.1632, so seeds 1 and 3 differ by less than one case. These scores came from the [runner's own scorer](../../packaging/qwen/boubou_decision.py) in CUDA FP16. `encoder.py evaluate` in FP32 selects the same threshold for R3-S3.
-- A retraining run can yield different weights, even with the same seed, and needs its own calibration. To reproduce the R2-S1 routing results, use its published weights. Always report the actual digest.
+- A retraining run can yield different weights, even with the same seed, and needs its own calibration. To reproduce the routing results of R2-S1 or R3-S3, use its published weights. Always report the actual digest.
 
 ## Score a runner or app
 
