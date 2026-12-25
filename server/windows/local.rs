@@ -1,5 +1,5 @@
 //! One keyed loopback listener for the Windows tray and the profile-free CLI.
-use super::{form, ready, upload};
+use super::{claim, form, ready, upload};
 use crate::{DEFAULT_PORT, MAX_HEADERS, MAX_HTTP_HEAD, MAX_REQUESTS, MODEL, input, receive, same};
 use anyhow::{Context, Result, bail};
 use boubou_runtime::{
@@ -34,9 +34,31 @@ struct Service {
     stop: Arc<AtomicBool>,
 }
 
-pub fn serve(source: Option<Source>, stop: Arc<AtomicBool>, mut output: impl Write) -> Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_PORT))
-        .context("Cannot bind the local API on 127.0.0.1:2682.")?;
+fn bind() -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_PORT))
+}
+
+/// Serves until `stop` is set, first waiting while another process, such as `boubou serve`, has
+/// the port.
+pub fn desktop(source: Option<Source>, stop: Arc<AtomicBool>) -> Result<()> {
+    let pause = || thread::sleep(Duration::from_millis(500));
+    match claim(&stop, bind, pause)? {
+        Some(listener) => listen(listener, source, stop, io::sink()),
+        None => Ok(()),
+    }
+}
+
+pub fn serve(source: Option<Source>, stop: Arc<AtomicBool>, output: impl Write) -> Result<()> {
+    let listener = bind().context("Cannot bind the local API on 127.0.0.1:2682.")?;
+    listen(listener, source, stop, output)
+}
+
+fn listen(
+    listener: TcpListener,
+    source: Option<Source>,
+    stop: Arc<AtomicBool>,
+    mut output: impl Write,
+) -> Result<()> {
     listener.set_nonblocking(true)?;
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA.")?)
         .join("BouBou");

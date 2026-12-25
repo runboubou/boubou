@@ -158,7 +158,7 @@ pub fn main() -> ExitCode {
         .name("local service".into())
         .spawn(move || {
             // Another entry point may already own the service.
-            let _ = boubou_server::windows::local(installed, flag, std::io::sink());
+            let _ = boubou_server::windows::desktop(installed, flag);
         });
     let result = tray::run(false, background);
     let deadline = Instant::now() + QUIT_WAIT;

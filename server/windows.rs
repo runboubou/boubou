@@ -2,8 +2,9 @@
 //! keeps the worker job until `stopped` is set.
 
 use std::{
-    io::{Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 #[cfg(windows)]
@@ -13,15 +14,23 @@ use {
         models::windows as verify,
         workers::windows::{Owner, SelectedMode},
     },
-    std::{
-        path::Path,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread,
-    },
+    std::{path::Path, sync::Arc, thread},
 };
+
+/// Retries `bind` only while the port is in use. Returns nothing if `stopped` is set first.
+fn claim<T>(
+    stopped: &AtomicBool,
+    mut bind: impl FnMut() -> io::Result<T>,
+    mut pause: impl FnMut(),
+) -> io::Result<Option<T>> {
+    while !stopped.load(Ordering::Acquire) {
+        match bind() {
+            Err(error) if error.kind() == ErrorKind::AddrInUse => pause(),
+            bound => return bound.map(Some),
+        }
+    }
+    Ok(None)
+}
 
 fn ready(address: SocketAddr, deadline: Instant) -> bool {
     let attempt = deadline.min(Instant::now() + Duration::from_millis(300));
@@ -134,6 +143,44 @@ mod tests {
     use std::{net::TcpListener, thread};
 
     #[test]
+    fn the_desktop_waits_only_for_a_port_in_use() {
+        let running = AtomicBool::new(false);
+        let mut waits = 0;
+        let taken = Err(ErrorKind::AddrInUse);
+        let mut results = [taken, taken, Ok(7)].into_iter();
+        let bound = claim(
+            &running,
+            || results.next().unwrap().map_err(io::Error::from),
+            || waits += 1,
+        );
+        assert_eq!(bound.unwrap(), Some(7));
+        assert_eq!(waits, 2);
+
+        let denied = claim(
+            &running,
+            || Err::<(), _>(ErrorKind::PermissionDenied.into()),
+            || panic!("a refused port is not retried"),
+        );
+        assert_eq!(denied.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn stopping_ends_the_wait_for_the_port() {
+        let stopped = AtomicBool::new(false);
+        let mut attempts = 0;
+        let bound = claim(
+            &stopped,
+            || {
+                attempts += 1;
+                Err::<(), _>(ErrorKind::AddrInUse.into())
+            },
+            || stopped.store(true, Ordering::Release),
+        );
+        assert_eq!(bound.unwrap(), None);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn readiness_requires_unauthenticated_capabilities_401() {
         for (status, expected) in [
             (b"HTTP/1.1 401 Unauthorized\r\n".as_slice(), true),
@@ -173,4 +220,4 @@ mod local;
 #[path = "http/upload.rs"]
 mod upload;
 #[cfg(windows)]
-pub use local::serve as local;
+pub use local::{desktop, serve as local};
