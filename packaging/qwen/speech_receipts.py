@@ -12,6 +12,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import nltk
 import numpy as np
 from scipy import signal
 from speech_to_speech.api.openai_realtime.service import RealtimeService
@@ -19,6 +20,9 @@ from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import AssistantOutputEvent
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
+
+# On import, speech-to-speech downloads the NLTK data that the runner lacks.
+nltk.download = MagicMock()
 
 RATE = 24000
 TONES = 1000, 9500
