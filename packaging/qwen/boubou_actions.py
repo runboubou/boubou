@@ -63,6 +63,11 @@ def handled(items):
 SESSION_FLAGS = "decision_turns", "exact_instructions", "app_reply_length"
 
 
+def language_code(value):
+    """The language code that an app sent, as in `en`. Case and surrounding spaces do not matter."""
+    return value.strip().lower() if isinstance(value, str) else None
+
+
 def negotiate(dispatch, load, *, link=False):
     """Check raw choices before either upstream parser can discard or reject a named choice."""
     gate = threading.Lock()
@@ -101,7 +106,7 @@ def negotiate(dispatch, load, *, link=False):
             return await reject(str(exc), "Invalid tools or tool choice.")
         for confirmation in (*(flag + "_confirmed" for flag in SESSION_FLAGS), "decision_model_confirmed",
                              "context_budget_confirmed", "max_output_tokens_confirmed", "host_deadlines_confirmed",
-                             "long_reply_confirmed"):
+                             "long_reply_confirmed", "reply_language_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
         budget = cap = None
@@ -132,16 +137,27 @@ def negotiate(dispatch, load, *, link=False):
                 return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
         long_reply = link and field == "session" and getattr(unit.service, "long_reply", None)
-        flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
+        flags = {flag: settings[flag] for flag in (*SESSION_FLAGS, "reply_language") if flag in settings}
         if ("decision_model" not in settings and not flags and budget is None and cap is None
                 and not host_deadlines and not long_reply):
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
-        for flag, asked in flags.items():
-            if field != "session" or type(asked) is not bool:
+        for flag in SESSION_FLAGS:
+            if flag in flags and (field != "session" or type(flags[flag]) is not bool):
                 return await reject(flag, "Choose true or false on the session.")
+        if "reply_language" in flags:
+            if field != "session":
+                return await reject("reply_language", "Choose the reply language on the session.")
+            if flags["reply_language"] is not None:
+                code, languages = language_code(flags["reply_language"]), unit.service.reply_languages
+                if code not in languages:
+                    return await reject("reply_language", (
+                        f"Choose null or a language that the running voice speaks: {', '.join(languages)}."
+                        if languages else "The languages of the running voice are not known. Omit reply_language."))
+                flags["reply_language"] = code
+                raw = dict(raw, session=dict(settings, reply_language=code))
         turns = settings.get("decision_turns", getattr(cfg.session, "decision_turns", False))
         strategy = settings.get("decision_model", getattr(cfg.session, "decision_model", "disabled"))
         if turns and strategy == "enabled":
