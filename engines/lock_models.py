@@ -218,7 +218,7 @@ def with_runtime_profiles(files):
     for file in files:
         owners = set(file.get("profiles", [file["profile"]] if "profile" in file else legacy))
         owners.update(preset["id"] for preset in presets if preset["tts"] in owners)
-        llm = re.match(r"(?:hub/models--mlx-community--|licenses/Qwen/)(Qwen3\.5-(?:2|4|9|27)B)(?:-4bit)?/", file["path"])
+        llm = re.match(r"(?:hub/models--mlx-community--|licenses/Qwen/)(Qwen3\.5-\d+B)(?:-4bit)?/", file["path"])
         if llm:
             name = llm[1] + "-4bit"
             owners = (legacy if name == "Qwen3.5-4B-4bit" else set()) | {

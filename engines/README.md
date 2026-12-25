@@ -84,6 +84,11 @@ are Qwen 0.6B CustomVoice with fixed Aiden, Pocket TTS English
 (`english_2026-10`, Alba) and Phonon 31M English. All use Parakeet and
 Qwen3.5-4B.
 
+An entry can set `voice` to the stock voice it starts with, spelled as in the
+[catalog](catalog.json), or a Qwen CustomVoice speaker such as `Ryan`. `--voice`
+still replaces it. Kokoro entries take American and British voices, and Pocket
+TTS entries only their config's default voice.
+
 The [profiles and stock voices](catalog.json) are shared by the client and asset
 locking. Add or rename a profile, a Kokoro, Supertonic, Phonon or Pocket TTS
 voice, or a Pocket TTS language there. A new voice needs no other data if the

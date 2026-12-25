@@ -204,6 +204,34 @@ TTS = {
                                "--omnivoice_device", "mps", "--omnivoice_language", "en",
                                "--omnivoice_voice_clone_prompt", str(VOICES / "omnivoice.prompt")],
 }
+# The engines that take a stock voice by name. The profiles of the others start with a voice file or have one voice.
+NAMED_VOICES = {"qwen3-tts": "--qwen3_tts_speaker", "kitten-tts": "--kitten_voice", "phonon": "--phonon_tts_voice",
+                "supertonic": "--supertonic_tts_voice"}
+
+
+def runtime_preset(model_id):
+    presets = json.loads(Path(__file__).with_name("runtimes.json").read_text())
+    return next((preset for preset in presets if preset["id"] == model_id), None)
+
+
+def preset_voice(preset, speech):
+    """The options for the stock voice that a preset names, if any. They follow the engine's options in `speech`,
+    and --voice comes after both."""
+    if not preset or not (name := preset.get("voice")):
+        return []
+    family = preset["tts"].split(":")[0]
+    if family in NAMED_VOICES:
+        return [NAMED_VOICES[family], name]
+    # Presets speak English, which Kokoro has in American and British voices.
+    if family == "kokoro" and name[0] in "ab":
+        default = Path(option(speech, "--kokoro-voice"))
+        file = default.with_name(name + default.suffix)
+        if file.is_file():
+            return ["--kokoro_voice", str(file), "--kokoro_lang_code", name[0]]
+    # Boubou downloads another Pocket TTS voice only when --voice names it.
+    if family == "pocket-tts" and name == Path(option(speech, "--pocket-tts-voice")).stem:
+        return []
+    raise ValueError(f"{preset['id']} cannot start with the voice {name}.")
 
 
 # Kokoro's language codes. A voice's name starts with the code of its language.
@@ -289,10 +317,8 @@ def only_language(tts, rule):
 
 def arguments(model_id, cache, manifest, work):
     cache = Path(cache).resolve()
-    bundle = Path(__file__).resolve().parent
     files = json.loads(Path(manifest).read_text())
-    presets = json.loads((bundle / "runtimes.json").read_text())
-    preset = next((preset for preset in presets if preset["id"] == model_id), None)
+    preset = runtime_preset(model_id)
     tts_id = preset["tts"] if preset else model_id
     multilingual = multilingual_profile(model_id)
     tiny = preset is not None and preset["stt"] == "whisper-tiny"
@@ -349,6 +375,7 @@ def arguments(model_id, cache, manifest, work):
     if multilingual and model_id.startswith("qwen3-tts:"):
         speech[speech.index("--qwen3_tts_language") + 1] = "auto"
         speech[speech.index("--qwen3_tts_speaker") + 1] = "Vivian"
+    speech += preset_voice(preset, speech)
     return [
         "--mac-optimal-settings",
         "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
