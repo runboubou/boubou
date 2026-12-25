@@ -324,7 +324,7 @@ unsafe fn fill(
         };
         let say = |lines: &[&str]| {
             for line in lines {
-                // Nothing to choose, but not grayed, so it stays easy to read.
+                // Nothing to choose. Windows 11 draws it gray, as any row that is off.
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
             }
         };
