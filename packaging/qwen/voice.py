@@ -3303,7 +3303,8 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False
             console.print = lambda *args, **kwargs: None
             set_log_transcripts(False)
         for unit in pool:
-            unit.service.reply_languages = reply_languages(unit, language)
+            if (service := getattr(unit, "service", None)) is not None:
+                service.reply_languages = reply_languages(unit, language)
             if not order_replies(unit, link_line):
                 decision_dir = None
             if not link_key and not ordered:
