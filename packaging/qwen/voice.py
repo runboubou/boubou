@@ -1033,6 +1033,26 @@ def pocket_pieces(split, prepare, tokenizer, text, max_tokens, *args, **options)
     return [piece for piece in pieces if re.search(r"\w", piece)] or pieces[:1]
 
 
+def follow_pocket_voice(voice):
+    """Speak each sentence in its session's voice. The pinned handler speaks only in the startup voice.
+
+    An app can choose only the voices that Boubou has prepared. Each loads at its first use.
+    """
+    process, states = voice.process, {voice.voice: voice.voice_state}
+
+    def speak(item):
+        config = getattr(item, "runtime_config", None)
+        audio = config.session.audio if config is not None else None
+        asked = audio.output.voice if audio is not None and audio.output is not None else None
+        name = asked or voice.voice
+        if name not in states:
+            states[name] = voice.model.get_state_for_audio_prompt(name)
+        voice.voice_state = states[name]
+        return process(item)
+
+    voice.process = speak
+
+
 def finish_pocket_streams(voice, stop, on_failure):
     """Split text for Pocket, and keep its workers attached to the sentence even if its handler stops reading."""
     import logging
@@ -2147,6 +2167,7 @@ def order_replies(unit, link_line=None):
 
         setattr(voice, f"_process_{voice.backend}", read_script)
     if isinstance(voice, PocketTTSHandler):
+        follow_pocket_voice(voice)
         finish_pocket_streams(voice, stop_speech, start_cleanup)
     if mlx:
         consume = model._stream_tokens

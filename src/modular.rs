@@ -12,7 +12,7 @@ pub(crate) use chat::{Server, Session};
 
 use crate::{
     assets, library,
-    link::AppVoices,
+    link::{AppVoices, pocket_voices},
     profiles::{self, Download},
     progress::{self, Step},
 };
@@ -355,7 +355,7 @@ fn prefetch_models(selected: &[&ModelFile], root: &Path, offline: bool) -> Resul
 }
 
 /// Offline, a missing or damaged file needs one start that may download. `pull` is not enough:
-/// it fetches no voice other than the model's own.
+/// it does not fetch every voice that `--voice` can name.
 fn missing(id: &str, offline: bool, error: anyhow::Error) -> anyhow::Error {
     if offline {
         error.context(format!(
@@ -1237,6 +1237,9 @@ pub struct Voices {
     selected: Option<profiles::Voice>,
     /// Environment variable and weight profile for each local reader.
     readers: Vec<(&'static str, &'static str)>,
+    /// Whether an app can choose a voice. It names one only once the runner is up, so the files of
+    /// all that it can name are prepared before.
+    apps: bool,
     /// Only a server with a built-in default offers voices to visitors.
     pub(crate) public: Option<String>,
     /// The private voice that a server offers to clients with the key.
@@ -1267,6 +1270,7 @@ impl Voices {
         Self {
             selected,
             readers,
+            apps: true,
             public: None,
             share: None,
         }
@@ -1310,8 +1314,7 @@ impl Voices {
         Self {
             public: public_voices(model, selected.as_ref(), language, pipeline, cache),
             selected,
-            readers: Vec::new(),
-            share: None,
+            ..Self::default()
         }
     }
 
@@ -1327,8 +1330,8 @@ impl Voices {
         Ok(self)
     }
 
-    /// The voices that an app on the private link can choose. Qwen3-TTS, Kokoro, KittenTTS and
-    /// Phonon take a voice for one session. Every other engine keeps the one it started with.
+    /// The voices that an app on the private link can choose. Qwen3-TTS, Kokoro, KittenTTS, Phonon
+    /// and Pocket TTS take a voice for one session. Every other engine keeps the one it started with.
     pub(crate) fn for_apps(
         &self,
         id: &'static str,
@@ -1374,6 +1377,7 @@ impl Voices {
                 .flat_map(|(name, id)| [*name, *id])
                 .collect(),
             Some("phonon") => catalog.phonon.iter().map(|voice| voice.name).collect(),
+            Some("pocket-tts") => pocket_voices().collect(),
             _ => Vec::new(),
         };
         let offered = |name| {
@@ -1594,14 +1598,17 @@ impl ModelFile {
 }
 
 /// The profiles whose files `id` reads: its own, any local clone readers,
-/// and the voice state of a Pocket TTS preset it does not start with. The
-/// runner reads one voice state per Pocket TTS profile, so each other preset has a profile of
-/// its own, `<id>/<voice>`, and only the voice chosen is downloaded.
+/// and the voice states of the Pocket TTS presets it does not start with. The
+/// runner starts with one voice state per Pocket TTS profile, so each other preset has a profile of
+/// its own, `<id>/<voice>`. Only the voice chosen and those that an app can choose are downloaded.
 fn owners(id: &str, voices: &Voices) -> Vec<String> {
-    let preset = profiles::pocket(id)
-        .zip(voices.selected.as_ref())
-        .filter(|((_, own), (name, _))| own != name)
-        .map(|(_, (name, _))| format!("{id}/{name}"));
+    let own = profiles::pocket(id).map(|(_, own)| own);
+    let chosen = voices.selected.as_ref().map(|(name, _)| name.as_str());
+    let for_apps: Vec<_> = pocket_voices().filter(|_| voices.apps).collect();
+    let presets = (profiles::catalog().pocket.iter())
+        .filter(|&&name| own.is_some_and(|own| own != name))
+        .filter(|&&name| chosen == Some(name) || for_apps.contains(&name))
+        .map(|name| format!("{id}/{name}"));
     [id.to_owned()]
         .into_iter()
         .chain(
@@ -1610,7 +1617,7 @@ fn owners(id: &str, voices: &Voices) -> Vec<String> {
                 .iter()
                 .map(|(_, profile)| (*profile).to_owned()),
         )
-        .chain(preset)
+        .chain(presets)
         .collect()
 }
 
@@ -4417,10 +4424,11 @@ with open(folder + "/copies", "a") as copies:
                 16,
             ),
             ("phonon:31m-en", None, None, "", "default", 37),
+            ("pocket-tts:english_2026-10", None, None, "", "alba", 19),
+            ("pocket-tts:french_24l", None, None, "", "estelle", 19),
+            // A person can start with a voice that apps cannot choose.
+            ("pocket-tts:french", Some("jean"), None, "", "jean", 19),
             // These speak with the voice they started with, whatever a session asks for.
-            ("pocket-tts:english_2026-10", None, None, "", "alba", 0),
-            ("pocket-tts:french_24l", None, None, "", "estelle", 0),
-            ("pocket-tts:french", Some("lola"), None, "", "lola", 0),
             ("supertonic:3", Some("f2"), Some("fr"), "", "f2", 0),
             ("mms-tts:eng", None, None, "", "default", 0),
             // Neither a name nor a path of the person's own.
@@ -4472,6 +4480,11 @@ with open(folder + "/copies", "a") as copies:
                     assert_eq!(speaking, asked.to_lowercase(), "{id} {startup:?}");
                 }
             }
+        }
+        let pocket = voices("pocket-tts:english_2026-10", None, None, "");
+        assert_eq!(pocket.speaking(Some(&"Eve".into())), "eve");
+        for asked in ["cosette", "jean", "nobody"] {
+            assert_eq!(pocket.speaking(Some(&asked.into())), "alba");
         }
         fs::remove_dir_all(cache).unwrap();
     }
@@ -5635,7 +5648,7 @@ print(script["kind"](script["cloned"](script["OWN"])), *options)
     }
 
     #[test]
-    fn a_pocket_preset_downloads_only_its_own_voice_state() -> Result<()> {
+    fn a_pocket_profile_downloads_the_chosen_voice_and_those_for_apps() -> Result<()> {
         let root = env::temp_dir().join(format!("boubou-pocket-voice-{}", std::process::id()));
         let cache = root.join("cache");
         fs::create_dir_all(&root)?;
@@ -5649,25 +5662,28 @@ print(script["kind"](script["cloned"](script["OWN"])), *options)
             file("estelle", id),
             file("lola", "pocket-tts:french_24l/lola"),
             file("jean", "pocket-tts:french_24l/jean"),
-            file("other", "pocket-tts:german/lola"),
+            file("eve", "pocket-tts:french_24l/eve"),
+            file("other", "pocket-tts:german/eve"),
         ]);
         fs::write(root.join("models.json"), files.to_string())?;
-        let paths = |voice: Option<&str>| -> Result<Vec<String>> {
-            let voice = voice.map(|name| (name.to_owned(), "French"));
-            let files = needed(
-                id,
-                &Voices::serve(profiles::Model::Modular(id), voice, None, &[], &cache),
-                &root,
-            )?;
-            Ok(files
-                .into_iter()
-                .map(|f| f.path.display().to_string())
-                .collect())
+        let selected = |voice: Option<&str>| voice.map(|name| (name.to_owned(), "French"));
+        let paths = |voices: Voices| -> Result<Vec<String>> {
+            let files = needed(id, &voices, &root)?.into_iter();
+            Ok(files.map(|f| f.path.display().to_string()).collect())
         };
+        let serve = |voice| {
+            let model = profiles::Model::Modular(id);
+            paths(Voices::serve(model, selected(voice), None, &[], &cache))
+        };
+        let run = |voice| paths(Voices::local(id, selected(voice), &cache));
         let result = (|| -> Result<()> {
-            assert_eq!(paths(None)?, ["model", "estelle"]);
-            assert_eq!(paths(Some("estelle"))?, ["model", "estelle"]);
-            assert_eq!(paths(Some("lola"))?, ["model", "estelle", "lola"]);
+            assert_eq!(serve(None)?, ["model", "estelle"]);
+            assert_eq!(serve(Some("estelle"))?, ["model", "estelle"]);
+            assert_eq!(serve(Some("lola"))?, ["model", "estelle", "lola"]);
+            // An app can ask this one for another voice at any time.
+            assert_eq!(run(None)?, ["model", "estelle", "eve"]);
+            assert_eq!(run(Some("eve"))?, ["model", "estelle", "eve"]);
+            assert_eq!(run(Some("jean"))?, ["model", "estelle", "jean", "eve"]);
             let phonon = ("Zoey".to_owned(), "English");
             assert_eq!(
                 owners(

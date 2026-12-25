@@ -514,8 +514,8 @@ Name a voice in `voices` under the engine that speaks, which is the part before 
 | --- | --- |
 | `qwen3-tts` | Its nine built-in speakers, such as `ryan` |
 | `kokoro`, `kitten-tts`, `phonon` | The names that `--voice` accepts, if they speak the language of the startup voice. Write a Phonon name with its spaces, such as `Old Mortlake`. |
-| `pocket-tts` on Windows | `alba`, `marius`, `javert`, `fantine`, `eponine`, `azelma`, `anna`, `vera`, `charles`, `paul`, `george`, `mary`, `jane`, `michael`, `eve`, `bill_boerst`, `peter_yearsley`, `stuart_bell`, `caro_davy`. The startup voice is `alba`. |
-| Every other engine, and `pocket-tts` elsewhere | Only the startup voice |
+| `pocket-tts` | `alba`, `marius`, `javert`, `fantine`, `eponine`, `azelma`, `anna`, `vera`, `charles`, `paul`, `george`, `mary`, `jane`, `michael`, `eve`, `bill_boerst`, `peter_yearsley`, `stuart_bell`, `caro_davy` |
+| Every other engine | Only the startup voice |
 
 If the person started BouBou with a cloned voice or a recording, only that voice speaks. BouBou declines any other name and every path: the startup voice speaks, the rest of the session starts normally, and the local log has one line without your text.
 

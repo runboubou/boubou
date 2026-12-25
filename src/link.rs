@@ -97,9 +97,8 @@ pub(crate) enum Ready {
 /// Picks a model set from those that an app names, or says why it cannot have any.
 type Choose = fn(&[String]) -> Result<&'static str, Refusal>;
 
-/// Pocket's voices in the Windows runner, which reads the same file.
-#[cfg(any(windows, test))]
-fn pocket_voices() -> impl Iterator<Item = &'static str> {
+/// The Pocket voices that an app can choose. The Windows runner reads the same file.
+pub(crate) fn pocket_voices() -> impl Iterator<Item = &'static str> {
     let voices = include_str!("../packaging/qwen/windows/pocket_voices.json");
     let voices: std::collections::BTreeMap<_, serde::de::IgnoredAny> =
         serde_json::from_str(voices).expect("the voices are JSON");

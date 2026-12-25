@@ -123,7 +123,11 @@ impl Setup for Installation {
         );
         check_cancel(stop)?;
         let dir = self.contents.join("Resources/qwen");
-        let mut files = needed(profile, &Voices::default(), &dir)?;
+        let voices = Voices {
+            apps: true,
+            ..Voices::default()
+        };
+        let mut files = needed(profile, &voices, &dir)?;
         // Nothing here takes held speech.
         files.retain(|file| !file.recognizes());
         // The desktop owner serializes optional writes separately. A retiring

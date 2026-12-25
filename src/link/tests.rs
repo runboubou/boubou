@@ -5301,34 +5301,47 @@ fn a_paused_game_gets_each_answer_once_when_it_resumes() {
 }
 
 #[test]
-fn an_app_on_windows_can_choose_any_voice_in_the_runner() {
-    for voice in pocket_voices() {
-        assert_eq!(windows_voice(json!({"pocket-tts": voice})).1, voice);
-    }
-    for (voices, sent, speaks) in [
-        (json!({"pocket-tts": "eve"}), Some("eve"), "eve"),
-        (
-            json!({"kokoro": "af_heart", "pocket-tts": "Eve"}),
-            Some("eve"),
-            "eve",
-        ),
-        (json!({"pocket-tts": "alba"}), None, "alba"),
-        // The runner leaves out a voice for noncommercial use only.
-        (json!({"pocket-tts": "cosette"}), None, "alba"),
-        (json!({"kokoro": "eve"}), None, "alba"),
-        (json!({}), None, "alba"),
-    ] {
-        let output = sent.map(|voice| json!({"voice": voice}));
-        assert_eq!(windows_voice(voices), (output, speaks.into()));
+fn an_app_can_choose_the_same_pocket_voices_on_every_computer() {
+    let windows = || Ready::t1(false);
+    #[cfg(unix)]
+    let modular = || {
+        let (id, voices) = (desktop::PROFILE, crate::modular::Voices::default());
+        Ready::modular(id, id, voices.for_apps(id, false, &[]))
+    };
+    let runners: &[fn() -> Ready] = &[
+        windows,
+        #[cfg(unix)]
+        modular,
+    ];
+    for ready in runners {
+        for voice in pocket_voices() {
+            assert_eq!(speaker(ready(), json!({"pocket-tts": voice})).1, voice);
+        }
+        for (voices, sent, speaks) in [
+            (json!({"pocket-tts": "eve"}), Some("eve"), "eve"),
+            (
+                json!({"kokoro": "af_heart", "pocket-tts": "Eve"}),
+                Some("eve"),
+                "eve",
+            ),
+            (json!({"pocket-tts": "alba"}), None, "alba"),
+            // An app cannot choose a voice for noncommercial use only.
+            (json!({"pocket-tts": "cosette"}), None, "alba"),
+            (json!({"kokoro": "eve"}), None, "alba"),
+            (json!({}), None, "alba"),
+        ] {
+            let output = sent.map(|voice| json!({"voice": voice}));
+            assert_eq!(speaker(ready(), voices), (output, speaks.into()));
+        }
     }
 }
 
-/// The speech output that the Windows runner gets for these `voices`, and who speaks by the welcome.
-fn windows_voice(voices: Value) -> (Option<Value>, String) {
+/// The speech output that the runner gets for these `voices`, and who speaks by the welcome.
+fn speaker(ready: Ready, voices: Value) -> (Option<Value>, String) {
     let mut hello = vectors("valid.json")[1].clone();
     (hello["v"], hello["voice_id"]) = (json!(2), json!(true));
     hello["voices"] = voices;
-    let mut game = Game::with_hello(Ready::t1(false), vec![], hello);
+    let mut game = Game::with_hello(ready, vec![], hello);
     let output = game.runner.sessions[0]["audio"].get("output").cloned();
     let mail = game.mail();
     let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();

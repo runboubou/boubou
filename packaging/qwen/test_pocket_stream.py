@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # Python does not add this folder with -I, as in CI.
 sys.path.insert(0, str(Path(__file__).parent))
@@ -154,6 +154,26 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
             spoken.clear()
             self.assertEqual(len(list(speaker.process(item))), 1)
             self.assertEqual((spoken, item.text), ([said], "Call 555-0142."))
+
+    async def test_each_session_hears_the_voice_it_chose(self):
+        model = SimpleNamespace(get_state_for_audio_prompt=Mock(side_effect="state of {}".format))
+        speaker = SimpleNamespace(model=model, voice="/embeddings/alba.safetensors", voice_state="state of alba")
+        speaker.process = lambda item: iter([speaker.voice_state])
+        voice.follow_pocket_voice(speaker)
+
+        def heard(audio):
+            config = SimpleNamespace(session=SimpleNamespace(audio=audio))
+            return list(speaker.process(SimpleNamespace(runtime_config=config)))
+
+        for asked, name in (("eve", "eve"), (None, "alba"), ("eve", "eve"), ("mary", "mary"), (None, "alba")):
+            self.assertEqual(heard(SimpleNamespace(output=SimpleNamespace(voice=asked))), [f"state of {name}"])
+        # Later sentences use a loaded voice again.
+        self.assertEqual([call.args[0] for call in model.get_state_for_audio_prompt.call_args_list], ["eve", "mary"])
+        for audio in (None, SimpleNamespace(output=None)):
+            self.assertEqual(heard(audio), ["state of alba"])
+        # A line without a session, and the end of a reply.
+        for item in (SimpleNamespace(runtime_config=None), SimpleNamespace()):
+            self.assertEqual(list(speaker.process(item)), ["state of alba"])
 
     async def test_pcm_and_first_error(self):
         model = Model()
