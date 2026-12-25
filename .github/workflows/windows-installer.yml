@@ -391,21 +391,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-runtime
-      - name: Put the signed files into the runtime
-        env:
-          UNSIGNED: ${{ needs.runtime.outputs.sha256 }}
-          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
+      - name: Build the unsigned runtime again
         run: |
           set -euo pipefail
-          echo "$UNSIGNED  runtime.tar" | sha256sum -c -
-          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
-          mkdir plan signed
-          tar -xf runtime.tar -C plan
-          tar -xf runtime-signed.tar -C signed
-          rm runtime.tar runtime-signed.tar
-          python -B packaging/qwen/windows/build_runtime.py runner/py
+          python -B packaging/qwen/windows/build_runtime.py runner/py --downloads downloads
           python -B packaging/qwen/windows/build_llama.py runner/llm
-          python -B desktop/packaging/windows/runtime.py lay plan signed runner
       - name: Add the models
         env:
           HF_HUB_OFFLINE: '1'
@@ -419,11 +409,38 @@ jobs:
           rm qwen
           fetch nemo "$(cd packaging/qwen/windows && python -B -c \
             'import os, parakeet as p; print(f"https://huggingface.co/{p.MODEL}/resolve/{p.REVISION}/{os.path.basename(p.MODEL)}.nemo", end="")')"
-          # Converting the weights also shows that the signed Python and PyTorch run.
           runner/py/python.exe -I -B packaging/qwen/windows/build_parakeet.py nemo runner/stt
           rm nemo
           python -B packaging/qwen/windows/build_pocket.py runner/tts
           python -B packaging/qwen/windows/build_vad.py runner/vad
+      # The inventory compares each file with its upstream digest, so it comes before our signatures.
+      # It refuses an unknown, changed or missing file, and a license gap that licenses.json does not list.
+      - name: Account for every file and add the license texts
+        run: |
+          set -euo pipefail
+          python -B packaging/qwen/windows/build_inventory.py downloads/wheels downloads/sources runner review
+          python -B packaging/qwen/windows/build_licenses.py collect review runner/py/licenses
+          rm -r downloads
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-runner-inventory
+          path: review
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Put the signed files into the runner
+        env:
+          UNSIGNED: ${{ needs.runtime.outputs.sha256 }}
+          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$UNSIGNED  runtime.tar" | sha256sum -c -
+          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
+          mkdir plan signed
+          tar -xf runtime.tar -C plan
+          tar -xf runtime-signed.tar -C signed
+          rm runtime.tar runtime-signed.tar
+          python -B desktop/packaging/windows/runtime.py lay plan signed runner
       - name: Pack the runner
         id: pack
         run: |
@@ -470,6 +487,8 @@ jobs:
         with:
           name: windows-signatures
           path: evidence
+      - name: Refuse license texts that are still missing
+        run: python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
       - name: Check that players would get only the verified BouBou Setup
         env:
           SETUP: ${{ needs.sign.outputs.sha256 }}

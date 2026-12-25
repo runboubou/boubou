@@ -96,6 +96,7 @@ def lay(planned, signed, runner):
 
 def pack(signed, runner, output):
     """Write the archive and index of a complete runner whose executable files are exactly the signed ones."""
+    stage.require((runner / "py/licenses/components.json").is_file(), "The runner has no license texts")
     found = set()
     for path in sorted(path for part in ("llm", "py") for path in (runner / part).rglob("*") if path.is_file()):
         with path.open("rb") as file:
