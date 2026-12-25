@@ -357,7 +357,7 @@ On macOS and Linux, with `truncation: "auto"`, an automatic reply to speech that
 - If the latest turn does not fit even alone, the reply fails with `input_too_long` and nothing is removed. A later turn that fits is answered, and can remove the one that failed.
 - With `truncation: "disabled"`, nothing is removed to make room. The reply fails with `input_too_long` until you delete items yourself.
 
-Unlike OpenAI, `"auto"` covers only automatic replies to speech. A `session.update`, `conversation.item.create` or `response.create` that does not fit is [refused](#realtime-context-limit) and removes nothing. Near the limit, that can be the result of a call. Delete old items, then send it again. An app that only types and never deletes items gets `input_too_long` once the context is full.
+Unlike OpenAI, `"auto"` covers only automatic replies to speech. A `session.update`, `conversation.item.create` or `response.create` that does not fit is [refused](#realtime-context-limit) and removes nothing. Near the limit, that can be the result of a call. Delete old items, then send it again. An app that requests its replies with `response.create` and never deletes items gets `input_too_long` once the context is full. That includes typed input and [committed speech](#requesting-a-reply-to-committed-speech) with `turn_detection: null`.
 
 Until then every message stays word for word, however many there are. Earlier versions summarized a conversation above 30 user messages without an event. To keep old facts, summarize them yourself before the context is full:
 
