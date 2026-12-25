@@ -69,8 +69,9 @@ pub fn main() -> ExitCode {
                 _ => None,
             });
             let served = match (model.as_deref(), mode, source) {
-                (None, _, source) => interrupt::watch()
-                    .and_then(|stopped| boubou_server::windows::local(source, stopped)),
+                (None, _, source) => interrupt::watch().and_then(|stopped| {
+                    boubou_server::windows::local(source, stopped, std::io::stdout())
+                }),
                 (
                     Some(boubou_runtime::models::POCKET_SPEECH_PROFILE),
                     Some(mode),

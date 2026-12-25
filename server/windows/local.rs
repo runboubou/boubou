@@ -34,7 +34,7 @@ struct Service {
     stop: Arc<AtomicBool>,
 }
 
-pub fn serve(source: Option<Source>, stop: Arc<AtomicBool>) -> Result<()> {
+pub fn serve(source: Option<Source>, stop: Arc<AtomicBool>, mut output: impl Write) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_PORT))
         .context("Cannot bind the local API on 127.0.0.1:2682.")?;
     listener.set_nonblocking(true)?;
@@ -51,9 +51,8 @@ pub fn serve(source: Option<Source>, stop: Arc<AtomicBool>) -> Result<()> {
         pool: Pool::new(u64::MAX),
         stop,
     };
-    // A tray app has no console.
     let _ = writeln!(
-        io::stdout().lock(),
+        output,
         "Ready: http://127.0.0.1:{DEFAULT_PORT}/v1\nAPI key file: {}",
         path.display()
     );
