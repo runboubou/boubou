@@ -274,6 +274,11 @@
       "LICENSE": {
         "url": "https://raw.githubusercontent.com/huggingface/tokenizers/301277072263fb3830eb66eec7e47adadf76f1dc/LICENSE",
         "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.99.0-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.99.0-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27"
       }
     }
   },
@@ -301,6 +306,82 @@
         "unicode-ident-1.0.16", "unindent-0.2.3", "windows-targets-0.52.6", "windows_x86_64_msvc-0.52.6",
         "zerocopy-0.8.25"
       ]
+    },
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.86.0-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.86.0-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "51bd8b70710bb391f64a92a9ba55a2f4425950eeea4793a9c2877a76fce3fa3f"
+      }
+    }
+  },
+  "hf_xet-1.8.2-cp38-abi3-win_amd64.whl": {
+    "sha256": "314b8ad7f03acfa754cbe42f4e3776da9b5f5e53ee833a5de529ed098cceaaa2",
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.100.1-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.100.1-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799"
+      }
+    }
+  },
+  "jiter-0.19.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "7b9107bb4ec6889f943c948d69cee0f0ef64f5c5a7f6a8a6a6c5f23e8ff5f557",
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.99.1-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.99.1-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27"
+      }
+    }
+  },
+  "orjson-3.13.0-cp311-cp311-win_amd64.whl": {
+    "sha256": "a0377d6962fa431c93ecd78fdea771bb62ec545b24ee0c5d4e32acf2260af259",
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/2026-10-01/rustc-nightly-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-nightly-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799"
+      }
+    }
+  },
+  "pydantic_core-2.50.5-cp311-cp311-win_amd64.whl": {
+    "sha256": "d4ebf349b1b60049e80df5d9ea6725b1b7e434a7d006474b0f664fa72a6b3c75",
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.100.0-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.100.0-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799"
+      }
+    }
+  },
+  "rpds_py-2026.9.1-cp311-cp311-win_amd64.whl": {
+    "sha256": "ce4d4f52e2a4324396caddbd45a97d8d7be5f42edd25d2355282a9c34f9b2f7f",
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.98.1-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.98.1-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "68129500b616d5838629e68f55ff3aed5e096dacf60ce9eb41bbe599a563afa6"
+      }
+    }
+  },
+  "safetensors-0.8.0-cp310-abi3-win_amd64.whl": {
+    "sha256": "096ec1a98435df7beb08853bb5aa9081a84f23d0adc67ed1a0a10550f608373f",
+    "texts": {
+      "COPYRIGHT-library.html": {
+        "url": "https://static.rust-lang.org/dist/rustc-1.95.0-x86_64-pc-windows-msvc.tar.xz",
+        "member": "rustc-1.95.0-x86_64-pc-windows-msvc/rustc/share/doc/rust/COPYRIGHT-library.html",
+        "sha256": "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1"
+      }
+    }
+  },
+  "brotli-8.0.1.crate": {
+    "sha256": "9991eea70ea4f293524138648e41ee89b0b2b12ddef3b255effa43c8056e0e0d",
+    "texts": {
+      "LICENSE.BSD-3-Clause": {
+        "url": "https://raw.githubusercontent.com/dropbox/rust-brotli/a017e2d0c02ac9539be8594aaa821f864bb69669/LICENSE.BSD-3-Clause",
+        "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+      }
     }
   },
   "alloc-stdlib-0.2.2.crate": {

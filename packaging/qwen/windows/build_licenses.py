@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 LIST = HERE / "licenses.json"
 INDEX = "components.json"
 CRATES = "Rust crates"
+RUST = "COPYRIGHT-library.html"  # The Rust project's own list of the notices for its standard library.
 NAMES = re.compile(r"licen[cs]e|copying|copyright|notice", re.IGNORECASE)
 # What such a file may be called. Nothing here is a program for Windows, or for the tool that signs.
 TEXT = re.compile(r"(un)?(licen[cs]es?|copying|copyrights?|notices?)([-_][\w-]+(\.\d+)*(_[\w-]+)?)?"
@@ -46,8 +47,12 @@ def download(url):
 def fetch(text):
     data = download(text["url"])
     if member := text.get("member"):
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            data = archive.read(member)
+        if text["url"].endswith(".tar.xz"):
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as archive:
+                data = archive.extractfile(member).read()
+        else:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                data = archive.read(member)
     if hashlib.sha256(data).hexdigest() != text["sha256"]:
         raise ValueError(f"SHA-256 mismatch: {text['url']}")
     return data
@@ -163,6 +168,10 @@ def check(review, reviewed):
                     if name.endswith((".whl", ".crate")) or name.startswith("py/Lib/site-packages/")}
 
     problems = [f"No license text, and not in {LIST.name}: {name}" for name in sorted(gaps - reviewed.keys())]
+    for name in sorted(wheels):
+        item = reviewed.get(name, {})
+        if RUST not in item.get("texts", {}) and not item.get("missing"):
+            problems.append(f"It holds Rust's standard library, but its {RUST} is not in {LIST.name}: {name}")
     for name, item in reviewed.items():
         if name not in found:
             problems.append(f"In {LIST.name}, but not in the runner: {name}")
