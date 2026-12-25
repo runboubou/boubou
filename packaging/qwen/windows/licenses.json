@@ -34,11 +34,12 @@
   },
   "Visual C++": {
     "sha256": "40d09d7e3ee369b84c7fb47cb76e773c54f2614e24d72fbcbf38a3821f67f86b",
-    "missing": "The VSIX and its manifest hold no license text. Microsoft publishes the terms of its redistributable files apart from this package, on pages without a fixed version. The private msvcp140 copies in the llvmlite, numpy, pandas and soxr wheels come without a text too."
-  },
-  "NLTK punkt_tab": {
-    "sha256": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
-    "missing": "At this revision NLTK lists the Punkt models as data without a license, and says that each data package needs a license of its own."
+    "texts": {
+      "crtlicense.txt": {
+        "url": "https://raw.githubusercontent.com/python/cpython/26badd80b6dc7786cd8fb63c3608a31f04754219/PC/crtlicense.txt",
+        "sha256": "3c71b3ae243121f6f227374cd1ef7c59ed07b1969b330d0e947f91a3a1b3fd73"
+      }
+    }
   },
   "NLTK averaged_perceptron_tagger_eng": {
     "sha256": "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
@@ -500,6 +501,52 @@
   },
   "py/Lib/site-packages/torch/lib/torch_cpu.dll": {
     "sha256": "aaba404407adac72936d9e15e8c1457c85b894c973db773341c9f995ebb3159e",
-    "missing": "PyTorch links Intel's Math Kernel Library into this file. The wheel has no text for it and does not name its version."
+    "texts": {
+      "LICENSE.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.dist-info/LICENSE.txt",
+        "sha256": "7721633d0ddff43fae25ebfd405f8166a0ce730cbcec44f2f3ad9d5eb8ac9a6f"
+      },
+      "third-party-programs.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs.txt",
+        "sha256": "6fb57367c2107b8b3347e0e9db10d368c7b9ea898a08132b2f841b24b86f076f"
+      },
+      "third-party-programs-safestring.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-safestring.txt",
+        "sha256": "415000d1887939ffc6826e0ed3f099cebcab6aaeda2da0acb017110a456b3d42"
+      },
+      "third-party-programs-oneTBB.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-oneTBB.txt",
+        "sha256": "d507da4fffae647ebc1bbb7e12cc5cca8087d36b0d78cc75caa96cae37688cb1"
+      },
+      "third-party-programs-openmp.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-openmp.txt",
+        "sha256": "8fdfbbdfed13bca3641da35182e7ee1bb92a99f302ce8b0deb981ac1f18adee2"
+      },
+      "third-party-programs-oneMath.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-oneMath.txt",
+        "sha256": "2ba4e9858c253331691370f4e8e3899ca6a5baa20907f189f5970635870b860d"
+      },
+      "third-party-programs-IntelMPI.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-IntelMPI.txt",
+        "sha256": "82fa46762c37662a52ab9df58781813c1dc6c268ae2b6f9cf2d83183e706aa09"
+      },
+      "third-party-programs-benchmarks.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-benchmarks.txt",
+        "sha256": "1f1224af12a7d3e51150ce6f762e32472076a31f6e44db41d3b651a7fa20f2f5"
+      },
+      "third-party-programs-level-zero.txt": {
+        "url": "https://files.pythonhosted.org/packages/1b/7f/732bd62f4ce4ddcbf97003efa856fcafc99c29e6b05deb0c1bb9cb85bdc4/onemkl_license-2025.3.1-py2.py3-none-win_amd64.whl",
+        "member": "onemkl_license-2025.3.1.data/data/share/doc/mkl/licensing/third-party-programs-level-zero.txt",
+        "sha256": "cfe7d2ba4b4cd53271c7f91937e906256c0f14ea62ba33ffb556664b8d39aa59"
+      }
+    }
   }
 }

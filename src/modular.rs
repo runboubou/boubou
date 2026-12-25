@@ -1549,11 +1549,7 @@ pub fn doctor(id: &str, cache: &Path) -> Result<()> {
         }
     );
     model_assets(id, &root, &dir, None)?;
-    ensure!(
-        ready,
-        "Run `{} pull {id}` while online.",
-        crate::update::program()
-    );
+    ensure!(ready, "Run `boubou pull {id}` while online.");
     Ok(())
 }
 
@@ -1918,11 +1914,7 @@ fn verify_selected<'a>(
             }
         }
     }
-    ensure!(
-        ready,
-        "Run `{} pull {id}` while online.",
-        crate::update::program()
-    );
+    ensure!(ready, "Run `boubou pull {id}` while online.");
     let listed: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
     integrity::model_snapshots(root, &listed, &selected)
 }

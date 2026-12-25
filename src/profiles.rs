@@ -707,8 +707,7 @@ impl Model {
                 let unaccepted = crate::modular::unaccepted(cache);
                 if unaccepted.iter().any(|name| name.eq_ignore_ascii_case(voice)) {
                     format!(
-                        "{voice} is read by OmniVoice, whose model allows noncommercial use only. Read and accept its terms first: {} voices --accept-noncommercial",
-                        crate::update::program()
+                        "{voice} is read by OmniVoice, whose model allows noncommercial use only. Read and accept its terms first: boubou voices --accept-noncommercial"
                     )
                 } else {
                     format!("No voice is named {voice}. Choose from: {names}.")

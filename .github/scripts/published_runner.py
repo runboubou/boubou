@@ -1,4 +1,4 @@
-"""Point a freshly built runner's manifest at the identical runner a release already published."""
+"""Point a freshly built runner's manifest at the identical runner a release already published, if there is one."""
 
 import argparse
 import json
@@ -18,7 +18,7 @@ TAIL = 1024
 
 
 class RunnerError(ValueError):
-    """No published runner can stand in for this build."""
+    """A published runner is not what GitHub or this build says it is."""
 
 
 def releases(repository):
@@ -28,7 +28,7 @@ def releases(repository):
 
 
 def find(releases, repository, sha256, size):
-    """The public address of the newest release asset with exactly these bytes, by GitHub's own record."""
+    """The public address of the newest release asset with exactly these bytes, by GitHub's own record, or None."""
     for release in releases:
         if release["draft"]:
             continue
@@ -39,7 +39,7 @@ def find(releases, repository, sha256, size):
             if asset["state"] != "uploaded" or asset["size"] != size or asset["browser_download_url"] != url:
                 raise RunnerError(f"GitHub's record of {url} is inconsistent")
             return url
-    raise RunnerError(f"No published release has a runner with SHA-256 {sha256}")
+    return None
 
 
 def check_range(url, archive):
@@ -57,12 +57,15 @@ def check_range(url, archive):
 
 
 def publish(output, repository, releases):
-    """Rewrite only the URL. The digests and source identity stay those of this build."""
+    """Rewrite only the URL. The digests and source identity stay those of this build. Without an identical runner,
+    keep the address where this version's release will put this one."""
     archive, manifest = output / "runner.tar.gz", output / "runtime.json"
     runtime = json.loads(manifest.read_text())
     if digest(archive) != runtime["sha256"] or archive.stat().st_size != runtime["size"]:
         raise RunnerError("The built runner does not match its manifest")
     url = find(releases, repository, runtime["sha256"], runtime["size"])
+    if url is None:
+        return None
     check_range(url, archive)
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         download(url, runtime["sha256"], Path(temporary) / "runner.tar.gz")
@@ -76,7 +79,7 @@ def main():
     parser.add_argument("output", type=Path, help="directory that build_runner.py filled")
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
-    print(publish(args.output.resolve(), repository, releases(repository)))
+    print(publish(args.output.resolve(), repository, releases(repository)) or "")
 
 
 if __name__ == "__main__":

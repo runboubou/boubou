@@ -179,9 +179,8 @@ fn ready_in(data: &Path, folder: &Path) -> Result<()> {
     let own = folder == data.join("voices");
     ensure!(
         own || folder.parent().is_some_and(Path::is_dir),
-        "The folder that keeps your voices, {}, is missing. Connect its drive, or choose another with `{} voices --folder <path>`.",
-        folder.display(),
-        crate::update::program()
+        "The folder that keeps your voices, {}, is missing. Connect its drive, or choose another with `boubou voices --folder <path>`.",
+        folder.display()
     );
     fs::create_dir_all(folder)
         .with_context(|| format!("Cannot make the folder {}", folder.display()))
@@ -584,21 +583,15 @@ fn same(a: &Path, b: &Path) -> bool {
 const MADE: &str = "#!/bin/sh\n# Made by Boubou for the voice";
 
 /// The local command shown by `voices` and the editor, and run by Finder.
-fn talk(program: &str, name: &str, elsewhere: &str) -> String {
-    format!("{program} run {} --voice {name}{elsewhere}", model())
+fn talk(name: &str, elsewhere: &str) -> String {
+    format!("boubou run {} --voice {name}{elsewhere}", model())
 }
 
 /// What `<name>.command` holds: double-clicked in Finder, Terminal talks with the voice. The
-/// person's own login shell starts Boubou, so it finds npx as their terminal does. `elsewhere`
+/// person's own login shell starts Boubou, so it finds `boubou` as their terminal does. `elsewhere`
 /// finds the voice's folder.
 fn launcher(name: &str, elsewhere: &str) -> String {
-    let program = crate::update::program();
-    // npx would first ask whether to install Boubou, in a window opened for talking.
-    let program = match program.strip_prefix("npx ") {
-        Some(package) => format!("npx --yes {package}"),
-        None => program.to_owned(),
-    };
-    let talk = talk(&program, name, elsewhere);
+    let talk = talk(name, elsewhere);
     let talk = shlex::try_quote(&talk).map_or_else(|_| talk.clone(), |quoted| quoted.into_owned());
     format!(
         "{MADE} {name}. Double-click it to talk with {name}; close the window to stop.\n\
@@ -807,7 +800,7 @@ pub fn listing(folder: &Path) -> Value {
         .voices
         .iter()
         .map(|voice| {
-            let command = talk(crate::update::program(), &voice.name, &elsewhere);
+            let command = talk(&voice.name, &elsewhere);
             let reader = crate::modular::reader(voice.speaks());
             json!({
                 "name": voice.name,
@@ -856,8 +849,7 @@ pub fn print(folder: &Path) {
     }
     if scan.voices.is_empty() && scan.unheard.is_empty() {
         println!(
-            "\nNo voices yet. Clone one with `{} clone`, or put a WAV file of one voice here.",
-            crate::update::program()
+            "\nNo voices yet. Clone one with `boubou clone`, or put a WAV file of one voice here."
         );
     }
     for voice in &scan.voices {
@@ -866,12 +858,11 @@ pub fn print(folder: &Path) {
             println!("  Read by OmniVoice: noncommercial use only (CC BY-NC 4.0).");
             if !accepted() {
                 println!(
-                    "  Accept its terms before it speaks: {} voices --accept-noncommercial",
-                    crate::update::program()
+                    "  Accept its terms before it speaks: boubou voices --accept-noncommercial"
                 );
             }
         }
-        let command = talk(crate::update::program(), &voice.name, &elsewhere(folder));
+        let command = talk(&voice.name, &elsewhere(folder));
         println!("  Talk   {command}");
         if let Some(launcher) = launcher_of(folder, &voice.name) {
             println!("  Or double-click {} in Finder.", launcher.display());
@@ -879,9 +870,8 @@ pub fn print(folder: &Path) {
     }
     if !scan.unheard.is_empty() {
         println!(
-            "\nWaiting for their words: {}. Open `{} clone` to write down what each says.",
-            scan.unheard.join(", "),
-            crate::update::program()
+            "\nWaiting for their words: {}. Open `boubou clone` to write down what each says.",
+            scan.unheard.join(", ")
         );
     }
     if !scan.attention.is_empty() {
@@ -1120,7 +1110,7 @@ mod tests {
         assert_eq!(model_for(gib(16)), "qwen3-tts:0.6b-customvoice");
         assert_eq!(model_for(gib(8)), "qwen3-tts:0.6b-customvoice");
         assert_eq!(model_for(None), "qwen3-tts:0.6b-customvoice");
-        assert!(talk("boubou", "me", "").contains(model()));
+        assert!(talk("me", "").contains(model()));
     }
 
     #[test]
