@@ -9,6 +9,7 @@ use crate::gaps::Meter;
 use crate::gaps::Stats;
 use crate::shared::link::app::App;
 use crate::trace::Refusal;
+use crate::windows::log;
 use anyhow::{Result, anyhow, ensure};
 use cpal::StreamInstant;
 use serde_json::{Value, json};
@@ -452,6 +453,7 @@ impl Conversation {
         now: Instant,
     ) -> Result<()> {
         ensure!(self.idle(sink)?, "Wait for the current reply to finish.");
+        log::released(None);
         for event in request(text) {
             runner.send_event(event)?;
         }

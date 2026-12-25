@@ -17,6 +17,7 @@ mod window;
 
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
+    log,
     verify::install::Release,
 };
 use clap::Parser;
@@ -107,10 +108,13 @@ pub fn main() -> ExitCode {
     {
         return ExitCode::SUCCESS;
     }
+    // Dropped last, so it also has what happens while the runner stops.
+    let _log = log::open(&folder.join("logs"));
     let runner = match runner {
         Ok(Some(runner)) => Some(runner),
         Ok(None) => release().map(|release| Runner::download(folder.join("runner"), release)),
         Err(trouble) => {
+            log::note(log::Event::Trouble(trouble));
             tray::explain(trouble);
             None
         }
@@ -141,7 +145,7 @@ pub fn main() -> ExitCode {
         .transpose()
     {
         Ok(link) => link,
-        Err(_) => return ExitCode::FAILURE,
+        Err(_) => return failed(),
     };
     let result = tray::run(false, background);
     if let Some(link) = link {
@@ -149,8 +153,14 @@ pub fn main() -> ExitCode {
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(_) => failed(),
     }
+}
+
+/// Without this line, the log would show an ordinary Quit.
+fn failed() -> ExitCode {
+    log::note(log::Event::Trouble(Trouble::Failed));
+    ExitCode::FAILURE
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -304,10 +314,12 @@ impl GameLink {
                         &tray::STATE,
                         &mut actions,
                     );
-                    served.map_err(|trouble| match runner.source {
-                        Source::Installed(..) => trouble,
-                        Source::Download(..) => trouble.repairable(),
-                    })
+                    served
+                        .map_err(|trouble| match runner.source {
+                            Source::Installed(..) => trouble,
+                            Source::Download(..) => trouble.repairable(),
+                        })
+                        .inspect_err(|trouble| log::note(log::Event::Trouble(*trouble)))
                 });
             })?;
         Ok(Self { stop, thread })

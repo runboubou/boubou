@@ -8,12 +8,18 @@ use super::{
     startup::{self, Keys, Startup},
     voice, window,
 };
-use crate::windows::console::{
-    ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status, Switch,
-    Trouble, VoiceOff,
+use crate::{
+    shared::link,
+    windows::console::{
+        ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status,
+        Switch, Trouble, VoiceOff,
+    },
 };
 use std::{
-    io, mem, ptr,
+    ffi::OsStr,
+    io, mem,
+    os::windows::ffi::OsStrExt,
+    ptr,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -40,8 +46,9 @@ use windows_sys::Win32::{
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
             GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
             GetWindowThreadProcessId, HICON, HMENU, IDI_APPLICATION, IsDialogMessageW, LoadIconW,
-            MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-            PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
+            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+            RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
             SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
             TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
             WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
@@ -65,6 +72,7 @@ const VOICE: usize = 7;
 const PAUSE: usize = 8;
 const RESUME: usize = 9;
 const SHOW_SETUP: usize = 10;
+const OPEN_REPORTS: usize = 11;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -284,8 +292,8 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 }
 
 /// The rows: the name and state, the connected game, what is wrong and what to do about it, the
-/// switches, then Quit. A connected app in the shared folder that asks for voice has a switch too.
-/// `unfinished` adds a row for the setup window.
+/// switches, the reports folder, then Quit. A connected app in the shared folder that asks for
+/// voice has a switch too. `unfinished` adds a row for the setup window.
 /// While games get no answer, `trouble` hides `state` and `voice_off`. `setup` shows without both.
 /// `actions` shows only while a game is connected.
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +389,9 @@ unsafe fn fill(
             AppendMenuW(menu, MF_STRING | checked | grayed, VOICE, label.as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let reports = wide("Open reports folder");
+        AppendMenuW(menu, MF_STRING, OPEN_REPORTS, reports.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
     }
 }
@@ -455,6 +466,8 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             // Settings comes to the front. If it can't open, this ends like Escape.
             START_WITH_WINDOWS if toggle_startup(window, &keys, startup) => {}
             MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
+            // The folder comes to the front, or a message that says why not.
+            OPEN_REPORTS => open_reports(window),
             // The dialog comes to the front, and gives the focus back when it closes.
             VOICE if change_voice(window, state, from, previous) => {}
             // A click elsewhere already moved the foreground where the person wanted it. After
@@ -522,15 +535,41 @@ fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
     false
 }
 
+/// Opens the folder that reports are saved in, or says why it can't.
+fn open_reports(window: HWND) {
+    let why = match link::reports_folder() {
+        Ok(folder) if open(window, folder.as_os_str()) => return,
+        Ok(_) => "Windows could not show the folder.".into(),
+        Err(error) => error.to_string(),
+    };
+    // On a thread of its own, so the menu and Quit still work.
+    let _ = thread::Builder::new()
+        .name("reports message".into())
+        .spawn(move || {
+            let text = wide(&format!(
+                "BouBou could not open %LOCALAPPDATA%\\BouBou\\reports.\n\n{why}"
+            ));
+            let title = wide("BouBou");
+            let style = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND;
+            // SAFETY: both texts are NUL-terminated and outlive the call.
+            unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
+        });
+}
+
 /// Opens this page of Windows Settings. `false` if Windows could not.
 fn open_settings(window: HWND, page: &str) -> bool {
-    let page = wide(page);
-    // SAFETY: the page name is NUL-terminated and outlives the call.
+    open(window, page.as_ref())
+}
+
+/// Opens a folder or a page of Windows Settings. `false` if Windows could not.
+fn open(window: HWND, target: &OsStr) -> bool {
+    let target: Vec<_> = target.encode_wide().chain([0]).collect();
+    // SAFETY: the target is NUL-terminated and outlives the call.
     let result = unsafe {
         ShellExecuteW(
             window,
             ptr::null(),
-            page.as_ptr(),
+            target.as_ptr(),
             ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
@@ -695,6 +734,8 @@ mod tests {
                 row("", 0),
                 row("Start with Windows", START_WITH_WINDOWS),
                 row("Action assistance", ACTION_ASSISTANCE),
+                row("", 0),
+                row("Open reports folder", OPEN_REPORTS),
                 row("", 0),
                 row("Quit BouBou", QUIT),
             ]
@@ -886,7 +927,7 @@ mod tests {
             let state = State::Connected(name.clone(), Some(switch.clone()), true);
             let said = rows(None, Some(&state), None);
             let mut expected = rows(None, Some(&State::Connected(name, None, true)), None);
-            let at = expected.len() - 2;
+            let at = expected.len() - 4;
             assert_eq!(expected[at - 1].1, ACTION_ASSISTANCE);
             expected.insert(at, row(&switch.label(), if fixed { 0 } else { VOICE }));
             assert_eq!(said, expected);

@@ -566,19 +566,134 @@ def with_pauses(text):
     return PAUSE.sub(pause, text)
 
 
+class _Piece(list):
+    """Upstream's [text, delivered samples, duration] of one spoken piece, and how loud each 10 ms of it is."""
+
+    pace = None  # Samples per character of the spaced text. Only a piece that was cancelled before its end has it.
+
+    def __init__(self, segment):
+        super().__init__(segment)
+        self.levels, self.rest = bytearray(), b""
+
+    def listen(self, pcm):
+        """Add the levels of this audio. Less than 10 ms of the audio itself waits for the next call."""
+        import numpy as np
+
+        pcm, frame = self.rest + pcm, SPEECH_RATE // 100
+        end = len(pcm) - len(pcm) % (2 * frame)
+        samples = np.frombuffer(pcm[:end], np.int16).astype(np.float32).reshape(-1, frame)
+        self.levels += (10 * np.log10((samples * samples).mean(1) + 0.1)).tobytes()
+        self.rest = pcm[end:]
+
+
+def _counted_pauses(text):
+    """The places where with_pauses() counts a pause, as [characters before it, characters up to its end]."""
+    found = [list(pause.span()) for pause in re.finditer(r"(?<=[\s—…、。；！？，：])\0+", text)]
+    # "212-555-0142" is one word, and the length it was given holds the pauses between its parts.
+    for word in re.finditer(r"(?<![^\s\0])([^\s\0]+)\0+", text):
+        said = with_pauses(digit_words(word[1]) + ",") if re.search(r"\d", word[1]) else ""
+        if len(said) == len(word[0]):
+            found += [[word.start() + at for at in pause.span()] for pause in re.finditer(r"\0+", said)]
+    return sorted(found)
+
+
+def _characters_said(text, piece, played):
+    """How many characters of the text are said at this sample of the piece, or None if its pauses do not tell.
+
+    Voices skip some commas and pause in other places too. So this looks for the cheapest way to match the silences
+    to the counted pauses in order: a skipped one costs a little, and so does a pace that changes in between.
+    The numbers were chosen on recordings of four voices and confirmed on new ones (issue #1147).
+    """
+    import numpy as np
+
+    frame, delivered, finished = SPEECH_RATE // 100, piece[1], piece.pace is None
+    levels, pauses = np.frombuffer(bytes(piece.levels), np.float32), _counted_pauses(text)
+    if not pauses or len(levels) < 5 or len(levels) != delivered // frame:
+        return None
+    # Silence is 20 dB below the loud parts, for 60 ms or more. A sound under 30 ms does not end it.
+    loud = levels > np.percentile(levels, 90) - 20
+    sounds = [run for run in np.flatnonzero(np.diff(loud, prepend=False, append=False)).reshape(-1, 2) * frame
+              if run[1] - run[0] >= 3 * frame]
+    if not sounds:
+        return None
+    first, last = sounds[0][0], sounds[-1][1]
+    silences = [[a[1], b[0]] for a, b in zip(sounds, sounds[1:]) if b[0] - a[1] >= 6 * frame]
+    if not finished and len(levels) * frame - last >= 6 * frame:
+        silences.append([last, delivered])
+    # The start counts as the first match.
+    silences, pauses = np.array([[first, first], *silences]), np.array([[0, 0], *pauses])
+    lengths = silences[:, 1] - silences[:, 0]
+    if finished:
+        pace = (last - first - lengths.sum()) / max(1, len(text) - (pauses[:, 1] - pauses[:, 0]).sum())
+        change, width = np.linspace(-0.3, 0.3, 7), 0.2
+    else:
+        pace, change, width = piece.pace, np.linspace(-0.6, 0.6, 13), 0.35
+    paces = pace * np.exp(change)
+    skipped = np.cumsum(2 * np.minimum(1, lengths / (0.3 * SPEECH_RATE)))
+
+    def uneven(samples, characters):
+        samples, characters = np.maximum(samples, frame)[..., None], np.maximum(characters, 1)[..., None]
+        return np.log(samples / characters / paces) ** 2 / (2 * (0.04 + 0.6 / characters))
+
+    # For each match of a silence and a pause: the cost with each pace, and the match before it.
+    matches = {(0, 0): ((change / width) ** 2 / 2, None)}
+    for i in range(1, len(silences)):
+        for j in range(max(1, i - 6), min(len(pauses), i + 7)):
+            before = [(p, q) for p in range(i - 1, max(-1, i - 5), -1) for q in range(j - 1, max(-1, j - 5), -1)
+                      if (p, q) in matches]
+            if before:
+                p, q = np.array(before).T
+                costs = (np.array([matches[match][0] for match in before])
+                         + uneven(silences[i, 0] - silences[p, 1], pauses[j, 0] - pauses[q, 1])
+                         + (skipped[i - 1] - skipped[p] + 0.1 * (j - q - 1))[:, None])
+                matches[i, j] = costs.min(0), [before[at] for at in costs.argmin(0)]
+    best = None
+    for (i, j), (cost, _) in matches.items():
+        cost = cost + skipped[-1] - skipped[i]
+        if finished:
+            cost += uneven(last - silences[i, 1], len(text) - pauses[j, 1]) + 0.1 * (len(pauses) - j - 1)
+        else:  # Only the pauses that the voice had time to reach.
+            reached = 0.8 * (delivered - silences[i, 1]) / paces
+            cost += 0.1 * (pauses[j + 1:, :1] - pauses[j, 1] < reached).sum(0)
+        at = int(cost.argmin())
+        if best is None or cost[at] < best[0]:
+            best = cost[at], at, (i, j)
+    _, at, match = best
+    if match == (0, 0):
+        return None
+    way = []
+    while match:
+        way.append(match)
+        match = matches[match][1] and matches[match][1][at]
+    i, j = np.array(way[::-1]).T
+    samples, characters = silences[i].ravel(), pauses[j].ravel()
+    if finished:
+        samples, characters = [*samples, last], [*characters, len(text)]
+    elif played > samples[-1]:
+        spoken, said = (samples[2::2] - samples[1:-1:2]).sum(), (characters[2::2] - characters[1:-1:2]).sum()
+        return characters[-1] + (played - samples[-1]) * (10 + said) / (10 * paces[at] + spoken)
+    return np.interp(played, samples, characters)
+
+
 def keep_heard_wide_text():
     """Keep the heard start of a half-played Chinese or Japanese sentence in the reply's history.
 
     After an interruption upstream keeps only the words heard, counted between spaces, so a sentence
     without spaces was dropped whole and the model forgot what it had just begun to say.
+    In every language, the pauses in the speech also help to find the words heard: see _characters_said().
     """
     from speech_to_speech.api.openai_realtime.handlers import response
 
     split = response._split_transcript
 
+    def spaced(segments):
+        # A character counts twice with its space, and so does a pause between two.
+        return [[BETWEEN_WIDE.sub(r" \1\1", text), *rest] for text, *rest in segments]
+
     # Upstream shares the time of a sentence between its characters and keeps whole words. Give each part of a number
     # the length of what is said for it, with the commas and their pauses.
-    record = response.ResponseHandler._record_audio_text
+    handlers = response.ResponseHandler
+    record, retain, measure = handlers._record_audio_text, handlers.retain_audio, handlers._samples_per_char
 
     def padded(number):
         parts = re.sub(r"\S+", lambda part: part[0].ljust(len(with_pauses(digit_words(part[0]) + ",")), "\0"), number)
@@ -587,16 +702,58 @@ def keep_heard_wide_text():
     def record_with_time(handler, conn_id, item_id, text):
         record(handler, conn_id, item_id, spell_digits(text, padded))
         # Upstream may have joined the text to the one before it. A pause at the very end stays uncounted.
-        segment = handler._audio_segments(conn_id, item_id)[-1]
-        segment[0] = with_pauses(segment[0])
+        segments = handler._audio_segments(conn_id, item_id)
+        if not isinstance(segments[-1], _Piece):
+            segments[-1] = _Piece(segments[-1])
+        segments[-1][0] = with_pauses(segments[-1][0])
+
+    def retain_with_levels(handler, conn_id, item_id, pcm):
+        # Every chunk comes here, right after it was counted, even when upstream keeps no audio.
+        retain(handler, conn_id, item_id, pcm)
+        piece = handler._audio_segments(conn_id, item_id)[-1]
+        if isinstance(piece, _Piece):
+            piece.listen(pcm)
+
+    def measure_unfinished(handler, conn_id, unfinished):
+        # Upstream asks for the pace only to estimate the piece that a cancel cut off, just before it splits the text.
+        if isinstance(unfinished, _Piece):
+            # The pauses are matched in the spaced text, so measure the pace in that one too.
+            others = [piece for pieces in handler._state(conn_id).assistant_audio_segments.values()
+                      for piece in pieces if piece is not unfinished]
+            state = SimpleNamespace(assistant_audio_segments={None: spaced(others)})
+            unfinished.pace = measure(SimpleNamespace(_state=lambda _: state), conn_id, unfinished)
+        return measure(handler, conn_id, unfinished)
+
+    def use_pauses(segments, copies, played):
+        """Change the duration of the piece at this position so that upstream splits it where its pauses say."""
+        for piece, copy in zip(segments, copies):
+            if piece[1] <= 0 or played <= 0:
+                return
+            if played < piece[2] or getattr(piece, "pace", None) is not None:
+                break
+            played -= piece[2]
+        else:
+            return
+        if not isinstance(piece, _Piece):
+            return  # Sound without a text, as at the start of a resumed reply.
+        text = copy[0]
+        said = _characters_said(text, piece, min(played, piece[1]))
+        if said is not None:
+            # With a space more, sound after the last word stays unheard and is sent when the reply resumes.
+            # The small extra keeps a word that ends exactly here.
+            said = min(len(text), max(0.001, round(said, 3))) + 1e-6
+            copy[0], copy[2] = text + " ", (len(text) + 1) * played / said
 
     def written(text):
         return SPACE_BETWEEN_WIDE.sub("", text.replace("\0", ""))
 
     def by_character(segments, played_samples):
-        # A character counts twice with its space, and so does a pause between two.
-        spaced = [[BETWEEN_WIDE.sub(r" \1\1", text), *rest] for text, *rest in segments]
-        heard, unheard = split(spaced, played_samples)
+        copies = spaced(segments)
+        try:
+            use_pauses(segments, copies, played_samples)
+        except Exception as error:
+            response.logger.warning("Ignored the pauses of an interrupted reply (%s)", type(error).__name__)
+        heard, unheard = split(copies, played_samples)
         return written(heard), [(written(text), start, end) for text, start, end in unheard]
 
     def log_heard(item_id, segments, heard, source):
@@ -608,7 +765,8 @@ def keep_heard_wide_text():
 
     _replace(response, "_log_heard", log_heard)
     response._split_transcript = by_character
-    response.ResponseHandler._record_audio_text = record_with_time
+    handlers._record_audio_text, handlers.retain_audio = record_with_time, retain_with_levels
+    handlers._samples_per_char = measure_unfinished
 
 
 def disable_tool_prefetch():

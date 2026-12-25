@@ -536,7 +536,7 @@ The mailbox waits for the runner to confirm each session update and conversation
 
 ## Local reports
 
-On user request the app can send `report` with `note` (text), `turns` (turn IDs), `mods` (up to 500 unique IDs of 1–100 characters) and `log` (a relative path up to 100 characters). Use `/` between names made of `A-Za-z0-9_.-`, with no leading dots except up to two initial `../` components. BouBou saves a local text report under `boubou/reports` in the system data directory. It includes game details, recent turns and actions, link diagnostics and up to the last 4,000 characters of the specified log if available. BouBou excludes the mailbox files. For an app in the [shared folder](#the-shared-folder), it also leaves out a log outside the app's own folder, whether through `../` or a link. Keep private text out of the app's own logs and review reports before sharing.
+On user request the app can send `report` with `note` (text), `turns` (turn IDs), `mods` (up to 500 unique IDs of 1–100 characters) and `log` (a relative path up to 100 characters). Use `/` between names made of `A-Za-z0-9_.-`, with no leading dots except up to two initial `../` components. BouBou saves a local text report under `boubou/reports` in the system data directory. In the desktop app, **Open reports folder** in the BouBou menu opens that folder. The report includes game details, recent turns and actions, link diagnostics and up to the last 4,000 characters of the specified log if available. BouBou excludes the mailbox files. For an app in the [shared folder](#the-shared-folder), it also leaves out a log outside the app's own folder, whether through `../` or a link. Keep private text out of the app's own logs and review reports before sharing.
 
 ## Shared examples
 

@@ -11,7 +11,9 @@ use super::{
     connection::Connection,
     console::desktop_state::Showing,
     decision::Package,
-    exit, verify,
+    exit,
+    log::{self, Event},
+    verify,
 };
 use anyhow::{Context, Result, bail, ensure};
 use cpal::StreamInstant;
@@ -187,6 +189,7 @@ impl Owner {
         select: impl FnOnce() -> Result<Adapter>,
     ) -> Result<()> {
         ensure!(self.running.is_none(), "The T1 runner is already started.");
+        log::note(Event::Loading(log::version(pin)));
         let root = absolute(root)?;
         let check = || check_startup(&cancelled);
         verify::runner_until(&root, &absolute(index)?, pin, check)?;
@@ -668,6 +671,7 @@ impl Child {
         // Retire descendants on an unexpected exit even if the caller never polls.
         while !self.stopping() {
             if let Some(status) = self.process.wait(50)? {
+                log::note(Event::Ended(Some(status)));
                 return Err(exit::unexpected(status));
             }
         }
@@ -683,6 +687,7 @@ impl Child {
                 break status;
             }
         };
+        log::note(Event::Ended(status));
         match status {
             Some(0) => Ok(()),
             _ if self.cancelled() => Ok(()),

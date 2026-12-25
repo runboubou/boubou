@@ -84,9 +84,16 @@ jobs:
           Start-Process cargo -WindowStyle Hidden -ArgumentList 'build --locked --target x86_64-pc-windows-msvc --bin boubou --config profile.dev.package.sha2.opt-level=3'
       - name: Stage the private Python and Visual C++ libraries
         run: |
-          python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx"
+          python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx" --downloads "$env:RUNNER_TEMP\downloads"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Move-Item -LiteralPath "$env:RUNNER_TEMP\stage" -Destination "$env:RUNNER_TEMP\Moved 语音"
+      # The release checks the complete runner. The Python packages are what a pull request usually changes.
+      - name: Refuse a Python package without a license text or a reviewed gap
+        if: matrix.part == 'tests'
+        run: |
+          python -B packaging/qwen/windows/build_wheel_inventory.py "$env:RUNNER_TEMP\downloads\wheels" "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\review"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B packaging/qwen/windows/build_licenses.py check "$env:RUNNER_TEMP\review"
       - name: Check relocated DLLs, offline imports and ONNX CPU inference
         if: matrix.part == 'tests'
         run: |

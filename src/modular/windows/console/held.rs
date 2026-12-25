@@ -10,6 +10,7 @@ use super::live::STOPPED;
 use super::packets::Losses;
 use crate::shared::link::app::App;
 use crate::trace::Refusal;
+use crate::windows::log;
 use anyhow::Result;
 use cpal::StreamInstant;
 use std::mem;
@@ -598,6 +599,7 @@ impl<H: Hands> Held<H> {
     pub(super) fn accept(&mut self, runner: &mut impl Holds, at: Instant) -> Result<()> {
         self.muted = true;
         (self.pressed, self.released) = (Some(at), None);
+        log::released(None);
         let Some((start, ceiling)) = self.hands.interval(at) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.trace_open("Superseded");
@@ -722,6 +724,7 @@ impl<H: Hands> Held<H> {
             // runner checks the permit's revocation itself.
             if runner.send_recording(recording, || Some(press))? == Delivery::Written {
                 talk.take_sent(now);
+                log::released(self.released);
                 sent = true;
             } else {
                 trace_unsent("Revoked", self.hands.losses());

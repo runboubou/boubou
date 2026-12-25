@@ -3905,15 +3905,23 @@ class Context(Fixture):
         self.assertEqual(self.state.runtime_config.session.instructions, None)
         self.accept("conversation.item.delete", "conversation.item.deleted", item_id="s1")
 
+    def keep_heard_words(self):
+        """Install what finds the heard words, as the runner does, until the test ends."""
+        from speech_to_speech.api.openai_realtime.handlers import response
+
+        for owner, *names in ((response, "_split_transcript", "_log_heard"),
+                              (response.ResponseHandler, "_record_audio_text", "retain_audio", "_samples_per_char")):
+            for name in names:
+                self.enterContext(patch.object(owner, name, getattr(owner, name)))
+        cuda.voice.keep_heard_wide_text()
+
     def test_a_stopped_reply_ends_in_history_where_it_was_heard(self):
         from speech_to_speech.api.openai_realtime import websocket_router
         from speech_to_speech.api.openai_realtime.handlers import response
         from speech_to_speech.pipeline.events import PipelineEvent
         from speech_to_speech.pipeline.messages import EndOfResponse
 
-        self.enterContext(patch.object(response, "_split_transcript", response._split_transcript))
-        self.enterContext(patch.object(response, "_log_heard", response._log_heard))
-        cuda.voice.keep_heard_wide_text()
+        self.keep_heard_words()
         speech = bytes(2 * 2 * response.PIPELINE_SAMPLE_RATE)  # Two seconds. Another test can change the rate.
         self.enterContext(patch.object(websocket_router, "_dispatch_client_event", cuda.voice.trust_heard_position(
             websocket_router._dispatch_client_event)))
@@ -4062,12 +4070,8 @@ class Context(Fixture):
                                  else ["Open the gate.\nFollow me."])
 
     def test_a_request_that_was_answered_or_heard_gets_no_note(self):
-        from speech_to_speech.api.openai_realtime.handlers import response
-
         note, plain = cuda.voice.STOPPED_NOTE, {"tools": [], "tool_choice": "none"}
-        self.enterContext(patch.object(response, "_split_transcript", response._split_transcript))
-        self.enterContext(patch.object(response, "_log_heard", response._log_heard))
-        cuda.voice.keep_heard_wide_text()
+        self.keep_heard_words()
         self.note_stops()
         self.enterContext(self.noticing_stops())
 

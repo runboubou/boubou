@@ -216,6 +216,8 @@ struct Out {
     runner: Vec<Value>,
     /// Playback must stop.
     silence: bool,
+    /// See `Host::asked`.
+    asked: bool,
     shown: Vec<Shown>,
     log: VecDeque<String>,
     turns: VecDeque<Record>,
@@ -2195,6 +2197,7 @@ impl Epoch {
             reply.message = Some(s);
         }
         self.take_speech();
+        out.asked = true;
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
         let state = self.context(&turn.state);
@@ -2707,6 +2710,7 @@ impl Epoch {
                     return;
                 }
                 Next::Event(s, event) if event.r#gen >= self.r#gen => {
+                    out.asked = true;
                     let facts = self.context(&event.facts);
                     let mut item = format!("{EVENT_MARK} {} {facts}", event.kind);
                     if let Some(call) = &event.call {
@@ -3442,6 +3446,8 @@ pub(crate) trait Host {
     /// Drop the reply that is playing or waiting to play. Returns events that tell the runner how
     /// much of it was heard, if this host knows.
     fn silence(&mut self) -> Result<Vec<Value>>;
+    /// The next reply answers a turn or an event of the app, not held speech.
+    fn asked(&mut self) {}
     fn show(&mut self, shown: Shown);
 }
 
@@ -3881,6 +3887,9 @@ impl Game {
             epoch.deliver(Some(host.playback_outcome()));
         }
         link.tick(now);
+        if std::mem::take(&mut link.out.asked) {
+            host.asked();
+        }
         if previous.is_some()
             && previous.as_deref() != link.epoch.as_ref().map(|epoch| epoch.e.as_str())
         {
@@ -4069,11 +4078,18 @@ fn publish(writer: &Writer, link: &mut Link, contents: String) {
     }
 }
 
-fn save_report(report: &str) -> Result<PathBuf> {
+/// The folder that reports are saved in. It is created if it is missing.
+pub(crate) fn reports_folder() -> Result<PathBuf> {
     let folder = dirs::data_local_dir()
         .context("Cannot find a folder for reports")?
-        .join("boubou/reports");
+        .join("boubou")
+        .join("reports");
     fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+fn save_report(report: &str) -> Result<PathBuf> {
+    let folder = reports_folder()?;
     let time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
