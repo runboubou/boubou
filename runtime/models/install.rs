@@ -775,7 +775,7 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 // Only this preset and these two revisions have an isolated Whisper receipt.
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
 pub const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
-pub const POCKET_SPEECH_PROFILE: &str = "pocket-tts:english_2026-10";
+pub use super::POCKET_SPEECH_PROFILE;
 const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
 
 const POCKET_SPEECH_INVENTORY: [&str; 3] = [

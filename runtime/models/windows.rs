@@ -541,42 +541,42 @@ fn is_voice(path: &str) -> bool {
         .is_some_and(|name| !name.contains('/'))
 }
 
+/// The files that a launch of each component needs, in any layout.
+const SPEECH: [&str; 4] = [
+    "py/pythonw.exe",
+    "tts/model.safetensors",
+    "tts/alba.safetensors",
+    "tts/tokenizer.json",
+];
+const TRANSCRIPTION: [&str; 4] = [
+    "py/pythonw.exe",
+    "stt/manifest.json",
+    "stt/model.safetensors",
+    "stt/tokenizer.model",
+];
+
+fn complete(tree: &Tree, files: &[&str]) -> bool {
+    files
+        .iter()
+        .all(|path| matches!(tree.get(path), Some(Some(_))))
+}
+
 fn speech_expected(index: &Index) -> Result<Tree<'_>> {
     let tree = expected_for(index, "speech", &["py", "tts"])?;
-    let required = [
-        "py/pythonw.exe",
-        "tts/model.safetensors",
-        "tts/alba.safetensors",
-        "tts/tokenizer.json",
-    ];
-    ensure!(
-        required
-            .iter()
-            .all(|path| matches!(tree.get(path), Some(Some(_))))
-    );
+    ensure!(complete(&tree, &SPEECH));
     ensure!(
         index
             .entries
             .iter()
             .filter(|entry| entry.path.starts_with("tts/"))
-            .all(|entry| required.contains(&entry.path.as_str()) || is_voice(&entry.path))
+            .all(|entry| SPEECH.contains(&entry.path.as_str()) || is_voice(&entry.path))
     );
     Ok(tree)
 }
 
 fn transcription_expected(index: &Index) -> Result<Tree<'_>> {
     let tree = expected_for(index, "transcription", &["py", "stt"])?;
-    let required = [
-        "py/pythonw.exe",
-        "stt/manifest.json",
-        "stt/model.safetensors",
-        "stt/tokenizer.model",
-    ];
-    ensure!(
-        required
-            .iter()
-            .all(|path| matches!(tree.get(path), Some(Some(_))))
-    );
+    ensure!(complete(&tree, &TRANSCRIPTION));
     ensure!(
         index
             .entries
@@ -590,27 +590,62 @@ fn transcription_expected(index: &Index) -> Result<Tree<'_>> {
 
 fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
     let tree = expected_for(index, "speech-transcription", &["py", "stt", "tts"])?;
-    let required = [
-        "py/pythonw.exe",
-        "stt/manifest.json",
-        "stt/model.safetensors",
-        "stt/tokenizer.model",
-        "tts/model.safetensors",
-        "tts/alba.safetensors",
-        "tts/tokenizer.json",
-    ];
-    ensure!(
-        required
-            .iter()
-            .all(|path| matches!(tree.get(path), Some(Some(_))))
-    );
+    ensure!(complete(&tree, &SPEECH) && complete(&tree, &TRANSCRIPTION));
     ensure!(
         index
             .entries
             .iter()
             .filter(|entry| !entry.path.starts_with("py/"))
-            .all(|entry| required.contains(&entry.path.as_str()) || is_voice(&entry.path))
+            .all(|entry| {
+                let path = entry.path.as_str();
+                SPEECH.contains(&path) || TRANSCRIPTION.contains(&path) || is_voice(path)
+            })
     );
+    Ok(tree)
+}
+
+/// One part of a runner that a request can use on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Component {
+    Speech,
+    Transcription,
+}
+
+impl Component {
+    /// Parakeet processes the entire recording in one call. A 60 s WAV peaked at
+    /// 3.2 GiB and a 540 s WAV at 12.8 GiB. Budget the full limit for compressed audio.
+    pub fn memory(self, file: &[u8]) -> u64 {
+        if self == Self::Speech {
+            return 2 << 30;
+        }
+        let seconds = hound::WavReader::new(file)
+            .ok()
+            .and_then(|wav| {
+                let rate = wav.spec().sample_rate;
+                (rate > 0).then(|| u64::from(wav.duration().div_ceil(rate)))
+            })
+            .unwrap_or(crate::vad::MAX_SECONDS);
+        (4 << 30) + seconds.min(crate::vad::MAX_SECONDS) * (22 << 20)
+    }
+
+    fn files(self) -> [&'static str; 4] {
+        match self {
+            Component::Speech => SPEECH,
+            Component::Transcription => TRANSCRIPTION,
+        }
+    }
+}
+
+/// The pinned index alone names its layout. That layout stays exact, whichever component is used.
+fn component_expected(index: &Index, component: Component) -> Result<Tree<'_>> {
+    let tree = match (index.profile.as_str(), component) {
+        ("T1", _) => expected(index)?,
+        ("speech", Component::Speech) => speech_expected(index)?,
+        ("transcription", Component::Transcription) => transcription_expected(index)?,
+        ("speech-transcription", _) => speech_transcription_expected(index)?,
+        _ => anyhow::bail!("The index has no such component."),
+    };
+    ensure!(complete(&tree, &component.files()));
     Ok(tree)
 }
 
@@ -620,6 +655,7 @@ enum IndexProfile {
     Speech,
     Transcription,
     SpeechTranscription,
+    Component(Component),
 }
 
 /// Hashes every file. If one does not match, the next launch hashes them all too.
@@ -681,6 +717,40 @@ pub fn speech_transcription_until(
     )
 }
 
+/// Checks a speech, transcription, combined or T1 layout that holds `component`, whole, before
+/// that component launches from it.
+pub fn component_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()> + Sync,
+    component: Component,
+) -> Result<usize> {
+    verify_until(
+        root,
+        index,
+        pin,
+        check,
+        IndexProfile::Component(component),
+        true,
+    )
+}
+
+/// Whether the files of `component` seem to be in place. Reads and hashes nothing, so only
+/// `component_until` makes them trusted.
+pub fn installed(root: &Path, index: &Path, pin: &str, component: Component) -> bool {
+    sha256_hex(pin)
+        && index.is_file()
+        && component
+            .files()
+            .iter()
+            .all(|path| root.join(path).is_file())
+}
+
+fn sha256_hex(pin: &str) -> bool {
+    pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Bounds the untrusted read before parsing. The T1 index is about 11 MiB.
 const MAX_INDEX: u64 = 32 * 1024 * 1024;
 
@@ -713,10 +783,19 @@ fn verify_until(
     launch: bool,
 ) -> Result<usize> {
     check()?;
-    ensure!(
-        pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Expected a SHA-256 index digest."
-    );
+    // The different entry points of one installation share its verification stamp.
+    static VERIFY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = loop {
+        match VERIFY.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                check()?;
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => anyhow::bail!("A previous file check failed."),
+        }
+    };
+    ensure!(sha256_hex(pin), "Expected a SHA-256 index digest.");
     let index = read_index(index, pin)?;
     check()?;
     let tree = match profile {
@@ -729,6 +808,9 @@ fn verify_until(
         }
         IndexProfile::SpeechTranscription => speech_transcription_expected(&index)
             .context(Unverified("Invalid speech-transcription index."))?,
+        IndexProfile::Component(component) => component_expected(&index, component).context(
+            Unverified("The index does not hold the requested component."),
+        )?,
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
@@ -756,8 +838,10 @@ fn verify_until(
     }
     result.context(Unverified(match profile {
         IndexProfile::T1 => "The installed T1 runner does not match the index.",
-        IndexProfile::Speech => "The installed speech runner does not match the index.",
-        IndexProfile::Transcription => {
+        IndexProfile::Speech | IndexProfile::Component(Component::Speech) => {
+            "The installed speech runner does not match the index."
+        }
+        IndexProfile::Transcription | IndexProfile::Component(Component::Transcription) => {
             "The installed transcription runner does not match the index."
         }
         IndexProfile::SpeechTranscription => {

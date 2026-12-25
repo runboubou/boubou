@@ -29,7 +29,7 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 
 ## Connect your app
 
-On Apple Silicon, open BouBou. On x86-64 Linux or with the Mac CLI, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models.
+On Apple Silicon or Windows, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](API.md#windows) for speech, transcription and detection.
 
 | Task | Local API | Result |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ On Apple Silicon, open BouBou. On x86-64 Linux or with the Mac CLI, run `boubou 
 | Talk in real time | `WebSocket /v1/realtime` | Live audio and events |
 
 <details>
-<summary>Try it locally with curl</summary>
+<summary>Try it on a Mac or Linux with curl</summary>
 
 List the models, then read one line with Pocket TTS. This needs no speech recognizer or language model.
 

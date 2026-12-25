@@ -1,17 +1,19 @@
 //! A worker belongs to one request until it confirms idle. Launching or stopping a
 //! worker never holds the pool lock.
-use super::unix::Server;
-use crate::models::catalog::Model;
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use {super::unix::Server, crate::models::catalog::Model};
+#[cfg(windows)]
+use {super::windows::Owner as Server, crate::models::windows::Component as Model};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 
-pub(crate) struct Pool {
+pub struct Pool {
     capacity: u64,
     entries: Mutex<HashMap<Model, Entry>>,
 }
@@ -60,8 +62,13 @@ impl Pool {
 
     /// Keep the reservation while the process and its descendants are shutting down.
     fn retire(&self, model: Model, mut worker: Server) {
-        if worker.stop().is_err() {
-            // Never start a replacement on top of a process that may still own its weights.
+        #[cfg(windows)]
+        worker.cancel_component();
+        let stopped = worker.stop().is_ok();
+        // Windows reports an unexpected exit even when the entire job is already gone.
+        #[cfg(windows)]
+        let stopped = stopped || !super::windows::component_occupied(model);
+        if !stopped {
             return;
         }
         self.entries.lock().unwrap().remove(&model);
@@ -92,8 +99,8 @@ impl Pool {
     ) -> Result<Lease<'_>> {
         let mut worker = loop {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&model) {
-                break Some(entry.idle.take().ok_or(Unavailable::Busy)?.0);
+            if entries.get(&model).is_some_and(|e| e.idle.is_none()) {
+                bail!(Unavailable::Busy)
             }
             let (used, busy) = entries.values().fold((0, 0), |(used, busy), entry| {
                 (
@@ -101,10 +108,18 @@ impl Pool {
                     busy + if entry.idle.is_none() { entry.bytes } else { 0 },
                 )
             });
-            if self.capacity - busy < bytes {
+            let capacity = self.capacity;
+            #[cfg(windows)]
+            let capacity = capacity.min(super::windows::capacity(busy > 0));
+            if capacity.saturating_sub(busy) < bytes {
                 bail!(Unavailable::Capacity)
             }
-            if self.capacity - used >= bytes {
+            // A longer recording may need more memory, even on a warm worker.
+            if let Some(entry) = entries.get_mut(&model) {
+                entry.bytes = bytes;
+                break Some(entry.idle.take().unwrap().0);
+            }
+            if capacity.saturating_sub(used) >= bytes {
                 entries.insert(
                     model,
                     Entry {
@@ -146,17 +161,25 @@ impl Pool {
 }
 
 impl Lease<'_> {
+    #[cfg(windows)]
+    pub fn endpoint(&mut self) -> Result<&super::windows::Endpoint> {
+        self.worker.as_mut().expect("worker started").check()
+    }
+
+    #[cfg(unix)]
     pub fn worker(&self) -> &Server {
         self.worker.as_ref().expect("worker started")
     }
 
     /// Only a worker that has confirmed idle may return to the pool.
     pub fn release(mut self) {
-        if self.model != Model::PrivateVoice {
-            let mut entries = self.pool.entries.lock().unwrap();
-            entries.get_mut(&self.model).unwrap().idle =
-                self.worker.take().map(|w| (w, Instant::now()));
+        #[cfg(unix)]
+        if self.model == Model::PrivateVoice {
+            return;
         }
+        let mut entries = self.pool.entries.lock().unwrap();
+        entries.get_mut(&self.model).unwrap().idle =
+            self.worker.take().map(|w| (w, Instant::now()));
     }
 }
 

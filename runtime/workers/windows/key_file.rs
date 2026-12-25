@@ -34,6 +34,24 @@ impl Drop for Local {
     }
 }
 
+/// Keep the same per-user credential across restarts of the loopback service.
+pub fn local_key(dir: &Path) -> Result<(PathBuf, String)> {
+    let path = dir.join("api-key");
+    if path.try_exists()? {
+        crate::models::windows::local(&path)?;
+        ensure!(path.metadata()?.len() == 65, "Invalid API key file.");
+        let text = std::fs::read_to_string(&path)?;
+        let key = text.trim_end();
+        ensure!(
+            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid API key file."
+        );
+        return Ok((path, key.to_owned()));
+    }
+    let key = super::random_hex::<32>()?;
+    Ok((write(dir, &key)?, key))
+}
+
 pub(super) fn write(dir: &Path, key: &str) -> Result<PathBuf> {
     let mut raw = null_mut();
     // SAFETY: the pseudo process handle is valid and raw is writable.

@@ -43,6 +43,17 @@ pub struct Release<'a> {
     pub index_sha256: &'a str,
 }
 
+/// The runner that this build downloads, if all four are set.
+pub const RELEASE: Option<Release<'static>> = match Release::read(
+    option_env!("BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL"),
+    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_URL"),
+    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_SIZE"),
+    option_env!("BOUBOU_WINDOWS_RUNNER_INDEX_SHA256"),
+) {
+    Ok(release) => release,
+    Err(wrong) => panic!("{}", wrong),
+};
+
 impl<'a> Release<'a> {
     /// Reads the four values of a build, which may set all or none. An empty one counts as not set.
     /// Constant, so a wrong value ends the build.
@@ -85,7 +96,16 @@ impl<'a> Release<'a> {
         }))
     }
 
-    /// The folder in `home` that [`install`] returns.
+    /// Local component source. The release pin comes from this build, never from the directory.
+    pub fn files(&self, home: &Path) -> (PathBuf, PathBuf, String) {
+        let folder = self.folder(home);
+        (
+            folder.join(RUNNER),
+            folder.join(INDEX),
+            self.index_sha256.into(),
+        )
+    }
+
     pub fn folder(&self, home: &Path) -> PathBuf {
         // Python and its packages need short paths.
         home.join(&self.index_sha256[..16])
@@ -127,13 +147,32 @@ const fn lower_digest(text: &str) -> bool {
     text.len() == 64
 }
 
+/// A component may share the desktop's installed files, but never race a repair.
+/// An explicitly supplied standalone runner outside the release layout has no setup lock.
+#[cfg(any(windows, test))]
+pub(crate) fn hold(root: &Path, pin: &str) -> Result<Option<File>> {
+    let Some(folder) = root.parent() else {
+        return Ok(None);
+    };
+    if root.file_name() != Some(RUNNER.as_ref())
+        || folder.file_name().and_then(|s| s.to_str()) != pin.get(..16)
+    {
+        return Ok(None);
+    }
+    let home = folder.parent().context("Missing installation directory.")?;
+    #[cfg(windows)]
+    super::local(home)?;
+    let file = open(&home.join("lock"))?;
+    file.try_lock_shared()?;
+    Ok(Some(file))
+}
+
 /// Returns the folder of the complete release in `home`, which only this app may use. Transfers
 /// nothing if the release is complete already. Otherwise fetches only the files that no runner in
 /// `home` has, complete or not, and reports the received and the total bytes to `progress`. An
 /// error from `check` ends the job, and a later call continues it.
 ///
-/// An older release stays until a call finds this one complete. No runner in `home` may be in use
-/// during a call.
+/// An older release stays until this one is complete and no component holds the files.
 pub fn install(
     home: &Path,
     release: &Release,
@@ -146,13 +185,24 @@ pub fn install(
     fs::create_dir_all(home)?;
     #[cfg(windows)]
     super::local(home).context("Expected a local folder for the runner.")?;
-    let _lock = lock(&home.join("lock"), "Another setup is still stopping.")?;
-
     let id = &pin[..16];
     let installed = release.folder(home);
     let staging = home.join(format!("{id}.partial"));
     let verify =
         |folder: &Path| runner_until(&folder.join(RUNNER), &folder.join(INDEX), pin, check);
+    let _lock = match lock(&home.join("lock"), "Another setup is still stopping.") {
+        Ok(lock) => lock,
+        Err(busy) => {
+            // A shared reader permits a verified launch, but no repair or cleanup.
+            let reader = open(&home.join("lock")).and_then(|file| {
+                file.try_lock_shared()?;
+                Ok(file)
+            });
+            let _reader = reader.map_err(|_| busy)?;
+            verify(&installed)?;
+            return Ok(installed);
+        }
+    };
     let complete = verify(&installed).is_ok();
     check()?;
     let (mut useless, older) = tidy(home, id, complete)?;
