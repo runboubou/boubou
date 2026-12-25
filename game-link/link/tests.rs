@@ -21,15 +21,17 @@ fn vectors(name: &str) -> Value {
 
 fn talk() -> Ready {
     Ready::Talk {
-        profile: "kokoro:82m-27b".into(),
-        model: "qwen3.5-9b".into(),
-        tier: Tier::T3,
-        engine: "kokoro".into(),
-        voices: AppVoices {
-            startup: "default".into(),
-            others: ["af_heart", "af_bella"]
-                .map(|name| (name, name.into()))
-                .into(),
+        offer: Conversation {
+            profile: "kokoro:82m-27b",
+            model: "qwen3.5-9b",
+            tier: Tier::T3,
+            engine: "kokoro",
+            voices: AppVoices {
+                startup: "default".into(),
+                others: ["af_heart", "af_bella"]
+                    .map(|name| (name, name.into()))
+                    .into(),
+            },
         },
         voice: true,
     }
@@ -5116,7 +5118,7 @@ fn a_paused_game_gets_each_answer_once_when_it_resumes() {
 
 #[test]
 fn an_app_on_windows_can_choose_any_voice_in_the_runner() {
-    for voice in pocket_voices() {
+    for (voice, _) in Conversation::windows().voices.others {
         assert_eq!(windows_voice(json!({"pocket-tts": voice})).1, voice);
     }
     for (voices, sent, speaks) in [
@@ -5141,7 +5143,7 @@ fn windows_voice(voices: Value) -> (Option<Value>, String) {
     let mut hello = vectors("valid.json")[1].clone();
     (hello["v"], hello["voice_id"]) = (json!(2), json!(true));
     hello["voices"] = voices;
-    let mut game = Game::with_hello(Ready::t1(false), vec![], hello);
+    let mut game = Game::with_hello(Ready::windows(false), vec![], hello);
     let output = game.runner.sessions[0]["audio"].get("output").cloned();
     let mail = game.mail();
     let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();

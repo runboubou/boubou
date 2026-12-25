@@ -5,19 +5,10 @@ use crate::trace::Refusal;
 
 const IN_USE: &str = "BouBou is in use.";
 
-/// The model set that a desktop app downloads unless an app names others. The Windows runner has
-/// no other.
-pub(crate) const PROFILE: &str = "pocket-tts:english_2026-10";
-
 /// The first model set in `asked` that the desktop app of this system offers and this computer
 /// has the memory for.
 fn choose(asked: &[String]) -> Result<&'static str, protocol::Refusal> {
-    #[cfg(windows)]
-    let chosen = asked.iter().any(|id| id == PROFILE).then_some(PROFILE);
-    #[cfg(windows)]
-    let chosen = chosen.ok_or(None);
-    #[cfg(unix)]
-    let chosen = crate::profiles::for_app(asked, crate::profiles::memory());
+    let chosen = boubou_runtime::offered::for_app(asked);
     chosen.map_err(|least: Option<u64>| match least {
         Some(gib) => protocol::Refusal::new(
             Code::BelowMinimum,
@@ -413,7 +404,7 @@ impl Game {
         }
         let offered = voice(App::of(&self.link.origin, &current.hello.game));
         let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
-        current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
+        current.promote(&Ready::windows(voice), &mut self.link.out, Instant::now());
         current.confirm_talk_key(voice);
     }
 
@@ -421,7 +412,9 @@ impl Game {
     #[cfg(any(target_os = "macos", all(test, not(windows))))]
     pub(crate) fn profile(&self) -> &'static str {
         let epoch = self.link.epoch.as_ref();
-        epoch.and_then(|epoch| epoch.profile).unwrap_or(PROFILE)
+        epoch
+            .and_then(|epoch| epoch.profile)
+            .unwrap_or_else(boubou_runtime::offered::default_profile)
     }
 
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -433,11 +426,11 @@ impl Game {
         if epoch.version == 2 && epoch.hello.decision_model == Some(DecisionRequest::Enabled) {
             epoch.decision_gate = DecisionGate::WaitingForFiles;
         }
-        let voices = crate::modular::Voices::default().for_apps(profile, false, &[]);
-        let ready = Ready::modular(profile, profile, voices);
+        let ready = Ready::Talk {
+            offer: Conversation::app(profile),
+            voice: false,
+        };
         epoch.promote(&ready, &mut self.link.out, Instant::now());
-        // The desktop takes no held speech.
-        epoch.welcome.voice = Some(false);
     }
 
     /// Update the desktop offer without granting voice to an unsupported client.

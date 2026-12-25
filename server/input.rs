@@ -2,7 +2,7 @@
 //! `invalid_request_error` code and message.
 use crate::MAX_INPUT_CHARS;
 use boubou_runtime::{
-    models::{CLONER, DETECTOR, POCKET_SPEECH_PROFILE},
+    models::{CLONER, DETECTOR, POCKET_SPEECH_PROFILE, definitions::speech_voice},
     vad,
 };
 use serde_json::{Value, json};
@@ -37,11 +37,12 @@ pub(crate) fn speech(kind: &str, body: &[u8], private_voice: bool) -> Result<Val
         return Err(("invalid_input", "Provide between 1 and 4096 characters."));
     }
     if !cloner && !data["voice"].is_null() {
-        if data["voice"] != "alba" && data["voice"] != "default" {
+        let voice = speech_voice();
+        if data["voice"] != voice && data["voice"] != "default" {
             return Err(("unsupported_voice", "Choose a voice offered by this model."));
         }
         // The selected Windows runner calls its configured voice by name.
-        data["voice"] = if cfg!(windows) { "alba" } else { "default" }.into();
+        data["voice"] = if cfg!(windows) { voice } else { "default" }.into();
     }
     Ok(data)
 }
@@ -81,5 +82,10 @@ pub(crate) fn model(id: &str, operation: &str, installed: bool, loaded: bool) ->
 
 /// The voices of the standalone speech model.
 pub(crate) fn voices() -> Value {
-    json!({"voices": [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]})
+    let id = speech_voice();
+    let mut name = id.to_owned();
+    if let Some(first) = name.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    json!({"voices": [{"id": id, "name": name, "languages": [{"code": "en", "title": "English"}]}]})
 }

@@ -476,12 +476,16 @@ fn the_mac_app_prepares_the_models_that_the_app_names() {
         assert!(begun().is_empty());
 
         let mut reading = App::hello(&reader, 2, READER, "default1");
-        reading.wait("default1", || begun() == [desktop::PROFILE]);
+        reading.wait("default1", || {
+            begun() == [boubou_runtime::offered::default_profile()]
+        });
         let mut reading = App::naming(&reader, EPOCH, json!(["future:1b", GERMAN, "kokoro:82m"]));
         reading.until(EPOCH, code(EPOCH, "not_ready"));
         // The setup for the other models gives way, and its runner is not for this app.
         prepare.send(Ok(())).unwrap();
-        reading.wait(EPOCH, || begun() == [desktop::PROFILE, GERMAN]);
+        reading.wait(EPOCH, || {
+            begun() == [boubou_runtime::offered::default_profile(), GERMAN]
+        });
         assert!(!reading.welcomed);
         prepare.send(Ok(())).unwrap();
         let welcome = reading.until(EPOCH, welcomed(EPOCH));
@@ -496,7 +500,9 @@ fn the_mac_app_prepares_the_models_that_the_app_names() {
             m["error"]["fix"] == "Open BouBou to see what went wrong, then choose Retry."
         });
         let mut reading = App::hello(&reader, 2, READER, "default2");
-        reading.wait("default2", || begun().last() == Some(&desktop::PROFILE));
+        reading.wait("default2", || {
+            begun().last() == Some(&boubou_runtime::offered::default_profile())
+        });
         prepare.send(Ok(())).unwrap();
         reading.until("default2", welcomed("default2"));
     });
@@ -581,7 +587,7 @@ struct MacDownload<'a> {
 
 impl mac::Setup for MacDownload<'_> {
     fn begun(&self) -> Option<&'static str> {
-        Some(desktop::PROFILE)
+        Some(boubou_runtime::offered::default_profile())
     }
 
     fn prepare(&self, _: &'static str, stop: &AtomicBool, show: &impl Fn(Status)) -> Result<()> {

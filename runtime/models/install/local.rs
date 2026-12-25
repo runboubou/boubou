@@ -46,8 +46,11 @@ impl Inventory {
     /// Whether `model` is installed, and the memory in bytes that its worker is expected to need.
     pub fn state(&self, model: Model) -> (bool, u64) {
         let (id, mode) = selection(model);
-        let selected =
-            selected_model_files(&self.files, &[id.to_owned()], mode).unwrap_or_default();
+        let owners = match model {
+            Model::Realtime(_) => owners(id, &Voices::preset(id)),
+            _ => vec![id.to_owned()],
+        };
+        let selected = selected_model_files(&self.files, &owners, mode).unwrap_or_default();
         let files: u64 = selected.iter().map(|f| f.size).sum();
         let bytes = match model {
             Model::Realtime(id) => {
@@ -56,7 +59,9 @@ impl Inventory {
             _ => files,
         };
         let installed = !selected.is_empty()
-            && require_model_profile(id, &self.files).is_ok()
+            && owners
+                .iter()
+                .all(|id| require_model_profile(id, &self.files).is_ok())
             && selected.iter().all(|f| {
                 self.root
                     .join(&f.path)

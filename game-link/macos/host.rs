@@ -3,7 +3,7 @@ use crate::{
     assets,
     audio::Captions,
     check_cancel,
-    link::{self, Game, desktop::PROFILE, desktop::Waiting},
+    link::{self, Game, desktop::Waiting},
     live::Speaker,
     modular::{self, ModelFile, Voices, decision_files, needed},
     owner::MailboxWriter,
@@ -109,7 +109,10 @@ impl Setup for Installation<'_> {
         match fs::read_to_string(self.root.join(CHOSEN)) {
             Ok(id) => profiles::for_app(&[id], None).ok(),
             // An older BouBou set up the only model set that it had.
-            Err(_) => self.root.exists().then_some(PROFILE),
+            Err(_) => self
+                .root
+                .exists()
+                .then(boubou_runtime::offered::default_profile),
         }
     }
 
@@ -130,7 +133,7 @@ impl Setup for Installation<'_> {
         );
         check_cancel(stop)?;
         let dir = self.contents.join("Resources/qwen");
-        let mut files = needed(profile, &Voices::default(), &dir)?;
+        let mut files = needed(profile, &Voices::preset(profile), &dir)?;
         // Nothing here takes held speech.
         files.retain(|file| !file.recognizes());
         // The desktop owner serializes optional writes separately. A retiring
@@ -166,7 +169,7 @@ impl Setup for Installation<'_> {
                     &dir,
                     profile,
                     cache,
-                    &Voices::default(),
+                    &Voices::preset(profile),
                     false,
                     &[],
                 )?;

@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use app::App;
 use app::Button;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use boubou_runtime::offered::AppVoices;
+use boubou_runtime::offered::{AppVoices, Conversation};
 use finder::MailboxKind;
 pub(crate) use finder::Mailboxes;
 pub(crate) use protocol::DeliveryStatus;
@@ -80,14 +80,8 @@ const HOLD: &str = "boubou.link.hold";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
-    /// The modular runner talks: the ID of the model set, the language model's name, the tier,
-    /// and the speech engine whose voice the app may name.
     Talk {
-        profile: String,
-        model: String,
-        tier: Tier,
-        engine: String,
-        voices: AppVoices,
+        offer: Conversation,
         /// Whether held speech reaches the game. Without it, only the app's own turns do.
         voice: bool,
     },
@@ -97,55 +91,11 @@ pub(crate) enum Ready {
 /// Picks a model set from those that an app names, or says why it cannot have any.
 type Choose = fn(&[String]) -> Result<&'static str, Refusal>;
 
-/// Pocket's voices in the Windows runner, which reads the same file.
-#[cfg(any(windows, test))]
-fn pocket_voices() -> impl Iterator<Item = &'static str> {
-    let voices = include_str!("../engines/windows/pocket_voices.json");
-    let voices: std::collections::BTreeMap<_, serde::de::IgnoredAny> =
-        serde_json::from_str(voices).expect("the voices are JSON");
-    voices.into_keys()
-}
-
 impl Ready {
-    /// A modular model: its language model, a tier by that model's size, its speech engine and
-    /// the voices that an app can get. `profile` is the ID that apps see.
-    #[cfg(unix)]
-    pub fn modular(id: &str, profile: &str, voices: AppVoices) -> Self {
-        let model = crate::profiles::presets()
-            .iter()
-            .find(|preset| preset.id == id)
-            .map_or(id, |preset| preset.llm);
-        let tier = if model.contains("27B") {
-            Tier::T3
-        } else if model.contains("9B") {
-            Tier::T2
-        } else {
-            Tier::T1
-        };
-        let engine = id.split(':').next().unwrap_or(id).into();
-        let model = model.into();
-        Self::Talk {
-            profile: profile.into(),
-            model,
-            tier,
-            engine,
-            voices,
-            voice: true,
-        }
-    }
-
-    /// The Windows T1 runner. `voice` is whether the talk key and a microphone work.
     #[cfg(any(windows, test))]
-    pub fn t1(voice: bool) -> Self {
+    pub fn windows(voice: bool) -> Self {
         Self::Talk {
-            profile: desktop::PROFILE.into(),
-            model: "Qwen3.5-4B".into(),
-            tier: Tier::T1,
-            engine: "pocket-tts".into(),
-            voices: AppVoices {
-                startup: "alba".into(),
-                others: pocket_voices().map(|name| (name, name.into())).collect(),
-            },
+            offer: Conversation::windows(),
             voice,
         }
     }
@@ -694,23 +644,10 @@ impl Link {
             voice_id: None,
             profile: None,
         };
-        let session = if let (
-            Ready::Talk {
-                profile,
-                model,
-                tier,
-                engine,
-                voices,
-                voice,
-            },
-            None,
-        ) = (&self.ready, &refusal)
-        {
-            (welcome.voice, welcome.text) = (Some(*voice), Some(true));
-            (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
-            welcome.voice_id = (hello.voice_id).map(|_| voices.speaking(hello.voices.get(engine)));
-            welcome.profile = (hello.profiles.as_ref()).map(|_| profile.clone());
-            (!inherited).then(|| session_settings(&hello, engine, voices, &mut self.out))
+        let session = if let (Ready::Talk { offer, voice }, None) = (&self.ready, &refusal) {
+            welcome.offer(&hello, offer, *voice);
+            (!inherited)
+                .then(|| session_settings(&hello, offer.engine, &offer.voices, &mut self.out))
         } else {
             None
         };
@@ -1181,7 +1118,11 @@ impl Link {
             std::env::consts::OS,
             std::env::consts::ARCH,
         );
-        if let Ready::Talk { model, tier, .. } = &self.ready {
+        if let Ready::Talk {
+            offer: Conversation { model, tier, .. },
+            ..
+        } = &self.ready
+        {
             text += &format!("Model: {model} · tier {tier:?}\n");
         }
         if let Some(epoch) = &self.epoch {
@@ -1310,31 +1251,31 @@ fn function_output(call: &str, output: &str) -> Value {
     json!({"type": "function_call_output", "call_id": call, "output": output})
 }
 
+impl Welcome {
+    fn offer(&mut self, hello: &Hello, offer: &Conversation, voice: bool) {
+        self.voice = Some(voice);
+        self.text = Some(true);
+        self.tier = Some(offer.tier);
+        self.model = Some(offer.model.into());
+        self.voice_id = hello
+            .voice_id
+            .map(|_| offer.voices.speaking(hello.voices.get(offer.engine)));
+        self.profile = hello.profiles.as_ref().map(|_| offer.profile.into());
+    }
+}
+
 impl Epoch {
     /// Opens the conversation of an app that was told to wait. A new welcome on this epoch
     /// follows once the runner confirms the session and the app is neither paused nor silent.
     fn promote(&mut self, ready: &Ready, out: &mut Out, now: Instant) {
-        let Ready::Talk {
-            profile,
-            model,
-            tier,
-            engine,
-            voices,
-            voice,
-        } = ready
-        else {
+        let Ready::Talk { offer, voice } = ready else {
             return;
         };
-        let session = session_settings(&self.hello, engine, voices, out);
+        let session = session_settings(&self.hello, offer.engine, &offer.voices, out);
         self.talking = true;
         self.promoting = true;
-        let welcome = &mut self.welcome;
-        welcome.error = None;
-        (welcome.voice, welcome.text) = (Some(*voice), Some(true));
-        (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
-        let asked = self.hello.voices.get(engine);
-        welcome.voice_id = self.hello.voice_id.map(|_| voices.speaking(asked));
-        welcome.profile = (self.hello.profiles.as_ref()).map(|_| profile.clone());
+        self.welcome.error = None;
+        self.welcome.offer(&self.hello, offer, *voice);
         self.write(Write::Session, session, out, now);
     }
 

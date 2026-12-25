@@ -1180,6 +1180,6 @@ fn hand_over(game: &mut Game, runner: &mut Owner) -> Result<()> {
         .link_key
         .clone()
         .context("The T1 runner was started without a game link.")?;
-    game.activate(Ready::t1(true));
+    game.activate(Ready::windows(true));
     Ok(())
 }

@@ -1,4 +1,6 @@
 {
+  "default_profile": "pocket-tts:english_2026-10",
+  "windows_llm": "Qwen3.5-4B",
   "profiles": [
     "qwen3-tts:1.7b-customvoice",
     "qwen3-tts:0.6b-customvoice",

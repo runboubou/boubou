@@ -282,7 +282,7 @@ fn until(
 fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
     let welcomed = |epoch: &'static str| {
         move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
     };
@@ -342,7 +342,7 @@ fn an_app_in_a_given_folder_itself_is_welcomed_and_answered() {
         None,
         vec![mailbox.0.clone()],
     );
-    let mut game = Game::new(folders, Ready::t1(false)).unwrap();
+    let mut game = Game::new(folders, Ready::windows(false)).unwrap();
     mailbox.app(&[hello("k3h9x0qa")]);
     until(&mut game, &mut host, &mailbox, |m| {
         m["t"] == "welcome" && m["text"] == true
@@ -363,7 +363,7 @@ fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut()
             no_speaker: expected == "text_only",
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
         let epoch = "k3h9x0qa";
         let mut greeting = hello(epoch);
         greeting.as_object_mut().unwrap().remove("fallback");
@@ -428,7 +428,7 @@ fn each_epoch_gets_its_own_context_budget_or_the_range() {
         maximum: Some(32768),
         ..Scripted::default()
     };
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
     for (epoch, asked, total) in [
         ("k3h9x0q1", Some(json!({"total_tokens": 33002})), None),
         (
@@ -503,7 +503,7 @@ fn a_bad_context_budget_is_refused_once_even_after_not_ready() {
             let ready = if late {
                 Ready::waiting()
             } else {
-                Ready::t1(false)
+                Ready::windows(false)
             };
             let mut game = Game::new(vec![mailbox.0.clone()], ready).unwrap();
             mailbox.app(&[budget_hello("k3h9x0qa", budget.clone())]);
@@ -512,7 +512,7 @@ fn a_bad_context_budget_is_refused_once_even_after_not_ready() {
                 assert_eq!(wait["error"]["code"], "not_ready");
                 mailbox.app(&[v2(status("k3h9x0qa", 2, 1))]);
                 host.loading = false;
-                game.activate(Ready::t1(false));
+                game.activate(Ready::windows(false));
             }
             let refused = until(&mut game, &mut host, &mailbox, |m| {
                 m["error"]["code"] == "unsupported_setting"
@@ -521,7 +521,7 @@ fn a_bad_context_budget_is_refused_once_even_after_not_ready() {
             assert_eq!(host.sent[0]["session"]["context_budget"], budget);
             // Only heartbeats follow, whatever becomes ready later.
             mailbox.app(&[v2(status("k3h9x0qa", 3, refused["s"].as_u64().unwrap()))]);
-            game.activate(Ready::t1(false));
+            game.activate(Ready::windows(false));
             game.offer_voice(|_| true);
             until(&mut game, &mut host, &mailbox, |m| m["ack"] == 3);
             for _ in 0..3 {
@@ -541,7 +541,7 @@ fn a_bad_context_budget_is_refused_once_even_after_not_ready() {
 fn an_older_runner_that_echoes_a_context_budget_confirms_nothing() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
     mailbox.app(&[budget_hello("k3h9x0qa", json!({"total_tokens": 4000}))]);
     let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
     assert!(welcome.get("context_budget").is_none());
@@ -598,7 +598,7 @@ fn each_epoch_gets_its_own_reply_limit_or_the_range() {
         maximum: Some(32768),
         ..Scripted::default()
     };
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
     for (epoch, limit, budget, most) in [
         ("k3h9x0q1", Some(60), None, None),
         ("k3h9x0q2", Some(8192), None, Some(8191)),
@@ -660,7 +660,7 @@ fn a_reply_cut_at_its_limit_plays_to_its_end() {
             cuts: true,
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
         let mut greeting = v2(hello("k3h9x0qa"));
         greeting.as_object_mut().unwrap().remove("fallback");
         greeting["decision_turns"] = json!(true);
@@ -690,7 +690,7 @@ fn a_reply_cut_at_its_limit_plays_to_its_end() {
 fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
     let cut = |item: &str| {
         json!({"type": "conversation.item.truncate", "event_id": HEARD, "item_id": item,
             "content_index": 0, "audio_end_ms": 40})
@@ -793,7 +793,7 @@ fn a_reply_that_fails_while_it_plays_is_cut_on_the_next_tick() {
         hangs: true,
         ..Scripted::default()
     };
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
     mailbox.app(&[hello("k3h9x0qa")]);
     until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
     let mut turn = first_turn("k3h9x0qa");
@@ -835,7 +835,7 @@ fn each_epoch_learns_from_its_own_runner_whether_it_can_set_an_ask_timeout() {
         let (mut game, mut host) = if late {
             waiting(&mailbox)
         } else {
-            let game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+            let game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
             (game, Scripted::default())
         };
         for (epoch, asked, patient) in [
@@ -856,7 +856,7 @@ fn each_epoch_learns_from_its_own_runner_whether_it_can_set_an_ask_timeout() {
                 assert!(wait.get("ask_timeout").is_none());
                 mailbox.app(&[v2(status(epoch, 2, 1))]);
                 host.loading = false;
-                game.activate(Ready::t1(false));
+                game.activate(Ready::windows(false));
             }
             let welcome = until(&mut game, &mut host, &mailbox, |m| {
                 m["e"] == epoch && m["text"] == true
@@ -908,7 +908,7 @@ fn each_epoch_learns_from_its_own_runner_whether_it_changes_the_prompt() {
         let (mut game, mut host) = if late {
             waiting(&mailbox)
         } else {
-            let game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+            let game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
             (game, Scripted::default())
         };
         for (epoch, asked, confirms) in [
@@ -930,7 +930,7 @@ fn each_epoch_learns_from_its_own_runner_whether_it_changes_the_prompt() {
                 assert!(wait.get(flag).is_none());
                 mailbox.app(&[v2(status(epoch, 2, 1))]);
                 host.loading = false;
-                game.activate(Ready::t1(false));
+                game.activate(Ready::windows(false));
             }
             let welcome = until(&mut game, &mut host, &mailbox, |m| {
                 m["e"] == epoch && m["text"] == true
@@ -1548,7 +1548,7 @@ fn a_decision_model_withdrawn_while_the_ready_welcome_lands_is_reported() {
         asking["decision_model"] = json!("enabled");
         let (mut game, mut host, stage) = staged_by(&mailbox, 2, asking, |game, host| {
             host.decides = true;
-            game.activate(Ready::t1(true));
+            game.activate(Ready::windows(true));
             game.link.epoch.as_mut().unwrap().guarded_promotion = true;
             // The model is asked for once the session is open.
             game.tick_with(host, false).unwrap();
@@ -1942,7 +1942,7 @@ fn a_linked_game_is_answered_after_a_gap_even_if_its_file_looks_old() {
     for version in [1, 2] {
         let mailbox = Mailbox::new();
         let mut host = Scripted::default();
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
         app(&mailbox, version, [hello("k3h9x0qa")]);
         let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         let ack = welcome["s"].as_u64().unwrap();
@@ -2284,7 +2284,7 @@ fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
         assert!(host.restarts.is_empty() && host.sent.is_empty() && !game.linked());
 
         host.loading = false;
-        game.activate(Ready::t1(false));
+        game.activate(Ready::windows(false));
         // The session opens, but a paused game is welcomed only once it resumes.
         for _ in 0..5 {
             game.tick_with(&mut host, false).unwrap();
@@ -2343,7 +2343,7 @@ fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
         app(&mailbox, 2, [status("k3h9x0qa", 3, 1)]);
         game.tick_with(&mut host, false).unwrap();
         host.loading = false;
-        game.activate(Ready::t1(false));
+        game.activate(Ready::windows(false));
         let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         for (old, new) in [(&first, &halted), (&halted, &retried), (&retried, &ready)] {
             assert_eq!((&old["e"], &old["b"]), (&new["e"], &new["b"]));
@@ -2380,7 +2380,7 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
             hangs: true,
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
         let mut greeting = hello("k3h9x0qa");
         greeting["tools"] = json!([{"name": "follow", "description": "Follow the user.",
             "parameters": {"type": "object", "properties": {}}}]);
@@ -2510,7 +2510,7 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
 
         // Another runner starts without the old conversation.
         let mut host = Scripted::default();
-        game.activate(Ready::t1(false));
+        game.activate(Ready::windows(false));
         let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         assert_eq!((&ready["e"], &ready["b"]), (&first["e"], &first["b"]));
         let ack = ready["s"].as_u64().unwrap();
@@ -2538,7 +2538,7 @@ fn session_setup_ends_during_a_pause_and_resuming_repeats_nothing() {
             withheld: true,
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
         app(&mailbox, 2, [hello("k3h9x0qa")]);
         let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
         assert_eq!(wait["error"]["code"], "not_ready");
@@ -2593,7 +2593,7 @@ fn owned(loading: bool) -> (Mailbox, Mailbox, Game, Scripted) {
     let ready = if loading {
         Ready::waiting()
     } else {
-        Ready::t1(false)
+        Ready::windows(false)
     };
     let mut game = Game::new(vec![a.0.clone(), b.0.clone()], ready).unwrap();
     let mut host = Scripted {
@@ -2680,7 +2680,7 @@ fn a_new_epoch_of_the_live_game_restarts_at_once_while_another_says_hello() {
 fn a_refused_game_does_not_keep_another_waiting() {
     let (a, b) = (Mailbox::new(), Mailbox::new());
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], Ready::windows(false)).unwrap();
     app(&a, VERSION + 2, [hello("k3h9x0qa")]);
     let welcome = until(&mut game, &mut host, &a, |m| m["t"] == "welcome");
     assert_eq!(welcome["error"]["code"], "update_boubou");
@@ -2699,7 +2699,7 @@ fn a_welcomed_game_that_sends_no_status_soon_yields_to_another() {
         let ready = if loading {
             Ready::waiting()
         } else {
-            Ready::t1(false)
+            Ready::windows(false)
         };
         let mut host = Scripted {
             loading,
@@ -2724,7 +2724,7 @@ fn a_welcomed_game_that_sends_no_status_soon_yields_to_another() {
 fn one_of_two_games_live_at_startup_becomes_the_lasting_owner() {
     let (a, b) = (Mailbox::new(), Mailbox::new());
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], Ready::t1(false)).unwrap();
+    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], Ready::windows(false)).unwrap();
     for (n, (mailbox, epoch)) in [(&a, "k3h9x0qa"), (&b, "k3h9x0qb")].into_iter().enumerate() {
         mailbox.app(&[hello(epoch), status(epoch, 7, 5)]);
         mailbox.date(1_000 * n as i64);
@@ -2838,7 +2838,7 @@ fn only_the_latest_epoch_of_this_boot_stops_waiting() {
         });
     }
     host.loading = false;
-    game.activate(Ready::t1(false));
+    game.activate(Ready::windows(false));
     until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
     assert_eq!(host.restarts, [true]);
 
@@ -2854,7 +2854,7 @@ fn only_the_latest_epoch_of_this_boot_stops_waiting() {
         mailbox.app(&lines);
         until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
         host.loading = false;
-        game.activate(Ready::t1(false));
+        game.activate(Ready::windows(false));
         game.tick_with(&mut host, false).unwrap();
         assert!(!game.linked() && host.restarts.is_empty());
         // Its next epoch needs no wait.
@@ -2867,7 +2867,7 @@ fn only_the_latest_epoch_of_this_boot_stops_waiting() {
 fn held_speech_is_answered_after_its_release_and_a_tap_leaves_nothing_to_wait_for() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(true)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(true)).unwrap();
     mailbox.app(&[hello("k3h9x0qa")]);
     let welcome = until(&mut game, &mut host, &mailbox, |m| {
         m["t"] == "welcome" && m["text"] == true
@@ -2985,7 +2985,7 @@ fn a_report_hides_the_short_name_of_the_home_folder() {
 fn a_lost_microphone_is_withdrawn_on_the_same_epoch_and_from_later_ones() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(true)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(true)).unwrap();
     mailbox.app(&[hello("k3h9x0qa")]);
     let first = until(&mut game, &mut host, &mailbox, |m| {
         m["t"] == "welcome" && m["voice"] == true
@@ -3030,7 +3030,7 @@ fn a_lost_microphone_is_withdrawn_from_a_welcome_that_waits_for_a_paused_game() 
             m["t"] == "status" && m["ack"] == 2
         });
         host.loading = false;
-        game.activate(Ready::t1(true));
+        game.activate(Ready::windows(true));
         // The session opens, and the welcome waits for the game to resume.
         for _ in 0..5 {
             game.tick_with(&mut host, false).unwrap();

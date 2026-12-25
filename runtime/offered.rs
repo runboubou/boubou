@@ -1,4 +1,68 @@
-//! The voices that a runner offers to apps.
+//! What the installed runner offers to applications.
+use crate::models::definitions::{Tier, catalog};
+
+pub struct Conversation {
+    pub profile: &'static str,
+    pub model: &'static str,
+    pub tier: Tier,
+    pub engine: &'static str,
+    pub voices: AppVoices,
+}
+
+impl Conversation {
+    /// Use the same selected components and effective voices as Realtime discovery.
+    #[cfg(unix)]
+    pub fn app(profile: &'static str) -> Self {
+        use crate::models::{catalog::components, definitions::preset, install::Voices};
+        let (_, model, tts) = components(profile);
+        Self {
+            profile,
+            model,
+            tier: preset(profile).map_or(Tier::T1, |p| p.tier),
+            engine: tts.split(':').next().unwrap_or(tts),
+            voices: Voices::preset(profile).for_apps(profile, false, &[]),
+        }
+    }
+
+    /// The installed Windows runner supports one profile and its verified voice files.
+    #[cfg(any(windows, test, feature = "test-support"))]
+    pub fn windows() -> Self {
+        use crate::models::{POCKET_SPEECH_PROFILE, definitions::speech_voice};
+        use std::collections::BTreeMap;
+        let profile = POCKET_SPEECH_PROFILE;
+        let files: BTreeMap<&str, serde::de::IgnoredAny> =
+            serde_json::from_str(include_str!("../engines/windows/pocket_voices.json"))
+                .expect("bundled Windows voice catalog");
+        Self {
+            profile,
+            model: catalog().windows_llm,
+            tier: Tier::T1,
+            engine: profile.split(':').next().unwrap_or(profile),
+            voices: AppVoices {
+                startup: speech_voice().into(),
+                others: files.into_keys().map(|name| (name, name.into())).collect(),
+            },
+        }
+    }
+}
+
+pub fn default_profile() -> &'static str {
+    #[cfg(windows)]
+    return crate::models::POCKET_SPEECH_PROFILE;
+    #[cfg(unix)]
+    catalog().default_profile
+}
+
+pub fn for_app(asked: &[String]) -> Result<&'static str, Option<u64>> {
+    #[cfg(windows)]
+    return asked
+        .iter()
+        .any(|id| id == default_profile())
+        .then(default_profile)
+        .ok_or(None);
+    #[cfg(unix)]
+    crate::profiles::for_app(asked, crate::profiles::memory())
+}
 
 /// The voices an app can get in this run. Its own words never go further than `choose`.
 pub struct AppVoices {
@@ -53,5 +117,39 @@ impl AppVoices {
         asked
             .and_then(|asked| self.find(asked))
             .map_or_else(|| self.startup.clone(), |(name, _)| name.to_lowercase())
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn offers_match_the_runtime_components_and_the_bundled_voice() {
+    use crate::models::{
+        POCKET_SPEECH_PROFILE,
+        definitions::{presets, speech_voice},
+    };
+    let windows = Conversation::windows();
+    assert_eq!(windows.profile, POCKET_SPEECH_PROFILE);
+    assert_eq!(windows.voices.startup, speech_voice());
+    assert!(
+        windows
+            .voices
+            .others
+            .iter()
+            .any(|(id, _)| *id == speech_voice())
+    );
+    assert_eq!(
+        crate::profiles::for_app(&[default_profile().to_owned()], None),
+        Ok(default_profile())
+    );
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    for preset in presets() {
+        let offer = Conversation::app(preset.id);
+        assert_eq!(offer.model, preset.llm);
+        assert_eq!(offer.tier, preset.tier);
+        if let Some(voice) = preset.voice {
+            assert!(offer.voices.startup.eq_ignore_ascii_case(voice));
+        }
     }
 }

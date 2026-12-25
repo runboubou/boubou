@@ -637,7 +637,7 @@ pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Pa
     let dir = release_dir()?;
     let runner = runner(&dir)?;
     let root = cache.join("qwen");
-    let preset = profiles::presets().iter().find(|preset| preset.id == id);
+    let preset = profiles::preset(id);
     let name = |pick: fn(&profiles::Preset) -> &'static str, fallback: &str| {
         preset.map_or_else(|| fallback.to_owned(), |preset| pick(preset).to_owned())
     };
@@ -752,7 +752,7 @@ fn owners(id: &str, voices: &Voices) -> Vec<String> {
     let preset = profiles::pocket(id)
         .zip(voices.selected.as_ref())
         .filter(|((_, own), (name, _))| own != name)
-        .map(|(_, (name, _))| format!("{id}/{name}"));
+        .map(|(_, (name, _))| format!("{}/{name}", profiles::tts(id)));
     [id.to_owned()]
         .into_iter()
         .chain(

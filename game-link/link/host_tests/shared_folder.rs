@@ -82,7 +82,7 @@ fn an_app_that_makes_its_folder_later_completes_a_typed_turn() {
     for version in [1, 2] {
         let home = Home::new();
         let mut host = Scripted::default();
-        let mut game = home.game(&[], Ready::t1(false));
+        let mut game = home.game(&[], Ready::windows(false));
         game.tick_with(&mut host, false).unwrap();
         assert!(host.shown[0].contains("<app ID>"), "{:?}", host.shown);
         // BouBou leaves the folder to the apps.
@@ -112,7 +112,7 @@ fn a_leftover_file_in_the_shared_folder_opens_nothing_until_it_changes() {
     reader.app(&[hello_as(READER, "k3h9x0qa")]);
     reader.date(-2 * SILENT.as_millis() as i64);
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::t1(false));
+    let mut game = home.game(&[], Ready::windows(false));
     for _ in 0..3 {
         list(&mut game, &mut host);
         assert!(found(&game) == 0 && game.link.epoch.is_none());
@@ -140,7 +140,7 @@ fn an_app_must_say_the_name_of_its_folder_even_while_the_runner_loads() {
         let ready = if loading {
             Ready::waiting()
         } else {
-            Ready::t1(false)
+            Ready::windows(false)
         };
         let mut game = home.game(&[], ready);
         let mut refused = |game: &mut Game, version, epoch: &'static str| {
@@ -161,7 +161,7 @@ fn an_app_must_say_the_name_of_its_folder_even_while_the_runner_loads() {
 
         // The runner is up now, which opens nothing for a refused app.
         host.loading = false;
-        game.activate(Ready::t1(false));
+        game.activate(Ready::windows(false));
         reader.app(&[status("p8d2w6mf", 2, 1)]);
         game.tick_with(&mut host, false).unwrap();
         assert!(!game.linked() && host.restarts.is_empty() && host.sent.is_empty());
@@ -261,7 +261,7 @@ fn a_fixed_place_still_takes_any_game() {
     let shipped = Mailbox(home.0.0.join("Zomboid/Lua/Someone"));
     fs::create_dir_all(&shipped.0).unwrap();
     let mut host = Scripted::default();
-    let mut game = home.game(&[&given.0], Ready::t1(false));
+    let mut game = home.game(&[&given.0], Ready::windows(false));
     let order: Vec<_> = game.mailboxes.folders().map(Path::to_owned).collect();
     assert_eq!(order, home.watch(&[&given.0]).folders().collect::<Vec<_>>());
     for (mailbox, epoch) in [(&given, "k3h9x0qa"), (&shipped, "m4j0y1rb")] {
@@ -285,7 +285,7 @@ fn other_entries_of_the_shared_folder_are_not_answered() {
     fs::create_dir_all(home.apps().join("com.example.folder/to_boubou.txt")).unwrap();
 
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::t1(false));
+    let mut game = home.game(&[], Ready::windows(false));
     for _ in 0..3 {
         list(&mut game, &mut host);
         wrong.app(&[hello_as("Reader", "k3h9x0qa")]);
@@ -307,7 +307,7 @@ fn a_linked_folder_is_watched_once_under_its_name_in_the_shared_folder() {
     link(&elsewhere.0, &home.apps().join(READER));
     elsewhere.app(&[hello_as(READER, "k3h9x0qa")]);
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::t1(false));
+    let mut game = home.game(&[], Ready::windows(false));
     until(&mut game, &mut host, &elsewhere, welcomed("k3h9x0qa"));
 
     // Neither a second link to it nor one to a folder beside it is another app.
@@ -330,7 +330,7 @@ fn a_given_folder_keeps_its_place_but_one_in_the_shared_folder_needs_its_name() 
     link(&elsewhere.0, &home.apps().join(READER));
     elsewhere.app(&[hello("k3h9x0qa")]);
     let mut host = Scripted::default();
-    let mut game = home.game(&[&elsewhere.0], Ready::t1(false));
+    let mut game = home.game(&[&elsewhere.0], Ready::windows(false));
     let before = game.mailboxes.folders().count();
     until(&mut game, &mut host, &elsewhere, welcomed("k3h9x0qa"));
     assert_eq!(game.mailboxes.folders().count(), before);
@@ -345,7 +345,7 @@ fn a_given_folder_keeps_its_place_but_one_in_the_shared_folder_needs_its_name() 
             place.clone()
         };
         let mut host = Scripted::default();
-        let mut game = home.game(&[&given], Ready::t1(false));
+        let mut game = home.game(&[&given], Ready::windows(false));
         let before = game.mailboxes.folders().count();
         // The app comes just after a listing.
         game.tick_with(&mut host, false).unwrap();
@@ -372,7 +372,7 @@ fn a_given_folder_with_an_invalid_name_in_the_shared_folder_is_not_answered() {
         let (home, outside) = (Home::new(), Mailbox::new());
         let place = home.apps().join("Reader");
         let mut host = Scripted::default();
-        let mut game = home.game(&[&place], Ready::t1(false));
+        let mut game = home.game(&[&place], Ready::windows(false));
         if made_later {
             game.tick_with(&mut host, false).unwrap();
         }
@@ -400,7 +400,7 @@ fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
     let old = home.add("com.example.old");
     old.app(&[hello_as("com.example.old", "k3h9x0qa")]);
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::t1(false));
+    let mut game = home.game(&[], Ready::windows(false));
     until(&mut game, &mut host, &old, welcomed("k3h9x0qa"));
 
     let new = home.apps().join(READER);
@@ -418,9 +418,9 @@ fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
 fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     let home = Home::new();
     let mut host = Scripted::default();
-    let mut ready = Ready::t1(false);
-    if let Ready::Talk { voices, .. } = &mut ready {
-        voices.others = ["marius", "jean"].map(|name| (name, name.into())).into();
+    let mut ready = Ready::windows(false);
+    if let Ready::Talk { offer, .. } = &mut ready {
+        offer.voices.others = ["marius", "jean"].map(|name| (name, name.into())).into();
     }
     let mut game = home.game(&[], ready);
     // The third app asks for a voice that this run does not offer.
@@ -614,7 +614,7 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         reads: true,
         ..Scripted::default()
     };
-    let mut game = home.game(&[], Ready::t1(false));
+    let mut game = home.game(&[], Ready::windows(false));
     let mut run = |epoch: &str, greeting: &Value, ask_seconds: u64, messages: &[Value]| {
         let host = (&home, &mut game, &mut host);
         conversation(host, epoch, greeting, ask_seconds, messages)
@@ -812,7 +812,7 @@ fn a_report_from_the_shared_folder_reads_no_log_outside_the_apps_own() {
     fs::create_dir(reader.join("logs")).unwrap();
     fs::write(reader.join("logs/app.log"), "mine").unwrap();
     link(&other.0, &reader.join("other"));
-    let mut link = Link::new("m2p7r4tz".into(), Ready::t1(false));
+    let mut link = Link::new("m2p7r4tz".into(), Ready::windows(false));
     let bundle = |link: &Link, folder: &Path, log: &str| {
         let report = json!({"note": "It broke.", "turns": [], "mods": [], "log": log});
         link.bundle(&serde_json::from_value(report).unwrap(), folder)

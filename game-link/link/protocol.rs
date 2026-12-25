@@ -2,6 +2,7 @@
 //! See <https://runboubou.com/docs/mailbox-reference/> for the contract and `vectors/` for the shared examples.
 
 use super::app::Button;
+pub use boubou_runtime::models::definitions::Tier;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, ser::CharEscape};
 use std::{
@@ -333,13 +334,6 @@ pub enum DecisionStatus {
     Disabled,
     Enabled,
     Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Tier {
-    T1,
-    T2,
-    T3,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

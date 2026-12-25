@@ -11,6 +11,7 @@ pub mod assets {
     pub mod stream;
 }
 pub mod decision;
+pub mod definitions;
 #[cfg(unix)]
 pub mod install;
 #[cfg(unix)]

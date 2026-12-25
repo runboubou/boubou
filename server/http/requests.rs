@@ -48,41 +48,12 @@ fn models(runtime: &Runtime) -> Vec<Value> {
         if let Model::Realtime(id) = model {
             let (stt, llm, tts) = components(id);
             item["components"] = json!({"tts": tts, "stt": stt, "llm": llm});
-            let offered =
-                boubou_runtime::models::install::Voices::default().for_apps(id, false, &[]);
+            let offered = boubou_runtime::offered::Conversation::app(id).voices;
             item["realtime_voices"] =
                 json!(offered.choices().map(|(id, _)| id).collect::<Vec<_>>());
         }
     }
     data
-}
-
-fn realtime_model(query: &str) -> Option<Model> {
-    let mut fields = std::collections::HashMap::new();
-    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        if name == "key" {
-            continue;
-        }
-        if !matches!(name.as_ref(), "model" | "tts" | "stt" | "llm")
-            || fields.insert(name, value).is_some()
-        {
-            return None;
-        }
-    }
-    if fields.is_empty() {
-        return None;
-    }
-    let mut matches = Model::supported().filter(|model| {
-        let Model::Realtime(id) = *model else {
-            return false;
-        };
-        let (stt, llm, tts) = components(id);
-        [("model", id), ("stt", stt), ("llm", llm), ("tts", tts)]
-            .iter()
-            .all(|(name, actual)| fields.get(*name).is_none_or(|asked| asked == actual))
-    });
-    let selected = matches.next()?;
-    matches.next().is_none().then_some(selected)
 }
 
 impl Request<'_, '_> {
@@ -171,7 +142,9 @@ impl Request<'_, '_> {
                 return self.send(&mut client, "200 OK", list);
             }
             Route::Realtime => {
-                let Some(model) = realtime_model(query) else {
+                let fields =
+                    form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "key");
+                let Some(model) = Model::realtime(fields) else {
                     return self.invalid(&mut client, MODEL_ERROR);
                 };
                 return self.realtime(client, model);

@@ -1,7 +1,7 @@
 //! Resolve the voices and language of a local session.
 use crate::{
     offered::AppVoices,
-    profiles::{self, LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, reader, whisper},
+    profiles::{self, LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, reader, tts, whisper},
     voices as library,
 };
 use anyhow::{Context, Result};
@@ -9,6 +9,7 @@ use serde_json::json;
 use std::{path::Path, process::Command, sync::Arc};
 /// Language modes are explicit; Pocket profiles name their stock language.
 pub(crate) fn language(id: &str) -> String {
+    let id = tts(id);
     if whisper(id) {
         // Kokoro's Whisper entry speaks any of its languages; the others were tested in these two.
         let kokoro = id.starts_with("kokoro:");
@@ -40,6 +41,13 @@ pub struct Voices {
 }
 
 impl Voices {
+    pub fn preset(id: &str) -> Self {
+        Self {
+            selected: profiles::preset_voice(id),
+            ..Self::default()
+        }
+    }
+
     pub fn local(id: &str, selected: Option<profiles::Voice>, cache: &Path) -> Self {
         let mut readers = Vec::new();
         if id == CLONE || base(id).is_some() {
@@ -61,7 +69,7 @@ impl Voices {
             }
         }
         Self {
-            selected,
+            selected: selected.or_else(|| profiles::preset_voice(id)),
             readers,
             public: None,
             share: None,
@@ -75,6 +83,7 @@ impl Voices {
         pipeline: &[String],
         cache: &Path,
     ) -> Self {
+        let selected = selected.or_else(|| profiles::preset_voice(model.id()));
         // Never consult the folder again. A renamed or removed entry is still private.
         // Keep the chosen recognizer, but don't configure a clone even for warmup.
         if model.library_voice(selected.as_ref().map(|(name, _)| name.as_str())) {
@@ -131,7 +140,7 @@ impl Voices {
             _ => profiles::pocket(id).map_or("default", |(_, voice)| voice),
         };
         let catalog = profiles::catalog();
-        let names: Vec<&str> = match id.split(':').next() {
+        let names: Vec<&str> = match tts(id).split(':').next() {
             Some("qwen3-tts") => {
                 return AppVoices {
                     startup: startup.into(),
@@ -184,7 +193,7 @@ fn public_voices(
 ) -> Option<String> {
     let id = model.id();
     let option = |name: &str| pipeline_option(pipeline, name);
-    let family = id.split(':').next()?;
+    let family = tts(id).split(':').next()?;
     let preset = match family {
         "qwen3-tts" => "qwen3",
         "kitten-tts" => "kitten",
@@ -256,6 +265,11 @@ fn public_voices(
 /// first the one that reads when none is named. Qwen3-TTS offers its built-in speakers.
 /// Every other model offers the one voice it starts with.
 pub fn voices(id: &str, voice: Option<&profiles::Voice>) -> String {
+    let startup = voice
+        .is_none()
+        .then(|| profiles::preset_voice(id))
+        .flatten();
+    let voice = voice.or(startup.as_ref());
     let named = |name: &str, speaks: &[&str]| {
         let languages: Vec<_> = speaks
             .iter()
@@ -267,7 +281,7 @@ pub fn voices(id: &str, voice: Option<&profiles::Voice>) -> String {
             .collect();
         json!({"id": name.to_lowercase(), "name": name, "languages": languages})
     };
-    let voices: Vec<_> = if id.starts_with("qwen3-tts:") {
+    let voices: Vec<_> = if tts(id).starts_with("qwen3-tts:") {
         // The speaker the runner starts this entry with, unless --voice names another.
         let own = voice.map_or(if whisper(id) { "Vivian" } else { "Aiden" }, |voice| {
             &voice.0
@@ -356,7 +370,7 @@ impl Voices {
             command.env("BOUBOU_VOICES", library::folder(cache));
         }
         if let Some(voice) = &self.selected {
-            if id.starts_with("qwen3-tts:") && !library::built_in(&voice.0) {
+            if tts(id).starts_with("qwen3-tts:") && !library::built_in(&voice.0) {
                 command.env("BOUBOU_VOICE", &voice.0);
             }
             let (options, language) = speech(id, voice, explicit_language);
@@ -377,6 +391,7 @@ pub fn speech(
     voice: &profiles::Voice,
     explicit_language: bool,
 ) -> (Vec<String>, Option<&'static str>) {
+    let id = tts(id);
     let (name, language) = (voice.0.as_str(), voice.1);
     let lowercase = language.to_lowercase();
     let mut reply = Some(language);
