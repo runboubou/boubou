@@ -853,6 +853,7 @@ mod tests {
                 Setup::Checking,
                 vec![row("BouBou\tChecking", 0), row("Pause", PAUSE)],
             ),
+            (Setup::Standby, vec![row("BouBou\tStandby", 0)]),
             (
                 Setup::Downloading { done, total },
                 vec![

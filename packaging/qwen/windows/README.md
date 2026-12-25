@@ -195,12 +195,14 @@ packs the runner first, and then builds the app for exactly that runner at
 change them: an app refuses the runner of another run. The archive is over 5 GiB, so
 Cloudflare R2 needs a multipart upload.
 
-The app checks the PC first and requests nothing if BouBou cannot run on it. It
-then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a
-download, tries one reply without a microphone or sound. Games that say hello
-meanwhile are told to wait and link afterwards. The app shows no notification.
-Its menu says **Checking**, **Preparing** with the size of the
-download, **Testing** or **Ready**, and offers **Pause** and **Resume**. A pause
+The app checks the PC first and requests nothing if BouBou cannot run on it. Its
+menu then says **Standby**, and it downloads nothing until a game says hello and
+sends a status. From then on, also after a restart, it downloads what is missing
+to `%LOCALAPPDATA%\BouBou\runner` and, after a download, tries one reply without
+a microphone or sound. Games that say hello meanwhile are told to wait and link
+afterwards. The app shows no notification. Its menu says **Checking**,
+**Preparing** with the size of the download, **Testing** or **Ready**, and offers
+**Pause** and **Resume**. A pause
 lasts until **Resume**, also after a restart. If something fails, the menu says
 why and offers **Try again**, or **Repair** for damaged files. Each launch checks
 the files and replaces damaged ones.
