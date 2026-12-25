@@ -560,7 +560,8 @@ or more of these:
 - `texts`: upstream texts to download, each with its source and SHA-256.
 - `crates`: the Rust crates in a wheel without an SBOM, by name and version. Their
   SHA-256 come from the pinned `Cargo.lock`.
-- `missing`: why a text is not available. The release stays blocked.
+- `missing`: why a text is not available, or what the distribution review has not
+  confirmed yet. The release stays blocked.
 
 ```sh
 python3.11 -B packaging/qwen/windows/build_licenses.py collect review runner/py/licenses
@@ -723,7 +724,7 @@ Confirm these sizes on the physical card before qualification.
 Run the [builder](build_runtime.py) with Python 3.11, pip and network
 access on Windows or Linux. Use new output paths. It verifies the
 interpreter, [Windows wheels](requirements.lock), Microsoft redistributable
-and both NLTK archives before unpacking them. It publishes the runtime
+and NLTK archive before unpacking them. It publishes the runtime
 in one rename. Neither the build nor these checks need speech model weights.
 
 The interpreter imports packages listed in `ZIP_PACKAGES` from `deps.zip`
