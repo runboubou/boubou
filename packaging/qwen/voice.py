@@ -810,13 +810,12 @@ def drop_failure_text():
 
 def speak_by_sentence():
     """Split replies with Boubou's rules, so that a voice gets each sentence as soon as it is complete."""
-    from importlib import import_module
+    from speech_to_speech.LLM import base_openai_compatible_language_model, utils
 
-    names = ["base_openai_compatible_language_model"]
-    if sys.platform == "darwin":
-        names.append("language_model")
-    for name in names:
-        llm = import_module(f"speech_to_speech.LLM.{name}")
+    # `language_model` runs MLX and Transformers models. Importing it takes seconds, which the packaged model on
+    # Linux does not need. If the pipeline imports it later, it takes the splitter from `utils`.
+    local = sys.modules.get("speech_to_speech.LLM.language_model")
+    for llm in filter(None, (utils, base_openai_compatible_language_model, local)):
         if not callable(getattr(llm, "sent_tokenize_preserving_markdown_code", None)):
             raise RuntimeError("The runner's sentence splitter changed.")
         llm.sent_tokenize_preserving_markdown_code = lambda text, tokenizer: actions.speech_pieces(text)
@@ -5007,9 +5006,13 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
             link_espeak_data(work)
         set_reply_language(reply_rule(model, options, extra),
                            kokoro=(option(extra, "--tts") or option(options, "--tts")) == "kokoro")
+        import nltk
+        # On import, speech-to-speech downloads the NLTK data that it cannot read. Boubou splits sentences itself, and
+        # the runner leaves out NLTK's sentence data, which has no license.
+        nltk.download = lambda name: None
         from speech_to_speech.s2s_pipeline import run_pipeline_command
-        # That import points PyTorch's cache at the installed package. Correct it before the calls below:
-        # they import modules that create the folder at once, and the runner would fail its integrity check.
+        # That import points PyTorch's cache at the installed package. Correct it before a language model's module
+        # creates the folder on import, and the runner fails its integrity check.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
         if typed_only:
             leave_out_recognition()

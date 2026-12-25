@@ -41,7 +41,7 @@ hf upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1
 
 `requirements-macos.lock`, `requirements-linux.lock` and `windows/requirements.lock`
 name the wheel by the URL of the commit that upload created. Never replace an uploaded
-wheel.
+wheel. `requirements-linux-cpu.lock` does not use this wheel.
 
 The runner archive holds the interpreter, native wheels, Silero, NLTK and
 phonemizer data. The Release workflow publishes it at that URL, and the Mac
@@ -60,8 +60,8 @@ hashes and compressed byte ranges in `runtime.json`. When a runner changes,
 Boubou copies matching files from an installed runner and downloads only changed
 files with HTTP Range requests. It verifies the complete assembled tree before
 activation, leaving older runners and model caches intact. A cold install, a
-legacy manifest without this index, or a server without Range support uses the
-full archive. Savings depend on which files change,
+legacy manifest without this index, a server without Range support, or a change
+to more than half of the archive uses the full archive. Savings depend on which files change,
 not a fixed byte or percentage guarantee.
 
 `runtime.json` records `sources_sha256`, a digest of the Python and llama.cpp
@@ -400,7 +400,23 @@ Copy `$out/runtime.json` to `packaging/qwen/runner-linux-x64.json` and set
 `url` to `https://huggingface.co/runboubou/runtimes/resolve/<commit>/qwen/linux-x64/<sha256>.tar.gz`,
 with the commit the upload created. Never replace an uploaded runner.
 
-The runner is one 3.6 GB archive, 6.2 GB unpacked, shared by every profile.
+`boubou serve --apis` with `speech`, `transcription` or both runs on the CPU. It
+downloads a second runner without the CUDA libraries, the language model server
+and the conversation packages: 0.33 GB, 1.1 GB unpacked. The package carries its
+manifest as `qwen/runtime-cpu.json`. An installed full runner serves these too, and
+the first conversation downloads the full runner. Build the CPU runner in a folder of its
+own, then publish it the same way, with its manifest as
+[`runner-linux-x64-cpu.json`](runner-linux-x64-cpu.json):
+
+```sh
+python3 -B packaging/qwen/build_runner.py --cpu "$cpu"
+```
+
+`requirements-linux-cpu.lock` repeats the versions of `requirements-linux.lock`,
+with PyTorch's CPU build. Change both together. A source build whose full runner is
+not installed yet needs `runner-linux-x64-cpu.json` as `$out/runtime-cpu.json` for `--apis`.
+
+The full runner is one 3.6 GB archive, 6.2 GB unpacked, shared by every profile.
 PyTorch and its CUDA libraries are 2.7 GB of its 3.3 GB of wheels, and all
 voice packages together are 0.17 GB, so voices are not separate downloads.
 Every profile shares 5.3 GB of models (Parakeet and Qwen3.5-4B); a voice adds

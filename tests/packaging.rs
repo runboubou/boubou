@@ -895,7 +895,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert llm.base_openai_compatible_language_model.PROVIDER_FAILURE_FALLBACK == ""
             # The voice gets each sentence as soon as it is complete.
             assert argv[argv.index("--stream_batch_sentences") + 1] == "1", argv
-            for module in (llm.base_openai_compatible_language_model, llm.language_model):
+            for module in (llm.base_openai_compatible_language_model, llm.language_model, llm.utils):
                 assert module.sent_tokenize_preserving_markdown_code("I am here. Go on. It is", None) == [
                     "I am here.", "Go on. It is"]
             assert realtime.websocket_router.create_app.__name__ == "with_ordered_replies"
@@ -968,7 +968,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         llm.base_openai_compatible_language_model = types.SimpleNamespace(
             PROVIDER_FAILURE_FALLBACK="Sorry.", sent_tokenize_preserving_markdown_code=lambda text, split: [text])
         llm.language_model = types.SimpleNamespace(sent_tokenize_preserving_markdown_code=lambda text, split: [text])
-        for name in ("base_openai_compatible_language_model", "language_model"):
+        llm.utils = types.SimpleNamespace(sent_tokenize_preserving_markdown_code=lambda text, split: [text])
+        for name in ("base_openai_compatible_language_model", "language_model", "utils"):
             sys.modules[f"speech_to_speech.LLM.{name}"] = getattr(llm, name)
         llm.text_prompt = types.SimpleNamespace(TEXT_SYSTEM_PROMPT_TAIL="## Text Rules\n- Use markdown.\n")
         voice_prompt.build_voice_system_prompt = lambda *a, **kw: voice_prompt.VOICE_SYSTEM_PROMPT_TAIL

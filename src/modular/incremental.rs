@@ -149,16 +149,17 @@ fn sources(runner: &Runner, root: &Path, installed: &Path) -> Vec<PathBuf> {
 
 /// Compressed bytes an update would fetch, judged by file sizes, so the checklist shows the
 /// update rather than the whole archive. Its download replaces this with the hashed result.
+/// None if that is most of the archive, as from the CPU runner to the full one: one download is
+/// much faster than one for each of its files.
 pub(super) fn estimate(runner: &Runner, root: &Path, installed: &Path) -> Option<u64> {
     let sources = sources(runner, root, installed);
-    (!sources.is_empty()).then(|| {
-        runner
-            .entries
-            .iter()
-            .filter(|entry| !sources.iter().any(|source| holds(source, entry, false)))
-            .map(Entry::compressed)
-            .sum()
-    })
+    let missing = runner
+        .entries
+        .iter()
+        .filter(|entry| !sources.iter().any(|source| holds(source, entry, false)))
+        .map(Entry::compressed)
+        .sum();
+    (!sources.is_empty() && missing <= runner.size / 2).then_some(missing)
 }
 
 /// Assembles `installed` from verified files of installed runners plus changed members fetched
@@ -168,7 +169,7 @@ pub(super) fn estimate(runner: &Runner, root: &Path, installed: &Path) -> Option
 pub(super) fn install(runner: &Runner, root: &Path, installed: &Path, offline: bool) -> bool {
     let sources = sources(runner, root, installed);
     let staging = installed.with_extension("partial");
-    let done = !sources.is_empty()
+    let done = estimate(runner, root, installed).is_some()
         && assemble(runner, &sources, &staging, installed, offline).unwrap_or(false);
     let _ = fs::remove_dir_all(&staging);
     done
@@ -554,10 +555,22 @@ mod tests {
                 entries.push(entry);
                 data.extend(part);
             }
+            let changed = data.len() as u64;
+            // It hardly compresses, so it is most of the archive.
+            let library: Vec<u8> = (0..500_u32)
+                .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+                .collect();
+            fs::write(expected.join("library"), &library)?;
+            let (entry, part) = member("library", &library, changed);
+            entries.push(entry);
+            data.extend(part);
             let (url, served) = server(data.clone(), vec![0, 206, 206, 206], false);
             let runner = runner(entries, &data, url, &expected)?;
             let installed = root.join("runtimes/new/installed");
-            assert_eq!(estimate(&runner, root, &installed), Some(data.len() as u64));
+            // Most is missing, so the archive comes in one download.
+            assert_eq!(estimate(&runner, root, &installed), None);
+            fs::write(old.join("library"), &library)?;
+            assert_eq!(estimate(&runner, root, &installed), Some(changed));
             assert!(install(&runner, root, &installed, false));
             assert_eq!(served.join().unwrap().len(), 4);
             assert!(tree_matches(&installed, &runner.tree_sha256)?);

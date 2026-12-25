@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging/qwen"))
-from build_runner import TARGETS, ship_app, sources_digest  # noqa: E402
+from build_runner import LINUX_RUNNERS, ship_app, sources_digest  # noqa: E402
 # CLI candidates carry the app, not the runner or model weights.
 MAX_PACKED = 32 * 1024 * 1024
 NATIVE_TARGETS = {"darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu"}
@@ -143,7 +143,7 @@ def stage_platform(folder, key, executable, qwen):
     shutil.copy2(ROOT / "LICENSE", folder / "LICENSE")
     if qwen:
         (folder / "qwen").mkdir()
-        for file in ["runtime.json", "models.json"]:
+        for file in ["models.json", *(LINUX_RUNNERS if key == "linux-x64" else ["runtime.json"])]:
             shutil.copyfile(qwen / file, folder / "qwen" / file)
         ship_app(folder / "qwen")
     dependencies = write_licenses(folder, reachable_packages(target))
@@ -224,15 +224,16 @@ def main():
         # An ELF64 executable for x86-64 (e_machine 0x3E).
         if header[:5] != b"\x7fELF\x02" or header[18:20] != b"\x3e\x00":
             raise SystemExit("The Linux build must be an x86-64 executable.")
-        runtime = json.loads((args.linux / "qwen/runtime.json").read_text())
-        if not str(runtime.get("url") or "").startswith("https://"):
-            raise SystemExit("The Linux Qwen runner must be published at an HTTPS URL.")
-        # The Linux runner is rebuilt only when its sources change, so check it is current.
-        if runtime.get("sources_sha256") != sources_digest(TARGETS["Linux", "x86_64"]):
-            raise SystemExit(
-                "The published Linux runner is older than its sources. Rebuild and publish it "
-                "as packaging/qwen/README.md describes."
-            )
+        for name, (published, target) in LINUX_RUNNERS.items():
+            runtime = json.loads((args.linux / "qwen" / name).read_text())
+            if not str(runtime.get("url") or "").startswith("https://"):
+                raise SystemExit(f"The runner of {published.name} must be published at an HTTPS URL.")
+            # A Linux runner is rebuilt only when its sources change, so check it is current.
+            if runtime.get("sources_sha256") != sources_digest(target):
+                raise SystemExit(
+                    f"The runner of {published.name} is older than its sources. Rebuild and publish it "
+                    "as packaging/qwen/README.md describes."
+                )
     build = {
         "version": version,
         "channel": "development",

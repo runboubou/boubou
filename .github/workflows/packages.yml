@@ -68,6 +68,7 @@ jobs:
           python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
           mkdir -p "$RUNNER_TEMP/linux/qwen"
           cp packaging/qwen/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
+          cp packaging/qwen/runner-linux-x64-cpu.json "$RUNNER_TEMP/linux/qwen/runtime-cpu.json"
           python3 -B packaging/qwen/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json" & lock=$!
           cargo fetch --locked
           cargo build --locked --release --bin boubou

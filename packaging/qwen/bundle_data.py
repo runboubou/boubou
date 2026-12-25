@@ -9,18 +9,15 @@ from urllib.request import urlopen
 
 
 def install(root):
+    """Everything that a conversation reads."""
     nltk = "550b6625bcef1f2abff2ff770a5a0d272c9c6b2a"
-    for subdir, name, digest in [
-        ("tokenizers", "punkt_tab", "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106"),
-        ("taggers", "averaged_perceptron_tagger_eng", "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b"),
-    ]:
-        url = f"https://raw.githubusercontent.com/nltk/nltk_data/{nltk}/packages/{subdir}/{name}.zip"
-        with urlopen(url, timeout=90) as response:
-            archive = response.read()
-        if hashlib.sha256(archive).hexdigest() != digest:
-            raise ValueError(f"Invalid NLTK data: {name}")
-        with zipfile.ZipFile(io.BytesIO(archive)) as z:
-            z.extractall(root / "nltk_data" / subdir)
+    url = f"https://raw.githubusercontent.com/nltk/nltk_data/{nltk}/packages/taggers/averaged_perceptron_tagger_eng.zip"
+    with urlopen(url, timeout=90) as response:
+        archive = response.read()
+    if hashlib.sha256(archive).hexdigest() != "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b":
+        raise ValueError("Invalid NLTK data: averaged_perceptron_tagger_eng")
+    with zipfile.ZipFile(io.BytesIO(archive)) as z:
+        z.extractall(root / "nltk_data/taggers")
 
     # The espeakng-loader wheel bundles espeak-ng 1.52.0 without either license text.
     for name, url, digest in [
@@ -38,7 +35,12 @@ def install(root):
         path = root / "licenses" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text)
+    return {"nltk_data_revision": nltk, **silero(root),
+            "espeak_ng_source": "https://github.com/espeak-ng/espeak-ng/tree/4870adfa25b1a32b4361592f1be8a40337c58d6c"}
 
+
+def silero(root):
+    """The voice detector, which transcription uses too."""
     revision = "066409f3d9db45a30d21dfcbf9147826ffdd7052"
     with tempfile.TemporaryDirectory() as tmp:
         def git(*args):
@@ -55,5 +57,4 @@ def install(root):
             path = root / "silero" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(git("show", f"{revision}:{name}"))
-    return {"nltk_data_revision": nltk, "silero_revision": revision,
-            "espeak_ng_source": "https://github.com/espeak-ng/espeak-ng/tree/4870adfa25b1a32b4361592f1be8a40337c58d6c"}
+    return {"silero_revision": revision}

@@ -121,6 +121,11 @@ def walk(root):
     return files, directories
 
 
+def selected_runner(qwen, platform):
+    """The manifest of the runner that serves without Realtime. On Linux it runs on the CPU."""
+    return read_json(qwen / ("runtime-cpu.json" if platform == "linux-x64" else "runtime.json"))
+
+
 def cold_cache(cache, runtime, *, platform="darwin-arm64"):
     require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
     require(cache.is_absolute() and cache.is_dir() and not cache.is_symlink(), "cache must be an existing absolute real directory")
@@ -347,7 +352,7 @@ def main():
     qwen = args.boubou.resolve(strict=True).parent / "qwen"
     manifest = read_json(qwen / "models.json")
     expected = linux_selected_models(manifest) if linux else selected_models(manifest)
-    cache = cold_cache(args.cache, read_json(qwen / "runtime.json"), platform=args.platform)
+    cache = cold_cache(args.cache, selected_runner(qwen, args.platform), platform=args.platform)
     profile = LINUX_PROFILE if linux else PROFILE
     stt = "parakeet-tdt-0.6b-v3" if linux else "whisper-large-v3-turbo"
     print("cold launch", flush=True)

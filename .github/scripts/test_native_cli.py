@@ -154,7 +154,8 @@ esac
         self.linux = self.work / "linux"
         (self.linux / "qwen").mkdir(parents=True)
         (self.linux / "boubou").write_bytes(b"\x7fELF\x02" + b"\x00" * 13 + b"\x3e\x00")
-        shutil.copyfile(smoke.HERE / "runner-linux-x64.json", self.linux / "qwen/runtime.json")
+        for name, (published, _) in smoke.LINUX_RUNNERS.items():
+            shutil.copyfile(published, self.linux / "qwen" / name)
         shutil.copyfile(self.qwen / "models.json", self.linux / "qwen/models.json")
         self.dep = self.work / "crate"
         self.dep.mkdir()
@@ -304,6 +305,14 @@ esac
             smoke.verify(self.dest / names[LINUX], self.work, LINUX, VERSION, SOURCE)
         with self.assertRaisesRegex(SystemExit, "Apple Silicon"):
             self.build(*linux, "--qwen", str(self.qwen), host=("linux", "x86_64"))
+        self.dest.rename(self.work / "from-linux")
+        for name, (published, _) in smoke.LINUX_RUNNERS.items():
+            manifest = self.linux / "qwen" / name
+            original = manifest.read_text()
+            manifest.write_text(json.dumps({**json.loads(original), "sources_sha256": "0" * 64}))
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, f"{published.name} is older"):
+                self.build(*linux, host=("linux", "x86_64"))
+            manifest.write_text(original)
 
     def test_a_failed_build_leaves_nothing_and_a_finished_one_is_kept(self):
         args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
