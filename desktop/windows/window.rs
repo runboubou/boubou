@@ -719,6 +719,7 @@ mod tests {
         };
         let mut pages: Vec<_> = [
             Setup::Checking,
+            Setup::Standby,
             Setup::Downloading { done, total },
             Setup::Testing,
             Setup::Paused,
