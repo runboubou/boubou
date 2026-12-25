@@ -1587,7 +1587,7 @@ impl ModelFile {
     }
 
     /// Whether only speech recognition reads this file.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     fn recognizes(&self) -> bool {
         self.components == Some(json!(["stt"]))
     }
