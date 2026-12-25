@@ -1,0 +1,32 @@
+Additional terms for BouBou on Windows
+
+BouBou's own code uses the MIT License. BouBou for Windows also includes files
+from Microsoft, Intel and NVIDIA: the Microsoft Visual C++ runtime, the Intel
+Math Kernel Library and OpenMP runtime, and the NVIDIA CUDA libraries. Some of
+them are built into BouBou's programs.
+
+By installing or using BouBou for Windows, you agree to these terms for those
+files. If you do not agree, do not install it.
+
+You may use these files as part of BouBou. They are licensed, not sold. You may
+also pass on BouBou Setup, complete and unchanged, under these terms. Unless the
+law or a file's own license allows it, you may not:
+
+- reverse engineer, decompile or disassemble these files;
+- change them, work around their technical limits, or remove their notices;
+- copy, sell, rent or share them apart from BouBou, or offer them to others as a
+  hosted service;
+- place them under a license that requires their source code to be shared or
+  lets others change them; or
+- use them in harmful, deceptive or unlawful programs, or against export laws.
+
+These files come "as is", without warranty of any kind. They are not made for
+uses where a failure could cause injury, death or serious damage. As far as the
+law allows, Microsoft, Intel, NVIDIA and their suppliers are not liable for any
+loss or damage from the use of BouBou, including lost profits, lost data and
+indirect damage. Intel's total liability is never more than US$100.
+
+If you break these terms, your right to use these files ends.
+
+These terms do not limit your rights under an open source license, or rights
+that the law gives you and a contract cannot take away.
