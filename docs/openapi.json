@@ -4,7 +4,7 @@
     "title": "boubou serve",
     "version": "1",
     "summary": "Local OpenAI-style voice API of `boubou serve`.",
-    "description": "HTTP API and Realtime handshake of `boubou serve`, matching `api_version` 1 and API.md. Every final HTTP response except the Realtime handshake answers relayed from the voice runner has `Connection: close`; the Realtime 101 has `Connection: Upgrade`, and an interim `100 Continue` has no header fields. Peers outside loopback and private IPv4 are disconnected without a reply, and connections beyond 32 at once are closed unread. A request head that is malformed, or not complete within 5 seconds, closes the connection without a reply. Boubou checks the request head (at most 8 KiB and 64 header fields, else 400 `invalid_request`), then the path (404 `not_found`), method (405), upgrade (400), transport and credentials, profile and voice access, then `shutting_down`. Any other path under `/v1` gets 404 `not_found`, and a known path without `/v1` gets 404 with advice to add it; that 404 carries `Access-Control-Allow-Origin` when `Origin` was sent, but no `Access-Control-Expose-Headers`. A `HEAD` request gets the refusal the same path would get with a wrong method (405 with `Allow` on a documented route, 404 on any other path, 400 for an overlong head), with headers only and no `Content-Length`. `OPTIONS` on each documented route returns the 204 preflight modelled as its `options` operation, without checking access; `OPTIONS` on any other path gets 404. A refused POST under `/v1`, and a request whose head is too long, gets its refusal without waiting for the rest of the body. Boubou then closes its side and discards the rest of the upload for up to 30 seconds. A path outside `/v1` gets its 404 without that draining."
+    "description": "HTTP API and Realtime handshake of `boubou serve <profile>`, matching `api_version` 1 and API.md. Every final HTTP response except the Realtime handshake answers relayed from the voice runner has `Connection: close`; the Realtime 101 has `Connection: Upgrade`, and an interim `100 Continue` has no header fields. Peers outside loopback and private IPv4 are disconnected without a reply, and connections beyond 32 at once are closed unread. A request head that is malformed, or not complete within 5 seconds, closes the connection without a reply. Boubou checks the request head (at most 8 KiB and 64 header fields, else 400 `invalid_request`), then the path (404 `not_found`), method (405), upgrade (400), transport and credentials, profile and voice access, then `shutting_down`. Any other path under `/v1` gets 404 `not_found`, and a known path without `/v1` gets 404 with advice to add it; that 404 carries `Access-Control-Allow-Origin` when `Origin` was sent, but no `Access-Control-Expose-Headers`. A `HEAD` request gets the refusal the same path would get with a wrong method (405 with `Allow` on a documented route, 404 on any other path, 400 for an overlong head), with headers only and no `Content-Length`. `OPTIONS` on each documented route returns the 204 preflight modelled as its `options` operation, without checking access; `OPTIONS` on any other path gets 404. A refused POST under `/v1`, and a request whose head is too long, gets its refusal without waiting for the rest of the body. Boubou then closes its side and discards the rest of the upload for up to 30 seconds. A path outside `/v1` gets its 404 without that draining."
   },
   "servers": [
     {
@@ -690,7 +690,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -990,7 +990,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -1294,7 +1294,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -1914,7 +1914,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -2534,7 +2534,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {
@@ -3042,7 +3042,7 @@
                 "description": "A fixed list of SDK headers; request headers are never reflected.",
                 "required": true,
                 "schema": {
-                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                  "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
                 }
               },
               "Access-Control-Allow-Private-Network": {

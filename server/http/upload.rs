@@ -27,18 +27,16 @@ pub(super) const RECOGNITION: Duration = RUNNER_IDLE;
 /// refused the request without reading it all.
 const RUNNER_GRACE: Duration = Duration::from_secs(1);
 
+const SPEECH: &str = "/v1/audio/speech";
+
 pub(super) struct Post<'a> {
     api: &'a Api,
     /// The private voice that this reading may use.
     share: Option<&'a Share>,
+    private: bool,
     expect_continue: bool,
     output: Vec<u8>,
-    remaining: u64,
-    next: Next,
-    line: Vec<u8>,
-    /// Payload bytes this route accepts, and those announced so far.
-    limit: u64,
-    announced: u64,
+    body: Body,
     /// How long the runner may take to start its response, if the gateway keeps that time.
     patience: Option<Duration>,
 }
@@ -70,6 +68,112 @@ enum Next {
     Trailers,
 }
 
+/// What a request head says about its body.
+struct Head<'r> {
+    content_type: Option<&'r [u8]>,
+    expect_continue: bool,
+    body: Body,
+}
+
+/// None if the head frames its body ambiguously or repeats a field it relies on.
+fn head<'r>(path: &str, request: &httparse::Request<'_, 'r>, framed: bool) -> Option<Head<'r>> {
+    let field = |name: &str| {
+        let mut values = request
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
+        let first = values.next().map(|h| h.value);
+        values.next().is_none().then_some(first)
+    };
+    let content_type = field("Content-Type")?;
+    let body = match (field("Content-Length")?, field("Transfer-Encoding")?) {
+        (length, None) => {
+            // Without either field an HTTP request has no body.
+            let value = length.unwrap_or(b"0");
+            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            // A length too large to count is still only too large.
+            let n = str::from_utf8(value).ok()?.parse().unwrap_or(u64::MAX);
+            Body::new(path, n, Next::Done, framed)
+        }
+        (None, Some(value))
+            if request.version == Some(1) && value.eq_ignore_ascii_case(b"chunked") =>
+        {
+            Body::new(path, 0, Next::Size, framed)
+        }
+        _ => return None,
+    };
+    let expect_continue = match field("Expect")? {
+        None => false,
+        Some(value) if value.eq_ignore_ascii_case(b"100-continue") => request.version == Some(1),
+        _ => return None,
+    };
+    Some(Head {
+        content_type,
+        expect_continue,
+        body,
+    })
+}
+
+/// Reads one whole body without its framing, before a runner is chosen. A client that fails or
+/// leaves before its body is complete has framed it badly. [`Post::relay`] later sets the socket
+/// timeouts it needs.
+pub(super) fn collect(
+    path: &str,
+    request: &httparse::Request<'_, '_>,
+    stream: &mut impl Stream,
+    socket: &TcpStream,
+    early: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, End> {
+    let lost = |_| End::BadFraming;
+    let Head {
+        expect_continue,
+        mut body,
+        ..
+    } = head(path, request, false).ok_or(End::BadFraming)?;
+    if body.too_large() {
+        return Err(End::TooLarge);
+    }
+    let mut payload = Vec::new();
+    body.append(early, &mut payload)
+        .ok_or_else(|| body.failure())?;
+    if body.complete() {
+        return Ok(payload);
+    }
+    // Short reads let a stop and the idle time show promptly.
+    socket
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .map_err(lost)?;
+    if expect_continue {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .and_then(|()| stream.flush())
+            .map_err(lost)?;
+    }
+    let mut buffer = [0; 16 * 1024];
+    let mut uploaded = Instant::now();
+    while !body.complete() {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(End::ShuttingDown);
+        }
+        if uploaded.elapsed() > UPLOAD_IDLE {
+            return Err(End::UploadTimeout);
+        }
+        match receive(stream, &mut buffer).map_err(lost)? {
+            None => return Err(body.failure()),
+            Some([]) => {}
+            Some(bytes) => {
+                body.append(bytes, &mut payload)
+                    .ok_or_else(|| body.failure())?;
+                uploaded = Instant::now();
+            }
+        }
+    }
+    Ok(payload)
+}
+
 impl<'a> Post<'a> {
     pub(super) fn new(
         api: &'a Api,
@@ -77,86 +181,70 @@ impl<'a> Post<'a> {
         request: &httparse::Request<'_, '_>,
         share: Option<&'a Share>,
     ) -> Option<Self> {
-        let field = |name: &str| {
-            let mut values = request
-                .headers
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(name));
-            let first = values.next().map(|h| h.value);
-            values.next().is_none().then_some(first)
-        };
+        let head = head(path, request, true)?;
+        Some(Self::open(
+            api,
+            path,
+            head.content_type,
+            head.expect_continue,
+            head.body,
+            share,
+        ))
+    }
+
+    /// A body that [`collect`] read whole. Relay it as the early bytes.
+    pub(super) fn buffered(
+        api: &'a Api,
+        path: &str,
+        content_type: &str,
+        length: usize,
+        share: Option<&'a Share>,
+    ) -> Self {
+        let body = Body::new(path, length as u64, Next::Done, false);
+        let mut post = Self::open(api, path, Some(content_type.as_bytes()), false, body, share);
+        post.private = share.is_some();
+        post
+    }
+
+    fn open(
+        api: &'a Api,
+        path: &str,
+        content_type: Option<&[u8]>,
+        expect_continue: bool,
+        body: Body,
+        share: Option<&'a Share>,
+    ) -> Self {
         let address = api.address;
         let mut output =
             format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n")
                 .into_bytes();
         api.authorize(&mut output);
-        if let Some(value) = field("Content-Type")? {
+        if let Some(value) = content_type {
             output.extend_from_slice(b"Content-Type: ");
             output.extend_from_slice(value);
             output.extend_from_slice(b"\r\n");
         }
-        let (remaining, next) = match (field("Content-Length")?, field("Transfer-Encoding")?) {
-            (length, None) => {
-                // Without either field an HTTP request has no body.
-                let value = length.unwrap_or(b"0");
-                if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                // A length too large to count is still only too large.
-                let n = str::from_utf8(value).ok()?.parse().unwrap_or(u64::MAX);
-                write!(output, "Content-Length: {n}\r\n\r\n").unwrap();
-                (n, Next::Done)
-            }
-            (None, Some(value))
-                if request.version == Some(1) && value.eq_ignore_ascii_case(b"chunked") =>
-            {
-                output.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
-                (0, Next::Size)
-            }
-            _ => return None,
-        };
-        let expect_continue = match field("Expect")? {
-            None => false,
-            Some(value) if value.eq_ignore_ascii_case(b"100-continue") => {
-                request.version == Some(1)
-            }
-            _ => return None,
-        };
-        // The runner times a reading by its progress.
-        let (limit, patience) = if path == "/v1/audio/speech" {
-            (MAX_SPEECH_BODY, None)
+        if matches!(body.next, Next::Size) {
+            output.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
         } else {
-            (MAX_TRANSCRIPTION_BODY, Some(RECOGNITION))
-        };
-        Some(Self {
+            write!(output, "Content-Length: {}\r\n\r\n", body.remaining).unwrap();
+        }
+        // The runner times a reading by its progress.
+        let speech = path == SPEECH;
+        Self {
             api,
-            share: share.filter(|_| path == "/v1/audio/speech"),
+            share: share.filter(|_| speech),
+            private: false,
             expect_continue,
             output,
-            remaining,
-            next,
-            line: Vec::new(),
-            limit,
-            announced: remaining,
-            patience,
-        })
+            body,
+            patience: (!speech).then_some(RECOGNITION),
+        }
     }
 
     /// A length or chunk size already announced more than the route accepts.
     pub(super) fn too_large(&self) -> bool {
-        self.announced > self.limit
-    }
-
-    fn failure(&self) -> End {
-        if self.too_large() {
-            End::TooLarge
-        } else {
-            End::BadFraming
-        }
-    }
-
-    fn complete(&self) -> bool {
-        self.remaining == 0 && matches!(self.next, Next::Done)
+        self.body.too_large()
     }
 
     /// Check bytes read with the head or while waiting before opening the runner connection.
@@ -174,14 +262,14 @@ impl<'a> Post<'a> {
             self.output.truncate(self.output.len() - b"\r\n".len());
             write!(self.output, "{}\r\n", share.header())?;
         }
-        if self.append(early).is_none() {
-            return Ok(self.failure());
+        if self.body.append(early, &mut self.output).is_none() {
+            return Ok(self.body.failure());
         }
         let Ok(mut runner) = self.api.connect() else {
             return Ok(End::Unavailable);
         };
         relay_timeouts(socket, &runner)?;
-        if self.expect_continue && !self.complete() {
+        if self.expect_continue && !self.body.complete() {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             stream.flush()?;
         }
@@ -204,6 +292,13 @@ impl<'a> Post<'a> {
         loop {
             // A pass usually takes a few milliseconds, so a stop is seen promptly. Only a write
             // to a peer that stops reading can hold it, for up to its 5-second timeout.
+            if self.private && self.share.is_some_and(|share| !share.on()) {
+                return Ok(if client.final_started() {
+                    End::Stalled
+                } else {
+                    End::Withdrawn
+                });
+            }
             if cancelled.load(Ordering::SeqCst) {
                 if client.final_started() {
                     // Closing shows the reply is cut short.
@@ -212,7 +307,7 @@ impl<'a> Post<'a> {
                 client.head.clear();
                 return Ok(End::ShuttingDown);
             }
-            if refused.is_none() && self.complete() && !self.output.is_empty() {
+            if refused.is_none() && self.body.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
                 // The bytes it left behind are still readable, so its end shows only after
                 // them. Keep the runner one byte short of a request until the client is
@@ -244,12 +339,12 @@ impl<'a> Post<'a> {
                 refused = Some((error, Instant::now()));
             }
             self.output.clear();
-            if refused.is_none() && self.complete() {
+            if refused.is_none() && self.body.complete() {
                 sent.get_or_insert_with(Instant::now);
             }
             // The runner rarely answers before it has the whole request. Waiting for it after
             // every read would hold a long recording to a few megabytes a second.
-            let waits = !sending || self.complete();
+            let waits = !sending || self.body.complete();
             if !waits {
                 runner.set_nonblocking(true)?;
             }
@@ -287,7 +382,9 @@ impl<'a> Post<'a> {
                 if client.final_started() {
                     replied = Some(Instant::now());
                 }
-                if client.final_started() && (!self.complete() || refused.is_some()) && !early_reply
+                if client.final_started()
+                    && (!self.body.complete() || refused.is_some())
+                    && !early_reply
                 {
                     // No more request bytes will follow. The runner may wait for EOF
                     // before closing its side of the response.
@@ -304,15 +401,18 @@ impl<'a> Post<'a> {
             }
             let bytes = receive(&mut client, &mut buffer)?;
             sending = bytes.is_some_and(|b| !b.is_empty());
-            if early_reply || self.complete() {
+            if early_reply || self.body.complete() {
                 // After a final reply or the last byte, only watch for a disconnect.
                 if bytes.is_none() {
                     return Ok(End::Done);
                 }
-            } else if bytes.and_then(|b| self.append(b)).is_none() {
+            } else if bytes
+                .and_then(|b| self.body.append(b, &mut self.output))
+                .is_none()
+            {
                 // Never prepend an unfinished runner status line to our error.
                 client.head.clear();
-                return Ok(self.failure());
+                return Ok(self.body.failure());
             } else if sending {
                 // Over TLS this counts a record once it is complete, not each byte of it.
                 uploaded = Instant::now();
@@ -321,7 +421,7 @@ impl<'a> Post<'a> {
                 if since.elapsed() > RUNNER_IDLE {
                     return Ok(End::Stalled);
                 }
-            } else if !self.complete() && uploaded.elapsed() > UPLOAD_IDLE {
+            } else if !self.body.complete() && uploaded.elapsed() > UPLOAD_IDLE {
                 client.head.clear();
                 return Ok(End::UploadTimeout);
             } else if let (Some(sent), Some(patience)) = (sent, self.patience)
@@ -333,12 +433,59 @@ impl<'a> Post<'a> {
             }
         }
     }
+}
 
-    fn append(&mut self, mut bytes: &[u8]) -> Option<()> {
+/// Reads one request body however it is framed.
+struct Body {
+    remaining: u64,
+    next: Next,
+    line: Vec<u8>,
+    /// Payload bytes this route accepts, and those announced so far.
+    limit: u64,
+    announced: u64,
+    /// Whether chunk framing is passed on with the payload.
+    framed: bool,
+}
+
+impl Body {
+    fn new(path: &str, remaining: u64, next: Next, framed: bool) -> Self {
+        let limit = if path == SPEECH {
+            MAX_SPEECH_BODY
+        } else {
+            MAX_TRANSCRIPTION_BODY
+        };
+        Self {
+            remaining,
+            next,
+            line: Vec::new(),
+            limit,
+            announced: remaining,
+            framed,
+        }
+    }
+
+    fn too_large(&self) -> bool {
+        self.announced > self.limit
+    }
+
+    fn failure(&self) -> End {
+        if self.too_large() {
+            End::TooLarge
+        } else {
+            End::BadFraming
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.remaining == 0 && matches!(self.next, Next::Done)
+    }
+
+    /// Adds to `output` what passes on, up to the end of the body.
+    fn append(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) -> Option<()> {
         while !bytes.is_empty() && !self.complete() {
             if self.remaining != 0 {
                 let n = self.remaining.min(bytes.len() as u64) as usize;
-                self.output.extend_from_slice(&bytes[..n]);
+                output.extend_from_slice(&bytes[..n]);
                 self.remaining -= n as u64;
                 bytes = &bytes[n..];
                 continue;
@@ -380,13 +527,17 @@ impl<'a> Post<'a> {
                     if size == 0 {
                         self.next = Next::Trailers;
                     } else {
-                        write!(self.output, "{size:x}\r\n").unwrap();
+                        if self.framed {
+                            write!(output, "{size:x}\r\n").unwrap();
+                        }
                         self.remaining = size;
                         self.next = Next::Delimiter;
                     }
                 }
                 Next::Delimiter => {
-                    self.output.extend_from_slice(b"\r\n");
+                    if self.framed {
+                        output.extend_from_slice(b"\r\n");
+                    }
                     self.next = Next::Size;
                 }
                 Next::Trailers => {
@@ -400,7 +551,9 @@ impl<'a> Post<'a> {
                     {
                         return None;
                     }
-                    self.output.extend_from_slice(b"0\r\n\r\n");
+                    if self.framed {
+                        output.extend_from_slice(b"0\r\n\r\n");
+                    }
                     self.next = Next::Done;
                 }
                 Next::Done => unreachable!(),
@@ -425,53 +578,146 @@ fn lost<S: Write>(client: &mut Stamped<S>, error: io::Error) -> io::Result<End> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Read, mem::discriminant, net::TcpListener, thread};
 
-    fn body(fields: &str) -> Post<'static> {
-        static API: std::sync::LazyLock<Api> = std::sync::LazyLock::new(|| Api {
-            address: "127.0.0.1:0".parse().unwrap(),
-            reservation: std::sync::Weak::new(),
-            runner_key: "test".into(),
-            voices: None,
-            share: None,
-            profile: crate::http::Profile {
-                id: "custom",
-                tools: false,
-                decision_model: false,
-                beside: crate::http::Beside::ALL,
-            },
-            confirms_idle: false,
-            stuck: None,
-        });
-        let head = format!("POST /v1/audio/speech HTTP/1.1\r\n{fields}\r\n");
-        let mut headers = [httparse::EMPTY_HEADER; 2];
+    const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+
+    fn with_head<T>(
+        path: &str,
+        fields: &str,
+        f: impl FnOnce(&httparse::Request<'_, '_>) -> T,
+    ) -> T {
+        let head = format!("POST {path} HTTP/1.1\r\n{fields}\r\n");
+        let mut headers = [httparse::EMPTY_HEADER; 4];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
-        let mut post = Post::new(&API, request.path.unwrap(), &request, None).unwrap();
-        post.output.clear();
-        post
+        f(&request)
+    }
+
+    fn body(fields: &str, framed: bool) -> Body {
+        with_head(SPEECH, fields, |request| {
+            head(SPEECH, request, framed).unwrap().body
+        })
+    }
+
+    fn connected() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
     }
 
     #[test]
     fn one_body_ends_at_the_same_byte_across_read_boundaries() {
         let chunked = b"00000000000000002 \t;hint=one\r\nab\r\n1\r\nc\r\n00000000000000000\r\n\
                         X-A: one\r\nX-B: two\r\n\r\nextra";
-        for (fields, sent, expected) in [
+        for (fields, sent, framed, expected) in [
             (
                 "Transfer-Encoding: chunked\r\n",
                 chunked.as_slice(),
+                true,
                 b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n".as_slice(),
             ),
-            ("Content-Length: 003\r\n", b"abcextra", b"abc"),
-            ("", b"extra", b""),
+            ("Transfer-Encoding: chunked\r\n", chunked, false, b"abc"),
+            ("Content-Length: 003\r\n", b"abcextra", true, b"abc"),
+            ("", b"extra", true, b""),
         ] {
             for width in 1..=sent.len() {
-                let mut post = body(fields);
+                let mut body = body(fields, framed);
+                let mut output = Vec::new();
                 for block in sent.chunks(width) {
-                    post.append(block).unwrap();
+                    body.append(block, &mut output).unwrap();
                 }
-                assert!(post.complete());
-                assert_eq!(post.output, expected);
+                assert!(body.complete());
+                assert_eq!(output, expected);
             }
+        }
+    }
+
+    #[test]
+    fn collect_answers_expect_continue_and_returns_only_the_payload() {
+        let (mut client, socket) = connected();
+        let sender = thread::spawn(move || {
+            let mut reply = [0; 25];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+            client.write_all(b"c\r\n0\r\n\r\nextra").unwrap();
+        });
+        let fields = "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n";
+        let payload = with_head(TRANSCRIPTIONS, fields, |request| {
+            let mut stream = socket.try_clone().unwrap();
+            let early = b"2\r\nab\r\n1\r\n";
+            collect(
+                TRANSCRIPTIONS,
+                request,
+                &mut stream,
+                &socket,
+                early,
+                &AtomicBool::new(false),
+            )
+        });
+        sender.join().unwrap();
+        assert_eq!(payload.ok(), Some(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn collect_refuses_what_it_cannot_complete() {
+        for (path, fields, early, cancelled, expected) in [
+            (
+                SPEECH,
+                "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",
+                "",
+                false,
+                End::BadFraming,
+            ),
+            (
+                SPEECH,
+                "Content-Length: 1\r\nContent-Length: 1\r\n",
+                "",
+                false,
+                End::BadFraming,
+            ),
+            (
+                SPEECH,
+                "Content-Length: 65537\r\n",
+                "",
+                false,
+                End::TooLarge,
+            ),
+            (
+                TRANSCRIPTIONS,
+                "Transfer-Encoding: chunked\r\n",
+                "1A00001\r\n",
+                false,
+                End::TooLarge,
+            ),
+            // The client left one byte short.
+            (SPEECH, "Content-Length: 2\r\n", "a", false, End::BadFraming),
+            (
+                SPEECH,
+                "Content-Length: 2\r\n",
+                "a",
+                true,
+                End::ShuttingDown,
+            ),
+        ] {
+            let (_, socket) = connected();
+            let end = with_head(path, fields, |request| {
+                let mut stream = socket.try_clone().unwrap();
+                let cancelled = AtomicBool::new(cancelled);
+                collect(
+                    path,
+                    request,
+                    &mut stream,
+                    &socket,
+                    early.as_bytes(),
+                    &cancelled,
+                )
+            });
+            assert_eq!(
+                end.err().map(|end| discriminant(&end)),
+                Some(discriminant(&expected)),
+                "{fields}"
+            );
         }
     }
 
@@ -490,9 +736,9 @@ mod tests {
             &format!("1;{}", "x".repeat(MAX_HTTP_HEAD)),
             &format!("0\r\nX: {}", "x".repeat(MAX_HTTP_HEAD)),
         ] {
-            let mut post = body("Transfer-Encoding: chunked\r\n");
-            assert!(post.append(input.as_bytes()).is_none());
-            assert!(!post.complete());
+            let mut body = body("Transfer-Encoding: chunked\r\n", true);
+            assert!(body.append(input.as_bytes(), &mut Vec::new()).is_none());
+            assert!(!body.complete());
         }
     }
 }

@@ -13,7 +13,7 @@ fn speech_catalog_contains_only_default_alba() {
 /// `w`ait for the file `go`, `e`xit at once, `b`usy for ever, `s`low to say that it is busy, or `h`ung when asked. It leaves behind a process
 /// that ignores SIGTERM and holds a lock, so that a second runner sees whether it has gone. The
 /// runner itself does not exit on SIGTERM while the file `hold` exists.
-const FAKE_RUNNER: &str = r#"
+pub(crate) const FAKE_RUNNER: &str = r#"
 import base64, fcntl, hashlib, json, os, signal, socket, struct, subprocess, sys, threading, time
 folder, modes = sys.argv[1:3]
 def leave(*_):
@@ -100,7 +100,7 @@ def serve(peer):
             converse(peer, fields[b"sec-websocket-key"])
         elif b"octet-stream" in head:
             peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-        elif peer.recv(4, socket.MSG_WAITALL) == b"hang":
+        elif peer.recv(int(fields.get(b"content-length", 4)), socket.MSG_WAITALL).startswith(b"hang"):
             open(folder + "/hangs", "w").close()
             time.sleep(60)
         else:

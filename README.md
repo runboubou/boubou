@@ -29,40 +29,32 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 
 ## Connect your app
 
-BouBou serves an OpenAI-compatible local API for speech, transcription and live conversations.
+On Apple Silicon, open BouBou. On x86-64 Linux or with the Mac CLI, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models.
 
 | Task | Local API | Result |
 | --- | --- | --- |
 | Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
 | Read text aloud | `POST /v1/audio/speech` | WAV or PCM audio |
+| Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
+| Register a private voice on Apple Silicon | `POST /v1/audio/voices` | Voice ID and key |
 | Talk in real time | `WebSocket /v1/realtime` | Live audio and events |
 
 <details>
 <summary>Try it locally with curl</summary>
 
-Start a local server with the [BouBou command line](docs/native.md).
+List the models, then read one line with Pocket TTS. This needs no speech recognizer or language model.
 
 ```sh
-boubou serve pocket-tts:english_2026-10 --local
-```
-
-On Linux, this needs an NVIDIA card. Without one, add `--headless --apis speech,transcription` to serve only the two requests below.
-
-Once the server is ready, open another terminal. Generate a voice line, then transcribe the audio.
-
-```sh
+curl -fsS http://127.0.0.1:2682/v1/models
 curl -fsS http://127.0.0.1:2682/v1/audio/speech \
   -H 'Content-Type: application/json' \
-  -d '{"input":"The last ferry leaves at sunset."}' \
+  -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"The last ferry leaves at sunset."}' \
   -o ferry.wav
-
-curl -fsS http://127.0.0.1:2682/v1/audio/transcriptions \
-  -F 'file=@ferry.wav'
 ```
 
 </details>
 
-See `API.md` for connections and authentication, and `docs/openapi.json` for an OpenAPI 3.1 description of the same routes and their failures. On Apple Silicon and x86-64 Linux, [speech-only](docs/service/speech.md) and [transcription-only](docs/service/transcription.md) services load only the selected API's models. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
+See the [request guide](API.md#choose-a-model-per-request) for transcription, voice grants, Realtime and authentication. The [command line](docs/native.md) can also serve a fixed profile. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
 
 ## Voice as an interface
 

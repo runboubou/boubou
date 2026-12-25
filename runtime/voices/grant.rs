@@ -24,6 +24,10 @@ impl Share {
         let mut random = [0; 4];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let id = format!("shared-{}", crate::assets::hex(&random));
+        Self::with_id(voice, id)
+    }
+
+    pub(super) fn with_id(voice: &Pinned, id: String) -> Result<Self> {
         let (code, title) = voice.language;
         let runner = json!({
             "id": id, "code": code, "language": title.to_lowercase(), "files": voice.files()?,

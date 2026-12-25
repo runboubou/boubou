@@ -4,7 +4,7 @@
 use std::{path::Path, process::Command};
 
 #[test]
-fn retired_commands_and_unknown_models_are_refused_without_a_cache() {
+fn refused_commands_and_options_leave_no_cache() {
     let cache =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("commands-{}", std::process::id()));
     let boubou = |args: &[&str]| {
@@ -37,8 +37,21 @@ fn retired_commands_and_unknown_models_are_refused_without_a_cache() {
         &["serve", "unknown"],
         &["pull", "LFM3-Audio-2B"],
         &["doctor"],
+        &["serve", "--lan"],
     ] {
         assert_eq!(boubou(args).status.code(), Some(2), "{args:?}");
+    }
+    for args in [
+        &["serve", "--apis", "speech"][..],
+        &["serve", "--voice", "alba"],
+        &["serve", "--language", "en"],
+        &["serve", "--share-voice", "granny"],
+        &["serve", "--decision-model", "--offline"],
+    ] {
+        let output = boubou(args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {error}");
+        assert!(error.contains("without a model"), "{args:?}: {error}");
     }
     assert!(!cache.exists());
 }

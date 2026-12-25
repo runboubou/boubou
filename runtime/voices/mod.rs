@@ -1308,3 +1308,5 @@ mod tests {
         assert!(import(&there, &here.join("me.wav")).is_err());
     }
 }
+
+pub mod registry;
