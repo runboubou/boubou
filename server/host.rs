@@ -69,6 +69,7 @@ pub fn serve_speech_transcription(
     offline: bool,
     options: &crate::http::Options,
     stopped: &std::sync::atomic::AtomicBool,
+    front: &impl Front,
 ) -> Result<()> {
     let (mut pair, backend) = start_speech_transcription(cache, offline, stopped)?;
     let Pair {
@@ -112,6 +113,7 @@ pub fn serve_speech_transcription(
             backend,
         },
     )?;
+    front.announce(&door)?;
     let result = door
         .wait(stopped, || {
             speech.check()?;
@@ -132,6 +134,7 @@ pub fn serve_speech_transcription(
     _offline: bool,
     _options: &crate::http::Options,
     _stopped: &std::sync::atomic::AtomicBool,
+    _front: &impl Front,
 ) -> Result<()> {
     anyhow::bail!("--apis speech,transcription requires Apple Silicon or x86-64 Linux.")
 }
@@ -154,6 +157,7 @@ pub fn serve_speech(
     offline: bool,
     options: &crate::http::Options,
     stopped: &std::sync::atomic::AtomicBool,
+    front: &impl Front,
 ) -> Result<()> {
     let mut server = start_speech(cache, offline, stopped)?;
     let api = chat::api(
@@ -168,6 +172,7 @@ pub fn serve_speech(
         false,
     )?;
     let door = crate::http::Door::open(options, cache, crate::http::Service::Speech(api))?;
+    front.announce(&door)?;
     let result = door.wait(stopped, || server.check()).map(|_| ());
     drop(door);
     crate::check_cancel(stopped)?;
@@ -183,6 +188,7 @@ pub fn serve_speech(
     _offline: bool,
     _options: &crate::http::Options,
     _stopped: &std::sync::atomic::AtomicBool,
+    _front: &impl Front,
 ) -> Result<()> {
     anyhow::bail!("--apis speech requires Apple Silicon or x86-64 Linux.")
 }
@@ -196,6 +202,7 @@ pub fn serve_transcription(
     offline: bool,
     options: &crate::http::Options,
     stopped: &std::sync::atomic::AtomicBool,
+    front: &impl Front,
 ) -> Result<()> {
     let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
     let service = |server: &Server| {
@@ -212,6 +219,7 @@ pub fn serve_transcription(
         anyhow::Ok(crate::http::Service::Transcription(api, backend))
     };
     let door = crate::http::Door::open(options, cache, service(&server)?)?;
+    front.announce(&door)?;
     let result = keep_serving(
         &door,
         &mut server,
@@ -235,6 +243,7 @@ pub fn serve_transcription(
     _offline: bool,
     _options: &crate::http::Options,
     _stopped: &std::sync::atomic::AtomicBool,
+    _front: &impl Front,
 ) -> Result<()> {
     anyhow::bail!("--apis transcription requires Apple Silicon or x86-64 Linux.")
 }

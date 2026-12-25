@@ -438,11 +438,15 @@ fn run() -> Result<()> {
                 let options = listen.options(offline, serve::Beside::ALL);
                 options.check(&cache, true)?;
                 return stopped_cleanly(match (apis.speech, apis.transcription) {
-                    (true, true) => {
-                        modular::serve_speech_transcription(&cache, offline, &options, &stopped)
+                    (true, true) => modular::serve_speech_transcription(
+                        &cache, offline, &options, &stopped, &Listener,
+                    ),
+                    (true, false) => {
+                        modular::serve_speech(&cache, offline, &options, &stopped, &Listener)
                     }
-                    (true, false) => modular::serve_speech(&cache, offline, &options, &stopped),
-                    (false, _) => modular::serve_transcription(&cache, offline, &options, &stopped),
+                    (false, _) => {
+                        modular::serve_transcription(&cache, offline, &options, &stopped, &Listener)
+                    }
                 });
             }
             let headless = listen.headless();
