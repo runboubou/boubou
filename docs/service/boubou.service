@@ -8,6 +8,8 @@ Description=Boubou voice API
 # The npm launcher is a node script, so node must be on PATH.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/local/bin/boubou serve kokoro:82m --headless --offline
+# For a native copy, delete the two lines above and use this one. %h is your home folder.
+#ExecStart=%h/.local/opt/boubou/boubou serve kokoro:82m --headless --offline
 StandardInput=null
 # Signal Boubou alone, so it can finish requests before it stops its voice runner.
 KillMode=mixed
