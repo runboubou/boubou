@@ -1,4 +1,4 @@
-# A systemd user service for Boubou's voice API. See docs/service.md.
+# A systemd user service for Boubou's voice API. See https://runboubou.com/docs/service/.
 # Install: copy to ~/.config/systemd/user/boubou.service, replace the path if yours differs, then run
 #   systemctl --user daemon-reload && systemctl --user enable --now boubou
 [Unit]

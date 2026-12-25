@@ -12,7 +12,6 @@ on:
     paths:
       - 'engines/**'
       - '!engines/**/*.md'
-      - 'docs/realtime-examples.json'
       - 'packaging/build-macos.py'
       - 'runtime/**'
       - 'server/**'
@@ -25,7 +24,6 @@ on:
     paths:
       - 'engines/**'
       - '!engines/**/*.md'
-      - 'docs/realtime-examples.json'
       - 'packaging/build-macos.py'
       - 'runtime/**'
       - 'server/**'

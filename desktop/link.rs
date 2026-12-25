@@ -1,7 +1,7 @@
 //! The game link: a game talks with the live conversation of a modular model through two files
 //! in a mailbox folder. The game appends its messages to `to_boubou.txt`;
 //! BouBou replaces `to_game.json` with every message the game has not acknowledged. The app
-//! supplies the instructions and tools. See `docs/link.md` for the Realtime mapping.
+//! supplies the instructions and tools. See <https://runboubou.com/docs/mailbox-reference/> for the wire format.
 
 pub(crate) mod app;
 #[cfg(any(target_os = "macos", windows, test))]

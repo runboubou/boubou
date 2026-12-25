@@ -1,5 +1,5 @@
 //! Mailbox v1 and v2.
-//! See `docs/link.md` for the contract and `vectors/` for the shared examples.
+//! See <https://runboubou.com/docs/mailbox-reference/> for the contract and `vectors/` for the shared examples.
 
 use super::app::Button;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

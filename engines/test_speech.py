@@ -558,7 +558,7 @@ def check_language_codes():
     """The gateway's tests hold its list to the one in the API description. Here that is the pinned model's."""
     from mlx_audio.stt.models.whisper.tokenizer import LANGUAGES
 
-    spec = json.loads((Path(__file__).resolve().parents[1] / "docs/openapi.json").read_text())
+    spec = json.loads((Path(__file__).resolve().parents[1] / "server/http/openapi.json").read_text())
     get = spec["paths"]["/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]
     codes = get["examples"]["transcription_only"]["value"]["transcription"]["language_codes"]
     assert sorted(codes) == sorted(LANGUAGES), set(codes) ^ set(LANGUAGES)

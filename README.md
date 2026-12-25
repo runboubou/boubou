@@ -29,7 +29,7 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 
 ## Connect your app
 
-On Apple Silicon or Windows, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](API.md#windows) for speech, transcription and detection.
+On Apple Silicon or Windows, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](https://runboubou.com/docs/api/#windows) for speech, transcription and detection.
 
 | Task | Local API | Result |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ curl -fsS http://127.0.0.1:2682/v1/audio/speech \
 
 </details>
 
-See the [request guide](API.md#choose-a-model-per-request) for transcription, voice grants, Realtime and authentication. The [command line](docs/native.md) can also serve a fixed profile. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
+See the [API guide](https://runboubou.com/docs/api/) for model selection, private voices and Realtime. You can also [serve a fixed profile](https://runboubou.com/docs/api/#serve-a-fixed-profile) or [connect through local files](https://runboubou.com/docs/mailbox/).
 
 ## Voice as an interface
 

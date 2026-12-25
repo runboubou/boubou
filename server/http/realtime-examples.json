@@ -1,5 +1,5 @@
 {
-  "about": "Example conversations over the Realtime WebSocket of `boubou serve`. API.md explains the behavior and its limits. The tests of the macOS and Linux runners replay this file. The Windows runner is not checked against it.",
+  "about": "Example conversations over the Realtime WebSocket of `boubou serve`. See https://runboubou.com/docs/realtime/ for behavior and limits. The tests of the macOS and Linux runners replay this file. The Windows runner is not checked against it.",
   "reading": [
     "Each case is a new connection. Every connection starts with `session.created`, which only the case `setup` shows.",
     "`client` lists what your app sends and `server` what Boubou answers, in this order with nothing between. Wait for all of it before the next step. In a longer spoken reply, transcript and audio events mix.",

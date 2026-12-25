@@ -1,22 +1,27 @@
-"""The client in API.md has to read every example response in docs/openapi.json."""
+"""Check the fixed-profile client example at https://runboubou.com/docs/capabilities/."""
 
 import json
 from pathlib import Path
-import re
 import unittest
 
 ROOT = Path(__file__).parents[2]
 OPERATIONS = ("speech", "transcription", "realtime")
 
 
+def check(capabilities, operation):
+    if capabilities["object"] != "boubou.capabilities" or capabilities["api_version"] != 1:
+        raise ValueError("Not a Boubou API that this client knows")
+    offer = capabilities.get(operation)
+    if offer is None:
+        return "not offered"
+    if offer.get("ready") is not True:
+        return "not ready"
+    return "busy" if capabilities["state"] == "busy" else "ready"
+
+
 class CapabilitiesExample(unittest.TestCase):
     def setUp(self):
-        blocks = re.findall(r"```python\n(def check\(.*?)```", (ROOT / "API.md").read_text("utf-8"), re.S)
-        self.assertEqual(len(blocks), 1)
-        names = {}
-        exec(blocks[0], names)
-        self.check = names["check"]
-        spec = json.loads((ROOT / "docs/openapi.json").read_text("utf-8"))
+        spec = json.loads((ROOT / "server/http/openapi.json").read_text("utf-8"))
         content = spec["paths"]["/capabilities"]["get"]["responses"]["200"]["content"]
         self.examples = {name: example["value"] for name, example in content["application/json"]["examples"].items()}
 
@@ -31,14 +36,14 @@ class CapabilitiesExample(unittest.TestCase):
             "speech_and_transcription": ("ready", "ready", none),
             "realtime_only": (none, none, "ready"),
         }
-        self.assertEqual({name: tuple(self.check(example, operation) for operation in OPERATIONS)
+        self.assertEqual({name: tuple(check(example, operation) for operation in OPERATIONS)
                           for name, example in self.examples.items()}, expected)
 
     def test_later_additions_and_another_version(self):
         later = {**self.examples["idle"], "state": "warming", "new": 1}
-        self.assertEqual(self.check(later, "speech"), "ready")
+        self.assertEqual(check(later, "speech"), "ready")
         with self.assertRaises(ValueError):
-            self.check({**later, "api_version": 2}, "speech")
+            check({**later, "api_version": 2}, "speech")
 
 
 if __name__ == "__main__":

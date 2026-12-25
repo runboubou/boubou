@@ -993,14 +993,14 @@ pub(crate) mod tests {
 
     #[test]
     fn the_example_service_files_start_a_headless_offline_serve() {
-        let systemd = include_str!("../docs/service/boubou.service")
+        let systemd = include_str!("service/boubou.service")
             .lines()
             .find_map(|line| line.strip_prefix("ExecStart="))
             .unwrap()
             .split_whitespace()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let plist = include_str!("../docs/service/com.runboubou.boubou.plist");
+        let plist = include_str!("service/com.runboubou.boubou.plist");
         let (_, arguments) = plist.split_once("<key>ProgramArguments</key>").unwrap();
         let (arguments, _) = arguments.split_once("</array>").unwrap();
         let launchd = arguments

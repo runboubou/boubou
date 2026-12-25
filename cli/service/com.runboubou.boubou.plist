@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- A launchd agent for Boubou's voice API. See docs/service.md.
+<!-- A launchd agent for Boubou's voice API. See https://runboubou.com/docs/service/.
      Install: copy to ~/Library/LaunchAgents/, replace USER, then run
        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runboubou.boubou.plist -->
 <plist version="1.0">
