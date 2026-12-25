@@ -4,6 +4,8 @@ name: Linux runners
 # changes their sources: gh workflow run linux-runner.yml -f ref=<branch>
 # Then commit the two manifests of the run to that branch.
 on:
+  push:
+    branches: [qa/fill-downloads]
   workflow_dispatch:
     inputs:
       ref:
