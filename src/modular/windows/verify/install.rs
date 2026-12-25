@@ -85,6 +85,12 @@ impl<'a> Release<'a> {
             index_sha256,
         }))
     }
+
+    /// The folder in `home` that [`install`] returns.
+    pub(crate) fn folder(&self, home: &Path) -> PathBuf {
+        // Python and its packages need short paths.
+        home.join(&self.index_sha256[..16])
+    }
 }
 
 /// An https address. A debug build also takes http, for a server on this machine.
@@ -143,9 +149,8 @@ pub(crate) fn install(
     super::local(home).context("Expected a local folder for the runner.")?;
     let _lock = lock(&home.join("lock"), "Another setup is still stopping.")?;
 
-    // Python and its packages need short paths.
     let id = &pin[..16];
-    let installed = home.join(id);
+    let installed = release.folder(home);
     let staging = home.join(format!("{id}.partial"));
     let verify =
         |folder: &Path| runner_until(&folder.join(RUNNER), &folder.join(INDEX), pin, check);

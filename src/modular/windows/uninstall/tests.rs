@@ -49,6 +49,11 @@ const MODELS: [&str; 8] = [
     "decision/NOTICE",
     "decision/model.safetensors",
 ];
+/// They stay with the models, but are no part of their size.
+const TEXTS: [&str; 2] = [
+    "runner/0123456789abcdef/runner/py/licenses/components.json",
+    "runner/0123456789abcdef/runner/py/licenses/Qwen/LICENSE",
+];
 const INDEXES: [&str; 2] = [
     "runner/0123456789abcdef/index.json",
     "runner/fedcba9876543210.partial/index.json",
@@ -138,6 +143,10 @@ impl Drop for Data {
     }
 }
 
+fn programs_of(data: &Data) -> PathBuf {
+    data.folder.join("runner").join(ID).join("runner/py")
+}
+
 fn sorted(files: &[&[&str]]) -> Vec<String> {
     let mut files: Vec<_> = files.concat().into_iter().map(str::to_owned).collect();
     files.sort();
@@ -147,10 +156,10 @@ fn sorted(files: &[&[&str]]) -> Vec<String> {
 #[test]
 fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_them() {
     for others in [&[][..], &OTHERS] {
-        let data = Data::new(&[&OURS, &MODELS, &INDEXES, others]);
+        let data = Data::new(&[&OURS, &MODELS, &TEXTS, &INDEXES, others]);
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
         assert!(data.remove(true).is_empty());
-        assert_eq!(data.files(), sorted(&[&MODELS, &INDEXES, others]));
+        assert_eq!(data.files(), sorted(&[&MODELS, &TEXTS, &INDEXES, others]));
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
 
         assert!(data.remove(false).is_empty());
@@ -165,7 +174,7 @@ fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_the
 
 #[test]
 fn without_models_there_is_nothing_to_keep() {
-    let data = Data::new(&[&OURS, &INDEXES]);
+    let data = Data::new(&[&OURS, &TEXTS, &INDEXES]);
     assert_eq!(models(&data.folder), 0);
     assert!(data.remove(true).is_empty());
     assert!(!data.folder.exists());
@@ -204,11 +213,19 @@ fn a_link_goes_and_what_it_leads_to_stays() {
     // Keeping the models does not mean to look for them elsewhere.
     let data = Data::new(&[&OURS, &MODELS]);
     let target = data.outside.join("target");
-    let programs = data.folder.join("runner").join(ID).join("runner/py");
+    let programs = programs_of(&data);
     fs::rename(&programs, &target).unwrap();
     link_folder(&target, &programs);
     assert!(data.remove(true).is_empty());
     assert!(target.join("python.exe").exists() && programs.symlink_metadata().is_err());
+
+    let data = Data::new(&[&OURS, &MODELS, &TEXTS]);
+    let target = data.outside.join("target");
+    let texts = programs_of(&data).join(LICENSES);
+    fs::rename(&texts, &target).unwrap();
+    link_folder(&target, &texts);
+    assert!(data.remove(true).is_empty());
+    assert!(target.join("components.json").exists() && !programs_of(&data).exists());
 }
 
 #[test]

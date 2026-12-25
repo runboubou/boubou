@@ -19,11 +19,11 @@ SIGNER = {
 }
 
 
-def pack(exe, output, signing):
+def pack(exe, texts, output, signing):
     """Write Velopack's signed Setup and full package to the new directory `output`."""
     output.mkdir()
     setup, package = stage.run_velopack(exe, output, version=stage.cargo_version(),
-                                        tool=stage.prepare_tool(output), signing=signing)
+                                        tool=stage.prepare_tool(output), texts=texts, signing=signing)
     for file in (setup, package):
         file.rename(output / file.name)
     for name in ("app", "pack", "temp", "tool"):
@@ -41,13 +41,13 @@ def embedded_package(setup):
     return data[offset:offset + length]
 
 
-def lay_out(boubou_setup, packed, output, signer):
+def lay_out(boubou_setup, packed, texts, output, signer):
     """Check that the three layers hold the same files. Write the tree and the policy for it to `output`."""
     version = stage.cargo_version()
     setup, package = packed / stage.SETUP, packed / f"{stage.PACKAGE}-{version}-full.nupkg"
     stage.require(setup.read_bytes() in boubou_setup.read_bytes(), "BouBou Setup does not carry this Velopack Setup")
     stage.require(embedded_package(setup) == package.read_bytes(), "Velopack's Setup carries another package")
-    stage.verify_candidate(package, version)
+    stage.verify_candidate(package, version, texts)
     tree = output / "tree"
     tree.mkdir(parents=True)
     shutil.copyfile(boubou_setup, tree / BOUBOU_SETUP)
@@ -69,17 +69,20 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("pack")
     command.add_argument("exe", type=Path)
+    command.add_argument("licenses", type=Path, help="The output of licenses.py")
     command.add_argument("output", type=Path)
     command.add_argument("--azure", type=Path, required=True, help="Azure Artifact Signing metadata file")
     command = commands.add_parser("lay-out")
     command.add_argument("setup", type=Path, help="The signed BouBou Setup")
     command.add_argument("packed", type=Path, help="The output of `pack`")
+    command.add_argument("licenses", type=Path, help="The output of licenses.py")
     command.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "pack":
-        pack(args.exe.resolve(), args.output.resolve(), ["--azureTrustedSignFile", str(args.azure.resolve())])
+        pack(args.exe.resolve(), args.licenses.resolve(), args.output.resolve(),
+             ["--azureTrustedSignFile", str(args.azure.resolve())])
     else:
-        lay_out(args.setup, args.packed, args.output, SIGNER)
+        lay_out(args.setup, args.packed, args.licenses, args.output, SIGNER)
 
 
 if __name__ == "__main__":

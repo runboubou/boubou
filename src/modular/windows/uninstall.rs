@@ -22,7 +22,11 @@ const RELEASES: &str = "runner";
 const DECISION: &str = "decision";
 const DECISION_DOWNLOAD: &str = "decision.download";
 /// The programs in an installed release. All else in it is models and what belongs to them.
-const PROGRAMS: [&str; 2] = ["py", "llm"];
+const PROGRAMS: [&str; 2] = [PYTHON, SERVER];
+const PYTHON: &str = "py";
+const SERVER: &str = "llm";
+/// The license texts of the release, in `PYTHON`. Models that stay keep theirs.
+const LICENSES: &str = "licenses";
 /// What Setup leaves if it is cut off, and its log.
 const SETUP: [&str; 5] = [
     "previous",
@@ -215,8 +219,16 @@ impl<D: Fn(&Path) -> io::Result<()>> Sweep<D> {
         }
         self.clear(release, is_piece);
         // Without the last one, the next installation hashes the models that stay.
-        for name in PROGRAMS.into_iter().chain([CHECKED]) {
+        for name in [SERVER, CHECKED] {
             self.remove(&runner.join(name));
+        }
+        let python = runner.join(PYTHON);
+        if self.enters(&python) {
+            for item in items(&python).filter(|item| name(item) != LICENSES) {
+                self.remove(&item);
+            }
+            self.enters(&python.join(LICENSES));
+            let _ = fs::remove_dir(python);
         }
     }
 }

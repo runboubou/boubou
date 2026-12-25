@@ -65,7 +65,7 @@ impl Trouble {
                 "BouBou is busy. Wait a moment, then open BouBou Setup again.\n\nNothing was changed."
             }
             Self::Unchanged => {
-                "BouBou could not be installed. Restart Windows, then open BouBou Setup again.\n\nNothing was changed."
+                "BouBou could not be installed. Close every BouBou folder and file that is open, or restart Windows. Then open BouBou Setup again.\n\nNothing was changed."
             }
             Self::WentBack => "The new version did not start. You have the version from before.",
             Self::Removed => "BouBou did not start on this PC, so Setup removed it again.",

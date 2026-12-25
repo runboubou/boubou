@@ -19,6 +19,7 @@ use std::{
     ffi::OsStr,
     io, mem,
     os::windows::ffi::OsStrExt,
+    path::PathBuf,
     ptr,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -73,6 +74,7 @@ const PAUSE: usize = 8;
 const RESUME: usize = 9;
 const SHOW_SETUP: usize = 10;
 const OPEN_REPORTS: usize = 11;
+const LICENSES: usize = 12;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -108,6 +110,8 @@ pub(super) static RETRY_ACTIONS: AtomicBool = AtomicBool::new(false);
 
 /// The programs that may give an app voice. The game link reads the stored ones when it starts.
 pub(super) static APPROVALS: OnceLock<Arc<Approvals>> = OnceLock::new();
+/// The folder of the runner's license texts. It exists once that runner is installed.
+pub(super) static RUNNER_LICENSES: OnceLock<PathBuf> = OnceLock::new();
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -292,8 +296,8 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 }
 
 /// The rows: the name and state, the connected game, what is wrong and what to do about it, the
-/// switches, the reports folder, then Quit. A connected app in the shared folder that asks for
-/// voice has a switch too. `unfinished` adds a row for the setup window.
+/// switches, the reports folder, the license texts, then Quit. A connected app in the shared folder
+/// that asks for voice has a switch too. `unfinished` adds a row for the setup window.
 /// While games get no answer, `trouble` hides `state` and `voice_off`. `setup` shows without both.
 /// `actions` shows only while a game is connected.
 #[allow(clippy::too_many_arguments)]
@@ -391,6 +395,7 @@ unsafe fn fill(
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         let reports = wide("Open reports folder");
         AppendMenuW(menu, MF_STRING, OPEN_REPORTS, reports.as_ptr());
+        AppendMenuW(menu, MF_STRING, LICENSES, wide("Licenses").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
     }
@@ -468,6 +473,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
             // The folder comes to the front, or a message that says why not.
             OPEN_REPORTS => open_reports(window),
+            LICENSES => open_licenses(window),
             // The dialog comes to the front, and gives the focus back when it closes.
             VOICE if change_voice(window, state, from, previous) => {}
             // A click elsewhere already moved the foreground where the person wanted it. After
@@ -539,16 +545,37 @@ fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
 fn open_reports(window: HWND) {
     let why = match link::reports_folder() {
         Ok(folder) if open(window, folder.as_os_str()) => return,
-        Ok(_) => "Windows could not show the folder.".into(),
+        Ok(_) => NOT_SHOWN.into(),
         Err(error) => error.to_string(),
     };
-    // On a thread of its own, so the menu and Quit still work.
+    warn(format!(
+        "BouBou could not open %LOCALAPPDATA%\\BouBou\\reports.\n\n{why}"
+    ));
+}
+
+/// Opens the license texts beside the app, and those of the runner once it is installed. Says why
+/// it can't open the app's own.
+fn open_licenses(window: HWND) {
+    if let Some(folder) = RUNNER_LICENSES.get().filter(|folder| folder.is_dir()) {
+        open(window, folder.as_os_str());
+    }
+    let why = match std::env::current_exe().map(|exe| exe.with_file_name("licenses")) {
+        Ok(folder) if !folder.is_dir() => format!("{} is missing.", folder.display()),
+        Ok(folder) if open(window, folder.as_os_str()) => return,
+        Ok(_) => NOT_SHOWN.into(),
+        Err(error) => error.to_string(),
+    };
+    warn(format!("BouBou could not open its licenses.\n\n{why}"));
+}
+
+const NOT_SHOWN: &str = "Windows could not show the folder.";
+
+/// Shows a message on a thread of its own, so the menu and Quit still work.
+fn warn(text: String) {
     let _ = thread::Builder::new()
-        .name("reports message".into())
+        .name("message".into())
         .spawn(move || {
-            let text = wide(&format!(
-                "BouBou could not open %LOCALAPPDATA%\\BouBou\\reports.\n\n{why}"
-            ));
+            let text = wide(&text);
             let title = wide("BouBou");
             let style = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND;
             // SAFETY: both texts are NUL-terminated and outlive the call.
@@ -736,6 +763,7 @@ mod tests {
                 row("Action assistance", ACTION_ASSISTANCE),
                 row("", 0),
                 row("Open reports folder", OPEN_REPORTS),
+                row("Licenses", LICENSES),
                 row("", 0),
                 row("Quit BouBou", QUIT),
             ]
@@ -927,7 +955,7 @@ mod tests {
             let state = State::Connected(name.clone(), Some(switch.clone()), true);
             let said = rows(None, Some(&state), None);
             let mut expected = rows(None, Some(&State::Connected(name, None, true)), None);
-            let at = expected.len() - 4;
+            let at = expected.len() - 5;
             assert_eq!(expected[at - 1].1, ACTION_ASSISTANCE);
             expected.insert(at, row(&switch.label(), if fixed { 0 } else { VOICE }));
             assert_eq!(said, expected);
