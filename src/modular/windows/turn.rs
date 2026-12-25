@@ -7,7 +7,7 @@ use super::reply::{Reply, ReplyEvent};
 #[cfg(test)]
 use crate::gaps::Meter;
 use crate::gaps::Stats;
-use crate::shared::link::app::App;
+use crate::shared::link::{Button, app::App};
 use crate::trace::Refusal;
 use crate::windows::log;
 use anyhow::{Result, anyhow, ensure};
@@ -204,9 +204,9 @@ pub(in crate::windows) trait Talk {
     fn long_hold(&mut self, _unsent: Option<&'static str>) {}
     /// The press is over, with or without a recording. Can come twice for one press.
     fn release(&mut self);
-    /// The game that takes held speech now, and until when without a newer status. `None`
-    /// keeps the talk key off. Only the desktop app asks.
-    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
+    /// The game that takes held speech now, its talk key, and until when without a newer
+    /// status. `None` keeps the talk key off. Only the desktop app asks.
+    fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         None
     }
 }

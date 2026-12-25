@@ -389,18 +389,19 @@ impl Game {
         .then_some(&epoch.hello.game)
     }
 
-    /// The app whose held speech may be taken, and until when: two seconds after its latest
-    /// status was read. Without a newer status that time passes by itself, so another thread can
-    /// keep the answer. `None` if the app's welcome offers no voice.
+    /// The app whose held speech may be taken, the key it named for that, and until when: two
+    /// seconds after its latest status was read. Without a newer status that time passes by
+    /// itself, so another thread can keep the answer. `None` if the app's welcome offers no voice
+    /// or the app names no key now.
     #[cfg(any(windows, test))]
-    pub(crate) fn talk_until(&self) -> Option<(App<'_>, Instant)> {
+    pub(crate) fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
         let app = App::of(self.link.app_id.as_deref(), &epoch.hello.game);
         let status = epoch.game.as_ref()?;
         epoch
             .key_eligible(Instant::now())
-            .then_some((app, status.at + STALE))
+            .then_some((app, status.talk_key?, status.at + STALE))
     }
 
     /// Fence evidence when the old operating grant lapses, before a fresh status can hide it.

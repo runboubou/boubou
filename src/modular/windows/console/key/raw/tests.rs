@@ -4,12 +4,15 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+/// Left Ctrl's scan code with the E0 prefix.
+const RIGHT_CTRL: Button = Button::Key(0x1D | EXTENDED);
+
 /// A keyboard whose reports the test queues.
 #[derive(Default)]
 struct Script {
     queue: VecDeque<Message>,
     held: bool,
-    /// The key state never shows Right Ctrl, as when a layout gives its scan
+    /// The key state never shows the key, as when a layout gives its scan
     /// code another virtual key.
     blind: bool,
     refuse: bool,
@@ -20,7 +23,7 @@ struct Script {
 }
 
 impl Keyboard for Script {
-    fn start(&mut self) -> bool {
+    fn start(&mut self, _button: Button) -> bool {
         self.starts += 1;
         self.on = !self.refuse;
         self.on
@@ -90,6 +93,10 @@ impl Run {
     }
 
     fn read_with(&mut self, allowed: &mut impl FnMut() -> bool) -> Sample {
+        self.read_named(&mut || allowed().then_some(RIGHT_CTRL))
+    }
+
+    fn read_named(&mut self, allowed: &mut impl FnMut() -> Option<Button>) -> Sample {
         let read = self.reader.read(allowed).unwrap();
         assert!(read.before <= read.after);
         self.at += POLL;
@@ -115,7 +122,10 @@ impl Run {
 #[test]
 fn up_evidence_tracks_complete_scans_releases_and_loss() {
     let mut reader = Reader::new(Script::default());
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert_eq!(
+        reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up,
+        Up::Unknown
+    );
     reader
         .keyboard
         .queue
@@ -123,29 +133,35 @@ fn up_evidence_tracks_complete_scans_releases_and_loss() {
             changed: false,
             report: None,
         }));
-    let first = reader.read(&mut || true).unwrap();
+    let first = reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     assert_eq!(first.up, Up::Unknown);
-    let last = reader.read(&mut || true).unwrap();
+    let last = reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     assert_eq!(last.up, Up::Clean(first.before));
 
     reader.keyboard.queue.push_back(Report::Down.into());
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert_eq!(
+        reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up,
+        Up::Unknown
+    );
     reader
         .keyboard
         .queue
         .extend([Report::Up.into(), Report::Down.into()]);
-    let release = reader.read(&mut || true).unwrap();
+    let release = reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     assert_eq!(release.up, Up::Release);
     assert_eq!(reader.keyboard.queue.len(), 1);
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert_eq!(
+        reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up,
+        Up::Unknown
+    );
 
     reader
         .keyboard
         .queue
         .extend([Report::Unknown.into(), Report::Up.into()]);
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Loss);
+    assert_eq!(reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up, Up::Loss);
     assert!(matches!(
-        reader.read(&mut || true).unwrap().up,
+        reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up,
         Up::Clean(_)
     ));
 }
@@ -153,7 +169,7 @@ fn up_evidence_tracks_complete_scans_releases_and_loss() {
 #[test]
 fn loss_in_an_earlier_chunk_never_proves_up() {
     let mut reader = Reader::new(Script::default());
-    reader.read(&mut || true).unwrap();
+    reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     reader.keyboard.queue.push_back(Report::Unknown.into());
     reader
         .keyboard
@@ -162,8 +178,11 @@ fn loss_in_an_earlier_chunk_never_proves_up() {
             changed: false,
             report: None,
         }));
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Loss);
+    assert_eq!(
+        reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up,
+        Up::Unknown
+    );
+    assert_eq!(reader.read(&mut || Some(RIGHT_CTRL)).unwrap().up, Up::Loss);
 }
 
 #[test]
@@ -458,7 +477,7 @@ fn idle_discarded_change_does_not_latch() {
 fn unrelated_and_coincident_messages_are_scanned_in_order() {
     struct Messages(VecDeque<Message>);
     impl Keyboard for Messages {
-        fn start(&mut self) -> bool {
+        fn start(&mut self, _button: Button) -> bool {
             true
         }
         fn stop(&mut self) -> bool {
@@ -473,8 +492,8 @@ fn unrelated_and_coincident_messages_are_scanned_in_order() {
     }
 
     let mut reader = Reader::new(Messages(VecDeque::new()));
-    reader.read(&mut || true).unwrap();
-    reader.read(&mut || true).unwrap();
+    reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
+    reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     reader.keyboard.0.extend([
         Report::Down.into(),
         Message {
@@ -486,34 +505,79 @@ fn unrelated_and_coincident_messages_are_scanned_in_order() {
             report: Some(Report::Up),
         },
     ]);
-    let sample = reader.read(&mut || true).unwrap();
+    let sample = reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     assert!(sample.eligible);
     assert!(!sample.down);
     assert_eq!(sample.skipped, 1);
     reader.keyboard.0.push_back(Report::Down.into());
-    let next = reader.read(&mut || true).unwrap();
+    let next = reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     assert!(next.eligible && next.down);
 }
 
 #[test]
-fn right_ctrl_is_its_scan_code_with_the_e0_prefix() {
-    assert_eq!(decode(0x1D, E0), Some(Report::Down));
-    assert_eq!(decode(0x1D, E0 | BREAK), Some(Report::Up));
-    // Left Ctrl, and the Left Ctrl that AltGr sends.
-    assert_eq!(decode(0x1D, 0), None);
-    assert_eq!(decode(0x1D, BREAK), None);
-    // Pause.
-    assert_eq!(decode(0x1D, E1), None);
-    assert_eq!(decode(0x1D, E0 | E1), None);
-    // Right Alt and another key.
-    assert_eq!(decode(0x38, E0), None);
-    assert_eq!(decode(0x1E, 0), None);
+fn only_the_named_key_or_mouse_button_counts() {
+    let (left_ctrl, v) = (Button::Key(0x1D), Button::Key(0x2F));
+    for (button, code, prefix) in [(RIGHT_CTRL, 0x1D, E0), (left_ctrl, 0x1D, 0), (v, 0x2F, 0)] {
+        assert_eq!(decode(button, code, prefix), Some(Report::Down));
+        assert_eq!(decode(button, code, prefix | BREAK), Some(Report::Up));
+        // Its counterpart, Pause and other keys.
+        let others = [
+            (code, prefix ^ E0),
+            (code, E1),
+            (code, E0 | E1),
+            (0x38, E0),
+            (0x1E, 0),
+        ];
+        for (code, flags) in others {
+            assert_eq!(decode(button, code, flags), None, "{button:?}");
+        }
+        assert_eq!(decode_mouse(button, 0x3FF), None);
+    }
+    for number in 1..=5 {
+        let button = Button::Mouse(number);
+        let (down, up) = (1 << (2 * number - 2), 1 << (2 * number - 1));
+        // The other buttons say nothing.
+        for others in [0, 0x3FF & !(down | up)] {
+            assert_eq!(decode_mouse(button, others), None);
+            assert_eq!(decode_mouse(button, others | down), Some(Report::Down));
+            assert_eq!(decode_mouse(button, others | up), Some(Report::Up));
+        }
+        assert_eq!(decode_mouse(button, down | up), Some(Report::Unknown));
+        assert_eq!(decode(button, 0x1D, E0), None);
+    }
 }
 
 #[test]
 fn an_overrun_counts_as_missing_keystrokes() {
-    assert_eq!(decode(0xFF, 0), Some(Report::Unknown));
-    assert_eq!(decode(0xFF, BREAK), Some(Report::Unknown));
+    assert_eq!(decode(RIGHT_CTRL, 0xFF, 0), Some(Report::Unknown));
+    assert_eq!(decode(RIGHT_CTRL, 0xFF, BREAK), Some(Report::Unknown));
+}
+
+#[test]
+fn a_change_of_key_ends_the_hold_and_the_new_key_needs_a_fresh_press() {
+    // The app can also have named no key in between.
+    for gap in [false, true] {
+        let mut run = Run::armed();
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(matches!(run.edges[..], [Edge::Press(_)]));
+        run.queue(&[Report::Unknown]);
+        run.read(true);
+        run.edges.clear();
+        if gap {
+            run.read(false);
+        }
+        // The last key is still down, and its release will not be seen.
+        run.keyboard().held = false;
+        let new = &mut || Some(Button::Mouse(4));
+        assert_eq!(run.read_named(new).away, !gap);
+        run.read_named(new);
+        run.read_named(new);
+        assert!(run.edges.is_empty(), "gap: {gap}");
+        run.queue(&[Report::Down]);
+        run.read_named(new);
+        assert!(matches!(run.edges[..], [Edge::Press(_)]), "gap: {gap}");
+    }
 }
 
 #[test]
@@ -574,7 +638,7 @@ fn a_start_refused_too_often_in_a_row_ends_the_reading() {
             run.read(allowed);
         }
     }
-    assert!(run.reader.read(&mut || true).is_none());
+    assert!(run.reader.read(&mut || Some(RIGHT_CTRL)).is_none());
     assert_eq!(run.keyboard().starts, 2 * usize::from(REFUSED_STARTS) - 1);
 }
 
@@ -652,7 +716,7 @@ fn multiple_skipped_starts_reach_history_only_after_the_read() {
     let mut run = Run::armed();
     let (link, mut keys) = link();
     run.queue(&[Report::Down, Report::Up, Report::Down, Report::Up]);
-    let read = run.reader.read(&mut || true).unwrap();
+    let read = run.reader.read(&mut || Some(RIGHT_CTRL)).unwrap();
     run.at += POLL;
     let sample = Sample {
         before: run.at,
@@ -977,7 +1041,7 @@ fn watch_follows_the_reader_until_the_console_lets_go() {
             Some(Sample {
                 before: at,
                 after: at + Duration::from_micros(10),
-                ..reader.read(&mut || true)?
+                ..reader.read(&mut || Some(RIGHT_CTRL))?
             })
         },
         |_| {},

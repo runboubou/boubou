@@ -28,8 +28,8 @@ use anyhow::{Context, Result};
 use app::App;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use finder::Mailboxes;
-pub(crate) use protocol::DeliveryStatus;
 use protocol::*;
+pub(crate) use protocol::{Button, DeliveryStatus};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -352,6 +352,8 @@ struct GameStatus {
     paused: bool,
     state: Flat,
     offered: Vec<Offer>,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    talk_key: Option<Button>,
 }
 
 /// Items echo their ID. Session updates are acknowledged in order without a client ID.
@@ -883,7 +885,11 @@ impl Link {
                     }
                 }
                 #[cfg(any(windows, test))]
-                if epoch.guarded_promotion && (paused || epoch.key_welcome.is_some_and(|s| ack < s))
+                if epoch.guarded_promotion
+                    && (paused
+                        || epoch.key_welcome.is_some_and(|s| ack < s)
+                        // A press of one key never counts for another.
+                        || (epoch.game.as_ref()).is_some_and(|g| g.talk_key != status.talk_key))
                 {
                     epoch.reset_key();
                 }
@@ -905,6 +911,7 @@ impl Link {
                     paused,
                     state: status.state.unwrap_or_default(),
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
+                    talk_key: status.talk_key,
                 };
                 if let Some(review) = status.review
                     && !game.paused
@@ -1032,6 +1039,7 @@ impl Link {
             state: None,
             offered: None,
             review: None,
+            talk_key: None,
         }));
     }
 
@@ -1967,7 +1975,10 @@ impl Epoch {
                 .any(|body| matches!(body, Body::Welcome(_)))
             && self.key_welcome.is_some_and(|s| {
                 self.game.as_ref().is_some_and(|game| {
-                    !game.paused && game.ack >= s && now.saturating_duration_since(game.at) <= STALE
+                    !game.paused
+                        && game.talk_key.is_some()
+                        && game.ack >= s
+                        && now.saturating_duration_since(game.at) <= STALE
                 })
             })
     }

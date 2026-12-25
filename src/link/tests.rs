@@ -4284,6 +4284,7 @@ fn guarded_promotion_stages_only_fresh_unpaused_state_and_retries_with_a_gap() {
         paused: true,
         state: Flat::default(),
         offered: Vec::new(),
+        talk_key: None,
     });
     assert!(epoch.stage_promotion(now).is_none());
     epoch.game.as_mut().unwrap().paused = false;
@@ -4344,6 +4345,7 @@ fn guarded_promotion_keeps_newer_welcome_across_old_receipt() {
             paused: false,
             state: Flat::default(),
             offered: Vec::new(),
+            talk_key: None,
         });
         let old: Vec<Value> = serde_json::from_str(&epoch.stage_promotion(now).unwrap().0).unwrap();
         let first = old[0]["s"].as_u64().unwrap();
@@ -4994,6 +4996,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
             paused,
             state: Flat::default(),
             offered: Vec::new(),
+            talk_key: None,
         });
         if answer && !numbered {
             epoch.queue(body("answer", 3));

@@ -8,6 +8,7 @@ use super::super::packets::Capture;
 use super::super::{Console, Floor, Guest, converse};
 use super::*;
 use crate::gaps::Stats;
+use crate::shared::link::Button;
 use crate::windows::log::tests::logged;
 use anyhow::bail;
 use cpal::{InputStreamTimestamp, StreamInstant};
@@ -23,6 +24,7 @@ use std::thread;
 
 const GAME: App = App::Named("projectzomboid");
 const OTHER: App = App::Named("example");
+const RIGHT_CTRL: Button = Button::Key(157);
 static PROGRAM: LazyLock<Image> = LazyLock::new(|| Image::new(r"C:\Games\PZ\ProjectZomboid64.exe"));
 const RATE: u32 = 16_000;
 const ALWAYS: [(u64, u64); 1] = [(0, u64::MAX)];
@@ -93,8 +95,8 @@ impl Talk for Linked {
         self.open = false;
     }
 
-    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
-        Some((self.app.unwrap_or(GAME), self.until?))
+    fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
+        Some((self.app.unwrap_or(GAME), RIGHT_CTRL, self.until?))
     }
 }
 
@@ -467,7 +469,7 @@ fn stalled_mailbox_report_does_not_open_a_microphone() {
         .unwrap();
     fixture.key(32, 164);
     r.sink.pending = 4500;
-    r.sink.clear_at = Some(fixture.game.talk_until().unwrap().1 + ms(40));
+    r.sink.clear_at = Some(fixture.game.talk_until().unwrap().2 + ms(40));
     r.keyboard.borrow_mut().read_until(200);
     r.clock.set(base + ms(200));
     r.speech
@@ -630,7 +632,7 @@ fn raw_disagreement_requires_a_fresh_desktop_press() {
         held: Rc<Cell<bool>>,
     }
     impl raw::Keyboard for RawKey {
-        fn start(&mut self) -> bool {
+        fn start(&mut self, _button: Button) -> bool {
             true
         }
         fn stop(&mut self) -> bool {
@@ -663,7 +665,7 @@ fn raw_disagreement_requires_a_fresh_desktop_press() {
         }
         let now = base + ms(at);
         let sample = reader
-            .read(&mut || grant.allows(now, || Some(&*PROGRAM)))
+            .read(&mut || grant.button(now, || Some(&*PROGRAM)))
             .unwrap();
         let sample = Sample {
             before: now,
@@ -1277,7 +1279,7 @@ struct Raw {
 }
 
 impl raw::Keyboard for Raw {
-    fn start(&mut self) -> bool {
+    fn start(&mut self, _button: Button) -> bool {
         self.on = self.refusals == 0;
         self.refusals = self.refusals.saturating_sub(1);
         self.on
@@ -1318,7 +1320,7 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
                 refusals,
                 ..Raw::default()
             });
-            let mut allowed = move || grant.allows(Instant::now(), || Some(&*PROGRAM));
+            let mut allowed = move || grant.button(Instant::now(), || Some(&*PROGRAM));
             Ok(thread::spawn(move || {
                 watch(
                     || reader.read(&mut allowed),

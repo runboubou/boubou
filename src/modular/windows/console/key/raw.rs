@@ -1,14 +1,14 @@
-//! Right Ctrl from raw keyboard input, for the desktop app (#181 §3.6). Raw
-//! input is on only while the caller allows it, such as while the linked game
-//! is in front. Right Ctrl is matched by its scan code and E0 prefix; every
-//! other key is dropped unread, and nothing is logged.
+//! The talk key from raw keyboard or mouse input, for the desktop app (#181
+//! §3.6). Raw input is on only while the caller names a key, such as while the
+//! linked game is in front. Every other key is dropped unread, and nothing is
+//! logged.
 
 use super::{Sample, Up};
+use crate::shared::link::Button;
 use std::time::Instant;
 
-/// Ctrl's scan code. Right Ctrl has the E0 prefix; Left Ctrl, and the Left
-/// Ctrl that AltGr sends, do not.
-const CONTROL: u16 = 0x1D;
+/// Set in a [`Button::Key`] whose scan code has the E0 prefix, as Right Ctrl's has.
+const EXTENDED: u8 = 0x80;
 /// The code a keyboard sends once keystrokes were lost
 /// (`KEYBOARD_OVERRUN_MAKE_CODE`).
 const OVERRUN: u16 = 0xFF;
@@ -34,7 +34,7 @@ struct Scan {
     up_after_loss: bool,
 }
 
-/// What one keyboard report says about Right Ctrl.
+/// What one report says about the talk key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::windows) enum Report {
     Down,
@@ -43,11 +43,15 @@ pub(in crate::windows) enum Report {
     Unknown,
 }
 
-/// Reads a report's scan code and flags. `None` for every key but Right Ctrl.
-pub(in crate::windows) fn decode(code: u16, flags: u16) -> Option<Report> {
+/// Reads the scan code and flags of a keyboard report. `None` for every other key.
+pub(in crate::windows) fn decode(button: Button, code: u16, flags: u16) -> Option<Report> {
+    let Button::Key(key) = button else {
+        return None;
+    };
+    let prefix = if key & EXTENDED == 0 { 0 } else { E0 };
     if code == OVERRUN {
         Some(Report::Unknown)
-    } else if code == CONTROL && flags & (E0 | E1) == E0 {
+    } else if code == u16::from(key & !EXTENDED) && flags & (E0 | E1) == prefix {
         Some(if flags & BREAK == 0 {
             Report::Down
         } else {
@@ -55,6 +59,20 @@ pub(in crate::windows) fn decode(code: u16, flags: u16) -> Option<Report> {
         })
     } else {
         None
+    }
+}
+
+/// Reads the button flags of a mouse report. `None` for a move and every other button.
+pub(in crate::windows) fn decode_mouse(button: Button, flags: u16) -> Option<Report> {
+    let Button::Mouse(number) = button else {
+        return None;
+    };
+    // Each button has a bit for down and the next one for up, from `RI_MOUSE_BUTTON_1_DOWN`.
+    match flags >> (2 * (number - 1)) & 3 {
+        0 => None,
+        1 => Some(Report::Down),
+        2 => Some(Report::Up),
+        _ => Some(Report::Unknown),
     }
 }
 
@@ -73,23 +91,24 @@ impl From<Report> for Message {
     }
 }
 
-/// This process's raw keyboard input.
+/// This process's raw input from the keyboard, or from the mouse for one of its buttons.
 pub(in crate::windows) trait Keyboard {
-    /// Starts taking raw keyboard input, also while another app is in front.
-    /// False if Windows refuses.
-    fn start(&mut self) -> bool;
-    /// Stops taking raw keyboard input. False if Windows refuses, and it
-    /// stays on.
+    /// Starts taking the raw input that has this key, also while another app is
+    /// in front. False if Windows refuses.
+    fn start(&mut self, button: Button) -> bool;
+    /// Stops taking raw input. False if Windows refuses, and it stays on.
     fn stop(&mut self) -> bool;
-    /// Right Ctrl is down, as Windows last saw it.
+    /// The key is down, as Windows last saw it.
     fn held(&self) -> bool;
     /// The next native message, or None only when the queue is empty.
     fn take(&mut self) -> Option<Message>;
 }
 
-/// Follows Right Ctrl through raw keyboard reports, for `key::watch`.
+/// Follows the talk key through raw reports, for `key::watch`.
 pub(in crate::windows) struct Reader<K> {
     keyboard: K,
+    /// The key that everything below is about.
+    button: Option<Button>,
     /// Raw input is on.
     on: bool,
     /// `down` has followed every report since a start. A pause ends this, even
@@ -114,6 +133,7 @@ impl<K: Keyboard> Reader<K> {
     pub(in crate::windows) fn new(keyboard: K) -> Self {
         Self {
             keyboard,
+            button: None,
             on: false,
             following: false,
             refused: 0,
@@ -126,48 +146,54 @@ impl<K: Keyboard> Reader<K> {
         }
     }
 
-    /// One read of the key. `allowed` is asked before the read and after it,
-    /// and raw input is on only while it holds. The read that starts raw input
-    /// counts from the next read, so a key already down needs a fresh press.
+    /// One read of the key. `allowed` names it, and is asked before the read and
+    /// after it. Raw input is on only while it names one. The read that starts raw
+    /// input counts from the next read, so a key already down needs a fresh press.
     /// `None` once Windows has refused `REFUSED_STARTS` times in a row.
     pub(in crate::windows) fn read(
         &mut self,
-        allowed: &mut impl FnMut() -> bool,
+        allowed: &mut impl FnMut() -> Option<Button>,
     ) -> Option<Sample> {
         let before = Instant::now();
         let mut known = false;
         let mut skipped = 0;
         let mut pending = None;
         let mut up = Up::Unknown;
-        let mut meant = allowed();
-        if !meant {
-            self.invalidate_scan();
-            self.following = false;
-            self.refused = 0;
-            // A refused stop is tried again at the next read.
-            if self.on {
-                self.on = !self.keyboard.stop();
+        // A change of key first gets a read without any, which ends a hold of the last one.
+        let button = allowed().filter(|new| !self.following || self.button == Some(*new));
+        match button {
+            None => {
+                self.invalidate_scan();
+                self.following = false;
+                self.refused = 0;
+                // A refused stop is tried again at the next read.
+                if self.on {
+                    self.on = !self.keyboard.stop();
+                }
+                // Reports left from before say nothing about later reads.
+                self.drain();
             }
-            // Reports left from before say nothing about later reads.
-            self.drain();
-        } else if !self.following {
-            if !self.drain() {
-                pending = Some(false);
-            } else if self.keyboard.start() {
+            Some(_) if self.following => {
+                (known, skipped, pending, up) = self.apply(before);
+            }
+            Some(_) if !self.drain() => pending = Some(false),
+            Some(named) if self.keyboard.start(named) => {
+                // Only the same key can still wait for its release.
+                self.blocked &= self.button == button;
+                self.button = button;
                 self.on = true;
                 self.following = true;
                 self.follow_key_state();
                 self.discard_guard = false;
-            } else {
+            }
+            Some(_) => {
                 self.refused += 1;
                 if self.refused >= REFUSED_STARTS {
                     return None;
                 }
             }
-        } else {
-            (known, skipped, pending, up) = self.apply(before);
         }
-        meant = meant && allowed();
+        let meant = button.is_some() && allowed() == button;
         if !meant {
             self.invalidate_scan();
             if self.down && !self.seen_down {

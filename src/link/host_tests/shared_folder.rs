@@ -1110,7 +1110,7 @@ fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
         // The desktop's menu has a switch for an app that asks, approved or not.
         let switch = (version == 2 && asks).then_some(App::Shared(folder));
         assert_eq!(group.asks_to_talk(), switch, "{case}");
-        let talks = group.games[0].talk_until().map(|(app, _)| app);
+        let talks = group.games[0].talk_until().map(|(app, ..)| app);
         let expected = (voice == Some(true)).then_some(App::Shared(READER));
         assert_eq!(talks, expected, "{case}");
         // Its program still runs, so the runner waits for it.

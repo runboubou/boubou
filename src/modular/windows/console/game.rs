@@ -9,7 +9,9 @@ use super::super::turn::{
 };
 use super::{Actions, Approvals, Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::app::App;
-use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
+use crate::shared::link::{
+    Button, DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup,
+};
 use crate::trace::Refusal;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -259,7 +261,7 @@ impl Talk for Game {
         self.unspoken();
     }
 
-    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
+    fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         Self::talk_until(self)
     }
 }
@@ -305,7 +307,7 @@ impl Talk for ObservedGame<'_> {
         Talk::release(self.0);
     }
 
-    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
+    fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         self.0.talk_until()
     }
 }

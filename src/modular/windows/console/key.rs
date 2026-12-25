@@ -1,7 +1,8 @@
-//! The talk key (#181 §3.6): level samples of Right Ctrl become press, release
-//! and lost edges with conservative times, handed to the console in order. A
-//! Windows key thread supplies the samples: `win` polls the key for `boubou
-//! run`, and `raw` follows raw keyboard input for the desktop app.
+//! The talk key (#181 §3.6): level samples of the key become press, release and
+//! lost edges with conservative times, handed to the console in order. A Windows
+//! key thread supplies the samples: `win` polls Right Ctrl for `boubou run`, and
+//! `raw` follows raw input of the key that the linked app names for the desktop
+//! app.
 
 use super::held::{Edge, trace_unsent};
 use super::packets::Losses;

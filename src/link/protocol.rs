@@ -616,6 +616,19 @@ pub struct Status {
     /// The app's decision on the speech input covered by this acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<Review>,
+    /// The key that the app's player holds to talk. Without it, BouBou listens for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub talk_key: Option<Button>,
+}
+
+/// A key or mouse button of the computer, whatever the keyboard layout calls it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Button {
+    /// The scan code, plus 128 for a key with the E0 prefix.
+    Key(u8),
+    /// 1 to 5: left, right, middle, back and forward.
+    Mouse(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -724,7 +737,7 @@ impl fmt::Display for Fault {
 }
 
 /// The top-level fields that a fault can name.
-const FIELDS: [&str; 38] = [
+const FIELDS: [&str; 39] = [
     "id",
     "gen",
     "input",
@@ -746,6 +759,7 @@ const FIELDS: [&str; 38] = [
     "b",
     "mode",
     "mic",
+    "talk_key",
     "up",
     "at",
     "note",
@@ -923,7 +937,7 @@ impl Message {
             "app_reply_length",
             "rejections",
         ] {
-            if object.get(key).is_some_and(|flag| flag != true) {
+            if (hello || welcome) && object.get(key).is_some_and(|flag| flag != true) {
                 return Err(Fault::at(
                     key,
                     "request or confirm this with true, otherwise omit it",
@@ -1371,6 +1385,17 @@ impl Message {
                     rule(
                         self.v == 2 && status.b.is_some() && mic.key > 0,
                         "mic belongs to BouBou's v2 status and names a key message",
+                    )?;
+                }
+                if let Some(button) = status.talk_key {
+                    let named = match button {
+                        Button::Key(code) => code & 0x7F != 0,
+                        Button::Mouse(number) => (1..=5).contains(&number),
+                    };
+                    field(
+                        self.v == 2 && status.b.is_none() && named,
+                        "talk_key",
+                        "talk_key belongs to an app's v2 status and names a key or a mouse button",
                     )?;
                 }
                 if shape(&boubou, true) && shape(&game, false) {
