@@ -1,0 +1,91 @@
+name: Windows sound
+
+# Plays and stops replies on a virtual sound output and records what is heard. Started by hand and
+# never a required check, because timing on a shared machine varies.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-sound-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  output:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Scream (MS-PL) is the driver. nefcon (MIT) creates its device. Neither is kept or passed on.
+      # The driver's old signature loads only because GitHub's machine allows test signing.
+      - name: Install the virtual sound output
+        timeout-minutes: 5
+        # Windows PowerShell has the certificate and device commands built in.
+        shell: powershell
+        run: |
+          function Get-Pinned([string]$name, [string]$url, [string]$sha256) {
+            $zip = "$env:RUNNER_TEMP\$name.zip"
+            curl.exe --fail --silent --show-error --location --retry 3 --max-time 60 --output $zip $url
+            if ($LASTEXITCODE) { throw "The download of $name failed with $LASTEXITCODE" }
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+            if ($actual -ne $sha256) { throw "$name has SHA-256 $actual, expected $sha256" }
+            Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\$name"
+          }
+          Get-Pinned scream https://github.com/duncanthrax/scream/releases/download/3.6/Scream3.6.zip 25ea5e778b4e6995a98d448b9b5f6d321f681663f1aeeec69d8e63183d008b19
+          Get-Pinned nefcon https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip 28292f4b1417484db6ad23c47ffc18ea99d3de3bdb3bbbe60c8ed11703a3780a
+
+          # Without this Windows asks whether to trust the publisher, and nobody is there to answer.
+          $driver = "$env:RUNNER_TEMP\scream\Install\driver"
+          $signature = Get-AuthenticodeSignature -LiteralPath "$driver\scream.cat"
+          if (-not $signature.SignerCertificate) { throw 'The driver is not signed' }
+          $store = New-Object Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
+          $store.Open('ReadWrite')
+          $store.Add($signature.SignerCertificate)
+          $store.Close()
+
+          & "$env:RUNNER_TEMP\nefcon\x64\nefconc.exe" install "$driver\Scream.inf" '*Scream'
+          # 3010 only asks for a restart.
+          if ($LASTEXITCODE -notin 0, 3010) { throw "The driver install failed with $LASTEXITCODE" }
+          $devices = @(Get-PnpDevice -PresentOnly | Where-Object { $_.Class -eq 'MEDIA' -and $_.InstanceId -like 'ROOT\*' })
+          $devices | Format-List 'FriendlyName', 'InstanceId', 'Status', 'Problem'
+          if ($devices.Count -ne 1 -or $devices[0].Status -ne 'OK') { throw 'The driver did not load' }
+          Start-Service Audiosrv
+          exit 0
+      - name: Why the driver did not load
+        if: failure()
+        shell: powershell
+        run: |
+          bcdedit.exe /enum '{current}'
+          Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 10 -ErrorAction SilentlyContinue |
+            Format-List 'TimeCreated', 'Id', 'Message'
+          Get-Content "$env:windir\INF\setupapi.dev.log" -Tail 150
+          exit 0
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+          save-if: false
+      - name: Build the tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc --bin boubou --no-run
+      # One after the other, because one of them takes the output away.
+      - name: Play, stop and lose the output
+        timeout-minutes: 5
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --bin boubou -- --ignored --nocapture --test-threads=1 a_real_output |
+            Tee-Object "$env:RUNNER_TEMP\sound.log"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # A renamed test must not pass by not running.
+          if (-not (Select-String -Quiet ' 3 passed' "$env:RUNNER_TEMP\sound.log")) {
+            Write-Output '::error::Some sound tests did not run'
+            exit 1
+          }
