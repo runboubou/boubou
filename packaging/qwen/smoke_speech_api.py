@@ -167,7 +167,7 @@ def main():
     require(args.boubou.is_absolute(), "executable must be an absolute path")
     qwen = args.boubou.resolve(strict=True).parent / "qwen"
     expected = selected_models(shared.read_json(qwen / "models.json"))
-    cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
+    cache = shared.cold_cache(args.cache, shared.selected_runner(qwen, target), platform=target)
     check_speech(args.boubou, cache, expected)
 
 

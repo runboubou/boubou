@@ -16,7 +16,7 @@ import tempfile
 import tomllib
 import unicodedata
 
-from build_runner import APP, HERE, TARGETS, tree_digest
+from build_runner import APP, HERE, LINUX_RUNNERS, TARGETS, tree_digest
 import smoke_speech_api as pocket
 from smoke_transcription_api import SmokeError, require, service
 
@@ -89,8 +89,10 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
         path = HERE / name
         for file in (p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]:
             locked[f"qwen/{file.relative_to(HERE).as_posix()}"] = file
+    runners = {"runtime.json": TARGETS["Darwin", "arm64"]}
     if platform == "linux-x64":
-        locked["qwen/runtime.json"] = HERE / "runner-linux-x64.json"
+        locked.update({f"qwen/{name}": published for name, (published, _) in LINUX_RUNNERS.items()})
+        runners = {name: target for name, (_, target) in LINUX_RUNNERS.items()}
     required.update(locked)
     require(required <= checksums.keys(), f"missing required files: {sorted(required - checksums.keys())}")
     for relative, file in locked.items():
@@ -98,16 +100,18 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
     if manifest_digests is not None:
         for name, digest in zip(("runtime.json", "models.json"), manifest_digests, strict=True):
             require(checksums[f"qwen/{name}"] == digest, f"locked manifest mismatch: {name}")
-    runtime = json.loads((root / "qwen/runtime.json").read_bytes())
-    model_files = json.loads((root / "qwen/models.json").read_bytes())
-    host = TARGETS[("Darwin", "arm64") if platform == "darwin-arm64" else ("Linux", "x86_64")]["host"]
     markers = {"min_macos", "min_nvidia_driver", "min_glibc"}
-    require(isinstance(runtime, dict) and {key: runtime[key] for key in markers & runtime.keys()} == host,
-            "runner platform markers mismatch")
-    require(type(runtime.get("size")) is int and runtime["size"] > 0
-            and str(runtime.get("url", "")).startswith("https://")
-            and all(re.fullmatch(HEX, str(runtime.get(key, ""))) for key in ("sha256", "tree_sha256", "sources_sha256"))
-            and isinstance(runtime.get("entries"), list) and runtime["entries"], "invalid runner manifest")
+    for name, target in runners.items():
+        runtime = json.loads((root / "qwen" / name).read_bytes())
+        require(isinstance(runtime, dict)
+                and {key: runtime[key] for key in markers & runtime.keys()} == target["host"],
+                "runner platform markers mismatch")
+        require(type(runtime.get("size")) is int and runtime["size"] > 0
+                and str(runtime.get("url", "")).startswith("https://")
+                and all(re.fullmatch(HEX, str(runtime.get(key, "")))
+                        for key in ("sha256", "tree_sha256", "sources_sha256"))
+                and isinstance(runtime.get("entries"), list) and runtime["entries"], "invalid runner manifest")
+    model_files = json.loads((root / "qwen/models.json").read_bytes())
     require(isinstance(model_files, list) and model_files and all(isinstance(item, dict) for item in model_files),
             "invalid model manifest")
     build = json.loads((root / "BUILD.json").read_bytes())
@@ -199,7 +203,7 @@ def check_installed_runner(cache, runtime):
 
 
 def check_cold(executable, cwd, env, cache):
-    runtime = json.loads((executable.parent / "qwen/runtime.json").read_bytes())
+    runtime = json.loads((executable.parent / "qwen/runtime-cpu.json").read_bytes())
     expected = pocket.selected_models(json.loads((executable.parent / "qwen/models.json").read_bytes()))
     check_cold_cache(cache)
     pocket.check_speech(executable, cache, expected, env=env, cwd=cwd,

@@ -47,8 +47,10 @@ enum Host {
     Mac {
         min_macos: String,
     },
-    /// x86-64 Linux with an NVIDIA driver that supports the runner's CUDA libraries.
+    /// x86-64 Linux, with an NVIDIA driver that supports the CUDA libraries of the full runner.
     Cuda {
+        /// Empty for the CPU runner.
+        #[serde(default)]
         min_nvidia_driver: String,
         min_glibc: String,
     },
@@ -95,7 +97,24 @@ pub fn packaged() -> bool {
 }
 
 fn runner(dir: &Path) -> Result<Runner> {
-    let bytes = fs::read(dir.join("runtime.json")).context(
+    read_runner(&dir.join("runtime.json"))
+}
+
+/// The runner that `preparation` installs. Speech and transcription on Linux need no GPU, so they get
+/// a runner without the CUDA libraries, unless the full one is already installed.
+fn runner_for(preparation: Preparation, dir: &Path, root: &Path) -> Result<Runner> {
+    let full = runner(dir)?;
+    if matches!(full.host, Host::Cuda { .. })
+        && preparation.cpu_on_linux()
+        && !runtime_dir(root, &full)?.join("installed").is_dir()
+    {
+        return read_runner(&dir.join("runtime-cpu.json"));
+    }
+    Ok(full)
+}
+
+fn read_runner(manifest: &Path) -> Result<Runner> {
+    let bytes = fs::read(manifest).context(
         "This build does not include a modular runtime manifest. Use a Boubou package with the modular runtime.",
     )?;
     let runner: Runner =
@@ -190,12 +209,7 @@ fn check_linux_requirements(
         installed_glibc >= version(min_glibc)?,
         "This modular runtime requires glibc {min_glibc} or later, for example Ubuntu 24.04."
     );
-    if !matches!(
-        preparation,
-        Preparation::PocketSpeech
-            | Preparation::ParakeetOnly
-            | Preparation::LinuxSpeechTranscription
-    ) {
+    if !preparation.cpu_on_linux() {
         let text = driver()?;
         let driver = nvidia_driver(&text).context("Cannot read the NVIDIA driver version")?;
         ensure!(
@@ -222,12 +236,7 @@ fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
             min_nvidia_driver,
             min_glibc,
         } => {
-            let driver = if matches!(
-                preparation,
-                Preparation::PocketSpeech
-                    | Preparation::ParakeetOnly
-                    | Preparation::LinuxSpeechTranscription
-            ) {
+            let driver = if preparation.cpu_on_linux() {
                 ensure!(
                     cfg!(all(target_os = "linux", target_arch = "x86_64")),
                     "This CPU-only modular runtime requires x86-64 Linux."
@@ -291,6 +300,16 @@ enum Preparation {
     ParakeetOnly,
     SpeechTranscription,
     LinuxSpeechTranscription,
+}
+
+impl Preparation {
+    /// Whether it runs without a GPU on Linux.
+    fn cpu_on_linux(self) -> bool {
+        matches!(
+            self,
+            Self::PocketSpeech | Self::ParakeetOnly | Self::LinuxSpeechTranscription
+        )
+    }
 }
 
 fn verified_model_paths(
@@ -411,10 +430,10 @@ fn prepare_selected(
     preparation: Preparation,
 ) -> Result<(PathBuf, Vec<PathBuf>)> {
     let dir = release_dir()?;
-    let runner = runner(&dir)?;
+    let root = cache.join("qwen");
+    let runner = runner_for(preparation, &dir, &root)?;
     check_selection_host(&runner.host, preparation)?;
     check_host_for(&runner, preparation)?;
-    let root = cache.join("qwen");
     integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
     let _lock = assets::preparation_lock(&root)?;
     let engine = runtime_dir(&root, &runner)?;
@@ -3073,6 +3092,49 @@ except (TimeoutError, OSError):
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_speech_and_transcription_on_linux_get_the_cpu_runner() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-cpu-runner-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let (full, cpu) = ("a".repeat(64), "b".repeat(64));
+            let write = |name: &str, digest: &str, host: serde_json::Value| {
+                let mut manifest = json!({"size": 1, "sha256": digest, "tree_sha256": digest});
+                manifest
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(host.as_object().unwrap().clone());
+                fs::write(dir.join(name), manifest.to_string())
+            };
+            let chosen = |preparation| anyhow::Ok(runner_for(preparation, &dir, &dir)?.sha256);
+            let cpu_only = [
+                Preparation::PocketSpeech,
+                Preparation::ParakeetOnly,
+                Preparation::LinuxSpeechTranscription,
+            ];
+            write("runtime-cpu.json", &cpu, json!({"min_glibc": "2.39"}))?;
+            write("runtime.json", &full, json!({"min_macos": "15"}))?;
+            assert_eq!(chosen(Preparation::PocketSpeech)?, full);
+            write(
+                "runtime.json",
+                &full,
+                json!({"min_glibc": "2.39", "min_nvidia_driver": "580.65.06"}),
+            )?;
+            assert_eq!(chosen(Preparation::Full)?, full);
+            for preparation in cpu_only {
+                assert_eq!(chosen(preparation)?, cpu);
+            }
+            // The full runner serves them too, so nobody who has it downloads another.
+            fs::create_dir_all(dir.join("runtimes").join(&full).join("installed"))?;
+            for preparation in cpu_only {
+                assert_eq!(chosen(preparation)?, full);
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
     }
 
     #[test]

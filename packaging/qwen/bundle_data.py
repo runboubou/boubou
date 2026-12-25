@@ -9,6 +9,7 @@ from urllib.request import urlopen
 
 
 def install(root):
+    """Everything that a conversation reads."""
     nltk = "550b6625bcef1f2abff2ff770a5a0d272c9c6b2a"
     url = f"https://raw.githubusercontent.com/nltk/nltk_data/{nltk}/packages/taggers/averaged_perceptron_tagger_eng.zip"
     with urlopen(url, timeout=90) as response:
@@ -34,7 +35,12 @@ def install(root):
         path = root / "licenses" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text)
+    return {"nltk_data_revision": nltk, **silero(root),
+            "espeak_ng_source": "https://github.com/espeak-ng/espeak-ng/tree/4870adfa25b1a32b4361592f1be8a40337c58d6c"}
 
+
+def silero(root):
+    """The voice detector, which transcription uses too."""
     revision = "066409f3d9db45a30d21dfcbf9147826ffdd7052"
     with tempfile.TemporaryDirectory() as tmp:
         def git(*args):
@@ -51,5 +57,4 @@ def install(root):
             path = root / "silero" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(git("show", f"{revision}:{name}"))
-    return {"nltk_data_revision": nltk, "silero_revision": revision,
-            "espeak_ng_source": "https://github.com/espeak-ng/espeak-ng/tree/4870adfa25b1a32b4361592f1be8a40337c58d6c"}
+    return {"silero_revision": revision}

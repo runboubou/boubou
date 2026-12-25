@@ -67,7 +67,7 @@ def main():
     require(0 < len(wav) <= shared.MAX_WAV, "invalid WAV size")
     qwen = args.boubou.resolve(strict=True).parent / "qwen"
     expected = selected_models(shared.read_json(qwen / "models.json"), platform_name=args.platform)
-    cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=args.platform)
+    cache = shared.cold_cache(args.cache, shared.selected_runner(qwen, args.platform), platform=args.platform)
     linux = args.platform == "linux-x64"
     stt = "parakeet-tdt-0.6b-v3" if linux else "whisper-large-v3-turbo"
     print("cold combined launch", flush=True)

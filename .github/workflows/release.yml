@@ -112,9 +112,11 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           runtime=candidate/runtime.json runner=candidate/runner.tar.gz
           tar -xzOf "native-archives/boubou-$version-darwin-arm64.tar.gz" "boubou-$version-darwin-arm64/qwen/runtime.json" | cmp - "$runtime"
-          # The Linux runner is published on Hugging Face before the release; make sure the archive can fetch it.
-          linux_url=$(tar -xzOf "native-archives/boubou-$version-linux-x64.tar.gz" "boubou-$version-linux-x64/qwen/runtime.json" | jq -r .url)
-          curl -fsSL --retry 5 --retry-all-errors -r 0-0 -o /dev/null "$linux_url"
+          # The Linux runners are published on Hugging Face before the release; make sure the archive can fetch them.
+          for manifest in runtime.json runtime-cpu.json; do
+            linux_url=$(tar -xzOf "native-archives/boubou-$version-linux-x64.tar.gz" "boubou-$version-linux-x64/qwen/$manifest" | jq -r .url)
+            curl -fsSL --retry 5 --retry-all-errors -r 0-0 -o /dev/null "$linux_url"
+          done
           url=$(jq -r .url "$runtime")
           asset=${url##*/}
           releases="https://github.com/$GITHUB_REPOSITORY/releases/download"

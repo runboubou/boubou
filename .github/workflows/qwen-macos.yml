@@ -224,11 +224,12 @@ jobs:
         with:
           artifact-ids: ${{ needs.linux.outputs.artifact-id }}
           path: ${{ runner.temp }}/linux
-      - name: Lock the Linux model files beside the published Linux runner
+      - name: Lock the Linux model files beside the published Linux runners
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/linux/qwen"
           cp packaging/qwen/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
+          cp packaging/qwen/runner-linux-x64-cpu.json "$RUNNER_TEMP/linux/qwen/runtime-cpu.json"
           python -B packaging/qwen/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json"
       - name: Build the candidate
         id: pack
@@ -337,7 +338,7 @@ jobs:
             {
               echo '### Linux native cold Pocket and offline restart passed'
               printf 'Commit: `%s`  \nArchive SHA-256: `%s`  \nBinary SHA-256: `%s`  \nRuntime manifest SHA-256: `%s`  \nModels manifest SHA-256: `%s`  \n' "$GITHUB_SHA" "$ARCHIVE_SHA" "$BINARY_SHA" "$runtime" "$models"
-              python3 -c 'import json; r=json.load(open("packaging/qwen/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
+              python3 -c 'import json; r=json.load(open("packaging/qwen/runner-linux-x64-cpu.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Install it as the release notes say

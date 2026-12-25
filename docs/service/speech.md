@@ -26,7 +26,7 @@ curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
 
 The `default` voice ID selects Alba. Capabilities report Pocket TTS and null for the unloaded STT and LLM; file transcription and Realtime are unavailable. The service listens on loopback by default; see [running Boubou as a service](../service.md) for network access and authentication policy.
 
-On Linux, this speech-only mode uses Pocket on CPU and does not require an NVIDIA driver; the full Linux service still requires one. The shared Linux runtime archive is downloaded on first preparation, but speech-only does not download STT or LLM weights. Allow 1.5 GiB of memory. If you set `MemoryMax=` in a systemd unit, use at least `1536M`. In one test, the service started with `1024M` but long text failed.
+On Linux, this speech-only mode uses Pocket on CPU and does not require an NVIDIA driver; the full Linux service still requires one. The first start downloads a small CPU runtime (0.33 GB), or uses the full Linux runtime (3.6 GB) if it is already installed. Speech-only does not download STT or LLM weights. Allow 1.5 GiB of memory. If you set `MemoryMax=` in a systemd unit, use at least `1536M`. In one test, the service started with `1024M` but long text failed.
 
 After the first successful start, stop it and add `--offline` to restart using the prepared runtime and model files. Omitting `--apis speech` leaves the existing full-model behavior unchanged.
 

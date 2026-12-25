@@ -108,7 +108,8 @@ def stage(archive, runner, seed, workspace, *, platform, version, source, manife
     candidate_dir = workspace / "candidate"
     candidate_dir.mkdir(mode=0o700)
     candidate = native.verify(archive, candidate_dir, platform, version, source, manifest_digests)
-    runtime = shared.read_json(candidate / "qwen/runtime.json")
+    runtime = (shared.read_json(candidate / "qwen/runtime.json") if mode == "full"
+               else shared.selected_runner(candidate / "qwen", platform))
     manifest = shared.read_json(candidate / "qwen/models.json")
     profile = shared.PROFILE if platform == "darwin-arm64" and mode == "transcription" else shared.LINUX_PROFILE
     if mode == "full":
