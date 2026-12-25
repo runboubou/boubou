@@ -88,6 +88,25 @@ pub fn noncommercial(id: &str) -> Option<&'static Weights> {
         .find(|weights| weights.profiles.contains(&voice))
 }
 
+/// The first model in `asked` that an app can get and that fits `memory`, in bytes. If none fits,
+/// the error has the least memory that one of them needs, in GiB. An app cannot accept the terms
+/// of a noncommercial model for a person, so it gets none.
+pub fn for_app(asked: &[String], memory: Option<u64>) -> Result<&'static str, Option<u64>> {
+    let offered: Vec<_> = (asked.iter())
+        .filter_map(|asked| {
+            let presets = presets().iter().map(|preset| preset.id);
+            let mut ids = catalog().profiles.iter().copied().chain(presets);
+            ids.find(|id| id == asked && noncommercial(id).is_none())
+        })
+        .collect();
+    let needs = |id: &&'static str| Model::Modular(id).memory_gib();
+    let fits = |id: &&&'static str| {
+        (needs(id).zip(memory)).is_none_or(|(needs, memory)| needs << 30 <= memory)
+    };
+    let fitting = offered.iter().find(fits).copied();
+    fitting.ok_or_else(|| offered.iter().filter_map(needs).min())
+}
+
 /// The catalog also has the `id` that names the voice's file, which only `lock_models.py` needs.
 #[derive(Deserialize)]
 pub struct PhononVoice {
@@ -791,6 +810,27 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn an_app_gets_the_first_model_it_names_that_this_computer_can_run() {
+        let ask = |ids: &[&str], gib: u64| {
+            let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+            for_app(&ids, Some(gib << 30))
+        };
+        let sizes = ["kokoro:82m-27b", "kokoro:82m-9b", "kokoro:82m"];
+        assert_eq!(ask(&sizes, 32), Ok("kokoro:82m-27b"));
+        assert_eq!(ask(&sizes, 31), Ok("kokoro:82m-9b"));
+        assert_eq!(ask(&sizes, 16), Ok("kokoro:82m"));
+        assert_eq!(ask(&sizes, 8), Err(Some(12)));
+        assert_eq!(ask(&["pocket-tts:german"], 8), Ok("pocket-tts:german"));
+        // Unknown ones, a Liquid model and one whose terms a person has to accept.
+        let others = ["future:1b", DEFAULT.id, "mms-tts:eng"];
+        assert_eq!(ask(&others, 512), Err(None));
+        assert_eq!(
+            ask(&[&others[..], &["kokoro:82m"]].concat(), 512),
+            Ok("kokoro:82m")
+        );
     }
 
     #[test]
