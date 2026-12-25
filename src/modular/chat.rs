@@ -2134,7 +2134,8 @@ time.sleep(20)
     #[test]
     fn a_failed_reply_is_told_once_and_the_next_one_works() {
         let told = "Modular runtime: \"No voice.\"";
-        let long = "That did not fit. Say it in fewer words. If that does not help, start Boubou again.";
+        let long =
+            "That did not fit. Say it in fewer words. If that does not help, start Boubou again.";
         let ended = "The modular runtime could not answer (status: failed)";
         let mut too_long = no_voice();
         too_long["error"]["code"] = "input_too_long".into();
