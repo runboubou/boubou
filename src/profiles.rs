@@ -450,6 +450,12 @@ pub const SUPERTONIC_LANGUAGES: [(&str, &str); 24] = [
     ("uk", "Ukrainian"),
 ];
 
+/// The codes of the 25 languages Parakeet hears: Supertonic's and Maltese.
+pub fn parakeet_languages() -> impl Iterator<Item = &'static str> {
+    let codes = SUPERTONIC_LANGUAGES.iter().map(|(code, _)| *code);
+    codes.chain(["mt"])
+}
+
 /// The language a Pocket TTS profile speaks, and the voice it starts with.
 pub fn pocket(id: &str) -> Option<(&'static str, &'static str)> {
     let config = id.strip_prefix("pocket-tts:")?;
