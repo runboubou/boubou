@@ -23,10 +23,7 @@ impl Home {
     pub(super) fn watch(&self, given: &[&Path]) -> Mailboxes {
         let given = given.iter().map(|folder| folder.to_path_buf()).collect();
         let home = Some(self.0.0.clone());
-        Mailboxes::shared(
-            home.clone(),
-            places(include_str!("../mailboxes.json"), home, given),
-        )
+        Mailboxes::configured(include_str!("../mailboxes.json"), home, given)
     }
 
     fn game(&self, given: &[&Path], ready: Ready) -> Game {
@@ -61,7 +58,7 @@ fn list(game: &mut Game, host: &mut Scripted) {
 
 /// How many mailboxes of the shared folder, or linked from it, are watched.
 fn found(game: &Game) -> usize {
-    let shipped = 2;
+    let shipped = 1;
     game.mailboxes.folders().count() - shipped
 }
 
@@ -174,6 +171,90 @@ fn an_app_must_say_the_name_of_its_folder_even_while_the_runner_loads() {
 }
 
 #[test]
+fn a_second_mod_in_game_storage_connects_without_registration() {
+    for custom in [false, true] {
+        let home = Home::new();
+        let game = home.0.0.join(if custom { "My saves" } else { "Zomboid" });
+        let given = if custom { vec![game.as_path()] } else { vec![] };
+        let mut group = DesktopGroup::new(home.watch(&given), |_| false);
+        let mut host = Scripted::default();
+        desktop_pass(&mut group, &mut host);
+        let storage = game.join("mod_storage");
+        for (name, epoch) in [("someone", "k3h9x0qa"), ("Camp Radio_2", "m4j0y1rb")] {
+            let mailbox = Mailbox(storage.join(name));
+            fs::create_dir_all(&mailbox.0).unwrap();
+            group.mailboxes.expire();
+            let hello = hello_as("projectzomboid", epoch);
+            let ack = desktop_link(&mut group, &mut host, &mailbox, 2, hello);
+            app(&mailbox, 2, [status(epoch, 3, ack)]);
+            desktop_pass(&mut group, &mut host);
+            assert_eq!(group.connected(), Some(App::Named("projectzomboid")));
+            assert_eq!(
+                group.selected_lease().unwrap().0,
+                mailbox.0.canonicalize().unwrap()
+            );
+            written(&mut group);
+            for game in &mut group.games {
+                away(game, SILENT.as_millis() as u64);
+            }
+            desktop_pass(&mut group, &mut host);
+            written(&mut group);
+        }
+    }
+}
+
+#[test]
+fn mod_storage_only_accepts_direct_game_mailboxes() {
+    let home = Home::new();
+    let storage = home.0.0.join("Zomboid/mod_storage");
+    let nested = Mailbox(storage.join("nested/child"));
+    fs::create_dir_all(&nested.0).unwrap();
+    let outside = Mailbox::new();
+    link(&outside.0, &storage.join("alias"));
+    for mailbox in [&nested, &outside] {
+        mailbox.app(&[hello_as("projectzomboid", "k3h9x0qa")]);
+    }
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let mut host = Scripted::default();
+    desktop_pass(&mut group, &mut host);
+    assert!(group.games.is_empty());
+
+    let wrong = Mailbox(storage.join("WrongGame"));
+    fs::create_dir(&wrong.0).unwrap();
+    wrong.app(&[hello_as(READER, "m4j0y1rb")]);
+    desktop_pass(&mut group, &mut host);
+    let welcome = desktop_until(&mut group, &mut host, &wrong, |m| m["t"] == "welcome");
+    assert_eq!(welcome["error"]["code"], "update_mod");
+    assert_eq!(group.selected_lease(), None);
+}
+
+#[test]
+fn redirecting_an_active_mod_does_not_redirect_its_session() {
+    let home = Home::new();
+    let mailbox = Mailbox(home.0.0.join("Zomboid/mod_storage/Radio"));
+    fs::create_dir_all(&mailbox.0).unwrap();
+    let outside = Mailbox::new();
+    let existing = outside.0.join("other.txt");
+    fs::write(&existing, "unchanged").unwrap();
+    fs::hard_link(&existing, mailbox.0.join("to_game.json.tmp")).unwrap();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let mut host = Scripted::default();
+    let greeting = hello_as("projectzomboid", "k3h9x0qa");
+    desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+    written(&mut group);
+    assert_eq!(fs::read_to_string(existing).unwrap(), "unchanged");
+    move_folder(&mailbox.0, &home.0.0.join("old"));
+    link(&outside.0, &mailbox.0);
+    outside.app(&[hello_as("projectzomboid", "m4j0y1rb")]);
+    group.games[0].writer.submit("pending".into());
+    group.games[0].finish(None);
+    desktop_pass(&mut group, &mut host);
+    written(&mut group);
+    assert_eq!(watching(&group), [false]);
+    assert!(!outside.0.join("to_game.json").exists());
+}
+
+#[test]
 fn a_fixed_place_still_takes_any_game() {
     let home = Home::new();
     let given = Mailbox::new();
@@ -182,14 +263,7 @@ fn a_fixed_place_still_takes_any_game() {
     let mut host = Scripted::default();
     let mut game = home.game(&[&given.0], Ready::t1(false));
     let order: Vec<_> = game.mailboxes.folders().map(Path::to_owned).collect();
-    assert_eq!(
-        order,
-        places(
-            include_str!("../mailboxes.json"),
-            Some(home.0.0.clone()),
-            vec![given.0.clone()]
-        )
-    );
+    assert_eq!(order, home.watch(&[&given.0]).folders().collect::<Vec<_>>());
     for (mailbox, epoch) in [(&given, "k3h9x0qa"), (&shipped, "m4j0y1rb")] {
         mailbox.app(&[hello_as("anything", epoch)]);
         mailbox.date(1_000);
@@ -743,14 +817,14 @@ fn a_report_from_the_shared_folder_reads_no_log_outside_the_apps_own() {
         let report = json!({"note": "It broke.", "turns": [], "mods": [], "log": log});
         link.bundle(&serde_json::from_value(report).unwrap(), folder)
     };
-    link.app_id = Some(READER.into());
+    link.origin = MailboxKind::Shared(READER.into());
     assert!(bundle(&link, &reader, "logs/app.log").contains("mine"));
     assert!(!bundle(&link, &reader, "other/app.log").contains("Game log"));
-    link.app_id = Some("com.example.writer".into());
+    link.origin = MailboxKind::Shared("com.example.writer".into());
     fs::write(home.apps().join("near.log"), "secret").unwrap();
     assert!(!bundle(&link, &other.0, "../near.log").contains("Game log"));
     // A fixed place keeps both levels.
-    link.app_id = None;
+    link.origin = MailboxKind::Fixed;
     assert!(bundle(&link, &reader, "other/app.log").contains("secret"));
     assert!(bundle(&link, &other.0, "../near.log").contains("secret"));
 }
@@ -771,6 +845,10 @@ fn a_huge_shared_folder_is_read_and_watched_only_in_part() {
     let notes = mailboxes.look(Instant::now() + HEARTBEAT).len();
     assert_eq!(mailboxes.folders().count() - shipped + notes, 256);
 
+    // The second listing reaches the remaining children, including entries after 256.
+    mailboxes.expire();
+    mailboxes.look(Instant::now());
+    assert_eq!(mailboxes.folders().count() - shipped, 200);
     // A given folder needs its app ID, wherever it is in the listing.
     let given: Vec<_> = (0..200)
         .map(|n| home.apps().join(format!("app{n}")))
@@ -780,18 +858,19 @@ fn a_huge_shared_folder_is_read_and_watched_only_in_part() {
     for folder in &given {
         let id = folder.file_name().unwrap().to_str().unwrap();
         assert_eq!(
-            all.app_id(folder, &mut Vec::new()),
-            Some(Some(id.to_owned()))
+            all.origin(folder, &mut Vec::new()),
+            Some(MailboxKind::Shared(id.to_owned()))
         );
     }
 
+    drop(all);
     for prefix in ["later", "last"] {
         fs::remove_dir_all(home.apps()).unwrap();
         fill(&[prefix]);
         mailboxes.expire();
         mailboxes.look(Instant::now() + HEARTBEAT);
     }
-    assert_eq!(mailboxes.folders().count(), 256);
+    assert_eq!(mailboxes.folders().count() - shipped, 200);
 }
 
 /// A pass of the desktop that lists the folders again now, not only a second after the last time.
@@ -1425,7 +1504,7 @@ fn a_desktop_has_a_limited_number_of_apps_but_always_its_fixed_places() {
     let mut group = DesktopGroup::new(home.watch(&[&given.0]), |_| false);
     for n in 0..256 {
         let place = home.0.0.join(format!("gone{n}"));
-        let mailbox = Mailboxes::one(place, Some(format!("app{n}")));
+        let mailbox = Mailboxes::one(place, MailboxKind::Shared(format!("app{n}")));
         group
             .games
             .push(Game::new(mailbox, Ready::waiting()).unwrap());
@@ -1437,6 +1516,17 @@ fn a_desktop_has_a_limited_number_of_apps_but_always_its_fixed_places() {
     assert!(
         group.games[256]
             .mailboxes
-            .is_one(&given.0.canonicalize().unwrap(), None)
+            .is_one(&given.0.canonicalize().unwrap(), &MailboxKind::Fixed)
     );
+
+    // The first detached slot is still leased. The next one can take a new app.
+    let boot = group.games[0].link.b.clone();
+    group.kept = Some((0, Instant::now() + desktop::KEPT));
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(group.games.len(), 257);
+    assert_eq!(group.games[0].link.b, boot);
+    assert!(group.games[1].mailboxes.is_one(
+        &reader.0.canonicalize().unwrap(),
+        &MailboxKind::Shared(READER.into())
+    ));
 }

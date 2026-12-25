@@ -40,13 +40,17 @@ pub(super) mod key;
 #[cfg(any(windows, test))]
 pub(super) const KEPT: Duration = Duration::from_secs(120);
 
-/// Once a second, looks for mailboxes and appends a game for each new one. No game is ever removed
-/// or moved, so an index stays valid. A mailbox that cannot be opened is tried again the next time.
+/// Reuse detached slots under pressure. The host pins the selected and retained indices so
+/// the runner cannot be passed to a different mod mid-session.
 ///
 /// Two games never have the same real folder. One that no longer has a mailbox of its own, because
 /// it is gone or its app was renamed, waits without one until it is found again. A conversation
 /// keeps its folder until it ends.
-pub(crate) fn find_games(mailboxes: &mut Mailboxes, games: &mut Vec<Game>) {
+pub(crate) fn find_games(
+    mailboxes: &mut Mailboxes,
+    games: &mut Vec<Game>,
+    pinned: [Option<usize>; 2],
+) {
     let now = Instant::now();
     if !mailboxes.due(now) {
         return;
@@ -59,7 +63,10 @@ pub(crate) fn find_games(mailboxes: &mut Mailboxes, games: &mut Vec<Game>) {
         .filter_map(|(index, game)| {
             let folder = game.mailboxes.folders().next()?;
             let real = folder.canonicalize().unwrap_or_else(|_| folder.into());
-            // A folder that became a link to another yields to the game that is there.
+            // A discovered mod must not keep its game identity across a redirect.
+            if real != folder && matches!(game.link.origin, MailboxKind::Mod(_)) {
+                return None;
+            }
             Some((real != folder, index, real))
         })
         .collect();
@@ -69,19 +76,35 @@ pub(crate) fn find_games(mailboxes: &mut Mailboxes, games: &mut Vec<Game>) {
     for (_, index, real) in keepers {
         watching[index] = taken.insert(real);
     }
-    for (folder, app_id) in mailboxes.found() {
+    for (folder, origin) in mailboxes.found() {
         if !taken.insert(folder.into()) {
             continue;
         }
-        let known = (games.iter()).position(|game| game.mailboxes.is_one(folder, app_id));
+        let known = (games.iter()).position(|game| game.mailboxes.is_one(folder, origin));
         if let Some(index) = known {
             watching[index] = true;
-        } else if app_id.is_none() || games.len() < finder::LISTED {
-            let mailbox = Mailboxes::one(folder.into(), app_id.map(Into::into));
+        } else {
+            let replace = if !matches!(origin, MailboxKind::Fixed) && games.len() >= finder::LISTED
+            {
+                let Some(index) = games.iter().enumerate().position(|(i, g)| {
+                    !g.watching && !watching[i] && !pinned.contains(&Some(i)) && !g.writer.pending()
+                }) else {
+                    continue;
+                };
+                Some(index)
+            } else {
+                None
+            };
+            let mailbox = Mailboxes::one(folder.into(), origin.clone());
             if let Ok(mut game) = Game::new(mailbox, Ready::waiting()) {
                 game.link.choose = Some(choose);
-                games.push(game);
-                watching.push(true);
+                if let Some(index) = replace {
+                    games[index] = game;
+                    watching[index] = true;
+                } else {
+                    games.push(game);
+                    watching.push(true);
+                }
             }
         }
     }
@@ -148,15 +171,23 @@ impl DesktopGroup {
         }
     }
 
+    fn discover(&mut self) {
+        find_games(
+            &mut self.mailboxes,
+            &mut self.games,
+            [self.selected.as_ref().map(|s| s.0), self.kept.map(|k| k.0)],
+        );
+    }
+
     pub(crate) fn poll<T>(
         &mut self,
         mut tick: impl FnMut(&mut Game, Option<&str>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        find_games(&mut self.mailboxes, &mut self.games);
+        self.discover();
         if let Some((index, epoch, _)) = &self.selected {
             let link = &mut self.games[*index].link;
             if let Some(current) = link.epoch.as_ref().filter(|current| current.e == *epoch) {
-                let app = App::of(link.app_id.as_deref(), &current.hello.game);
+                let app = App::of(&link.origin, &current.hello.game);
                 if self.seen.0 != *epoch {
                     self.seen = (epoch.clone(), (self.running)(app));
                 }
@@ -194,7 +225,7 @@ impl DesktopGroup {
         self.kept.take_if(|(index, until)| {
             let game = &self.games[*index];
             let link = &game.link;
-            let quiet = (link.quiet.as_deref()).map(|game| App::of(link.app_id.as_deref(), game));
+            let quiet = (link.quiet.as_deref()).map(|game| App::of(&link.origin, game));
             // Once it is back, it may stay paused for as long as it likes.
             game.live_epoch().is_none()
                 && (Instant::now() >= *until || !quiet.is_some_and(&mut self.running))
@@ -211,7 +242,7 @@ impl DesktopGroup {
         mut tick: impl FnMut(&mut Game) -> Result<()>,
     ) -> Result<()> {
         let fix = fix.unwrap_or(GETTING_READY);
-        find_games(&mut self.mailboxes, &mut self.games);
+        self.discover();
         for game in &mut self.games {
             game.link.ready = Ready::Refuse(protocol::Refusal::new(Code::NotReady, fix));
             game.tell(fix);
@@ -244,7 +275,7 @@ impl DesktopGroup {
         let (index, _, answered) = self.selected.as_ref()?;
         let link = &self.games[*index].link;
         let epoch = link.epoch.as_ref()?;
-        answered.then(|| App::of(link.app_id.as_deref(), &epoch.hello.game))
+        answered.then(|| App::of(&link.origin, &epoch.hello.game))
     }
 
     /// The same app, if it asked for held speech.
@@ -286,7 +317,9 @@ impl Game {
     /// Whether this game has its folder. Without it, it reads and writes nothing.
     fn watch(&mut self, watching: bool) {
         self.watching = watching;
-        if !watching && self.mailbox.take().is_some() {
+        if !watching && let Some((folder, _)) = self.mailbox.take() {
+            // Withdraw any pending write to the old location.
+            self.writer.select(&folder);
             self.link.close("its folder is gone or has another name");
         }
     }
@@ -378,7 +411,7 @@ impl Game {
         if current.version == 2 && current.hello.decision_model == Some(DecisionRequest::Enabled) {
             current.decision_gate = DecisionGate::WaitingForFiles;
         }
-        let offered = voice(App::of(self.link.app_id.as_deref(), &current.hello.game));
+        let offered = voice(App::of(&self.link.origin, &current.hello.game));
         let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
         current.confirm_talk_key(voice);
@@ -435,7 +468,7 @@ impl Game {
     pub(crate) fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
-        let app = App::of(self.link.app_id.as_deref(), &epoch.hello.game);
+        let app = App::of(&self.link.origin, &epoch.hello.game);
         let status = epoch.game.as_ref()?;
         epoch
             .key_eligible(Instant::now())

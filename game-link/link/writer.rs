@@ -384,7 +384,14 @@ fn replace(
 ) -> io::Result<bool> {
     let temporary = folder.join("to_game.json.tmp");
     let destination = folder.join("to_game.json");
-    let mut file = fs::File::create(&temporary)?;
+    // A mod can leave a staging file behind. Replace it without following links.
+    let mut file = match fs::File::create_new(&temporary) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(&temporary)?;
+            fs::File::create_new(&temporary)?
+        }
+        result => result?,
+    };
     let written = file.write_all(contents.as_bytes());
     drop(file);
     let result = written.and_then(|()| {

@@ -485,7 +485,11 @@ pub(crate) fn answer(
             }
 
             // Keep finding, reading and acknowledging mailboxes even during a cold download or load.
-            link::desktop::find_games(&mut mailboxes, &mut games);
+            link::desktop::find_games(
+                &mut mailboxes,
+                &mut games,
+                [selected.as_ref().map(|s| s.0), None],
+            );
             let mut lost = None;
             for (index, game) in games.iter_mut().enumerate() {
                 let owns = selected.as_ref().is_some_and(|(i, _)| *i == index);

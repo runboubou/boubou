@@ -337,7 +337,7 @@ fn an_app_in_a_given_folder_itself_is_welcomed_and_answered() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
     // Without a home folder, the test stays out of the real mailboxes.
-    let folders = places(
+    let folders = Mailboxes::configured(
         include_str!("mailboxes.json"),
         None,
         vec![mailbox.0.clone()],

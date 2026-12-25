@@ -15,9 +15,12 @@ pub(crate) enum App<'a> {
 
 #[cfg(any(windows, test))]
 impl<'a> App<'a> {
-    /// `app_id` is the name that the shared folder requires of this app, if it is there.
-    pub(crate) fn of(app_id: Option<&'a str>, game: &'a str) -> Self {
-        app_id.map_or(Self::Named(game), Self::Shared)
+    pub(super) fn of(origin: &'a super::MailboxKind, game: &'a str) -> Self {
+        match origin {
+            super::MailboxKind::Shared(id) => Self::Shared(id),
+            super::MailboxKind::Mod(id) => Self::Named(id),
+            super::MailboxKind::Fixed => Self::Named(game),
+        }
     }
 }
 

@@ -27,6 +27,7 @@ use app::App;
 use app::Button;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boubou_runtime::offered::AppVoices;
+use finder::MailboxKind;
 pub(crate) use finder::Mailboxes;
 pub(crate) use protocol::DeliveryStatus;
 use protocol::*;
@@ -159,8 +160,7 @@ impl Ready {
 pub(crate) struct Link {
     b: String,
     ready: Ready,
-    /// The only `game` that may link from this mailbox. Without one, any may.
-    app_id: Option<String>,
+    origin: MailboxKind,
     /// How this host chooses what to download for an app.
     choose: Option<Choose>,
     /// The first read of a mailbox applies the start rule.
@@ -483,7 +483,7 @@ impl Link {
         Self {
             b,
             ready,
-            app_id: None,
+            origin: MailboxKind::Fixed,
             choose: None,
             started: false,
             inherited: None,
@@ -641,7 +641,16 @@ impl Link {
                 Code::UpdateBoubou,
                 "Update BouBou: this version of the game's mod needs a newer one.",
             ))
-        } else if let Some(id) = self.app_id.as_ref().filter(|id| **id != hello.game) {
+        } else if let MailboxKind::Mod(id) = &self.origin
+            && id != &hello.game
+        {
+            Some(Refusal::new(
+                Code::UpdateMod,
+                format!("Set game to {id} for this game folder."),
+            ))
+        } else if let MailboxKind::Shared(id) = &self.origin
+            && id != &hello.game
+        {
             Some(Refusal::new(
                 Code::UpdateMod,
                 format!("Set game to {id}, the name of this app's mailbox folder."),
@@ -1206,7 +1215,7 @@ impl Link {
         if let Ok(path) = mailbox.join(&report.log).canonicalize()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
             && !files.iter().any(|file| name.eq_ignore_ascii_case(file))
-            && (self.app_id.is_none()
+            && (matches!(self.origin, MailboxKind::Fixed)
                 || mailbox
                     .canonicalize()
                     .is_ok_and(|own| path.starts_with(own)))
@@ -3404,37 +3413,6 @@ fn token<const N: usize>() -> Result<String> {
     Ok(crate::assets::hex(&bytes))
 }
 
-/// The places a game keeps its mailbox: under the home folder, each game folder of
-/// `mailboxes.json` with its own mailbox paths, then each of `given` with all of those paths and
-/// by itself. A place found twice is listed once.
-fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
-    places(include_str!("link/mailboxes.json"), dirs::home_dir(), given)
-}
-
-fn places(shipped: &str, home: Option<PathBuf>, given: Vec<PathBuf>) -> Vec<PathBuf> {
-    #[derive(serde::Deserialize)]
-    struct Shipped {
-        folder: String,
-        mailboxes: Vec<String>,
-    }
-    let shipped: Vec<Shipped> = serde_json::from_str(shipped).expect("valid mailbox list");
-    let mut places = Vec::new();
-    for Shipped { folder, mailboxes } in &shipped {
-        if let Some(home) = &home {
-            let folder = home.join(folder.trim_start_matches("~/"));
-            places.extend(mailboxes.iter().map(|mailbox| folder.join(mailbox)));
-        }
-    }
-    for folder in given {
-        let known = shipped.iter().flat_map(|shipped| &shipped.mailboxes);
-        places.extend(known.map(|mailbox| folder.join(mailbox)));
-        places.push(folder);
-    }
-    let mut listed = HashSet::new();
-    places.retain(|place| listed.insert(place.clone()));
-    places
-}
-
 /// What a linked game takes over: the runner's one conversation, its playback and the screen.
 pub(crate) trait Host {
     /// Whether there is a conversation to hand over.
@@ -3523,6 +3501,7 @@ pub(crate) struct Game {
 impl Game {
     pub fn new(mailboxes: impl Into<Mailboxes>, ready: Ready) -> Result<Self> {
         let mailboxes = mailboxes.into();
+        let direct = mailboxes.is_mod();
         let mut link = Link::new(token::<6>()?, ready);
         link.out.shown.push(Shown::Note(format!(
             "Watching for a game in {}",
@@ -3534,7 +3513,13 @@ impl Game {
             link,
             runner_key: runner_key()?,
             mailbox: None,
-            writer: Writer::start(writer::attempt)?,
+            writer: Writer::start(move |folder, contents, current| {
+                // The game can replace a mod folder between discovery and an async retry.
+                if direct && folder.canonicalize()? != folder {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                writer::attempt(folder, contents, current)
+            })?,
             beat: Instant::now(),
             linked: None,
         })
@@ -3593,7 +3578,7 @@ impl Game {
         let Some(before) = epoch.welcome.voice else {
             return;
         };
-        let offered = voice(App::of(self.link.app_id.as_deref(), &epoch.hello.game));
+        let offered = voice(App::of(&self.link.origin, &epoch.hello.game));
         let desktop = desktop || epoch.guarded_promotion;
         // The runner reads nothing while it loads the decision model, so nobody would hear speech.
         // The first setup needs no word of this: its welcome waits until the runner has answered.
@@ -3674,6 +3659,11 @@ impl Game {
         let Some((folder, _)) = &self.mailbox else {
             return;
         };
+        if matches!(self.link.origin, MailboxKind::Mod(_))
+            && !folder.canonicalize().is_ok_and(|p| p == *folder)
+        {
+            return;
+        }
         let Some(epoch) = &mut self.link.epoch else {
             if pending.is_some() {
                 writer::flush(folder, "[]\n", runner_failed.is_some());
@@ -3833,9 +3823,9 @@ impl Game {
             && mailbox
                 .as_ref()
                 .is_none_or(|(current, _)| *current != folder)
-            && let Some(app_id) = self.mailboxes.app_id(&folder, &mut notes)
+            && let Some(origin) = self.mailboxes.origin(&folder, &mut notes)
         {
-            link.app_id = app_id;
+            link.origin = origin;
             // A new mailbox gets a fresh session even if its epoch ID repeats.
             changed = self.linked.is_some();
             link.close("the game moved to another folder");
@@ -3852,6 +3842,9 @@ impl Game {
                 // A line may be written as this reads it; the reader skips an incomplete last line.
                 // Retry a failed read on the next tick.
                 if *seen != Some(stamp)
+                    && (!matches!(link.origin, MailboxKind::Mod(_))
+                        || folder.canonicalize().is_ok_and(|p| p == *folder)
+                            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()))
                     && let Ok(contents) = fs::read(&path)
                     // These lines may answer a ready welcome whose delivery is not recorded yet,
                     // and a first turn handled now would be dropped as too early. Leave them for

@@ -1,6 +1,6 @@
-//! Finds the mailboxes to watch: fixed places, and the folders that apps create in
-//! `~/.boubou/apps`, each named after its app ID.
-use super::{HEARTBEAT, app::is_app_id, folders, is_recent};
+//! Discover direct children of app and game storage folders, alongside fixed mailboxes.
+use super::{HEARTBEAT, app::is_app_id, is_recent};
+use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -9,125 +9,196 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-/// The most entries read in the shared folder at a time, and the most mailboxes watched.
+/// Bound both the work per folder and the number of active dynamic mailboxes.
 pub(super) const LISTED: usize = 256;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MailboxKind {
+    Fixed,
+    Shared(String),
+    /// A game owns all mods in this storage folder. A mod's own name is opaque.
+    Mod(String),
+}
 
 struct Mailbox {
     folder: PathBuf,
-    /// Where it was at the last listing, without links if the system could resolve them. `None` if
-    /// it did not exist.
     real: Option<PathBuf>,
-    /// Its name in the shared folder, which `hello.game` must equal.
-    app_id: Option<String>,
+    origin: MailboxKind,
+    fixed: bool,
+}
+
+struct Root {
+    path: PathBuf,
+    /// The game for a mod directory, or None for the shared app directory.
+    game: Option<String>,
+    cursor: Option<fs::ReadDir>,
+    stamps: HashMap<OsString, (u64, SystemTime)>,
 }
 
 pub(crate) struct Mailboxes {
-    /// The fixed places, then the others in the order they were found.
     watched: Vec<Mailbox>,
-    /// The shared folder. It may not exist.
-    apps: Option<PathBuf>,
-    /// When to list the shared folder again.
+    roots: Vec<Root>,
     due: Instant,
-    /// The size and time of each `to_boubou.txt` at the last listing.
-    stamps: Option<HashMap<OsString, (u64, SystemTime)>>,
-    /// Folders whose names were called invalid.
     noted: HashSet<OsString>,
 }
 
-/// Only these fixed places, without the shared folder.
+/// Only these fixed places, without discovery.
 impl From<Vec<PathBuf>> for Mailboxes {
     fn from(fixed: Vec<PathBuf>) -> Self {
-        let watched = fixed.into_iter().map(|folder| Mailbox {
-            folder,
-            real: None,
-            app_id: None,
-        });
         Self {
-            watched: watched.collect(),
-            apps: None,
+            watched: fixed
+                .into_iter()
+                .map(|folder| Mailbox {
+                    folder,
+                    real: None,
+                    origin: MailboxKind::Fixed,
+                    fixed: true,
+                })
+                .collect(),
+            roots: Vec::new(),
             due: Instant::now(),
-            stamps: None,
             noted: HashSet::new(),
         }
     }
 }
 
 impl Mailboxes {
-    /// The shipped places, those of each `given` folder and the shared folder of this user.
     pub fn new(given: Vec<PathBuf>) -> Self {
-        let all = Self::shared(dirs::home_dir(), folders(given));
+        let all = Self::configured(include_str!("mailboxes.json"), dirs::home_dir(), given);
         // Windows does not take the home folder from an environment variable.
         #[cfg(debug_assertions)]
         if let Some(apps) = std::env::var_os("BOUBOU_TEST_APPS") {
-            return Self {
-                apps: Some(apps.into()),
-                ..all
-            };
+            let mut all = all;
+            all.roots.retain(|r| r.game.is_some());
+            all.root(apps.into(), None);
+            return all;
         }
         all
     }
 
-    /// Only this folder, which requires `app_id` if there is one.
+    pub(super) fn configured(shipped: &str, home: Option<PathBuf>, given: Vec<PathBuf>) -> Self {
+        #[derive(Deserialize)]
+        struct Shipped {
+            folder: String,
+            mailboxes: Vec<String>,
+            #[serde(default)]
+            apps: Vec<Game>,
+        }
+        #[derive(Deserialize)]
+        struct Game {
+            id: String,
+            storage: Option<String>,
+        }
+        let shipped: Vec<Shipped> = serde_json::from_str(shipped).expect("valid mailbox list");
+        let mut all = Self::from(Vec::new());
+        let mut fixed = Vec::new();
+        let mut add = |folder: &Path, spec: &Shipped, fixed: &mut Vec<PathBuf>| {
+            for game in &spec.apps {
+                if let Some(storage) = &game.storage {
+                    all.root(folder.join(storage), Some(game.id.clone()));
+                }
+            }
+            for path in &spec.mailboxes {
+                fixed.push(folder.join(path));
+            }
+        };
+        if let Some(home) = &home {
+            for game in &shipped {
+                add(
+                    &home.join(game.folder.trim_start_matches("~/")),
+                    game,
+                    &mut fixed,
+                );
+            }
+        }
+        for folder in given {
+            for game in &shipped {
+                add(&folder, game, &mut fixed);
+            }
+            fixed.push(folder);
+        }
+        if let Some(home) = home {
+            all.root(home.join(".boubou/apps"), None);
+        }
+        let mut seen = HashSet::new();
+        fixed.retain(|p| seen.insert(p.clone()));
+        Self {
+            roots: all.roots,
+            ..fixed.into()
+        }
+    }
+
+    fn root(&mut self, path: PathBuf, game: Option<String>) {
+        if !self.roots.iter().any(|r| r.path == path) {
+            self.roots.push(Root {
+                path,
+                game,
+                cursor: None,
+                stamps: HashMap::new(),
+            });
+        }
+    }
+
     #[cfg(any(target_os = "macos", windows, test))]
-    pub(super) fn one(folder: PathBuf, app_id: Option<String>) -> Self {
+    pub(super) fn one(folder: PathBuf, origin: MailboxKind) -> Self {
         let mut one = Self::from(vec![folder]);
-        one.watched[0].app_id = app_id;
+        one.watched[0].origin = origin;
         one
     }
 
-    /// Whether these are `one` of this folder and app ID.
-    #[cfg(any(target_os = "macos", windows, test))]
-    pub(super) fn is_one(&self, folder: &Path, app_id: Option<&str>) -> bool {
-        matches!(&self.watched[..], [one] if one.folder == folder && one.app_id.as_deref() == app_id)
+    pub(super) fn is_mod(&self) -> bool {
+        matches!(&self.watched[..], [m] if matches!(m.origin, MailboxKind::Mod(_)))
     }
 
-    /// The `real` folder of each mailbox that existed at the last listing, and the app ID that it
-    /// requires.
     #[cfg(any(target_os = "macos", windows, test))]
-    pub(super) fn found(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
-        (self.watched.iter())
-            .filter_map(|mailbox| Some((mailbox.real.as_deref()?, mailbox.app_id.as_deref())))
+    pub(super) fn is_one(&self, folder: &Path, origin: &MailboxKind) -> bool {
+        matches!(&self.watched[..], [one] if one.folder == folder && &one.origin == origin)
     }
 
-    pub(super) fn shared(home: Option<PathBuf>, fixed: Vec<PathBuf>) -> Self {
-        Self {
-            apps: home.map(|home| home.join(".boubou").join("apps")),
-            ..fixed.into()
-        }
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(super) fn found(&self) -> impl Iterator<Item = (&Path, &MailboxKind)> {
+        self.watched
+            .iter()
+            .filter_map(|mailbox| Some((mailbox.real.as_deref()?, &mailbox.origin)))
     }
 
     pub fn folders(&self) -> impl Iterator<Item = &Path> {
         self.watched.iter().map(|mailbox| mailbox.folder.as_path())
     }
 
-    /// Every watched place, for the player.
     pub fn places(&self) -> Vec<String> {
-        let apps = self.apps.iter().map(|apps| apps.join("<app ID>"));
-        let folders = self.folders().map(Path::to_owned).chain(apps);
-        folders.map(|place| place.display().to_string()).collect()
+        let roots = self.roots.iter().map(|r| {
+            r.path.join(if r.game.is_some() {
+                "<mod ID>"
+            } else {
+                "<app ID>"
+            })
+        });
+        self.folders()
+            .map(Path::to_owned)
+            .chain(roots)
+            .map(|p| p.display().to_string())
+            .collect()
     }
 
-    /// The app ID that a watched folder requires, if any, or `None` if it is not watched. A given
-    /// folder may have appeared in the shared one since the last listing, so list that again
-    /// before trusting that there is no ID.
-    pub fn app_id(&mut self, folder: &Path, notes: &mut Vec<String>) -> Option<Option<String>> {
-        let id = |watched: &[Mailbox]| {
-            let mailbox = watched.iter().find(|mailbox| mailbox.folder == folder)?;
-            Some(mailbox.app_id.clone())
+    /// A given folder may have appeared in the shared directory since the last listing.
+    pub(super) fn origin(&mut self, folder: &Path, notes: &mut Vec<String>) -> Option<MailboxKind> {
+        let kind = |watched: &[Mailbox]| {
+            let mailbox = watched.iter().find(|m| m.folder == folder)?;
+            Some(mailbox.origin.clone())
         };
-        id(&self.watched).filter(Option::is_some).or_else(|| {
+        let origin = kind(&self.watched)?;
+        if matches!(origin, MailboxKind::Fixed) && !self.roots.is_empty() {
             notes.extend(self.list());
-            id(&self.watched)
-        })
+            return kind(&self.watched);
+        }
+        Some(origin)
     }
 
-    /// Whether the next `look` lists the folders.
     pub fn due(&self, now: Instant) -> bool {
         now >= self.due
     }
 
-    /// Once a second, watches the mailboxes in the shared folder that came into use. Returns
-    /// notes for the player, which can hold any file name.
     pub fn look(&mut self, now: Instant) -> Vec<String> {
         if !self.due(now) {
             return Vec::new();
@@ -138,84 +209,123 @@ impl Mailboxes {
 
     fn list(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
-        for mailbox in &mut self.watched {
-            let folder = &mailbox.folder;
-            // Some Windows volumes cannot resolve the path of a folder that works.
-            mailbox.real =
-                (folder.canonicalize().ok()).or_else(|| folder.is_dir().then(|| folder.clone()));
-        }
-        let Some(shared) = &self.apps else {
-            return notes;
-        };
-        let before = self.stamps.replace(HashMap::new());
-        let stamps = self.stamps.get_or_insert_default();
-        let Ok(apps) = shared.canonicalize() else {
-            return notes;
-        };
-        let mut ignore = |name: OsString| {
-            if self.noted.len() < LISTED && !self.noted.contains(&name) {
+        let shared = self.roots.iter().find(|r| r.game.is_none());
+        let apps = shared.and_then(|r| r.path.canonicalize().ok());
+        let noted = &mut self.noted;
+        let mut ignore = |path: &Path, name: OsString| {
+            if noted.len() < LISTED && noted.insert(name) {
                 notes.push(format!(
                     "Ignored {}. Its name must be an app ID: up to 64 lowercase ASCII letters \
                      and digits, in groups joined by a single \".\", \"_\" or \"-\".",
-                    shared.join(&name).display()
+                    path.display()
                 ));
-                self.noted.insert(name);
             }
         };
-        // A folder in the shared one goes by its name there, even if it was given or its app was
-        // renamed.
-        let mut watched: Vec<PathBuf> = Vec::new();
-        self.watched.retain_mut(|mailbox| {
-            if let Some(real) = &mailbox.real
-                && let Some(name) = name_in(&apps, real, &mailbox.folder)
+        let mut watched = HashSet::new();
+        let full = self.watched.len() >= LISTED;
+        self.watched.retain_mut(|m| {
+            // Some Windows volumes cannot resolve a given folder that works.
+            m.real = m
+                .folder
+                .canonicalize()
+                .ok()
+                .or_else(|| (m.fixed && m.folder.is_dir()).then(|| m.folder.clone()));
+            let Some(real) = &m.real else { return m.fixed };
+            if !m.fixed {
+                let path = m.folder.join("to_boubou.txt");
+                if !fs::symlink_metadata(path).is_ok_and(|meta| {
+                    meta.is_file() && (!full || meta.modified().is_ok_and(is_recent))
+                }) {
+                    return false;
+                }
+                if matches!(m.origin, MailboxKind::Mod(_)) && real != &m.folder {
+                    return false;
+                }
+            }
+            // A shared app goes by its own ID even if also given directly, linked or renamed.
+            if let (Some(shared), Some(apps)) = (shared, &apps)
+                && let Some(name) = name_in(apps, real, &m.folder)
             {
                 let Some(id) = name.to_str().filter(|name| is_app_id(name)) else {
-                    ignore(name);
+                    ignore(&m.folder, name);
                     return false;
                 };
                 if watched.contains(real) {
                     return false;
                 }
-                mailbox.folder = shared.join(id);
-                mailbox.app_id = Some(id.into());
+                m.folder = shared.path.join(id);
+                m.origin = MailboxKind::Shared(id.into());
             }
-            watched.extend(mailbox.real.clone());
+            watched.insert(real.clone());
             true
         });
-        let Ok(entries) = fs::read_dir(shared) else {
-            return notes;
-        };
-        for entry in entries.take(LISTED).flatten() {
-            let (name, folder) = (entry.file_name(), entry.path());
-            let Ok(meta) = fs::metadata(folder.join("to_boubou.txt")) else {
+        'next_root: for root in &mut self.roots {
+            let Ok(base) = root.path.canonicalize() else {
                 continue;
             };
-            let (true, Ok(modified), Ok(real)) =
-                (meta.is_file(), meta.modified(), folder.canonicalize())
-            else {
-                continue;
-            };
-            let stamp = (meta.len(), modified);
-            let changed = (before.as_ref()).is_some_and(|old| old.get(&name) != Some(&stamp));
-            stamps.insert(name.clone(), stamp);
-
-            if watched.contains(&real) {
+            // A storage root cannot point at the shared app folder or at an arbitrary target.
+            if root.game.is_some()
+                && (apps.as_ref().is_some_and(|a| base.starts_with(a))
+                    || !fs::symlink_metadata(&root.path).is_ok_and(|m| m.is_dir()))
+            {
                 continue;
             }
-            if let Some(id) = name.to_str().filter(|name| is_app_id(name)) {
-                // A link to a folder beside it is not another app.
-                let alias = real != apps.join(id) && real.parent() == Some(&apps);
-                if (changed || is_recent(modified)) && !alias && self.watched.len() < LISTED {
+            let Some(mut entries) = root.cursor.take().or_else(|| fs::read_dir(&base).ok()) else {
+                continue;
+            };
+            let before = std::mem::take(&mut root.stamps);
+            for _ in 0..LISTED {
+                let Some(entry) = entries.next() else {
+                    continue 'next_root;
+                };
+                let Ok(entry) = entry else { continue };
+                let (name, folder) = (entry.file_name(), entry.path());
+                // The entry may be from a previous pass. Skip links before inspecting a mod.
+                if folder.parent() != Some(&base)
+                    || root.game.is_some() && !entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(folder.join("to_boubou.txt")) else {
+                    continue;
+                };
+                let (true, Ok(modified), Ok(real)) =
+                    (meta.is_file(), meta.modified(), folder.canonicalize())
+                else {
+                    continue;
+                };
+                let stamp = (meta.len(), modified);
+                let changed = before.get(&name).is_some_and(|old| old != &stamp);
+                root.stamps.insert(name.clone(), stamp);
+                if watched.contains(&real) {
+                    continue;
+                }
+                let origin = if let Some(game) = &root.game {
+                    // Never follow another mod's link, including a junction on Windows.
+                    if real != folder {
+                        continue;
+                    }
+                    MailboxKind::Mod(game.clone())
+                } else if let Some(id) = name.to_str().filter(|name| is_app_id(name)) {
+                    if real != folder && real.parent() == Some(&base) {
+                        continue;
+                    }
+                    MailboxKind::Shared(id.into())
+                } else {
+                    ignore(&folder, name);
+                    continue;
+                };
+                if (changed || is_recent(modified)) && self.watched.len() < LISTED {
                     self.watched.push(Mailbox {
                         folder,
                         real: Some(real.clone()),
-                        app_id: Some(id.into()),
+                        origin,
+                        fixed: false,
                     });
-                    watched.push(real);
+                    watched.insert(real);
                 }
-            } else {
-                ignore(name);
             }
+            root.cursor = Some(entries);
         }
         notes
     }
