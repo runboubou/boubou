@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mlx.core as mx
+from mlx_lm.generate import generation_stream
 from mlx_lm.models import olmo3, qwen3_5
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from speech_to_speech.LLM import language_model
@@ -159,10 +160,15 @@ class Session(PublicSession):
                 full = full - mx.logsumexp(full, axis=-1, keepdims=True)
                 self.difference = mx.abs(full - mx.stack(seen)).max().item()
                 self.words = []
+            # A Mac's GPU lets go of memory a moment after its result is there. held() must not count that.
+            for stream in (generation_stream, mx.default_stream(mx.default_device())):
+                mx.synchronize(stream)
 
     def freed(self, held=None):
         """Whether the kept cache is gone. A few small arrays can stay for the next reply."""
-        return (self.held() if held is None else held) < self.peak / 10
+        held = self.held() if held is None else held
+        assert held < self.peak / 10, f"{held} of {self.peak} bytes are left"
+        return True
 
     def message(self, number):
         """Where a message of the last prompt starts, in tokens."""
