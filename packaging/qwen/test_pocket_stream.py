@@ -12,10 +12,9 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
-
 # Python does not add this folder with -I, as in CI.
 sys.path.insert(0, str(Path(__file__).parent))
+import numpy as np
 import pocket_speech
 
 voice = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("voice.py"))))
@@ -160,6 +159,15 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(list(speaker.process(item))), 1)
             self.assertEqual((spoken, item.text), ([said], "Call 555-0142."))
 
+    async def test_pcm_and_first_error(self):
+        model = Model()
+        model.allow_producer.set()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        self.assertEqual([x async for x in pcm("hello", None)], [struct.pack("<h", 16383)])
+        with self.assertRaisesRegex(RuntimeError, "The reading failed"):
+            await anext(pcm("error", None))
+        self.assertEqual([x async for x in pcm("next", None)], [struct.pack("<h", 16383)])
+
     async def test_a_reply_starts_without_its_quiet(self):
         ms = 24
         block, frame = 32 * ms, 80 * ms
@@ -212,15 +220,6 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
                 next(blocks)
             blocks.close()
             self.assertTrue(speaker.drained, heard)
-
-    async def test_pcm_and_first_error(self):
-        model = Model()
-        model.allow_producer.set()
-        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
-        self.assertEqual([x async for x in pcm("hello", None)], [struct.pack("<h", 16383)])
-        with self.assertRaisesRegex(RuntimeError, "The reading failed"):
-            await anext(pcm("error", None))
-        self.assertEqual([x async for x in pcm("next", None)], [struct.pack("<h", 16383)])
 
     async def test_disconnect_holds_lease_until_worker_exits_and_next_stop_is_fresh(self):
         model = Model()
