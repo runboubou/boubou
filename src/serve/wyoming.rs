@@ -154,7 +154,8 @@ impl Client {
                             "Send every audio-chunk with the rate, width and channels of its audio-start.",
                         );
                     }
-                    if (recording.audio.len() + event.payload) as u64 > MAX_FILE_BYTES {
+                    // The client chose the length, so adding to it could overflow.
+                    if event.payload > MAX_FILE_BYTES as usize - recording.audio.len() {
                         return refused("body_too_large", "Send at most 25 MiB of audio.");
                     }
                     self.read(event.payload, |bytes| {
@@ -490,7 +491,8 @@ impl Client {
             body: Vec::new(),
             ended: None,
         }));
-        let sent = answer(
+        // An error can also mean that the runner failed partway. A client that left hears nothing.
+        let _ = answer(
             Shared(Arc::clone(&exchange)),
             &self.stream,
             transport,
@@ -500,9 +502,8 @@ impl Client {
         self.early = std::mem::take(&mut exchange.early);
         match exchange.ended.take() {
             Some(Ok(answer)) => Ok(answer),
-            // It has been told.
+            // It has been told, or cannot be.
             Some(Err(())) => Err(End::Quiet),
-            None if sent.is_err() => Err(End::Quiet),
             None if self.desk.closing() => refused("shutting_down", STOPPING),
             None => refused(
                 "runner_unavailable",
@@ -526,7 +527,7 @@ struct Exchange {
     left: Option<(bool, usize)>,
     /// The body so far, or the part of a sample.
     body: Vec<u8>,
-    /// The whole answer, or that the client was told an error.
+    /// The whole answer, or that the client was told an error or takes no more events.
     ended: Option<Result<Value, ()>>,
 }
 
@@ -563,6 +564,15 @@ impl Write for Shared {
 }
 
 impl Exchange {
+    fn tell(&mut self, kind: &str, data: &Value, payload: &[u8]) -> io::Result<()> {
+        let told = write_event(&mut self.client, kind, data, payload);
+        if told.is_err() {
+            // It may have part of this event, so another one would be read as the rest.
+            self.ended = Some(Err(()));
+        }
+        told
+    }
+
     fn take(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.ended.is_some() {
             return Ok(());
@@ -578,7 +588,7 @@ impl Exchange {
             let whole = self.body.len() & !1;
             if whole > 0 {
                 let audio: Vec<u8> = self.body.drain(..whole).collect();
-                write_event(&mut self.client, "audio-chunk", &spoken_format(), &audio)?;
+                self.tell("audio-chunk", &spoken_format(), &audio)?;
             }
         } else if self.body.len() > MAX_ANSWER {
             return Err(ErrorKind::InvalidData.into());
@@ -613,7 +623,7 @@ impl Exchange {
         let length = length.ok_or(ErrorKind::InvalidData)?;
         self.left = Some((status == 200, length));
         if status == 200 && self.speaks {
-            write_event(&mut self.client, "audio-start", &spoken_format(), &[])?;
+            self.tell("audio-start", &spoken_format(), &[])?;
         }
         self.take(&rest)
     }
@@ -624,9 +634,9 @@ impl Exchange {
             let error = &answer["error"];
             let code = error["code"].as_str().unwrap_or("request_failed");
             let text = error["message"].as_str().unwrap_or("The request failed.");
-            write_event(&mut self.client, "error", &self::error(code, text), &[])?;
+            self.tell("error", &self::error(code, text), &[])?;
         } else if self.speaks {
-            write_event(&mut self.client, "audio-stop", &json!({}), &[])?;
+            self.tell("audio-stop", &json!({}), &[])?;
         }
         self.ended = Some(success.then_some(answer).ok_or(()));
         Ok(())

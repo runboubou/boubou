@@ -908,6 +908,11 @@ impl Options {
     /// offer. It keeps nothing: clients of a port held while the models load would wait without an
     /// answer. It also makes no key.
     pub fn check(&self, cache: &Path, headless: bool) -> Result<()> {
+        // With --lan, macOS would let both listen on the same port.
+        ensure!(
+            self.port == 0 || self.wyoming_port != Some(self.port),
+            "--port and --wyoming-port must differ."
+        );
         let _api = listen(self.port, self.network(headless)?)?;
         ensure!(
             self.wyoming_port.is_none() || self.beside.any(),

@@ -352,15 +352,25 @@ fn a_client_that_leaves_ends_its_reading_and_a_cut_one_is_no_success() {
         "The runner still works for nobody"
     );
 
-    let mut client = Client::new(address);
-    client.send("synthesize", json!({"text": "Hello"}), &[]);
-    let mut held = accepted(&runner);
-    fixed_post(&held);
-    write!(held, "{}ab", audio(4)).unwrap();
-    drop(held);
-    assert_eq!(client.next().unwrap().0, "audio-start");
-    assert_eq!(client.next().unwrap().0, "audio-chunk");
-    assert_eq!(client.refused(), "runner_unavailable");
+    for reset in [false, true] {
+        let mut client = Client::new(address);
+        client.send("synthesize", json!({"text": "Hello"}), &[]);
+        let mut held = accepted(&runner);
+        if reset {
+            // Closing with unread bytes resets the connection. The request ends with its JSON.
+            let mut request = [0; 4096];
+            while !matches!(held.peek(&mut request).unwrap(), n if request[..n].ends_with(b"}")) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            fixed_post(&held);
+        }
+        write!(held, "{}ab", audio(4)).unwrap();
+        assert_eq!(client.next().unwrap().0, "audio-start");
+        assert_eq!(client.next().unwrap().0, "audio-chunk");
+        drop(held);
+        assert_eq!(client.refused(), "runner_unavailable", "{reset}");
+    }
 }
 
 #[test]
@@ -384,6 +394,17 @@ fn sizes_silence_and_connections_are_bounded() {
     )
     .unwrap();
     assert_eq!(client.refused(), "body_too_large");
+    // What came before counts too, whatever length the next chunk claims.
+    for length in [26214400 - 63, u64::MAX] {
+        let mut client = Client::new(address);
+        client.start_recording();
+        writeln!(
+            client.0.get_mut(),
+            "{{\"type\":\"audio-chunk\",\"data\":{{{format}}},\"payload_length\":{length}}}"
+        )
+        .unwrap();
+        assert_eq!(client.refused(), "body_too_large", "{length}");
+    }
     drop(client);
 
     // Silence ends an idle connection, and is named to a client in the middle of a recording.
@@ -489,7 +510,8 @@ fn the_port_needs_a_service_without_required_keys_and_stays_on_this_computer() {
     let step = "--wyoming-port needs speech or transcription in --apis.";
     fails(busy().beside_realtime(false, false), step);
     let same = format!("--port {port} --headless --wyoming-port {port}");
-    let step = format!("Cannot listen on port {port} for Wyoming");
-    fails(options(&same), &step);
+    for flags in [same.clone(), format!("{same} --lan")] {
+        fails(options(&flags), "--port and --wyoming-port must differ.");
+    }
     busy().check(&cache, true).unwrap();
 }
