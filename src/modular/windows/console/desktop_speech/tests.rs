@@ -8,7 +8,7 @@ use super::super::packets::Capture;
 use super::super::{Console, Floor, Guest, converse};
 use super::*;
 use crate::gaps::Stats;
-use crate::shared::link::Button;
+use crate::shared::link::app::Button;
 use crate::windows::log::tests::logged;
 use anyhow::bail;
 use cpal::{InputStreamTimestamp, StreamInstant};

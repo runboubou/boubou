@@ -3,7 +3,7 @@
 //! knows or the host approved for that app is in front. Anything unclear leaves
 //! typing only. The same programs tell whether an app that went quiet still runs.
 
-use crate::shared::link::{Button, app::App};
+use crate::shared::link::app::{App, Button};
 use approved::Approval;
 pub(crate) use approved::{Approvals, Approved};
 use serde::Deserialize;

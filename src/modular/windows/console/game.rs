@@ -8,10 +8,8 @@ use super::super::turn::{
     queue::{Outcome, Queue},
 };
 use super::{Actions, Approvals, Console, Floor, Guest, Output, Voice, plain};
-use crate::shared::link::app::App;
-use crate::shared::link::{
-    Button, DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup,
-};
+use crate::shared::link::app::{App, Button};
+use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
 use crate::trace::Refusal;
 use anyhow::{Context, Result};
 use serde_json::Value;

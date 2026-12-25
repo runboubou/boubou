@@ -4,7 +4,7 @@
 //! logged.
 
 use super::{Sample, Up};
-use crate::shared::link::Button;
+use crate::shared::link::app::Button;
 use std::time::Instant;
 
 /// Set in a [`Button::Key`] whose scan code has the E0 prefix, as Right Ctrl's has.

@@ -26,10 +26,11 @@ use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
 #[cfg(any(windows, test))]
 use app::App;
+use app::Button;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use finder::Mailboxes;
+pub(crate) use protocol::DeliveryStatus;
 use protocol::*;
-pub(crate) use protocol::{Button, DeliveryStatus};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},

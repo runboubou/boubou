@@ -1,6 +1,7 @@
 //! Mailbox v1 and v2.
 //! See `docs/link.md` for the contract and `vectors/` for the shared examples.
 
+use super::app::Button;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, ser::CharEscape};
 use std::{
@@ -619,16 +620,6 @@ pub struct Status {
     /// The key that the app's player holds to talk. Without it, BouBou listens for none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub talk_key: Option<Button>,
-}
-
-/// A key or mouse button of the computer, whatever the keyboard layout calls it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Button {
-    /// The scan code, plus 128 for a key with the E0 prefix.
-    Key(u8),
-    /// 1 to 5: left, right, middle, back and forward.
-    Mouse(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

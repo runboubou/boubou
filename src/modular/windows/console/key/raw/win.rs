@@ -6,7 +6,7 @@
 
 use super::super::{Link, watch};
 use super::{EXTENDED, Keyboard, Message, Reader, Report, decode, decode_mouse};
-use crate::shared::link::Button;
+use crate::shared::link::app::Button;
 use std::cell::Cell;
 use std::io;
 use std::mem;

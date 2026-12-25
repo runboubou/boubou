@@ -7,7 +7,7 @@ use super::reply::{Reply, ReplyEvent};
 #[cfg(test)]
 use crate::gaps::Meter;
 use crate::gaps::Stats;
-use crate::shared::link::{Button, app::App};
+use crate::shared::link::app::{App, Button};
 use crate::trace::Refusal;
 use crate::windows::log;
 use anyhow::{Result, anyhow, ensure};

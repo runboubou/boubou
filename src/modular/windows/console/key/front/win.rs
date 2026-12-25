@@ -3,7 +3,7 @@
 
 use super::approved::{self, Refused};
 use super::{App, Approvals, Approved, Grant, Image, Programs};
-use crate::shared::link::Button;
+use crate::shared::link::app::Button;
 use crate::windows::runner::windows_folder;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;

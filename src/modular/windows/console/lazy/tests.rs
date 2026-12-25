@@ -7,7 +7,7 @@ use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::super::packets::Capture;
 use super::*;
 use crate::gaps::Stats;
-use crate::shared::link::Button;
+use crate::shared::link::app::Button;
 use crate::trace::{self, Refusal};
 use cpal::{InputStreamTimestamp, StreamInstant};
 use serde_json::json;
