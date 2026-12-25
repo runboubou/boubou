@@ -2,7 +2,8 @@
 //! `Speaker::refill` in `src/live.rs`, which the Windows binary cannot include.
 
 use super::{Sink, playback};
-use crate::gaps::{self, Chunks, Hold, Items};
+use crate::gaps::{self, Chunks, Hold, Items, Stats};
+use crate::windows::log;
 use crate::windows::playback::PlaybackError;
 use anyhow::Result;
 use serde_json::Value;
@@ -13,6 +14,17 @@ use std::time::Instant;
 pub(super) const AHEAD: usize = 5 * 24_000;
 /// Refill in 0.1-second pieces so the speaker never runs dry between writes.
 pub(super) const CHUNK: usize = 2_400;
+
+/// Tells the trace what the replies' playback was like, and the log when one began.
+fn report(sink: &mut impl Sink, now: Instant) {
+    gaps::report(|| {
+        let stats = sink.take_stats();
+        if stats == Some(Stats::First) {
+            log::first_audio(now);
+        }
+        stats
+    });
+}
 
 /// What became of the audio of a reply.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,7 +118,7 @@ impl Queue {
         sink.clear().map_err(playback)?;
         // Also what the talk key has cleared just before this.
         let dropped = sink.take_dropped();
-        gaps::report(|| sink.take_stats());
+        report(sink, Instant::now());
         let mut due = self.take_due();
         if let Some(unheard) = unheard.or(dropped.map(|dropped| waiting + dropped)) {
             due.append(&mut items.heard(unheard));
@@ -128,7 +140,7 @@ impl Queue {
         // A device that cannot even say what it had left has nothing more to tell.
         let _ = sink.clear();
         let unheard = self.drop_waiting() + sink.take_dropped().unwrap_or(0);
-        gaps::report(|| sink.take_stats());
+        report(sink, Instant::now());
         sink.release();
         if unheard > 0 {
             self.outcome = Outcome::Cut;
@@ -163,7 +175,7 @@ impl Queue {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<bool> {
-        gaps::report(|| sink.take_stats());
+        report(sink, now);
         if sink.check().is_err() {
             self.lose(sink);
         }

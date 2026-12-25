@@ -3,16 +3,16 @@
 
 mod clock;
 #[cfg(any(windows, test))]
-mod desktop_assistance;
+pub(in crate::windows) mod desktop_assistance;
 #[cfg(any(windows, test))]
 mod desktop_lifecycle;
 #[cfg(any(windows, test))]
-mod desktop_setup;
+pub(in crate::windows) mod desktop_setup;
 mod desktop_speech;
 #[cfg(any(windows, test))]
 pub(in crate::windows) mod desktop_state;
 #[cfg(any(windows, test))]
-mod desktop_trouble;
+pub(in crate::windows) mod desktop_trouble;
 #[cfg(windows)]
 pub(in crate::windows) mod game;
 pub(in crate::windows) mod held;

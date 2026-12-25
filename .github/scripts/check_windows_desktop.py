@@ -1,13 +1,14 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
-it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
+it quits when asked. Action assistance stays off once it is turned off. The menu opens the folder for
+reports, or says why it can't. When games get no answer, the menu says why and can try again. With a stand-in
 runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
 for action assistance gets it once its files are verified, apps in the shared folder link one after
 the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
 executable is beside this one, both name a model that stopped. An app that knows a release downloads
 it from a server on this machine, but only for a PC that can run it, and then links the waiting game.
 Its setup window opens for a person but not with Windows, pauses, resumes and hides without stopping
-the download, and goes away once BouBou is ready."""
+the download, and goes away once BouBou is ready. Its log tells of all this without anything private."""
 
 import ctypes
 import hashlib
@@ -39,6 +40,10 @@ ASSISTANCE = "ActionAssistance"
 PAUSE = "SetupPaused"
 PROGRAMS = OWN + r"\VoicePrograms"
 READER = "com.example.reader"
+# Of what the games in this check say about themselves, the player and each turn.
+PRIVATE = ["com.example", "zomboid", "Zomboid", "Mara", "save-1", "Speak briefly", "Before", "After.",
+           "Between", "Fail now", "Lose the model", "First.", "Again.", "Mine.", "Assisted.", "Hello.",
+           "private", "Someone"]
 WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
@@ -61,7 +66,8 @@ MF_HILITE = 0x0080
 MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
-QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", "Quit BouBou"]
+REPORTS = "Open reports folder"
+QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", REPORTS, "", "Quit BouBou"]
 PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
 # A hosted runner has no sound output, and the menu then says so for a connected game.
 SILENT = [] if ctypes.WinDLL("winmm").waveOutGetNumDevs() else [
@@ -395,6 +401,78 @@ def check_assistance(exe, env):
     restore(OWN, ASSISTANCE, None)
 
 
+def folder_windows(folder, close=False):
+    """How many Explorer windows show `folder`. It can also close them, and no others."""
+    script = ("$shown = @((New-Object -ComObject Shell.Application).Windows() |"
+              " Where-Object { $_.Document.Folder.Self.Path -eq $env:BOUBOU_FOLDER }); "
+              + ("$shown | ForEach-Object { $_.Quit() }; " if close else "") + "$shown.Count")
+    shown = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                           env=dict(os.environ, BOUBOU_FOLDER=str(folder)), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, text=True, check=True, timeout=60)
+    return int(shown.stdout)
+
+
+def removed(folder):
+    """Remove an empty folder. Only a later call finds it gone, because Windows can
+    keep it until the last program lets go."""
+    try:
+        folder.rmdir()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+@contextmanager
+def no_reports():
+    """Move this user's own reports away for a while. The app asks Windows where they are and
+    ignores LOCALAPPDATA."""
+    folder = Path(os.environ["LOCALAPPDATA"], "boubou", "reports")
+    kept = folder.with_name("reports-kept-by-check")
+    if os.path.lexists(kept):
+        raise AssertionError(f"An earlier check left reports in {kept}. Move them back to {folder}")
+    if existed := os.path.lexists(folder):
+        folder.rename(kept)
+    try:
+        yield folder
+    finally:
+        wait(lambda: removed(folder), "the check's own reports folder to go."
+             f" Any earlier reports are in {kept}")
+        if existed:
+            kept.rename(folder)
+
+
+def check_reports(exe, env):
+    """The menu creates and opens the reports folder, or says why it can't."""
+    with no_reports() as folder:
+        if folder_windows(folder):
+            raise AssertionError("A window already shows the reports folder")
+        owner, window = launch(exe, env)
+        if os.path.lexists(folder):
+            raise AssertionError("A launch must not create the reports folder")
+        try:
+            choose(exe, env, owner, REPORTS)
+            wait(folder.is_dir, "the menu to create the reports folder")
+            wait(lambda: folder_windows(folder), "a window that shows the reports folder", 60)
+        finally:
+            folder_windows(folder, close=True)
+        wait(lambda: not folder_windows(folder), "the window of the reports folder to close")
+        wait(lambda: removed(folder), "the empty reports folder to go")
+
+        folder.touch()
+        try:
+            choose(exe, env, owner, REPORTS)
+            said = wait(lambda: notice(owner), "the reason why the reports folder stays closed")
+        finally:
+            folder.unlink()
+        # ERROR_ALREADY_EXISTS: a file has the folder's name.
+        if "reports" not in said or "os error 183" not in said:
+            raise AssertionError(f"The message must say why the folder did not open, not {said!r}")
+        quiet(exe, env, owner, "after a folder that did not open")
+        close(owner, window)
+
+
 def quiet(exe, env, owner, when):
     if (said := opened(exe, env, owner)) != QUIET:
         raise AssertionError(f"The menu must stay quiet {when}, not say {said}")
@@ -720,7 +798,7 @@ def check_shared_folder(exe, apps, env, options):
     quiet(exe, env, owner, "without a shared folder")
 
     def connected(app_id, *voice):
-        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:-2], *voice, *CONNECTED[-2:]])
+        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:-4], *voice, *CONNECTED[-4:]])
 
     def app(app_id, epoch, **asks):
         (apps / app_id).mkdir(parents=True, exist_ok=True)
@@ -1063,6 +1141,28 @@ def check_setup(exe, data, env, pair):
             raise AssertionError(f"A launch must fetch one damaged file, not {site.asked[asked:]}")
 
 
+def check_log(data):
+    """The app's log tells what the check has caused, in a limited size, and nothing private. The app
+    finds the log through LOCALAPPDATA, so a log that this user has is not touched."""
+    folder = data / "BouBou/logs"
+    parts = {path.name: path.read_bytes() for path in folder.iterdir()}
+    # src/modular/windows/log.rs
+    if not parts.keys() <= {"boubou.log", "boubou.1.log", "boubou.2.log"} \
+            or any(len(part) > 256 << 10 for part in parts.values()):
+        raise AssertionError(f"The log must keep to its parts and their size, not {parts.keys()}")
+    log = b"".join(parts.values()).decode("ascii")
+    for event in ("started version=", "phase=Preparing", "phase=Connected", "phase=Released",
+                  "setup=Downloading", "setup=Ready", "runner=Loading profile=T1 version=",
+                  "runner=Ended status=1\n", "runner=Ended status=71\n", "runner=Ended status=0\n",
+                  "trouble=Options", "trouble=Failed", "trouble=Model", "trouble=Damaged", "quit\n"):
+        if event not in log:
+            raise AssertionError(f"The log must have {event!r}:\n{log}")
+    # Every Windows path has a backslash, and an address has two slashes.
+    for private in (*PRIVATE, "\\", "//"):
+        if private in log:
+            raise AssertionError(f"The log must not have {private!r}:\n{log}")
+
+
 def check(exe, data):
     if subsystem(exe) != IMAGE_SUBSYSTEM_WINDOWS_GUI:
         raise AssertionError("The desktop app must not open a console")
@@ -1091,6 +1191,7 @@ def check(exe, data):
         raise AssertionError("The owner window must stay hidden")
     if not (data / "BouBou/desktop.lock").is_file():
         raise AssertionError("The owner must hold its lock under LOCALAPPDATA")
+    wait((data / "BouBou/logs/boubou.log").is_file, "the log")
     wait(lambda: icon(window, NIM_MODIFY), "the notification area icon")
 
     # After Explorer restarts, the shell has forgotten the icon until the owner adds it again.
@@ -1122,6 +1223,7 @@ def check(exe, data):
     close(owner, window)
 
     check_assistance(exe, env)
+    check_reports(exe, env)
     check_troubles(exe, data, env)
     check_games(exe, data, env)
     check_setup(exe, data, env, data / "stand-in/pair")
@@ -1133,11 +1235,12 @@ def check(exe, data):
     if value(RUN, "BouBou") is not None:
         raise AssertionError("A later launch must not turn Start with Windows back on")
     close(again, window)
+    check_log(data)
 
 
 def explain(data):
-    """Print what the last game and the stand-in left behind, for a check that failed."""
-    for name in ("to_boubou.txt", "to_game.json", "stand-in-error.txt"):
+    """Print what the last game, the stand-in and the app left behind, for a check that failed."""
+    for name in ("to_boubou.txt", "to_game.json", "stand-in-error.txt", "boubou.log"):
         for path in data.rglob(name):
             print(f"{name}:\n{path.read_text(encoding='utf-8', errors='replace')}", file=sys.stderr)
 
@@ -1164,10 +1267,11 @@ def main():
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
           " answer, tried again when asked, remembered the choice about action assistance,"
+          " opened the reports folder or said why it could not,"
           " gave a game assistance with verified files, linked apps in the shared folder one after"
           " the other, approved a program for voice in one of them, downloaded a runner only for a"
           " PC that can run it, paused, resumed and repaired that, showed it in a window that only a"
-          " person's launch opened, and quit when closed.")
+          " person's launch opened, kept a small log without anything private, and quit when closed.")
 
 
 if __name__ == "__main__":

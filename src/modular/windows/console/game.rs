@@ -1,6 +1,7 @@
 //! The game link in `boubou run` and the desktop app. A linked game takes the runner for
 //! typed, spoken and tool turns, and its replies play on the console's speaker.
 
+use super::super::log;
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{
     Requirement, Runner, Sink, Talk,
@@ -221,6 +222,10 @@ impl<S: Sink> Host for Desk<'_, S> {
 
     fn silence(&mut self) -> Result<Vec<Value>> {
         self.queue.clear(&mut *self.sink)
+    }
+
+    fn asked(&mut self) {
+        log::released(None);
     }
 
     fn show(&mut self, shown: Shown) {
