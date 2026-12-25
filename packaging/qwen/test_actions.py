@@ -43,7 +43,8 @@ def heard_wide_text(response):
     """Apply keep_heard_wide_text() to the runner's response handler for one test."""
     handler = response.ResponseHandler
     with patch.multiple(response, _split_transcript=response._split_transcript, _log_heard=response._log_heard), \
-            patch.object(handler, "_record_audio_text", handler._record_audio_text):
+            patch.multiple(handler, **{name: getattr(handler, name) for name in (
+                "_record_audio_text", "retain_audio", "_samples_per_char")}):
         voice.keep_heard_wide_text()
         yield
 
@@ -1378,7 +1379,9 @@ class SpeechPieces(unittest.TestCase):
         for owner, name, install in ((Chat, "has_incomplete_tool_batch", lambda: voice.fit_context(None)),
                                      (websocket_router, "_drop_suspended_reply", lambda: voice.fit_context(None)),
                                      (response, "_split_transcript", voice.keep_heard_wide_text),
-                                     (response, "_log_heard", voice.keep_heard_wide_text)):
+                                     (response, "_log_heard", voice.keep_heard_wide_text),
+                                     (response.ResponseHandler, "retain_audio", voice.keep_heard_wide_text),
+                                     (response.ResponseHandler, "_samples_per_char", voice.keep_heard_wide_text)):
             with self.subTest(name), patch.object(owner, name):
                 delattr(owner, name)
                 with self.assertRaisesRegex((AttributeError, RuntimeError), name):
@@ -1551,6 +1554,143 @@ class HeardPauses(unittest.TestCase):
                         heard, unheard = response._split_transcript([segment], position + late)
                         self.assertEqual((heard, "".join(text for text, *_ in unheard)),
                                          (start, written[len(start):].lstrip()))
+
+    # A letter takes 60 ms. The voice pauses for 300 ms at an underscore, so not at every comma.
+    COUNT = "One,_ two,_ three, four,_ five,_ six,_ seven, eight,_ nine,_ ten."
+
+    def speech(self, spoken):
+        return b"".join(bytes(14400) if letter == "_" else b"\0\x10" * 1440 for letter in spoken)
+
+    def samples(self, spoken):
+        return len(self.speech(spoken)) // 2
+
+    @contextmanager
+    def reply(self, *pieces, sent=None, written=None, chunk=1000):
+        """Send these spoken pieces to a client. With `sent`, only this start of the last one, and the voice goes on."""
+        from speech_to_speech.api.openai_realtime.handlers import response
+        from speech_to_speech.pipeline.events import AssistantOutputEvent
+
+        with heard_wide_text(response), patch.object(response, "PIPELINE_SAMPLE_RATE", 24000):
+            service = RealtimeService(min_interruption_words=2)
+            session = service.register()
+            for at, spoken in enumerate(pieces):
+                service.dispatch_pipeline_event(session, AssistantOutputEvent(
+                    text=written or spoken.replace("_", ""), output_sequence=at, response_key="reply"))
+                sound = self.speech(spoken if sent is None or spoken is not pieces[-1] else sent)
+                for start in range(0, len(sound), 2 * chunk):
+                    service.encode_audio_chunk(session, sound[start:start + 2 * chunk], "reply")
+            state = service._state(session)
+            (item, segments), = state.assistant_audio_segments.items()
+            if sent is None:
+                service.finish_response(session, response_key="reply")
+                message = make_assistant_message(" ".join(pieces).replace("_", ""))
+                message.id = item
+                state.runtime_config.chat.add_item(message)
+            yield service, session, segments, response
+
+    def stop(self, service, session, played):
+        """Speech cuts the reply off, and then the client says how much it played. Return the kept words."""
+        from openai.types.realtime import ConversationItemTruncateEvent
+        from speech_to_speech.pipeline.events import SpeechStartedEvent
+
+        state = service._state(session)
+        item, = state.assistant_audio_segments
+        noise = SpeechStartedEvent(turn_id="noise", interrupt_response=True)
+        service.dispatch_pipeline_event(session, noise)
+        service.response.suspend_idle_reply(session, noise)
+        service.response.handle_conversation_item_truncate(session, ConversationItemTruncateEvent(
+            type="conversation.item.truncate", item_id=item, content_index=0, audio_end_ms=played // 24))
+        message, = state.runtime_config.chat.buffer
+        return message.content[0].text
+
+    def test_the_pauses_in_the_speech_tell_which_words_were_heard(self):
+        for before in ([], ["Sure,_ here you are."]):
+            for at in (at for at, letter in enumerate(self.COUNT) if letter == "_"):
+                played = self.samples("".join([*before, self.COUNT[:at]])) + 3600
+                said = " ".join([*before, self.COUNT[:at]]).replace("_", "")
+                # The reply is complete, or the client has little more than it played.
+                for sent in (None, self.COUNT[:at + 9]):
+                    with self.subTest(before=before, said=said, sent=sent), \
+                            self.reply(*before, self.COUNT, sent=sent) as (service, session, segments, response):
+                        self.assertEqual(self.stop(service, session, played), said)
+                        heard, unheard = response._split_transcript(segments, played)
+                        self.assertEqual(" ".join([heard, *(text for text, *_ in unheard)]),
+                                         " ".join([*before, self.COUNT]).replace("_", ""))
+                        self.assertEqual((heard, [cut for _, *cut in unheard]),
+                                         (said, [[played, sum(segment[1] for segment in segments)]]))
+
+    def test_a_slow_voice_is_not_taken_for_a_finished_one(self):
+        """It has already spoken for longer than the whole text should take, and the client played all of it."""
+        first, said = "Sure,_ here you are.", self.COUNT[:self.COUNT.index(" nine")]
+        slow = "".join(letter * 2 if letter.isalpha() else letter for letter in said)
+        with self.reply(first, self.COUNT, sent=slow) as (service, session, (_, piece), _):
+            kept = self.stop(service, session, self.samples(first + slow))
+            self.assertEqual(kept, f"{first} {said}".replace("_", ""))
+            self.assertEqual(piece[1], piece[2])
+
+    def test_a_resumed_reply_loses_no_sound_and_repeats_no_word(self):
+        from speech_to_speech.pipeline.events import SpeechStoppedEvent
+
+        first = "Sure,_ here you are."
+        # A finished reply ends with silence. While the voice still speaks, its last word can take longer than expected.
+        for end, unfinished in (("_", False), ("nnnn", True)):
+            spoken = self.COUNT + end
+            # Within the count, and after its last word while there is more sound.
+            for at in (self.COUNT.index("_ five"), len(self.COUNT)):
+                played = self.samples(first + spoken[:at]) + 3600
+                said = f"{first} {self.COUNT[:at]}".replace("_", "")
+                with self.subTest(said=said, unfinished=unfinished), self.reply(
+                        first, self.COUNT if unfinished else spoken,
+                        sent=spoken if unfinished else None) as (service, session, _, _):
+                    self.assertEqual(self.stop(service, session, played), said)
+                    self.assertFalse(service.response.note_interrupting_event(
+                        session, SpeechStoppedEvent(turn_id="noise", discarded=True)))
+                    _, parts = service.response.resume_suspended(session)
+                    self.assertEqual(" ".join([said, *(text for text, _ in parts if text)]),
+                                     f"{first} {self.COUNT}".replace("_", ""))
+                    # Up to 0.6 s of heard sound comes first, and then all that was not played.
+                    again = b"".join(sound for _, sound in parts)
+                    left = self.speech(first + spoken)[2 * played:]
+                    self.assertTrue(again.endswith(left[480:]))
+                    self.assertTrue(len(left) <= len(again) <= len(left) + 28800)
+
+    def test_only_the_loudness_of_a_piece_is_kept(self):
+        levels = []
+        for chunk in (240, 1000, 77):
+            with self.reply(self.COUNT, "Done, I think.", chunk=chunk) as (*_, pieces, _):
+                self.assertEqual([len(piece.levels) // 4 for piece in pieces], [piece[1] // 240 for piece in pieces])
+                self.assertLess(max(len(piece.rest) for piece in pieces), 480)
+                levels.append([piece.levels for piece in pieces])
+        self.assertEqual(levels, [levels[0]] * 3)
+
+    def test_a_number_read_by_digit_has_pauses_too(self):
+        # The only pause is a long one within the number, and none of its words is heard before the whole number is.
+        before, after = "The code is five five five," + "_" * 9, " zero one four two, so write it down."
+        with self.reply(before + after, written="The code is 555-0142, so write it down.") as (*_, pieces, response):
+            for said, heard in ((before[:-9], "The code is"), (before, "The code is"),
+                                (before + after[:-11], "The code is 555-0142, so")):
+                self.assertEqual(response._heard_transcript(pieces, self.samples(said) + 1000), heard)
+
+    def test_without_a_clear_match_the_estimate_stays(self):
+        from speech_to_speech.api.openai_realtime.handlers import response as upstream
+
+        split = upstream._split_transcript
+        for case, spoken in (("no pause", "_" + self.COUNT.replace("_", "")),
+                             ("no comma", "One_ two three_ four five_ six."),
+                             ("no sound", "_" * 9), ("missing levels", self.COUNT), ("an error", self.COUNT)):
+            broken = patch.object(voice, "_characters_said", side_effect=ValueError("One, two"))
+            written = "One, two, three, four, five, six." if case == "no sound" else None
+            with self.subTest(case), self.reply(spoken, written=written) as (*_, pieces, response), \
+                    (broken if case == "an error" else nullcontext()):
+                if case == "missing levels":
+                    del pieces[0].levels[-4:]
+                for played in range(1000, pieces[0][1], 5000):
+                    with (self.assertLogs(response.logger, "WARNING") if case == "an error" else nullcontext()) as logs:
+                        heard, unheard = response._split_transcript(pieces, played)
+                    self.assertNotIn("two", str(logs and logs.output))
+                    estimate, rest = split(pieces, played)
+                    self.assertEqual((heard, unheard), (estimate.replace("\0", ""), [
+                        (text.replace("\0", ""), *cut) for text, *cut in rest]))
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows starts its service in boubou_speech.py")
