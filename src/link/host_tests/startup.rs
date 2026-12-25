@@ -243,7 +243,18 @@ struct App<'a> {
 
 impl<'a> App<'a> {
     fn hello(mailbox: &'a Mailbox, version: u64, game: &str, epoch: &str) -> Self {
-        app(mailbox, version, [hello_as(game, epoch)]);
+        Self::greet(mailbox, version, hello_as(game, epoch))
+    }
+
+    /// An app that names the model sets it works with.
+    fn naming(mailbox: &'a Mailbox, epoch: &str, profiles: Value) -> Self {
+        let mut hello = hello_as(READER, epoch);
+        hello["profiles"] = profiles;
+        Self::greet(mailbox, 2, hello)
+    }
+
+    fn greet(mailbox: &'a Mailbox, version: u64, hello: Value) -> Self {
+        app(mailbox, version, [hello]);
         Self {
             mailbox,
             version,
@@ -508,18 +519,19 @@ fn a_runner_that_lost_its_model_says_so_also_after_the_reply_that_failed_for_it(
 /// The Mac app's setup with the stand-in runner. The files are ready once the test says so.
 struct MacSetup<'a> {
     script: PathBuf,
-    begun: AtomicBool,
+    /// The model sets that it began to prepare, the last of them at the end.
+    begun: Mutex<Vec<&'static str>>,
     prepared: Mutex<Receiver<Result<()>>>,
     stopped: &'a AtomicBool,
 }
 
 impl desktop::Setup for MacSetup<'_> {
-    fn begun(&self) -> bool {
-        self.begun.load(Ordering::SeqCst)
+    fn begun(&self) -> Option<&'static str> {
+        self.begun.lock().unwrap().last().copied()
     }
 
-    fn prepare(&self, _: &AtomicBool, _: &impl Fn(Status), _: bool) -> Result<()> {
-        self.begun.store(true, Ordering::SeqCst);
+    fn prepare(&self, profile: &'static str, _: &AtomicBool, _: &impl Fn(Status)) -> Result<()> {
+        self.begun.lock().unwrap().push(profile);
         let prepared = self.prepared.lock().unwrap();
         while !self.stopped.load(Ordering::SeqCst) {
             if let Ok(result) = prepared.recv_timeout(Duration::from_millis(10)) {
@@ -533,7 +545,7 @@ impl desktop::Setup for MacSetup<'_> {
         unreachable!("the app asked for no actions")
     }
 
-    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+    fn launch(&self, _: &'static str, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
         desktop::launch_script(&self.script, key, stop)
     }
 
@@ -563,7 +575,7 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
     let stopped = AtomicBool::new(false);
     let setup = MacSetup {
         script: package.folder.0.join("mac.py"),
-        begun: AtomicBool::new(false),
+        begun: Mutex::default(),
         prepared: Mutex::new(prepared),
         stopped: &stopped,
     };
@@ -670,7 +682,7 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
         let stopped = AtomicBool::new(false);
         let setup = MacSetup {
             script: package.folder.0.join("mac.py"),
-            begun: AtomicBool::new(false),
+            begun: Mutex::default(),
             prepared: Mutex::new(prepared),
             stopped: &stopped,
         };
@@ -691,7 +703,7 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
                 }
             }
             thread::sleep(Duration::from_millis(500));
-            assert!(!setup.begun.load(Ordering::SeqCst));
+            assert!(desktop::Setup::begun(setup).is_none());
             let window = window.lock().unwrap();
             let said = [Status::Checking, Status::Standby];
             assert!(window.chunks(2).all(|shown| *shown == said));
@@ -700,7 +712,7 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
 
             let reader = home.add(READER);
             let mut reading = App::hello(&reader, 2, READER, EPOCH);
-            reading.wait(EPOCH, || setup.begun.load(Ordering::SeqCst));
+            reading.wait(EPOCH, || desktop::Setup::begun(setup).is_some());
             assert!(!reading.welcomed);
             prepare.send(Ok(())).unwrap();
             reading.until(EPOCH, welcomed(EPOCH));
@@ -709,6 +721,63 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
             app_loop.join().unwrap().unwrap();
         });
     }
+}
+
+#[test]
+fn the_mac_app_prepares_the_models_that_the_app_names() {
+    const GERMAN: &str = "pocket-tts:german";
+    const FRENCH: &str = "pocket-tts:french";
+    let (home, package) = (Home::new(), Package::new());
+    package.serve();
+    package.loaded();
+    let (act, actions) = channel();
+    let (prepare, prepared) = channel();
+    let stopped = AtomicBool::new(false);
+    let setup = MacSetup {
+        script: package.folder.0.join("mac.py"),
+        begun: Mutex::default(),
+        prepared: Mutex::new(prepared),
+        stopped: &stopped,
+    };
+    thread::scope(|scope| {
+        let _quit = Quit(act, &stopped);
+        let (home, setup) = (&home, &setup);
+        scope.spawn(move || {
+            desktop::answer(setup, home.watch(&[]), &actions, true, &mut true, |_| ()).unwrap();
+        });
+        let begun = || setup.begun.lock().unwrap().clone();
+        let reader = home.add(READER);
+        // An unknown one and one whose terms a person has to accept.
+        let mut reading = App::naming(&reader, "none0001", json!(["future:1b", "mms-tts:eng"]));
+        reading.until("none0001", code("none0001", "unsupported_model"));
+        reading.heartbeats("none0001");
+        assert!(begun().is_empty());
+
+        let mut reading = App::hello(&reader, 2, READER, "default1");
+        reading.wait("default1", || begun() == [desktop::PROFILE]);
+        let mut reading = App::naming(&reader, EPOCH, json!(["future:1b", GERMAN, "kokoro:82m"]));
+        reading.until(EPOCH, code(EPOCH, "not_ready"));
+        // The setup for the other models gives way, and its runner is not for this app.
+        prepare.send(Ok(())).unwrap();
+        reading.wait(EPOCH, || begun() == [desktop::PROFILE, GERMAN]);
+        assert!(!reading.welcomed);
+        prepare.send(Ok(())).unwrap();
+        let welcome = reading.until(EPOCH, welcomed(EPOCH));
+        assert_eq!(welcome["profile"], GERMAN);
+        assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");
+
+        // Models that BouBou cannot get stop only the apps that need them.
+        let mut reading = App::naming(&reader, "french01", json!([FRENCH]));
+        reading.wait("french01", || begun().last() == Some(&FRENCH));
+        prepare.send(Err(anyhow::anyhow!("No space"))).unwrap();
+        reading.until("french01", |m| {
+            m["error"]["fix"] == "Open BouBou to see what went wrong, then choose Retry."
+        });
+        let mut reading = App::hello(&reader, 2, READER, "default2");
+        reading.wait("default2", || begun().last() == Some(&desktop::PROFILE));
+        prepare.send(Ok(())).unwrap();
+        reading.until("default2", welcomed("default2"));
+    });
 }
 
 /// Serves the file "abcdef". While `lost`, it drops each connection: the first after three bytes,
@@ -789,11 +858,11 @@ struct MacDownload<'a> {
 }
 
 impl desktop::Setup for MacDownload<'_> {
-    fn begun(&self) -> bool {
-        true
+    fn begun(&self) -> Option<&'static str> {
+        Some(desktop::PROFILE)
     }
 
-    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), _: bool) -> Result<()> {
+    fn prepare(&self, _: &'static str, stop: &AtomicBool, show: &impl Fn(Status)) -> Result<()> {
         let root = self.package.folder.0.join("files");
         fs::create_dir_all(&root).unwrap();
         let result = desktop::fetch_files(&root, self.files.clone(), stop, u32::MAX, show);
@@ -805,7 +874,7 @@ impl desktop::Setup for MacDownload<'_> {
         unreachable!("the app asked for no actions")
     }
 
-    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+    fn launch(&self, _: &'static str, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
         desktop::launch_script(&self.package.folder.0.join("mac.py"), key, stop)
     }
 
@@ -889,6 +958,40 @@ fn the_mac_setup_waits_for_a_connection_and_goes_on_where_it_stopped() {
         drop(window);
         drop(quit);
         app_loop.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn what_an_earlier_mac_setup_left_goes_on_after_its_app_has_left() {
+    let (home, package, hub) = (Home::new(), Package::new(), Hub::new());
+    package.serve();
+    package.loaded();
+    let (act, actions) = channel();
+    let stopped = AtomicBool::new(false);
+    let setup = MacDownload {
+        package: &package,
+        files: hub.files(ABCDEF),
+        ended: Mutex::new(channel().0),
+    };
+    let window = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let _quit = Quit(act, &stopped);
+        let (home, setup, window) = (&home, &setup, &window);
+        // Started at login, so nobody asks for a setup.
+        scope.spawn(move || {
+            let show = |status| window.lock().unwrap().push(status);
+            desktop::answer(setup, home.watch(&[]), &actions, false, &mut true, show)
+        });
+        let shows = |status| window.lock().unwrap().last() == Some(&status);
+        let reader = home.add(READER);
+        let mut reading = App::hello(&reader, 2, READER, EPOCH);
+        reading.wait(EPOCH, || shows(Status::Waiting));
+        // BouBou gives an app up after 5 seconds of silence.
+        thread::sleep(Duration::from_secs(6));
+        hub.lost.store(false, Ordering::SeqCst);
+        until(|| shows(Status::Ready));
+        let window = window.lock().unwrap();
+        assert!(window.contains(&Status::Download(6, 6)) && window.contains(&Status::Testing));
     });
 }
 

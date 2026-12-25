@@ -347,6 +347,23 @@ def arguments(model_id, cache, manifest, work):
     ]
 
 
+def leave_out_recognition():
+    """Load no speech recognizer, for a host that sends typed turns only and has no files of one."""
+    from dataclasses import replace
+    from speech_to_speech.backend_registry import STT_BACKENDS
+    from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+
+    class NoRecognizer(BaseSTTHandler):
+        def process(self, item):
+            yield from ()
+
+    def create(context, _config):
+        return NoRecognizer(context.stop_event, queue_in=context.queue_in, queue_out=context.queue_out)
+
+    for name, spec in STT_BACKENDS.items():
+        STT_BACKENDS[name] = replace(spec, create_handler=create)
+
+
 def link_espeak_data(work):
     # espeak-ng exits when its data path exceeds 159 bytes, as the installed runtime's does.
     # Phonemizer resolves the configured directory, so configure the short parent of a link.
@@ -4959,6 +4976,7 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     pinned = os.environ.pop("BOUBOU_SHARED_VOICE", None)
+    typed_only = os.environ.pop("BOUBOU_TYPED_ONLY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
     with listener, folder(prefix="boubou-qwen-") as work:
         work = Path(work)
@@ -4993,6 +5011,8 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         # That import points PyTorch's cache at the installed package. Correct it before the calls below:
         # they import modules that create the folder at once, and the runner would fail its integrity check.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
+        if typed_only:
+            leave_out_recognition()
         preserve_qwen_user_turns()
         note_stopped_requests()
         keep_heard_wide_text()

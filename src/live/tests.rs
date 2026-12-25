@@ -694,7 +694,11 @@ fn a_pending_v2_link_does_not_record_a_push_to_talk_turn() {
     // Use the scripted conversation as an audio sink. No runner acknowledges the hello.
     let mut game = Game::new(
         vec![folder.clone()],
-        crate::link::Ready::modular("kokoro:82m", crate::link::AppVoices::only("default")),
+        crate::link::Ready::modular(
+            "kokoro:82m",
+            "kokoro:82m",
+            crate::link::AppVoices::only("default"),
+        ),
     )
     .unwrap();
     let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));

@@ -408,7 +408,7 @@ fn each_failure_waits_for_the_person_and_says_why() {
                 Some("refused") => Err(anyhow!(r"C:\Users\Mara\runner")),
                 Some("damaged") => {
                     let absent = Path::new("absent");
-                    runner_until(absent, absent, &"0".repeat(64), || Ok(())).map(|_| ())
+                    runner_until(absent, absent, &"0".repeat(64), true, || Ok(())).map(|_| ())
                 }
                 Some(_) => panic!("expected by this test"),
                 None => Ok(()),
@@ -483,7 +483,7 @@ fn only_a_failed_connection_blames_the_internet() {
                 home,
                 PIN,
                 |_| Ok(()),
-                |check, progress| install(home, &release, check, progress),
+                |check, progress| install(home, &release, true, check, progress),
                 |_| Ok(()),
             )
             .unwrap_err();
