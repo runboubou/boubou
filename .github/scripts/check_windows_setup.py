@@ -17,6 +17,11 @@ from check_windows_installer import APP, LOCAL_APP_DATA, PACKAGE, UNINSTALL, kno
 import pair
 import stage
 
+kernel32 = ctypes.WinDLL("kernel32")
+kernel32.CreateJobObjectW.restype = smoke.wintypes.HANDLE
+kernel32.AssignProcessToJobObject.argtypes = [smoke.wintypes.HANDLE, smoke.wintypes.HANDLE]
+kernel32.TerminateJobObject.argtypes = [smoke.wintypes.HANDLE, smoke.wintypes.UINT]
+
 RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
 DONE, GAME, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 3, 4, 5
@@ -98,12 +103,16 @@ class Machine:
         smoke.wait(lambda: not self.owner(), "BouBou to quit")
 
     def cut(self, setup, moment, what):
-        """End Setup and what it started, as a power cut would."""
+        """End Setup and what it started at one moment, as a power cut would. `taskkill /T` misses
+        what starts meanwhile, and Velopack's installer would then go on during the recovery."""
         process = subprocess.Popen([setup, "--silent"], env=self.env)
+        job = kernel32.CreateJobObjectW(None, None)
+        require(kernel32.AssignProcessToJobObject(job, int(process._handle)), "Setup is in no job")
         deadline = time.monotonic() + 60
         while not moment():
             require(process.poll() is None and time.monotonic() < deadline, f"Missed {what}")
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=True, capture_output=True)
+        require(kernel32.TerminateJobObject(job, 1), f"Setup was not ended {what}")
+        process.wait(timeout=20)  # Until then it can still hold the desktop's lock.
         require(self.previous.exists(), f"Setup had already finished {what}")
         require(smoke.value(smoke.RUN, RECOVERY) is not None, f"Nothing would recover {what}")
         smoke.wait(lambda: not self.owner(), "the ended programs to close")
@@ -163,7 +172,9 @@ def check(machine, a, b, broken, game_folder):
     require(subprocess.run(command, env=machine.env, timeout=60).returncode == 0, "Recovery failed")
     machine.settled(new, "after a cut before the new version was there")
 
-    machine.cut(a, lambda: machine.installed() == old, "after the new version was there")
+    # Velopack lists a version last, once its program is complete and has run.
+    machine.cut(a, lambda: smoke.value(UNINSTALL, "DisplayVersion")[0] == old.split("-")[0],
+                "after the new version was there")
     # The person opens BouBou before anything else has run.
     require(smoke.start(machine.exe, machine.env).wait(timeout=20) == 0, "The new version must step aside")
     smoke.wait(lambda: not machine.previous.exists(), "BouBou to finish the switch", 60)
