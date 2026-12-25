@@ -280,6 +280,7 @@ def run_velopack(exe, scratch, *, version, tool, texts, signing=()):
     for folder in (source_dir, output, temp):
         folder.mkdir()
     shutil.copyfile(exe, source_dir / APP)
+    licenses.verify(texts)  # Velopack signs the programs that it finds in this folder.
     shutil.copytree(texts, source_dir / "licenses")
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("VPK_")}
     env.update(TEMP=str(temp), TMP=str(temp))

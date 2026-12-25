@@ -72,7 +72,7 @@ jobs:
           rustup default stable
           cargo build --locked --release --target "$TARGET" --bin boubou-desktop
           mv "target/$TARGET/release/boubou-desktop.exe" .
-          python -B desktop/packaging/windows/licenses.py licenses
+          python -B desktop/packaging/windows/licenses.py build licenses
           tar -cf licenses.tar licenses
           echo "sha256=$(sha256sum boubou-desktop.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "licenses=$(sha256sum licenses.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           echo "$SHA256  input/boubou-desktop.exe" | sha256sum -c -
           echo "$LICENSES  input/licenses.tar" | sha256sum -c -
-          tar -xf input/licenses.tar
+          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -139,7 +139,7 @@ jobs:
               "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential",
               "AzurePowerShellCredential", "AzureDeveloperCliCredential", "InteractiveBrowserCredential"]
           }' > metadata.json
-          python -B desktop/packaging/windows/release.py pack input/boubou-desktop.exe licenses packed \
+          python -B desktop/packaging/windows/release.py pack input/boubou-desktop.exe "$RUNNER_TEMP/licenses" packed \
             --azure metadata.json
           echo "setup=$(sha256sum packed/*-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "package=$(sha256sum packed/*-full.nupkg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -260,11 +260,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "$LICENSES  input/licenses.tar" | sha256sum -c -
-          tar -xf input/licenses.tar
+          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
           echo "$SETUP  setup/BouBou-Setup.exe" | sha256sum -c -
           echo "$VELOPACK  $(echo packed/*-Setup.exe)" | sha256sum -c -
           echo "$PACKAGE  $(echo packed/*-full.nupkg)" | sha256sum -c -
-          python -B desktop/packaging/windows/release.py lay-out setup/BouBou-Setup.exe packed licenses layout
+          python -B desktop/packaging/windows/release.py lay-out setup/BouBou-Setup.exe packed "$RUNNER_TEMP/licenses" layout
           python -B desktop/packaging/windows/verify_signatures.py --root layout/tree --policy layout/policy.json \
             --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output windows-signatures.json
