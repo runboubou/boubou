@@ -44,6 +44,25 @@ Stop it with `launchctl bootout gui/$(id -u)/com.runboubou.boubou`. `bootout` un
 - **`ExitTimeOut` 20.** Same budget as on systemd. launchd signals only the program it started. The npm launcher passes the stop to Boubou, and Boubou stops its voice runner itself.
 - **`StandardErrorPath`.** Boubou writes its ready line and errors to stderr. launchd needs an absolute path here.
 
+## Home Assistant
+
+Home Assistant can speak with Boubou's voices and use its speech recognition through the Wyoming protocol. It must run on the same computer as Boubou. Add a port to the service's command:
+
+```sh
+boubou serve pocket-tts:english_2026-10 --headless --wyoming-port 10300
+```
+
+On Linux without an NVIDIA card, also add `--apis speech,transcription`. The ready line then also gives `127.0.0.1:10300`. In Home Assistant, open **Settings > Devices & services > Add integration**, choose **Wyoming Protocol**, and enter host `127.0.0.1` and port `10300`. A text-to-speech and a speech-to-text entity named `boubou` appear.
+
+If Home Assistant runs in a container on Linux, start the container with `--network host`. In its own network, the container's `127.0.0.1` is not the computer's, so it cannot reach Boubou.
+
+- **No key.** Wyoming has no key and no encryption. Boubou therefore offers it on `127.0.0.1` alone, also with `--lan`, and takes no other address. Every program and every user of this computer can use it, as they can use the API without a key by default. `--wyoming-port` cannot be combined with `--require-key`.
+- **Off unless you ask.** Without `--wyoming-port` nothing listens for Wyoming. The option needs `--headless`.
+- **The same limits.** Home Assistant finds what an app without the key finds: the operations in `--apis` and the built-in voices, never a cloned one. Its requests wait [in the same line](../API.md#audio-posts) and have the same limits for text, recordings and waiting. Up to 10 Wyoming connections can be open at once. One that is silent for 30 seconds is closed.
+- **Speaking.** Boubou reads the whole text before it sends the audio, and reads plain text only. A named voice is used exactly. An unknown one is refused.
+- **Transcribing.** Boubou takes PCM audio of 8, 16, 24 or 32 bits, at up to 192 kHz with up to 8 channels. Home Assistant sends 16 bits at 16 kHz. Parakeet finds the language itself, so naming one only checks that Parakeet knows it. Whisper Large V3 Turbo follows the language you choose.
+- **Custom pipelines.** With your own pipeline options, Boubou does not know the languages and lists none, so Home Assistant may not offer them.
+
 ## If the voice runner exits or gets stuck
 
 The service keeps running, and capabilities report `unavailable`. The Realtime session or request that was active ends, and new ones get `503 runner_unavailable`. Boubou ends what is left of the old runner, starts one replacement and takes requests again once it is ready. The log names each step.

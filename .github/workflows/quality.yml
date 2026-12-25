@@ -178,6 +178,14 @@ jobs:
           cargo test --locked --lib --all-features -- --ignored --exact --nocapture "$test" | tee "$RUNNER_TEMP/devices.log"
           # A renamed test must not pass by not running.
           grep -q ' 1 passed' "$RUNNER_TEMP/devices.log"
+      - name: Published Wyoming client
+        run: |
+          echo 'wyoming==1.12.0 --hash=sha256:9100819d7914f6f0776508b701f378622fd321db1289cbc7e04c7570000e8f04' > "$RUNNER_TEMP/wyoming.txt"
+          python3 -m pip install --isolated --only-binary=:all: --require-hashes --no-deps --target "$RUNNER_TEMP/wyoming" -r "$RUNNER_TEMP/wyoming.txt"
+          set -o pipefail
+          test=serve::tests::wyoming::the_published_client_lists_speaks_transcribes_and_is_refused
+          PYTHONPATH="$RUNNER_TEMP/wyoming" cargo test --locked --lib --all-features -- --ignored --exact "$test" | tee "$RUNNER_TEMP/wyoming.log"
+          grep -q ' 1 passed' "$RUNNER_TEMP/wyoming.log"
 
   # The Linux voice runner with its pinned Python packages and a scripted model server.
   linux-realtime:
