@@ -12,8 +12,15 @@ license.
 
 ## Development
 
-You need an Apple Silicon Mac, Rust 1.91 or later and the Xcode Command Line
-Tools. Run the same checks as CI before you push:
+You need Rust 1.91 or later and one of these computers. CI builds and tests on
+all three:
+
+- **Mac** with Apple silicon and the Xcode Command Line Tools
+- **Linux** on x86-64 with the ALSA headers, `libasound2-dev` on Ubuntu
+- **Windows** on x64 with the Visual Studio C++ build tools
+
+Each one compiles only its own parts, so CI may find a problem that your
+computer does not show. Run the same checks as CI before you push:
 
 ```sh
 cargo fmt --all -- --check

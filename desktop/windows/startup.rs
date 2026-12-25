@@ -17,7 +17,8 @@ use windows_sys::Win32::{
     System::Registry::{
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_NOEXPAND,
         RRF_RT_ANY, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW,
-        RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+        RegDeleteKeyW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+        RegSetKeyValueW,
     },
 };
 
@@ -26,7 +27,7 @@ const NAME: &str = "BouBou";
 /// Windows starts BouBou with this alone, and so does Setup if nobody asked. No window opens then.
 pub(super) const BACKGROUND: &str = "--background";
 /// Set once the first launch has turned Start with Windows on.
-const OFFERED: &str = "StartWithWindowsOffered";
+pub(super) const OFFERED: &str = "StartWithWindowsOffered";
 
 /// Where the choice lives, relative to `HKEY_CURRENT_USER`.
 pub(super) struct Keys {
@@ -148,19 +149,75 @@ pub(super) fn delete(key: &str, name: &str) -> io::Result<()> {
     }
 }
 
+/// Removes the key if nothing is in it.
+pub(super) fn delete_empty(key: &str) -> io::Result<()> {
+    let key = wide(key);
+    let (mut open, mut keys, mut values) = (ptr::null_mut(), 0, 0);
+    // SAFETY: the name is NUL-terminated and outlives the calls. The handle is closed once, and
+    // the counts are writable.
+    let status = unsafe {
+        match RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut open,
+        ) {
+            ERROR_SUCCESS => {}
+            ERROR_FILE_NOT_FOUND => return Ok(()),
+            error => return Err(os(error)),
+        }
+        let status = RegQueryInfoKeyW(
+            open,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+            &mut keys,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut values,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        RegCloseKey(open);
+        if status == ERROR_SUCCESS && (keys, values) == (0, 0) {
+            RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr())
+        } else {
+            status
+        }
+    };
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        error => Err(os(error)),
+    }
+}
+
 /// On uninstall, remove only this executable's registration, also one from before BouBou told
 /// Windows to pass `BACKGROUND`. Leave the offer and
 /// Windows Startup apps' approval intact, including a decision to disable BouBou.
 pub(super) fn remove_if_current(keys: &Keys, command: &str) -> io::Result<()> {
+    // The lock would bring back the data folder that BouBou's own uninstall has just removed.
+    if !runs(keys, command)? {
+        return Ok(());
+    }
     let _lock = keys.lock_run()?;
+    if runs(keys, command)? {
+        delete_run(keys)?;
+    }
+    Ok(())
+}
+
+fn runs(keys: &Keys, command: &str) -> io::Result<bool> {
     let old = command.trim_end_matches(BACKGROUND).trim_end();
     let bytes = |command| wide(command).into_iter().flat_map(u16::to_ne_bytes);
     match read(&keys.run, NAME, RRF_RT_REG_SZ | RRF_NOEXPAND) {
-        Ok(Some(data)) if [command, old].iter().any(|own| bytes(own).eq(data.clone())) => {
-            delete_run(keys)
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(ERROR_UNSUPPORTED_TYPE as i32) => Ok(()),
+        Ok(Some(data)) => Ok([command, old]
+            .iter()
+            .any(|own| bytes(own).eq(data.iter().copied()))),
+        Ok(None) => Ok(false),
+        Err(error) if error.raw_os_error() == Some(ERROR_UNSUPPORTED_TYPE as i32) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -392,6 +449,8 @@ pub(super) mod tests {
         let other = r#""C:\elsewhere\boubou-desktop.exe""#;
         remove_if_current(keys, installed).unwrap();
         assert_eq!(state(keys).unwrap(), Startup::Off);
+        // Velopack's uninstall calls this after BouBou has removed its folder.
+        assert!(!keys.lock_folder.as_ref().unwrap().exists());
         launch(keys, other).unwrap();
         scratch.approve(0x03);
         remove_if_current(keys, installed).unwrap();

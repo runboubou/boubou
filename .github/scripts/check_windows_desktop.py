@@ -46,6 +46,7 @@ PRIVATE = ["com.example", "zomboid", "Zomboid", "Mara", "save-1", "Speak briefly
            "private", "Someone"]
 WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
+WM_COMMAND = 0x0111
 WM_KEYDOWN = 0x0100
 MN_GETHMENU = 0x01E1
 VK_RETURN = 0x0D
@@ -331,8 +332,8 @@ def voice_switch(exe, env, owner):
     return found
 
 
-def notice(owner):
-    """The text of the owner's message box, if it shows one."""
+def message(owner):
+    """The owner's message box and its text, if it shows one."""
     box = user32.FindWindowW(DIALOG_CLASS, "BouBou")
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(box, ctypes.byref(pid))
@@ -343,9 +344,15 @@ def notice(owner):
         text = ctypes.create_unicode_buffer(512)
         user32.SendMessageW(label, WM_GETTEXT, len(text), ctypes.addressof(text))
         said += text.value
-    if said:
-        user32.PostMessageW(box, WM_CLOSE, 0, 0)
-    return said
+    return (box, said) if said else None
+
+
+def notice(owner):
+    """The text of the owner's message box, if it shows one. Closes it."""
+    if found := message(owner):
+        user32.PostMessageW(found[0], WM_CLOSE, 0, 0)
+        return found[1]
+    return None
 
 
 def setup_window():

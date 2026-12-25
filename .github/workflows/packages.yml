@@ -18,6 +18,10 @@ on:
       - 'src/modular/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
+      - '.github/scripts/check_npm_and_native.py'
+      - 'docs/native.md'
+      - 'packaging/cli.cjs'
+      - 'src/update.rs'
   push:
     branches: [main]
     paths:
@@ -29,6 +33,10 @@ on:
       - 'src/modular/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
+      - '.github/scripts/check_npm_and_native.py'
+      - 'docs/native.md'
+      - 'packaging/cli.cjs'
+      - 'src/update.rs'
 
 permissions:
   contents: read
@@ -73,7 +81,7 @@ jobs:
           cargo build --locked --release --bin boubou
           cp target/release/boubou "$RUNNER_TEMP/linux/"
           wait "$lock"
-      - name: Package it and check it without Node, before and after relocation
+      - name: Package it, check it without Node before and after relocation, and beside npm's published version
         run: |
           set -euo pipefail
           python3 -B packaging/build-macos.py --format both --linux "$RUNNER_TEMP/linux"
@@ -84,6 +92,7 @@ jobs:
           tar -tzf "$dist/boubou-linux-x64-$version.tgz" | grep -Fx package/qwen/cuda.py
           read -r -a locks <<< "$(cd "$RUNNER_TEMP/linux/qwen" && sha256sum runtime.json models.json | cut -d ' ' -f 1 | paste -sd ' ')"
           python3 -B packaging/qwen/smoke_native_cli.py "$dist/native/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
+          python3 -B .github/scripts/check_npm_and_native.py "$dist"
 
   # Whether a hosted Mac has to run the checks.
   scope:

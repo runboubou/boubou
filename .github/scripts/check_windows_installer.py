@@ -24,6 +24,22 @@ UNINSTALL = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}"
 APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 LOCAL_APP_DATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
 START_MENU = "625b53c3-ab48-4ec1-ba1f-a1ef4146fc19"
+RECOVERY = "BouBouRecovery"
+IDCANCEL, IDYES, IDNO = 2, 6, 7
+# desktop/windows/uninstall.rs
+LEFT, CANCELLED = 3, 5
+
+# In the data folder. src/modular/windows/uninstall/tests.rs has the complete list.
+RELEASE = "runner/0123456789abcdef"
+OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
+        "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index", "runner/tested",
+        f"{RELEASE}/runner/py/python.exe", f"{RELEASE}/runner/llm/llama-server.exe",
+        "runner/fedcba9876543210.partial/runner.tar.gz.0", "decision.download/model.safetensors"]
+MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf",
+          "runner/fedcba9876543210.partial/index.json",
+          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", "decision/NOTICE",
+          "decision/model.safetensors"]
+OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "runner/notes.txt"]
 
 
 def known_folder(guid):
@@ -168,6 +184,44 @@ def startup_lock_held(scratch, env, wait):
         require(holder.returncode == 0, "Startup lock holder did not exit successfully")
 
 
+def lay(home):
+    """Fill the data folder `home` as BouBou does, put files of the player in it, beside it and behind a
+    junction, and return those outside with their bytes."""
+    for name in OURS + MODELS + OTHERS:
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+    (home / MODELS[1]).write_bytes(bytes(3_000_000))
+    outside = {}
+    for name in (".boubou/apps/com.example.reader/to_game.json", "Zomboid/Lua/BouBou/to_game.json",
+                 "Zomboid/Saves/proof.sav", "elsewhere/kernel"):
+        path = home.parent / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+        outside[path] = name.encode()
+    return outside
+
+
+def files_in(home):
+    """Every file in the data folder, but nothing behind a junction."""
+    def junction(path):
+        return getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+    found = []
+    for folder, folders, names in os.walk(home):
+        folders[:] = [name for name in folders if not junction(Path(folder) / name)]
+        found += [(Path(folder) / name).relative_to(home).as_posix() for name in names]
+    return sorted(found)
+
+
+def value_names(reg, key):
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, key) as handle:
+            return {reg.EnumValue(handle, index)[0] for index in range(reg.QueryInfoKey(handle)[1])}
+    except FileNotFoundError:
+        return set()
+
+
 def uninstall_hook_result(hook):
     require(hook.communicate(timeout=10) == (b"", b"") and hook.returncode == 0,
             "Uninstall hook did not exit quietly and successfully")
@@ -204,10 +258,14 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
     exe, update = root / "current" / APP, root / "Update.exe"
     lock = data / "BouBou/desktop.lock"
     run, own, name = smoke.RUN, smoke.OWN, "BouBou"
-    settings = [(run, name), (own, smoke.OFFERED), (own, smoke.ASSISTANCE), (APPROVED, name)]
+    settings = [(run, name), (own, smoke.OFFERED), (own, smoke.ASSISTANCE), (APPROVED, name),
+                (own, smoke.PAUSE), (run, RECOVERY)]
+    # This user's own programs with voice go and come back too.
+    settings += [(smoke.PROGRAMS, app) for app in {smoke.READER} | value_names(reg, smoke.PROGRAMS)]
     saved = [(key, name, smoke.value(key, name)) for key, name in settings]
     log = scratch / "setup.log"
     uninstall_log = scratch / "uninstall.log"
+    velopack_log = root.parent / f"velopack/velopack_{PACKAGE}.log"
     uninstalling = False
 
     def uninstall():
@@ -225,13 +283,84 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         require(not smoke.user32.FindWindowW(smoke.CLASS, None) and not lock.exists(),
                 "Installer hook started the desktop owner")
 
+    def install():
+        subprocess.run([setup, "--silent", "--log", log], env=env, check=True, timeout=75)
+
+    def uninstall_from_windows(*options, press=None, code=0):
+        """Uninstall as the installed apps of Windows do, and return the output and the question."""
+        verify_installation(root, files)
+        process, said = smoke.start(exe, env, "--uninstall", *options), None
+        if press:
+            box, said = smoke.wait(lambda: smoke.message(process), "the question about the models")
+            smoke.user32.PostMessageW(box, smoke.WM_COMMAND, press, 0)
+        output, errors = process.communicate(timeout=90)
+        require((process.returncode, errors) == (code, b""),
+                f"--uninstall {options} ended with {process.returncode}, not {code}: {errors}")
+        return output.decode("utf-8"), said
+
+    def check_choices():
+        """Uninstall with and without the models, asked and silently, while BouBou runs."""
+        nonlocal uninstalling
+        import _winapi
+        home = data / "BouBou"
+        # Python shares a file that it reads, but not for deletion.
+        locked = home / "reports/game-link-1766600000.txt"
+        for options, press, keep, in_use in (
+                ((), IDYES, True, False), ((), IDNO, False, False), (("--silent",), None, True, False),
+                (("--silent", "--remove-models"), None, False, True)):
+            answer = {IDYES: "Yes", IDNO: "No", None: "no question"}[press]
+            what = f"--uninstall {' '.join(options)} with {answer}"
+            install()
+            uninstalling = False
+            owner, _ = smoke.launch(exe, env)
+            for key, silent in (("UninstallString", ""), ("QuietUninstallString", " --silent")):
+                command, _ = smoke.value(UNINSTALL, key)
+                require(ntpath.normcase(command) == ntpath.normcase(f'"{exe}" --uninstall{silent}'),
+                        f"Windows would uninstall BouBou with {command}")
+            outside = lay(home)
+            junction = home / "cuda-cache/junction"
+            _winapi.CreateJunction(str(data / "elsewhere"), str(junction))
+            for key in (smoke.ASSISTANCE, smoke.PAUSE):
+                smoke.restore(own, key, (1, reg.REG_DWORD))
+            smoke.restore(smoke.PROGRAMS, smoke.READER, (r"C:\Reader\Reader.exe", reg.REG_SZ))
+            smoke.restore(run, RECOVERY, (f'"{home / "BouBou-Setup.exe"}" --recover', reg.REG_SZ))
+            smoke.restore(APPROVED, name, disabled)
+            before = files_in(home)
+            require(set(OURS + MODELS + OTHERS) <= set(before), f"The data folder has only {before}")
+            if press == IDYES:
+                _, said = uninstall_from_windows(press=IDCANCEL, code=CANCELLED)
+                require("Keep the downloaded models (4 MB)?" in said, f"The question must give the size: {said!r}")
+                require(owner.poll() is None and files_in(home) == before and not gone(),
+                        "A cancelled uninstall changed something")
+
+            uninstalling = True
+            if in_use:
+                with locked.open("rb"):
+                    output, _ = uninstall_from_windows(*options, press=press, code=LEFT)
+                require(output.splitlines() == [f"Not deleted: {locked}"],
+                        f"The uninstall must report only the file in use, not {output!r}")
+            else:
+                output, _ = uninstall_from_windows(*options, press=press)
+                require(output == "", f"The uninstall reported {output!r}")
+            smoke.wait(gone, f"{what} to remove the program", 25)
+            require(owner.wait(timeout=20) == 0, "The running desktop must quit by itself")
+            kept = OTHERS + MODELS * keep + ["reports/game-link-1766600000.txt"] * in_use
+            require(files_in(home) == sorted(kept), f"{what} left {files_in(home)}")
+            require(not os.path.lexists(junction), f"{what} left a junction")
+            require(not velopack_log.exists(), f"{what} left {velopack_log}")
+            for path, contents in outside.items():
+                require(path.read_bytes() == contents, f"{what} changed {path}")
+            left = [entry for entry in settings if smoke.value(*entry) is not None]
+            require(left == [(APPROVED, name)], f"{what} left the settings {left}")
+            shutil.rmtree(data)
+
     try:
         for key, entry in settings:
             smoke.restore(key, entry, None)
         # The embedded package was checked before Setup. Setup itself runs the
         # install hook before returning, so installed bytes cannot be checked
         # before that hook; check them before the harness launches anything.
-        subprocess.run([setup, "--silent", "--log", log], env=env, check=True, timeout=75)
+        install()
         setup_log = log.read_text(encoding="utf-8", errors="replace")
         require("Running --veloapp-install hook..." in setup_log and
                 "Hook executed successfully" in setup_log, "Setup did not finish its install hook")
@@ -366,6 +495,8 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
                 "Uninstall left a desktop owner or machine-wide registration")
         for path, contents in sentinels.items():
             require(path.read_bytes() == contents, f"Uninstall changed external data: {path.name}")
+        shutil.rmtree(data)
+        check_choices()
     except Exception:
         if log.is_file():
             print(log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
@@ -411,8 +542,10 @@ def main():
           " Windows runner. This does not verify standard-user execution or interactive UAC behavior.")
     print("Verified the unsigned Setup's embedded package before Setup ran, and installed bytes before"
           " harness launches or uninstall. Setup's own install hook ran before installed-byte verification.")
-    print("One desktop owner launched, and silent removal cleared the installation and its startup"
-          " registration without removing external data.")
+    print("One desktop owner launched, and Velopack's own silent removal cleared the installation and its"
+          " startup registration without removing data.")
+    print("The uninstall that Windows starts asked first, kept or removed the models as told, removed the"
+          " other data and settings, reported a file in use, and left everything of the player.")
 
 
 if __name__ == "__main__":
