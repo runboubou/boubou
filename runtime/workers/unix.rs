@@ -1,12 +1,7 @@
 //! Start and supervise a private inference process on Unix.
-use super::connection::{Connection, audio_append, audio_boundary};
-use crate::{
-    gaps::{self, HEARD},
-    realtime::Output,
-    voice::{FRAME, MAX_TURN_SAMPLES, Segment},
-};
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use super::connection::Connection;
+use crate::audio::MAX_TURN_SAMPLES;
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -20,8 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// One append per 100 ms bounds the message rate without noticeably delaying turns.
-const APPEND_SAMPLES: usize = 1_600;
 const OUTPUT_LINES: usize = 40;
 
 /// Keep the same loopback socket bound from launch through the last request. Only the
@@ -494,7 +487,7 @@ exec "$@" </dev/null
             let started = self.output.lock().expect("runner output lock").is_none();
             ensure!(
                 !started || status.code() != Some(MODEL_STOPPED),
-                ModelStopped
+                "The local model stopped."
             );
             bail!(
                 "The modular voice runner stopped ({status}).{}",
@@ -506,38 +499,6 @@ exec "$@" </dev/null
             "The voice runner did not finish its last work in time."
         );
         Ok(())
-    }
-
-    /// A runner's connections close a moment before it exits. Gives it that moment, so that
-    /// [`Self::check`] tells a lost runner from one that still runs.
-    fn await_exit(&mut self, stopped: &AtomicBool) {
-        self.await_exit_for(Duration::from_secs(5), stopped);
-    }
-
-    fn await_exit_for(&mut self, limit: Duration, stopped: &AtomicBool) {
-        let until = Instant::now() + limit;
-        while self.check().is_ok() && Instant::now() < until && crate::check_cancel(stopped).is_ok()
-        {
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// The error that ended a conversation, unless the runner lost its model, which is then the
-    /// cause. Only the Linux runner has a model process to lose. It exits for that about 0.6
-    /// seconds after the reply has failed.
-    pub fn explain(&mut self, error: anyhow::Error, stopped: &AtomicBool) -> anyhow::Error {
-        if !cfg!(target_os = "linux") {
-            return error;
-        }
-        if error.is::<ReplyFailed>() {
-            self.await_exit_for(Duration::from_secs(2), stopped);
-        } else if error.is::<tungstenite::Error>() {
-            self.await_exit(stopped);
-        }
-        match self.check() {
-            Err(lost) if lost.is::<ModelStopped>() => anyhow!("{lost} Start Boubou again."),
-            _ => error,
-        }
     }
 
     fn output(&self) -> String {
@@ -655,46 +616,13 @@ fn only_zombies(group: libc::pid_t) -> bool {
     found
 }
 
-/// `MODEL_STOPPED` in `engines/cuda.py`.
+/// The runner's model process ended by itself. `MODEL_STOPPED` in `engines/cuda.py`.
 const MODEL_STOPPED: i32 = 71;
-
-/// The runner ended because its model process ended by itself.
-#[derive(Debug)]
-struct ModelStopped;
-
-impl std::fmt::Display for ModelStopped {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("The local model stopped.")
-    }
-}
-
-impl std::error::Error for ModelStopped {}
-
-/// The runner itself reported a failure. It can take another conversation after this one.
-#[derive(Debug)]
-struct ReplyFailed(String);
-
-impl std::fmt::Display for ReplyFailed {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ReplyFailed {}
 
 pub struct Session {
     connection: Connection,
-    outgoing: Vec<i16>,
-    response: Option<String>,
-    /// A reply the user talked over. Its late audio and text are discarded.
-    muted: Option<String>,
-    /// The conversation item of the last speech that `poll` returned.
-    item: Option<String>,
-    /// Turns end when the held audio does, not when the runner hears a pause.
-    push_to_talk: bool,
-    /// The key is held. A reply created now answers an earlier turn, which key-down cancelled.
-    held: bool,
 }
+
 impl Session {
     fn connect(
         stream: TcpStream,
@@ -708,45 +636,7 @@ impl Session {
         let connection = Connection::connect(stream, address, key, silence, None, || {
             crate::check_cancel(stopped)
         })?;
-        Ok(Self {
-            connection,
-            outgoing: Vec::new(),
-            response: None,
-            muted: None,
-            item: None,
-            push_to_talk,
-            held: false,
-        })
-    }
-
-    /// Keep server VAD clocked with silence when the local speech gate is shut or no key is held.
-    /// With push to talk, the end of the held audio ends the turn.
-    pub fn capture(&mut self, segment: Option<Segment>) -> Result<()> {
-        match segment {
-            Some(Segment::End(pcm)) if self.push_to_talk => {
-                self.send(&pcm)?;
-                self.end_input()
-            }
-            Some(Segment::Start(pcm)) => {
-                self.held = self.push_to_talk;
-                self.send(&pcm)
-            }
-            Some(Segment::Continue(pcm) | Segment::End(pcm)) => self.send(&pcm),
-            None => self.send(&[0; FRAME]),
-        }
-    }
-
-    pub fn pause(&mut self) -> Result<()> {
-        self.outgoing.clear();
-        if self.push_to_talk {
-            // Speech held before the pause must not join the next turn.
-            self.end_input()?;
-        }
-        self.interrupt(true).map(drop)
-    }
-
-    pub fn push_to_talk(&self) -> bool {
-        self.push_to_talk
+        Ok(Self { connection })
     }
 
     /// End the current session before the worker starts the next one.
@@ -759,137 +649,6 @@ impl Session {
         self.connection.shutdown();
         *self = server.session(manual, stopped)?;
         Ok(())
-    }
-
-    fn send(&mut self, pcm: &[i16]) -> Result<()> {
-        self.outgoing.extend_from_slice(pcm);
-        while self.outgoing.len() >= APPEND_SAMPLES {
-            self.append(APPEND_SAMPLES)?;
-        }
-        Ok(())
-    }
-
-    fn append(&mut self, samples: usize) -> Result<()> {
-        let event = audio_append(self.outgoing.drain(..samples));
-        self.send_event(event)
-    }
-
-    /// Ends the input at a microphone change or a push-to-talk release. The runner makes the
-    /// speech it heard one turn at once.
-    pub fn end_input(&mut self) -> Result<()> {
-        self.held = false;
-        if !self.outgoing.is_empty() {
-            self.append(self.outgoing.len())?;
-        }
-        self.send_event(audio_boundary())
-    }
-
-    /// Cancels the reply being generated, if any. Playback is cleared by the caller. `stopped`
-    /// is as in `gaps::cancel`.
-    pub fn interrupt(&mut self, stopped: bool) -> Result<bool> {
-        let Some(id) = self.response.clone() else {
-            return Ok(false);
-        };
-        if self.muted.as_ref() == Some(&id) {
-            return Ok(false);
-        }
-        self.muted = Some(id);
-        self.send_event(gaps::cancel(stopped))?;
-        Ok(true)
-    }
-
-    pub fn item(&self) -> Option<&str> {
-        self.item.as_deref()
-    }
-
-    pub fn poll(&mut self) -> Result<Option<Output>> {
-        let Some(event) = self.read()? else {
-            return Ok(None);
-        };
-        self.process(&event)
-    }
-
-    fn process(&mut self, event: &Value) -> Result<Option<Output>> {
-        let id = event["response_id"]
-            .as_str()
-            .or_else(|| event["response"]["id"].as_str());
-        let muted = id.is_some() && id == self.muted.as_deref();
-        Ok(match event["type"].as_str().unwrap_or_default() {
-            // The runner keeps its own estimate of what was heard.
-            "error" if event["error"]["event_id"] == HEARD => None,
-            "error" => {
-                let error = &event["error"];
-                let mut message = format!("Modular runtime: {}", error["message"]);
-                // The next reply can work, also after one that did not fit the context.
-                ensure!(error["type"] == "response_failed", ReplyFailed(message));
-                if error["code"] == "input_too_long" {
-                    // The runner's advice is for apps. It dropped the old turns before this failed, except
-                    // for a vision model on a Mac.
-                    message = "That did not fit. Say it in fewer words. If that does not help, start Boubou again.".into();
-                }
-                // It names no reply, but only the current one can fail. The end of that one follows.
-                let muted = self.response.is_some() && self.muted == self.response;
-                self.muted = self.response.clone();
-                self.failed(message, muted)?
-            }
-            "input_audio_buffer.speech_started" => {
-                if self.response.is_some() {
-                    self.muted = self.response.clone();
-                }
-                Some(Output::SpeechStarted)
-            }
-            "conversation.item.input_audio_transcription.completed" => event["transcript"]
-                .as_str()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| Output::Heard(text.to_owned())),
-            "response.created" => {
-                self.response = id.map(str::to_owned);
-                if self.held {
-                    self.interrupt(true)?;
-                }
-                None
-            }
-            "response.output_audio_transcript.delta" if !muted => event["delta"]
-                .as_str()
-                .map(|text| Output::Text(text.to_owned())),
-            "response.output_audio.delta" if !muted => {
-                let bytes =
-                    STANDARD.decode(event["delta"].as_str().context("Invalid audio delta")?)?;
-                ensure!(
-                    bytes.len() % 2 == 0,
-                    "The modular runtime returned an incomplete PCM16 sample"
-                );
-                self.item = event["item_id"].as_str().map(str::to_owned);
-                let pcm = bytes.as_chunks::<2>().0.iter().copied();
-                Some(Output::Audio(pcm.map(i16::from_le_bytes).collect()))
-            }
-            "response.done" => {
-                // A late end must not end the reply that came after it.
-                let late = self.response.is_some() && self.response.as_deref() != id;
-                if !late {
-                    self.response = None;
-                }
-                if muted {
-                    self.muted = None;
-                }
-                let status = event["response"]["status"].as_str().unwrap_or_default();
-                let message = format!("The modular runtime could not answer (status: {status})");
-                match status {
-                    "completed" | "cancelled" | "incomplete" => {
-                        (!muted && !late).then_some(Output::Done)
-                    }
-                    "failed" => self.failed(message, muted || late)?,
-                    _ => bail!(message),
-                }
-            }
-            _ => None,
-        })
-    }
-
-    /// One reply failed. `known` if the user stopped it or was already told.
-    fn failed(&self, message: String, known: bool) -> Result<Option<Output>> {
-        Ok((!known).then_some(Output::Failed(message)))
     }
 
     pub fn read(&mut self) -> Result<Option<Value>> {

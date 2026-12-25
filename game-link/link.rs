@@ -1303,7 +1303,7 @@ fn user_message(text: &str) -> Value {
 /// Keep the private connection's full push-to-talk window when replacing turn detection.
 fn reviewed_detection() -> Value {
     json!({"type":"server_vad", "interrupt_response":false, "create_response":false,
-           "silence_duration_ms":crate::voice::MAX_TURN_SAMPLES / 16})
+           "silence_duration_ms":boubou_runtime::audio::MAX_TURN_SAMPLES / 16})
 }
 
 fn function_output(call: &str, output: &str) -> Value {

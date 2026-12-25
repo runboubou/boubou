@@ -1,7 +1,6 @@
 //! Read reply events from the private Windows runner session.
-//! This follows `Session::process` in `runtime/workers/unix.rs`, with two differences:
-//! a runner `error` is reported without its message, which can carry private
-//! details, and typed text turns also produce `response.output_text.delta`.
+//! A runner `error` is reported without its message, which can carry private details.
+//! Typed text turns also produce `response.output_text.delta`.
 
 use crate::gaps::HEARD;
 use anyhow::{Context, Result, bail, ensure};
@@ -227,7 +226,7 @@ mod tests {
 
     #[test]
     fn only_the_muted_reply_is_dropped() {
-        // Like the Unix session, output for another or unknown reply still plays.
+        // Output for another or unknown reply still plays.
         let mut reply = Reply::default();
         let events = run(
             &mut reply,

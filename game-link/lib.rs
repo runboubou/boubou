@@ -7,7 +7,7 @@ mod link;
 #[cfg(any(windows, test, all(target_os = "macos", target_arch = "aarch64")))]
 mod owner;
 #[cfg(any(windows, test, all(target_os = "macos", target_arch = "aarch64")))]
-use boubou_runtime::{gaps, trace::trace, voice};
+use boubou_runtime::{gaps, trace::trace};
 #[cfg(any(windows, test))]
 mod trace;
 
