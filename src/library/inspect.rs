@@ -20,7 +20,7 @@ use std::{
 const CHANGED: &str =
     "The voice changed during inspection. Wait for both files to finish syncing and try again.";
 
-#[derive(PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 struct Version {
     file: (u64, u64, Option<SystemTime>),
     length: u64,
@@ -170,6 +170,7 @@ fn check_recording(bytes: &[u8]) -> Result<()> {
 }
 
 /// One voice exactly as both of its files were when they were read. It keeps no audio and no words.
+#[derive(Clone)]
 pub struct Pinned {
     pub language: (&'static str, &'static str),
     pub reader: Reader,
@@ -182,6 +183,14 @@ pub struct Pinned {
 impl Pinned {
     pub fn reader_name(&self) -> &'static str {
         reader_name(self.reader)
+    }
+
+    /// Whether a file is no longer the one that was read, or cannot be found.
+    pub fn changed(&self) -> bool {
+        let same = |(path, version, _): &(PathBuf, Version, String)| {
+            Version::at(path).is_ok_and(|now| now == *version)
+        };
+        !self.files.iter().all(same)
     }
 
     /// Both files as `Shared` in `packaging/qwen/voice.py` compares them. The device is left out:
