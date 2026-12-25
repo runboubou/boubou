@@ -21,6 +21,8 @@ use std::{
 
 const STOPPED: &str = "Stopped sharing. New requests for the voice are refused.";
 const CHANGED: &str = "The shared voice's files changed, so it is no longer shared. Restart with --share-voice to share the new version.";
+const REFUSED: &str =
+    "The voice runner can no longer read the shared voice, so it is no longer shared.";
 const CLEARED: &str =
     "The voice runner has cleared the recording. To share again, restart with --share-voice.";
 const UNCONFIRMED: &str =
@@ -33,6 +35,8 @@ pub struct Share {
     voice: Pinned,
     /// Set until the voice is withdrawn. A run shares it only once.
     on: AtomicBool,
+    /// Whether the runner refused the voice while it was shared. It then never reads it again.
+    refused: AtomicBool,
     /// What the runner needs to find and check the voice.
     pub(crate) runner: String,
 }
@@ -51,6 +55,7 @@ impl Share {
             id,
             voice: voice.clone(),
             on: AtomicBool::new(true),
+            refused: AtomicBool::new(false),
         })
     }
 
@@ -71,6 +76,13 @@ impl Share {
     pub(super) fn withdrawn_from(&self, head: &[u8]) -> bool {
         let id = self.id.as_bytes();
         !self.on() && head.windows(id.len()).any(|part| part == id)
+    }
+
+    /// Notes whether the reply that starts with `head` refuses the voice. The runner has no other 409.
+    pub(super) fn note_refusal(&self, head: &[u8]) {
+        if head.starts_with(b"HTTP/1.1 409 ") {
+            self.refused.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The voice list `public` with this voice at its end.
@@ -98,7 +110,8 @@ impl Share {
     }
 }
 
-/// Withdraws the shared voice, for the person at the terminal or because its files changed.
+/// Withdraws the shared voice, for the person at the terminal, because its files changed or
+/// because the runner cannot read it.
 #[derive(Clone)]
 pub(super) struct Sharing {
     share: Arc<Share>,
@@ -108,7 +121,8 @@ pub(super) struct Sharing {
 }
 
 impl Sharing {
-    /// Withdraws the voice as soon as one of its files changes, even if nothing reads it.
+    /// Withdraws the voice as soon as one of its files changes, even if nothing reads it, or the
+    /// runner refuses it.
     pub(super) fn watch(share: Arc<Share>, desk: &Arc<Desk>) -> (Self, Receiver<&'static str>) {
         let (news, told) = mpsc::channel();
         let desk = Arc::downgrade(desk);
@@ -117,8 +131,12 @@ impl Sharing {
         // A folder that does not answer holds up only this thread.
         thread::spawn(move || {
             while watching.share.on() && watching.desk().is_some() {
+                // First, because a change of the files can also be why the runner refused.
+                let refused = watching.share.refused.load(Ordering::SeqCst);
                 if watching.share.voice.changed() {
                     watching.withdraw(CHANGED);
+                } else if refused {
+                    watching.withdraw(REFUSED);
                 }
                 thread::sleep(LOOKING);
             }

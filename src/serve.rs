@@ -2238,6 +2238,7 @@ enum Refusal {
     SpeechTranscriptionOnly,
     NotSelected,
     Busy,
+    VoiceUnavailable,
     QueueFull,
     QueueTimeout,
     BodyTooLarge,
@@ -2344,6 +2345,11 @@ impl Refusal {
                 "busy",
                 "Wait for the current request or conversation to finish.",
             ),
+            Self::VoiceUnavailable => (
+                "409 Conflict",
+                "voice_unavailable",
+                "This voice is no longer available. Choose another from /v1/audio/voices.",
+            ),
             Self::BodyTooLarge => (
                 "413 Content Too Large",
                 "body_too_large",
@@ -2383,7 +2389,7 @@ impl Refusal {
         let kind = match self {
             Self::TlsRequired | Self::DeviceDenied | Self::VoiceAccessDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
-            Self::Busy => "conflict_error",
+            Self::Busy | Self::VoiceUnavailable => "conflict_error",
             Self::QueueFull => "rate_limit_error",
             Self::QueueTimeout
             | Self::RunnerUnavailable
@@ -2676,6 +2682,7 @@ fn answer(
                     upload::End::Stalled => Ok(None),
                     upload::End::Unavailable => refuse(Refusal::RunnerUnavailable, &mut stream),
                     upload::End::RunnerTimeout => refuse(Refusal::RunnerTimeout, &mut stream),
+                    upload::End::Withdrawn => refuse(Refusal::VoiceUnavailable, &mut stream),
                     upload::End::ShuttingDown => refuse(Refusal::ShuttingDown, &mut stream),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);

@@ -317,6 +317,51 @@ fn withdrawing_cuts_a_shared_reading_that_has_begun() {
 }
 
 #[test]
+fn a_reading_that_starts_after_the_withdrawal_sends_no_audio() {
+    let runner = Runner::start(true);
+    let (folder, share, door, link) = sharing(&runner);
+    let mut client = reads(&link);
+    let mut speaking = runner.reading("live");
+    let id = share.listed(VOICES);
+    let at = id.find("shared-").unwrap();
+    withdraw(&door);
+    // The runner sends the whole head at once.
+    let start = format!(
+        "HTTP/1.1 200 OK\r\nBoubou-Voice: {}\r\nContent-Length: 8\r\n\r\nRIFF",
+        &id[at..at + 15]
+    );
+    speaking.write_all(start.as_bytes()).unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    api_refusal(&reply, 409, "voice_unavailable");
+    assert!(!reply.contains("RIFF"), "{reply}");
+    fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_voice_that_the_runner_refuses_is_no_longer_shared() {
+    let runner = Runner::start(true);
+    let (folder, share, door, link) = sharing(&runner);
+    let mut client = reads(&link);
+    let mut refusing = runner.reading("live");
+    write!(
+        refusing,
+        "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    drop(refusing);
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 409 "), "{reply}");
+    let refused =
+        "The voice runner can no longer read the shared voice, so it is no longer shared.";
+    assert_eq!([told(&door), told(&door)], [refused, CLEARED]);
+    assert!(!share.on());
+    assert_eq!(list(&link), VOICES);
+    fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn a_runner_that_does_not_confirm_is_replaced_and_the_next_one_still_refuses() {
     let runner = Runner::start(false);
     let (folder, share, door, link) = sharing(&runner);

@@ -54,6 +54,8 @@ pub(super) enum End {
     RunnerTimeout,
     /// The runner could not be reached, or failed before a final status reached the client.
     Unavailable,
+    /// The shared voice was withdrawn before the runner's final status reached the client.
+    Withdrawn,
     /// Boubou stopped before the runner's final status reached the client.
     ShuttingDown,
 }
@@ -208,14 +210,6 @@ impl<'a> Post<'a> {
                 client.head.clear();
                 return Ok(End::ShuttingDown);
             }
-            // Much audio can still be between the runner and a slow client. Closing keeps it back,
-            // and shows the reading is cut short. Without a head, the runner still refuses it.
-            if self
-                .share
-                .is_some_and(|share| share.withdrawn_from(&reply_head))
-            {
-                return Ok(End::Stalled);
-            }
             if refused.is_none() && self.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
                 // The bytes it left behind are still readable, so its end shows only after
@@ -270,10 +264,22 @@ impl<'a> Post<'a> {
                 Ok(None) => return lost(&mut client, io::ErrorKind::UnexpectedEof.into()),
                 Err(error) => return lost(&mut client, error),
             };
-            if !reply.is_empty() {
-                if self.share.is_some() && reply_head.len() < MAX_HTTP_HEAD {
+            if let Some(share) = self.share {
+                if reply_head.len() < MAX_HTTP_HEAD {
                     reply_head.extend_from_slice(reply);
                 }
+                share.note_refusal(&reply_head);
+                // Checked before each write. Much audio can still be between the runner and a slow
+                // client. Closing keeps it back, and shows the reading is cut short.
+                if share.withdrawn_from(&reply_head) {
+                    if client.final_started() {
+                        return Ok(End::Stalled);
+                    }
+                    client.head.clear();
+                    return Ok(End::Withdrawn);
+                }
+            }
+            if !reply.is_empty() {
                 client.write_all(reply)?;
                 client.flush()?;
                 if client.final_started() {

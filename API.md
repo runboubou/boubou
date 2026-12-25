@@ -135,7 +135,7 @@ Use the clone's lowercase name and any `qwen3-tts` model. The first start with a
 - The recording, its words and its name stay on the Mac. During a reading, the voice runner keeps a copy that only the owner's account can open. It deletes this copy afterwards. If the runner crashes, Boubou deletes the copy. Only if Boubou itself is killed or the Mac loses power during a reading can the copy stay in the temporary folder.
 - To withdraw the voice, press W in the terminal, also during a phone call. The ID leaves the voice list at once. Waiting and new requests for it get `409 voice_unavailable`, with or without `strict_voice`. A reading whose audio has begun is cut off: the connection closes before the last chunk or the announced length. No other voice continues it. Audio already sent cannot be recalled.
 - The terminal then says whether the voice runner has cleared the recording. If the runner does not confirm it, Boubou replaces the runner. Requests fail with `503 runner_unavailable` until the new one is ready.
-- If either file of the voice changes, Boubou notices within about a second, says so in the terminal and withdraws the voice in the same way. A change of its permissions or Finder tags counts too.
+- If either file of the voice changes, Boubou notices within about a second, says so in the terminal and withdraws the voice in the same way. A change of its permissions or Finder tags counts too. Boubou does the same if the voice runner refuses the voice, for example because the disk is full.
 - A withdrawn voice stays withdrawn. To share it again, restart `boubou serve`.
 
 #### Inspect a local voice
@@ -613,7 +613,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 401 `invalid_api_key` | Use the key from `serve`. It prints the key or, as a service, the path of its key file. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. On other models, `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
-| 409 `voice_unavailable` | The owner withdrew the [shared voice](#share-a-local-voice) or its files changed. Choose another one from [the list](#voice-access), or ask the owner to restart `boubou serve`. |
+| 409 `voice_unavailable` | The owner withdrew the [shared voice](#share-a-local-voice), its files changed, or the voice runner could not read it. Choose another one from [the list](#voice-access), or ask the owner to restart `boubou serve`. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
 | 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
 | 413 `file_too_large` | Send a recording file of at most 25 MiB. |
