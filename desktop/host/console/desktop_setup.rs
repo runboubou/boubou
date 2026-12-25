@@ -40,6 +40,7 @@ pub(crate) enum Setup {
 
 impl Setup {
     /// Beside BouBou's name.
+    #[cfg(windows)]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Checking | Self::CheckingFiles => "Checking",
