@@ -941,7 +941,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 messages.append(UserMessage(content))
         chat.TransformersUserMessage = UserMessage
         chat._append_user_message = append_user_message
-        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None, _model_history_locked=None, copy=None)
+        chat.Chat = types.SimpleNamespace(has_incomplete_tool_batch=None, _model_history_locked=None, copy=None,
+                                          to_responses_api_chat=None, to_transformers_chat=None)
         chat.make_user_message = None
         def append_user_input(messages, content):
             if messages and messages[-1]["role"] == "user":
@@ -968,7 +969,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         llm.base_openai_compatible_language_model = types.SimpleNamespace(
             PROVIDER_FAILURE_FALLBACK="Sorry.", sent_tokenize_preserving_markdown_code=lambda text, split: [text])
         llm.language_model = types.SimpleNamespace(sent_tokenize_preserving_markdown_code=lambda text, split: [text])
-        for name in ("base_openai_compatible_language_model", "language_model"):
+        llm.utils = types.SimpleNamespace(WHISPER_LANGUAGE_TO_LLM_LANGUAGE={})
+        for name in ("base_openai_compatible_language_model", "language_model", "utils"):
             sys.modules[f"speech_to_speech.LLM.{name}"] = getattr(llm, name)
         llm.text_prompt = types.SimpleNamespace(TEXT_SYSTEM_PROMPT_TAIL="## Text Rules\n- Use markdown.\n")
         voice_prompt.build_voice_system_prompt = lambda *a, **kw: voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
@@ -1012,7 +1014,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         for name in ("fastapi", "fastapi.responses", "nltk", "numpy",
                      "rich", "rich.errors", "rich.text", "soundfile", "soxr", "starlette", "starlette.datastructures", "starlette.exceptions",
                      "starlette.formparsers", "starlette.requests", "speech_to_speech.api",
-                     "speech_to_speech.pipeline",
+                     "speech_to_speech.pipeline", "speech_to_speech.speech_languages",
                      "speech_to_speech.pipeline.console", "speech_to_speech.pipeline.events",
                      "speech_to_speech.pipeline.messages", "speech_to_speech.STT",
                      "speech_to_speech.STT.base_stt_handler", "speech_to_speech.STT.transcription_notifier",
