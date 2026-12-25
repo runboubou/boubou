@@ -533,8 +533,13 @@ fn models_that_an_uninstall_kept_are_checked_and_reused() {
         [&missing[..], &[f.asked("vad/smart-turn.onnx")]].concat()
     );
 
-    // Another version takes them too.
+    // They also stay if the next installation did not finish, and another version takes them too.
     uninstall();
+    f.site().limit = Some(0);
+    f.install().unwrap_err();
+    uninstall();
+    assert_eq!(f.names(), [format!("{}.partial", &f.pin()[..16])]);
+    f.site().limit = None;
     let mut new = files();
     new.insert("py/python.exe", b"another python".to_vec());
     f.site().publish(&new, regular);

@@ -215,10 +215,11 @@ whether to keep them. **Cancel** changes nothing. While a game uses BouBou, it
 refuses to uninstall.
 
 The app, its settings, logs, reports, caches and unfinished downloads are removed.
-Kept models stay in `%LOCALAPPDATA%\BouBou` with their notices. A new installation
-checks them and downloads only what is missing. Your games, saves, personal voices,
-`~/.boubou/apps` and files that BouBou did not make are never touched. If you turned
-BouBou off in Windows Startup apps, Windows remembers that.
+Kept models stay in `%LOCALAPPDATA%\BouBou` with their notices, also those of an
+installation that did not finish. A new installation checks them and downloads only
+what is missing. Your games, saves, personal voices, `~/.boubou/apps` and files that
+BouBou did not make are never touched. If you turned BouBou off in Windows Startup
+apps, Windows remembers that.
 
 A script can uninstall without a window. It keeps the models unless told otherwise:
 

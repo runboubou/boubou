@@ -41,15 +41,19 @@ const LOCKS: [&str; 2] = ["startup.lock", "desktop.lock"];
 
 /// The size of the downloaded models that `remove` can keep.
 pub(crate) fn models(data: &Path) -> u64 {
-    let mut total = size_of_all(decision_files(&data.join(DECISION)));
-    for release in releases(&data.join(RELEASES)).filter(|release| !partial(release)) {
-        let runner = release.join(RUNNER);
-        total += size_of_all(items(&runner).filter(|path| {
-            let name = path.file_name().unwrap_or_default();
-            name != CHECKED && PROGRAMS.iter().all(|program| name != *program)
-        }));
+    if !is_folder(data).unwrap_or(false) {
+        return 0;
     }
-    total
+    let runners = releases(&data.join(RELEASES)).map(|release| release_models(&release));
+    size_of_all(decision_files(&data.join(DECISION))) + runners.sum::<u64>()
+}
+
+/// While a release is installed again or repaired, its models are in the `.partial` folder.
+fn release_models(release: &Path) -> u64 {
+    size_of_all(items(&release.join(RUNNER)).filter(|path| {
+        let name = path.file_name().unwrap_or_default();
+        name != CHECKED && PROGRAMS.iter().all(|program| name != *program)
+    }))
 }
 
 /// Removes the data in `data`, and returns what could not be deleted, usually because it is in
@@ -94,7 +98,7 @@ fn remove_with(
     let home = data.join(RELEASES);
     if sweep.enters(&home) {
         for release in releases(&home) {
-            sweep.release(&release, keep_models && !partial(&release));
+            sweep.release(&release, keep_models && release_models(&release) > 0);
         }
         sweep.clear(&home, |name| ["lock", "tested"].contains(&name));
     }
@@ -206,11 +210,12 @@ impl<D: Fn(&Path) -> io::Result<()>> Sweep<D> {
         if !keep_models {
             self.remove(&runner);
             self.clear(release, |name| name == INDEX || is_piece(name));
-        } else if self.enters(&runner) {
-            // Without the last one, the next installation hashes the models that stay.
-            for name in PROGRAMS.into_iter().chain([CHECKED]) {
-                self.remove(&runner.join(name));
-            }
+            return;
+        }
+        self.clear(release, is_piece);
+        // Without the last one, the next installation hashes the models that stay.
+        for name in PROGRAMS.into_iter().chain([CHECKED]) {
+            self.remove(&runner.join(name));
         }
     }
 }
@@ -222,10 +227,6 @@ fn releases(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
         let id = id.strip_suffix(".partial").unwrap_or(id);
         id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
-}
-
-fn partial(release: &Path) -> bool {
-    name(release).ends_with(".partial")
 }
 
 fn decision_files(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {

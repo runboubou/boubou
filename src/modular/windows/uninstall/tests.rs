@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const ID: &str = "0123456789abcdef";
 
 /// Everything that BouBou makes, and is gone after every uninstall.
-const OURS: [&str; 31] = [
+const OURS: [&str; 30] = [
     "desktop.lock",
     "startup.lock",
     "link.lock",
@@ -28,10 +28,9 @@ const OURS: [&str; 31] = [
     "runner/0123456789abcdef/runner/llm/llama-server.exe",
     "runner/fedcba9876543210.partial/index",
     "runner/fedcba9876543210.partial/index.etag",
-    "runner/fedcba9876543210.partial/index.json",
     "runner/fedcba9876543210.partial/runner.tar.gz.64",
     "runner/fedcba9876543210.partial/runner.tar.gz.64.etag",
-    "runner/fedcba9876543210.partial/runner/model/qwen.gguf",
+    "runner/fedcba9876543210.partial/runner/py/python.exe",
     "decision.download/lock",
     "decision.download/model.safetensors",
     "decision.download/model.safetensors.etag",
@@ -40,16 +39,20 @@ const OURS: [&str; 31] = [
 ];
 
 /// Five bytes each, with the notices and the index that belong to them.
-const MODELS: [&str; 7] = [
+const MODELS: [&str; 8] = [
     "runner/0123456789abcdef/runner/model/qwen.gguf",
     "runner/0123456789abcdef/runner/stt/model.safetensors",
     "runner/0123456789abcdef/runner/tts/alba.safetensors",
     "runner/0123456789abcdef/runner/notices/LICENSE",
+    "runner/fedcba9876543210.partial/runner/model/qwen.gguf",
     "decision/LICENSE",
     "decision/NOTICE",
     "decision/model.safetensors",
 ];
-const KEPT_INDEX: &str = "runner/0123456789abcdef/index.json";
+const INDEXES: [&str; 2] = [
+    "runner/0123456789abcdef/index.json",
+    "runner/fedcba9876543210.partial/index.json",
+];
 
 /// Beside and between them, and not made by BouBou.
 const OTHERS: [&str; 16] = [
@@ -143,12 +146,11 @@ fn sorted(files: &[&[&str]]) -> Vec<String> {
 
 #[test]
 fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_them() {
-    let index = [KEPT_INDEX];
     for others in [&[][..], &OTHERS] {
-        let data = Data::new(&[&OURS, &MODELS, &index, others]);
+        let data = Data::new(&[&OURS, &MODELS, &INDEXES, others]);
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
         assert!(data.remove(true).is_empty());
-        assert_eq!(data.files(), sorted(&[&MODELS, &index, others]));
+        assert_eq!(data.files(), sorted(&[&MODELS, &INDEXES, others]));
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
 
         assert!(data.remove(false).is_empty());
@@ -163,7 +165,7 @@ fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_the
 
 #[test]
 fn without_models_there_is_nothing_to_keep() {
-    let data = Data::new(&[&OURS, &[KEPT_INDEX]]);
+    let data = Data::new(&[&OURS, &INDEXES]);
     assert_eq!(models(&data.folder), 0);
     assert!(data.remove(true).is_empty());
     assert!(!data.folder.exists());
@@ -187,7 +189,7 @@ fn a_link_goes_and_what_it_leads_to_stays() {
         "decision",
         "decision.download",
     ] {
-        let data = Data::new(&[&OURS, &MODELS, &[KEPT_INDEX]]);
+        let data = Data::new(&[&OURS, &MODELS, &INDEXES]);
         let target = data.outside.join("target");
         fs::rename(data.folder.join(link), &target).unwrap();
         let before: Vec<_> = items(&target).collect();
@@ -214,6 +216,7 @@ fn a_data_folder_that_is_a_link_is_left_alone_and_reported() {
     let data = Data::new(&[&OURS, &MODELS]);
     let link = data.outside.join("link");
     link_folder(&data.folder, &link);
+    assert_eq!(models(&link), 0);
     let left = remove(&link, false, Duration::ZERO, ());
     assert_eq!(left.iter().collect::<Vec<_>>(), [&link]);
     assert!(link.symlink_metadata().is_ok());
@@ -227,7 +230,7 @@ fn files_in_use_are_reported_and_stop_nothing_else() {
         "logs/boubou.log",
         "runner/0123456789abcdef/runner/py/python.exe",
     ];
-    let data = Data::new(&[&OURS, &MODELS, &[KEPT_INDEX]]);
+    let data = Data::new(&[&OURS, &MODELS, &INDEXES]);
     let paths = locked.map(|file| data.folder.join(file));
     #[cfg(windows)]
     let _open = {
@@ -261,7 +264,7 @@ fn a_file_that_is_free_soon_goes() {
     let tries = std::cell::Cell::new(0);
     let wait = Duration::from_secs(20);
     let left = remove_with(&data.folder, false, wait, (), |path| {
-        if name(path) == "python.exe" && tries.replace(tries.get() + 1) < 2 {
+        if name(path) == "llama-server.exe" && tries.replace(tries.get() + 1) < 2 {
             return Err(ErrorKind::PermissionDenied.into());
         }
         fs::remove_file(path).or_else(|_| fs::remove_dir(path))
