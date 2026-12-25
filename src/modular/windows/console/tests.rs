@@ -559,7 +559,7 @@ fn a_press_during_a_reply_interrupts_it_and_the_take_is_answered() {
     let (result, out) = hold_talk(&mut runner, &mut voice, base, &input);
     assert_eq!(result.unwrap_err().to_string(), "end");
     assert_eq!(out, "One [interrupted]\nYou: Count to two.\nOne, two.\n");
-    assert_eq!(runner.script.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(runner.script.sent, [crate::gaps::cancel(true)]);
     assert_eq!(runner.script.recordings, [spoken(100, 300)]);
 }
 

@@ -1012,7 +1012,7 @@ fn speech_heard_during_a_reply_does_not_mute_it() {
 
 fn cancels(sent: &[Value]) -> usize {
     sent.iter()
-        .filter(|event| **event == json!({"type":"response.cancel"}))
+        .filter(|event| **event == crate::gaps::cancel(true))
         .count()
 }
 
@@ -1044,7 +1044,7 @@ fn a_press_cancels_a_generating_reply_once_and_drops_its_speech() {
     );
     let played = sink.played.len();
     assert!(talk.press(&mut runner, &mut sink).unwrap());
-    assert_eq!(runner.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(runner.sent, [crate::gaps::cancel(true)]);
     assert_eq!(sink.pending, 0);
     // Late output of the cancelled reply is dropped. A second press cuts nothing.
     runner
@@ -1103,7 +1103,7 @@ fn a_reply_created_while_the_key_is_held_is_cancelled_once() {
         .map(Ok),
     );
     assert!(drain(&mut talk, &mut runner, &mut sink).is_empty());
-    assert_eq!(runner.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(runner.sent, [crate::gaps::cancel(true)]);
     assert!(sink.played.is_empty());
     assert!(talk.idle(&sink).unwrap());
     // After the release, the answer to the recording plays.

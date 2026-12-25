@@ -264,7 +264,7 @@ fn the_press_that_opens_the_microphone_also_cuts_the_reply() {
     assert!(rig.mic.cut_first.get());
     assert!(rig.voice.busy());
     assert_eq!(rig.tick(110), None);
-    assert_eq!(rig.runner.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(rig.runner.sent, [crate::gaps::cancel(true)]);
     assert_eq!(rig.mic.opens.get(), 1);
 
     // It also cuts a finished reply that only the speaker still has.
@@ -1737,7 +1737,7 @@ fn a_microphone_that_does_not_open_says_why() {
     assert_eq!(rig.tick(300), None);
     assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
     assert_eq!(rig.mic.opens.get(), 1);
-    assert_eq!(rig.runner.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(rig.runner.sent, [crate::gaps::cancel(true)]);
     // Nothing is left held: a later typed turn's reply plays.
     let done = json!({"type":"response.done","response":{"id":"a","status":"cancelled"}});
     rig.runner.events.push_back(Ok(done));
@@ -1753,7 +1753,7 @@ fn a_microphone_that_does_not_open_says_why() {
         rig.poll();
     }
     assert_eq!(rig.sink.0.played, [1, 2]);
-    let cancel = json!({"type":"response.cancel"});
+    let cancel = crate::gaps::cancel(true);
     assert_eq!(rig.runner.sent.iter().filter(|e| **e == cancel).count(), 1);
 }
 

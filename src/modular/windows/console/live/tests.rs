@@ -128,7 +128,7 @@ impl Bench {
         self.runner
             .sent
             .iter()
-            .filter(|event| **event == json!({"type":"response.cancel"}))
+            .filter(|event| **event == crate::gaps::cancel(true))
             .count()
     }
 

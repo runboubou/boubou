@@ -113,7 +113,7 @@ fn done(id: &str, status: &str) -> Value {
 
 fn cancels(sent: &[Value]) -> usize {
     sent.iter()
-        .filter(|event| **event == json!({"type":"response.cancel"}))
+        .filter(|event| **event == crate::gaps::cancel(true))
         .count()
 }
 
