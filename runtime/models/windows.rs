@@ -636,7 +636,7 @@ impl Component {
     #[cfg(any(windows, test))]
     pub(crate) fn game_memory() -> u64 {
         Self::Speech.memory(&[])
-            + Self::transcription_memory((crate::voice::MAX_TURN_SAMPLES / 16_000) as u64)
+            + Self::transcription_memory((crate::audio::MAX_TURN_SAMPLES / 16_000) as u64)
     }
 
     fn files(self) -> [&'static str; 4] {
