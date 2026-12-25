@@ -109,6 +109,7 @@ fn remove_with(
     for name in SETUP {
         sweep.remove(&data.join(name));
     }
+    sweep.clear(data, |name| name == "api-key");
     sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
     sweep.shared(data);
 
