@@ -1223,8 +1223,12 @@ def _check_mlx_blocks(text, calls, lm):
         while marker := _BLOCK.search(text):
             if marker[0] == lm.ENTER_CODE:
                 source, end, text = text[marker.end():].partition(lm.END_CODE)
-                node = ast.parse(source.strip(), mode="eval").body
                 call = next(calls)
+                source = source.strip()
+                # Qwen sometimes writes "function name(...)" where the SDK reads "name(...)".
+                if source.startswith(f"function {call.name}("):
+                    source = source.removeprefix("function ")
+                node = ast.parse(source, mode="eval").body
                 if not end or not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
                     raise ValueError
                 # Keep the pin's positional binding and parameter aliases. Neither

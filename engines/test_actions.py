@@ -915,7 +915,10 @@ class Decisions(unittest.TestCase):
         second = '<tool_call>{"name":"lookup","arguments":{"n":2}}</tool_call>'
         self.assertEqual([json.loads(t.arguments) for chunk in native(first + second) for t in chunk.tools],
                          [{"n": 1}, {"n": 2}])
+        prefixed = "<code>function lookup(n=7)</code>"
+        self.assertEqual(self.mlx_reply([prefixed], [LOOKUP]), ("", [("lookup", {"n": 7})]))
         for bad in ('<code>lookup(n=1,n=9)</code>', '<code>lookup(1,target=9)</code>',
+                    '<code>function lookup(n=1,n=9)</code>', '<code>ignore lookup(n=1)</code>',
                     second.replace('"n":2', '"n":1,"n":9'), second.replace('"n":2', '"n":1,"target":9'),
                     '<tool_call>{"name":"lookup","arguments":"{\\"n\\":1,\\"n\\":9}"}</tool_call>',
                     '<code>lookup(n=2)', '<tool_call>{"name":"lookup"'):
