@@ -186,35 +186,46 @@ building, or none:
 
 A wrong value fails the build. Both addresses must use HTTPS, except in a debug
 build. Without the variables, an ordinary launch prepares nothing and answers no
-game. No workflow sets them yet, so this includes the signed installer.
+game.
 
-The app checks the PC first and requests nothing if BouBou cannot run on it. It
-then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a
-download, tries one reply without a microphone or sound. Games that say hello
-meanwhile are told to wait and link afterwards. The app shows no notification.
-Its menu says **Checking**, **Preparing** with the size of the
-download, **Testing** or **Ready**, and offers **Pause** and **Resume**. A pause
-lasts until **Resume**, also after a restart. If something fails, the menu says
-why and offers **Try again**, or **Repair** for damaged files. Each launch checks
-the files and replaces damaged ones.
+[windows-installer.yml](../../../.github/workflows/windows-installer.yml) signs and
+packs the runner first, and then builds the app for exactly that runner at
+`https://dl.runboubou.com/windows/<version>/`. To publish a version, upload
+`BouBou-Setup.exe`, `runner.tar.gz` and `index.json` of one run there, and never
+change them: an app refuses the runner of another run. The archive is over 5 GiB, so
+Cloudflare R2 needs a multipart upload.
+
+The app checks the PC first and requests nothing if BouBou cannot run on it. Its
+menu then says **Standby**, and it downloads nothing until a game says hello and
+sends a status. From then on, also after a restart, it downloads what is missing
+to `%LOCALAPPDATA%\BouBou\runner` and, after a download, tries one reply without
+a microphone or sound. It leaves out `stt/`, about 2.5 GB unpacked, because it
+offers no held speech. Games that say hello meanwhile are told to wait and link
+afterwards. The app shows no notification. Its menu says **Checking**,
+**Preparing** with the size of the download, **Testing** or **Ready**, and offers
+**Pause** and **Resume**. A pause lasts until **Resume**, also after a restart.
+If something fails, the menu says why and offers **Try again**, or **Repair** for
+damaged files. Each launch checks the files and replaces damaged ones.
 
 The app keeps a log of at most 768 KiB in `%LOCALAPPDATA%\BouBou\logs`: versions,
 steps, error codes, the runner's exit status, where a panic happened and how long
 replies took. It has no speech, text, app names or paths, and BouBou uploads
 nothing.
 
-Until the runner is ready, a small window shows the same with a progress bar. It
+Until the runner is ready, a small window shows the same with a progress bar, the
+graphics card, also one that BouBou cannot run on, and **Start with Windows**. It
 opens when a person starts the app, but not when Windows or a silent Setup does,
 which pass `--background`. **Run in background**, Esc and closing hide it, and
 the setup goes on. Start the app again or choose **Show setup** in the menu to
-bring it back. It closes by itself once BouBou is ready.
+bring it back. It closes by itself once BouBou is ready. From then on that row is
+**Show status**, with the connected app beside it, and the window has the full name.
 
 An ordinary launch offers typing and spoken replies, but
 [no voice](#answer-games-from-the-desktop-app).
 
 ### Uninstall the desktop app
 
-Quit the game, then open Windows Settings > Apps > Installed apps > BouBouApp and
+Quit the game, then open Windows Settings > Apps > Installed apps > BouBou and
 choose **Uninstall**. BouBou says how large the downloaded models are and asks
 whether to keep them. **Cancel** changes nothing. While a game uses BouBou, it
 refuses to uninstall.
@@ -289,9 +300,9 @@ BouBou knows and for apps with an [approved program](#let-an-app-in-the-shared-f
 A game started through `java.exe` is not recognized, and its runner stops with
 the conversation.
 
-Type in the game, or hold Right Ctrl there to speak and release it when done.
+Type in the game, or hold the game's talk key to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
-here too. Voice requires a mod that supports [talk-key reports](../../../docs/link.md#report-the-talk-key)
+here too. Voice requires a mod that [names its talk key](../../../docs/link.md#name-and-report-the-talk-key)
 and the app's own program in front. For Project Zomboid that is
 `ProjectZomboid64.exe`. An app in the shared folder needs an
 [approved program](#let-an-app-in-the-shared-folder-use-voice). BouBou offers voice
@@ -349,7 +360,7 @@ A game can ask for [action assistance](../../../docs/link.md#optional-decision-m
 After the first request from a game that is not paused, the app downloads about
 600 MB in the background. The game can chat meanwhile and gets assistance when
 the files are verified and loaded. While they load, for up to ten seconds,
-Right Ctrl does nothing. They stay in
+the talk key does nothing. They stay in
 `%LOCALAPPDATA%\BouBou\decision`, so later sessions need no download.
 
 On a card older than RTX 30, the graphics driver compiles the model's GPU code
@@ -607,6 +618,10 @@ and Velopack with the crates in it. [licenses.py](../../../desktop/packaging/win
 them with the [list](../../../desktop/packaging/windows/licenses.json) for a crate
 without a text. The Setup checks on a pull request and the release both refuse a
 package with other members or bytes than these. `resolved` reads this list too.
+
+[LICENSE-windows.txt](../../../desktop/packaging/windows/LICENSE-windows.txt) in the app
+package holds what users accept for the files of Microsoft, Intel and NVIDIA. Link it
+wherever people download BouBou for Windows, and update it when such a file is added.
 
 **Licenses** in the BouBou menu opens the folder beside the app, and `py/licenses`
 of the runner once it is installed.

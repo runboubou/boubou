@@ -9,7 +9,10 @@ use super::{
     startup::{self, Keys, delete, delete_empty, texts, wide, write_text},
     voice,
 };
-use crate::windows::uninstall::{models, remove};
+use crate::windows::{
+    uninstall::{models, remove},
+    verify::size,
+};
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Write},
@@ -208,15 +211,6 @@ fn choose(models: u64) -> Option<bool> {
     }
 }
 
-fn size(bytes: u64) -> String {
-    let megabytes = bytes.div_ceil(1_000_000);
-    if megabytes < 1000 {
-        format!("{megabytes} MB")
-    } else {
-        format!("{}.{} GB", megabytes / 1000, megabytes % 1000 / 100)
-    }
-}
-
 /// Names what could not be deleted.
 fn report(left: &[PathBuf], data: &Path, silent: bool) {
     const SHOWN: usize = 5;
@@ -325,16 +319,5 @@ mod tests {
     #[test]
     fn a_copy_that_is_not_installed_does_not_register_itself() {
         assert!(register().is_err());
-    }
-
-    #[test]
-    fn a_size_is_never_zero() {
-        for (bytes, text) in [
-            (1, "1 MB"),
-            (600_000_000, "600 MB"),
-            (6_250_000_000, "6.2 GB"),
-        ] {
-            assert_eq!(size(bytes), text);
-        }
     }
 }

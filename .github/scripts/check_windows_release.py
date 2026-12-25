@@ -56,7 +56,7 @@ def main():
         public = scratch / "public"
         public.mkdir()
         shutil.copyfile(setup, public / release.BOUBOU_SETUP)
-        target = f"{public_files.RELEASES}/v{stage.cargo_version()}/{release.BOUBOU_SETUP}"
+        target = f"{public_files.DOWNLOADS}/{stage.cargo_version()}/{release.BOUBOU_SETUP}"
         approved = {release.BOUBOU_SETUP: stage.digest_file(setup)}
         stage.require(public_files.check(public, target, inventory, approved) == stage.digest_file(setup),
                       "The player would get another Setup")

@@ -19,7 +19,7 @@ from bundle_data import install
 
 HERE = Path(__file__).resolve().parent
 RELEASE = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/"
-# Boubou's own scripts, page and voice data ship in the npm package beside the binary, not in the runner,
+# Boubou's own scripts, page and voice data ship beside the binary, not in the runner,
 # so changing them never rebuilds or re-downloads the runner. They find the runner from its interpreter.
 APP = ["voice.py", "boubou_actions.py", "boubou_decision.py", "pocket_speech.py", "mac.py", "cuda.py", "runtimes.json", "clone.html", "voices"]
 TARGETS = {
@@ -29,8 +29,8 @@ TARGETS = {
         "lock": "requirements-macos.lock",
         # The build checks the runner with these scripts from this folder.
         "entries": ["voice.py", "mac.py"],
-        # A release reuses the published runner, and its check of every profile, while this digest holds,
-        # so the digest also covers how the runner is built and checked.
+        # Pull requests reuse the runner of main while this digest holds, so it also covers how the runner
+        # is built and checked.
         "tools": ["build_runner.py", "smoke.py"],
         "imports": "kittenml.kittentts_legacy.onnx_model, mlx.core, omnivoice, pocket_tts, sounddevice, speech_to_speech.cli",
         "device": "mlx.core.default_device()",

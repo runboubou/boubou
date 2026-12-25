@@ -1,6 +1,6 @@
 name: Packages
 
-# A pull request that changes the modular runtime builds and checks both platforms' packages, unless all changes
+# A pull request that changes the modular runtime builds and checks both platforms' archives, unless all changes
 # are Windows-only. It loads no model: after the merge the team's own Mac loads two voices, and a release loads them
 # in qwen-macos.yml. Linux and the Mac wait for nothing from each other. Quality covers the Rust side.
 #
@@ -18,10 +18,6 @@ on:
       - 'src/modular/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
-      - '.github/scripts/check_npm_and_native.py'
-      - 'docs/native.md'
-      - 'packaging/cli.cjs'
-      - 'src/update.rs'
   push:
     branches: [main]
     paths:
@@ -33,10 +29,6 @@ on:
       - 'src/modular/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
-      - '.github/scripts/check_npm_and_native.py'
-      - 'docs/native.md'
-      - 'packaging/cli.cjs'
-      - 'src/update.rs'
 
 permissions:
   contents: read
@@ -81,18 +73,16 @@ jobs:
           cargo build --locked --release --bin boubou
           cp target/release/boubou "$RUNNER_TEMP/linux/"
           wait "$lock"
-      - name: Package it, check it without Node before and after relocation, and beside npm's published version
+      - name: Package it, and check it before and after relocation
         run: |
           set -euo pipefail
-          python3 -B packaging/build-macos.py --format both --linux "$RUNNER_TEMP/linux"
-          version=$(jq -er .version packaging/package.json)
-          # The package must not need the folder that built it.
+          python3 -B packaging/build-macos.py --linux "$RUNNER_TEMP/linux"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          # The archive must not need the folder that built it.
           mv target "$RUNNER_TEMP/"
           dist="$RUNNER_TEMP/target/dist/$(git rev-parse HEAD | cut -c 1-7)"
-          tar -tzf "$dist/boubou-linux-x64-$version.tgz" | grep -Fx package/qwen/cuda.py
-          read -r -a locks <<< "$(cd "$RUNNER_TEMP/linux/qwen" && sha256sum runtime.json models.json | cut -d ' ' -f 1 | paste -sd ' ')"
-          python3 -B packaging/qwen/smoke_native_cli.py "$dist/native/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
-          python3 -B .github/scripts/check_npm_and_native.py "$dist"
+          read -r -a locks <<< "$(cd "$RUNNER_TEMP/linux/qwen" && sha256sum runtime.json models.json | cut -d ' ' -f 1 | paste -sd ' ' -)"
+          python3 -B packaging/qwen/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
 
   # Whether a hosted Mac has to run the checks.
   scope:
@@ -158,7 +148,7 @@ jobs:
         with:
           key: qwen-mac-${{ steps.kept.outputs.key }}
           path: ${{ runner.temp }}/kept
-      - name: Build the packages
+      - name: Build the archive
         run: bash .github/scripts/check_mac_packages.sh build "$RUNNER_TEMP"
-      - name: Check them without models
+      - name: Check it without models
         run: bash .github/scripts/check_mac_packages.sh check "$RUNNER_TEMP"

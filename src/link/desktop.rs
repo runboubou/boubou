@@ -5,6 +5,33 @@ use crate::trace::Refusal;
 
 const IN_USE: &str = "BouBou is in use.";
 
+/// The model set that a desktop app downloads unless an app names others. The Windows runner has
+/// no other.
+pub(crate) const PROFILE: &str = "pocket-tts:english_2026-10";
+
+/// The first model set in `asked` that the desktop app of this system offers and this computer
+/// has the memory for.
+fn choose(asked: &[String]) -> Result<&'static str, protocol::Refusal> {
+    #[cfg(windows)]
+    let chosen = asked.iter().any(|id| id == PROFILE).then_some(PROFILE);
+    #[cfg(windows)]
+    let chosen = chosen.ok_or(None);
+    #[cfg(unix)]
+    let chosen = crate::profiles::for_app(asked, crate::onboarding::memory());
+    chosen.map_err(|least: Option<u64>| match least {
+        Some(gib) => protocol::Refusal::new(
+            Code::BelowMinimum,
+            format!(
+                "Use this app on a computer with {gib} GB of memory or more. Its models need that."
+            ),
+        ),
+        None => protocol::Refusal::new(
+            Code::UnsupportedModel,
+            "Update BouBou and this app: this BouBou has none of the models that the app uses.",
+        ),
+    })
+}
+
 #[cfg(any(windows, test))]
 pub(super) mod key;
 
@@ -51,7 +78,8 @@ pub(crate) fn find_games(mailboxes: &mut Mailboxes, games: &mut Vec<Game>) {
             watching[index] = true;
         } else if app_id.is_none() || games.len() < finder::LISTED {
             let mailbox = Mailboxes::one(folder.into(), app_id.map(Into::into));
-            if let Ok(game) = Game::new(mailbox, Ready::waiting()) {
+            if let Ok(mut game) = Game::new(mailbox, Ready::waiting()) {
+                game.link.choose = Some(choose);
                 games.push(game);
                 watching.push(true);
             }
@@ -354,8 +382,16 @@ impl Game {
         current.confirm_talk_key(voice);
     }
 
+    /// The model set that the app here chose, or the default one.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn profile(&self) -> &'static str {
+        let epoch = self.link.epoch.as_ref();
+        epoch.and_then(|epoch| epoch.profile).unwrap_or(PROFILE)
+    }
+
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    pub(crate) fn activate_text(&mut self, profile: &'static str) {
+    pub(crate) fn activate_text(&mut self) {
+        let profile = self.profile();
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
@@ -363,7 +399,7 @@ impl Game {
             epoch.decision_gate = DecisionGate::WaitingForFiles;
         }
         let voices = crate::modular::Voices::default().for_apps(profile, false, &[]);
-        let ready = Ready::modular(profile, voices);
+        let ready = Ready::modular(profile, profile, voices);
         epoch.promote(&ready, &mut self.link.out, Instant::now());
         // The desktop takes no held speech.
         epoch.welcome.voice = Some(false);
@@ -389,18 +425,19 @@ impl Game {
         .then_some(&epoch.hello.game)
     }
 
-    /// The app whose held speech may be taken, and until when: two seconds after its latest
-    /// status was read. Without a newer status that time passes by itself, so another thread can
-    /// keep the answer. `None` if the app's welcome offers no voice.
+    /// The app whose held speech may be taken, the key it named for that, and until when: two
+    /// seconds after its latest status was read. Without a newer status that time passes by
+    /// itself, so another thread can keep the answer. `None` if the app's welcome offers no voice
+    /// or the app names no key now.
     #[cfg(any(windows, test))]
-    pub(crate) fn talk_until(&self) -> Option<(App<'_>, Instant)> {
+    pub(crate) fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
         let app = App::of(self.link.app_id.as_deref(), &epoch.hello.game);
         let status = epoch.game.as_ref()?;
         epoch
             .key_eligible(Instant::now())
-            .then_some((app, status.at + STALE))
+            .then_some((app, status.talk_key?, status.at + STALE))
     }
 
     /// Fence evidence when the old operating grant lapses, before a fresh status can hide it.

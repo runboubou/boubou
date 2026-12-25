@@ -1,6 +1,6 @@
-## Command line without Node.js
+# Check a standalone CLI archive
 
-`npx boubou` works as before. The archives below hold the same program for people without Node.js. An archive copy does not say when a newer version exists. [Moving from npm to the native command line](https://github.com/runboubou/boubou/blob/main/docs/native.md) shows how to install it for good, update it and go back.
+These commands are for release testing while distribution review is pending. CI uses local files in place of the download URLs.
 
 ### Mac with Apple silicon
 
@@ -39,7 +39,3 @@ sha256sum -c boubou-VERSION-linux-x64.tar.gz.sha256 && tar -xzf boubou-VERSION-l
 ```sh
 ./boubou-VERSION-linux-x64/boubou --version
 ```
-
-## With npm 12
-
-BouBou 0.1.0-beta.22 and older cannot update themselves with npm 12. Run `npm install --global boubou@latest` once, or `npx boubou@latest` if you use npx. Later versions update themselves again.

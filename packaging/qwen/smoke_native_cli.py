@@ -112,13 +112,13 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
             "invalid model manifest")
     build = json.loads((root / "BUILD.json").read_bytes())
     expected = {
-        "format": "native", "channel": "development", "version": version,
+        "channel": "development", "version": version,
         "source_commit": source, "source_url": f"https://github.com/runboubou/boubou/commit/{source}",
         "target": BUILD["NATIVE_TARGETS"][platform], "cargo_lock_sha256": sha256(ROOT / "Cargo.lock"),
         "binary_sha256": checksums["boubou"], "public_distribution_review": "pending",
     }
-    require(isinstance(build, dict) and all(build.get(key) == value for key, value in expected.items())
-            and not {"node", "npm"} & build.keys(), "native BUILD receipt mismatch")
+    require(isinstance(build, dict) and all(build.get(key) == value for key, value in expected.items()),
+            "native BUILD receipt mismatch")
     mac_fields = {"rustc", "clang", "sdk", "signing", "notarization", "another_mac_acceptance", "profiles"}
     if platform == "darwin-arm64":
         require(all(build.get(key) for key in mac_fields) and build["profiles"] == catalog(platform),
@@ -260,8 +260,6 @@ def main():
         for path in (cwd, home, voices):
             path.mkdir()
         env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(cache), "BOUBOU_VOICES_DIR": str(voices)}
-        if "HTTPS_PROXY" in os.environ:  # Inside deny_npm.py, downloads work only through its proxy.
-            env["HTTPS_PROXY"] = os.environ["HTTPS_PROXY"]
         if not args.cold_linux_pocket:
             cache.mkdir()
         else:

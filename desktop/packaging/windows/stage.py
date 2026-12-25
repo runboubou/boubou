@@ -23,8 +23,10 @@ ROOT = Path(__file__).resolve().parents[3]
 APP = "boubou-desktop.exe"
 # Velopack replaces the folder of this name, so it is not `BouBou`, where the desktop keeps its data.
 PACKAGE = "BouBouApp"
+# The name in the Start menu and Installed apps.
+TITLE = "BouBou"
 SETUP = f"{PACKAGE}-win-Setup.exe"
-STUB = f"{PACKAGE}.exe"
+STUB = f"{TITLE}.exe"
 INVENTORY = "setup-payload-inventory.json"
 TOOL_VERSION = "1.2.161"
 TOOL_SOURCE = "92d6a1c91716729d449034df5c50307dcce39493"
@@ -44,7 +46,7 @@ TYPES = "[Content_Types].xml"
 MEMBERS = {
     "desktop": (f"lib/app/{APP}", f"current/{APP}"),
     "updater-uninstaller": ("lib/app/Squirrel.exe", "Update.exe"),
-    "launcher-stub": (f"lib/app/{PACKAGE}_ExecutionStub.exe", STUB),
+    "launcher-stub": (f"lib/app/{TITLE}_ExecutionStub.exe", STUB),
     "package-manifest": (NUSPEC, None),
     "app-manifest": ("lib/app/sq.version", "current/sq.version"),
     "opc-content-types": (TYPES, None),
@@ -84,7 +86,7 @@ def verify_manifest(xml, version):
     # one metadata container, unique scalar fields, and no nested elements.
     ns = "http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd"
     expected = {
-        "id": PACKAGE, "title": PACKAGE, "description": PACKAGE, "authors": PACKAGE,
+        "id": PACKAGE, "title": TITLE, "description": TITLE, "authors": TITLE,
         "version": version, "channel": "win", "mainExe": APP, "os": "win",
         "rid": "win-x64", "shortcutLocations": "StartMenuRoot",
         "shortcutAumid": f"velopack.{PACKAGE}", "machineArchitecture": "x64",
@@ -285,9 +287,10 @@ def run_velopack(exe, scratch, *, version, tool, texts, signing=()):
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("VPK_")}
     env.update(TEMP=str(temp), TMP=str(temp))
     subprocess.run(["dotnet", tool / TOOL_DLL, "--skip-updates", "pack", "--packId", PACKAGE,
-                    "--packTitle", PACKAGE, "--packVersion", version, "--packDir", source_dir,
-                    "--mainExe", APP, "--runtime", "win-x64", "--shortcuts", "StartMenuRoot",
-                    "--delta", "None", "--noPortable", "--outputDir", output, *signing],
+                    "--packTitle", TITLE, "--packAuthors", TITLE, "--packVersion", version,
+                    "--packDir", source_dir, "--mainExe", APP, "--runtime", "win-x64",
+                    "--shortcuts", "StartMenuRoot", "--delta", "None", "--noPortable",
+                    "--outputDir", output, *signing],
                    cwd=scratch, env=env, check=True, timeout=600 if signing else 120)
     package = output / f"{PACKAGE}-{version}-full.nupkg"
     require(list(output.glob("*.nupkg")) == [package], f"Expected only the full package {package.name}")

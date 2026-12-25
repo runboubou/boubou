@@ -41,7 +41,6 @@ fn recordings_are_checked_before_any_model_is_prepared_and_need_no_terminal() {
             .current_dir(&home)
             .env("HOME", &home)
             .env("BOUBOU_HOME", home.join("cache"))
-            .env("BOUBOU_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::null())
             .output()
             .unwrap();

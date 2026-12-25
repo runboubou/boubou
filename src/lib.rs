@@ -26,7 +26,6 @@ mod talk;
 mod test_support;
 mod trace;
 mod tui;
-mod update;
 mod voice;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -130,7 +129,7 @@ enum Action {
     Run {
         #[arg(value_parser = profiles::value_parser())]
         model: profiles::Model,
-        /// Use cached assets only. Never download or check for updates.
+        /// Use cached assets only. Never download.
         #[arg(long)]
         offline: bool,
         /// Press Enter to start and submit recording, or interrupt a reply. Turns auto-submit at 30 seconds.
@@ -182,7 +181,7 @@ enum Action {
         /// Apple Silicon.
         #[arg(long, value_name = "LIST")]
         apis: Option<ServeApis>,
-        /// Use cached assets only. Never download or check for updates.
+        /// Use cached assets only. Never download.
         #[arg(long)]
         offline: bool,
         #[command(flatten)]
@@ -293,7 +292,6 @@ pub fn run_cli() {
             1
         }
     };
-    update::notice();
     if code != 0 {
         std::process::exit(code);
     }
@@ -301,7 +299,7 @@ pub fn run_cli() {
 
 /// The command line, whose help and usage name what the user types to start Boubou.
 fn command_line() -> clap::Command {
-    Cli::command().bin_name(update::program())
+    Cli::command().bin_name("boubou")
 }
 
 #[derive(Debug)]
@@ -451,7 +449,6 @@ fn run() -> Result<()> {
                 println!();
                 return Ok(());
             }
-            update::check(&cache);
             match onboarding::start(&cache)? {
                 onboarding::Choice::Clone => Action::Clone,
                 onboarding::Choice::Talk(selected) => {
@@ -507,27 +504,6 @@ fn run() -> Result<()> {
             "--decision-model requires Realtime with a built-in voice."
         );
     }
-    // The commands that may download anyway also look for a newer Boubou. A service never updates.
-    let service = match &command {
-        Action::Serve { door, apis, .. } => {
-            door.headless() || apis.is_some_and(|apis| !apis.realtime)
-        }
-        _ => false,
-    };
-    if !guided
-        && !service
-        && matches!(
-            command,
-            Action::Run { offline: false, .. }
-                | Action::Serve { offline: false, .. }
-                | Action::Clone
-                | Action::Pull { offline: false, .. }
-                | Action::Ask { offline: false, .. }
-        )
-    {
-        update::check(&cache);
-    }
-    let program = update::program();
     let result = (|| match command {
         Action::List => {
             for model in profiles::Model::all() {
@@ -582,7 +558,7 @@ fn run() -> Result<()> {
             let voices = modular::Voices::local(clone.id(), None, &cache);
             voices.show_terms(clone.id());
             let _checklist = checklist(
-                format!("{program} clone"),
+                "boubou clone".to_owned(),
                 check.take(),
                 clone,
                 &voices,
@@ -631,7 +607,7 @@ fn run() -> Result<()> {
             let voices = modular::Voices::local(model.id(), None, &cache);
             voices.show_terms(model.id());
             let _checklist = checklist(
-                format!("{program} pull {}", model.id()),
+                format!("boubou pull {}", model.id()),
                 check.take(),
                 model,
                 &voices,
@@ -647,7 +623,7 @@ fn run() -> Result<()> {
                     modular::prepare(id, &voices, &cache, offline)?;
                 }
             }
-            let ready = format!("{0} is ready. Run: {program} run {0} --offline", model.id());
+            let ready = format!("{0} is ready. Run: boubou run {0} --offline", model.id());
             if !progress::finish(&ready) {
                 eprintln!("{ready}");
             }
@@ -717,7 +693,7 @@ fn run() -> Result<()> {
             }
             let mailboxes = writer.as_ref().map(|_| link::Mailboxes::new(game_folder));
             let command = format!(
-                "{program} run {}{}{}{}",
+                "boubou run {}{}{}{}",
                 model.id(),
                 voice_options(&voice, &language),
                 route.options(),
@@ -816,7 +792,7 @@ fn run() -> Result<()> {
             );
             if headless && let profiles::Model::Liquid(profile) = model {
                 bail!(
-                    "{} offers no voice API to serve unattended. Try {program} serve kokoro:82m --headless.",
+                    "{} offers no voice API to serve unattended. Try boubou serve kokoro:82m --headless.",
                     profile.id
                 );
             }
@@ -831,7 +807,7 @@ fn run() -> Result<()> {
                 format!("Starting {} with a shared private voice", model.id())
             } else {
                 format!(
-                    "{program} serve {}{}{}{}",
+                    "boubou serve {}{}{}{}",
                     model.id(),
                     apis.map_or_else(String::new, |apis| format!(" --apis {apis}")),
                     voice_options(&voice, &language),

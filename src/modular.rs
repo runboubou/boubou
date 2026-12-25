@@ -1549,11 +1549,7 @@ pub fn doctor(id: &str, cache: &Path) -> Result<()> {
         }
     );
     model_assets(id, &root, &dir, None)?;
-    ensure!(
-        ready,
-        "Run `{} pull {id}` while online.",
-        crate::update::program()
-    );
+    ensure!(ready, "Run `boubou pull {id}` while online.");
     Ok(())
 }
 
@@ -1588,6 +1584,12 @@ impl ModelFile {
     fn applies_to(&self, id: &str) -> bool {
         self.profile.as_deref().is_none_or(|profile| profile == id)
             && (self.profiles.is_empty() || self.profiles.iter().any(|profile| profile == id))
+    }
+
+    /// Whether only speech recognition reads this file.
+    #[cfg(any(target_os = "macos", test))]
+    fn recognizes(&self) -> bool {
+        self.components == Some(json!(["stt"]))
     }
 }
 
@@ -1918,11 +1920,7 @@ fn verify_selected<'a>(
             }
         }
     }
-    ensure!(
-        ready,
-        "Run `{} pull {id}` while online.",
-        crate::update::program()
-    );
+    ensure!(ready, "Run `boubou pull {id}` while online.");
     let listed: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
     integrity::model_snapshots(root, &listed, &selected)
 }
@@ -2088,11 +2086,13 @@ pub(crate) fn run_with(
             "--decision-model requires a Realtime voice."
         );
     }
+    let public_id = if pipeline.is_empty() { id } else { "custom" };
     let game = mailboxes
         .filter(|_| door.is_none())
         .map(|mailboxes| {
             let voices = voices.for_apps(id, explicit_language, pipeline);
-            crate::link::Answering::start(mailboxes, crate::link::Ready::modular(id, voices))
+            let ready = crate::link::Ready::modular(id, public_id, voices);
+            crate::link::Answering::start(mailboxes, ready)
         })
         .transpose()?;
     let (installed, dir) = prepare()?;
@@ -2107,7 +2107,6 @@ pub(crate) fn run_with(
     } else {
         None
     };
-    let public_id = if pipeline.is_empty() { id } else { "custom" };
     // Declared before the server, so it is deleted only after the last runner has stopped.
     let temporary = voices
         .share
@@ -2223,6 +2222,7 @@ impl Voices {
             "BOUBOU_OMNIVOICE",
             "BOUBOU_SHARED_VOICE",
             "BOUBOU_REPLY_LANGUAGE",
+            "BOUBOU_TYPED_ONLY",
         ] {
             command.env_remove(key);
         }

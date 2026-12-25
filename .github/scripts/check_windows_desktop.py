@@ -6,15 +6,19 @@ can try again. With a stand-in runner, the menu says how far a game is, a runner
 for action assistance gets it once its files are verified, apps in the shared folder link one after
 the other, and the menu approves a program for voice in one of them. The menu and `boubou run`, whose
 executable is beside this one, both name a model that stopped. An app that knows a release downloads
-it from a server on this machine, but only for a PC that can run it, and then links the waiting game.
-Its setup window opens for a person but not with Windows, pauses, resumes and hides without stopping
-the download, and goes away once BouBou is ready. Its log tells of all this without anything private."""
+it from a server on this machine, but only once a game asks and for a PC that can run it, and then
+links that game.
+Its setup window opens for a person but not with Windows, names the graphics card, turns Start with
+Windows on and off, pauses, resumes and hides without stopping the download, and goes away once BouBou
+is ready. Later, the menu opens it to show which app is connected. Its log tells of all this without
+anything private."""
 
 import ctypes
 import hashlib
 import json
 import msvcrt
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -59,6 +63,8 @@ WM_CONTEXTMENU = 0x007B
 # desktop/windows/window.rs
 SETUP_CLASS = "BouBou.Setup"
 HEADING, DETAIL, AMOUNT, BAR, ACTION, BACKGROUND = 101, 102, 103, 104, 105, 2
+DEVICE, PERCENT, STARTUP = 106, 107, 108
+BM_GETCHECK = 0x00F0
 BM_CLICK = 0x00F5
 DIALOG_CLASS = "#32770"
 MF_GRAYED = 0x0001
@@ -68,16 +74,27 @@ MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
 REPORTS, LICENSES = "Open reports folder", "Licenses"
-QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", REPORTS, LICENSES, "", "Quit BouBou"]
-PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
+SETUP, STATUS = "Show setup", "Show status"
+
+
+def menu_with(name, *said, show=STATUS):
+    """The rows of a menu that says this. The rows below never change their order."""
+    return [name, *said, "", show, "Start with Windows", "Action assistance", "", REPORTS, LICENSES, "",
+            "Quit BouBou"]
+
+
 # A hosted runner has no sound output, and the menu then says so for a connected game.
 SILENT = [] if ctypes.WinDLL("winmm").waveOutGetNumDevs() else [
     "BouBou cannot open a sound output.", "Check your speakers or headset. Typing goes on."]
-CONNECTED = ["BouBou\tConnected", *SILENT, *QUIET[1:]]
-SHOW = "Show setup"
-PAUSED = ["BouBou\tPaused", "Your progress is saved.", "Resume", SHOW, *QUIET[1:]]
-TESTING = ["BouBou\tTesting", "Pause", SHOW, *QUIET[1:]]
-READY = ["BouBou\tReady", *QUIET[1:]]
+QUIET = menu_with("BouBou")
+# The only model set that the app has.
+MODELS = "pocket-tts:english_2026-10"
+PREPARING = menu_with("BouBou\tPreparing")
+CONNECTED = menu_with("BouBou\tConnected", *SILENT)
+PAUSED = menu_with("BouBou\tPaused", "Your progress is saved.", "Resume", show=SETUP)
+TESTING = menu_with("BouBou\tTesting", "Pause", show=SETUP)
+STANDBY = menu_with("BouBou\tStandby", show=SETUP)
+READY = menu_with("BouBou\tReady")
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
 WRONG_PROGRAM = ["BouBou cannot use a program given for voice.",
@@ -91,8 +108,8 @@ NO_CARD = ["BouBou found no NVIDIA graphics card.",
 OLD_DRIVER = ["The NVIDIA driver is too old.", "Install version 616.92 or later, then try again.",
               "Try again"]
 DAMAGED = ["BouBou's files need repair.", "Repair downloads only what is damaged.", "Repair"]
-CHAT_ONLY = ["BouBou\tConnected", *SILENT, "Chat only. BouBou could not get its action files.",
-             "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
+CHAT_ONLY = menu_with("BouBou\tConnected", *SILENT, "Chat only. BouBou could not get its action files.",
+                      "Check your internet connection, then try again.", "Try again")
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
           "Try again"]
 MODEL_STOPPED = ["The local model stopped.", FAILED[1], "Try again"]
@@ -382,6 +399,21 @@ def click(control):
     user32.PostMessageW(user32.GetDlgItem(setup_window(), control), BM_CLICK, 0, 0)
 
 
+def check_startup(exe, env, owner):
+    """The box in the window and the row in the menu are one setting."""
+    def checked():
+        box = user32.GetDlgItem(setup_window(), STARTUP)
+        return bool(user32.SendMessageW(box, BM_GETCHECK, 0, 0))
+
+    command = value(RUN, "BouBou")
+    if command is None or not checked():
+        raise AssertionError("Start with Windows must be on after the first launch")
+    click(STARTUP)
+    wait(lambda: value(RUN, "BouBou") is None and not checked(), "the box to turn Start with Windows off")
+    choose(exe, env, owner, "Start with Windows")
+    wait(lambda: value(RUN, "BouBou") == command and checked(), "the menu to turn it on in both")
+
+
 def show_setup(exe, env, owner):
     """A second launch shows the window of an unfinished setup, and no menu."""
     if start(exe, env).wait(timeout=20) != 0:
@@ -519,9 +551,9 @@ def says(exe, env, owner, expected, seconds=20):
             raise AssertionError(f"The menu must say {expected}, not {said}")
 
 
-def explained(exe, env, owner, trouble):
+def explained(exe, env, owner, trouble, show=STATUS):
     """Wait until the owner's menu says why games get no answer, and nothing else."""
-    says(exe, env, owner, ["BouBou\tNeeds attention", *trouble, *QUIET[1:]])
+    says(exe, env, owner, menu_with("BouBou\tNeeds attention", *trouble, show=show))
 
 
 @contextmanager
@@ -761,8 +793,7 @@ def check_games(exe, data, env):
 
     with Game(mailbox, "t6z1b9hu", "projectzomboid").playing() as game:
         # More rows follow if voice does not work on this machine.
-        wait(lambda: opened(exe, env, owner)[:2] == ["BouBou\tConnected", "Project Zomboid"],
-             "the name of the game in the menu")
+        wait(lambda: f"{STATUS}\tProject Zomboid" in opened(exe, env, owner), "the name of the game in the menu")
         answered(game, "After.")
     # The game has stopped. Its runner stops only when it may, but the menu does not wait for it.
     says(exe, env, owner, QUIET)
@@ -831,7 +862,15 @@ def check_shared_folder(exe, apps, env, options):
     quiet(exe, env, owner, "without a shared folder")
 
     def connected(app_id, *voice):
-        says(exe, env, owner, [CONNECTED[0], app_id, *CONNECTED[1:-5], *voice, *CONNECTED[-5:]])
+        show = f"{STATUS}\t{app_id}"
+        menu = menu_with("BouBou\tConnected", *SILENT, show=show)
+        says(exe, env, owner, [*menu[:-5], *voice, *menu[-5:]])
+        choose(exe, env, owner, show)
+        shows("Connected", None)
+        if (said := (page(DETAIL), page(BACKGROUND))) != (app_id, "Close"):
+            raise AssertionError(f"The status must name {app_id}, not say {said}")
+        click(BACKGROUND)
+        wait(lambda: not setup_window(), "Close to hide the status")
 
     def app(app_id, epoch, **asks):
         (apps / app_id).mkdir(parents=True, exist_ok=True)
@@ -1029,35 +1068,50 @@ def check_setup(exe, data, env, pair):
         release.write_text(site.release(pin))
         owner, window = launch(exe, env)
         shows("Needs attention", "Try again")
-        if page(DETAIL) != "\n".join(NO_CARD[:2]) or page(BAR) is not None:
+        if page(DETAIL) != "\n".join(NO_CARD[:2]) or page(BAR) is not None or page(DEVICE):
             raise AssertionError(f"The window must say what the menu says, not {page(DETAIL)}")
         awareness = user32.GetAwarenessFromDpiAwarenessContext(
             user32.GetWindowDpiAwarenessContext(setup_window()))
         if awareness != DPI_AWARENESS_PER_MONITOR_AWARE:
             raise AssertionError(f"The setup window must follow its monitor, not {awareness}")
-        explained(exe, env, owner, [*NO_CARD, SHOW])
+        explained(exe, env, owner, NO_CARD, SETUP)
         close(owner, window)
         if user32.FindWindowW(SETUP_CLASS, None):
             raise AssertionError("Quit must close the setup window")
 
         # Start with Windows opens nothing, also if BouBou already runs. The person can.
         owner, window = launch(exe, env, "--background")
-        explained(exe, env, owner, [*NO_CARD, SHOW])
+        explained(exe, env, owner, NO_CARD, SETUP)
         if start(exe, env, "--background").wait(timeout=20) != 0:
             raise AssertionError("A second launch must exit successfully")
         time.sleep(1)
         if setup_window() or menu_of(owner.pid):
             raise AssertionError("A background launch must open nothing")
-        choose(exe, env, owner, SHOW)
+        choose(exe, env, owner, SETUP)
         shows("Needs attention", "Try again")
         user32.PostMessageW(setup_window(), WM_KEYDOWN, VK_ESCAPE, 0)
         wait(lambda: not setup_window(), "Escape to hide the setup window")
         show_setup(exe, env, owner)
         close(owner, window)
 
+        # No game has asked for BouBou yet, so a PC that can run it downloads nothing either. Nor does
+        # it for a game that works with other models only.
+        driver.write_text("61692")
+        owner, window = launch(exe, carded)
+        shows("BouBou is installed.", None)
+        with Game(mailbox, "p4w7e2rt", app, version=2, profiles=["future:1b"]).playing() as game:
+            wait(lambda: game.welcome().get("error", {}).get("code") == "unsupported_model", "the refusal")
+            time.sleep(1)
+        says(exe, env, owner, STANDBY)
+        if site.asked or folder.parent.exists():
+            raise AssertionError(f"Without a game to serve, BouBou must ask for nothing, not {site.asked}")
+        close(owner, window)
+
         driver.write_text("61691")
         owner, window = launch(exe, carded)
-        explained(exe, env, owner, [*OLD_DRIVER, SHOW])
+        explained(exe, env, owner, OLD_DRIVER, SETUP)
+        if page(DEVICE) != "Test card · 8 GB":
+            raise AssertionError(f"The window must name a card that it refuses, not {page(DEVICE)}")
         with Game(mailbox, "q2w8e5rt", app).playing() as game:
             told(game, "see why")
             if site.asked:
@@ -1069,8 +1123,10 @@ def check_setup(exe, data, env, pair):
             told(game, "Wait for BouBou")
             asks(site)
             shows("Getting ready", "Pause")
-            if not page(AMOUNT).startswith("Downloading: ") or page(BAR) is None:
-                raise AssertionError(f"The window must say how far the download is, not {page(AMOUNT)}")
+            said = page(AMOUNT), page(PERCENT)
+            if not re.fullmatch(r"\d+ of [1-9]\d* MB \d+%", " ".join(said)) or page(BAR) is None:
+                raise AssertionError(f"The window must say how far the download is, not {said}")
+            check_startup(exe, env, owner)
             choose(exe, env, owner, "Pause")
             says(exe, env, owner, PAUSED)
             shows("Paused", "Resume")
@@ -1117,7 +1173,7 @@ def check_setup(exe, data, env, pair):
             raise AssertionError("Quit must end a download soon")
         site.slow.clear()
         owner, window = launch(exe, carded)
-        with Game(mailbox, "u6i1o9pa", app, version=2, talk_key=True).playing() as game:
+        with Game(mailbox, "u6i1o9pa", app, version=2, talk_key=True, profiles=["future:1b", MODELS]).playing() as game:
             says(exe, env, owner, TESTING, 60)
             shows("Trying a local reply", "Pause")
             told(game, "Wait for BouBou")
@@ -1126,10 +1182,12 @@ def check_setup(exe, data, env, pair):
             shows("BouBou is ready.", None, 60)
             wait(lambda: not setup_window(), "the setup window to go away by itself")
             # The runner starts twice, for the test and for the game.
-            says(exe, env, owner, [CONNECTED[0], app, *CONNECTED[1:]], 60)
+            says(exe, env, owner, menu_with("BouBou\tConnected", *SILENT, show=f"{STATUS}\t{app}"), 60)
             welcome = game.welcome()
             if welcome.get("b") != game.boot or welcome.get("voice") is not False:
                 raise AssertionError(f"The game must link without a new hello or voice, not {welcome}")
+            if welcome.get("profile") != MODELS or (folder / "runner/stt").exists():
+                raise AssertionError("BouBou must run the game's models without what recognizes speech")
             answered(game, "Hello.")
         says(exe, env, owner, READY)
         close(owner, window)
@@ -1187,7 +1245,8 @@ def check_log(data):
         raise AssertionError(f"The log must keep to its parts and their size, not {parts.keys()}")
     log = b"".join(parts.values()).decode("ascii")
     for event in ("started version=", "phase=Preparing", "phase=Connected", "phase=Released",
-                  "setup=Downloading", "setup=Ready", "runner=Loading profile=T1 version=",
+                  "setup=Standby", "setup=Downloading", "setup=Ready",
+                  "runner=Loading profile=T1 version=",
                   "runner=Ended status=1\n", "runner=Ended status=71\n", "runner=Ended status=0\n",
                   "trouble=Options", "trouble=Failed", "trouble=Model", "trouble=Damaged", "quit\n"):
         if event not in log:

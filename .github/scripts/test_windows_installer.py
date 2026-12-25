@@ -11,15 +11,15 @@ import warnings
 import zipfile
 import zlib
 
-from check_windows_installer import (APP, MODELS, OTHERS, OURS, PACKAGE, files_in, lay, run_uninstaller, stage,
+from check_windows_installer import (APP, MODELS, OTHERS, OURS, PACKAGE, TITLE, files_in, lay, run_uninstaller, stage,
                                      verify_file, verify_receipt)
 import pair
 import release
 
 VERSION = "1.2.3-beta.4"
 MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
-<metadata><id>{PACKAGE}</id><title>{PACKAGE}</title><description>{PACKAGE}</description>
-<authors>{PACKAGE}</authors><version>{VERSION}</version><channel>win</channel>
+<metadata><id>{PACKAGE}</id><title>{TITLE}</title><description>{TITLE}</description>
+<authors>{TITLE}</authors><version>{VERSION}</version><channel>win</channel>
 <mainExe>{APP}</mainExe><os>win</os><rid>win-x64</rid><machineArchitecture>x64</machineArchitecture>
 <shortcutLocations>StartMenuRoot</shortcutLocations><shortcutAumid>velopack.{PACKAGE}</shortcutAumid>
 <runtimeDependencies /></metadata></package>""".encode()
@@ -67,7 +67,7 @@ class Fixture:
     sq_version = "lib/app/sq.version"
     app_member = f"lib/app/{APP}"
     update_member = "lib/app/Squirrel.exe"
-    stub_member = f"lib/app/{PACKAGE}_ExecutionStub.exe"
+    stub_member = f"lib/app/{TITLE}_ExecutionStub.exe"
     entries = {
         nuspec: MANIFEST + b"\r\n",
         sq_version: MANIFEST,
@@ -129,7 +129,7 @@ class Fixture:
         files = self.inventory()["files"]
         root = self.scratch / PACKAGE
         for relative, data in {
-            f"current/{APP}": self.app, "Update.exe": self.update, f"{PACKAGE}.exe": self.stub,
+            f"current/{APP}": self.app, "Update.exe": self.update, f"{TITLE}.exe": self.stub,
             "current/sq.version": MANIFEST, f"packages/{self.package.name}": self.package.read_bytes(),
             **{f"current/licenses/{name}": data for name, data in LICENSES.items()},
         }.items():
@@ -245,7 +245,7 @@ class FullPackage(unittest.TestCase):
             self.assertEqual(
                 {role: entry["installed_path"] for role, entry in files.items() if "installed_path" in entry},
                 {"desktop": f"current/{APP}", "updater-uninstaller": "Update.exe",
-                 "launcher-stub": f"{PACKAGE}.exe", "app-manifest": "current/sq.version",
+                 "launcher-stub": f"{TITLE}.exe", "app-manifest": "current/sq.version",
                  "full-package": f"packages/{fixture.package.name}",
                  **{f"licenses/{name}": f"current/licenses/{name}" for name in LICENSES}},
             )
@@ -283,8 +283,8 @@ class FullPackage(unittest.TestCase):
                 (entries + [(fixture.app_member, fixture.app)], "members"),
                 (entries + [(alias, fixture.app)], "members"),
                 (entries + [("other.nuspec", MANIFEST)], "members"),
-                (without_stub + [("lib/app/../" + f"{PACKAGE}_ExecutionStub.exe", fixture.stub)], "members"),
-                (without_stub + [("lib\\app\\" + f"{PACKAGE}_ExecutionStub.exe", fixture.stub)], "members"),
+                (without_stub + [("lib/app/../" + f"{TITLE}_ExecutionStub.exe", fixture.stub)], "members"),
+                (without_stub + [("lib\\app\\" + f"{TITLE}_ExecutionStub.exe", fixture.stub)], "members"),
                 (entries + [("extra.pyd", fixture.stub)], "members"),
                 (without_stub + [(fixture.stub_member + ".__symlink", b"target")], "members"),
                 (without_stub + [(symlink, b"target")], "attributes"),
@@ -389,7 +389,7 @@ class FullPackage(unittest.TestCase):
                         stage.verify_embedded_package(fixture.setup, fixture.package)
 
     def test_rejects_ambiguous_or_noncanonical_metadata_in_each_manifest(self):
-        title = f"<title>{PACKAGE}</title>".encode()
+        title = f"<title>{TITLE}</title>".encode()
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
             fixture = Fixture(folder)
             for original, replacement, field in (
@@ -444,7 +444,7 @@ class InstalledIdentity(unittest.TestCase):
         with TemporaryDirectory() as folder, patch("check_windows_installer.subprocess.run") as run:
             fixture = Fixture(folder)
             root, files = fixture.install()
-            for relative in (f"current/{APP}", "current/sq.version", f"{PACKAGE}.exe", "packages"):
+            for relative in (f"current/{APP}", "current/sq.version", f"{TITLE}.exe", "packages"):
                 path = root / relative
                 target = fixture.scratch / path.name
                 path.rename(target)
@@ -459,7 +459,7 @@ class InstalledIdentity(unittest.TestCase):
         with TemporaryDirectory() as folder, patch("check_windows_installer.subprocess.run") as run:
             fixture = Fixture(folder)
             root, files = fixture.install()
-            (root / f"{PACKAGE}.exe").unlink()
+            (root / f"{TITLE}.exe").unlink()
             with self.assertRaises(FileNotFoundError):
                 run_uninstaller(root, files, fixture.scratch / "uninstall.log", {})
             run.assert_not_called()
@@ -492,7 +492,7 @@ class Receipt(unittest.TestCase):
     def test_checks_per_user_paths_and_exact_quiet_command(self):
         root = PureWindowsPath(r"C:\Users\Runner\AppData\Local") / PACKAGE
         exe, update = root / "current" / APP, root / "Update.exe"
-        fields = {"DisplayName": (PACKAGE, 1), "Publisher": (PACKAGE, 1),
+        fields = {"DisplayName": (TITLE, 1), "Publisher": (TITLE, 1),
                   "DisplayVersion": ("1.2.3", 1), "NoModify": (1, 4), "NoRepair": (1, 4),
                   "InstallLocation": (str(root).lower(), 1), "DisplayIcon": (str(exe), 1),
                   "UninstallString": (f'"{update}" --uninstall', 1),

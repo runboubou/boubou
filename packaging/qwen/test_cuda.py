@@ -3112,6 +3112,22 @@ class Context(Fixture):
             (event,) = self.send("conversation.item.create", item=item)
             self.assertEqual((event.type, event.error.type), ("error", "unknown_or_invalid_event"))
 
+    def test_a_host_with_typed_turns_only_loads_no_recognizer(self):
+        from queue import Queue
+        from threading import Event
+        from types import SimpleNamespace
+        from speech_to_speech.backend_registry import STT_BACKENDS
+        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+
+        context = SimpleNamespace(stop_event=Event(), queue_in=Queue(), queue_out=Queue())
+        with patch.dict(STT_BACKENDS):
+            cuda.voice.leave_out_recognition()
+            for name in ("parakeet-tdt", "whisper", "mlx-audio-whisper"):
+                handler = STT_BACKENDS[name].create_handler(context, {"model_name": "absent"})
+                self.assertIsInstance(handler, BaseSTTHandler)
+                self.assertEqual((handler.queue_in, handler.queue_out), (context.queue_in, context.queue_out))
+                self.assertEqual(list(handler.process(object())), [])
+
     def test_only_a_language_model_that_the_owner_chose_gets_pictures(self):
         import asyncio
         from contextlib import nullcontext
