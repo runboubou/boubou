@@ -129,6 +129,36 @@ class ReportsTests(unittest.TestCase):
             self.assertTrue(kept.is_dir())
 
 
+class LogTests(unittest.TestCase):
+    EVENTS = ("started version=1", "setup=Downloading { done: 0, total: 1 }", "setup=Ready",
+              "phase=Preparing", "phase=Connected { sound: false }", "phase=Released",
+              "runner=Loading profile=T1 version=00", "runner=Ended status=1",
+              "runner=Ended status=71", "runner=Ended status=0", "trouble=Options",
+              "trouble=Failed", "trouble=Model", "trouble=Damaged", "quit")
+
+    def refused(self, lines, name="boubou.log"):
+        with tempfile.TemporaryDirectory() as data:
+            log = Path(data, "BouBou/logs", name)
+            log.parent.mkdir(parents=True)
+            log.write_text("".join(f"1.000 {line}\n" for line in lines), newline="\n")
+            try:
+                desktop.check_log(Path(data))
+            except AssertionError as error:
+                return str(error)
+            return None
+
+    def test_a_log_needs_each_event_a_limit_and_nothing_private(self):
+        self.assertIsNone(self.refused(self.EVENTS))
+        for event in self.EVENTS:
+            with self.subTest(event):
+                self.assertIn("must have", self.refused(e for e in self.EVENTS if e != event))
+        for private in (*desktop.PRIVATE, r"C:\Users", "http://127.0.0.1"):
+            with self.subTest(private):
+                self.assertIn("must not have", self.refused([*self.EVENTS, private]))
+        self.assertIn("size", self.refused(self.EVENTS * 1_000))
+        self.assertIn("size", self.refused(self.EVENTS, "boubou.3.log"))
+
+
 class WriterLockTests(unittest.TestCase):
     def test_only_a_held_lock_is_a_conflict(self):
         denied = PermissionError(errno.EACCES, "Permission denied")

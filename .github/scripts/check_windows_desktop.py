@@ -8,7 +8,7 @@ the other, and the menu approves a program for voice in one of them. The menu an
 executable is beside this one, both name a model that stopped. An app that knows a release downloads
 it from a server on this machine, but only for a PC that can run it, and then links the waiting game.
 Its setup window opens for a person but not with Windows, pauses, resumes and hides without stopping
-the download, and goes away once BouBou is ready."""
+the download, and goes away once BouBou is ready. Its log tells of all this without anything private."""
 
 import ctypes
 import hashlib
@@ -40,6 +40,10 @@ ASSISTANCE = "ActionAssistance"
 PAUSE = "SetupPaused"
 PROGRAMS = OWN + r"\VoicePrograms"
 READER = "com.example.reader"
+# Of what the games in this check say about themselves, the player and each turn.
+PRIVATE = ["com.example", "zomboid", "Zomboid", "Mara", "save-1", "Speak briefly", "Before", "After.",
+           "Between", "Fail now", "Lose the model", "First.", "Again.", "Mine.", "Assisted.", "Hello.",
+           "private", "Someone"]
 WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
@@ -1137,6 +1141,28 @@ def check_setup(exe, data, env, pair):
             raise AssertionError(f"A launch must fetch one damaged file, not {site.asked[asked:]}")
 
 
+def check_log(data):
+    """The app's log tells what the check has caused, in a limited size, and nothing private. The app
+    finds the log through LOCALAPPDATA, so a log that this user has is not touched."""
+    folder = data / "BouBou/logs"
+    parts = {path.name: path.read_bytes() for path in folder.iterdir()}
+    # src/modular/windows/log.rs
+    if not parts.keys() <= {"boubou.log", "boubou.1.log", "boubou.2.log"} \
+            or any(len(part) > 256 << 10 for part in parts.values()):
+        raise AssertionError(f"The log must keep to its parts and their size, not {parts.keys()}")
+    log = b"".join(parts.values()).decode("ascii")
+    for event in ("started version=", "phase=Preparing", "phase=Connected", "phase=Released",
+                  "setup=Downloading", "setup=Ready", "runner=Loading profile=T1 version=",
+                  "runner=Ended status=1\n", "runner=Ended status=71\n", "runner=Ended status=0\n",
+                  "trouble=Options", "trouble=Failed", "trouble=Model", "trouble=Damaged", "quit\n"):
+        if event not in log:
+            raise AssertionError(f"The log must have {event!r}:\n{log}")
+    # Every Windows path has a backslash, and an address has two slashes.
+    for private in (*PRIVATE, "\\", "//"):
+        if private in log:
+            raise AssertionError(f"The log must not have {private!r}:\n{log}")
+
+
 def check(exe, data):
     if subsystem(exe) != IMAGE_SUBSYSTEM_WINDOWS_GUI:
         raise AssertionError("The desktop app must not open a console")
@@ -1165,6 +1191,7 @@ def check(exe, data):
         raise AssertionError("The owner window must stay hidden")
     if not (data / "BouBou/desktop.lock").is_file():
         raise AssertionError("The owner must hold its lock under LOCALAPPDATA")
+    wait((data / "BouBou/logs/boubou.log").is_file, "the log")
     wait(lambda: icon(window, NIM_MODIFY), "the notification area icon")
 
     # After Explorer restarts, the shell has forgotten the icon until the owner adds it again.
@@ -1208,11 +1235,12 @@ def check(exe, data):
     if value(RUN, "BouBou") is not None:
         raise AssertionError("A later launch must not turn Start with Windows back on")
     close(again, window)
+    check_log(data)
 
 
 def explain(data):
-    """Print what the last game and the stand-in left behind, for a check that failed."""
-    for name in ("to_boubou.txt", "to_game.json", "stand-in-error.txt"):
+    """Print what the last game, the stand-in and the app left behind, for a check that failed."""
+    for name in ("to_boubou.txt", "to_game.json", "stand-in-error.txt", "boubou.log"):
         for path in data.rglob(name):
             print(f"{name}:\n{path.read_text(encoding='utf-8', errors='replace')}", file=sys.stderr)
 
@@ -1243,7 +1271,7 @@ def main():
           " gave a game assistance with verified files, linked apps in the shared folder one after"
           " the other, approved a program for voice in one of them, downloaded a runner only for a"
           " PC that can run it, paused, resumed and repaired that, showed it in a window that only a"
-          " person's launch opened, and quit when closed.")
+          " person's launch opened, kept a small log without anything private, and quit when closed.")
 
 
 if __name__ == "__main__":
