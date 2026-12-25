@@ -1,6 +1,5 @@
 [workspace]
-members = ["runtime", "server", "cli", "desktop", "names"]
-default-members = ["runtime", "server", "cli", "desktop"]
+members = ["runtime", "server", "cli", "desktop"]
 resolver = "3"
 
 [workspace.package]

@@ -3,7 +3,7 @@
 //! `192-168-1-20.<id>.lan.runboubou.com` at 192.168.1.20 and has Let's Encrypt certify
 //! `*.<id>.lan.runboubou.com` for the key whose hash is `<id>`. That key never leaves this
 //! computer, and conversations never pass through the service: only the signing request and
-//! the certificate do. The service's code is in `names/`.
+//! the certificate do.
 
 use super::{hold, hold_until_free, private};
 use anyhow::{Context, Result, ensure};
