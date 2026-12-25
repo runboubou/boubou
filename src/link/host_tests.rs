@@ -43,6 +43,7 @@ struct Scripted {
     /// How much had played when each reply ended.
     finished: Vec<usize>,
     silenced: usize,
+    asked: usize,
     /// What the next stop tells of the reply.
     heard: Vec<Value>,
     shown: Vec<String>,
@@ -179,6 +180,10 @@ impl Host for Scripted {
     fn silence(&mut self) -> Result<Vec<Value>> {
         self.silenced += 1;
         Ok(std::mem::take(&mut self.heard))
+    }
+
+    fn asked(&mut self) {
+        self.asked += 1;
     }
 
     fn show(&mut self, shown: Shown) {
@@ -2921,6 +2926,25 @@ fn held_speech_is_answered_after_its_release_and_a_tap_leaves_nothing_to_wait_fo
         m["t"] == "say" && m["final"] == true
     });
     assert_eq!((&say["turn"], &say["heard"]), (&json!("b2"), &json!("Hi.")));
+
+    // The host learns which replies answer something else than held speech.
+    assert_eq!(host.asked, 0);
+    for (asked, message) in [
+        json!({"v": 1, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0,
+            "kind": "door", "facts": {}}),
+        json!({"v": 1, "e": "k3h9x0qa", "s": 4, "t": "turn", "id": "g2", "gen": 1, "input": "Hi.",
+            "state": {}, "offered": []}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn = message["id"].clone();
+        mailbox.app(&[message]);
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "say" && m["final"] == true && m["turn"] == turn
+        });
+        assert_eq!(host.asked, asked + 1);
+    }
 }
 
 #[cfg(windows)]

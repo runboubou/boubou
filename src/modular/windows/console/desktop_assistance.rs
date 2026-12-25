@@ -5,6 +5,8 @@
 #[cfg(windows)]
 use crate::shared::link::Game;
 #[cfg(windows)]
+use crate::windows::log::{Event, note};
+#[cfg(windows)]
 use crate::windows::runner::{self, Owner};
 use crate::windows::verify::NoSpace;
 use anyhow::Result;
@@ -268,7 +270,14 @@ impl Actions {
             self.assistance.retry();
         }
         self.assistance.tick(game, runner, on);
-        *self.menu.lock().unwrap_or_else(PoisonError::into_inner) = self.assistance.status();
+        let status = self.assistance.status();
+        let before = std::mem::replace(
+            &mut *self.menu.lock().unwrap_or_else(PoisonError::into_inner),
+            status,
+        );
+        if let Some(Status::Failed(why)) = status.filter(|_| before != status) {
+            note(Event::ActionsOff(why));
+        }
     }
 }
 

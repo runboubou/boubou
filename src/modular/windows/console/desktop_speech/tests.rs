@@ -8,6 +8,7 @@ use super::super::packets::Capture;
 use super::super::{Console, Floor, Guest, converse};
 use super::*;
 use crate::gaps::Stats;
+use crate::windows::log::tests::logged;
 use anyhow::bail;
 use cpal::{InputStreamTimestamp, StreamInstant};
 use std::cell::{Cell, RefCell};
@@ -1209,6 +1210,20 @@ fn the_menu_says_why_the_microphone_did_not_open() {
         let settled = matches!(why, VoiceOff::Missing | VoiceOff::Format);
         assert_eq!(says(rig.menu), (!settled).then_some(why));
     }
+}
+
+#[test]
+fn the_log_says_once_why_voice_is_off() {
+    let events = logged("voice", || {
+        let mut rig = rig(&[(100, 200)], &ALWAYS, |_| Err(MicError::Denied));
+        in_front(&mut rig.speech);
+        assert!(rig.speech.offers(GAME));
+        rig.status(0);
+        for at in [0, 110, 120] {
+            rig.tick(at);
+        }
+    });
+    assert_eq!(events, ["voice_off=Denied"]);
 }
 
 #[test]

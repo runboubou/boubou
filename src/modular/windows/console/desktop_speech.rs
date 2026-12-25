@@ -11,6 +11,7 @@ use super::key::{self, Link};
 use super::lazy::Lazy;
 use super::mic::{MicError, Microphone};
 use crate::shared::link::app::App;
+use crate::windows::log::{Event, note};
 use anyhow::Result;
 use std::io;
 use std::mem;
@@ -117,7 +118,13 @@ impl<S> Speech<S> {
     fn tell(&self) {
         let failed = self.voice.as_ref().and_then(Lazy::trouble);
         let why = self.off().or(failed).filter(|_| self.known);
-        *self.menu.lock().unwrap_or_else(PoisonError::into_inner) = why;
+        let before = mem::replace(
+            &mut *self.menu.lock().unwrap_or_else(PoisonError::into_inner),
+            why,
+        );
+        if let Some(why) = why.filter(|_| before != why) {
+            note(Event::VoiceOff(why));
+        }
     }
 }
 

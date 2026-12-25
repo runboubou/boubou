@@ -13,6 +13,10 @@ mod connection;
 #[cfg(any(windows, test))]
 mod exit;
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod log;
+
 // The CLI verifies an installation and talks with it from a console.
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
