@@ -2,7 +2,7 @@ use super::*;
 use crate::library;
 
 /// A library with the private voice `granny`, and what a start with `--share-voice granny` shares.
-fn granny() -> (std::path::PathBuf, Share) {
+pub(super) fn granny() -> (std::path::PathBuf, Share) {
     let folder = cache().join("voices");
     library::keep(&folder, "granny", "en");
     let voice = library::read(Some(folder.clone()), "granny").unwrap();

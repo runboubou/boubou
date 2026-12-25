@@ -51,6 +51,7 @@ mod approval;
 mod names;
 mod share;
 mod upload;
+mod wyoming;
 
 use share::Sharing;
 pub(crate) use share::{Share, Temporary};
@@ -130,6 +131,9 @@ const RELEASE_QUEUE_WAIT: u64 = 30;
 const MAX_INPUT_CHARS: usize = 4096;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_SECONDS: u64 = 600;
+/// What the runner decodes at most.
+const MAX_RATE: u32 = 192_000;
+const MAX_CHANNELS: u32 = 8;
 const MAX_TURN_SECONDS: u64 = 60;
 const MIN_INPUT_MS: u64 = 32;
 
@@ -846,6 +850,12 @@ pub struct Options {
     /// the key over HTTPS or WSS.
     #[arg(long, requires = "headless", conflicts_with = "local")]
     lan: bool,
+    /// With --headless, also offer the voices and the speech recognition through the Wyoming
+    /// protocol on this port, for Home Assistant on this computer. Wyoming has no key, so nothing
+    /// outside this computer can connect.
+    #[arg(long, value_name = "PORT", requires = "headless", conflicts_with = "require_key",
+          value_parser = wyoming::port)]
+    wyoming_port: Option<u16>,
     #[arg(skip = Beside::ALL)]
     beside: Beside,
 }
@@ -868,6 +878,9 @@ impl Options {
         }
         if self.lan {
             flags.push_str(" --lan");
+        }
+        if let Some(port) = self.wyoming_port {
+            flags.push_str(&format!(" --wyoming-port {port}"));
         }
         if offline {
             flags.push_str(" --offline");
@@ -896,10 +909,21 @@ impl Options {
     }
 
     /// Reports early what [`Door::open`] would refuse once the models are loaded: a missing
-    /// network address, a taken port or a bad key file. It keeps nothing: clients of a port held
-    /// while the models load would wait without an answer. It also makes no key.
+    /// network address, a taken port or a bad key file. Refuses a Wyoming port with nothing to
+    /// offer. It keeps nothing: clients of a port held while the models load would wait without an
+    /// answer. It also makes no key.
     pub fn check(&self, cache: &Path, headless: bool) -> Result<()> {
-        listen(self.port, self.network(headless)?)?;
+        // With --lan, macOS would let both listen on the same port.
+        ensure!(
+            self.port == 0 || self.wyoming_port != Some(self.port),
+            "--port and --wyoming-port must differ."
+        );
+        let _api = listen(self.port, self.network(headless)?)?;
+        ensure!(
+            self.wyoming_port.is_none() || self.beside.any(),
+            "--wyoming-port needs speech or transcription in --apis."
+        );
+        self.wyoming_port.map(wyoming::listen).transpose()?;
         // A folder that this user cannot enter hides whether it has a key. `key` reports that.
         if !matches!(cache.join("serve/key").try_exists(), Ok(false)) {
             key(cache, headless)?;
@@ -1214,9 +1238,9 @@ pub struct Door {
     /// Ends the sharing of a private voice, and what to tell the person about it.
     sharing: Option<(Sharing, Receiver<&'static str>)>,
     headless: bool,
-    /// Tells the desk, and the thread that admits connections, that Boubou is stopping.
+    /// Tells the desk, and the threads that admit connections, that Boubou is stopping.
     closing: Arc<AtomicBool>,
-    admitting: RefCell<Option<thread::JoinHandle<()>>>,
+    admitting: RefCell<Vec<thread::JoinHandle<()>>>,
     /// Every admitted request holds the desk, so stopping can wait for them. Also lets tests see
     /// the line without holding a request's place.
     desk: Weak<Desk>,
@@ -1285,7 +1309,13 @@ impl Door {
             desk.handoff();
         }
         if headless {
-            let note = links.ready(profile, network, cache);
+            let mut note = links.ready(profile, network, cache);
+            if let Some(port) = options.wyoming_port {
+                let address = door.wyoming(wyoming::listen(port)?)?;
+                note.push_str(&format!(
+                    " Home Assistant on this computer uses Wyoming at {address}."
+                ));
+            }
             // End a startup checklist drawn on a terminal, so it does not draw over this.
             if !progress::finish(&note) {
                 eprintln!("{note}");
@@ -1445,36 +1475,21 @@ impl Door {
         let closing = desk.closing.clone();
         let weak = Arc::downgrade(&desk);
         let (admitted, arrivals) = mpsc::channel();
-        // Waiting without blocking lets the thread see Boubou stop, then close the listener.
-        listener.set_nonblocking(true)?;
-        let admitting = thread::Builder::new()
-            .name("boubou-serve".into())
-            .spawn(move || {
-                while !desk.closing() {
-                    let Ok((stream, _)) = listener.accept() else {
-                        // Also out of file descriptors: try again shortly.
-                        thread::sleep(ADMITTING);
-                        continue;
-                    };
-                    // macOS gives an accepted socket the listener's nonblocking mode.
-                    if stream.set_nonblocking(false).is_err() {
-                        continue;
-                    }
-                    // Dropping the stream closes a connection over the limit.
-                    let Some(connection) = Connection::count(&desk) else {
-                        continue;
-                    };
-                    let admitted = admitted.clone();
-                    // Browsers open connections they leave idle; each waits on its own thread.
-                    thread::spawn(move || {
-                        // A failed request costs only its own connection.
-                        if let Ok(Some(mut arrival)) = accept(stream, &connection.0) {
-                            arrival.1.1 = Some(connection);
-                            let _ = admitted.send(arrival);
-                        }
-                    });
+        let admitting = admit("boubou-serve", listener, desk, move |stream, desk| {
+            // Dropping the stream closes a connection over the limit.
+            let Some(connection) = Connection::count(desk) else {
+                return;
+            };
+            let admitted = admitted.clone();
+            // Browsers open connections they leave idle; each waits on its own thread.
+            thread::spawn(move || {
+                // A failed request costs only its own connection.
+                if let Ok(Some(mut arrival)) = accept(stream, &connection.0) {
+                    arrival.1.1 = Some(connection);
+                    let _ = admitted.send(arrival);
                 }
-            })?;
+            });
+        })?;
         Ok(Self {
             arrivals,
             returning: Cell::new(false),
@@ -1486,9 +1501,29 @@ impl Door {
             sharing,
             headless,
             closing,
-            admitting: RefCell::new(Some(admitting)),
+            admitting: RefCell::new(vec![admitting]),
             desk: weak,
         })
+    }
+
+    /// Also answers Wyoming clients on `listener`, with the same models, queue and limits.
+    fn wyoming(&self, listener: TcpListener) -> Result<SocketAddr> {
+        let address = listener.local_addr()?;
+        let desk = self.desk.upgrade().context("Boubou is stopping")?;
+        let clients = Arc::new(());
+        let admitting = admit("wyoming", listener, desk, move |stream, desk| {
+            // This thread holds one of the count.
+            if Arc::strong_count(&clients) > wyoming::MAX_CLIENTS {
+                return;
+            }
+            let (desk, client) = (Arc::clone(desk), Arc::clone(&clients));
+            thread::spawn(move || {
+                let _client = client;
+                wyoming::serve(stream, desk);
+            });
+        })?;
+        self.admitting.borrow_mut().push(admitting);
+        Ok(address)
     }
 
     /// Serves with a new runner in place of one that is gone, once the new one confirms that it is
@@ -1527,7 +1562,7 @@ impl Door {
     /// waiting for an answer, are told that Boubou is stopping.
     fn stop_admission(&self) {
         close(&self.closing, &self.asks);
-        if let Some(admitting) = self.admitting.take() {
+        for admitting in self.admitting.take() {
             let _ = admitting.join();
         }
     }
@@ -1737,7 +1772,32 @@ impl Door {
     }
 }
 
-/// Tells the thread that admits connections to release the port, and drops the open questions.
+/// Hands each connection to `answer` until Boubou stops, then closes the listener.
+fn admit(
+    name: &str,
+    listener: TcpListener,
+    desk: Arc<Desk>,
+    answer: impl Fn(TcpStream, &Arc<Desk>) + Send + 'static,
+) -> Result<thread::JoinHandle<()>> {
+    // Waiting without blocking lets the thread see Boubou stop.
+    listener.set_nonblocking(true)?;
+    let admitting = thread::Builder::new().name(name.into()).spawn(move || {
+        while !desk.closing() {
+            let Ok((stream, _)) = listener.accept() else {
+                // Also out of file descriptors: try again shortly.
+                thread::sleep(ADMITTING);
+                continue;
+            };
+            // macOS gives an accepted socket the listener's nonblocking mode.
+            if stream.set_nonblocking(false).is_ok() {
+                answer(stream, &desk);
+            }
+        }
+    })?;
+    Ok(admitting)
+}
+
+/// Tells the threads that admit connections to release their ports, and drops the open questions.
 fn close(closing: &AtomicBool, asks: &Prompts) {
     // Before the questions go, so that a waiting robot is not told it was denied.
     closing.store(true, Ordering::SeqCst);
@@ -3306,6 +3366,7 @@ mod tests {
     mod share;
     mod shared;
     mod uploads;
+    mod wyoming;
 
     type Page<S = TcpStream> = WebSocket<S>;
 
@@ -4118,6 +4179,7 @@ mod tests {
             self_signed: false,
             headless: false,
             lan: false,
+            wyoming_port: None,
             beside: Beside::ALL,
         };
         let headless_door = Door::open(
@@ -4316,6 +4378,7 @@ mod tests {
             self_signed: false,
             headless: false,
             lan: false,
+            wyoming_port: None,
             beside: Beside::ALL,
         };
         let service = Service::Speech(offers(runner.local_addr().unwrap()).unwrap());
@@ -4337,6 +4400,7 @@ mod tests {
             self_signed: false,
             headless: false,
             lan: false,
+            wyoming_port: None,
             beside: Beside::ALL,
         };
         let service = Service::Transcription(
@@ -4523,6 +4587,7 @@ mod tests {
             self_signed: true,
             headless: true,
             lan: false,
+            wyoming_port: None,
             beside: Beside::ALL,
         };
         for (path, usual) in [(folder.join("lock"), 0o600), (folder.clone(), 0o700)] {
