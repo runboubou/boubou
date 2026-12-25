@@ -24,6 +24,7 @@ import build_transcription_archive
 FILES = {
     "py/python.exe": b"python",
     "py/Lib/site-packages/" + "package/" * 12 + "script (dev).tmpl": b"",
+    "py/licenses/components.json": b"{}",
     "model/qwen.gguf": b"GGUF",
     "stt/model.safetensors": b"s" * 512,
     "llm/llama-server.exe": b"server",

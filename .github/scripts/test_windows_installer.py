@@ -24,6 +24,8 @@ MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nu
 <shortcutLocations>StartMenuRoot</shortcutLocations><shortcutAumid>velopack.{PACKAGE}</shortcutAumid>
 <runtimeDependencies /></metadata></package>""".encode()
 
+LICENSES = {"BouBou/LICENSE": b"MIT", "some-crate-1.0.0/LICENSE-MIT": b"MIT\r\n"}
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -84,6 +86,13 @@ class Fixture:
         self.app = self.app if app is None else app
         self.entries = dict(self.entries)
         self.entries[self.app_member] = self.app
+        # Two versions share one folder of texts, as in pair.py.
+        self.texts = (self.scratch.parent if self.scratch.name in pair.SLOTS else self.scratch) / "licenses"
+        for relative, data in LICENSES.items():
+            path = self.texts / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            self.entries[f"lib/app/licenses/{relative}"] = data
         for name in (self.nuspec, self.sq_version):
             self.entries[name] = self.entries[name].replace(VERSION.encode(), version.encode())
         output = self.scratch / "pack"
@@ -111,7 +120,8 @@ class Fixture:
 
     def inventory(self):
         with patch.object(stage, "UPDATE_SHA256", digest(self.update)):
-            return stage.write_inventory(self.setup, self.package, self.scratch, self.version, digest(self.app))
+            return stage.write_inventory(self.setup, self.package, self.scratch, self.version, self.texts,
+                                         digest(self.app))
 
     def install(self):
         self.pack(self.entries.items())
@@ -121,6 +131,7 @@ class Fixture:
         for relative, data in {
             f"current/{APP}": self.app, "Update.exe": self.update, f"{PACKAGE}.exe": self.stub,
             "current/sq.version": MANIFEST, f"packages/{self.package.name}": self.package.read_bytes(),
+            **{f"current/licenses/{name}": data for name, data in LICENSES.items()},
         }.items():
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -141,7 +152,7 @@ class ReleaseTest(unittest.TestCase):
         self.setup.write_bytes(pe_image() + self.velopack.read_bytes() + b"signature")
 
     def lay_out(self):
-        release.lay_out(self.setup, self.root / "pack", self.root / "layout", release.SIGNER)
+        release.lay_out(self.setup, self.root / "pack", self.proof.texts, self.root / "layout", release.SIGNER)
 
     def test_every_signed_file_is_laid_out_with_its_role(self):
         self.lay_out()
@@ -235,7 +246,8 @@ class FullPackage(unittest.TestCase):
                 {role: entry["installed_path"] for role, entry in files.items() if "installed_path" in entry},
                 {"desktop": f"current/{APP}", "updater-uninstaller": "Update.exe",
                  "launcher-stub": f"{PACKAGE}.exe", "app-manifest": "current/sq.version",
-                 "full-package": f"packages/{fixture.package.name}"},
+                 "full-package": f"packages/{fixture.package.name}",
+                 **{f"licenses/{name}": f"current/licenses/{name}" for name in LICENSES}},
             )
             for role, data in (
                 ("setup", fixture.setup.read_bytes()), ("desktop", fixture.app),
@@ -283,7 +295,20 @@ class FullPackage(unittest.TestCase):
                     warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
                     fixture.pack(bad_entries)
                     with self.assertRaisesRegex(AssertionError, message):
-                        stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+
+    def test_rejects_a_missing_unknown_or_changed_license_text(self):
+        with TemporaryDirectory() as folder:
+            fixture = Fixture(folder)
+            text = "lib/app/licenses/BouBou/LICENSE"
+            without = {name: data for name, data in fixture.entries.items() if name != text}
+            for entries, message in ((without, f"members.*{text}"),
+                                     (fixture.entries | {"lib/app/licenses/other.txt": b"x"}, "members.*other.txt"),
+                                     (fixture.entries | {text: b"MIX"}, "Changed license text")):
+                with self.subTest(message=message):
+                    fixture.pack(entries.items())
+                    with self.assertRaisesRegex(AssertionError, message):
+                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
 
     def test_rejects_local_header_name_different_from_central_directory(self):
         with TemporaryDirectory() as folder:
@@ -292,7 +317,7 @@ class FullPackage(unittest.TestCase):
             original = fixture.nuspec.encode()
             fixture.package.write_bytes(fixture.package.read_bytes().replace(original, original.lower(), 1))
             with self.assertRaisesRegex(zipfile.BadZipFile, "differ"):
-                stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
 
     def test_rejects_wrong_byte_identity_format_or_manifest_relationship(self):
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -312,7 +337,7 @@ class FullPackage(unittest.TestCase):
                 with self.subTest(name=name, message=message):
                     fixture.pack((fixture.entries | {name: data}).items())
                     with self.assertRaisesRegex(AssertionError, message):
-                        stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
 
     def test_rejects_utf16_in_either_manifest(self):
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -323,7 +348,7 @@ class FullPackage(unittest.TestCase):
                         data = fixture.entries[name].decode("utf-8").encode(encoding)
                         fixture.pack((fixture.entries | {name: data}).items())
                         with self.assertRaisesRegex(AssertionError, "UTF-8 manifest"):
-                            stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                            stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
 
     def test_utf8_bytes_require_a_matching_declaration_in_either_manifest(self):
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -337,11 +362,11 @@ class FullPackage(unittest.TestCase):
                         data = declaration + fixture.entries[name]
                         fixture.pack((fixture.entries | {name: data}).items())
                         if accepted:
-                            files = stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                            files = stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
                             self.assertEqual(files[role]["sha256"], digest(data))
                         else:
                             with self.assertRaisesRegex(AssertionError, "UTF-8 manifest declaration"):
-                                stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                                stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
 
     def test_rejects_mismatched_bundle_bytes_and_invalid_ranges(self):
         with TemporaryDirectory() as folder:
@@ -382,7 +407,7 @@ class FullPackage(unittest.TestCase):
                     with self.subTest(name=name, replacement=replacement):
                         fixture.pack((fixture.entries | {name: MANIFEST.replace(original, replacement)}).items())
                         with self.assertRaisesRegex(AssertionError, f"manifest {field}"):
-                            stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                            stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
 
     def test_rejects_wrong_manifest_and_nonempty_dependencies_or_feed(self):
         for xml, field in [
@@ -528,7 +553,7 @@ class Pair(unittest.TestCase):
             a, b = fixtures
             b.pack((b.entries | {b.app_member: a.app}).items())
             b.bundle()
-            stage.write_inventory(b.setup, b.package, b.scratch, b.version, digest(a.app))
+            stage.write_inventory(b.setup, b.package, b.scratch, b.version, b.texts, digest(a.app))
             with self.assertRaisesRegex(AssertionError, "differs from its input"):
                 pair.verify_pair(Path(root), receipts)
 

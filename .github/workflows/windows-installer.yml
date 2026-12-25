@@ -28,11 +28,15 @@ jobs:
     timeout-minutes: 25
     outputs:
       sha256: ${{ steps.build.outputs.sha256 }}
+      licenses: ${{ steps.build.outputs.licenses }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
       - name: Require the version's tag and passing Quality on main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,7 +64,7 @@ jobs:
           done
           echo "No passing run of qwen-windows.yml for this commit. Start one on it, or wait for it." >&2
           exit 1
-      - name: Build the desktop
+      - name: Build the desktop and collect its license texts
         id: build
         run: |
           set -euo pipefail
@@ -68,11 +72,16 @@ jobs:
           rustup default stable
           cargo build --locked --release --target "$TARGET" --bin boubou-desktop
           mv "target/$TARGET/release/boubou-desktop.exe" .
+          python -B desktop/packaging/windows/licenses.py build licenses
+          tar -cf licenses.tar licenses
           echo "sha256=$(sha256sum boubou-desktop.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "licenses=$(sha256sum licenses.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-desktop
-          path: boubou-desktop.exe
+          path: |
+            boubou-desktop.exe
+            licenses.tar
           retention-days: 3
           if-no-files-found: error
           overwrite: true
@@ -100,10 +109,15 @@ jobs:
         with:
           name: windows-desktop
           path: input
-      - name: Check that this run built the desktop
+      - name: Check that this run built the desktop and its license texts
         env:
           SHA256: ${{ needs.desktop.outputs.sha256 }}
-        run: echo "$SHA256  input/boubou-desktop.exe" | sha256sum -c -
+          LICENSES: ${{ needs.desktop.outputs.licenses }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  input/boubou-desktop.exe" | sha256sum -c -
+          echo "$LICENSES  input/licenses.tar" | sha256sum -c -
+          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -125,7 +139,8 @@ jobs:
               "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential",
               "AzurePowerShellCredential", "AzureDeveloperCliCredential", "InteractiveBrowserCredential"]
           }' > metadata.json
-          python -B desktop/packaging/windows/release.py pack input/boubou-desktop.exe packed --azure metadata.json
+          python -B desktop/packaging/windows/release.py pack input/boubou-desktop.exe "$RUNNER_TEMP/licenses" packed \
+            --azure metadata.json
           echo "setup=$(sha256sum packed/*-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "package=$(sha256sum packed/*-full.nupkg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -214,7 +229,7 @@ jobs:
           overwrite: true
 
   check:
-    needs: [pack, sign]
+    needs: [desktop, pack, sign]
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -232,17 +247,24 @@ jobs:
         with:
           name: windows-setup
           path: setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-desktop
+          path: input
       - name: Verify every signed file on a machine that cannot sign
         env:
           SETUP: ${{ needs.sign.outputs.sha256 }}
           VELOPACK: ${{ needs.pack.outputs.setup }}
           PACKAGE: ${{ needs.pack.outputs.package }}
+          LICENSES: ${{ needs.desktop.outputs.licenses }}
         run: |
           set -euo pipefail
+          echo "$LICENSES  input/licenses.tar" | sha256sum -c -
+          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
           echo "$SETUP  setup/BouBou-Setup.exe" | sha256sum -c -
           echo "$VELOPACK  $(echo packed/*-Setup.exe)" | sha256sum -c -
           echo "$PACKAGE  $(echo packed/*-full.nupkg)" | sha256sum -c -
-          python -B desktop/packaging/windows/release.py lay-out setup/BouBou-Setup.exe packed layout
+          python -B desktop/packaging/windows/release.py lay-out setup/BouBou-Setup.exe packed "$RUNNER_TEMP/licenses" layout
           python -B desktop/packaging/windows/verify_signatures.py --root layout/tree --policy layout/policy.json \
             --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output windows-signatures.json
@@ -498,4 +520,6 @@ jobs:
             --signatures evidence/windows-signatures.json \
             --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Refuse license texts that are still missing
-        run: python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
+        run: >-
+          python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
+          desktop/packaging/windows/licenses.json

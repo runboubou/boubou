@@ -19,7 +19,7 @@ mod window;
 use crate::windows::{
     console::{self, Actions, Approvals, Approved, Source, Trouble},
     log,
-    verify::install::Release,
+    verify::install::{RUNNER, Release},
 };
 use clap::Parser;
 use owner::{Owner, data_folder};
@@ -139,6 +139,9 @@ pub fn main() -> ExitCode {
     {
         tray::CONTROLS.begin(home, release.index_sha256);
     }
+    if let Some(runner) = &runner {
+        let _ = tray::RUNNER_LICENSES.set(runner.licenses());
+    }
     // Started after the claim, so a second launch never starts a runner.
     let actions = Actions::new(
         folder.join("decision"),
@@ -242,6 +245,15 @@ impl Runner {
             held_speech: false,
             approved: Approved::new(),
         }
+    }
+
+    /// The license texts of its files, once those are installed. build_licenses.py wrote them.
+    fn licenses(&self) -> PathBuf {
+        let root = match &self.source {
+            Source::Installed(root, ..) => root.clone(),
+            Source::Download(home, release) => release.folder(home).join(RUNNER),
+        };
+        root.join("py").join("licenses")
     }
 }
 
@@ -403,6 +415,24 @@ mod tests {
         let release = Release::read(address, address, Some("1"), Some(digest));
         let runner = Runner::download("home".into(), release.unwrap().unwrap());
         assert!(!runner.held_speech && runner.approved.is_empty());
+    }
+
+    #[test]
+    fn the_license_texts_are_those_of_the_runner_in_use() {
+        let digest = "0123456789abcdef".repeat(4).leak();
+        let address = Some("https://example.com/runner");
+        let release = Release::read(address, address, Some("1"), Some(digest));
+        let download = Runner::download("home".into(), release.unwrap().unwrap());
+        assert_eq!(
+            download.licenses(),
+            PathBuf::from(r"home\0123456789abcdef\runner\py\licenses")
+        );
+        let installed = Source::Installed("r".into(), "i".into(), "d".into());
+        let developer = Runner {
+            source: installed,
+            ..download
+        };
+        assert_eq!(developer.licenses(), PathBuf::from(r"r\py\licenses"));
     }
 
     fn refused(args: &[&str]) -> bool {

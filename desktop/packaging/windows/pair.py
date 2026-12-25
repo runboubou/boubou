@@ -12,6 +12,7 @@ import sys
 import tomllib
 import zipfile
 
+import licenses
 import stage
 
 VERSIONS = ("0.0.10-boubouproof", "0.0.11-boubouproof")
@@ -121,13 +122,15 @@ def build_pair(scratch):
     manifest = (source / "Cargo.toml").read_text(encoding="utf-8")
     lock = (source / "Cargo.lock").read_text(encoding="utf-8")
     tool = stage.prepare_tool(scratch)
+    licenses.build(scratch / "licenses")
     receipts = []
     for slot, version, other in zip(SLOTS, VERSIONS, reversed(VERSIONS)):
         set_fixture_version(source, manifest, lock, version)
         receipt = build_desktop(source, scratch / "target", version, other)
         directory = scratch / slot
         directory.mkdir()
-        stage.pack(scratch / "target" / TARGET / "debug" / stage.APP, directory, version=version, tool=tool)
+        stage.pack(scratch / "target" / TARGET / "debug" / stage.APP, directory, version=version, tool=tool,
+                   texts=scratch / "licenses")
         receipts.append(receipt)
     return commit, receipts
 
@@ -142,7 +145,8 @@ def verify_pair(scratch, receipts):
         directory = scratch / slot
         setup = directory / "pack" / stage.SETUP
         package = directory / "pack" / f"{stage.PACKAGE}-{version}-full.nupkg"
-        inventory = stage.payload_inventory(setup, package, directory, version, receipt["sha256"])
+        inventory = stage.payload_inventory(setup, package, directory, version, scratch / "licenses",
+                                             receipt["sha256"])
         stage.require((directory / stage.INVENTORY).read_bytes() == stage.inventory_bytes(inventory),
                       "Inventory differs from inspected payload")
         for role in ("setup", "desktop", "updater-uninstaller", "launcher-stub"):
