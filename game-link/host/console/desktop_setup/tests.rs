@@ -483,7 +483,7 @@ fn only_a_failed_connection_blames_the_internet() {
                 home,
                 PIN,
                 |_| Ok(()),
-                |check, progress| install(home, &release, check, progress),
+                |check, progress| install(home, &release, check, progress, || Ok(())),
                 |_| Ok(()),
             )
             .unwrap_err();

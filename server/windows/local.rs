@@ -30,7 +30,7 @@ type Source = (PathBuf, PathBuf, String);
 struct Service {
     source: Option<Source>,
     key: String,
-    pool: Pool,
+    pool: Arc<Pool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -40,23 +40,30 @@ fn bind() -> io::Result<TcpListener> {
 
 /// Serves until `stop` is set, first waiting while another process, such as `boubou serve`, has
 /// the port.
-pub fn desktop(source: Option<Source>, stop: Arc<AtomicBool>) -> Result<()> {
+pub fn desktop(source: Option<Source>, stop: Arc<AtomicBool>, pool: Arc<Pool>) -> Result<()> {
     let pause = || thread::sleep(Duration::from_millis(500));
     match claim(&stop, bind, pause)? {
-        Some(listener) => listen(listener, source, stop, io::sink()),
+        Some(listener) => listen(listener, source, stop, pool, io::sink()),
         None => Ok(()),
     }
 }
 
 pub fn serve(source: Option<Source>, stop: Arc<AtomicBool>, output: impl Write) -> Result<()> {
     let listener = bind().context("Cannot bind the local API on 127.0.0.1:2682.")?;
-    listen(listener, source, stop, output)
+    listen(
+        listener,
+        source,
+        stop,
+        Arc::new(Pool::new(u64::MAX)),
+        output,
+    )
 }
 
 fn listen(
     listener: TcpListener,
     source: Option<Source>,
     stop: Arc<AtomicBool>,
+    pool: Arc<Pool>,
     mut output: impl Write,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
@@ -70,7 +77,7 @@ fn listen(
     let service = Service {
         source,
         key,
-        pool: Pool::new(u64::MAX),
+        pool,
         stop,
     };
     let _ = writeln!(
@@ -505,7 +512,7 @@ mod tests {
         let service = Service {
             source: None,
             key: "local-test".into(),
-            pool: Pool::new(0),
+            pool: Arc::new(Pool::new(0)),
             stop: Arc::default(),
         };
         let ask = |method: &str, path: &str, headers: &str, body: &str| {

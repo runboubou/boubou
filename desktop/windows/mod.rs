@@ -22,7 +22,10 @@ use boubou_game_link::{
     log,
     windows::{self as console, Actions, Approvals, Approved, Source, Trouble},
 };
-use boubou_runtime::models::windows::install::{RELEASE, RUNNER, Release};
+use boubou_runtime::{
+    models::windows::install::{RELEASE, RUNNER, Release},
+    workers::pool::Pool,
+};
 use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{
@@ -143,8 +146,9 @@ pub fn main() -> ExitCode {
         &tray::RETRY_ACTIONS,
         &tray::ACTIONS,
     );
+    let pool = Arc::new(Pool::new(u64::MAX));
     let link = match runner
-        .map(|runner| GameLink::start(runner, actions))
+        .map(|runner| GameLink::start(runner, actions, pool.clone()))
         .transpose()
     {
         Ok(link) => link,
@@ -157,7 +161,7 @@ pub fn main() -> ExitCode {
         .name("local service".into())
         .spawn(move || {
             // Another entry point may already own the service.
-            let _ = boubou_server::windows::desktop(installed, flag);
+            let _ = boubou_server::windows::desktop(installed, flag, pool);
         });
     let result = tray::run(false, background);
     let deadline = Instant::now() + QUIT_WAIT;
@@ -312,7 +316,7 @@ struct GameLink {
 }
 
 impl GameLink {
-    fn start(runner: Runner, mut actions: Actions) -> io::Result<Self> {
+    fn start(runner: Runner, mut actions: Actions, pool: Arc<Pool>) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -325,6 +329,7 @@ impl GameLink {
                 attempts::run(&tray::TROUBLE, &flag, Trouble::Failed, || {
                     let served = console::serve(
                         &runner.source,
+                        &pool,
                         &tray::CONTROLS,
                         runner.game_folders.clone(),
                         approvals,

@@ -7,6 +7,7 @@ use crate::host::{
     exit::ModelStopped,
     verify::{NoSpace, Unverified, download::disconnected},
 };
+use boubou_runtime::workers::pool::Unavailable;
 use std::borrow::Cow;
 
 /// The state beside BouBou's name in the menu, and the heading of the setup window.
@@ -21,6 +22,8 @@ pub enum Trouble {
     VoiceProgram,
     /// Another BouBou holds the mailbox writer lock.
     Occupied,
+    /// An API request still needs the installed files or memory.
+    Busy,
     /// The installed runner failed its check.
     Files,
     /// The same for the runner that the app downloaded, so it can also repair it.
@@ -55,6 +58,7 @@ impl Trouble {
             Self::Options => "Some start options are missing or wrong.",
             Self::VoiceProgram => "BouBou cannot use a program given for voice.",
             Self::Occupied => "Another BouBou is answering games.",
+            Self::Busy => "BouBou is busy with another request.",
             Self::Files => "BouBou could not verify its runner files.",
             Self::Damaged => "BouBou's files need repair.",
             Self::Space(_) => "The drive is too full.",
@@ -78,6 +82,7 @@ impl Trouble {
             Self::Options => "Use --runner, --index and --index-sha256 together.",
             Self::VoiceProgram => "Use --voice-program <APP ID>=<PATH TO EXE>, once per app.",
             Self::Occupied => "Quit the other copy, then try again.",
+            Self::Busy => "Wait for that request to finish, then try again.",
             Self::Files => "Reinstall them, then try again.",
             Self::Damaged => "Repair downloads only what is damaged.",
             Self::Download => "Check your internet connection, then try again.",
@@ -116,6 +121,8 @@ impl From<anyhow::Error> for Trouble {
     fn from(error: anyhow::Error) -> Self {
         if error.is::<Unverified>() {
             Self::Files
+        } else if error.is::<Unavailable>() {
+            Self::Busy
         } else if error.is::<ModelStopped>() {
             Self::Model
         } else if let Some(unfit) = error.downcast_ref() {
@@ -211,10 +218,11 @@ mod tests {
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 16] = [
+    const TROUBLES: [Trouble; 17] = [
         Trouble::Options,
         Trouble::VoiceProgram,
         Trouble::Occupied,
+        Trouble::Busy,
         Trouble::Files,
         Trouble::Damaged,
         Trouble::Space(NoSpace(u64::MAX)),
@@ -311,6 +319,11 @@ mod tests {
             (Unfit::Driver.into(), Trouble::Driver),
             (unclean(71), Trouble::Model),
             (unclean(1), Trouble::Failed),
+            (Unavailable::Capacity.into(), Trouble::Busy),
+            (
+                anyhow::Error::new(Unavailable::Busy).context(desktop_setup::Failed::Download),
+                Trouble::Busy,
+            ),
             (
                 anyhow::Error::msg(NoSpace(1)).context(desktop_setup::Failed::Download),
                 Trouble::Space(NoSpace(1)),

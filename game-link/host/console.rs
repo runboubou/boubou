@@ -27,6 +27,8 @@ use super::turn::{Runner, STALL, Sink, playback, queue::Queue};
 use crate::gaps;
 use anyhow::{Result, ensure};
 #[cfg(windows)]
+use boubou_runtime::workers::pool::Pool;
+#[cfg(windows)]
 pub use desktop_assistance::ActionsOff;
 #[cfg(windows)]
 pub use desktop_assistance::{Actions, Status};
@@ -189,6 +191,7 @@ impl Source {
     /// `None` once `stop` is set. Meanwhile the games in `group` are told to wait.
     fn prepare(
         &self,
+        pool: &std::sync::Arc<Pool>,
         controls: &Controls,
         stop: &AtomicBool,
         group: &mut crate::link::desktop::DesktopGroup,
@@ -203,6 +206,7 @@ impl Source {
         };
         let pin = release.index_sha256;
         let shown = controls.card;
+        let pool = pool.clone();
         let work = move |work: &desktop_setup::Work| {
             work.prepare(
                 &home,
@@ -213,11 +217,15 @@ impl Source {
                         card.as_ref().ok().map(ToString::to_string);
                     card?.check(true)
                 },
-                |check, progress| install::install(&home, &release, check, progress),
+                |check, progress| {
+                    install::install(&home, &release, check, progress, || {
+                        pool.before_repair(check)
+                    })
+                },
                 |folder| {
                     let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));
                     let mut owner = Owner::default();
-                    owner.start(&root, &index, pin, false, true, work.cancelled.clone())?;
+                    owner.start(&root, &index, pin, false, &pool, work.cancelled.clone())?;
                     owner.connect(Duration::from_secs(300))?;
                     let replied = desktop_setup::reply(&mut owner);
                     exit::settle(replied, owner.stop())
@@ -248,6 +256,7 @@ impl Source {
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     source: &Source,
+    pool: &std::sync::Arc<Pool>,
     controls: &Controls,
     game_folders: Vec<std::path::PathBuf>,
     approvals: &std::sync::Arc<Approvals>,
@@ -276,7 +285,7 @@ pub fn serve(
     ));
     // No game holds BouBou before its runner is ready, so Setup may replace it.
     RESERVED.store(false, Ordering::Release);
-    let Some((root, index, pin)) = source.prepare(controls, &stop, &mut group)? else {
+    let Some((root, index, pin)) = source.prepare(pool, controls, &stop, &mut group)? else {
         return Ok(());
     };
     let mut game = game::Games::Desktop {
@@ -331,7 +340,7 @@ pub fn serve(
                 // An unsupported PC reads no runner file (#181 §3.2). `start` checks again,
                 // because the card can change while the files are verified.
                 adapter::select(true, &|| check_startup(&cancel))?;
-                owner.start(&root, &index, &pin, true, true, cancel.clone())?;
+                owner.start(&root, &index, &pin, true, pool, cancel.clone())?;
                 owner.connect(Duration::from_secs(300))
             },
         );

@@ -53,10 +53,85 @@ pub struct Lease<'a> {
 
 /// Free RAM already excludes the working sets. Reserve only the growth still possible.
 #[cfg(any(windows, test))]
-fn additional(bytes: u64, reused: u64, active: impl Iterator<Item = (u64, u64)>) -> u64 {
-    active.fold(bytes.saturating_sub(reused), |need, (budget, resident)| {
-        need.saturating_add(budget.saturating_sub(resident))
-    })
+fn additional(
+    bytes: u64,
+    reused: u64,
+    active: impl Iterator<Item = (u64, u64)>,
+    game: Option<u64>,
+) -> u64 {
+    let game = game.map(|resident| (crate::models::windows::Component::game_memory(), resident));
+    active
+        .chain(game)
+        .fold(bytes.saturating_sub(reused), |need, (budget, resident)| {
+            need.saturating_add(budget.saturating_sub(resident))
+        })
+}
+
+#[cfg(windows)]
+fn fits_windows(entries: &HashMap<Model, Entry>, requested: Option<Model>, bytes: u64) -> bool {
+    let game = super::windows::foreground();
+    let reused = requested
+        .and_then(|id| entries.get(&id))
+        .map_or(0, |e| e.footprint.resident());
+    let active = entries
+        .values()
+        .filter(|e| e.idle.is_none())
+        .map(|e| (e.bytes, e.footprint.resident()));
+    let needed = additional(bytes, reused, active, game);
+    let other = entries.values().any(|e| e.idle.is_none()) || requested.is_some() && game.is_some();
+    let available = super::windows::capacity(other, game.is_some());
+    available > 0 && needed <= available
+}
+
+fn take_oldest(
+    entries: &mut HashMap<Model, Entry>,
+    except: Option<Model>,
+) -> Option<(Model, Server)> {
+    let id = entries
+        .iter()
+        .filter(|&(&id, _)| Some(id) != except)
+        .filter_map(|(&id, e)| Some((id, e.idle.as_ref()?.1)))
+        .min_by_key(|(_, at)| *at)?
+        .0;
+    Some((id, entries.get_mut(&id)?.idle.take()?.0))
+}
+
+#[cfg(windows)]
+impl Pool {
+    /// Close idle readers only when a damaged installation needs exclusive
+    /// access. Keep new starts out until the installer owns its file lock.
+    pub fn before_repair(&self, check: &dyn Fn() -> Result<()>) -> Result<impl Drop + '_> {
+        self.make_room(check, true)
+    }
+
+    pub(super) fn admit_game(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        drop(self.make_room(check, false)?);
+        Ok(())
+    }
+
+    fn make_room(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+        exclusive: bool,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<Model, Entry>>> {
+        self.reap();
+        loop {
+            check()?;
+            let mut entries = self.entries.lock().unwrap();
+            // T1 alone keeps the existing platform checks. Budget its growth
+            // whenever it shares the machine with an API worker.
+            if entries.is_empty() || (!exclusive && fits_windows(&entries, None, 0)) {
+                return Ok(entries);
+            }
+            let (id, worker) = take_oldest(&mut entries, None).ok_or(if exclusive {
+                Unavailable::Busy
+            } else {
+                Unavailable::Capacity
+            })?;
+            drop(entries);
+            self.retire(id, worker);
+        }
+    }
 }
 
 impl Pool {
@@ -184,15 +259,7 @@ impl Pool {
             }
             let fits = entries.contains_key(&model) || self.capacity.saturating_sub(used) >= bytes;
             #[cfg(windows)]
-            let fits = fits && {
-                let available = super::windows::capacity(busy > 0);
-                let reused = entries.get(&model).map_or(0, |e| e.footprint.resident());
-                let active = entries
-                    .values()
-                    .filter(|e| e.idle.is_none())
-                    .map(|e| (e.bytes, e.footprint.resident()));
-                available > 0 && additional(bytes, reused, active) <= available
-            };
+            let fits = fits && fits_windows(&entries, Some(model), bytes);
             if fits {
                 if let Some(entry) = entries.get_mut(&model) {
                     entry.bytes = bytes;
@@ -208,14 +275,8 @@ impl Pool {
                 break None;
             }
             // A verified idle worker may make room for this model. Leave active ones alone.
-            let oldest = entries
-                .iter()
-                .filter(|&(&id, _)| id != model)
-                .filter_map(|(&id, e)| Some((id, e.idle.as_ref()?.1)))
-                .min_by_key(|(_, at)| *at)
-                .ok_or(Unavailable::Capacity)?
-                .0;
-            let retired = entries.get_mut(&oldest).unwrap().idle.take().unwrap().0;
+            let (oldest, retired) =
+                take_oldest(&mut entries, Some(model)).ok_or(Unavailable::Capacity)?;
             drop(entries);
             self.retire(oldest, retired);
         };
@@ -277,6 +338,36 @@ impl Drop for Lease<'_> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn repair_releases_idle_components_and_cannot_displace_an_active_one() {
+        let pool = Pool::new(u64::MAX);
+        pool.entries.lock().unwrap().insert(
+            Model::Speech,
+            Entry {
+                idle: Some((Server::default(), Instant::now())),
+                ..Entry::default()
+            },
+        );
+        let guard = pool.before_repair(&|| Ok(())).unwrap();
+        assert!(pool.entries.try_lock().is_err());
+        drop(guard);
+        assert!(pool.entries.lock().unwrap().is_empty());
+
+        pool.entries
+            .lock()
+            .unwrap()
+            .insert(Model::Transcription, Entry::default());
+        let error = pool.before_repair(&|| Ok(())).err().unwrap();
+        assert!(matches!(error.downcast_ref(), Some(Unavailable::Busy)));
+        assert!(
+            pool.entries
+                .lock()
+                .unwrap()
+                .contains_key(&Model::Transcription)
+        );
+    }
+
     #[test]
     fn delayed_exit_blocks_replacement_and_holds_capacity_only_until_confirmed() {
         for expire in [false, true] {
@@ -315,10 +406,14 @@ mod tests {
     #[test]
     fn available_memory_already_excludes_resident_weights() {
         // A resident 8 GiB transcription leaves the whole 8 GiB of free RAM available.
-        assert_eq!(additional(2, 0, [(8, 8)].into_iter()), 2);
+        assert_eq!(additional(2, 0, [(8, 8)].into_iter(), None), 2);
         // During a cold start its pending allocation still counts, even on reuse.
-        assert_eq!(additional(4, 3, [(8, 0)].into_iter()), 9);
-        assert_eq!(additional(2, 3, [(8, 5)].into_iter()), 3);
+        assert_eq!(additional(4, 3, [(8, 0)].into_iter(), None), 9);
+        assert_eq!(additional(2, 3, [(8, 5)].into_iter(), None), 3);
+        // Either T1 or an API worker may be starting second.
+        let game = crate::models::windows::Component::game_memory();
+        assert_eq!(additional(0, 0, [(8, 5)].into_iter(), Some(0)), game + 3);
+        assert_eq!(additional(4, 3, [(8, 5)].into_iter(), Some(game - 2)), 6);
     }
 
     #[test]

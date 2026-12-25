@@ -59,11 +59,11 @@ impl Owner {
         index: &Path,
         pin: &str,
         link: bool,
-        floors: bool,
+        pool: &boubou_runtime::workers::pool::Pool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<()> {
         log::note(Event::Loading(log::version(pin)));
-        self.inner.start(root, index, pin, link, floors, cancelled)
+        self.inner.start(root, index, pin, link, pool, cancelled)
     }
 
     pub(crate) fn connect(&mut self, patience: Duration) -> Result<()> {

@@ -17,18 +17,18 @@ mod process;
 mod socket;
 
 #[cfg(windows)]
-pub(super) use owner::Footprint;
-#[cfg(windows)]
 pub use owner::{
     Adapter, Cancelled, Endpoint, Owner, SelectedMode, check_startup, component_occupied, occupied,
     pinned,
 };
 #[cfg(windows)]
+pub(super) use owner::{Footprint, foreground};
+#[cfg(windows)]
 pub use process::{random_hex, windows_folder};
 
 /// Account for both physical RAM and the remaining commit limit. These workers use no VRAM.
 #[cfg(windows)]
-pub(super) fn capacity(other_active: bool) -> u64 {
+pub(super) fn capacity(other_active: bool, live: bool) -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -39,9 +39,7 @@ pub(super) fn capacity(other_active: bool) -> u64 {
         return 0;
     }
     // Reserve two threads for the recognizer and keep the foreground conversation responsive.
-    let live = occupied();
-    if (other_active || live) && std::thread::available_parallelism().map_or(true, |n| n.get() < 4)
-    {
+    if other_active && std::thread::available_parallelism().map_or(true, |n| n.get() < 4) {
         return 0;
     }
     let reserve = if live { 4 } else { 2 } << 30;

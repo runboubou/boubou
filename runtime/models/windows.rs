@@ -625,7 +625,18 @@ impl Component {
                 (rate > 0).then(|| u64::from(wav.duration().div_ceil(rate)))
             })
             .unwrap_or(crate::vad::MAX_SECONDS);
+        Self::transcription_memory(seconds)
+    }
+
+    fn transcription_memory(seconds: u64) -> u64 {
         (4 << 30) + seconds.min(crate::vad::MAX_SECONDS) * (22 << 20)
+    }
+
+    /// T1 runs the same speech models on CPU, with at most one held recording.
+    #[cfg(any(windows, test))]
+    pub(crate) fn game_memory() -> u64 {
+        Self::Speech.memory(&[])
+            + Self::transcription_memory((crate::voice::MAX_TURN_SAMPLES / 16_000) as u64)
     }
 
     fn files(self) -> [&'static str; 4] {

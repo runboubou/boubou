@@ -173,11 +173,13 @@ pub(crate) fn hold(root: &Path, pin: &str) -> Result<Option<File>> {
 /// error from `check` ends the job, and a later call continues it.
 ///
 /// An older release stays until this one is complete and no component holds the files.
-pub fn install(
+/// If a shared reader prevents a repair, hold off new readers until we own the lock.
+pub fn install<T>(
     home: &Path,
     release: &Release,
     check: Check,
     progress: &dyn Fn(u64, u64),
+    before_repair: impl FnOnce() -> Result<T>,
 ) -> Result<PathBuf> {
     check()?;
     let pin = release.index_sha256;
@@ -190,7 +192,8 @@ pub fn install(
     let staging = home.join(format!("{id}.partial"));
     let verify =
         |folder: &Path| runner_until(&folder.join(RUNNER), &folder.join(INDEX), pin, check);
-    let _lock = match lock(&home.join("lock"), "Another setup is still stopping.") {
+    let exclusive = || lock(&home.join("lock"), "Another setup is still stopping.");
+    let _lock = match exclusive() {
         Ok(lock) => lock,
         Err(busy) => {
             // A shared reader permits a verified launch, but no repair or cleanup.
@@ -198,9 +201,14 @@ pub fn install(
                 file.try_lock_shared()?;
                 Ok(file)
             });
-            let _reader = reader.map_err(|_| busy)?;
-            verify(&installed)?;
-            return Ok(installed);
+            let reader = reader.map_err(|_| busy)?;
+            if verify(&installed).is_ok() {
+                return Ok(installed);
+            }
+            drop(reader);
+            check()?;
+            let _guard = before_repair()?;
+            exclusive()?
         }
     };
     let complete = verify(&installed).is_ok();

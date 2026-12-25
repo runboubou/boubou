@@ -11,7 +11,10 @@ use crate::{
         decision::{self, Package},
         windows as verify,
     },
-    workers::connection::Connection,
+    workers::{
+        connection::Connection,
+        pool::{Pool, Unavailable},
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -101,7 +104,7 @@ impl Endpoint {
 // A watcher panic leaves the slot active. A timeout keeps the exact job for a later check.
 enum Slot {
     Free,
-    Active,
+    Active(Footprint),
     Retiring(Arc<Job>),
 }
 
@@ -140,6 +143,16 @@ fn retire(job: &Arc<Job>, slot: &Mutex<Slot>) -> Result<()> {
 /// Whether the Realtime or selected T1 job of this process has not been retired yet.
 pub fn occupied() -> bool {
     OCCUPIED.lock().unwrap().occupied()
+}
+
+/// Before spawn, account for the entire foreground worker. Afterwards the OS
+/// has already charged its resident bytes against available memory.
+pub(in crate::workers) fn foreground() -> Option<u64> {
+    let mut slot = OCCUPIED.lock().unwrap();
+    slot.occupied().then(|| match &*slot {
+        Slot::Active(footprint) => footprint.resident(),
+        _ => 0,
+    })
 }
 
 /// Whether this component's T1 job of this process has not been retired yet.
@@ -212,18 +225,23 @@ impl<S> Owner<S> {
 
     /// Verify and send one handoff. The same cancellation flag covers hashing
     /// and model startup without installing a terminal or process-wide handler.
-    /// `floors` refuses an unsupported Windows, a card with too little memory or an old driver.
+    /// Check the GPU and the active speech workers before loading T1.
     pub fn start(
         &mut self,
         root: &Path,
         index: &Path,
         pin: &str,
         link: bool,
-        floors: bool,
+        pool: &Pool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<()> {
         self.start_with(root, index, pin, link, cancelled.clone(), || {
-            adapter::select(floors, &|| check_startup(&cancelled))
+            let check = || check_startup(&cancelled);
+            let card = adapter::select(true, &check)?;
+            // start_verified has reserved the foreground slot, so every new
+            // component will account for this start even before spawn.
+            pool.admit_game(&check)?;
+            Ok(card)
         })
     }
 
@@ -324,7 +342,7 @@ impl<S> Owner<S> {
         {
             let mut state = slot.lock().unwrap();
             ensure!(!state.occupied(), "A previous T1 job has not retired.");
-            *state = Slot::Active;
+            *state = Slot::Active(Footprint::default());
         }
         let launched = Running::launch(
             &job, root, decision, socket, endpoint, slot, cancelled, self.ended, select,
@@ -332,7 +350,7 @@ impl<S> Owner<S> {
         self.running = match launched {
             Ok(running) => Some(running),
             Err(error) => {
-                if !error.is::<Cancelled>() {
+                if !error.is::<Cancelled>() && !error.is::<Unavailable>() {
                     verify::recheck(root);
                 }
                 retire(&job, slot)?;
@@ -581,6 +599,7 @@ impl Running {
             stop: AtomicBool::new(false),
             ended,
         });
+        *slot.lock().unwrap() = Slot::Active(Footprint(Arc::downgrade(&child)));
         let watcher = thread::Builder::new().spawn({
             let child = child.clone();
             let job = job.clone();
