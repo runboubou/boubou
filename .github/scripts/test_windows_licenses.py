@@ -46,8 +46,11 @@ class LicensesTest(unittest.TestCase):
                                           for name in ("one", "two")})
 
     def test_a_crate_without_a_text_must_be_on_the_list(self):
-        with self.assertRaisesRegex(ValueError, r"not in licenses.json: \['bare-1.0.0'\]"):
-            self.collect([self.crate("bare", {})], OTHERS)
+        crates = [self.crate("bare", {}), self.crate("nested", {"third_party/x/LICENSE": b"x"}),
+                  self.crate("source", {"license.rs": b"mod", "src/notice.rs": b"fn"})]
+        gaps = r"not in licenses.json: \['bare-1.0.0', 'nested-1.0.0', 'source-1.0.0'\]"
+        with self.assertRaisesRegex(ValueError, gaps):
+            self.collect(crates, OTHERS)
 
     def test_an_entry_that_nothing_needs_is_refused(self):
         crate = self.crate("one", {"LICENSE": b"a"})

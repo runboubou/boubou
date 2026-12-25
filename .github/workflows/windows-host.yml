@@ -24,6 +24,8 @@ on:
       - 'src/modular/chat/**'
       - 'tests/*.rs'
       - 'packaging/build-macos.py'
+      - 'packaging/qwen/build_runner.py'
+      - 'packaging/qwen/bundle_data.py'
       - 'packaging/qwen/windows/build_archive.py'
       - 'packaging/qwen/windows/build_licenses.py'
       - 'packaging/qwen/windows/build_runtime.py'

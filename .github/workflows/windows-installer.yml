@@ -509,10 +509,6 @@ jobs:
         with:
           name: windows-signatures
           path: evidence
-      - name: Refuse license texts that are still missing
-        run: >-
-          python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
-          desktop/packaging/windows/licenses.json
       - name: Check that players would get only the verified BouBou Setup
         env:
           SETUP: ${{ needs.sign.outputs.sha256 }}
@@ -523,3 +519,7 @@ jobs:
             --target "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou-Setup.exe" \
             --signatures evidence/windows-signatures.json \
             --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Refuse license texts that are still missing
+        run: >-
+          python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
+          desktop/packaging/windows/licenses.json

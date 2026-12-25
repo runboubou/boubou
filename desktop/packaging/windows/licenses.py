@@ -40,11 +40,12 @@ def collect(packages, reviewed, rust, output):
     for package in packages:
         name = f"{package['name']}-{package['version']}"
         folder = Path(package["manifest_path"]).parent
-        texts = [path for path in sorted(folder.rglob("*")) if path.is_file() and NAMES.search(path.name)]
+        texts = [path for path in sorted(folder.rglob("*")) if path.is_file() and NAMES.search(path.name)
+                 and path.suffix != ".rs"]
         for path in texts:
             save(name, path.relative_to(folder).as_posix(), path.read_bytes())
         index[name] = {key: package[key] for key in ("source", "license")}
-        if not texts:
+        if all(path.parent != folder for path in texts):  # A nested text can be that of a library in the crate.
             gaps.add(name)
     if gaps != reviewed.keys():
         raise ValueError(f"No license text, and not in {LIST.name}: {sorted(gaps - reviewed.keys())}\n"
