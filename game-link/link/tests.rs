@@ -5127,8 +5127,7 @@ fn an_app_on_windows_can_choose_any_voice_in_the_runner() {
             "eve",
         ),
         (json!({"pocket-tts": "alba"}), None, "alba"),
-        // The runner leaves out a voice for noncommercial use only.
-        (json!({"pocket-tts": "cosette"}), None, "alba"),
+        (json!({"pocket-tts": "missing"}), None, "alba"),
         (json!({"kokoro": "eve"}), None, "alba"),
         (json!({}), None, "alba"),
     ] {

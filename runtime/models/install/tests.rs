@@ -1663,34 +1663,13 @@ fn cloned_voices_are_listed_and_bring_the_base_weights_of_their_size() {
         }
     }
     assert_eq!(local(small), [small, VOXCPM]);
+    library::keep(&voices, "kat", "yue");
+    assert!(clones(&cache).contains(&("kat".into(), "Cantonese")));
+    assert_eq!(local(small), [small, VOXCPM, OMNIVOICE]);
     assert_eq!(
         ["Chinese", "Thai", "Cantonese"].map(reader),
         [Reader::Qwen, Reader::VoxCpm, Reader::OmniVoice]
     );
-    // A conversation that brings OmniVoice for a cloned voice shows its terms, like its profile.
-    let with_clone = Voices {
-        readers: vec![("BOUBOU_VOXCPM", VOXCPM), ("BOUBOU_OMNIVOICE", OMNIVOICE)],
-        ..Voices::default()
-    };
-    let stock = Voices::default().terms("omnivoice:0.6b");
-    assert_eq!(stock.len(), 1);
-    assert_eq!(with_clone.terms("qwen3-tts:0.6b-customvoice"), stock);
-    assert!(
-        Voices::default()
-            .terms("qwen3-tts:0.6b-customvoice")
-            .is_empty()
-    );
-    // The cloning page may need OmniVoice before any voice does.
-    for voices in [Voices::default(), with_clone] {
-        let shown = voices.terms(CLONE);
-        assert!(
-            shown.len() == 1 && shown[0].ends_with(&stock[0]),
-            "{shown:?}"
-        );
-    }
-    // OmniVoice's voices speak once its noncommercial terms are accepted; the others always.
-    assert!(!speaks_now("Cantonese", false) && speaks_now("Cantonese", true));
-    assert!(speaks_now("Thai", false) && speaks_now("Chinese", false));
     // Every language Whisper hears has a title, and each reader the share it was given.
     let readers = LANGUAGES.map(|(_, title)| reader(title));
     let count = |which| readers.iter().filter(|r| **r == which).count();

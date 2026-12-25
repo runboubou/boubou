@@ -470,8 +470,7 @@ fn the_mac_app_prepares_the_models_that_the_app_names() {
         });
         let begun = || setup.begun.lock().unwrap().clone();
         let reader = home.add(READER);
-        // An unknown one and one whose terms a person has to accept.
-        let mut reading = App::naming(&reader, "none0001", json!(["future:1b", "mms-tts:eng"]));
+        let mut reading = App::naming(&reader, "none0001", json!(["future:1b"]));
         reading.until("none0001", code("none0001", "unsupported_model"));
         reading.heartbeats("none0001");
         assert!(begun().is_empty());

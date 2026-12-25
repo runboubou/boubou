@@ -4,11 +4,8 @@ use crate::workers::unix::{PrivateApi, Server};
 mod incremental;
 mod local;
 use crate::models::{decision, integrity};
-#[cfg(test)]
-use crate::profiles::speaks_now;
 pub use crate::profiles::{
-    LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, unaccepted,
-    whisper,
+    LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, whisper,
 };
 pub use crate::stt::{TranscriptionBackend, start_transcription};
 pub use crate::tts::start_speech;
@@ -687,9 +684,6 @@ pub fn doctor(id: &str, cache: &Path) -> Result<()> {
         "Profile: {id} · {} voice chat · speech-to-speech",
         language(id)
     );
-    if let Some(weights) = profiles::noncommercial(id) {
-        println!("{}", weights.notice());
-    }
     let runner = runner(&dir)?;
     check_host(&runner)?;
     let root = cache.join("qwen");

@@ -75,9 +75,6 @@
   .where code { overflow-wrap: anywhere; font-size: .95rem; }
   .where button { padding: 6px 12px; }
   .warning { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--bad); color: var(--bad); }
-  .pill { display: inline-block; padding: 1px 10px; border-radius: 999px; font-size: .8rem; border: 1px solid var(--bad); color: var(--bad); }
-  .terms { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--bad); border-radius: 10px; }
-  .terms a { color: inherit; }
   select.relabel { font: inherit; font-size: .9rem; border-radius: 8px; border: 1px solid transparent; background: none; color: var(--muted); padding: 2px 4px; max-width: 12rem; }
   select.relabel:hover { border-color: var(--line); }
   [hidden] { display: none !important; }
@@ -141,7 +138,6 @@
       <button type="button" id="anyway">Use anyway</button>
     </div>
     <button type="button" id="heard" style="justify-self: start" hidden>Keep the words Boubou heard</button>
-    <label class="consent terms" id="noncommercial-box" hidden><input type="checkbox" id="noncommercial"><span>Voices in this language are read by OmniVoice (k2-fsa). Its model is licensed for noncommercial use only (<a href="https://creativecommons.org/licenses/by-nc/4.0/" target="_blank" rel="noopener">CC BY-NC 4.0</a>). I will use voices read by OmniVoice for noncommercial purposes only, and I am responsible for how I use them and for having the right to use each voice. Boubou is provided as is, without warranty.</span></label>
     <p id="status" role="status"></p>
   </section>
 
@@ -189,11 +185,6 @@
       <button type="button" id="move">Change folder</button>
     </div>
     <p class="warning synced" hidden></p>
-    <div class="terms" id="unaccepted" hidden>
-      <p id="unaccepted-why">Some voices here are in languages OmniVoice reads. They stay silent until you accept its terms.</p>
-      <label class="consent"><input type="checkbox" id="accept-terms"><span>Voices in this language are read by OmniVoice (k2-fsa). Its model is licensed for noncommercial use only (<a href="https://creativecommons.org/licenses/by-nc/4.0/" target="_blank" rel="noopener">CC BY-NC 4.0</a>). I will use voices read by OmniVoice for noncommercial purposes only, and I am responsible for how I use them and for having the right to use each voice. Boubou is provided as is, without warranty.</span></label>
-      <button type="button" id="accept">Accept and let them speak</button>
-    </div>
     <p id="archive" role="status"></p>
     <ul id="voices"></ul>
     <p class="muted" id="none" hidden>No voices yet. The ones you save appear here.</p>
@@ -252,16 +243,14 @@
   const $ = (id) => document.getElementById(id);
   const key = location.hash.slice(1);
   // What will be saved: the voice as a WAV, its words and language, and how it was given.
-  // `noncommercial`: OmniVoice reads the language a clip speaks, so its terms come first.
   // `ready`: the check found nothing to fix, or the person chose to use it anyway.
-  const voice = { way: 'record', language: 'en', clip: null, words: '', noncommercial: false, ready: false };
+  const voice = { way: 'record', language: 'en', clip: null, words: '', ready: false };
   // The folder and what it holds, as Boubou last listed it.
   let listed = { voices: [], languages: [] };
 
   async function api(path, options = {}) {
     const response = await fetch(path, { ...options, headers: { Authorization: `Bearer ${key}`, ...options.headers } });
-    // A wrong key comes back bare; a refusal with a reason, such as OmniVoice's terms, says why.
-    if (response.status === 403) throw new Error((await response.json().catch(() => ({}))).detail ?? 'This page no longer has the right key. Run boubou clone again.');
+    if (response.status === 403) throw new Error('This page no longer has the right key. Run boubou clone again.');
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail ?? 'Boubou could not do that. Try again.');
     return response;
   }
@@ -298,11 +287,6 @@
     return made;
   }
 
-  // Whether OmniVoice reads the voice being given, and its terms are still to accept.
-  function terms() {
-    return voice.noncommercial && !listed.noncommercial_accepted;
-  }
-
   function show() {
     for (const choice of document.querySelectorAll('[data-way]')) choice.setAttribute('aria-pressed', choice.dataset.way === voice.way);
     for (const chip of document.querySelectorAll('[data-language]')) chip.setAttribute('aria-pressed', chip.dataset.language === voice.language);
@@ -313,7 +297,6 @@
     $('upload').hidden = voice.way !== 'upload';
     $('sentence').textContent = sentence();
     $('again').textContent = voice.way === 'record' ? 'Record again' : 'Choose another clip';
-    $('noncommercial-box').hidden = !(voice.clip && terms());
     if (!voice.clip) { $('checks').hidden = true; $('decide').hidden = true; $('heard').hidden = true; }
     for (const step of ['hear', 'save-step']) $(step).classList.toggle('waiting', !(voice.clip && voice.ready));
     $('hear-note').textContent = voice.clip && voice.ready
@@ -457,7 +440,6 @@
   async function upload(file) {
     const turn = ++choice;
     voice.clip = null;
-    voice.noncommercial = false;
     $('spoken-row').hidden = true;
     $('words').value = voice.words = '';
     show();
@@ -477,12 +459,9 @@
     }
   }
 
-  // Takes in what Whisper heard in an uploaded clip: its words, its language, and whether OmniVoice's
-  // terms come first.
   function heardClip(heard) {
     $('words').value = voice.words = heard.text;
     if (heard.language) voice.language = heard.language;
-    voice.noncommercial = heard.noncommercial;
     $('spoken-row').hidden = false;
     $('spoken').value = heard.language || '';
     $('line').value = hello(voice.language);
@@ -539,10 +518,6 @@
     const seed = 0;
     const line = $('line').value.trim();
     if (!line) return say('Type a sentence to hear.', 'bad', 'heard-status');
-    if (terms() && !$('noncommercial').checked) {
-      $('noncommercial-box').scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return say('This language is read by OmniVoice: tick its noncommercial terms above first.', 'bad', 'heard-status');
-    }
     if (voice.way === 'upload') voice.words = $('words').value.trim();
     const known = `${seed}\n${voice.language}\n${voice.words}\n${line}`;
     const label = control.lastElementChild.textContent;
@@ -554,12 +529,11 @@
         patience(voice.language, 'heard-status');
         const form = new FormData();
         form.append('audio', voice.clip, 'voice.wav');
-        for (const [field, value] of Object.entries({ text: voice.words, language: voice.language, input: line, seed, noncommercial: terms() ? 'yes' : '' })) form.append(field, value);
+        for (const [field, value] of Object.entries({ text: voice.words, language: voice.language, input: line, seed })) form.append(field, value);
         const turn = choice;
         const spoken = await (await api('/takes', { method: 'POST', body: form })).blob();
         if (turn !== choice) return;
         previews.set(known, spoken);
-        if (terms()) await list();
       }
       await play(previews.get(known));
     } catch (error) {
@@ -580,14 +554,12 @@
     if (!voice.clip) return say(voice.way === 'record' ? 'Record the sentence first.' : 'Choose a clip first.', 'bad', 'saved');
     if (!voice.ready) return say('Record again, or choose Use anyway.', 'bad', 'saved');
     if (!voice.words) return say('Write what the clip says.', 'bad', 'saved');
-    const accepting = terms();
-    if (accepting && !$('noncommercial').checked) return say('Tick the box to accept OmniVoice\'s noncommercial terms.', 'bad', 'saved');
     if (!$('consent').checked) return say('Tick the box to confirm you may use this voice.', 'bad', 'saved');
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) return say('Name it with lowercase letters and digits, such as me.', 'bad', 'saved');
     if (listed.voices.some((kept) => kept.name === name) && !confirm(`Replace the voice ${name} on this Mac?`)) return;
     const form = new FormData();
     form.append('audio', voice.clip, 'voice.wav');
-    for (const [field, value] of Object.entries({ name, text: voice.words, language: voice.language, consent: 'yes', noncommercial: accepting ? 'yes' : '' })) form.append(field, value);
+    for (const [field, value] of Object.entries({ name, text: voice.words, language: voice.language, consent: 'yes' })) form.append(field, value);
     $('save').disabled = true;
     say('Saving…', '', 'saved');
     try {
@@ -629,9 +601,6 @@
     }
   }
 
-  // A language change that waits for OmniVoice's terms: the voice, its new language and its name.
-  let waiting = null;
-
   // Gives a kept voice the language the person picked; Boubou writes its words down again.
   async function speakIn(name, language, title) {
     say(`Listening to ${name} again in that language…`, '', 'archive');
@@ -656,10 +625,8 @@
       warning.hidden = !found.synced;
       warning.textContent = 'This folder may sync to iCloud or another cloud service, so your voices may leave this Mac. Change folder to keep them here.';
     }
-    if (found.noncommercial_accepted) waiting = null;
-    $('unaccepted').hidden = found.noncommercial_accepted || !(waiting || found.voices.some((kept) => kept.noncommercial));
     $('none').hidden = found.voices.length > 0;
-    $('voices').replaceChildren(...found.voices.map(({ name, language, speaks: known, noncommercial }) => {
+    $('voices').replaceChildren(...found.voices.map(({ name, language, speaks: known }) => {
       const row = document.createElement('li');
       const title = document.createElement('b');
       title.textContent = name;
@@ -668,20 +635,9 @@
       relabel.setAttribute('aria-label', `Language ${name} speaks`);
       relabel.onchange = () => {
         const chosen = relabel.value;
-        const omnivoice = listed.languages.find(({ code }) => code === chosen)?.reader === 'OmniVoice';
-        // OmniVoice's terms come first: show them, and give the voice its language once accepted.
-        if (omnivoice && !listed.noncommercial_accepted) {
-          waiting = { name, language: chosen, title: relabel.selectedOptions[0]?.textContent ?? chosen };
-          relabel.value = language;
-          $('unaccepted-why').textContent = `OmniVoice reads ${waiting.title}. Accept its terms to give ${name} this language.`;
-          $('unaccepted').hidden = false;
-          $('unaccepted').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          return;
-        }
         speakIn(name, chosen, relabel.selectedOptions[0]?.textContent ?? chosen).catch(() => { relabel.value = language; });
       };
       row.append(title, relabel);
-      if (noncommercial) row.append(Object.assign(document.createElement('span'), { className: 'pill', textContent: 'Noncommercial', title: 'Read by OmniVoice, licensed CC BY-NC 4.0' }));
       const tools = document.createElement('span');
       tools.className = 'tools';
       const listen = button('', () => hear(name, language, listen), 'play');
@@ -748,7 +704,7 @@
   $('more').onchange = () => $('more').value && choose($('more').value);
   for (const way of document.querySelectorAll('[data-way]')) {
     way.onclick = () => {
-      choice++; recorder?.stop(); voice.way = way.dataset.way; voice.clip = null; voice.ready = false; voice.words = ''; voice.noncommercial = false;
+      choice++; recorder?.stop(); voice.way = way.dataset.way; voice.clip = null; voice.ready = false; voice.words = '';
       // A language heard in a clip may have no sentence to record yet.
       if (voice.way === 'record' && !speaking(voice.language)?.[2]) choose('en');
       show(); say('');
@@ -775,17 +731,6 @@
     }
   };
   $('export').onclick = () => download();
-  $('accept').onclick = async () => {
-    if (!$('accept-terms').checked) return say('Tick the box to accept OmniVoice\'s noncommercial terms.', 'bad', 'archive');
-    const then = waiting;
-    try {
-      render(await (await api('/noncommercial', { method: 'POST' })).json());
-      say('Accepted. These voices can speak now.', 'good', 'archive');
-      if (then) await speakIn(then.name, then.language, then.title);
-    } catch (error) {
-      say(error.message, 'bad', 'archive');
-    }
-  };
   $('import').onchange = async () => {
     const zip = $('import').files[0];
     if (!zip) return;

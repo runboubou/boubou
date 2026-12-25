@@ -28,10 +28,10 @@ one_voice = voice.read_aloud
 # Voices cloned on this Mac: <name>.wav, a recording, and <name>.json, what it says and its language.
 # Boubou names the folder once it has verified the weights that read them: the Qwen3-TTS Base weights
 # of the profile BOUBOU_CLONER for a language Qwen3-TTS speaks, VoxCPM2's of BOUBOU_VOXCPM for twenty
-# more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears, once the person accepted its
-# noncommercial terms. BOUBOU_VOICE names a cloned voice that speaks first. The clone page may choose
-# another folder. Boubou clears all of these for `serve`, which never opens the voice library. For a
-# voice that `serve --share-voice` names, it sets only what reads that voice, and voice.shared holds it.
+# more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears. BOUBOU_VOICE names a cloned
+# voice that speaks first. The clone page may choose another folder. Boubou clears all of these for
+# `serve`, which never opens the voice library. For a voice that `serve --share-voice` names, it sets
+# only what reads that voice, and voice.shared holds it.
 CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) for name in (
     "BOUBOU_VOICES", "BOUBOU_CLONER", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE", "BOUBOU_VOICE"))
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -696,19 +696,10 @@ def clone(profile, cache, manifest, *extra):
                 path.write_bytes(take)
                 compared = [f"--words={words}", f"--heard={text}"] if words.strip() else []
                 found = library("--check", str(path), *compared)
-            known = language if language in WHISPER else ""
-            # OmniVoice reads a voice in this language: the page asks for its noncommercial terms.
-            noncommercial = bool(known) and kind((None, None, known)) == "omnivoice"
-            return {**found, "text": text, "language": known, "noncommercial": noncommercial}
+            return {**found, "text": text, "language": language if language in WHISPER else ""}
 
-        def given(clip, name, text, language, consent=None, noncommercial=""):
-            """A voice as the page gives it: its recording at the level it is kept, at the rate the Base
-            weights read, after OmniVoice's terms when they read its language. `consent` and `name`
-            are checked when the voice is saved."""
-            if kind((None, None, language)) == "omnivoice" and not library()["noncommercial_accepted"]:
-                if noncommercial != "yes":
-                    raise HTTPException(400, "Tick the box to accept OmniVoice's noncommercial terms.")
-                accept()
+        def given(clip, name, text, language, consent=None):
+            """Normalize a take for playback or storage. Verify consent and name when saving."""
             if consent is not None and consent != "yes":
                 raise HTTPException(400, "Confirm the voice is yours, or that you may use it.")
             if name is not None and (not NAME.fullmatch(name) or name in SPEAKERS):
@@ -727,9 +718,9 @@ def clone(profile, cache, manifest, *extra):
 
         @app.post("/voices")
         async def save(audio: UploadFile, name: str = Form(), text: str = Form(), language: str = Form(),
-                       consent: str = Form(""), noncommercial: str = Form("")):
+                       consent: str = Form("")):
             name, text = name.strip().lower(), " ".join(text.split())
-            recording = given(await audio.read(), name, text, language, consent, noncommercial)
+            recording = given(await audio.read(), name, text, language, consent)
             # The words last: a voice is listed once they are there.
             keep(Path(CLONES, f"{name}.wav"), recording)
             keep(Path(CLONES, f"{name}.json"), json.dumps({"text": text, "language": language}).encode())
@@ -737,13 +728,13 @@ def clone(profile, cache, manifest, *extra):
 
         @app.post("/takes")
         async def takes(audio: UploadFile, text: str = Form(), language: str = Form(), input: str = Form(),
-                        seed: int = Form(0), noncommercial: str = Form("")):
+                        seed: int = Form(0)):
             """A take of `input` in a voice the page has not saved yet, read from the recording as it
             would be saved. Each `seed` reads it a little differently."""
             text, line = " ".join(text.split()), " ".join(input.split())
             if not 0 < len(line) <= 300:
                 raise HTTPException(400, "Type a sentence to hear.")
-            recording = given(await audio.read(), None, text, language, noncommercial=noncommercial)
+            recording = given(await audio.read(), None, text, language)
             with TemporaryDirectory(prefix="boubou-take-") as temp:
                 path = Path(temp, "voice.wav")
                 path.write_bytes(recording)
@@ -759,9 +750,6 @@ def clone(profile, cache, manifest, *extra):
                 raise HTTPException(404, "No voice has that name.")
             if language not in WHISPER:
                 raise HTTPException(400, "Choose a language from the list.")
-            if kind((None, None, language)) == "omnivoice" and not library()["noncommercial_accepted"]:
-                raise HTTPException(403, "This language is read by OmniVoice, which allows noncommercial use only. "
-                                         "Accept its terms on this page first.")
             audio, rate = soundfile.read(clone[0], dtype="float32", always_2d=True)
             text, _ = listen(resample_poly(audio.mean(axis=1), 16000, rate).astype(np.float32), language)
             if not text:
@@ -787,19 +775,12 @@ def clone(profile, cache, manifest, *extra):
                 said = [line for line in done.stderr.splitlines() if line.strip()] or [failure]
                 raise HTTPException(503, said[-1].removeprefix("boubou: "))
 
-        def accept():
-            # Only after the person ticked the box that shows OmniVoice's terms.
-            boubou("voices", "--accept-noncommercial", "--yes")
-
         def reader(clone):
             """What reads `clone`: the Base weights, or VoxCPM2 or OmniVoice for a language Qwen3-TTS does
-            not speak, fetched the first time such a voice speaks. OmniVoice's voices wait for its terms."""
+            not speak, fetched the first time such a voice speaks."""
             which = kind(clone)
             if which == "base":
                 return speak
-            if which == "omnivoice" and not library()["noncommercial_accepted"]:
-                raise HTTPException(403, "This voice is read by OmniVoice, which allows noncommercial use only. "
-                                         "Accept its terms on this page first.")
             if which not in other:
                 profile, repo, wrap = READERS[which]
                 (path,) = (path for name, path in snapshots(manifest, profile).items() if name.startswith(repo))
@@ -808,11 +789,6 @@ def clone(profile, cache, manifest, *extra):
                 boubou("voices", "--prepare", profile, failure="Boubou could not get the voice model.")
                 other[which] = wrap(mouth(str(cache / path)))
             return other[which]
-
-        @app.post("/noncommercial")
-        def take_terms():
-            accept()
-            return library()
 
         def read(clone, line, seed=None):
             """`line` read aloud in `clone`, as a WAV; with `seed`, the same each time."""

@@ -1384,12 +1384,6 @@ class ModelMetadata(unittest.TestCase):
         runtimes = json.loads((Path(lock_models.__file__).parent / "runtimes.json").read_text())
         self.assertLessEqual({preset["tts"] for preset in runtimes}, owners)
 
-        # Each profile that runs noncommercial weights shows their terms.
-        owners_of = {entry[0]: {entry[-1]} for entry in (lock_models.CHATTTS, lock_models.MMS, lock_models.OMNIVOICE)}
-        owners_of["2Noise/ChatTTS"].add(lock_models.WHISPER_PROFILES["chattts:en"])
-        owners_of["k2-fsa/OmniVoice"].add(lock_models.OMNIVOICE_CLONE)
-        self.assertEqual({weights["repo"]: set(weights["profiles"]) for weights in catalog["noncommercial"]}, owners_of)
-
         for name in ("profiles", "kokoro", "supertonic", "pocket"):
             self.assertEqual(len(catalog[name]), len(set(catalog[name])), name)
         for name, key in (("phonon", "name"), ("phonon", "id"), ("pocket_languages", "config")):

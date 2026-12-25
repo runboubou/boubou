@@ -244,14 +244,6 @@ American man.
 | `mms-tts:eng` | Transformers VITS on CPU | CC-BY-NC 4.0 |
 | `omnivoice:0.6b` | OmniVoice on MPS; its audio codec runs on CPU | CC-BY-NC, no version stated |
 
-For these two and ChatTTS, `pull` and `serve` first print on stderr that
-the weights allow noncommercial use only, with a link to the pinned model card.
-`pull` and `serve` do so for cloned voices read by OmniVoice too, and `boubou clone`
-always does, because its page may need OmniVoice. They ask nothing, so scripts are
-not held up. `boubou doctor ID` shows the line for the profile's own weights.
-Speech-to-speech options that replace a profile's own models are not checked. The
-[catalog](catalog.json) holds the terms.
-
 Use `boubou pull ID`, `boubou doctor ID`, then `boubou serve ID --offline`.
 MMS currently exposes only the English checkpoint; this does not establish
 support for the full MMS language catalog in Issue #34. Model cards and license

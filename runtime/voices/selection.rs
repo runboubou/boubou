@@ -68,29 +68,6 @@ impl Voices {
         }
     }
 
-    /// Says on stderr which weights of the profile `id` and of the readers of cloned voices allow
-    /// noncommercial use only, before they are downloaded or loaded. It asks nothing.
-    pub fn show_terms(&self, id: &str) {
-        for notice in self.terms(id) {
-            eprintln!("{notice}");
-        }
-    }
-
-    pub(crate) fn terms(&self, id: &str) -> Vec<String> {
-        // The page fetches OmniVoice later, once a voice in one of its languages first speaks.
-        if id == CLONE {
-            return profiles::noncommercial(OMNIVOICE)
-                .map(|weights| format!("OmniVoice reads some languages. {}", weights.notice()))
-                .into_iter()
-                .collect();
-        }
-        std::iter::once(id)
-            .chain(self.readers.iter().map(|(_, profile)| *profile))
-            .filter_map(profiles::noncommercial)
-            .map(profiles::Weights::notice)
-            .collect()
-    }
-
     pub fn serve(
         model: profiles::Model,
         selected: Option<profiles::Voice>,

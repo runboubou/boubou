@@ -50,52 +50,16 @@ pub struct Catalog {
     /// config's language.
     pub pocket: Vec<&'static str>,
     pub pocket_languages: Vec<PocketLanguage>,
-    pub noncommercial: Vec<Weights>,
-}
-
-/// Model weights at the revision Boubou downloads, whose card allows noncommercial use only.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Weights {
-    pub model: &'static str,
-    pub repo: &'static str,
-    pub revision: &'static str,
-    /// As the card names it.
-    pub license: &'static str,
-    /// The profiles that run these weights. `omnivoice:clone` reads cloned voices.
-    pub profiles: Vec<&'static str>,
-}
-
-impl Weights {
-    pub fn notice(&self) -> String {
-        format!(
-            "{} allows noncommercial use only ({}). Terms: https://huggingface.co/{}/blob/{}/README.md",
-            self.model, self.license, self.repo, self.revision
-        )
-    }
-}
-
-/// The weights of the profile or preset `id` that allow noncommercial use only.
-pub fn noncommercial(id: &str) -> Option<&'static Weights> {
-    let voice = presets()
-        .iter()
-        .find(|preset| preset.id == id)
-        .map_or(id, |preset| preset.tts);
-    catalog()
-        .noncommercial
-        .iter()
-        .find(|weights| weights.profiles.contains(&voice))
 }
 
 /// The first model in `asked` that an app can get and that fits `memory`, in bytes. If none fits,
-/// the error has the least memory that one of them needs, in GiB. An app cannot accept the terms
-/// of a noncommercial model for a person, so it gets none.
+/// the error has the least memory that one of them needs, in GiB.
 pub fn for_app(asked: &[String], memory: Option<u64>) -> Result<&'static str, Option<u64>> {
     let offered: Vec<_> = (asked.iter())
         .filter_map(|asked| {
             let presets = presets().iter().map(|preset| preset.id);
             let mut ids = catalog().profiles.iter().copied().chain(presets);
-            ids.find(|id| id == asked && noncommercial(id).is_none())
+            ids.find(|id| id == asked)
         })
         .collect();
     let needs = |id: &&'static str| Model(id).memory_gib();
@@ -426,17 +390,7 @@ impl Model {
         let (name, own) = voices
             .into_iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(voice))
-            .with_context(|| {
-                // A voice OmniVoice reads speaks once the person accepted its terms.
-                let unaccepted = unaccepted(cache);
-                if unaccepted.iter().any(|name| name.eq_ignore_ascii_case(voice)) {
-                    format!(
-                        "{voice} is read by OmniVoice, whose model allows noncommercial use only. Read and accept its terms first: boubou voices --accept-noncommercial"
-                    )
-                } else {
-                    format!("No voice is named {voice}. Choose from: {names}.")
-                }
-            })?;
+            .with_context(|| format!("No voice is named {voice}. Choose from: {names}."))?;
         let speaker = (name, named(&LANGUAGES[..10])?.unwrap_or(own));
         let parakeet = speaker.1 == "English";
         self.hearing(
@@ -639,8 +593,7 @@ pub const LANGUAGES: [(&str, &str); 100] = [
 /// sentences.
 pub const VOXCPM: &str = "voxcpm2:2b";
 /// OmniVoice's weights, the ones its own entry runs, which read the voices cloned in the other
-/// languages Whisper hears. Its model allows noncommercial use only, so its voices speak once
-/// the person accepted that (`crate::voices::accepted`).
+/// languages Whisper hears.
 pub const OMNIVOICE: &str = "omnivoice:clone";
 
 /// What reads a voice cloned in a language.
@@ -650,7 +603,7 @@ pub enum Reader {
     Qwen,
     /// VoxCPM2, for the next twenty.
     VoxCpm,
-    /// OmniVoice, for the rest, for noncommercial use only.
+    /// OmniVoice, for the rest.
     OmniVoice,
 }
 
@@ -663,25 +616,8 @@ pub fn reader(speaks: &str) -> Reader {
     }
 }
 
-/// The voices cloned on this computer that can speak, by name, each with the language it speaks.
-/// A recording renamed in the folder is found by its new name. A voice OmniVoice reads speaks
-/// once the person accepted its noncommercial terms.
+/// Voices cloned on this computer, by current recording name and language.
 pub fn clones(cache: &Path) -> Vec<Voice> {
-    let accepted = crate::voices::accepted();
-    every_clone(cache)
-        .into_iter()
-        .filter(|(_, speaks)| speaks_now(speaks, accepted))
-        .collect()
-}
-
-/// Whether a voice in the language `speaks` can speak, once the person `accepted` OmniVoice's
-/// noncommercial terms or not.
-pub fn speaks_now(speaks: &str, accepted: bool) -> bool {
-    accepted || reader(speaks) != Reader::OmniVoice
-}
-
-/// Every voice cloned on this computer, whether it can speak yet or not.
-fn every_clone(cache: &Path) -> Vec<Voice> {
     let folder = crate::voices::folder(cache);
     // A folder Boubou cannot write to still lists the voices it holds.
     let _ = crate::voices::tidy(&folder);
@@ -689,17 +625,6 @@ fn every_clone(cache: &Path) -> Vec<Voice> {
     voices
         .iter()
         .map(|voice| (voice.name.clone(), voice.speaks()))
-        .collect()
-}
-
-/// The voices cloned on this computer that wait for the person to accept OmniVoice's
-/// noncommercial terms.
-pub fn unaccepted(cache: &Path) -> Vec<String> {
-    let accepted = crate::voices::accepted();
-    let every = every_clone(cache).into_iter();
-    every
-        .filter(|(_, speaks)| !speaks_now(speaks, accepted))
-        .map(|(name, _)| name)
         .collect()
 }
 
@@ -718,39 +643,6 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn noncommercial_weights_are_named_with_their_pinned_terms() {
-        for (id, model, license) in [
-            ("chattts:en", "ChatTTS", "(CC BY-NC 4.0)"),
-            ("chattts:whisper", "ChatTTS", "(CC BY-NC 4.0)"),
-            ("mms-tts:eng", "MMS English", "(CC BY-NC 4.0)"),
-            ("omnivoice:0.6b", "OmniVoice", "(CC BY-NC)"),
-            (OMNIVOICE, "OmniVoice", "(CC BY-NC)"),
-        ] {
-            let weights = noncommercial(id).expect(id);
-            let notice = weights.notice();
-            assert!(
-                notice.starts_with(model)
-                    && notice.contains(license)
-                    && notice.ends_with(&format!("/blob/{}/README.md", weights.revision)),
-                "{notice}"
-            );
-        }
-        for id in &catalog().profiles {
-            let named = ["chattts:", "mms-tts:", "omnivoice:"];
-            let expected = named.iter().any(|family| id.starts_with(family));
-            assert_eq!(noncommercial(id).is_some(), expected, "{id}");
-        }
-        // A preset runs the weights of the voice it names.
-        for preset in presets() {
-            let expected = noncommercial(preset.tts).map(|weights| weights.repo);
-            assert_eq!(
-                noncommercial(preset.id).map(|weights| weights.repo),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn an_app_gets_the_first_model_it_names_that_this_computer_can_run() {
         let ask = |ids: &[&str], gib: u64| {
             let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
@@ -762,13 +654,15 @@ mod tests {
         assert_eq!(ask(&sizes, 16), Ok("kokoro:82m"));
         assert_eq!(ask(&sizes, 8), Err(Some(12)));
         assert_eq!(ask(&["pocket-tts:german"], 8), Ok("pocket-tts:german"));
-        // An unknown model and one whose terms a person has to accept.
-        let others = ["future:1b", "mms-tts:eng"];
-        assert_eq!(ask(&others, 512), Err(None));
-        assert_eq!(
-            ask(&[&others[..], &["kokoro:82m"]].concat(), 512),
-            Ok("kokoro:82m")
-        );
+        assert_eq!(ask(&["future:1b"], 512), Err(None));
+        for id in [
+            "chattts:en",
+            "chattts:whisper",
+            "mms-tts:eng",
+            "omnivoice:0.6b",
+        ] {
+            assert_eq!(ask(&["future:1b", id, "kokoro:82m"], 512), Ok(id));
+        }
     }
 
     #[test]

@@ -47,8 +47,7 @@ impl Model {
             .filter(|id| {
                 !cfg!(target_os = "linux")
                     || (profiles::catalog().profiles.contains(id) && profiles::on_linux(id))
-            })
-            .filter(|id| profiles::noncommercial(id).is_none());
+            });
         [Self::Speech, Self::Transcription]
             .into_iter()
             .chain(
@@ -78,5 +77,17 @@ pub fn components(id: &str) -> (&str, &str, &str) {
             PARAKEET
         };
         (stt, "Qwen3.5-4B-4bit", id)
+    }
+}
+
+#[test]
+fn realtime_offers_every_profile_available_on_this_platform() {
+    for &id in &profiles::catalog().profiles {
+        let supported = !cfg!(target_os = "linux") || profiles::on_linux(id);
+        assert_eq!(
+            Model::select("realtime", id),
+            supported.then_some(Model::Realtime(id)),
+            "{id}"
+        );
     }
 }

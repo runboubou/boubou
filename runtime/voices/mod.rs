@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -46,49 +46,6 @@ fn model_for(memory: Option<u64>) -> &'static str {
 }
 /// The file in Boubou's data folder that keeps the folder a person chose.
 const SETTING: &str = "voices-folder";
-/// The file in Boubou's data folder that records when the person accepted OmniVoice's terms.
-const ACCEPTED: &str = "noncommercial.json";
-
-/// What a person accepts before a voice OmniVoice reads can speak: on the clone page by ticking
-/// it, in a terminal by typing yes.
-pub const NOTICE: &str = "Voices in this language are read by OmniVoice (k2-fsa). Its model is licensed for noncommercial use only (CC BY-NC 4.0, https://creativecommons.org/licenses/by-nc/4.0/). I will use voices read by OmniVoice for noncommercial purposes only, and I am responsible for how I use them and for having the right to use each voice. Boubou is provided as is, without warranty.";
-
-/// Whether the person accepted OmniVoice's noncommercial terms on this computer.
-pub fn accepted() -> bool {
-    data().is_ok_and(|data| accepted_in(&data))
-}
-
-/// A record of other terms does not count.
-fn accepted_in(data: &Path) -> bool {
-    fs::read(data.join(ACCEPTED))
-        .ok()
-        .and_then(|record| serde_json::from_slice::<Value>(&record).ok())
-        .is_some_and(|record| record["terms"] == NOTICE)
-}
-
-/// Records that the person accepted OmniVoice's noncommercial terms, `via` the clone page or a
-/// terminal, with the terms and when.
-pub fn accept(via: &str) -> Result<PathBuf> {
-    accept_in(&data()?, via)
-}
-
-fn accept_in(data: &Path, via: &str) -> Result<PathBuf> {
-    let when = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let record = json!({
-        "model": "OmniVoice (k2-fsa/OmniVoice)",
-        "license": "CC-BY-NC-4.0",
-        "terms": NOTICE,
-        "accepted_unix": when,
-        "via": via,
-        "boubou": env!("CARGO_PKG_VERSION"),
-    });
-    fs::create_dir_all(data)?;
-    let path = data.join(ACCEPTED);
-    write(&path, serde_json::to_string_pretty(&record)?.as_bytes())?;
-    Ok(path)
-}
 /// The longest file an imported zip may hold: 30 seconds of 48 kHz stereo 32-bit audio is 12 MB.
 const LARGEST: u64 = 64 << 20;
 /// Audio a person may drop into the folder that only the clone page can turn into a voice.
@@ -685,29 +642,6 @@ pub fn import(folder: &Path, zip: &Path) -> Result<Imported> {
     Ok(found)
 }
 
-/// `boubou voices --accept-noncommercial`: shows OmniVoice's terms and records that the person
-/// accepted them by typing yes. The clone page passes `ticked` once its own box is ticked.
-pub fn accept_command(ticked: bool) -> Result<()> {
-    if !ticked {
-        println!("{NOTICE}\n");
-        ensure!(
-            io::stdin().is_terminal(),
-            "Run this in a terminal to read and accept the terms."
-        );
-        print!("Type yes to accept: ");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        ensure!(
-            answer.trim().eq_ignore_ascii_case("yes"),
-            "Not accepted. Voices OmniVoice reads stay silent."
-        );
-    }
-    let path = accept(if ticked { "clone page" } else { "terminal" })?;
-    println!("Accepted. Recorded in {}.", path.display());
-    Ok(())
-}
-
 /// The folder and what it holds, as the clone page reads it.
 pub fn listing(folder: &Path) -> Value {
     let scan = scan(folder);
@@ -722,7 +656,6 @@ pub fn listing(folder: &Path) -> Value {
                 "speaks": voice.speaks(),
                 "text": voice.text,
                 "reader": format!("{reader:?}"),
-                "noncommercial": reader == crate::profiles::Reader::OmniVoice,
             })
         })
         .collect();
@@ -740,7 +673,6 @@ pub fn listing(folder: &Path) -> Value {
         "voices": voices,
         "unheard": scan.unheard,
         "attention": attention,
-        "noncommercial_accepted": accepted(),
         // Every language a voice can be in, for the page to offer when Whisper guessed wrong.
         "languages": crate::profiles::LANGUAGES
             .iter()
@@ -766,14 +698,6 @@ pub fn print(folder: &Path) {
     }
     for voice in &scan.voices {
         println!("\n{} · {}", voice.name, voice.speaks());
-        if crate::profiles::reader(voice.speaks()) == crate::profiles::Reader::OmniVoice {
-            println!("  Read by OmniVoice: noncommercial use only (CC BY-NC 4.0).");
-            if !accepted() {
-                println!(
-                    "  Accept its terms before it speaks: boubou voices --accept-noncommercial"
-                );
-            }
-        }
     }
     if !scan.unheard.is_empty() {
         println!(
@@ -1017,25 +941,6 @@ mod tests {
         assert_eq!(model_for(gib(16)), "qwen3-tts:0.6b-customvoice");
         assert_eq!(model_for(gib(8)), "qwen3-tts:0.6b-customvoice");
         assert_eq!(model_for(None), "qwen3-tts:0.6b-customvoice");
-    }
-
-    #[test]
-    fn accepting_omnivoice_terms_is_recorded() {
-        let dir = TestDir::new("accept");
-        let data = dir.0.join("data");
-        assert!(!data.join(ACCEPTED).exists());
-        let path = accept_in(&data, "terminal").unwrap();
-        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(record["license"], "CC-BY-NC-4.0");
-        assert_eq!(record["terms"], NOTICE);
-        assert_eq!(record["via"], "terminal");
-        assert!(record["accepted_unix"].as_u64().unwrap() > 1_700_000_000);
-        assert!(accepted_in(&data));
-        // Accepting other terms, or a damaged record, accepts nothing.
-        for other in [r#"{"terms": "Anything goes."}"#, "{}", ""] {
-            fs::write(&path, other).unwrap();
-            assert!(!accepted_in(&data), "{other}");
-        }
     }
 
     #[test]

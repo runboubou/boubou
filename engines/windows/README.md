@@ -867,8 +867,7 @@ publishing the files together in a new directory. Pocket TTS 4.0.1 uses
 the public non-cloning `english_2026-10` model, its English voices and the
 `english_2026-09` tokenizer. The runner starts with `alba`. An app can
 [choose another voice](https://runboubou.com/docs/mailbox-speech/#voice-length-and-language) for its session.
-They are listed in [pocket_voices.json](pocket_voices.json). Pocket's `cosette`
-and `jean` are missing, because their recordings allow noncommercial use only.
+The available voices are listed in [pocket_voices.json](pocket_voices.json).
 
 [build_vad.py](build_vad.py) stages the [verified](vad.py) Silero JIT and
 Smart Turn v3.2 CPU graph together in a new directory. After the private

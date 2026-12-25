@@ -14,7 +14,7 @@ REPO = "kyutai/pocket-tts-without-voice-cloning"
 LANGUAGE = "english_2026-10"
 REVISION = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"
 # The voices that an app can choose, with their bytes and SHA-256. The desktop app reads the same file. After adding
-# one, put the new VOICES_SHA256 in licenses.json. cosette and jean allow noncommercial use only, so leave them out.
+# one, put the new VOICES_SHA256 in licenses.json.
 VOICES = json.loads(Path(__file__).with_name("pocket_voices.json").read_bytes())
 VOICES_SHA256 = hashlib.sha256("".join(digest for _, digest in VOICES.values()).encode()).hexdigest()
 # Source below languages/, revision, bytes and SHA-256. October uses September's tokenizer.
