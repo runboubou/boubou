@@ -204,7 +204,7 @@ fn nothing_is_downloaded_before_the_first_app_asks() {
     let mut passes = 0;
     let folder = launch(Box::new(|menu| {
         passes += u32::from(menu == Some(Setup::Standby));
-        desk.stop.store(passes == 5, Ordering::Release);
+        desk.stop.store(passes >= 5, Ordering::Release);
     }));
     assert_eq!((folder, desk.counts()), (None, (0, 0)));
     assert!(!home.exists());
