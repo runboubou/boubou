@@ -4069,11 +4069,18 @@ fn publish(writer: &Writer, link: &mut Link, contents: String) {
     }
 }
 
-fn save_report(report: &str) -> Result<PathBuf> {
+/// The folder that reports are saved in. It is created if it is missing.
+pub(crate) fn reports_folder() -> Result<PathBuf> {
     let folder = dirs::data_local_dir()
         .context("Cannot find a folder for reports")?
-        .join("boubou/reports");
+        .join("boubou")
+        .join("reports");
     fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+fn save_report(report: &str) -> Result<PathBuf> {
+    let folder = reports_folder()?;
     let time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
