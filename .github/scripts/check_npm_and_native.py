@@ -104,8 +104,9 @@ def npm_first(home, archive):
 
     native, updates = tree_digest(home.native), home.path / ".cache/boubou/npm"
     # npm's launcher keeps its updates in the cache folder that both copies share.
-    home.run(f"env -u BOUBOU_NO_UPDATE_CHECK {home.npm}/bin/boubou --version")
-    require(updates.is_dir(), "npm's launcher did not look for an update")
+    updated = home.run(f"env -u BOUBOU_NO_UPDATE_CHECK {home.npm}/bin/boubou --version").split()[-1]
+    require(updated != OLD_NPM and (updates / "versions" / updated / "node_modules/boubou").is_dir(),
+            f"npm's launcher did not update itself. The one of {OLD_NPM} cannot do it with npm 12")
     home.run(commands("Go back", 2))
     require(tree_digest(home.npm) != npm, "npm did not update")
     home.runs("native", VERSION)
@@ -132,7 +133,7 @@ def native_first(home, archive):
 
 
 def same_output(copies, env, work):
-    """Scripts read the same bytes and exit status from both copies of this version."""
+    """Scripts read the same bytes and exit status from both copies of this version, however npm's was started."""
     (work / "voices").mkdir()
     with wave.open(str(work / "voices/mom.wav"), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", None))
@@ -140,12 +141,15 @@ def same_output(copies, env, work):
     (work / "voices/mom.json").write_text('{"text": "Dinner is ready.", "language": "en"}')
     for args, status in ((["--version"], 0), (["list"], 0), (["voices", "--inspect", "mom", "--json"], 0),
                          (["voices", "--inspect", "nobody", "--json"], 1), (["no-such-command"], 2)):
-        results = [subprocess.run([copy, *args], env={**env, "BOUBOU_VOICES_DIR": str(work / "voices")},
-                                  capture_output=True) for copy in copies]
-        require(results[0].returncode == status and bool(results[0].stdout) == (status == 0),
-                f"unexpected result of {args}: {results[0]}")
-        outputs = [(r.returncode, r.stdout, r.stderr) for r in results]
-        require(outputs[0] == outputs[1], f"the copies differ in {args}: {outputs}")
+        # The launcher sets BOUBOU_NPM from the folder that npm or npx put it in. Messages for people then name npx.
+        npx, installed, native = [
+            subprocess.run([copy, *args], env={**env, "BOUBOU_VOICES_DIR": str(work / "voices"), **source},
+                           capture_output=True)
+            for copy, source in ((copies[0], {"BOUBOU_NPM": "npx"}), (copies[0], {"BOUBOU_NPM": "global"}), (copies[1], {}))]
+        require(native.returncode == status and bool(native.stdout) == (status == 0),
+                f"unexpected result of {args}: {native}")
+        require(all((r.returncode, r.stdout) == (native.returncode, native.stdout) for r in (npx, installed))
+                and installed.stderr == native.stderr, f"the copies differ in {args}: {npx}, {installed}, {native}")
 
 
 def stand_ins(work, packages):

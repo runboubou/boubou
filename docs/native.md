@@ -46,7 +46,7 @@ On a Mac, the `.command` files beside your cloned voices start the kind of copy 
 
 ## Replace npx in scripts
 
-Write `boubou` instead of `npx boubou`, `npx --yes boubou` or `npx boubou@beta`. Commands, options and output are the same in the same version.
+Write `boubou` instead of `npx boubou`, `npx --yes boubou` or `npx boubou@beta`. In the same version, commands, options, `--json` output, the output of `boubou list` and the exit statuses of failed commands are the same. Other text can differ, because the commands that it suggests start with `boubou` instead of `npx boubou@beta`.
 
 Cron jobs, services and many scripts do not read `~/.bashrc` or `~/.zshrc`. Use the full path there:
 
@@ -60,7 +60,9 @@ To stay on one version, use its own folder, such as `~/.local/opt/boubou-VERSION
 
 The npm copy looks for a new version itself. In a terminal it asks before it updates, and without one, as in a script, it updates at once. It never does this for a service or with `--offline`. If it says that it could not update, run `npm install --global boubou@latest`, or `npx boubou@latest` if you use npx.
 
-**The native copy says nothing about new versions.** Compare `boubou --version` with the newest version on the [releases page](https://github.com/runboubou/boubou/releases). To update, repeat steps 1 and 2 with the new version, then restart services that use it. The old folder stays until you delete it.
+**The native copy says nothing about new versions.** Compare `boubou --version` with the newest version on the [releases page](https://github.com/runboubou/boubou/releases). To update, repeat [steps 1 and 2](#install-the-native-copy) with the new version. The old folder stays until you delete it. If the new version's folder is already there, use the first command under [Go back](#go-back) instead, or delete that folder first to install it again.
+
+**Services need one more step after you update either copy or go back.** The other version can need files that you do not have, and a service with `--offline` cannot download them, so it would fail at every start. Stop the service and run its command once in a terminal without `--offline`. Wait for its `Ready.` line, stop it with Ctrl+C, then start the service.
 
 ## Go back
 
@@ -76,7 +78,7 @@ To npm: delete the `PATH` line from `~/.bashrc` or `~/.zshrc`, open a new termin
 npm install --global boubou
 ```
 
-Your models and voices are still there.
+Your models and voices are still there. For services, also follow the last step under [Update](#update).
 
 ## Remove a copy
 

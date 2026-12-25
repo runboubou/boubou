@@ -20,6 +20,8 @@ on:
       - '.github/scripts/check_mac_packages.sh'
       - '.github/scripts/check_npm_and_native.py'
       - 'docs/native.md'
+      - 'packaging/cli.cjs'
+      - 'src/update.rs'
   push:
     branches: [main]
     paths:
@@ -33,6 +35,8 @@ on:
       - '.github/scripts/check_mac_packages.sh'
       - '.github/scripts/check_npm_and_native.py'
       - 'docs/native.md'
+      - 'packaging/cli.cjs'
+      - 'src/update.rs'
 
 permissions:
   contents: read
