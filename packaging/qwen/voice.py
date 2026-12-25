@@ -1492,7 +1492,7 @@ def order_replies(unit, link_line=None):
                     if link_line is not None and local and not is_out_of_band(item.response):
                         item._boubou_link_turn = actions.link_turn(item.runtime_config, CONTEXT_MARK, EVENT_MARK)
                     service = getattr(unit, "service", None)
-                    if (link_line is None and _checked_model(unit) is model
+                    if (link_line is None and _dropping_model(unit) is model
                             and item.audio is None and item.prefetch_transaction is None
                             and any(state.runtime_config is item.runtime_config
                                     and item.response_key in state.pending_response_keys
@@ -2198,9 +2198,10 @@ def order_replies(unit, link_line=None):
     service = getattr(unit, "service", None)
     if service is not None and (local if link_line is not None else _checked_model(unit) is model):
         service.context_limits = context_limits
-        # Only drop_old_turns() drops history. The pinned handlers would also summarize or drop turns above this
-        # number of user messages.
-        service._chat_size = sys.maxsize
+        if link_line is not None or _dropping_model(unit) is model:
+            # Only drop_old_turns() drops history. The pinned handlers would also summarize or drop turns above this
+            # number of user messages.
+            service._chat_size = sys.maxsize
     if service is not None and link_line is not None and local:
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
@@ -2423,7 +2424,7 @@ def keep_startup_voice(dispatch, pictures=False):
             code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
         elif public and (refused := refused_setting(raw)):
             param, code, message, error_type = refused
-        elif public and requested(raw)[1].get("truncation") == "disabled" and _checked_model(unit) is None:
+        elif public and requested(raw)[1].get("truncation") == "disabled" and _dropping_model(unit) is None:
             param, code = "session.truncation", "unsupported_parameter"
             message = 'session.truncation must be "auto" or omitted. This runner does not check the context.'
         elif public and not pictures and (param := picture_field(raw)):
@@ -2500,6 +2501,13 @@ def _checked_model(unit):
     # The model whose requests fit_context() counts.
     model = _language_model(unit)
     return model if getattr(model, "backend", None) == "mlx" else _counting_model(unit)
+
+
+def _dropping_model(unit):
+    # The model whose automatic replies drop old turns to fit. A vision model on a Mac counts a picture as a few
+    # tokens, so it keeps the pinned limit on user messages instead.
+    model = _checked_model(unit)
+    return None if hasattr(model, "processor") and getattr(model, "backend", None) == "mlx" else model
 
 
 def _manual_input(config):
@@ -2880,6 +2888,19 @@ def fit_context(dispatch):
                 await reject("The conversation changed while preparing the response.", "invalid_value")
             return status == "current"
 
+        if pending_create.summary is not None:
+            # Only a vision model on a Mac still summarizes. The summary holds the model, then puts a user and an
+            # assistant message in place of old turns. Wait for it, so the decision and the count use the history
+            # it leaves. Any other difference is a real change. A deleted item looks like a summarized one, but it
+            # advances the chat's counter.
+            while cfg.chat._compact_in_flight and ownership() == "current":
+                await asyncio.sleep(0.05)
+            history = cfg.chat.copy(deep=True)
+            ids = {item.id for item in history.buffer}
+            if (cfg.chat._gen_counter == pending_create.summary
+                    and history.buffer[2:] == [item for item in baseline.buffer if item.id in ids]):
+                baseline = history
+                chat = next_request(model, state, "response.create", raw, candidate=True, baseline=baseline)[0]
         if not await check_owner():
             return
         private = cfg.model_copy(update={"session": settings.model_copy(deep=True), "chat": chat})
@@ -2958,6 +2979,9 @@ def fit_context(dispatch):
                     reference=getattr(cfg, "_boubou_decider", None),
                     settings=cfg.session.model_copy(deep=True),
                     handled=deepcopy(getattr(cfg, "_boubou_handled", {})),
+                    # The end of the reply before can start a summary of old turns. Look for it before copying
+                    # the history, which it can replace at any moment.
+                    summary=cfg.chat._gen_counter if cfg.chat._compact_in_flight else None,
                     baseline=cfg.chat.copy(deep=True), turn=unit.service.response_input_turn(session_id),
                     tracker=tracker, cursor=tracker.current_turn() if tracker is not None else None,
                 )

@@ -365,7 +365,7 @@ Until then every message stays word for word, however many there are. Earlier ve
 2. Delete the old items with `conversation.item.delete`. Delete a call together with its result.
 3. Add the summary with `conversation.item.create`. It joins the end of the conversation, so say in its text that it is a summary of what came before.
 
-The Windows runner does not check the context yet, and refuses `"disabled"`. So do the other runners with a language model that they cannot check, such as another model server from the pipeline options. These shorten a conversation by its number of user messages, without an event:
+The Windows runner does not check the context yet, and refuses `"disabled"`. So do the other runners with a language model that they cannot check, such as another model server from the pipeline options, or a vision model on a Mac, whose pictures they cannot count. These shorten a conversation by its number of user messages, without an event:
 
 - When a reply completes, Windows removes the oldest turns above 30 user messages. The others let the language model summarize everything before the latest user message in the background, except function calls that still wait for a result. If that fails, they try again after the next reply.
 - Above 60 user messages, each new one removes the oldest turn.

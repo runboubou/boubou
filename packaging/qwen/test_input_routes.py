@@ -1256,6 +1256,7 @@ def check_provider(voice):
     asyncio.run(check_public_budget(voice, MLX, lookup))
     asyncio.run(check_public_history(voice, MLX, lookup))
     asyncio.run(check_mlx_picture(voice, MLX, lookup))
+    asyncio.run(check_mlx_vision(voice, MLX, lookup))
     asyncio.run(check_mlx_call_usage(voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
@@ -2699,6 +2700,38 @@ async def check_mlx_picture(*args):
     for response in ({}, {"conversation": "none"}, {}):
         await link.add("Thank you.")
         assert "Thank you." in await link.reply(**response)
+
+
+async def check_mlx_vision(*args):
+    """A picture counts as a few tokens only, so a vision model on a Mac keeps the pinned limit on user messages.
+    A model whose tokenizer has no chat template still answers speech."""
+    from speech_to_speech.LLM.language_model import VisionLanguageModelHandler as Vision
+
+    class Handler(args[1]):
+        processor = SimpleNamespace(apply_chat_template=lambda *messages, **options: "prompt")
+        _generate, _vision_prompt = Vision._generate, Vision._vision_prompt
+        _prepare_mlx_vlm_inputs = Vision._prepare_mlx_vlm_inputs
+
+    def no_template(*messages, **options):
+        raise ValueError("tokenizer.chat_template is not set")
+
+    def tokens(*prompt, **options):
+        yield SimpleNamespace(text="Hello.", finish_reason="stop")
+
+    link = PublicSession(args[0], Handler, *args[2:])
+    link.route = link.voice["keep_startup_voice"](link.voice["fit_context"](
+        link.voice["actions"].negotiate(websocket_router._dispatch_client_event, Mock())), pictures=True)
+    await link.refuse("unsupported_parameter", "session.truncation", truncation="disabled")
+    picture = {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}
+    ids = await link.add(*[{"type": "message", "role": "user", "content": [picture]}] * 61)
+    assert link.history() == ids[1:]
+    link = PublicSession(args[0], Handler, *args[2:])
+    link.model.tokenizer.apply_chat_template = no_template
+    with patch.object(link.language_model, "mlx_vlm_stream_generate", tokens, create=True):
+        for i in range(31):
+            await link.heard(f"words<{i}>")
+        link.config.chat._compact_thread.join(5)
+        assert link.config.chat.buffer[0].content[0].text == "asked"
 
 
 async def check_mlx_call_usage(*args):
