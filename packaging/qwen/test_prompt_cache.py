@@ -401,4 +401,5 @@ if __name__ == "__main__":
     logging.getLogger("asyncio").setLevel(logging.ERROR)  # It reports every reply here as slow.
     voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
+    voice["speak_by_sentence"]()
     unittest.main()
