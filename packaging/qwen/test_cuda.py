@@ -2161,6 +2161,32 @@ class Pipeline(Fixture):
         self.assertNotIn("PRIVATE", "".join(lines))
 
 
+# Messages of the Reachy Mini conversation app 1.3.1, recorded with its simulated robot. Prompts, tools and the picture
+# are shortened; the app's own picture is over the event limit of `boubou serve`. From _get_session_config() and its
+# callers in src/reachy_mini_conversation_app/huggingface_realtime.py of
+# https://github.com/pollen-robotics/reachy_mini_conversation_app at 2679150eefca398121e6d8685977dd139aee73b0,
+# Apache License 2.0.
+REACHY_MINI = {
+    "setup": {"kind": "session.update", "session": {
+        "type": "realtime", "instructions": "You are Reachy Mini.",
+        "audio": {"input": {"format": {"type": "audio/pcm", "rate": None},
+                            "transcription": {"model": "gpt-4o-transcribe", "language": "auto"},
+                            "turn_detection": {"type": "server_vad", "interrupt_response": True}},
+                  "output": {"format": {"type": "audio/pcm", "rate": None}, "voice": "Aiden"}},
+        "tools": [{"type": "function", "name": "camera", "description": "Take a picture.", "parameters": {
+            "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}}],
+        "tool_choice": "auto"}},
+    "greeting": {"kind": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "Start the conversation now with a brief greeting."}]}},
+    "tool result": {"kind": "conversation.item.create", "item": {
+        "type": "function_call_output", "call_id": "call_1", "output": '{"image_attached": true}'}},
+    "picture": {"kind": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+        {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}]}},
+    "reply": {"kind": "response.create"},
+    "stop": {"kind": "response.cancel"},
+}
+
+
 class Context(Fixture):
     """Realtime events against the fake server: one token per code point of the canonical
     request body and an 8,192-token context."""
@@ -3036,6 +3062,140 @@ class Context(Fixture):
         self.assertEqual([event.error.message for event in events if event.type == "error"],
                          ["The packaged language model request failed."])
         self.assertEqual(len(self.replies()), 1)
+
+    def reachy_mini(self, *kinds, **changes):
+        """Send these messages of REACHY_MINI in order. Return all events sent back."""
+        return [event for kind in kinds for event in self.send(**{**REACHY_MINI[kind], **changes})]
+
+    def test_a_refused_voice_or_language_of_the_reachy_mini_app_also_loses_its_instructions_and_tools(self):
+        for voice, language, refused in (("Aiden", "auto", "session.audio.output.voice"), (None, "auto", None),
+                                         (None, "fr", "session.audio.input.transcription.language")):
+            with self.subTest(voice=voice, language=language):
+                self.connect(instructions="You are Boubou.")
+                # As with Parakeet, which takes no language code.
+                self.service.stt_supported_languages = set()
+                cuda.voice.name_refused_language(self.service)
+                setup = json.loads(json.dumps(REACHY_MINI["setup"]))
+                setup["session"]["audio"]["input"]["transcription"]["language"] = language
+                if voice is None:
+                    del setup["session"]["audio"]["output"]["voice"]
+                # The app does not wait for an answer to its setup.
+                setup = self.send(**setup)
+                rest = self.reachy_mini("greeting", "reply")
+                self.assertEqual([event.type for event in setup + rest],
+                                 ["error" if refused else "session.updated", "conversation.item.created",
+                                  "response.created"])
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                request = self.replies()[-1]
+                self.assertIn("Start the conversation now", str(request))
+                self.assertEqual("You are Reachy Mini." in str(request), refused is None)
+                self.assertEqual([tool["name"] for tool in request.get("tools") or []],
+                                 [] if refused else ["camera"])
+                if refused:
+                    self.assertEqual(setup[0].error.param, refused)
+                    self.assertIn("You are Boubou.", str(request))
+
+    def refuse_picture(self, kind, param, **fields):
+        """The whole event is refused, and nothing changes."""
+        def state():
+            return (self.state.runtime_config.chat.copy(deep=True).buffer, list(self.state.deferred_items),
+                    self.prompts.qsize(), len(self.posts("/v1/responses/input_tokens")))
+
+        before = state()
+        (event,) = self.send(kind, **fields)
+        self.assertEqual(
+            (event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
+            ("error", "invalid_request_error", "unsupported_parameter", param, "client"))
+        self.assertEqual(event.error.message, "BouBou cannot see pictures. Send text instead.")
+        self.assertEqual(state(), before)
+
+    def test_a_refused_picture_of_the_reachy_mini_app_does_not_disturb_later_replies(self):
+        """The app's own 1280x720 picture is over 64 KiB, so `boubou serve` closes the session with code 1009 instead.
+        Only a smaller one gets here."""
+        from openai.types.realtime import RealtimeConversationItemFunctionCall
+
+        self.connect()
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("What do you see?"))
+        self.state.runtime_config.chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+            type="function_call", call_id="call_1", name="camera", arguments='{"question": "What do you see?"}'))
+        self.assertEqual([event.type for event in self.reachy_mini("tool result")], ["conversation.item.created"])
+        self.refuse_picture(**REACHY_MINI["picture"], param="item.content[0].type")
+        picture = REACHY_MINI["picture"]["item"]
+        self.assertEqual([event.type for event in self.reachy_mini("reply")], ["response.created"])
+        self.refuse_picture("conversation.item.create", "item.content[0].type", item=picture)  # During a reply.
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertIn("image_attached", str(self.replies()[-1]))
+        for conversation in ("auto", "none", "auto"):
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("Thank you."))
+            self.accept("response.create", "response.created", response={"conversation": conversation})
+            self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertEqual(len(self.replies()), 4)
+        self.assertNotIn("input_image", str(self.posts("/v1/responses")))
+
+    def test_a_picture_is_refused_wherever_it_can_be_sent(self):
+        self.connect()
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+        text, picture = self.user("What is this?"), REACHY_MINI["picture"]["item"]
+        both = {**text, "content": text["content"] + picture["content"]}
+        self.refuse_picture("conversation.item.create", "item.content[1].type", item=both)
+        for role in ("system", "assistant"):
+            self.refuse_picture("conversation.item.create", "item.content[0].type", item={**picture, "role": role})
+        for conversation in ("none", "auto"):
+            self.refuse_picture("response.create", "response.input[1].content[1].type", response={
+                "conversation": conversation, "input": [text, both]})
+        self.accept("response.create", "response.created", response={"conversation": "none", "input": [text]})
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        # The pinned runner itself refuses the kinds of content that it does not know, also in a tool result.
+        for item in ({**text, "content": [{"type": "input_file", "file_id": "file_1"}]},
+                     {"type": "function_call_output", "call_id": "call_1", "output": picture["content"]}):
+            (event,) = self.send("conversation.item.create", item=item)
+            self.assertEqual((event.type, event.error.type), ("error", "unknown_or_invalid_event"))
+
+    def test_only_a_language_model_that_the_owner_chose_gets_pictures(self):
+        import asyncio
+        from contextlib import nullcontext
+        from unittest.mock import AsyncMock, Mock
+
+        linux = ["--llm_backend", "responses-api", "--model_name", "qwen", "--responses_api_base_url", cuda.MODEL_URL]
+        mac = ["--llm_backend", "mlx-lm", "--model_name", "packaged"]
+        other = ("--responses_api_base_url", "http://127.0.0.1:1")
+        changes = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
+                   "drop_failure_text", "speak_by_sentence", "use_listener", "set_spoken_rules", "end_input_on_request",
+                   "speak_at_24k", "read_aloud", "set_reply_language", "wait_for_speech")
+        for options, extra, pictures in (
+                (linux, (), False), (linux, ("--tts", "kokoro"), False), (linux, other, True),
+                (linux, ("--llm-backend", "chat-completions"), False), (linux, ("--model-name=other",), False),
+                (linux, ("--llm_is_vlm",), False), (linux, ("--llm-backend", "chat-completions", *other), True),
+                (linux, ("--llm-backend", "transformers"), False),
+                (linux, ("--llm-backend", "transformers", "--llm_is_vlm"), True),
+                (mac, (), False), (mac, ("--model_name", "other"), False), (mac, other, False),
+                (mac, ("--llm_is_vlm",), True), (mac, ("--llm-is-vlm", "--tts", "kokoro"), True),
+                (mac, ("--llm_is_vlm", "true"), True), (mac, ("--llm_is_vlm", "false"), False),
+                (mac, ("--llm-is-vlm=False",), False), (mac, ("--llm-backend", "responses-api"), True),
+                (mac, ("--llm-backend", "responses-api", *other), True)):
+            with self.subTest(options=options, extra=extra), patch.dict(os.environ), \
+                    patch.object(sys, "pycache_prefix", sys.pycache_prefix), \
+                    patch.dict(sys.modules, {"speech_to_speech.s2s_pipeline": Mock()}), \
+                    patch.multiple(cuda.voice, private_channel=lambda: (nullcontext(), b"a" * 64),
+                                   **{name: Mock() for name in changes}):
+                cuda.voice.run("serve", "test", "cache", "manifest", *extra,
+                               prepare=lambda *_: (list(options), nullcontext()))
+                self.assertIs(cuda.voice.wait_for_speech.call_args.kwargs["pictures"], pictures)
+        dispatch, picture = AsyncMock(), {"type": REACHY_MINI["picture"]["kind"], "item": REACHY_MINI["picture"]["item"]}
+        asyncio.run(cuda.voice.keep_startup_voice(dispatch, pictures=True)("unit", "session", picture, "wire"))
+        dispatch.assert_awaited_once_with("unit", "session", picture, "wire", transport_kind="websocket")
+
+    def test_the_reachy_mini_app_stops_a_reply_by_its_id_and_asks_at_once(self):
+        self.connect()
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Tell me a story."))
+        created, = self.reachy_mini("reply")
+        cancelled = self.reachy_mini("stop", response_id=created.response.id)
+        self.assertEqual([(event.type, event.response.id, event.response.status) for event in cancelled],
+                         [("response.done", created.response.id, "cancelled")])
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("What is two plus two?"))
+        self.assertEqual([event.type for event in self.reachy_mini("reply")], ["response.created"])
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertIn("What is two plus two?", str(self.replies()[-1]))
 
     def stop_silent_reply(self, stop, *, counting=False):
         """Stop a reply that still waits for its count or the model's first byte.

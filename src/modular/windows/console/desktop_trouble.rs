@@ -9,6 +9,9 @@ use crate::windows::{
 };
 use std::borrow::Cow;
 
+/// The state beside BouBou's name in the menu, and the heading of the setup window.
+pub(crate) const ATTENTION: &str = "Needs attention";
+
 /// Games get no answer until the person does something about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trouble {

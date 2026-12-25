@@ -61,8 +61,13 @@ or is not on `main`. Then it checks the model profiles, publishes the tested
 tarballs to npm and waits up to 30 minutes until npm serves each. The Mac and
 Linux packages, `boubou-darwin-arm64` and `boubou-linux-x64`, go first: the
 `boubou` launcher installs the one for its computer at its own version. If a job fails,
-re-run only that job; re-running everything can rebuild a different runner,
-which the release refuses.
+re-run only that job. Re-running everything builds different archives, which the
+release refuses.
+
+The same tag attaches the command line as `.tar.gz` archives for people without
+Node.js, each with a `.sha256` file. They are checked with the npm packages and
+attached before anything is public. [Every release's notes](packaging/release-notes.md)
+say how to install them.
 
 A release builds a new Qwen runner and attaches it to the GitHub release only
 when [the runner's sources changed](packaging/qwen/README.md). Otherwise the

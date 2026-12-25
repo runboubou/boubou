@@ -342,6 +342,8 @@ These values are accepted, and so is leaving a field out or sending `null`:
 
 The `error` event carries the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues.
 
+Boubou cannot see pictures. It refuses a `conversation.item.create` or `response.create` with an `input_image` in the same way, with `unsupported_parameter` and a path such as `item.content[0].type`. Nothing from that event joins the conversation. An event over `max_message_bytes`, as with most camera pictures, closes the session with code 1009 instead. Pictures reach the language model only if the owner connected another model server with pipeline options, or a local model with `--llm_is_vlm`.
+
 A `max_output_tokens` in `response.create` overrides the session's for that reply, also when it is `"inf"`. [Realtime context limit](#realtime-context-limit) describes what the value does on macOS and Linux.
 
 With `truncation: "auto"`, Boubou shortens a conversation by its number of user messages. Unlike OpenAI, it removes nothing to make a request fit:
