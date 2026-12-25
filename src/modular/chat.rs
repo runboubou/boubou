@@ -872,9 +872,13 @@ impl Session {
             "error" if event["error"]["event_id"] == HEARD => None,
             "error" => {
                 let error = &event["error"];
-                let message = format!("Modular runtime: {}", error["message"]);
+                let mut message = format!("Modular runtime: {}", error["message"]);
                 // The next reply can work, also after one that did not fit the context.
                 ensure!(error["type"] == "response_failed", ReplyFailed(message));
+                if error["code"] == "input_too_long" {
+                    // The runner's advice is for apps. It dropped the old turns before this failed.
+                    message = "That was too long. Say it in fewer words.".into();
+                }
                 // It names no reply, but only the current one can fail. The end of that one follows.
                 let muted = self.response.is_some() && self.muted == self.response;
                 self.muted = self.response.clone();
@@ -2129,12 +2133,13 @@ time.sleep(20)
     #[test]
     fn a_failed_reply_is_told_once_and_the_next_one_works() {
         let told = "Modular runtime: \"No voice.\"";
+        let long = "That was too long. Say it in fewer words.";
         let ended = "The modular runtime could not answer (status: failed)";
         let mut too_long = no_voice();
         too_long["error"]["code"] = "input_too_long".into();
         for (failure, message) in [
             (vec![no_voice(), done("r1", "failed")], told),
-            (vec![too_long, done("r1", "failed")], told),
+            (vec![too_long, done("r1", "failed")], long),
             (vec![done("r1", "failed")], ended),
             // The end comes late, during the next reply.
             (vec![no_voice(), created("r2"), done("r1", "failed")], told),
@@ -2154,7 +2159,7 @@ time.sleep(20)
                 assert_eq!(receive(socket)["type"], "input_audio_buffer.append");
             });
             assert_eq!(next(&mut session), Output::Failed(message.into()));
-            if message == told {
+            if message != ended {
                 assert!(!session.interrupt(false).unwrap());
             }
             assert_eq!(next(&mut session), Output::Audio(vec![2]));
