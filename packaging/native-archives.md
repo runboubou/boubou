@@ -7,8 +7,8 @@ These commands are for release testing while distribution review is pending. CI 
 Download, check and unpack it in Terminal:
 
 ```sh
-curl -fLO https://github.com/runboubou/boubou/releases/download/vVERSION/boubou-VERSION-darwin-arm64.tar.gz
-curl -fLO https://github.com/runboubou/boubou/releases/download/vVERSION/boubou-VERSION-darwin-arm64.tar.gz.sha256
+curl -fLO https://dl.runboubou.com/mac/VERSION/boubou-VERSION-darwin-arm64.tar.gz
+curl -fLO https://dl.runboubou.com/mac/VERSION/boubou-VERSION-darwin-arm64.tar.gz.sha256
 shasum -a 256 -c boubou-VERSION-darwin-arm64.tar.gz.sha256 && tar -xzf boubou-VERSION-darwin-arm64.tar.gz
 ```
 
@@ -31,8 +31,8 @@ Leave Gatekeeper on. Nothing here needs it switched off.
 It needs glibc 2.39 or newer, as in Ubuntu 24.04, and the ALSA library `libasound.so.2`.
 
 ```sh
-curl -fLO https://github.com/runboubou/boubou/releases/download/vVERSION/boubou-VERSION-linux-x64.tar.gz
-curl -fLO https://github.com/runboubou/boubou/releases/download/vVERSION/boubou-VERSION-linux-x64.tar.gz.sha256
+curl -fLO https://dl.runboubou.com/linux/VERSION/boubou-VERSION-linux-x64.tar.gz
+curl -fLO https://dl.runboubou.com/linux/VERSION/boubou-VERSION-linux-x64.tar.gz.sha256
 sha256sum -c boubou-VERSION-linux-x64.tar.gz.sha256 && tar -xzf boubou-VERSION-linux-x64.tar.gz
 ```
 

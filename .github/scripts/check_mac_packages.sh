@@ -52,9 +52,7 @@ keep() {
 
 runner() {
   [ -f "$work/qwen/models.json" ] || python3 -B packaging/qwen/lock_models.py "$work/qwen/models.json"
-  # The archive leaves out the runner. The Release workflow uploads a new one to this address.
-  python3 -B packaging/qwen/build_runner.py "$work/qwen" \
-    --url "https://github.com/runboubou/boubou/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
+  python3 -B packaging/qwen/build_runner.py "$work/qwen" --published
 }
 binary() {
   cargo fetch --locked

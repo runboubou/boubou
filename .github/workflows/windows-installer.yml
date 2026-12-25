@@ -1,8 +1,8 @@
 name: Windows installer
 
 # Builds and signs BouBou-Setup.exe and the Windows runner from an existing v<version> tag, and keeps the results
-# as artifacts.
-# It publishes nothing. Start it with `gh workflow run windows-installer.yml --ref v<version>`.
+# as artifacts. It publishes them only if the variable BOUBOU_WINDOWS_INSTALLER is `enabled`.
+# Start it with `gh workflow run windows-installer.yml --ref v<version>`.
 # Only the three signing jobs can reach the certificate, and they build nothing.
 on:
   workflow_dispatch:
@@ -16,8 +16,8 @@ concurrency:
 
 env:
   TARGET: x86_64-pc-windows-msvc
-  # Players get BouBou-Setup.exe, runner.tar.gz and index.json from <this>/<version>/.
-  DOWNLOADS: https://dl.runboubou.com/windows
+  # Players get BouBou-Setup.exe from <this>/windows/<version>/. It gets the runner and its index from <this>/runners/.
+  DOWNLOADS: https://dl.runboubou.com
 
 defaults:
   run:
@@ -79,10 +79,11 @@ jobs:
         env:
           BOUBOU_WINDOWS_RUNNER_INDEX_SHA256: ${{ needs.pack-runner.outputs.index }}
           BOUBOU_WINDOWS_RUNNER_INDEX_SIZE: ${{ needs.pack-runner.outputs.index-size }}
+          RUNNER: ${{ needs.pack-runner.outputs.sha256 }}
         run: |
           set -euo pipefail
-          export BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL="$DOWNLOADS/${GITHUB_REF_NAME#v}/runner.tar.gz"
-          export BOUBOU_WINDOWS_RUNNER_INDEX_URL="$DOWNLOADS/${GITHUB_REF_NAME#v}/index.json"
+          export BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL="$DOWNLOADS/runners/$RUNNER.tar.gz"
+          export BOUBOU_WINDOWS_RUNNER_INDEX_URL="$DOWNLOADS/runners/$RUNNER.json"
           rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
           cargo build --locked --release --target "$TARGET" --bin boubou-desktop
@@ -414,6 +415,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
       index: ${{ steps.pack.outputs.index }}
       index-size: ${{ steps.pack.outputs.index-size }}
     steps:
@@ -484,6 +486,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B desktop/packaging/windows/runtime.py pack signed runner packed | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "sha256=$(sha256sum packed/runner.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "index=$(sha256sum packed/index.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "index-size=$(stat -c %s packed/index.json)" >> "$GITHUB_OUTPUT"
       - name: Run the signed files on speech
@@ -500,8 +503,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # Rehearses the choice of public files with the exact bytes of this run. A job that publishes must run this check
-  # on everything that the version's folder will hold, and on the address that the player's page is about to use.
+  # Checks the exact files that `publish` uploads, and the address that the player's page uses.
   public:
     needs: [sign, check, pack-runner]
     runs-on: ubuntu-24.04
@@ -532,10 +534,48 @@ jobs:
         run: |
           set -euo pipefail
           python -B desktop/packaging/windows/public_files.py public \
-            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
+            --target "$DOWNLOADS/windows/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
             --signatures evidence/windows-signatures.json \
             --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Refuse license texts that are still missing
         run: >-
           python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
           desktop/packaging/windows/licenses.json
+
+  publish:
+    needs: [sign, pack-runner, public]
+    if: vars.BOUBOU_WINDOWS_INSTALLER == 'enabled'
+    environment: downloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_ENDPOINT_URL: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-runner
+      - name: Upload the runner, then Setup, and make this the current version
+        env:
+          SETUP: ${{ needs.sign.outputs.sha256 }}
+          RUNNER: ${{ needs.pack-runner.outputs.sha256 }}
+          INDEX: ${{ needs.pack-runner.outputs.index }}
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          sha256sum -c <<< "$SETUP  BouBou-Setup.exe
+          $RUNNER  runner.tar.gz
+          $INDEX  index.json"
+          bash .github/scripts/downloads.sh upload "runners/$RUNNER.tar.gz" runner.tar.gz
+          bash .github/scripts/downloads.sh upload "runners/$RUNNER.json" index.json
+          bash .github/scripts/downloads.sh upload "windows/$version/BouBou-Setup.exe" BouBou-Setup.exe
+          bash .github/scripts/downloads.sh point windows "$version"

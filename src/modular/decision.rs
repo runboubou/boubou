@@ -20,6 +20,8 @@ pub(super) fn package() -> Package {
         .expect("invalid built-in decision model manifest")
 }
 
-pub(super) fn url(revision: &str, name: &str) -> String {
-    format!("https://huggingface.co/runboubou/action-decider-149m/resolve/{revision}/{name}")
+impl File {
+    pub(super) fn url(&self) -> String {
+        format!("https://dl.runboubou.com/models/{}", self.sha256)
+    }
 }

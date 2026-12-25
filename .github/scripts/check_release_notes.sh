@@ -21,7 +21,7 @@ block() {
     /^```$/ { inside = 0 }
     inside
     /^```sh$/ && here { inside = (++count == number) }
-  ' "$notes" | sed -e "s#https://github.com/runboubou/boubou/releases/download/vVERSION/#file://$archives/#" \
+  ' "$notes" | sed -E -e "s#https://dl.runboubou.com/(mac|linux)/VERSION/#file://$archives/#" \
     -e "s/VERSION/$version/g" | grep .
 }
 

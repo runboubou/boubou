@@ -1,0 +1,73 @@
+name: Linux runners
+
+# Builds both Linux runners and puts them at https://dl.runboubou.com/runners/<SHA-256>.tar.gz. Run it on a branch that
+# changes their sources: gh workflow run linux-runner.yml -f ref=<branch>
+# Then commit the two manifests of the run to that branch.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch, tag or commit to build
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - manifest: runner-linux-x64
+          - manifest: runner-linux-x64-cpu
+            options: --cpu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Build the runner
+        run: |
+          set -euo pipefail
+          python -B packaging/qwen/build_runner.py out --published ${{ matrix.options }}
+          mkdir ${{ matrix.manifest }}
+          mv out/runtime.json ${{ matrix.manifest }}/${{ matrix.manifest }}.json
+          mv out/runner.tar.gz ${{ matrix.manifest }}/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.manifest }}
+          path: ${{ matrix.manifest }}
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    environment: downloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_ENDPOINT_URL: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: runners
+      - name: Upload the runners
+        run: |
+          set -euo pipefail
+          for archive in runners/*/runner.tar.gz; do
+            sha=$(sha256sum "$archive" | cut -d' ' -f1)
+            bash .github/scripts/downloads.sh upload "runners/$sha.tar.gz" "$archive" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

@@ -1,0 +1,37 @@
+name: Current version
+
+# Makes a version that is at https://dl.runboubou.com already the one that people get, for example to take a release
+# back: gh workflow run current-version.yml -f system=mac -f version=0.1.0-beta.23
+on:
+  workflow_dispatch:
+    inputs:
+      system:
+        type: choice
+        options: [mac, windows]
+        required: true
+      version:
+        description: Without the v
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  point:
+    environment: downloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_ENDPOINT_URL: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          SYSTEM: ${{ inputs.system }}
+          VERSION: ${{ inputs.version }}
+        run: bash .github/scripts/downloads.sh point "$SYSTEM" "$VERSION"

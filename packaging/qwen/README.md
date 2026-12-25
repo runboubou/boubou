@@ -4,10 +4,8 @@ On an Apple Silicon Mac, from a clean checkout on macOS 15 or newer, use Python 
 
 ```sh
 candidate="$(mktemp -d)"
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 python3 -B packaging/qwen/lock_models.py "$candidate/models.json"
-python3 -B packaging/qwen/build_runner.py "$candidate" \
-  --url "https://github.com/runboubou/boubou/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
+python3 -B packaging/qwen/build_runner.py "$candidate" --published
 cargo fetch --locked
 python3 -B packaging/build-macos.py --qwen "$candidate"
 ```
@@ -24,7 +22,7 @@ bash .github/scripts/check_mac_packages.sh voices "$work"
 Every runner pins speech-to-speech at upstream `main` commit
 `358dbfe225c5d91e6887987d781054fe9070146d`, which PyPI does not publish. The
 wheel is built from that commit with only the version changed, so the build
-is reproducible, and is hosted beside the Linux runner on Hugging Face:
+is reproducible, and is kept at `https://dl.runboubou.com/wheels/`:
 
 ```sh
 work="$(mktemp -d)"
@@ -36,16 +34,14 @@ python3 -m venv "$work/tools"
 (cd "$work/src" && SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
   "$work/tools/bin/pip" wheel . --no-deps --no-build-isolation -w "$work/dist")
 shasum -a 256 "$work"/dist/*.whl # 88be44a9…, as every lock pins
-hf upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1.0+g358dbfe-py3-none-any.whl
+npx wrangler r2 object put --remote boubou-downloads/wheels/speech_to_speech-1.1.0+g358dbfe-py3-none-any.whl \
+  --file "$work"/dist/*.whl --content-type application/octet-stream
 ```
 
-`requirements-macos.lock`, `requirements-linux.lock` and `windows/requirements.lock`
-name the wheel by the URL of the commit that upload created. Never replace an uploaded
-wheel. `requirements-linux-cpu.lock` does not use this wheel.
+Never replace an uploaded wheel. `requirements-linux-cpu.lock` does not use it.
 
 The runner archive holds the interpreter, native wheels, Silero, NLTK and
-phonemizer data. The Release workflow publishes it at that URL, and the Mac
-command-line archive carries its manifest. Boubou's own scripts,
+phonemizer data. The Mac command-line archive carries its manifest. Boubou's own scripts,
 clone page, runtime catalog and voice data (`APP` in `build_runner.py`) stay
 out of the runner: each command-line archive carries them in `qwen/` beside the manifest,
 and `boubou` runs them with the runner's interpreter. The first
@@ -70,12 +66,10 @@ or voice data does not rebuild either runner. Rebuilding with unchanged sources
 produces the same files: the build drops the deleted entry scripts, whose
 shebangs name the build folder, from each wheel's `RECORD`.
 
-So a release builds the runner, then looks for a GitHub release asset with the
-same SHA-256 and size. If there is one, it checks Range support, downloads it in
-full and puts its address in `runtime.json`. People who update then keep the
-runner they installed. If there is none, the archive names the address of its
-own version, which answers 404 until that release uploads the runner. The
-**Qwen Mac runtime** workflow does the same. Its `native_evidence` summary lists
+With `--published`, `runtime.json` names `https://dl.runboubou.com/runners/<SHA-256>.tar.gz`.
+A release uploads the Mac runner there unless it is there already, so people who
+update keep an unchanged runner. Before the release, the address of a new one
+answers 404. The `native_evidence` summary of **Qwen Mac runtime** lists
 the archive, manifest and runner digests to quote in a hardware check.
 
 The [runtime catalog](runtimes.json) is
@@ -125,7 +119,7 @@ boubou="$folder/boubou"
 
 ## Optional action decisions
 
-The base runner and its model list exclude the [action model](https://huggingface.co/runboubou/action-decider-149m). The CLI uses explicit selection. The [desktop app](../../docs/link.md#optional-decision-model) on Apple silicon and Windows can prepare it for a live local app. The host chooses the directory and verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot from [decision-model.json](decision-model.json) before allowing the runner to load it. The [Windows host](windows/README.md) keeps and verifies the same files outside its base tree.
+The base runner and its model list exclude the action model. The CLI uses explicit selection. The [desktop app](../../docs/link.md#optional-decision-model) on Apple silicon and Windows can prepare it for a live local app. The host chooses the directory and verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot from [decision-model.json](decision-model.json) before allowing the runner to load it. The [Windows host](windows/README.md) keeps and verifies the same files outside its base tree.
 
 An [explicit session update](../../API.md#optional-decision-model) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens. Older context uses the remaining space. These token sizes belong to this encoder. It scores independent options in batches sized by tokens and compares all logits with one speech option in a single softmax. The existing scoring deadline covers the entire request. A failure never falls back to another provider. To evaluate a change to the weights, tokenization or tool policy, use the [paired checks](../../eval/actions/README.md).
 
@@ -385,28 +379,24 @@ target/release/boubou run kokoro:82m --offline
 ```
 
 The Linux command-line archive carries the Linux CLI with
-[`runner-linux-x64.json`](runner-linux-x64.json), which points at the runner
-published on Hugging Face. The Linux runner is rebuilt only when its sources
-change, and `build-macos.py --linux` refuses a manifest whose
-`sources_sha256` no longer matches them. To publish a new one, build it as
-above, then upload it and record its commit-pinned URL:
+[`runner-linux-x64.json`](runner-linux-x64.json), which points at the published
+runner. The Linux runner is rebuilt only when its sources change, and
+`build-macos.py --linux` refuses a manifest whose `sources_sha256` no longer
+matches them. To publish a new one, push the change to a branch and build both
+Linux runners from it. Then commit the two manifests that the run made:
 
 ```sh
-sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$out/runtime.json")
-hf upload runboubou/runtimes "$out/runner.tar.gz" "qwen/linux-x64/$sha.tar.gz"
+gh workflow run linux-runner.yml -f ref=<branch>
+gh run download <run> --dir "$runners" # 4 GB with the runners
+cp "$runners"/*/*.json packaging/qwen/
 ```
-
-Copy `$out/runtime.json` to `packaging/qwen/runner-linux-x64.json` and set
-`url` to `https://huggingface.co/runboubou/runtimes/resolve/<commit>/qwen/linux-x64/<sha256>.tar.gz`,
-with the commit the upload created. Never replace an uploaded runner.
 
 `boubou serve --apis` with `speech`, `transcription` or both runs on the CPU. It
 downloads a second runner without the CUDA libraries, the language model server
 and the conversation packages: 0.33 GB, 1.1 GB unpacked. The package carries its
 manifest as `qwen/runtime-cpu.json`. An installed full runner serves these too, and
-the first conversation downloads the full runner. Build the CPU runner in a folder of its
-own, then publish it the same way, with its manifest as
-[`runner-linux-x64-cpu.json`](runner-linux-x64-cpu.json):
+the first conversation downloads the full runner. Its published manifest is
+[`runner-linux-x64-cpu.json`](runner-linux-x64-cpu.json). To build it here, use a folder of its own:
 
 ```sh
 python3 -B packaging/qwen/build_runner.py --cpu "$cpu"
@@ -423,12 +413,12 @@ Every profile shares 5.3 GB of models (Parakeet and Qwen3.5-4B); a voice adds
 0.02 to 3.3 GB.
 
 Measured on Ubuntu 24.04 with an RTX 5090 (driver 595.84), a Ryzen 9 9950X and
-about 110 MB/s from Hugging Face:
+a download at about 110 MB/s:
 
 | Step | Result |
 | --- | --- |
 | First `pull kokoro:82m` from a source build | 87 s |
-| Runner and models from Hugging Face, eight connections | 27–110 MB/s (one connection: 10–21 MB/s) |
+| Download of runner and models, eight connections | 27–110 MB/s (one connection: 10–21 MB/s) |
 | Verify the runner and models on each start | 1.7 s |
 | `run` until it is ready to talk | 14–16 s |
 | Peak GPU memory | 6.3–7.3 GiB; OmniVoice 8.3 GiB |

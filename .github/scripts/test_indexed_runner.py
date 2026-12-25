@@ -66,7 +66,7 @@ class IndexedRunnerTests(unittest.TestCase):
 
         def main(output):
             with patch.object(build_runner, "TARGETS", {(platform.system(), platform.machine()): target}), \
-                    patch.object(sys, "argv", ["build_runner.py", str(output), "--url", "https://example.com/new"]), \
+                    patch.object(sys, "argv", ["build_runner.py", str(output), "--published"]), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 build_runner.main()
 
@@ -91,5 +91,5 @@ class IndexedRunnerTests(unittest.TestCase):
                     main(output)
                     main(output)
                     self.assertEqual(json.loads((output / "runtime.json").read_text()),
-                                     {**manifest, "url": "https://example.com/new"})
+                                     {**manifest, "url": f"https://dl.runboubou.com/runners/{manifest['sha256']}.tar.gz"})
                     self.assertTrue((output / "voice.py").is_file())

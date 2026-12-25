@@ -214,4 +214,4 @@ yarl==1.25.1 --hash=sha256:d5add7b4ca7afeea91d52e4d4e4db3b1fe9885b71f07054560d8c
 zipp==4.1.2 --hash=sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d
 en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl --hash=sha256:1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85
 qwentts-cpp-python @ https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/resolve/c7d8345b0ec4773a64976f322bcd0947d81a205a/whl/cu130/qwentts_cpp_python-0.5.0%2Bcu130-py3-none-manylinux_2_39_x86_64.whl --hash=sha256:2d698300739c3792d1d19aa0b466df89fc8f7ab8cf6df4d8fcd41a99b5b3aa5e
-speech-to-speech @ https://huggingface.co/runboubou/runtimes/resolve/6471aedc460f0323c5fbc9c4ff4f1b818a8b9faf/qwen/wheels/speech_to_speech-1.1.0%2Bg358dbfe-py3-none-any.whl --hash=sha256:88be44a9736ad0ea3b83d78faf2b3ad059dfb49566617518b18ec60dfaf18eb5
+speech-to-speech @ https://dl.runboubou.com/wheels/speech_to_speech-1.1.0%2Bg358dbfe-py3-none-any.whl --hash=sha256:88be44a9736ad0ea3b83d78faf2b3ad059dfb49566617518b18ec60dfaf18eb5

@@ -1952,7 +1952,7 @@ fn decision_files() -> (PathBuf, Vec<ModelFile>) {
         .into_iter()
         .map(|file| ModelFile {
             path: snapshot.join(&file.path),
-            url: decision::url(&revision, &file.path),
+            url: file.url(),
             size: file.size,
             sha256: file.sha256,
             profile: None,
@@ -4265,7 +4265,7 @@ with open(folder + "/copies", "a") as copies:
         fs::create_dir_all(root.join(&snapshot))?;
         for file in &mut files {
             assert_eq!(file.path.parent(), Some(snapshot.as_path()));
-            assert!(file.url.contains(decision::package().revision.as_str()));
+            assert!(file.url.ends_with(&file.sha256));
             file.size = 1;
             file.sha256 = assets::sha256(&b"a"[..], None)?;
             fs::write(root.join(&file.path), b"a")?;

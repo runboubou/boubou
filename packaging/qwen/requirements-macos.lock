@@ -136,7 +136,7 @@ spacy-curated-transformers==0.3.1 --hash=sha256:503559b6a1d6e44ec2c978e18ed871ce
 spacy-legacy==3.0.12 --hash=sha256:476e3bd0d05f8c339ed60f40986c07387c0a71479245d6d0f4298dbd52cda55f
 spacy-loggers==1.0.5 --hash=sha256:196284c9c446cc0cdb944005384270d775fdeaf4f494d8e269466cfa497ef645
 spacy==3.8.18 --hash=sha256:7aea07a91c7f76263ab820dd6c58f0c322bfd1d948edd0a9ab4d77c48fe49959
-speech-to-speech @ https://huggingface.co/runboubou/runtimes/resolve/6471aedc460f0323c5fbc9c4ff4f1b818a8b9faf/qwen/wheels/speech_to_speech-1.1.0%2Bg358dbfe-py3-none-any.whl --hash=sha256:88be44a9736ad0ea3b83d78faf2b3ad059dfb49566617518b18ec60dfaf18eb5
+speech-to-speech @ https://dl.runboubou.com/wheels/speech_to_speech-1.1.0%2Bg358dbfe-py3-none-any.whl --hash=sha256:88be44a9736ad0ea3b83d78faf2b3ad059dfb49566617518b18ec60dfaf18eb5
 srsly==2.5.6 --hash=sha256:c5a4c913983594b312fc31a4e3cdb484ac4eae7093418ab199aca0fbb5888a99
 starlette==1.10.0 --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4
 supertonic==1.3.1 --hash=sha256:0079c9d4166008b8a6eeae95f20c092148786b7232192dd3dd9f358960c6c077

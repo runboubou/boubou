@@ -1,38 +1,61 @@
-"""The scripts that check a release's files and attach them, with a stand-in for gh."""
+"""The scripts that check and publish a release, with stand-ins for the storage, its address and gh."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC, LINUX = "boubou-1.2.3-beta.4-darwin-arm64.tar.gz", "boubou-1.2.3-beta.4-linux-x64.tar.gz"
-RUNNER, INSTALLER = "boubou-qwen-runner-1.2.3-beta.4-darwin-arm64.tar.gz", "BouBou.dmg"
-# It keeps the release in release.json and lists every change in calls.
-GH = f"""#!{sys.executable}
-import hashlib, json, pathlib, sys
-state, calls = pathlib.Path("release.json"), pathlib.Path("calls")
-command, tag, *args = sys.argv[2:]
-files = [a for a in args if a.startswith("release/")]
-assets = [{{"name": pathlib.Path(f).name, "digest": "sha256:" + hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest()}}
-          for f in files]
-if command == "view":
-    sys.exit(print(state.read_text()) if state.exists() else 1)
-calls.open("a").write(" ".join([command, tag, *args]) + "\\n")
-if command == "create":
-    release = {{"isDraft": "--draft" in args, "assets": assets}}
+PUBLIC = "https://dl.runboubou.com/"
+# The storage is the folder `bucket`. `aws` and `gh` list every change in `calls`, `gh` keeps the release in release.json.
+STAND_INS = {"aws": """
+if sys.argv[1] == "s3api":
+    key = sys.argv[sys.argv.index("--prefix") + 1]
+    sys.exit(1) if pathlib.Path("offline").exists() else print(key if (bucket / key).exists() else "None")
 else:
-    release = json.loads(state.read_text())
-    release["assets"] += assets
-    release["isDraft"] = release["isDraft"] and "--draft=false" not in args
-state.write_text(json.dumps(release))
+    *options, source, target = sys.argv[3:]
+    target = bucket / target.removeprefix("s3://downloads/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(sys.stdin.buffer.read() if source == "-" else pathlib.Path(source).read_bytes())
+    change(target.relative_to(bucket), *options)
+""", "curl": """
+file = bucket / next(a for a in sys.argv if a.startswith(PUBLIC)).removeprefix(PUBLIC)
+if not file.exists():
+    sys.exit(22)
+if "-o" not in sys.argv:
+    sys.stdout.buffer.write(file.read_bytes())
+""", "gh": """
+state = pathlib.Path("release.json")
+if sys.argv[2] == "view":
+    sys.exit(not state.exists())
+state.write_text(json.dumps(sys.argv[3:]))
+change("release")
+"""}
+STAND_IN = f"""#!{sys.executable}
+import json, pathlib, sys
+PUBLIC, bucket = {PUBLIC!r}, pathlib.Path("bucket")
+def change(*what):
+    with open("calls", "a") as calls:
+        print(*what, file=calls)
 """
+
+
+def stand_in(folder):
+    folder.mkdir()
+    for name, script in STAND_INS.items():
+        (folder / name).write_text(STAND_IN + script)
+        (folder / name).chmod(0o755)
+    return {"PATH": f"{folder}:{os.environ['PATH']}", "R2_BUCKET": "downloads"}
 
 
 def digest(data):
@@ -72,102 +95,92 @@ class Archives(unittest.TestCase):
         self.assertNotEqual(self.check(), 0)
 
 
-class Publish(unittest.TestCase):
+class Downloads(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.work = Path(temporary.name)
-        for folder in ("bin", "release"):
-            (self.work / folder).mkdir()
-        (self.work / "bin/gh").write_text(GH)
-        (self.work / "bin/gh").chmod(0o755)
-        for name in (RUNNER, INSTALLER):
-            (self.work / "release" / name).write_bytes(name.encode())
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.env = stand_in(self.work / "bin")
+        (self.work / "file").write_text("new")
 
-    def publish(self, tag="v1.2.3-beta.4"):
-        """Whether it succeeded, and what it changed."""
+    def run_script(self, *args):
+        """The script's exit status, and what it changed."""
         (self.work / "calls").write_text("")
-        result = subprocess.run(
-            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{RUNNER}", f"release/{INSTALLER}"],
-            cwd=self.work,
-            env={"PATH": f"{self.work}/bin:{os.environ['PATH']}", "GITHUB_REF_NAME": tag, "GITHUB_REPOSITORY": "o/r"},
-            capture_output=True)
-        return result.returncode == 0, [line.split()[0] for line in (self.work / "calls").read_text().splitlines()]
+        result = subprocess.run(["bash", ROOT / ".github/scripts/downloads.sh", *args], cwd=self.work, env=self.env,
+                                capture_output=True, text=True)
+        return result.returncode, [line.split()[0] for line in (self.work / "calls").read_text().splitlines()]
 
-    def existing(self, draft, **assets):
-        (self.work / "release.json").write_text(json.dumps({"isDraft": draft, "assets": [
-            {"name": {"runner": RUNNER, "installer": INSTALLER, "mac": MAC}[key], "digest": f"sha256:{digest(data)}"}
-            for key, data in assets.items()]}))
+    def test_a_file_is_uploaded_once_and_never_replaced(self):
+        upload = ("upload", "mac/1.2.3/BouBou.dmg", "file")
+        self.assertEqual(self.run_script(*upload), (0, ["mac/1.2.3/BouBou.dmg"]))
+        self.assertEqual(self.run_script(*upload), (0, []))
+        (self.work / "file").write_text("other")
+        self.assertEqual(self.run_script(*upload), (1, []))
+        self.assertEqual((self.work / "bucket/mac/1.2.3/BouBou.dmg").read_text(), "new")
+        # Without an answer about what is there, nothing is written.
+        (self.work / "offline").touch()
+        self.assertEqual(self.run_script("upload", "mac/1.2.4/BouBou.dmg", "file"), (1, []))
 
-    def release(self):
-        return json.loads((self.work / "release.json").read_text())
-
-    def test_a_new_release_is_a_draft_until_every_file_is_attached(self):
-        self.assertEqual(self.publish(), (True, ["create", "edit"]))
-        create = (self.work / "calls").read_text().splitlines()[0]
-        for flag in ("--draft", "--verify-tag", "--generate-notes", "--prerelease"):
-            self.assertIn(flag, create.split())
-        self.assertFalse(self.release()["isDraft"])
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
-
-    def test_a_stable_version_is_no_prerelease(self):
-        self.assertEqual(self.publish("v1.2.3"), (True, ["create", "edit"]))
-        self.assertNotIn("--prerelease", (self.work / "calls").read_text())
-
-    def test_a_rerun_keeps_identical_files_and_completes_only_a_draft(self):
-        self.existing(True, runner=RUNNER.encode())
-        self.assertEqual(self.publish(), (True, ["upload", "edit"]))
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
-        self.assertEqual(self.publish(), (True, ["edit"]))
-        self.existing(False, runner=RUNNER.encode())
-        self.assertEqual(self.publish(), (False, []))
-
-    def test_an_old_draft_with_a_native_archive_stays_private(self):
-        self.existing(True, mac=MAC.encode())
-        self.assertEqual(self.publish(), (False, []))
-        self.assertTrue(self.release()["isDraft"])
-
-    def test_a_rerun_never_replaces_a_different_file(self):
-        for draft in (True, False):
-            with self.subTest(draft=draft):
-                self.existing(draft, runner=RUNNER.encode(), installer=b"other")
-                before = self.release()
-                self.assertEqual(self.publish(), (False, []))
-                self.assertEqual(self.release(), before)
+    def test_only_a_version_that_is_there_becomes_the_current_one(self):
+        self.assertEqual(self.run_script("point", "windows", "1.2.3")[1], [])
+        for version, channel in (("1.2.3", "stable"), ("1.2.4-beta.1", "beta"), ("1.2.2", "stable")):
+            self.run_script("upload", f"windows/{version}/BouBou-Setup.exe", "file")
+            self.assertEqual(self.run_script("point", "windows", version), (0, [f"windows/{channel}.json"]))
+            self.assertIn("--cache-control no-store", (self.work / "calls").read_text())
+            pointer = json.loads((self.work / f"bucket/windows/{channel}.json").read_text())
+            self.assertEqual(pointer, {"version": version})
+        self.assertNotEqual(self.run_script("point", "linux", "1.2.3")[0], 0)
 
 
 class ReleaseJob(unittest.TestCase):
-    def test_a_release_with_a_published_runner_checks_but_withholds_the_archives(self):
+    def test_a_release_uploads_the_downloads_and_withholds_the_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
 
         def commands(step):
             return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)(?:\n {{6}}\S|\Z)", workflow, re.S)[1])
 
+        def manifest(runner):
+            return json.dumps({"url": f"{PUBLIC}runners/{digest(runner)}.tar.gz"}).encode()
+
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             checkout = temporary / "checkout"
             subprocess.run(["git", "checkout-index", "--all", f"--prefix={checkout}/"], cwd=ROOT, check=True)
-            (checkout / "release").mkdir()
+            shutil.copy(ROOT / ".github/scripts/downloads.sh", checkout / ".github/scripts")
+            for folder in ("candidate", "installer", "bucket/runners"):
+                (checkout / folder).mkdir(parents=True)
             # A download adds its files to whatever the folder already holds.
             archives = checkout / re.search(r"name: boubou-native-cli\n +path: (\S+)", workflow)[1]
             archives.mkdir(exist_ok=True)
-            for name in (MAC, LINUX):
-                (archives / name).write_bytes(name.encode())
-                (archives / f"{name}.sha256").write_text(f"{digest(name.encode())}  {name}\n")
-            (temporary / "gh").write_text(GH)
-            (temporary / "gh").chmod(0o755)
-            (temporary / "runner").write_bytes(b"runner")
-            env = {"PATH": f"{temporary}:{os.environ['PATH']}", "GITHUB_REF_NAME": "v1.2.3-beta.4",
-                   "GITHUB_REPOSITORY": "o/r", "MAC_ARCHIVE": digest(MAC.encode()),
-                   "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": "",
-                   "RUNNER_URL": (temporary / "runner").as_uri(), "RUNNER_SHA": digest(b"runner")}
-            for step in ("Check the command-line archives", "Publish the checked release assets"):
+            runners = {MAC: {"runtime.json": b"mac runner"},
+                       LINUX: {"runtime.json": b"linux runner", "runtime-cpu.json": b"cpu runner"}}
+            for name, files in runners.items():
+                with tarfile.open(archives / name, "w:gz") as archive:
+                    for file, runner in files.items():
+                        info = tarfile.TarInfo(f"{name.removesuffix('.tar.gz')}/qwen/{file}")
+                        info.size = len(manifest(runner))
+                        archive.addfile(info, io.BytesIO(manifest(runner)))
+                (archives / f"{name}.sha256").write_text(f"{digest((archives / name).read_bytes())}  {name}\n")
+            for runner in runners[LINUX].values():
+                (checkout / f"bucket/runners/{digest(runner)}.tar.gz").write_bytes(runner)
+            (checkout / "candidate/runner.tar.gz").write_bytes(b"mac runner")
+            (checkout / "candidate/runtime.json").write_bytes(manifest(b"mac runner"))
+            (checkout / "installer/BouBou.dmg").write_bytes(b"installer")
+            env = {**stand_in(temporary / "bin"), "GITHUB_REF_NAME": "v1.2.3-beta.4", "GITHUB_REPOSITORY": "o/r",
+                   "GITHUB_ENV": str(temporary / "env"), "MAC_SHA": digest(b"installer"),
+                   "MAC_ARCHIVE": digest((archives / MAC).read_bytes()),
+                   "LINUX_ARCHIVE": digest((archives / LINUX).read_bytes()), "RUNNER_SHA": digest(b"mac runner")}
+            for step in ("Check the command-line archives", "Check the runners",
+                         "Upload what people download, then publish the release"):
                 result = subprocess.run(["bash", "-e", "-c", commands(step)], cwd=checkout, env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            changes = [line.split()[0] for line in (checkout / "calls").read_text().splitlines()]
             release = json.loads((checkout / "release.json").read_text())
-        self.assertFalse(release["isDraft"])
-        self.assertEqual(release["assets"], [])
+            self.assertEqual((temporary / "env").read_text(), f"RUNNER_SHA={digest(b'mac runner')}\n")
+        # The pointer moves last, and no file is attached to the release.
+        self.assertEqual(changes, [f"runners/{digest(b'mac runner')}.tar.gz", "mac/1.2.3-beta.4/BouBou.dmg", "release",
+                                   "mac/beta.json"])
+        self.assertEqual(release, ["v1.2.3-beta.4", "--repo", "o/r", "--verify-tag", "--generate-notes", "--notes",
+                                   f"[Download for Mac]({PUBLIC}mac/1.2.3-beta.4/BouBou.dmg)", "--prerelease"])
 
 
 if __name__ == "__main__":

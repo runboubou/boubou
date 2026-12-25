@@ -123,6 +123,11 @@ def download(url, sha256, path):
         raise ValueError(f"Checksum mismatch: {url}")
 
 
+def address(sha256, published):
+    """Where the package's users get the runner. Without an address they need the archive itself."""
+    return f"https://dl.runboubou.com/runners/{sha256}.tar.gz" if published else None
+
+
 def sources_digest(target):
     """Hash what goes into this host's runner, so a published runner older than its sources is caught."""
     names = [target["lock"], "bundle_data.py", *target.get("tools", ())]
@@ -218,15 +223,14 @@ print({target["device"]})
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="a runner already here from the same sources is kept, not built again")
-    parser.add_argument("--url", help="immutable public HTTPS URL for a thin package; otherwise bundle the archive")
+    parser.add_argument("--published", action="store_true",
+                        help="name the archive's address on dl.runboubou.com, for a package without it")
     parser.add_argument("--check", action="store_true", help="OUTPUT is an installed runner: only import everything with it")
     parser.add_argument("--cpu", action="store_true", help="build the CPU runner, on x86-64 Linux only")
     args = parser.parse_args()
     target = TARGETS.get((platform.system(), platform.machine(), *["cpu"] * args.cpu))
     if target is None:
         parser.error("build on an Apple Silicon Mac or x86-64 Linux; --cpu only on Linux")
-    if args.url is not None and not args.url.startswith("https://"):
-        parser.error("supply an HTTPS archive URL")
     output = args.output.resolve()
     if args.check:
         check(output, target)
@@ -239,7 +243,7 @@ def main():
         manifest = json.loads(metadata.read_text())
         if (manifest["sources_sha256"], manifest["sha256"]) != (sources_digest(target), digest(archive)):
             parser.error("use a fresh output directory")
-        metadata.write_text(json.dumps({**manifest, "url": args.url}, indent=2) + "\n")
+        metadata.write_text(json.dumps({**manifest, "url": address(manifest["sha256"], args.published)}, indent=2) + "\n")
         ship_app(output)
         print(f"Kept {archive} (sha256 {manifest['sha256']})")
         return
@@ -283,7 +287,8 @@ def main():
         bundle = stage / "runner.tar.gz"
         entries = indexed_archive(moved, bundle)
         # Boubou checks the installed tree against this digest on every start, instead of re-reading the archive.
-        result = {"url": args.url, "size": bundle.stat().st_size, "sha256": digest(bundle),
+        sha256 = digest(bundle)
+        result = {"url": address(sha256, args.published), "size": bundle.stat().st_size, "sha256": sha256,
                   "tree_sha256": tree_digest(moved), "sources_sha256": sources_digest(target),
                   "entries": entries, **target["host"]}
         bundle.rename(archive)

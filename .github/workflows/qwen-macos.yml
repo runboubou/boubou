@@ -20,7 +20,6 @@ on:
   pull_request:
     paths:
       - '.github/workflows/qwen-macos.yml'
-      - '.github/scripts/published_runner.py'
       - '.github/scripts/release_archives.sh'
       - '.github/scripts/check_release_notes.sh'
       - 'packaging/native-archives.md'
@@ -145,7 +144,6 @@ jobs:
       version: ${{ steps.pack.outputs.version }}
       darwin-arm64-locks: ${{ steps.pack.outputs.darwin-arm64-locks }}
       linux-x64-locks: ${{ steps.pack.outputs.linux-x64-locks }}
-      runner-url: ${{ steps.published.outputs.url }}
       native-id: ${{ steps.native-upload.outputs.artifact-id }}
       native-digest: ${{ steps.native-upload.outputs.artifact-digest }}
       runner-id: ${{ steps.runner-upload.outputs.artifact-id }}
@@ -173,10 +171,8 @@ jobs:
           target="$RUNNER_TEMP/qwen"
           mkdir -p "$target"
           python -B packaging/qwen/lock_models.py "$target/models.json"
-          # The archives leave out the runner. The Release workflow uploads a new one to this URL.
-          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
-          python -B packaging/qwen/build_runner.py "$target" --url "$url"
+          # The archives leave out the runner. The Release workflow uploads a new one.
+          python -B packaging/qwen/build_runner.py "$target" --published
       - name: Keep the runner and the model list for pull requests
         id: kept
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -188,14 +184,6 @@ jobs:
         with:
           key: qwen-mac-${{ steps.kept.outputs.key }}
           path: ${{ runner.temp }}/kept
-      # This version's own address answers 404 until its release uploads a new runner.
-      - name: Use the address of an identical published runner
-        id: published
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          url=$(python -B .github/scripts/published_runner.py "$RUNNER_TEMP/qwen")
-          echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: Choose profiles
         id: profiles
         env:
@@ -667,7 +655,6 @@ jobs:
             {
               tag: $tag, archives: $archives,
               version: $c.version, shards: $c.shards,
-              published_runner_url: $c["runner-url"],
               linux_binary_sha256: $l["binary-sha256"],
               artifacts: {
                 linux: {id: ($l["artifact-id"] | tonumber), digest: $l["artifact-digest"]},

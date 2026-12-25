@@ -211,7 +211,6 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
     """Validate producer outputs and downloaded archives; return only ledger-safe data.
 
     config keys: version, shards, linux_binary_sha256;
-    published_runner_url is the address the Mac archive must name, or empty;
     artifacts maps linux/native/runner to {id, digest}; platforms maps
     darwin-arm64/linux-x64 to {archive_sha256, locks}, where locks is the
     two space-separated runtime and models SHA-256 producer outputs.
@@ -289,8 +288,6 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
             if platform == 'linux-x64':
                 require(binary == sha(config['linux_binary_sha256'], 64), 'Linux binary mismatch')
             else:
-                published = config.get('published_runner_url')
-                require(not published or runtime['url'] == published, 'archive does not name the published runner')
                 runner = {'artifact_id': artifacts['runner']['id'], 'url': runtime['url'],
                           'sha256': sha(runtime['sha256'], 64), 'size': positive(runtime['size'], 'runner size')}
             payloads[platform] = {'archive_sha256': digest, 'binary_sha256': binary,

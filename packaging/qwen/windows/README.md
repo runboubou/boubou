@@ -190,10 +190,9 @@ game.
 
 [windows-installer.yml](../../../.github/workflows/windows-installer.yml) signs and
 packs the runner first, and then builds the app for exactly that runner at
-`https://dl.runboubou.com/windows/<version>/`. To publish a version, upload
-`BouBou-Setup.exe`, `runner.tar.gz` and `index.json` of one run there, and never
-change them: an app refuses the runner of another run. The archive is over 5 GiB, so
-Cloudflare R2 needs a multipart upload.
+`https://dl.runboubou.com/runners/`. If the repository variable
+`BOUBOU_WINDOWS_INSTALLER` is `enabled`, the run also publishes them, with Setup at
+`https://dl.runboubou.com/windows/<version>/`, and makes the version current.
 
 The app checks the PC first and requests nothing if BouBou cannot run on it. Its
 menu then says **Standby**, and it downloads nothing until a game says hello and
@@ -451,9 +450,8 @@ with spaces has no quotes. Correct it and start the app again.
 
 Native tools require only the six base components. For a host that also
 offers [decision assistance](https://github.com/runboubou/boubou/issues/305),
-stage the files from [the pinned revision](../decision-model.json) of
-[the decision model](https://huggingface.co/runboubou/action-decider-149m)
-in a separate directory. Include the notices and no cache metadata.
+stage the files of [the decision model](../decision-model.json) in a separate
+directory. Each is at `https://dl.runboubou.com/models/<sha256>`. Include the notices.
 The check skips `desktop.ini` and `Thumbs.db` there, which Explorer may add.
 Any other extra file fails it.
 To verify both installations offline, add the directory to the check.

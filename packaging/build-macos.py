@@ -214,7 +214,7 @@ def main():
         runtime = json.loads((args.qwen / "runtime.json").read_text())
         # An archive leaves out the runner (about 650 MB); users download it on first pull.
         if not str(runtime.get("url") or "").startswith("https://"):
-            raise SystemExit("Build the Qwen runner with --url; CLI candidates cannot carry it.")
+            raise SystemExit("Build the Qwen runner with --published; CLI candidates cannot carry it.")
         runner = args.qwen / "runner.tar.gz"
         if runner.stat().st_size != runtime["size"] or sha256(runner) != runtime["sha256"]:
             raise SystemExit("Qwen archive does not match its release manifest")

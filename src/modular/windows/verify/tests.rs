@@ -618,9 +618,9 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
                 &package,
                 &|| Ok(()),
                 &|bytes, total| seen.borrow_mut().push((bytes, total)),
-                |_, name| {
+                |file| {
                     assert!(!seen.borrow().is_empty(), "no report before the request");
-                    format!("http://{address}/{name}")
+                    format!("http://{address}/{}", file.path)
                 },
                 download::STALL,
             )
@@ -677,7 +677,7 @@ fn a_silent_download_is_tried_again() -> Result<()> {
         &package,
         &|| Ok(()),
         &|_, _| {},
-        |_, name| format!("http://{address}/{name}"),
+        |file| format!("http://{address}/{}", file.path),
         Duration::from_secs(2),
     )?;
     server.join().unwrap();
@@ -724,9 +724,9 @@ fn a_transfer_that_cannot_recover_is_not_tried_again() -> Result<()> {
                 Ok(())
             },
             &|_, _| {},
-            |_, name| {
+            |file| {
                 requests.set(requests.get() + 1);
-                format!("http://{address}/{name}")
+                format!("http://{address}/{}", file.path)
             },
             download::STALL,
         )
@@ -752,7 +752,7 @@ fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Resul
         &package,
         &|| Ok(()),
         &|_, _| panic!("reported progress"),
-        |_, _| panic!("sent a request"),
+        |_| panic!("sent a request"),
         download::STALL,
     )
     .unwrap_err();

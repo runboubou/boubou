@@ -74,12 +74,23 @@ with every listed voice and creates the GitHub release. If a job fails, re-run
 only that job. Re-running everything builds different archives, which the
 release refuses.
 
-The archives and their checksums stay out of GitHub Releases until the
-distribution review is complete.
+The archives and their checksums stay unpublished until the distribution review
+is complete.
 
-A release attaches the Mac's voice runner only when no earlier release has
-[an identical one](packaging/qwen/README.md). Otherwise the archive names the
-runner of that earlier release, so never delete a release or its runner.
+Everything that people download is at `https://dl.runboubou.com`:
+
+| Address | Content |
+| --- | --- |
+| `mac/<version>/BouBou.dmg`, `windows/<version>/BouBou-Setup.exe` | Installers |
+| `mac/stable.json`, `mac/beta.json` and the same for `windows` | The current version |
+| `runners/<SHA-256>.tar.gz` | [Voice runners](packaging/qwen/README.md), for Windows with a `.json` index |
+| `models/<SHA-256>` | Models, except those for noncommercial use only, which come from their authors |
+
+Only workflows upload there, with [downloads.sh](.github/scripts/downloads.sh). Never
+replace or delete a file: installed versions still download it. The same holds for the
+runners in older GitHub releases. To take a release back, run **Current version** with
+the previous version. When you change the model lists, run **Copy models** on your
+branch first.
 
 ## Privacy
 
