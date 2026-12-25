@@ -353,7 +353,7 @@ On macOS and Linux, with `truncation: "auto"`, an automatic reply to speech that
 - Your app gets `conversation.item.deleted` with the `item_id` of each removed item. The model no longer sees them.
 - A turn is what your app and the user added since the last reply, with that reply, its calls and their results. The instructions, your input since the last reply and the turn of a result that came since then always stay. There is one exception: an assistant message or a function call that your app adds itself ends a turn too. Boubou keeps the turns that it ends longer than older ones, but removes them if the rest does not fit.
 - Boubou removes more than it must, usually down to about three quarters of the room, so that not every reply has to remove something.
-- A call whose result you have not sent yet can be removed too. It comes back when you send the result.
+- A call whose result you have not sent yet can be removed too. The model still knows that it runs, and it comes back when you send the result. When there is no room, Boubou forgets such calls, the oldest first: above 16, or if removing old turns is not enough. The result of a forgotten call is refused, so send a result for every call.
 - If the latest turn does not fit even alone, the reply fails with `input_too_long` and nothing is removed. A later turn that fits is answered, and can remove the one that failed.
 - With `truncation: "disabled"`, nothing is removed to make room. The reply fails with `input_too_long` until you delete items yourself.
 

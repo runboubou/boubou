@@ -357,10 +357,20 @@ def older_turns(chat, turns, current, waiting):
     return [list(group.values()) for group in (older, kept)]
 
 
-def forget(chat, ids):
-    """Remove whole turns from a chat, keeping the runner's own count of user messages right."""
+def lost_calls(chat):
+    """The IDs of the running calls that are not in the history, oldest first. Their turn was removed, or the app
+    added them. Every prompt still lists them."""
+    chat = chat.copy()
+    present = {item.call_id for item in chat.buffer if item.type == "function_call"}
+    return [call for call in chat._pending_tool_calls if call not in present]
+
+
+def forget(chat, ids, calls=()):
+    """Remove whole turns and these lost calls from a chat, keeping the runner's own count of user messages right.
+    A call in a removed turn that still runs comes back with its result. A lost call that is forgotten does not."""
     with chat._lock:
-        chat._rollback_generation_locked(ids, set())
+        # A result that came in the meantime stays, with its call.
+        chat._rollback_generation_locked(ids, chat._pending_tool_calls.keys() & calls)
 
 
 def snapshot(request, isolated, context_mark, event_mark, link):

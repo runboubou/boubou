@@ -2549,6 +2549,9 @@ async def check_public_budget(*args):
         assert len(link.generated[-1]) + link.limit == before
 
 
+CALL = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+
+
 async def check_public_history(*args):
     """Speech that does not fit the context makes room by dropping the oldest whole turns. The app is told."""
     async def talk(link, size, count):
@@ -2630,6 +2633,30 @@ async def check_public_history(*args):
     assert call.id in link.deleted and call.id not in link.history() and not any(pairs(link))
     await link.result(call.call_id, "found")
     assert pairs(link) == [{call.call_id}] * 2 and "found" in await link.heard("So?")
+
+    # An app that never sends results still gets replies. Old calls stop to fill the prompt, the newest still run.
+    link = PublicSession(*args)
+    await link.update(tools=[link.lookup])
+    link.written, made, deleted = CALL, [], []
+    for i in range(100):
+        await link.heard(f"words<{i}>")
+        made.append(link.done.output[0])
+        deleted += link.deleted
+    chat = link.config.chat
+    assert len(deleted) == len(set(deleted)) and len(link.history()) >= 24
+    assert made[0].call_id not in chat._pending_tool_calls and len(chat._pending_tool_calls) < 100
+    gone = [call for call in made if call.call_id in chat._pending_tool_calls and call.id in deleted]
+    assert len(gone) >= 16
+    await link.result(gone[-1].call_id, "found")
+    await link.send("conversation.item.create", "error",
+                    item={"type": "function_call_output", "call_id": made[0].call_id, "output": "late"})
+    # A few large ones go too once nothing else is left. The app hears of a call only once, also one it added.
+    link = PublicSession(*args)
+    added = await link.add(*({"type": "function_call", "call_id": f"c{i}", "name": "lookup",
+                              "arguments": '{"words": "' + "z" * 700 + '"}'} for i in range(8)))
+    prompt = await link.heard("words " + "y" * 3000)
+    assert link.deleted == added[:len(link.deleted)] and 0 < len(link.deleted) < 8
+    assert prompt.count("zzz" * 200) == 8 - len(link.deleted)
 
     # A turn that cannot fit even alone fails and removes nothing. The next small one is answered.
     link = PublicSession(*args)

@@ -1414,6 +1414,7 @@ def order_replies(unit, link_line=None):
     class TurnsDropped(PipelineEvent):
         type: str = "turns_dropped"
         items: list[Any]  # Of the chat. A reply gets the ID that the app knows only when it ends.
+        calls: set[str]  # The IDs of the calls that no longer wait for a result.
 
     # Every runner has one model, output processor and synthesizer per unit.
     prompts, scope = unit.text_prompt_queue, unit.cancel_scope
@@ -1716,18 +1717,26 @@ def order_replies(unit, link_line=None):
         turns, current, waiting = link_turn or public_turn[:3]
         history = active_chat.buffer
         older, *later = actions.older_turns(active_chat, turns, current, waiting)
-        dropped = set()
+        # A call that never gets its result must not fill the prompt. Only the newest lost ones outlive old turns.
+        older = actions.lost_calls(active_chat)[:-LOST_CALLS] + older
+        dropped, forgotten = set(), set()
+
+        def pick(entries):
+            """The IDs of the items in these turns, and those of the lost calls among them."""
+            return ({item.id for entry in entries if not isinstance(entry, str) for item in entry},
+                    {entry for entry in entries if isinstance(entry, str)})
 
         def history_size(number):
             """The length of the history that the model gets without this many of the oldest turns."""
             chat = active_chat.copy()
-            actions.forget(chat, {item.id for items in older[:number] for item in items})
+            actions.forget(chat, *pick(older[:number]))
             return len(json.dumps(chat.to_transformers_chat() if mlx else chat.to_responses_api_chat(),
                                   ensure_ascii=False, default=str))
 
         while message := _context_overflow(*counted[1:]):
             while not older and later:
                 older = later.pop(0)
+            older = older or actions.lost_calls(active_chat)
             if not older:
                 # This turn cannot fit even alone. Link removes it, so that the next one can fit.
                 with changed:
@@ -1737,7 +1746,7 @@ def order_replies(unit, link_line=None):
                         actions.forget(live, {item for item, owner in turns.items() if owner == current})
                 raise overflowed(message)
             number = (len(older) + 1) // 2
-            if not dropped:
+            if not (dropped or forgotten):
                 # Estimate from the text what brings the prompt down to three quarters of its room.
                 # That leaves space for the next turns and for a longer reply. Later, drop half of the rest.
                 body, (tokens, capacity), reserve = counted
@@ -1745,20 +1754,23 @@ def order_replies(unit, link_line=None):
                 excess *= len(json.dumps(body, ensure_ascii=False, default=str))
                 target = history_size(0) - excess
                 number = bisect_left(range(len(older)), -target, key=lambda number: -history_size(number))
-            dropped.update(item.id for items in older[:number] for item in items)
+            ids, calls = pick(older[:number])
+            dropped |= ids
+            forgotten |= calls
             older = older[number:]
             active_chat = active_chat.copy()
-            actions.forget(active_chat, dropped)
+            actions.forget(active_chat, ids, calls)
             if (counted := count_request(active_chat, turn, options)) is None:
                 return None
         with changed:
             if cancelled():
                 return None
             if link_turn is not None:
-                actions.forget(live, dropped)
+                actions.forget(live, dropped, forgotten)
             else:
                 # The socket's loop removes them and tells the app. A cancel can still discard both.
-                unit.text_output_queue.put(TurnsDropped(items=[item for item in history if item.id in dropped]))
+                unit.text_output_queue.put(TurnsDropped(
+                    items=[item for item in history if item.id in dropped], calls=forgotten))
         return active_chat, counted
 
     def generate_if_current(*args, **kwargs):
@@ -2214,22 +2226,28 @@ def order_replies(unit, link_line=None):
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
-        def delete_items(conn_id, items):
-            """Remove these items as conversation.item.delete does. Return the events that name them."""
+        def delete_items(conn_id, items, calls):
+            """Remove these items and calls as conversation.item.delete does. Return the events that name them."""
             chat = service._state(conn_id).runtime_config.chat
+            told = getattr(chat, "_boubou_told", set())  # The lost calls whose item the app knows is gone.
+            items = items + [call for key, call in chat._pending_tool_calls.items()
+                             if key in calls and call.id not in told]
             # The app can know several messages of one reply under a single ID.
             wire_ids = {own: wire for wire, ids in chat._assistant_item_aliases.items() for own in ids}
             ids = dict.fromkeys(wire_ids.get(item.id, item.id) for item in items)
             # Unlike a call that the app deletes, one that still runs comes back with its result.
-            running = {key: call for key, call in chat._pending_tool_calls.items() if call.id in ids}
+            running = {key: call for key, call in chat._pending_tool_calls.items()
+                       if call.id in ids and key not in calls}
             events = [event for item_id in ids for event in service.conversation._apply_delete(
                 conn_id, ConversationItemDeleteEvent(type="conversation.item.delete", item_id=item_id))]
+            actions.forget(chat, (), calls)
             chat._pending_tool_calls.update(running)
+            chat._boubou_told = {call.id for call in chat._pending_tool_calls.values() if call.id in told | ids.keys()}
             return [event for event in events if event.type == "conversation.item.deleted"]
 
         def dispatch_with_app_error(conn_id, event):
             if isinstance(event, TurnsDropped):
-                return delete_items(conn_id, event.items)
+                return delete_items(conn_id, event.items, event.calls)
             events = dispatch_pipeline(conn_id, event)
             if isinstance(event, ResponseFailedEvent) and (app_error := getattr(event, "_boubou_app_error", None)):
                 for emitted in events:
@@ -2444,6 +2462,8 @@ def keep_startup_voice(dispatch, pictures=False):
 COUNT_SECONDS = 5
 # Prompt and reply together on every Mac. A session can choose another budget.
 MLX_CONTEXT_TOKENS = 8192
+# How many running calls whose turn was removed the model still hears of before older turns must go too.
+LOST_CALLS = 16
 
 
 def _count_context(model, request):
