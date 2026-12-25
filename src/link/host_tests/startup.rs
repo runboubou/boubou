@@ -726,6 +726,7 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
 #[test]
 fn the_mac_app_prepares_the_models_that_the_app_names() {
     const GERMAN: &str = "pocket-tts:german";
+    const FRENCH: &str = "pocket-tts:french";
     let (home, package) = (Home::new(), Package::new());
     package.serve();
     package.loaded();
@@ -764,6 +765,18 @@ fn the_mac_app_prepares_the_models_that_the_app_names() {
         let welcome = reading.until(EPOCH, welcomed(EPOCH));
         assert_eq!(welcome["profile"], GERMAN);
         assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");
+
+        // Models that BouBou cannot get stop only the apps that need them.
+        let mut reading = App::naming(&reader, "french01", json!([FRENCH]));
+        reading.wait("french01", || begun().last() == Some(&FRENCH));
+        prepare.send(Err(anyhow::anyhow!("No space"))).unwrap();
+        reading.until("french01", |m| {
+            m["error"]["fix"] == "Open BouBou to see what went wrong, then choose Retry."
+        });
+        let mut reading = App::hello(&reader, 2, READER, "default2");
+        reading.wait("default2", || begun().last() == Some(&desktop::PROFILE));
+        prepare.send(Ok(())).unwrap();
+        reading.until("default2", welcomed("default2"));
     });
 }
 
@@ -945,6 +958,40 @@ fn the_mac_setup_waits_for_a_connection_and_goes_on_where_it_stopped() {
         drop(window);
         drop(quit);
         app_loop.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn what_an_earlier_mac_setup_left_goes_on_after_its_app_has_left() {
+    let (home, package, hub) = (Home::new(), Package::new(), Hub::new());
+    package.serve();
+    package.loaded();
+    let (act, actions) = channel();
+    let stopped = AtomicBool::new(false);
+    let setup = MacDownload {
+        package: &package,
+        files: hub.files(ABCDEF),
+        ended: Mutex::new(channel().0),
+    };
+    let window = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let _quit = Quit(act, &stopped);
+        let (home, setup, window) = (&home, &setup, &window);
+        // Started at login, so nobody asks for a setup.
+        scope.spawn(move || {
+            let show = |status| window.lock().unwrap().push(status);
+            desktop::answer(setup, home.watch(&[]), &actions, false, &mut true, show)
+        });
+        let shows = |status| window.lock().unwrap().last() == Some(&status);
+        let reader = home.add(READER);
+        let mut reading = App::hello(&reader, 2, READER, EPOCH);
+        reading.wait(EPOCH, || shows(Status::Waiting));
+        // BouBou gives an app up after 5 seconds of silence.
+        thread::sleep(Duration::from_secs(6));
+        hub.lost.store(false, Ordering::SeqCst);
+        until(|| shows(Status::Ready));
+        let window = window.lock().unwrap();
+        assert!(window.contains(&Status::Download(6, 6)) && window.contains(&Status::Testing));
     });
 }
 

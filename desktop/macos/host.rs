@@ -402,6 +402,8 @@ pub(crate) fn answer(
     let mut speaker = Speaker::new();
     let (_sender, captured) = mpsc::channel();
     let stop = AtomicBool::new(false);
+    // Whether the job sets BouBou up, which goes on after its app has left.
+    let setting_up = AtomicBool::new(false);
     let cancel = AtomicBool::new(false);
     let progress = Mutex::new((0, 0));
     thread::scope(|scope| {
@@ -425,7 +427,6 @@ pub(crate) fn answer(
         let mut ready = false;
         let mut paused = false;
         let mut requested = retry;
-        let mut setting_up = false;
         let mut failed = false;
         // The model set of the last job here, or of an earlier launch.
         let mut profile = install.begun();
@@ -462,7 +463,7 @@ pub(crate) fn answer(
                         paused = false;
                         failed = false;
                         requested = !ready;
-                        if setting_up {
+                        if setting_up.load(Ordering::Acquire) {
                             // It can be waiting for a connection. A new setup tries at once.
                             stop.store(true, Ordering::Release);
                         }
@@ -544,7 +545,7 @@ pub(crate) fn answer(
             {
                 cancel.store(true, Ordering::Release);
                 assistance = Assistance::Waiting;
-                if !setting_up {
+                if !setting_up.load(Ordering::Acquire) {
                     stop.store(true, Ordering::Release);
                 }
                 unused = unused.or(running.take());
@@ -561,14 +562,15 @@ pub(crate) fn answer(
                 }
             }
             if job.as_ref().is_some_and(|task| task.is_finished()) {
-                setting_up = false;
                 let result = job.take().unwrap().join().expect("desktop worker");
                 let wanted = !stop.load(Ordering::Acquire);
+                // Only the person can end a setup for good.
+                requested |= setting_up.swap(false, Ordering::AcqRel) && !wanted && !paused;
                 match result {
                     Ok((server, session, key)) => {
                         unused = Some((server, session));
                         if wanted {
-                            ready = true;
+                            (ready, requested) = (true, false);
                             previous = None;
                             if let Some((index, _)) = &selected
                                 && Some(games[*index].profile()) == profile
@@ -590,7 +592,7 @@ pub(crate) fn answer(
             if let Some(runner) = unused {
                 stopping = Some(scope.spawn(move || drop(runner)));
             }
-            if selected.is_none() && (job.is_none() || setting_up) {
+            if selected.is_none() && (job.is_none() || setting_up.load(Ordering::Acquire)) {
                 selected = games.iter().enumerate().find_map(|(index, game)| {
                     if game.eligible() {
                         Some((index, game.reserved()?.to_owned()))
@@ -599,6 +601,15 @@ pub(crate) fn answer(
                     }
                 });
             }
+            let eligible = selected
+                .as_ref()
+                .filter(|(index, _)| games[*index].eligible());
+            // This app can need another model set than the last one.
+            let other = eligible
+                .map(|(index, _)| games[*index].profile())
+                .filter(|needed| profile != Some(needed));
+            // What failed for one set says nothing about another.
+            failed &= other.is_none();
             if paused || failed {
                 thread::sleep(Duration::from_millis(100));
                 continue;
@@ -614,28 +625,20 @@ pub(crate) fn answer(
                     show(Status::Standby);
                 }
             }
-            let eligible = selected
-                .as_ref()
-                .filter(|(index, _)| games[*index].eligible());
-            // This app can need another model set than the last one.
-            if let Some((index, _)) = eligible
-                && profile != Some(games[*index].profile())
-            {
-                if setting_up {
+            if other.is_some() {
+                if job.is_none() {
+                    (profile, ready, requested) = (other, false, true);
+                } else if setting_up.load(Ordering::Acquire) {
                     stop.store(true, Ordering::Release);
-                } else if job.is_none() {
-                    profile = Some(games[*index].profile());
-                    (ready, requested) = (false, true);
                 }
             }
             // Two runners at once could need more memory than the Mac has.
             let stopped = stopping.as_ref().is_none_or(|task| task.is_finished());
             if job.is_none() && running.is_none() && stopped && (requested || eligible.is_some()) {
-                let stop = &stop;
+                let (stop, setting_up, show) = (&stop, &setting_up, &show);
                 stop.store(false, Ordering::Release);
-                let show = &show;
                 let setup = requested;
-                setting_up = setup;
+                setting_up.store(setup, Ordering::Release);
                 requested = false;
                 let key = match eligible {
                     Some((index, _)) => games[*index].runner_key.clone(),
@@ -646,8 +649,15 @@ pub(crate) fn answer(
                     if setup {
                         show(Status::Checking);
                     }
-                    install.prepare(profile, stop, show)?;
+                    install.prepare(profile, stop, &|status| {
+                        // An earlier setup or an update left files to download.
+                        if matches!(status, Status::Download(..)) {
+                            setting_up.store(true, Ordering::Release);
+                        }
+                        show(status);
+                    })?;
                     check_cancel(stop)?;
+                    let setup = setting_up.load(Ordering::Acquire);
                     if setup {
                         show(Status::Testing);
                     }
