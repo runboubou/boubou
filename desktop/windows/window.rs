@@ -85,6 +85,9 @@ const CLOSE_AFTER: u32 = 5000;
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 /// Whether this launch still opens the window by itself if the setup turns out to be unfinished.
 static WAITING: AtomicBool = AtomicBool::new(false);
+/// Whether the window opened for a setup. It then tells how that ends, not that an app that waited
+/// for it connects at once.
+static FOR_SETUP: AtomicBool = AtomicBool::new(false);
 static SHOWN: Mutex<Option<Page>> = Mutex::new(None);
 /// The height of a line of text, which gives all other sizes.
 static LINE: AtomicI32 = AtomicI32::new(0);
@@ -142,8 +145,9 @@ fn page() -> Page {
     let trouble = *(CONTROLS.trouble.lock()).unwrap_or_else(PoisonError::into_inner);
     let setup = *(CONTROLS.menu.lock()).unwrap_or_else(PoisonError::into_inner);
     let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = (state.as_ref()).filter(|_| !FOR_SETUP.load(Ordering::Relaxed));
     let card = (CONTROLS.card.lock()).unwrap_or_else(PoisonError::into_inner);
-    Page::new(trouble, setup, state.as_ref(), card.clone())
+    Page::new(trouble, setup, state, card.clone())
 }
 
 /// The hidden window with its controls, or null.
@@ -467,6 +471,7 @@ unsafe fn show_startup(window: HWND) {
 
 unsafe fn open(window: HWND, front: bool) {
     WAITING.store(false, Ordering::Relaxed);
+    FOR_SETUP.store(CONTROLS.unfinished(), Ordering::Relaxed);
     // SAFETY: the window belongs to this thread.
     unsafe {
         update(window, page());
