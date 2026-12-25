@@ -221,8 +221,8 @@ starts the runner, out of sight, when a game says hello. The game is told to
 wait while the runner loads, then links. Replies play on the
 [default output](#when-the-sound-output-changes).
 The app watches the usual game folders and the
-[shared folder](../../docs/link.md#the-shared-folder), where any app can make its
-own [mailbox](../../docs/link.md). `--game-folder <FOLDER>` adds a folder that
+[shared folder](https://runboubou.com/docs/mailbox-reference/#folder), where any app can make its
+own [mailbox](https://runboubou.com/docs/mailbox/). `--game-folder <FOLDER>` adds a folder that
 holds an app's mailbox or a game's data folder; repeat it for more. It answers
 one app at a time. Another one is told that BouBou
 is in use, and links after the first has left. These arguments win over a runner
@@ -249,7 +249,7 @@ the conversation.
 Type in the game, or hold the game's talk key to speak and release it when done.
 Recording ends by itself after 30 seconds. The default microphone must run at
 16000, 44100, 48000 or 96000 Hz. Shortcuts with the talk key count as talking.
-Voice requires a mod that [names its talk key](../../docs/link.md#name-and-report-the-talk-key)
+Voice requires a mod that [names its talk key](https://runboubou.com/docs/mailbox-speech/#name-the-talk-key)
 and the app's own program in front. For Project Zomboid that is
 `ProjectZomboid64.exe`. An app in the shared folder needs an
 [approved program](#let-an-app-in-the-shared-folder-use-voice). BouBou offers voice
@@ -282,7 +282,7 @@ what you say until you release the key.
 When a hold ends, its audio goes to the runner on this PC. All other sound
 passes through a two-second buffer in memory and is dropped. BouBou saves no
 recording. The recognized words go to the game, and into a
-[report](../../docs/link.md#local-reports) if you ask for one.
+[report](https://runboubou.com/docs/mailbox-reference/#reports) if you ask for one.
 
 Typing always works. BouBou turns voice off and tells the game in these cases:
 
@@ -301,7 +301,7 @@ If Windows may be blocking the microphone, **Open Microphone settings** opens
 Settings > Privacy & security > Microphone. If it was blocked when the game
 connected, restart the game to speak.
 
-A game can ask for [action assistance](../../docs/link.md#optional-decision-model).
+A game can ask for [action assistance](https://runboubou.com/docs/mailbox-actions/#use-the-action-model).
 After the first request from a game that is not paused, the app downloads about
 600 MB in the background. The game can chat meanwhile and gets assistance when
 the files are verified and loaded. While they load, for up to ten seconds,
@@ -339,7 +339,7 @@ The game stays linked, and typing, captions and voice go on.
 
 - A reply that was playing stops for good. Its text still arrives in full, and
   BouBou tells the model how much of the reply was heard. A game that asks for
-  [delivery receipts](../../docs/link.md#decision-turns) gets `interrupted`.
+  [delivery receipts](https://runboubou.com/docs/mailbox-actions/#let-it-act-by-itself) gets `interrupted`.
 - The next reply plays on the new default output.
 - Without any output, replies show as text only, and BouBou looks for one every two
   seconds. A reply that began as text stays text. The next one plays.
@@ -384,7 +384,7 @@ The last two rules look at the file that a link leads to. If your choice in the
 menu breaks a rule, BouBou says which one and changes nothing.
 
 In `--voice-program`, the part before the first `=` must also be an
-[app ID](../../docs/link.md#the-shared-folder), and no other `--voice-program`
+[app ID](https://runboubou.com/docs/mailbox-reference/#folder), and no other `--voice-program`
 may have the same one. If one option breaks a rule, no runner starts and the menu
 says **BouBou cannot use a program given for voice**. The same happens if a path
 with spaces has no quotes. Correct it and start the app again.
@@ -418,7 +418,7 @@ lost or refused requests up to five times, after 2 to 32 seconds. The sibling
 `.download` directory holds resumable parts and quarantined copies outside the
 installed package.
 
-After success, send the [enable update](../../docs/link.md#optional-decision-model)
+After success, send the [enable update](https://runboubou.com/docs/mailbox-actions/#use-the-action-model)
 at idle. The check permits one update on this connection. Wait for confirmation
 before offering actions. Call `cancel_decision_check` on withdrawal. For
 another client or save, `Owner::reconnect` starts a fresh session on the loaded
@@ -824,7 +824,7 @@ and 128 otherwise. An empty `tools` list or
 the 8,192-token context, or of a smaller Link context budget. Link refuses a
 request that does not fit together with this limit, or with the default for
 `"inf"`. A required or named function, or one that the decision model chose,
-follows the [same rules](../../API.md#realtime-context-limit) with a default
+follows the [same rules](https://runboubou.com/docs/context/) with a default
 of 256 tokens.
 
 T1 speaks a whole reply, split into sentences like on macOS and Linux. Each
@@ -866,7 +866,7 @@ Linux. It checks the [pinned sizes and SHA-256 hashes](pocket.py) before
 publishing the files together in a new directory. Pocket TTS 4.0.1 uses
 the public non-cloning `english_2026-10` model, its English voices and the
 `english_2026-09` tokenizer. The runner starts with `alba`. An app can
-[choose another voice](../../docs/link.md#choose-a-voice) for its session.
+[choose another voice](https://runboubou.com/docs/mailbox-speech/#voice-length-and-language) for its session.
 They are listed in [pocket_voices.json](pocket_voices.json). Pocket's `cosette`
 and `jean` are missing, because their recordings allow noncommercial use only.
 

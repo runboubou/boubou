@@ -1663,7 +1663,7 @@ class Handler(BaseHTTPRequestHandler):
                                                  incomplete_details={"reason": "max_output_tokens"})
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             elif record.name == "examples":
-                # What docs/realtime-examples.json lets the model write.
+                # What server/http/realtime-examples.json lets the model write.
                 script = json.loads(record.with_suffix(".json").read_text())
                 if call := script.get("call"):
                     item = {"type": "function_call", "id": "f", "call_id": "call_1", "status": "completed",
@@ -5987,7 +5987,7 @@ class Context(Fixture):
     def test_a_turn_the_client_ends_has_the_published_limits(self):
         import base64
 
-        spec = json.loads((Path(__file__).parents[1] / "docs/openapi.json").read_text("utf-8"))
+        spec = json.loads((Path(__file__).parents[1] / "server/http/openapi.json").read_text("utf-8"))
         published = spec["components"]["schemas"]["RealtimeCapability"]["properties"]
         longest, shortest = (published[name]["const"] for name in ("max_turn_seconds", "min_input_ms"))
         detector = self.end_input_on_request()

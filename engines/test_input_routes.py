@@ -190,7 +190,7 @@ def detection(settings):
 
 async def detection_settings():
     """All three settings reach the detector, and what a client takes back returns to the startup value."""
-    # The packaged command lines leave all three at these defaults, which API.md gives.
+    # The packaged command lines leave all three at these defaults.
     packaged = VADHandlerArguments()
     runner = Runner(speech_pad_ms=packaged.speech_pad_ms, min_silence_ms=packaged.min_silence_ms, thresh=packaged.thresh)
     iterator = runner.vad.iterator
@@ -4019,7 +4019,7 @@ async def check_heard_position():
         return item
 
     async def stop(runner, item, ms):
-        """No event answers it, not even an error, as API.md says."""
+        """No event answers it, not even an error."""
         before = len(wire)
         await runner.dispatch({"type": "conversation.item.truncate", "event_id": "heard", "item_id": item,
                                "content_index": 0, "audio_end_ms": ms})

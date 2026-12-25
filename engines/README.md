@@ -121,9 +121,9 @@ boubou="$folder/boubou"
 
 ## Optional action decisions
 
-The base runner and its model list exclude the [action model](https://huggingface.co/runboubou/action-decider-149m). The CLI uses explicit selection. The [desktop app](../docs/link.md#optional-decision-model) on Apple silicon and Windows can prepare it for a live local app. The host chooses the directory and verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot from [decision-model.json](decision-model.json) before allowing the runner to load it. The [Windows host](windows/README.md) keeps and verifies the same files outside its base tree.
+The base runner and its model list exclude the [action model](https://huggingface.co/runboubou/action-decider-149m). The CLI uses explicit selection. The [desktop app](https://runboubou.com/docs/mailbox-actions/#use-the-action-model) on Apple silicon and Windows can prepare it for a live local app. The host chooses the directory and verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot from [decision-model.json](decision-model.json) before allowing the runner to load it. The [Windows host](windows/README.md) keeps and verifies the same files outside its base tree.
 
-An [explicit session update](../API.md#optional-decision-model) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens. Older context uses the remaining space. These token sizes belong to this encoder. It scores independent options in batches sized by tokens and compares all logits with one speech option in a single softmax. The existing scoring deadline covers the entire request. A failure never falls back to another provider.
+An [explicit session update](https://runboubou.com/docs/action-model/) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens. Older context uses the remaining space. These token sizes belong to this encoder. It scores independent options in batches sized by tokens and compares all logits with one speech option in a single softmax. The existing scoring deadline covers the entire request. A failure never falls back to another provider.
 
 ## Manual transcription deadline check
 
@@ -276,7 +276,7 @@ Both Kokoro entries, and the one on Linux, ask for English again beside a messag
 that is mostly in a script that Kokoro does not read, such as Korean. The Whisper
 entry also repeats its language rule beside a message that is mostly in Chinese,
 Japanese or Hindi characters. An app can choose one of the voice's languages for
-all replies with [`reply_language`](../API.md#reply-language), on every entry.
+all replies with [`reply_language`](https://runboubou.com/docs/replies/#choose-the-language), on every entry.
 Qwen3-TTS uses automatic synthesis language and the `Vivian` voice in
 these entries; its default entries keep English with `Aiden`. `--language` names one of
 Qwen3-TTS's ten languages for any speaker: `--voice ryan --language de` starts

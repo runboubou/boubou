@@ -1,14 +1,14 @@
-//! `docs/openapi.json` describes the API this gateway serves. These tests fail when a route,
+//! `server/http/openapi.json` describes the API this gateway serves. These tests fail when a route,
 //! refusal, error code or discovery field changes without it.
 
 use super::*;
 use serde_json::Value;
 
-const SPEC: &str = include_str!("../../../docs/openapi.json");
+const SPEC: &str = include_str!("../openapi.json");
 const RUNNER: &str = include_str!("../../../engines/voice.py");
 
 fn spec() -> Value {
-    serde_json::from_str(SPEC).expect("docs/openapi.json is JSON")
+    serde_json::from_str(SPEC).expect("server/http/openapi.json is JSON")
 }
 
 /// An operation as the description keys it: the lowercase method and the path after `/v1`.

@@ -1,4 +1,4 @@
-"""Replay docs/realtime-examples.json over a WebSocket of the runner, with stand-ins for its models.
+"""Replay server/http/realtime-examples.json over a WebSocket of the runner, with stand-ins for its models.
 The tests of the macOS and Linux runners both run this in its own process, because it changes the whole runner.
 The argument is the voice.py of the Mac runner, or the cuda.py of the Linux one."""
 
@@ -272,7 +272,7 @@ async def replay_all(app, say, heard):
     from speech_to_speech.api.openai_realtime import websocket_router
 
     async with app.router.lifespan_context(app):
-        for case in json.loads((HERE.parent / "docs/realtime-examples.json").read_text("utf-8"))["cases"]:
+        for case in json.loads((HERE.parent / "server/http/realtime-examples.json").read_text("utf-8"))["cases"]:
             await replay(app, case, say, heard)
             await asyncio.wait_for(asyncio.gather(*websocket_router._release_tasks), 5)
 
