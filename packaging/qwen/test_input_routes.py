@@ -1254,7 +1254,9 @@ def check_provider(voice):
     for case in LINK_CASES:
         asyncio.run(check_mlx_link(case, voice, MLX, lookup))
     asyncio.run(check_public_budget(voice, MLX, lookup))
+    asyncio.run(check_public_history(voice, MLX, lookup))
     asyncio.run(check_mlx_picture(voice, MLX, lookup))
+    asyncio.run(check_mlx_vision(voice, MLX, lookup))
     asyncio.run(check_mlx_call_usage(voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
@@ -1883,6 +1885,7 @@ async def check_mlx_context(voice, handler, lookup):
 
         async def speech(reserve):
             """Find the longest transcript that is answered, and check that one more character fails its reply."""
+            await send("session.update", session={"type": "realtime", "truncation": "disabled"})
             before = config.chat.copy(deep=True)
 
             def answer(size, status="completed"):
@@ -2218,6 +2221,9 @@ class MLXLink:
         events = []
         with self.patched():
             for output in self.model.process(self.prompts.get_nowait()):
+                while not self.unit.text_output_queue.empty():
+                    events += self.service.dispatch_pipeline_event(
+                        self.session, self.unit.text_output_queue.get_nowait())
                 for item in self.processor.process(output):
                     if isinstance(item, EndOfResponse):
                         list(self.speaker.process(item))
@@ -2414,20 +2420,8 @@ async def link_ask_never_changes_the_history(link):
     assert link.history() == before
 
 
-async def link_keeps_a_history_summary_longest(link):
-    chat = link.config.chat
-    chat.size = 30  # Link itself sets no limit.
-    for i in range(31):
-        await link.add(f"{link.EVENT} bell<{i}>")
-        await link.reply()
-    chat._compact_thread.join(5)
-    assert chat.buffer[0].content[0].text == "asked"
-    ids = await link.add(f"{link.STATE} port " + "y" * 3220, "Which bell?")
-    prompt = await link.reply()
-    assert "<user>asked<assistant>said" in prompt and "bell<" not in prompt
-    assert [item.id for item in chat.buffer if item.id in ids] == ids
-    # A turn that cannot fit beside any of the others needs few counts.
-    link = await link.another()
+async def link_counts_few_requests(link):
+    # A turn that cannot fit beside any of the others.
     for i in range(65):
         await link.add(f"{link.EVENT} bell<{i}>")
     last = await link.add(f"{link.EVENT} " + "y" * 5000)
@@ -2480,7 +2474,7 @@ class PublicSession(WideLink):
     async def refuse(self, code, param, kind="session.update", **fields):
         """The event is refused as a whole. Return its error message."""
         settings, history = self.config.session.model_dump(), self.history()
-        field = kind.split(".")[0]
+        field = param.split(".")[0]
         await self.send(kind, "error", **{field: {**({"type": "realtime"} if field == "session" else {}), **fields}})
         (event,), = self.wire.send_events.await_args.args
         assert (event.error.code, event.error.param) == (code, param), event
@@ -2495,12 +2489,13 @@ class PublicSession(WideLink):
             self.service.dispatch_pipeline_event(self.session, item)
         events = self.answer()
         self.done = events[-1].response
+        self.deleted = [event.item_id for event in events if event.type == "conversation.item.deleted"]
         assert self.done.status == expected, events
         return self.generated[-1] if self.generated else None
 
 
 async def check_public_budget(*args):
-    """The public Realtime API on a Mac refuses what does not fit the budget and never drops a turn."""
+    """The public Realtime API on a Mac refuses an event that does not fit the budget."""
     link = PublicSession(*args)
     forced = {"tools": [link.lookup], "tool_choice": "required"}
     kinds = (({}, 1024), (forced, 256), ({"conversation": "none", "output_modalities": ["text"]}, 1024),
@@ -2582,6 +2577,163 @@ async def check_public_budget(*args):
         assert len(link.generated[-1]) + link.limit == before
 
 
+CALL = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+
+
+async def check_public_history(*args):
+    """Speech that does not fit the context makes room by dropping the oldest whole turns. The app is told."""
+    async def talk(link, size, count):
+        for i in range(count):
+            await link.heard(f"words<{i}> " + "x" * size)
+
+    def pairs(link):
+        items = link.config.chat.copy().buffer
+        return [{item.call_id for item in items if item.type == kind}
+                for kind in ("function_call", "function_call_output")]
+
+    link = PublicSession(*args)
+    await link.update(instructions="Guide the user.", tools=[link.lookup])
+    known, first, cuts = [], 0, 0
+    for i in range(24):
+        before = link.history()
+        note, = await link.add(f"note<{i}>")
+        calls = i % 3 > 0  # The app sends the result at once and asks for no reply to it.
+        link.written = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>" if calls else "Hello."
+        prompt = await link.heard(f"words<{i}> " + "x" * 700)
+        kept = [n for n in range(24) if f"words<{n}>" in prompt]
+        assert kept == [n for n in range(24) if f"note<{n}>" in prompt] == list(range(kept[0], i + 1))
+        assert "Guide the user." in prompt
+        # The app gets the ID of each removed item that it knew, once and in order.
+        after = link.history()
+        assert link.deleted == [item for item in before if item not in after] == known[:len(link.deleted)]
+        assert bool(link.deleted) == (kept[0] != first) and note in after
+        known, first, cuts = known[len(link.deleted):], kept[0], cuts + bool(link.deleted)
+        known += [note, after[after.index(note) + 1], link.done.output[0].id]
+        if calls:
+            known += await link.result(link.done.output[0].call_id, "found")
+        assert known == link.history() and pairs(link)[0] == pairs(link)[1]
+    assert cuts > 1, cuts
+
+    # Everything since the last reply stays: a result with its turn, a note and the first half of the request.
+    link = PublicSession(*args)
+    await link.update(tools=[link.lookup])
+    await talk(link, 1500, 2)
+    link.written = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+    await link.heard("Look it up.")
+    call, link.written = link.done.output[0].call_id, "Hello."
+    await link.result(call, "found " + "z" * 1000)
+    await link.add("A note")
+    link.during_count = lambda: (link.scope.cancel(), link.service.handle_response_cancel(link.session))
+    before = link.history()
+    for item in (SpeechStartedEvent(), SpeechStoppedEvent(), TranscriptionCompletedEvent(transcript="First half")):
+        link.service.dispatch_pipeline_event(link.session, item)
+    # A reply that is cancelled while its room is counted removes nothing.
+    assert not any(event.type == "conversation.item.deleted" for event in link.answer())
+    assert link.history()[:-1] == before
+    link.during_count = None
+    link.scope.new_response()
+    prompt = await link.heard("second half " + "y" * 3800)
+    assert link.deleted and "words<" not in prompt
+    assert all(text in prompt for text in ("Look it up.", "'lookup'", "found", "A note", "First half", "second half"))
+
+    # A message that the app adds for the assistant looks like a reply. What came before it stays while it can.
+    for size, stays in ((2500, True), (4500, True), (6000, False)):
+        link = PublicSession(*args)
+        await talk(link, 1500, 3)
+        before = link.history()
+        note, = await link.add("A note" + "." * 100)
+        line, = await link.add({"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Welcome back"}]})
+        prompt = await link.heard("words " + "y" * size)
+        assert ("A note" in prompt, "Welcome back" in prompt) == (stays, stays), size
+        if stays:
+            assert link.deleted and link.deleted == before[:len(link.deleted)]
+        else:
+            assert link.deleted == [*before, note, line]
+
+    # A call that still runs can go. It comes back with its result.
+    link = PublicSession(*args)
+    await link.update(tools=[link.lookup])
+    link.written = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+    await link.heard("Look it up. " + "x" * 3000)
+    call, link.written = link.done.output[0], "Hello."
+    await link.heard("y" * 3500)
+    assert call.id in link.deleted and call.id not in link.history() and not any(pairs(link))
+    await link.result(call.call_id, "found")
+    assert pairs(link) == [{call.call_id}] * 2 and "found" in await link.heard("So?")
+
+    # An app that never sends results still gets replies. Old calls stop to fill the prompt, the newest still run.
+    link = PublicSession(*args)
+    await link.update(tools=[link.lookup])
+    link.written, made, deleted, order = CALL, [], [], []
+    for i in range(100):
+        if i > 80 and link.deleted and "own" not in order:  # There is room right after a removal.
+            await link.add({"type": "function_call", "call_id": "own", "name": "lookup", "arguments": "{}"})
+            order.append("own")
+        await link.heard(f"words<{i}>")
+        made.append(link.done.output[0])
+        order.append(made[-1].call_id)
+        deleted += link.deleted
+    chat = link.config.chat
+    assert len(deleted) == len(set(deleted)) and len(link.history()) >= 24
+    assert made[0].call_id not in chat._pending_tool_calls and len(chat._pending_tool_calls) < 100
+    # They stay in their order, so that the oldest goes first. The app's own calls keep their place too.
+    assert list(chat._pending_tool_calls) == [call for call in order if call in chat._pending_tool_calls]
+    assert "own" in chat._pending_tool_calls
+    gone = [call for call in made if call.call_id in chat._pending_tool_calls and call.id in deleted]
+    assert len(gone) >= 16
+    await link.result(gone[-1].call_id, "found")
+    await link.send("conversation.item.create", "error",
+                    item={"type": "function_call_output", "call_id": made[0].call_id, "output": "late"})
+    # A few large ones go too once nothing else is left. The app hears of a call only once, also one it added.
+    link = PublicSession(*args)
+    added = await link.add(*({"type": "function_call", "call_id": f"c{i}", "name": "lookup",
+                              "arguments": '{"words": "' + "z" * 700 + '"}'} for i in range(8)))
+    prompt = await link.heard("words " + "y" * 3000)
+    assert link.deleted == added[:len(link.deleted)] and 0 < len(link.deleted) < 8
+    assert prompt.count("zzz" * 200) == 8 - len(link.deleted)
+
+    # A turn that cannot fit even alone fails and removes nothing. The next small one is answered.
+    link = PublicSession(*args)
+    await talk(link, 1500, 2)
+    before = link.history()
+    assert await link.heard("big " + "y" * 9000, "failed") is None
+    assert not link.deleted and link.history()[:-1] == before
+    prompt = await link.heard("Hello.")
+    assert "yyy" not in prompt and link.deleted[:-1] == before and len(link.history()) == 2
+
+    # No number of messages removes or summarizes anything, and the app can replace old items with its own summary.
+    link = PublicSession(*args)
+    for i in range(61):
+        prompt = await link.heard("My cat is Miso." if i == 0 else f"words<{i}>")
+        assert "My cat is Miso." in prompt and not link.deleted
+        assert re.findall(r"words<(\d+)>", prompt) == [str(n) for n in range(1, i + 1)]
+    assert link.config.chat._compact_thread is None
+    for item in link.history()[:-2]:
+        await link.send("conversation.item.delete", "conversation.item.deleted", item_id=item)
+    await link.add("Summary: Miso")
+    prompt = await link.heard("And now?")
+    assert "Summary: Miso" in prompt and "My cat" not in prompt and re.findall(r"words<\d+>", prompt) == ["words<60>"]
+
+    # An app can turn the removal off, and on again.
+    link = PublicSession(*args)
+    await talk(link, 1500, 3)
+    assert (await link.update(truncation="disabled")).session.truncation == "disabled"
+    before = link.history()
+    assert await link.heard("words " + "y" * 2500, "failed") is None
+    assert not link.deleted and link.history()[:-1] == before
+    # An event that does not fit changes nothing, however the session treats speech.
+    for truncation in ("auto", "disabled", None):
+        await link.update(truncation=truncation)
+        await link.refuse("input_too_long", "session", instructions="b" * 5000)
+        await link.refuse("input_too_long", "item", "conversation.item.create", type="message", role="user",
+                          content=[{"type": "input_text", "text": "b" * 5000}])
+        await link.refuse("input_too_long", "response", "response.create", instructions="b" * 5000)
+        await link.refuse("unsupported_parameter", "session.truncation", instructions="Sing.",
+                          truncation={"type": "retention_ratio", "retention_ratio": 0.8})
+    assert "Go on." in await link.heard("Go on.") and link.deleted
+
+
 async def check_mlx_picture(*args):
     """A picture is refused, and later replies work. The messages are those of the Reachy Mini app, shortened as in
     test_cuda.py. Its own 1280x720 picture is over 64 KiB, so `boubou serve` closes the session with code 1009."""
@@ -2610,6 +2762,38 @@ async def check_mlx_picture(*args):
     for response in ({}, {"conversation": "none"}, {}):
         await link.add("Thank you.")
         assert "Thank you." in await link.reply(**response)
+
+
+async def check_mlx_vision(*args):
+    """A picture counts as a few tokens only, so a vision model on a Mac keeps the pinned limit on user messages.
+    A model whose tokenizer has no chat template still answers speech."""
+    from speech_to_speech.LLM.language_model import VisionLanguageModelHandler as Vision
+
+    class Handler(args[1]):
+        processor = SimpleNamespace(apply_chat_template=lambda *messages, **options: "prompt")
+        _generate, _vision_prompt = Vision._generate, Vision._vision_prompt
+        _prepare_mlx_vlm_inputs = Vision._prepare_mlx_vlm_inputs
+
+    def no_template(*messages, **options):
+        raise ValueError("tokenizer.chat_template is not set")
+
+    def tokens(*prompt, **options):
+        yield SimpleNamespace(text="Hello.", finish_reason="stop")
+
+    link = PublicSession(args[0], Handler, *args[2:])
+    link.route = link.voice["keep_startup_voice"](link.voice["fit_context"](
+        link.voice["actions"].negotiate(websocket_router._dispatch_client_event, Mock())), pictures=True)
+    await link.refuse("unsupported_parameter", "session.truncation", truncation="disabled")
+    picture = {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/2Q=="}
+    ids = await link.add(*[{"type": "message", "role": "user", "content": [picture]}] * 61)
+    assert link.history() == ids[1:]
+    link = PublicSession(args[0], Handler, *args[2:])
+    link.model.tokenizer.apply_chat_template = no_template
+    with patch.object(link.language_model, "mlx_vlm_stream_generate", tokens, create=True):
+        for i in range(31):
+            await link.heard(f"words<{i}>")
+        link.config.chat._compact_thread.join(5)
+        assert link.config.chat.buffer[0].content[0].text == "asked"
 
 
 async def check_mlx_call_usage(*args):
@@ -2843,7 +3027,7 @@ LINK_CASES = (link_keeps_every_turn_that_fits, link_drops_the_oldest_whole_turns
               link_forgets_only_a_turn_that_cannot_fit,
               link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
-              link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
+              link_counts_few_requests, link_keeps_room_for_the_limit_that_was_asked_for,
               link_gives_each_session_exactly_its_own_budget, link_keeps_the_settings_of_one_app_from_the_next,
               link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model,
               link_uses_the_reply_limit_of_the_session,
