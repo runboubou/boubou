@@ -529,10 +529,7 @@ impl Game {
             && self.eligible()
             && !epoch.configuring()
             && epoch.awaiting_state.is_none()
-            && !epoch
-                .waiting
-                .iter()
-                .any(|body| matches!(body, Body::Welcome(_))))
+            && !epoch.welcome_pending())
         .then_some(&epoch.hello.game)
     }
 
