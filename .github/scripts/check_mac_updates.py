@@ -280,6 +280,13 @@ class Case:
         event = self.expect("ready")
         require(event["version"] == version, f"Started {event['version']}, not {version}")
 
+    def started(self):
+        """The ready event of an app that Sparkle started, or None after READY seconds."""
+        end = time.monotonic() + READY
+        while not (event := self.next("ready")) and time.monotonic() < end:
+            time.sleep(0.05)
+        return event
+
     def check(self):
         os.kill(self.pid, signal.SIGUSR1)
 
@@ -359,10 +366,7 @@ def never_starts(case):
     case.publish()
     case.check()
     case.expect("stopped before ready")
-    end = time.monotonic() + READY
-    while time.monotonic() < end:
-        require(case.next("ready") is None, "The broken B became ready")
-        time.sleep(0.05)
+    require(case.started() is None, "The broken B became ready")
     require(digest(case.app) == case.new_digest, "Sparkle did not leave the broken B in place")
     case.go_back()
     case.start()
@@ -422,13 +426,18 @@ def installer_ends_late(case):
             return plistlib.loads((case.app / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
 
     case.wait(lambda: installed() == B, "B to be in place", pause=0.0005)
-    alive = case.end(installer)
+    # Without a look at the processes first: the installer asks its helper to start B right after the switch.
+    with suppress(ProcessLookupError):
+        os.kill(installer, signal.SIGKILL)
     case.settle()
     require(digest(case.app) == case.new_digest, "The installed app is not exactly B")
-    for pid in case.processes():
-        case.end(pid)
+    if event := case.started():
+        case.updated(event)
+        return "B was whole and Sparkle started it. The installer had asked for that before it could be ended"
+    require(not case.processes(), "B runs but is not ready")
     case.start(B)
-    return "B was whole and started" + ("" if alive else ". The installer was faster and had already ended")
+    raise Finding("B was whole, but A had quit for the switch and Sparkle did not start B. "
+                  "It worked once the script started it")
 
 
 def not_writable(case):
@@ -540,7 +549,7 @@ CASES = [
     ("Back to A without a network", offline, False, {}),
     ("Installer ends before the switch", installer_ends, False, {}),
     ("App and installer end before the switch", both_end, False, {}),
-    ("Installer ends right after the switch", installer_ends_late, False, {}),
+    ("Installer ends right after the switch", installer_ends_late, True, {}),
     ("Folder not writable", not_writable, False, {}),
     ("Folder not writable once staged", locked_late, True, {}),
     ("Update waits for a connected app", waits, False, {}),
@@ -628,7 +637,10 @@ def main():
                           ignore_cleanup_errors=True) as folder:
         results = prove_all(CASES, Lab(Path(folder).resolve(), sparkle).prove)
     summary = (f"### Sparkle {info['CFBundleShortVersionString']} on macOS {platform.mac_ver()[0]}, ad hoc signed\n\n{table(results)}\n\n"
-               "A finding is something Sparkle does not cover. Signed and notarized builds are not tested here.\n")
+               "A finding is something Sparkle does not cover. Signed and notarized builds are not tested here.\n\n"
+               "These builds have no team ID, so Sparkle swaps A and B in one step. If an update has a team ID and "
+               "Sparkle's Autoupdate is not signed by the same team, it moves A out and then B in. An interruption "
+               "between the two would leave no app in place (read in its source, not run).\n")
     print(summary)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as file:

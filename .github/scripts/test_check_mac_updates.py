@@ -88,6 +88,27 @@ class CaseTests(unittest.TestCase):
         self.assertTrue(self.case.end(own.pid))
         self.assertEqual(own.wait(10), -9)
 
+    def test_a_switch_without_a_restart_by_sparkle_is_a_finding(self):
+        case, ready = self.case, {"event": "ready", "pid": 7, "version": proof.B, "settings": proof.SETTINGS}
+        info = case.app / "Contents/Info.plist"
+        info.parent.mkdir(parents=True)
+        info.write_bytes(plistlib.dumps({"CFBundleVersion": proof.B}))
+        case.new_digest = proof.digest(case.app)
+
+        def start(*_):
+            self.log(json.dumps(ready) + "\n")
+
+        with patch.multiple(case, stage=lambda: 8, settle=lambda: None, processes=dict), \
+                patch.object(proof.os, "kill") as kill, patch.object(proof, "READY", 0), \
+                patch.object(proof, "run", side_effect=start) as opened:
+            with self.assertRaisesRegex(proof.Finding, "did not start B"):
+                proof.installer_ends_late(case)
+            kill.assert_called_once_with(8, proof.signal.SIGKILL)
+            opened.assert_called_once()
+            start()  # As if Sparkle did it.
+            self.assertIn("Sparkle started it", proof.installer_ends_late(case))
+            opened.assert_called_once()
+
     def published(self, **changes):
         app = self.root / "Proof.app"
         app.with_suffix(".zip").write_bytes(b"0123456789")
