@@ -19,6 +19,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+#[cfg(any(target_os = "macos", test))]
 use serde_json::json;
 use std::{
     env, fs,

@@ -105,7 +105,7 @@ def collect(packages, reviewed, rust, output):
 
 def build(output):
     subprocess.run(["cargo", "fetch", "--locked", "--target", TARGET], cwd=ROOT, check=True, timeout=300)
-    packages = runpy.run_path(str(ROOT / "packaging/build-macos.py"))["reachable_packages"](TARGET)
+    packages = runpy.run_path(str(ROOT / "packaging/build-macos.py"))["reachable_packages"](TARGET, "boubou-desktop")
     sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=ROOT, text=True).strip()
     collect(packages, json.loads(LIST.read_bytes()), Path(sysroot, "share/doc/rust/COPYRIGHT-library.html"), output)
 

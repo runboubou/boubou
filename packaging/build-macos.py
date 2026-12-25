@@ -52,14 +52,14 @@ def fetch_license(path, url, expected):
         raise SystemExit(f"Upstream license checksum mismatch: {path.name}")
 
 
-def reachable_packages(target):
+def reachable_packages(target, package="boubou"):
     """Cargo packages compiled into the binary for this target, other than Boubou itself."""
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
                                  "--filter-platform", target))
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    roots = [p["id"] for p in metadata["packages"] if p["name"] == "boubou" and not p["source"]]
+    roots = [p["id"] for p in metadata["packages"] if p["name"] == package and not p["source"]]
     if len(roots) != 1:
-        raise SystemExit("Expected one BouBou CLI package")
+        raise SystemExit(f"Expected one local package named {package}")
     seen, pending = set(), roots
     while pending:
         node = pending.pop()

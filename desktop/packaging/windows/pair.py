@@ -79,7 +79,7 @@ def cargo_build(source, target, version, binary, **more):
     env.update(CARGO_BUILD_BUILD_DIR=str(target), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
                CARGO_PROFILE_DEV_DEBUG="0", **more)
     return subprocess.run(["cargo", "build", "--frozen", "--target", TARGET, "--target-dir", str(target),
-                           "-p", f"boubou@{version}", "--bin", binary,
+                           "-p", f"boubou-desktop@{version}", "--bin", binary,
                            "--message-format=json-render-diagnostics"],
                           cwd=source, env=env, stdout=subprocess.PIPE, text=True, timeout=420)
 
@@ -102,7 +102,7 @@ def build_desktop(source, target, version, other_version):
         if message.get("reason") == "compiler-message":
             print(message.get("message", {}).get("rendered") or "", end="", file=sys.stderr)
         if (message.get("reason") == "compiler-artifact" and
-                Path(message.get("manifest_path", "")).resolve() == (source / "Cargo.toml").resolve() and
+                Path(message.get("manifest_path", "")).resolve() == (source / "desktop/Cargo.toml").resolve() and
                 message.get("target", {}).get("name") == "boubou-desktop" and
                 message.get("target", {}).get("kind") == ["bin"] and
                 not message.get("profile", {}).get("test")):
@@ -112,7 +112,7 @@ def build_desktop(source, target, version, other_version):
     artifact = artifacts[0]
     stage.require(artifact.get("fresh") is False and artifact.get("executable") and
                   Path(artifact["executable"]).resolve() == exe.resolve() and
-                  artifact["package_id"].endswith(f"#boubou@{version}"),
+                  artifact["package_id"].endswith(f"#boubou-desktop@{version}"),
                   "Unexpected desktop compiler artifact")
     with exe.open("rb") as file:
         with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:

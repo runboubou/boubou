@@ -71,3 +71,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 boubou-runtime = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cpal = "0.18"
+sonora-common-audio = "0.3"
