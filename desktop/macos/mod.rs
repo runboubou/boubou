@@ -1,9 +1,4 @@
 //! AppKit owns the main thread. No UI callback waits for a download or a model.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-pub(crate) mod host;
 
 use std::{
     sync::{
@@ -46,10 +41,8 @@ impl Background {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
-    use super::{
-        Background,
-        host::{self, Action, Status},
-    };
+    use super::Background;
+    use boubou_game_link::macos::{self as host, Action, Status};
     use boubou_runtime::trace::trace;
     use std::{
         ffi::{CString, c_char},

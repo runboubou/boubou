@@ -8,9 +8,9 @@ use super::{
     startup::{self, Keys, Startup},
     voice, window,
 };
-use crate::{
-    link,
-    windows::console::{
+use boubou_game_link::{
+    reports_folder,
+    windows::{
         ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status,
         Switch, Trouble, VoiceOff, shorten,
     },
@@ -541,7 +541,7 @@ pub(super) fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> boo
 
 /// Opens the folder that reports are saved in, or says why it can't.
 fn open_reports(window: HWND) {
-    let why = match link::reports_folder() {
+    let why = match reports_folder() {
         Ok(folder) if open(window, folder.as_os_str()) => return,
         Ok(_) => NOT_SHOWN.into(),
         Err(error) => error.to_string(),
@@ -684,7 +684,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::console::ActionsOff;
+    use boubou_game_link::windows::ActionsOff;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYCOMMAND, MF_BYPOSITION,
     };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::verify::{self, install::tests::link_folder, prepare};
+use boubou_runtime::models::windows::{self as verify, install::tests::link_folder, prepare};
 use std::sync::{
     LazyLock,
     atomic::{AtomicUsize, Ordering},

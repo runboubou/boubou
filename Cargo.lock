@@ -220,21 +220,29 @@ name = "boubou-desktop"
 version = "0.1.0-beta.22"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
+ "boubou-game-link",
  "boubou-runtime",
  "boubou-server",
  "clap",
+ "dirs",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "boubou-game-link"
+version = "0.1.0-beta.22"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "boubou-runtime",
  "cpal",
  "dirs",
- "flate2",
  "fs2",
  "libc",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "sonora-common-audio",
- "tar",
  "tungstenite",
  "windows",
  "windows-sys 0.61.2",

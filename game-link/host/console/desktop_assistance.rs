@@ -49,7 +49,7 @@ pub(super) trait Checks {
 
 /// Why a game that asked for action assistance only chats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActionsOff {
+pub enum ActionsOff {
     NoSpace(NoSpace),
     /// The files could not be downloaded or checked.
     Files,
@@ -69,7 +69,7 @@ impl From<anyhow::Error> for ActionsOff {
 
 /// What the menu can say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     /// Checks the files or loads the model.
     Preparing,
     Downloading {
@@ -82,7 +82,7 @@ pub(crate) enum Status {
 
 impl Status {
     /// The rows in the menu: what happens, or what is wrong and the one thing to do about it.
-    pub(crate) fn lines(self) -> Vec<String> {
+    pub fn lines(self) -> Vec<String> {
         let advice = match self {
             Self::Preparing => return vec!["Preparing actions".into()],
             Self::Downloading { done, total } => {
@@ -110,7 +110,7 @@ impl Status {
     }
 
     /// Whether the menu offers **Try again**.
-    pub(crate) fn can_retry(self) -> bool {
+    pub fn can_retry(self) -> bool {
         matches!(self, Self::Failed(_))
     }
 }
@@ -231,7 +231,7 @@ impl Assistance {
 
 /// Action assistance in the desktop app. Keep one for the whole process, as its `Assistance`.
 #[cfg(windows)]
-pub(crate) struct Actions {
+pub struct Actions {
     /// Holds one folder for each revision of the files.
     folder: std::path::PathBuf,
     allowed: &'static AtomicBool,
@@ -245,7 +245,7 @@ impl Actions {
     /// The files go below `folder`. `allowed` is the person's choice, which may change any time.
     /// They set `retry` to try again after a failure. `menu` gets what the menu can say about the
     /// connected game. It is out of date while no game is.
-    pub(crate) fn new(
+    pub fn new(
         folder: std::path::PathBuf,
         allowed: &'static AtomicBool,
         retry: &'static AtomicBool,

@@ -3,10 +3,6 @@
 #[cfg(any(windows, test))]
 pub use boubou_runtime::models::windows as verify;
 
-// Only the desktop app is installed.
-#[cfg(any(windows, test))]
-pub(crate) mod uninstall;
-
 #[cfg(windows)]
 use boubou_runtime::workers::connection;
 
@@ -14,7 +10,7 @@ use boubou_runtime::workers::connection;
 use boubou_runtime::workers::windows::{adapter, exit};
 
 #[cfg(any(windows, all(test, target_os = "linux")))]
-pub(crate) mod log;
+pub mod log;
 
 #[cfg(windows)]
 pub mod runner;
@@ -32,4 +28,4 @@ mod reply;
 mod turn;
 
 #[cfg(any(windows, all(test, target_os = "linux")))]
-pub(crate) mod console;
+pub mod console;

@@ -611,10 +611,10 @@ def check(exe, work):
 def test_executable():
     result = subprocess.check_output([
         "cargo", "test", "--locked", "--target", "x86_64-pc-windows-msvc",
-        "--bin", "boubou-desktop", "--no-run", "--message-format=json",
+        "-p", "boubou-game-link", "--lib", "--no-run", "--message-format=json",
     ])
     exe, = (item["executable"] for item in map(json.loads, result.splitlines())
-            if item.get("executable") and item["target"]["name"] == "boubou-desktop" and item["target"]["kind"] == ["bin"] and item["profile"]["test"])
+            if item.get("executable") and item["target"]["name"] == "boubou_game_link" and item["target"]["kind"] == ["lib"] and item["profile"]["test"])
     return Path(exe)
 
 

@@ -6,7 +6,7 @@ use super::console::{
     desktop_setup::Setup,
     desktop_trouble::{Trouble, VoiceOff},
 };
-use super::uninstall::LOGS;
+use crate::LOG_FILES as LOGS;
 use std::{
     cell::Cell,
     fmt,
@@ -45,7 +45,7 @@ const THREADS: [&str; 10] = [
 /// Everything that the log can say. It is `Copy`, so no field can own text. Add only numbers and
 /// names that are fixed in this code.
 #[derive(Clone, Copy)]
-pub(crate) enum Event<'a> {
+pub enum Event<'a> {
     Started,
     /// How far the setup of the runner is.
     Setup(Setup),
@@ -67,7 +67,7 @@ pub(crate) enum Event<'a> {
 
 /// How far the game link is, without the name of the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
+pub enum Phase {
     /// A runner loads for a game, or the game has not answered yet.
     Preparing,
     Connected {
@@ -197,10 +197,10 @@ fn write(folder: &Path, line: &str) -> io::Result<()> {
 static LOG: OnceLock<Log> = OnceLock::new();
 
 /// Notes Quit when it is dropped.
-pub(crate) struct Open(());
+pub struct Open(());
 
 /// Opens the log in `folder` for the rest of the process, and notes every panic.
-pub(crate) fn open(folder: &Path) -> Open {
+pub fn open(folder: &Path) -> Open {
     if let Some(log) = Log::open(folder)
         && LOG.set(log).is_ok()
     {
@@ -227,7 +227,7 @@ impl Drop for Open {
 }
 
 /// Adds `event` to the log, without waiting for it. A line that finds no room is lost.
-pub(crate) fn note(event: Event) {
+pub fn note(event: Event) {
     #[cfg(test)]
     tests::HERE.with_borrow(|log| log.iter().for_each(|log| log.note(event)));
     if let Some(log) = LOG.get() {

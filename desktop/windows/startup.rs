@@ -64,7 +64,7 @@ impl Keys {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                crate::trace("startup.lock.contended", format_args!(""));
+                boubou_runtime::trace::trace("startup.lock.contended", format_args!(""));
                 file.lock()?;
             }
             Err(TryLockError::Error(error)) => return Err(error),

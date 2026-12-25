@@ -26,21 +26,21 @@ use super::turn::device::DefaultDevice;
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
 use crate::gaps;
 use anyhow::{Result, bail, ensure};
-#[cfg(all(test, windows))]
-pub(crate) use desktop_assistance::ActionsOff;
 #[cfg(windows)]
-pub(crate) use desktop_assistance::{Actions, Status};
+pub use desktop_assistance::ActionsOff;
 #[cfg(windows)]
-pub(crate) use desktop_setup::{Action as SetupAction, Bar, Controls, Page, Setup};
+pub use desktop_assistance::{Actions, Status};
 #[cfg(windows)]
-pub(crate) use desktop_state::State;
+pub use desktop_setup::{Action as SetupAction, Bar, Controls, Page, Setup};
 #[cfg(windows)]
-pub(crate) use desktop_state::{SILENT, Switch, shorten};
+pub use desktop_state::State;
 #[cfg(windows)]
-pub(crate) use desktop_trouble::{ATTENTION, Trouble, VoiceOff};
+pub use desktop_state::{SILENT, Switch, shorten};
+#[cfg(windows)]
+pub use desktop_trouble::{ATTENTION, Trouble, VoiceOff};
 use held::Voice;
 #[cfg(windows)]
-pub(crate) use key::front::{
+pub use key::front::{
     Approvals, Approved,
     win::{approve, choose, restore},
 };
@@ -320,12 +320,12 @@ pub(in crate::host) fn beside(
 /// Whether a game uses BouBou, even one that paused before its runner started. Setup changes
 /// nothing then.
 #[cfg(windows)]
-pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
+pub static RESERVED: AtomicBool = AtomicBool::new(false);
 
 /// The runner that `serve` answers games with.
 #[cfg(windows)]
 #[derive(Debug, PartialEq)]
-pub(crate) enum Source {
+pub enum Source {
     /// Installed by hand: its folder, its index and the digest of that.
     Installed(std::path::PathBuf, std::path::PathBuf, String),
     /// Prepared in this folder, which only the desktop app uses.
@@ -396,7 +396,7 @@ impl Source {
 /// `approvals` gives an app in the shared folder voice, and it can change any time.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn serve(
+pub fn serve(
     source: &Source,
     controls: &Controls,
     game_folders: Vec<std::path::PathBuf>,

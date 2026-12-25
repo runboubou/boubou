@@ -1,5 +1,5 @@
 [workspace]
-members = ["runtime", "server", "cli", "desktop"]
+members = ["runtime", "server", "cli", "game-link", "desktop"]
 resolver = "3"
 
 [workspace.package]
@@ -14,6 +14,7 @@ anyhow = "1"
 base64 = "0.23"
 boubou-runtime = { path = "runtime" }
 boubou-server = { path = "server" }
+boubou-game-link = { path = "game-link" }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = "0.29"
 ctrlc = { version = "3.4", features = ["termination"] }

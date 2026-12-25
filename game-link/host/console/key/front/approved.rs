@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The real path of the approved program, by app ID.
-pub(crate) type Approved = BTreeMap<String, PathBuf>;
+pub type Approved = BTreeMap<String, PathBuf>;
 
 /// One approved program. Withdrawing it also ends it for those who already use it, without a lock.
 #[derive(Debug)]
@@ -34,14 +34,14 @@ impl Approval {
 /// All approvals of this launch. The menu changes them while the key thread and the game link use
 /// them. No path is resolved under the lock.
 #[derive(Debug, Default)]
-pub(crate) struct Approvals {
+pub struct Approvals {
     programs: Mutex<BTreeMap<String, Arc<Approval>>>,
     changed: AtomicBool,
 }
 
 impl Approvals {
     /// `given` comes from the options and wins over what is `stored`.
-    pub(crate) fn new(given: Approved, stored: Approved) -> Self {
+    pub fn new(given: Approved, stored: Approved) -> Self {
         let approvals = Self::default();
         for (programs, given) in [(stored, false), (given, true)] {
             for (app_id, program) in programs {
@@ -84,7 +84,7 @@ impl Approvals {
 
     /// Approves the program that the person chose for this app, and returns its real path. If it
     /// breaks a rule, everything stays as it is. `windows` is the Windows folder.
-    pub(crate) fn approve(
+    pub fn approve(
         &self,
         app_id: &str,
         program: &Path,
@@ -95,7 +95,7 @@ impl Approvals {
         Ok(real)
     }
 
-    pub(crate) fn withdraw(&self, app_id: &str) {
+    pub fn withdraw(&self, app_id: &str) {
         self.replace(app_id, None);
     }
 
@@ -107,7 +107,7 @@ impl Approvals {
 
 /// Why a program cannot be approved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refused {
+pub enum Refused {
     /// Not the full path of an `.exe` file that exists.
     File,
     Runtime,
@@ -117,7 +117,7 @@ pub(crate) enum Refused {
 
 impl Refused {
     /// The rule, for the person who chose the program.
-    pub(crate) fn rule(self) -> &'static str {
+    pub fn rule(self) -> &'static str {
         match self {
             Self::File => "Choose an .exe file that BouBou can find.",
             Self::Runtime => {

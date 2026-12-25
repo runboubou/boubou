@@ -52,7 +52,7 @@ pub(in crate::host) fn running(
 }
 
 /// The programs that these `--voice-program` options approve, or `None` if one is wrong.
-pub(crate) fn approve(options: &[OsString]) -> Option<Approved> {
+pub fn approve(options: &[OsString]) -> Option<Approved> {
     if options.is_empty() {
         return Some(Approved::new());
     }
@@ -60,17 +60,13 @@ pub(crate) fn approve(options: &[OsString]) -> Option<Approved> {
 }
 
 /// Approves the program that the person chose for this app, and returns its real path.
-pub(crate) fn choose(
-    approvals: &Approvals,
-    app_id: &str,
-    program: &Path,
-) -> Result<PathBuf, Refused> {
+pub fn choose(approvals: &Approvals, app_id: &str, program: &Path) -> Result<PathBuf, Refused> {
     let windows = windows_folder().map_err(|_| Refused::System)?;
     approvals.approve(app_id, program, Path::new(&windows))
 }
 
 /// The stored approvals that still follow the rules.
-pub(crate) fn restore(stored: Vec<(String, PathBuf)>) -> Approved {
+pub fn restore(stored: Vec<(String, PathBuf)>) -> Approved {
     windows_folder().map_or_else(
         |_| Approved::new(),
         |windows| approved::from_stored(stored, Path::new(&windows)),

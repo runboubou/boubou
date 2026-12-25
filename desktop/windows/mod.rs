@@ -17,12 +17,12 @@ mod uninstall;
 mod voice;
 mod window;
 
-use crate::host::{
-    console::{self, Actions, Approvals, Approved, Source, Trouble},
+use crate::data::DECISION;
+use boubou_game_link::{
     log,
-    uninstall::DECISION,
-    verify::install::{RELEASE, RUNNER, Release},
+    windows::{self as console, Actions, Approvals, Approved, Source, Trouble},
 };
+use boubou_runtime::models::windows::install::{RELEASE, RUNNER, Release};
 use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{

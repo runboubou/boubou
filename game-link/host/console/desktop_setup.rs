@@ -22,7 +22,7 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 
 /// How far the setup is, for the menu and the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Setup {
+pub enum Setup {
     /// Checks the PC.
     Checking,
     /// BouBou can run here, but no app has asked for it yet, so it has downloaded nothing.
@@ -41,7 +41,7 @@ pub(crate) enum Setup {
 impl Setup {
     /// Beside BouBou's name.
     #[cfg(windows)]
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Checking | Self::CheckingFiles => "Checking",
             Self::Standby => "Standby",
@@ -53,7 +53,7 @@ impl Setup {
     }
 
     /// The row below it.
-    pub(crate) fn line(self) -> Option<String> {
+    pub fn line(self) -> Option<String> {
         match self {
             Self::Downloading { done, total } => {
                 Some(format!("Downloading: {}", progress(done, total)))
@@ -64,7 +64,7 @@ impl Setup {
     }
 
     /// What the person can do about it, in the menu and in the window.
-    pub(crate) fn action(self) -> Option<(Action, &'static str)> {
+    pub fn action(self) -> Option<(Action, &'static str)> {
         match self {
             Self::Paused => Some((Action::Resume, "Resume")),
             Self::Standby | Self::Ready => None,
@@ -95,7 +95,7 @@ pub(super) fn progress(done: u64, total: u64) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Action {
+pub enum Action {
     Pause,
     Resume,
     TryAgain,
@@ -104,13 +104,13 @@ pub(crate) enum Action {
 impl Action {
     /// Whether this choice leaves the setup paused, also if it is already. One that ended before
     /// the choice must not start paused the next time.
-    pub(crate) fn pauses(self, setup: Option<Setup>) -> bool {
+    pub fn pauses(self, setup: Option<Setup>) -> bool {
         self == Self::Pause && setup.is_some_and(|setup| setup.action().is_some())
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Bar {
+pub enum Bar {
     #[default]
     Hidden,
     /// Nobody can tell how long it takes.
@@ -120,23 +120,23 @@ pub(crate) enum Bar {
 
 /// What the window shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Page {
+pub struct Page {
     /// The graphics card, once it is known.
-    pub(crate) card: String,
-    pub(crate) heading: &'static str,
-    pub(crate) detail: String,
-    pub(crate) bar: Bar,
-    pub(crate) amount: String,
+    pub card: String,
+    pub heading: &'static str,
+    pub detail: String,
+    pub bar: Bar,
+    pub amount: String,
     /// Whether it offers Start with Windows.
-    pub(crate) startup: bool,
-    pub(crate) action: Option<(Action, &'static str)>,
+    pub startup: bool,
+    pub action: Option<(Action, &'static str)>,
     /// Nothing is left to prepare. A window that showed how far that was soon closes by itself.
-    pub(crate) done: bool,
+    pub done: bool,
 }
 
 impl Page {
     /// As in the menu, a trouble hides everything else, and a connected app comes after the setup.
-    pub(crate) fn new(
+    pub fn new(
         trouble: Option<Trouble>,
         setup: Option<Setup>,
         state: Option<&State>,
@@ -203,22 +203,22 @@ impl Page {
 
 /// What the menu and the setup share.
 #[derive(Clone, Copy)]
-pub(crate) struct Controls {
+pub struct Controls {
     /// The person's choice, which may change any time.
-    pub(crate) paused: &'static AtomicBool,
-    pub(crate) menu: &'static Mutex<Option<Setup>>,
+    pub paused: &'static AtomicBool,
+    pub menu: &'static Mutex<Option<Setup>>,
     /// Whether the runner was complete and had replied when this was last known.
-    pub(crate) complete: &'static AtomicBool,
+    pub complete: &'static AtomicBool,
     /// Why the setup failed. Clearing it tries again.
-    pub(crate) trouble: &'static Mutex<Option<Trouble>>,
+    pub trouble: &'static Mutex<Option<Trouble>>,
     /// The graphics card that the setup found, also one that it refuses.
     #[allow(dead_code)] // Read only on Windows.
-    pub(crate) card: &'static Mutex<Option<String>>,
+    pub card: &'static Mutex<Option<String>>,
 }
 
 impl Controls {
     /// Says how far the setup in `home` is before its first try, so nothing has to wait for that.
-    pub(crate) fn begin(&self, home: &Path, pin: &str) {
+    pub fn begin(&self, home: &Path, pin: &str) {
         self.complete.store(tested(home, pin), Ordering::Release);
         let paused = self.paused.load(Ordering::Acquire);
         *lock(self.menu) = Some(if paused {
@@ -229,7 +229,7 @@ impl Controls {
     }
 
     /// Whether there is a setup to show. Each launch checks a complete runner again, which is none.
-    pub(crate) fn unfinished(&self) -> bool {
+    pub fn unfinished(&self) -> bool {
         match *lock(self.menu) {
             None | Some(Setup::Ready) => false,
             Some(Setup::Checking | Setup::CheckingFiles) => !self.complete.load(Ordering::Acquire),

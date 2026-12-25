@@ -12,7 +12,7 @@ const LONGEST: usize = 48;
 /// Fixed words and names, or the checked ID of an app in the shared folder. No other text that a
 /// game sends can show in the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum State {
+pub enum State {
     /// The runner is loading for a game, that game has not answered yet, or it went quiet.
     Preparing,
     /// The game has answered. Its app ID, or its name if BouBou knows the game, and the switch for
@@ -30,23 +30,23 @@ impl State {
 }
 
 /// Why replies do not sound, and what to do about it. BouBou keeps looking for an output.
-pub(crate) const SILENT: [&str; 2] = [
+pub const SILENT: [&str; 2] = [
     "BouBou cannot open a sound output.",
     "Check your speakers or headset. Typing goes on.",
 ];
 
 /// Whether the app in the shared folder may have voice, as the person decides in the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Switch {
-    pub(crate) app_id: String,
-    pub(crate) on: bool,
+pub struct Switch {
+    pub app_id: String,
+    pub on: bool,
     /// The person cannot change it now.
-    pub(crate) fixed: bool,
+    pub fixed: bool,
 }
 
 impl Switch {
     /// The row in the menu. The dots say that a dialog follows.
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         let app_id = shorten(&self.app_id, LONGEST);
         if self.on {
             return format!("Voice in {app_id}");
@@ -97,7 +97,7 @@ impl Drop for Showing {
 }
 
 /// At most this many characters of a name.
-pub(crate) fn shorten(name: &str, longest: usize) -> String {
+pub fn shorten(name: &str, longest: usize) -> String {
     if name.chars().count() <= longest {
         return name.into();
     }

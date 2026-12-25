@@ -2,7 +2,7 @@
 //! BouBou itself makes, by name, so everything else in the folder stays. Of a link it removes the
 //! link, never what that leads to. Nothing here needs Windows, so every platform runs its tests.
 
-use super::verify::{
+use boubou_runtime::models::windows::{
     CHECKED,
     download::VALIDATOR,
     install::{INDEX, RUNNER, is_folder, is_piece},
@@ -48,7 +48,7 @@ const SETUP: [&str; 5] = [
     "setup.log",
 ];
 /// The log and its old parts, newest first.
-pub(super) const LOGS: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
+use boubou_game_link::LOG_FILES as LOGS;
 /// A second process may still hold these files and `LINK_LOCK`.
 const REPORTS: &str = "reports";
 const GPU_CACHE: &str = "cuda-cache";

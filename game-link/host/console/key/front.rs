@@ -5,7 +5,7 @@
 
 use crate::link::app::{App, Button};
 use approved::Approval;
-pub(crate) use approved::{Approvals, Approved};
+pub use approved::{Approvals, Approved};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};

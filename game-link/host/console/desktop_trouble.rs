@@ -10,11 +10,11 @@ use crate::host::{
 use std::borrow::Cow;
 
 /// The state beside BouBou's name in the menu, and the heading of the setup window.
-pub(crate) const ATTENTION: &str = "Needs attention";
+pub const ATTENTION: &str = "Needs attention";
 
 /// Games get no answer until the person does something about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Trouble {
+pub enum Trouble {
     /// The start options don't name a complete runner.
     Options,
     /// A `--voice-program` option is wrong.
@@ -50,7 +50,7 @@ pub(crate) enum Trouble {
 }
 
 impl Trouble {
-    pub(crate) fn cause(self) -> &'static str {
+    pub fn cause(self) -> &'static str {
         match self {
             Self::Options => "Some start options are missing or wrong.",
             Self::VoiceProgram => "BouBou cannot use a program given for voice.",
@@ -72,7 +72,7 @@ impl Trouble {
     }
 
     /// The one thing to do about it.
-    pub(crate) fn advice(self) -> Cow<'static, str> {
+    pub fn advice(self) -> Cow<'static, str> {
         let advice = match self {
             Self::Space(space) => return space.to_string().into(),
             Self::Options => "Use --runner, --index and --index-sha256 together.",
@@ -94,7 +94,7 @@ impl Trouble {
     }
 
     /// The row in the menu that tries again. Only a new launch can correct the start options.
-    pub(crate) fn retry(self) -> Option<&'static str> {
+    pub fn retry(self) -> Option<&'static str> {
         match self {
             Self::Options | Self::VoiceProgram => None,
             Self::Damaged => Some("Repair"),
@@ -103,7 +103,7 @@ impl Trouble {
     }
 
     /// The same trouble with a runner that the app downloaded.
-    pub(crate) fn repairable(self) -> Self {
+    pub fn repairable(self) -> Self {
         match self {
             Self::Files => Self::Damaged,
             trouble => trouble,
@@ -142,7 +142,7 @@ impl From<anyhow::Error> for Trouble {
 
 /// Why the connected game has no voice. Typing goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VoiceOff {
+pub enum VoiceOff {
     /// Windows keeps the microphone from BouBou.
     Denied,
     /// There is no microphone.
@@ -158,7 +158,7 @@ pub(crate) enum VoiceOff {
 }
 
 impl VoiceOff {
-    pub(crate) fn cause(self) -> &'static str {
+    pub fn cause(self) -> &'static str {
         match self {
             Self::Denied => "Windows may be blocking the microphone.",
             Self::Missing => "BouBou found no microphone.",
@@ -171,7 +171,7 @@ impl VoiceOff {
 
     /// The one thing to do about it. BouBou keeps looking for a microphone, but only a new
     /// session starts the talk key again.
-    pub(crate) fn advice(self) -> &'static str {
+    pub fn advice(self) -> &'static str {
         match self {
             Self::Denied => "Allow it in Windows settings, then restart the game.",
             Self::Missing => "Connect one, then hold the key again.",
@@ -183,7 +183,7 @@ impl VoiceOff {
     }
 
     /// Whether the menu offers **Open Microphone settings**.
-    pub(crate) fn opens_settings(self) -> bool {
+    pub fn opens_settings(self) -> bool {
         self == Self::Denied
     }
 }

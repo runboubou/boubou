@@ -12,8 +12,6 @@ mod setup;
 #[allow(dead_code)]
 #[path = "windows/startup.rs"]
 mod startup;
-#[cfg(windows)]
-use boubou_runtime::trace::trace;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
