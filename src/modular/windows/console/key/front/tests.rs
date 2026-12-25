@@ -6,6 +6,18 @@ const GAME: App = App::Named("projectzomboid");
 const PROGRAM: &str =
     r"C:\Program Files (x86)\Steam\steamapps\common\ProjectZomboid\ProjectZomboid64.exe";
 const SECOND: Duration = Duration::from_secs(1);
+const RIGHT_CTRL: Button = Button::Key(157);
+
+impl Grant {
+    /// Whether any key counts at `now`.
+    pub(in crate::windows) fn allows<'a>(
+        &self,
+        now: Instant,
+        front: impl FnOnce() -> Option<&'a Image>,
+    ) -> bool {
+        self.button(now, front).is_some()
+    }
+}
 
 /// The program in front, for the rest of the test run.
 fn front(path: impl Into<PathBuf>) -> Option<&'static Image> {
@@ -15,7 +27,7 @@ fn front(path: impl Into<PathBuf>) -> Option<&'static Image> {
 /// A grant for `app` that lasts one second from the time returned.
 fn granted(app: App) -> (Grant, Instant) {
     let (grant, now) = (Grant::default(), Instant::now());
-    grant.set(Some((app, now + SECOND)));
+    grant.set(Some((app, RIGHT_CTRL, now + SECOND)));
     (grant, now)
 }
 
@@ -46,8 +58,8 @@ fn a_game_without_a_known_program_gets_no_held_speech() {
     assert!(grant.knows(GAME) && grant.allows(now, || front(PROGRAM)));
     for game in ["example", "", "ProjectZomboid", "projectzomboid2"] {
         // It also ends what the game before it had.
-        grant.set(Some((GAME, now + SECOND)));
-        grant.set(Some((App::Named(game), now + SECOND)));
+        grant.set(Some((GAME, RIGHT_CTRL, now + SECOND)));
+        grant.set(Some((App::Named(game), RIGHT_CTRL, now + SECOND)));
         assert!(!grant.knows(App::Named(game)), "{game}");
         assert!(!grant.allows(now, || front(PROGRAM)), "{game}");
     }
@@ -72,8 +84,17 @@ fn held_speech_lapses_at_its_deadline_unless_a_newer_one_replaces_it() {
     let allows = |at| grant.allows(at, || front(PROGRAM));
     assert!(allows(now) && allows(until - Duration::from_millis(1)));
     assert!(!allows(until) && !allows(until + SECOND));
-    grant.set(Some((GAME, until + SECOND)));
+    grant.set(Some((GAME, RIGHT_CTRL, until + SECOND)));
     assert!(allows(until) && !allows(until + SECOND));
+}
+
+#[test]
+fn the_key_is_the_one_that_the_app_named_last() {
+    let (grant, now) = granted(GAME);
+    let button = || grant.button(now, || front(PROGRAM));
+    assert_eq!(button(), Some(RIGHT_CTRL));
+    grant.set(Some((GAME, Button::Mouse(4), now + SECOND)));
+    assert_eq!(button(), Some(Button::Mouse(4)));
 }
 
 #[test]
@@ -159,7 +180,7 @@ fn only_the_approved_program_counts_for_an_app_in_the_shared_folder() {
     let (folder, program, grant) = approved();
     let now = Instant::now();
     let counts = |app, path: &Path| {
-        grant.set(Some((app, now + SECOND)));
+        grant.set(Some((app, RIGHT_CTRL, now + SECOND)));
         grant.allows(now, || front(path))
     };
     assert!(grant.knows(READER) && counts(READER, &program));
@@ -198,7 +219,7 @@ fn the_real_path_of_a_program_is_looked_up_once() {
     let (_folder, program, grant) = approved();
     let now = Instant::now();
     let (seen, late) = (front(&program), front(&program));
-    grant.set(Some((READER, now + SECOND)));
+    grant.set(Some((READER, RIGHT_CTRL, now + SECOND)));
     assert!(grant.allows(now, || seen));
     std::fs::remove_file(&program).unwrap();
     assert!(grant.allows(now, || seen) && !grant.allows(now, || late));
@@ -213,7 +234,7 @@ fn the_case_of_an_approved_path_does_not_matter() {
     let renamed = program.with_file_name("READER.EXE");
     let grant = stored([("com.example.reader".into(), renamed)]);
     let now = Instant::now();
-    grant.set(Some((READER, now + SECOND)));
+    grant.set(Some((READER, RIGHT_CTRL, now + SECOND)));
     assert!(grant.allows(now, || front(program)));
 }
 
@@ -228,18 +249,19 @@ fn a_program_read_for_the_last_app_says_nothing_about_the_next() {
     ]);
     let now = Instant::now();
     let until = |app| Some((app, now + SECOND));
+    let talk = |app| Some((app, RIGHT_CTRL, now + SECOND));
     grant.look(until(READER));
-    grant.set(until(READER));
+    grant.set(talk(READER));
     // The console goes on while the key thread reads the program in front.
     let gone = || {
         grant.forget();
         grant.look(until(App::Shared("com.example.writer")));
-        grant.set(until(App::Shared("com.example.writer")));
+        grant.set(talk(App::Shared("com.example.writer")));
         front(&program)
     };
     assert!(!grant.allows(now, gone) && !grant.seen());
     grant.look(until(READER));
-    grant.set(until(READER));
+    grant.set(talk(READER));
     assert!(grant.allows(now, || front(&program)) && grant.seen());
     let withdrawn = || {
         grant.set(None);
@@ -254,7 +276,8 @@ fn a_withdrawn_approval_stops_the_key_at_once() {
     let (folder, program, grant) = approved();
     let now = Instant::now();
     let until = Some((READER, now + SECOND));
-    grant.set(until);
+    let talk = Some((READER, RIGHT_CTRL, now + SECOND));
+    grant.set(talk);
     grant.look(until);
     let allows = || grant.allows(now, || front(&program));
     assert!(allows() && grant.seen() && grant.extend_if_live(SECOND, || now));
@@ -268,7 +291,7 @@ fn a_withdrawn_approval_stops_the_key_at_once() {
         .approvals
         .approve("com.example.reader", &program, &windows);
     assert!(again.is_ok() && !allows());
-    grant.set(until);
+    grant.set(talk);
     grant.look(until);
     assert!(!grant.seen() && allows() && grant.seen());
 

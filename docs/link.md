@@ -169,7 +169,7 @@ The app and BouBou exchange `status` with the common `ack` and the following fie
 
 | Sender | Fields |
 | --- | --- |
-| App | `gen`, `paused` (boolean), `state` and `offered`. A negotiated v2 session can add a [speech review](#answer-a-question-from-the-app). |
+| App | `gen`, `paused` (boolean), `state` and `offered`. A negotiated v2 session can add a [speech review](#answer-a-question-from-the-app) and the [`talk_key`](#name-and-report-the-talk-key). |
 | BouBou | `b` and `mode`, one of `idle`, `listening`, `thinking` or `speaking`. A negotiated v2 session can add [`mic`](#show-when-the-microphone-is-ready) while the talk key is held. |
 
 After each successful `welcome`, send current state and offers in a `status` that acknowledges it. BouBou queues a `status` on the tick that reads the first such unpaused update, even with no offers, and schedules the next periodic heartbeat for one second later. A typed turn carries its own state and offers.
@@ -182,7 +182,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 | App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event) or [offer tools](#decision-turns). Without an exact reply, it can set its own [token limit](#set-another-limit-for-one-message). Ordinary events have no tools. |
 | BouBou → `delivery` | [Decision turns](#decision-turns) only. A receipt for one final `say`. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
-| App → `key` | `up` and `at`, v2 only, once [confirmed](#report-the-talk-key). |
+| App → `key` | `up` and `at`, v2 only, once [confirmed](#name-and-report-the-talk-key). |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle, and so can a turn whose only answer was an action when the follow-up has nothing to say. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
 | BouBou → `rejected` | `message` or `turn`, `rule` and optionally `field`, `minimum` and `maximum`, once [confirmed](#learn-why-a-message-was-dropped). |
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
@@ -194,7 +194,7 @@ With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `eve
 
 A required argument must be present. An optional argument can still be omitted. BouBou never inserts a default. When the app fills in an omitted value, it must choose from the current offer. BouBou checks supplied values against the offer on both the initial call and the one correction.
 
-On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the developer desktop. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
+On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold a key and release it to send. That is Right Ctrl in the console window for the developer command, and the key that the [app names](#name-and-report-the-talk-key) in the game for the developer desktop. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
@@ -292,11 +292,25 @@ Set `turn.tool_choice` for typing or, with `app_reply` confirmed too, `status.re
 
 The name must be in `hello.tools` and the original offers. A function offered with [fewer values](#turns-and-actions) keeps that limit. Speech uses the offers at the start of the hold, even if the reviewing status has different ones. If the review has its own `offered`, the name must be in that list too. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
 
-### Report the talk key
+### Name and report the talk key
 
-BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. An ordinary launch never confirms it or offers voice. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
+The app chooses the key that the user holds to speak, so it can offer that choice in its own settings. While the app is in front, BouBou on Windows watches for this key alone. It also sees the key while an overlay, such as Steam's, takes the app's keys, so the app reports each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. An ordinary launch never confirms it or offers voice. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
 
-Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
+Request `"talk_key":true` and `"named_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
+
+Once the `welcome` also confirms `"named_key":true`, add `talk_key` to every `status` in which the user can hold the key to speak. Without that confirmation BouBou is older and listens for Right Ctrl. Then leave `talk_key` out, because an older BouBou drops a `status` that has it, and report only Right Ctrl. An app that does not request `named_key` also keeps Right Ctrl.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":40,"t":"status","ack":3,"gen":2,"paused":false,"state":{},"offered":[],"talk_key":{"key":157}}
+```
+
+| `talk_key` | Meaning |
+| --- | --- |
+| `{"key":157}` | A keyboard key. The number is its scan code, plus 128 for a key with the E0 prefix. These are the DirectInput key codes. For example, 47 is V, 29 is Left Ctrl and 157 is Right Ctrl. The Pause key is not supported. |
+| `{"mouse":4}` | A mouse button. 1 is left, 2 right, 3 middle, 4 back and 5 forward. |
+| omitted | No key. BouBou watches for none. |
+
+BouBou keeps no key from an earlier `status`. When the user chooses another key, send a `status` at once. Leave the key out while they type in the app, so a letter in a text box is not speech. A changed or omitted key ends a hold. The next one needs a fresh press after BouBou reads the `status`.
 
 The developer desktop requires one game-observed transition for each unambiguous Windows start and enough evidence that the same press remains down through the observation. Each report can authorize at most one press. A missed press requires a fresh press.
 
@@ -306,9 +320,9 @@ The 500 ms limit runs from the Windows start to the first game observation. Deli
 {"v":2,"e":"k3h9x0qa","s":41,"t":"key","up":1766224800104,"at":1766224800137}
 ```
 
-Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up, or that first up check when there was no earlier check. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
+Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up, or that first up check when there was no earlier check. The press must have begun after `up`, so use an earlier check if the app hears of the key a few frames late. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
 
-Start over after every `welcome`, after a pause, when `voice` turns on and in a new epoch. Forget the earlier checks and see the key up before you report a press. If the first check since then found the key up and the next one finds it down, `up` is the time of that first check.
+Start over after every `welcome`, after a pause, when `voice` turns on, when the key you name changes and in a new epoch. Forget the earlier checks and see the key up before you report a press. If the first check since then found the key up and the next one finds it down, `up` is the time of that first check.
 
 Never report a key that merely stays down. An app can keep seeing it down after it was released in an overlay. A `key` does not replace `status`.
 
@@ -538,7 +552,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object or [app text](#decision-turns) |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
-| v2 `hello.talk_key`, `hello.mic_state`, `key` and `status.mic` | Mailbox only |
+| v2 `hello.talk_key`, `hello.mic_state`, `hello.named_key`, `status.talk_key`, `key` and `status.mic` | Mailbox only |
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts or [app text](#decision-turns) and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. To let [decision turns](#decision-turns) choose an action, put the offered functions in `session.tools` and request the response without overrides. The mailbox handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
