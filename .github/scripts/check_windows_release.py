@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 REPO = Path(__file__).resolve().parents[2]
 WINDOWS = REPO / "desktop/packaging/windows"
 sys.path.insert(0, str(WINDOWS))
+import licenses
 import public_files
 import release
 import stage
@@ -34,15 +35,16 @@ def main():
     args = parser.parse_args()
     with TemporaryDirectory(prefix="release-", dir=os.environ["RUNNER_TEMP"]) as scratch:
         scratch = Path(scratch).resolve()
-        packed = scratch / "packed"
-        release.pack(args.desktop.resolve(), packed, ["--signParams", args.sign])
+        packed, texts = scratch / "packed", scratch / "licenses"
+        licenses.build(texts)
+        release.pack(args.desktop.resolve(), texts, packed, ["--signParams", args.sign])
         subprocess.run(["cargo", "build", "--locked", "--target", TARGET, "--bin", "boubou-setup"], cwd=REPO, check=True,
                        env=dict(os.environ, BOUBOU_VELOPACK_SETUP=str(packed / stage.SETUP)), timeout=300)
         setup = REPO / "target" / TARGET / "debug/boubou-setup.exe"
         subprocess.run([args.signtool, "sign", *args.sign.split(), setup], check=True, timeout=120)
 
         signer = json.loads(args.signer.read_text(encoding="utf-8-sig"))
-        release.lay_out(setup, packed, scratch / "layout", signer)
+        release.lay_out(setup, packed, texts, scratch / "layout", signer)
         inventory = scratch / "inventory.json"
         result = verify(scratch / "layout", inventory)
         stage.require(result.returncode == 0, result.stderr)
@@ -67,7 +69,7 @@ def main():
             raise AssertionError("Velopack's own Setup passed as a public file")
 
         # The first run with our real profile ends like this, and shows what belongs in release.SIGNER.
-        release.lay_out(setup, packed, scratch / "other", release.SIGNER)
+        release.lay_out(setup, packed, texts, scratch / "other", release.SIGNER)
         result = verify(scratch / "other", scratch / "other.json")
         print(result.stderr)
         stage.require(result.returncode == 1 and signer["publisher"] in result.stderr

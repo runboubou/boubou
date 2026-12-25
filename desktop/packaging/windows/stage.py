@@ -16,6 +16,7 @@ from xml.dom import minidom
 import xml.etree.ElementTree as ET
 import zipfile
 
+import licenses
 import pe
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -142,23 +143,36 @@ def describe(file, size, path, *, executable=False, installed_path=None, image_s
     return entry
 
 
-def verify_candidate(path, version, app_sha256=None):
-    """Without `app_sha256`, the executables are signed, so their digests are not the known ones."""
+def verify_candidate(path, version, texts, app_sha256=None):
+    """`texts` is the folder that licenses.py wrote.
+
+    Without `app_sha256`, the executables are signed, so their digests are not the known ones."""
+    # Velopack installs `lib/app` as `current`.
+    installed_texts = {f"licenses/{path.relative_to(texts).as_posix()}": path
+                       for path in texts.rglob("*") if path.is_file()}
+    require(installed_texts, "There are no license texts to compare with")
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
-        # EasyZip emits only these seven files for this fixture: no directory
-        # records, optional icon/splash, extra payload or symlink markers.
+        # EasyZip emits only the seven files in MEMBERS and the license texts for this fixture:
+        # no directory records, optional icon/splash, extra payload or symlink markers.
         names = [item.orig_filename for item in members]
-        expected = sorted(name for name, _ in MEMBERS.values())
-        require(sorted(names) == expected, f"Unexpected full package members: {names}")
+        expected = sorted([name for name, _ in MEMBERS.values()] + [f"lib/app/{name}" for name in installed_texts])
+        require(sorted(names) == expected,
+                f"Unexpected full package members: {sorted(set(names) ^ set(expected)) or names}")
         by_name = dict(zip(names, members))
         files = {}
-        for role, (name, installed_path) in MEMBERS.items():
-            item = by_name[name]
+        for name, item in by_name.items():
             mode = stat.S_IFMT(item.external_attr >> 16)
             require(mode in (0, stat.S_IFREG) and item.filename == name and not item.extra
                     and not item.external_attr & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT),
                     f"Unexpected full package member attributes: {name}")
+        for name, text in installed_texts.items():
+            item = by_name[f"lib/app/{name}"]
+            with archive.open(item) as file:
+                files[name] = describe(file, item.file_size, item.filename, installed_path=f"current/{name}")
+            require(files[name]["sha256"] == digest_file(text), f"Changed license text: {name}")
+        for role, (name, installed_path) in MEMBERS.items():
+            item = by_name[name]
             executable = role in ("desktop", "updater-uninstaller", "launcher-stub")
             if not executable:
                 require(item.file_size <= 64 * 1024, f"Oversized package metadata: {name}")
@@ -207,8 +221,8 @@ def verify_embedded_package(setup, package):
     return offset
 
 
-def payload_inventory(setup, package, scratch, version, app_sha256):
-    files = verify_candidate(package, version, app_sha256)
+def payload_inventory(setup, package, scratch, version, texts, app_sha256):
+    files = verify_candidate(package, version, texts, app_sha256)
     image_size = verify_embedded_package(setup, package)
     with setup.open("rb") as file:
         entry = describe(file, os.fstat(file.fileno()).st_size, setup.relative_to(scratch).as_posix(),
@@ -236,8 +250,8 @@ def inventory_bytes(inventory):
     return (json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode()
 
 
-def write_inventory(setup, package, scratch, version, app_sha256):
-    inventory = payload_inventory(setup, package, scratch, version, app_sha256)
+def write_inventory(setup, package, scratch, version, texts, app_sha256):
+    inventory = payload_inventory(setup, package, scratch, version, texts, app_sha256)
     (scratch / INVENTORY).write_bytes(inventory_bytes(inventory))
     return inventory
 
@@ -258,7 +272,7 @@ def require_clean_start(exe):
             f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
 
 
-def run_velopack(exe, scratch, *, version, tool, signing=()):
+def run_velopack(exe, scratch, *, version, tool, texts, signing=()):
     """Return Velopack's Setup and full package. `signing` holds its options for signing them."""
     require(exe.name == APP, f"Expected the built {APP}")
     require_clean_start(exe)
@@ -266,6 +280,7 @@ def run_velopack(exe, scratch, *, version, tool, signing=()):
     for folder in (source_dir, output, temp):
         folder.mkdir()
     shutil.copyfile(exe, source_dir / APP)
+    shutil.copytree(texts, source_dir / "licenses")
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("VPK_")}
     env.update(TEMP=str(temp), TMP=str(temp))
     subprocess.run(["dotnet", tool / TOOL_DLL, "--skip-updates", "pack", "--packId", PACKAGE,
@@ -278,9 +293,9 @@ def run_velopack(exe, scratch, *, version, tool, signing=()):
     return output / SETUP, package
 
 
-def pack(exe, scratch, *, version, tool):
-    setup, package = run_velopack(exe, scratch, version=version, tool=tool)
-    return write_inventory(setup, package, scratch, version, digest_file(exe))
+def pack(exe, scratch, *, version, tool, texts):
+    setup, package = run_velopack(exe, scratch, version=version, tool=tool, texts=texts)
+    return write_inventory(setup, package, scratch, version, texts, digest_file(exe))
 
 
 def cargo_version():
@@ -288,4 +303,6 @@ def cargo_version():
 
 
 def build(exe, scratch):
-    return pack(exe, scratch, version=cargo_version(), tool=prepare_tool(scratch))
+    texts = scratch / "licenses"
+    licenses.build(texts)
+    return pack(exe, scratch, version=cargo_version(), tool=prepare_tool(scratch), texts=texts)

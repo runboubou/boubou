@@ -30,7 +30,7 @@ def build(scratch):
     broken = scratch / "C"
     broken.mkdir()
     shutil.copyfile(Path(os.environ["SystemRoot"], "System32/where.exe"), broken / APP)
-    stage.pack(broken / APP, broken, version=BROKEN, tool=scratch / "tool")
+    stage.pack(broken / APP, broken, version=BROKEN, tool=scratch / "tool", texts=scratch / "licenses")
     setups = []
     for slot in (*pair.SLOTS, "C"):
         setups.append(scratch / f"BouBou-Setup-{slot}.exe")
