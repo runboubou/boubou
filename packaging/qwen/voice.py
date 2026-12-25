@@ -1051,7 +1051,9 @@ def skip_quiet(chunks):
                     yield quiet[start:]
                 chunk = chunk[max(0, start):]
             yield chunk
-            yield from chunks
+            # "yield from" would close Pocket's stream with this one, before speak() can drain it.
+            for chunk in chunks:
+                yield chunk
             return
         if quiet is None:
             yield chunk[:block]

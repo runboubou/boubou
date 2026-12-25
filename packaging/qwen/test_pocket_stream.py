@@ -172,8 +172,10 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
             language = "english"
 
             def generate_audio_stream(self, state, text, *, stop):
+                self.drained = False
                 for self.made in range(frame, len(self.line) + frame, frame):
                     yield self.line[self.made - frame:self.made]
+                self.drained = True
 
             def process(self, item):
                 return self.model.generate_audio_stream(None, item.text)
@@ -202,7 +204,14 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
         blocks = say(None, line(410))
         self.assertEqual((len(next(blocks)), speaker.made), (block, frame))
         self.assertEqual((max(map(max, (next(blocks), next(blocks)))) > 0.4, speaker.made), (True, 6 * frame))
-        blocks.close()
+
+        # A reader that leaves, before the first sound or after it, still lets Pocket's stream run to its end.
+        for heard in (1, 3, 4):
+            blocks = say(None, line(410))
+            for _ in range(heard):
+                next(blocks)
+            blocks.close()
+            self.assertTrue(speaker.drained, heard)
 
     async def test_pcm_and_first_error(self):
         model = Model()
