@@ -1555,11 +1555,13 @@ class HeardPauses(unittest.TestCase):
                         self.assertEqual((heard, "".join(text for text, *_ in unheard)),
                                          (start, written[len(start):].lstrip()))
 
-    # A letter takes 60 ms. The voice pauses for 300 ms at an underscore, so not at every comma.
+    # A letter takes 60 ms, and a Chinese character 180 ms. The voice pauses for 300 ms at an underscore, so not at
+    # every comma.
     COUNT = "One,_ two,_ three, four,_ five,_ six,_ seven, eight,_ nine,_ ten."
 
     def speech(self, spoken):
-        return b"".join(bytes(14400) if letter == "_" else b"\0\x10" * 1440 for letter in spoken)
+        return b"".join(bytes(14400) if letter == "_" else b"\0\x10" * (
+            0 if letter in "，。" else 4320 if letter > "\u2e80" else 1440) for letter in spoken)
 
     def samples(self, spoken):
         return len(self.speech(spoken)) // 2
@@ -1627,6 +1629,20 @@ class HeardPauses(unittest.TestCase):
             kept = self.stop(service, session, self.samples(first + slow))
             self.assertEqual(kept, f"{first} {said}".replace("_", ""))
             self.assertEqual(piece[1], piece[2])
+
+    def test_an_unfinished_chinese_sentence_keeps_what_was_heard(self):
+        first = "好的，_我来给你讲一个关于小猫的故事。_"
+        story = "从前有一只小猫，_它住在山脚下的村子里，_每天早上都去河边看鱼，_晚上才回家。"
+        count = "一，_二，_三，_四，_五，_六，_七，_八，_九，_十。"
+        # After a finished sentence the pace is measured. Without one, upstream's guess is used from the first pause on.
+        for before, text, start in (([first], story, 2), ([first], count, 2), ([], story, story.index("_") + 2)):
+            for at in (at for at in range(start, len(text)) if text[at - 1] not in "，_"):
+                spoken = "".join([*before, text[:at]])
+                said = spoken.replace("_", "")
+                with self.subTest(said=said), self.reply(*before, text, sent=text[:at]) as (service, session, *_):
+                    kept = self.stop(service, session, self.samples(spoken)).replace(" ", "")
+                    self.assertTrue((said + text[at:].replace("_", "")).startswith(kept), kept)
+                    self.assertLessEqual(abs(len(kept) - len(said)), 2, kept)
 
     def test_a_resumed_reply_loses_no_sound_and_repeats_no_word(self):
         from speech_to_speech.pipeline.events import SpeechStoppedEvent

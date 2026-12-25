@@ -569,7 +569,7 @@ def with_pauses(text):
 class _Piece(list):
     """Upstream's [text, delivered samples, duration] of one spoken piece, and how loud each 10 ms of it is."""
 
-    pace = None  # Samples per character. Only a piece that was cancelled before its end has it.
+    pace = None  # Samples per character of the spaced text. Only a piece that was cancelled before its end has it.
 
     def __init__(self, segment):
         super().__init__(segment)
@@ -680,10 +680,15 @@ def keep_heard_wide_text():
 
     After an interruption upstream keeps only the words heard, counted between spaces, so a sentence
     without spaces was dropped whole and the model forgot what it had just begun to say.
+    In every language, the pauses in the speech also help to find the words heard: see _characters_said().
     """
     from speech_to_speech.api.openai_realtime.handlers import response
 
     split = response._split_transcript
+
+    def spaced(segments):
+        # A character counts twice with its space, and so does a pause between two.
+        return [[BETWEEN_WIDE.sub(r" \1\1", text), *rest] for text, *rest in segments]
 
     # Upstream shares the time of a sentence between its characters and keeps whole words. Give each part of a number
     # the length of what is said for it, with the commas and their pauses.
@@ -711,14 +716,17 @@ def keep_heard_wide_text():
 
     def measure_unfinished(handler, conn_id, unfinished):
         # Upstream asks for the pace only to estimate the piece that a cancel cut off, just before it splits the text.
-        pace = measure(handler, conn_id, unfinished)
         if isinstance(unfinished, _Piece):
-            unfinished.pace = pace
-        return pace
+            # The pauses are matched in the spaced text, so measure the pace in that one too.
+            others = [piece for pieces in handler._state(conn_id).assistant_audio_segments.values()
+                      for piece in pieces if piece is not unfinished]
+            state = SimpleNamespace(assistant_audio_segments={None: spaced(others)})
+            unfinished.pace = measure(SimpleNamespace(_state=lambda _: state), conn_id, unfinished)
+        return measure(handler, conn_id, unfinished)
 
-    def use_pauses(segments, spaced, played):
+    def use_pauses(segments, copies, played):
         """Change the duration of the piece at this position so that upstream splits it where its pauses say."""
-        for piece, copy in zip(segments, spaced):
+        for piece, copy in zip(segments, copies):
             if piece[1] <= 0 or played <= 0:
                 return
             if played < piece[2] or getattr(piece, "pace", None) is not None:
@@ -740,13 +748,12 @@ def keep_heard_wide_text():
         return SPACE_BETWEEN_WIDE.sub("", text.replace("\0", ""))
 
     def by_character(segments, played_samples):
-        # A character counts twice with its space, and so does a pause between two.
-        spaced = [[BETWEEN_WIDE.sub(r" \1\1", text), *rest] for text, *rest in segments]
+        copies = spaced(segments)
         try:
-            use_pauses(segments, spaced, played_samples)
+            use_pauses(segments, copies, played_samples)
         except Exception as error:
             response.logger.warning("Ignored the pauses of an interrupted reply (%s)", type(error).__name__)
-        heard, unheard = split(spaced, played_samples)
+        heard, unheard = split(copies, played_samples)
         return written(heard), [(written(text), start, end) for text, start, end in unheard]
 
     def log_heard(item_id, segments, heard, source):
