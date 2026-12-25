@@ -17,6 +17,8 @@ mod process;
 mod socket;
 
 #[cfg(windows)]
+pub(super) use owner::Footprint;
+#[cfg(windows)]
 pub use owner::{
     Adapter, Cancelled, Endpoint, Owner, SelectedMode, check_startup, component_occupied, occupied,
     pinned,

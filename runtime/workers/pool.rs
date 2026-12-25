@@ -21,6 +21,8 @@ struct Entry {
     bytes: u64,
     idle: Option<(Server, Instant)>,
     loaded: bool,
+    #[cfg(windows)]
+    footprint: super::windows::Footprint,
 }
 
 #[derive(Debug)]
@@ -42,6 +44,14 @@ pub struct Lease<'a> {
     pool: &'a Pool,
     model: Model,
     worker: Option<Server>,
+}
+
+/// Free RAM already excludes the working sets. Reserve only the growth still possible.
+#[cfg(any(windows, test))]
+fn additional(bytes: u64, reused: u64, active: impl Iterator<Item = (u64, u64)>) -> u64 {
+    active.fold(bytes.saturating_sub(reused), |need, (budget, resident)| {
+        need.saturating_add(budget.saturating_sub(resident))
+    })
 }
 
 impl Pool {
@@ -119,24 +129,33 @@ impl Pool {
                     busy + if entry.idle.is_none() { entry.bytes } else { 0 },
                 )
             });
-            let capacity = self.capacity;
-            #[cfg(windows)]
-            let capacity = capacity.min(super::windows::capacity(busy > 0));
-            if capacity.saturating_sub(busy) < bytes {
+            if self.capacity.saturating_sub(busy) < bytes {
                 bail!(Unavailable::Capacity)
             }
-            // A longer recording may need more memory, even on a warm worker.
-            if let Some(entry) = entries.get_mut(&model) {
-                entry.bytes = bytes;
-                break Some(entry.idle.take().unwrap().0);
-            }
-            if capacity.saturating_sub(used) >= bytes {
+            let fits = entries.contains_key(&model) || self.capacity.saturating_sub(used) >= bytes;
+            #[cfg(windows)]
+            let fits = fits && {
+                let available = super::windows::capacity(busy > 0);
+                let reused = entries.get(&model).map_or(0, |e| e.footprint.resident());
+                let active = entries
+                    .values()
+                    .filter(|e| e.idle.is_none())
+                    .map(|e| (e.bytes, e.footprint.resident()));
+                available > 0 && additional(bytes, reused, active) <= available
+            };
+            if fits {
+                if let Some(entry) = entries.get_mut(&model) {
+                    entry.bytes = bytes;
+                    break Some(entry.idle.take().unwrap().0);
+                }
                 entries.insert(
                     model,
                     Entry {
                         bytes,
                         idle: None,
                         loaded: false,
+                        #[cfg(windows)]
+                        footprint: Default::default(),
                     },
                 );
                 break None;
@@ -144,9 +163,10 @@ impl Pool {
             // A verified idle worker may make room for this model. Leave active ones alone.
             let oldest = entries
                 .iter()
+                .filter(|&(&id, _)| id != model)
                 .filter_map(|(&id, e)| Some((id, e.idle.as_ref()?.1)))
                 .min_by_key(|(_, at)| *at)
-                .unwrap()
+                .ok_or(Unavailable::Capacity)?
                 .0;
             let retired = entries.get_mut(&oldest).unwrap().idle.take().unwrap().0;
             drop(entries);
@@ -158,7 +178,13 @@ impl Pool {
                 stale.stop()?;
             }
             let started = launch().inspect_err(|_| self.forget(model))?;
-            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = true;
+            let mut entries = self.entries.lock().unwrap();
+            let entry = entries.get_mut(&model).unwrap();
+            entry.loaded = true;
+            #[cfg(windows)]
+            {
+                entry.footprint = started.footprint();
+            }
             worker = Some(started);
         }
         Ok(Lease {
@@ -203,6 +229,15 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_memory_already_excludes_resident_weights() {
+        // A resident 8 GiB transcription leaves the whole 8 GiB of free RAM available.
+        assert_eq!(additional(2, 0, [(8, 8)].into_iter()), 2);
+        // During a cold start its pending allocation still counts, even on reuse.
+        assert_eq!(additional(4, 3, [(8, 0)].into_iter()), 9);
+        assert_eq!(additional(2, 3, [(8, 5)].into_iter()), 3);
+    }
 
     #[test]
     fn a_starting_worker_owns_capacity_until_failure() {

@@ -257,6 +257,10 @@ impl<S> Owner<S> {
         })
     }
 
+    pub(in crate::workers) fn footprint(&self) -> Footprint {
+        Footprint(Arc::downgrade(&self.running.as_ref().unwrap().child))
+    }
+
     /// Start one component's runner in its own job, independent of the Realtime or selected
     /// runner. It writes no key file.
     pub fn start_component(
@@ -631,6 +635,16 @@ impl Running {
             Some(negotiation),
             || self.check(),
         )
+    }
+}
+
+/// The pool can measure a borrowed worker without keeping it alive.
+#[derive(Default)]
+pub(in crate::workers) struct Footprint(std::sync::Weak<Child>);
+
+impl Footprint {
+    pub(in crate::workers) fn resident(&self) -> u64 {
+        self.0.upgrade().map_or(0, |child| child.process.resident())
     }
 }
 
