@@ -156,7 +156,9 @@ async function selectPackage() {
   if (Date.now() - (await fs.stat(checked).catch(() => ({ mtimeMs: 0 }))).mtimeMs < 3600e3) return selected;
   let staging;
   try {
-    const tags = JSON.parse(await npm(["view", "boubou", "dist-tags", "--json", "--prefer-online", "--fetch-retries=0", "--fetch-timeout=5000"], 8000));
+    const answer = JSON.parse(await npm(["view", "boubou", "dist-tags", "--json", "--prefer-online", "--fetch-retries=0", "--fetch-timeout=5000"], 8000));
+    // npm 12 puts the tags in a list.
+    const tags = Array.isArray(answer) && answer.length === 1 ? answer[0] : answer;
     if (!tags || typeof tags !== "object" || Array.isArray(tags) || !version(tags.latest)) throw new Error("npm returned invalid release tags");
     const newest = [tags.latest, tags[channel(selected.version)]]
       .filter((candidate) => eligible(candidate, selected.version))
