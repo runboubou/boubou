@@ -5,7 +5,7 @@ Velopack inside it must not be public on its own, because it does not check for 
 only the approved runner archive, files approved by digest (such as the Mac installer) and plain text may be public.
 This refuses every other format, whatever its name.
 
-The folder must hold the whole release, with the files for other systems and those already uploaded to its draft.
+The folder must hold everything that will be at the version's address, with the files already uploaded there.
 This cannot see a file that the caller leaves out.
 """
 
@@ -16,7 +16,7 @@ from pathlib import Path
 import release
 import stage
 
-RELEASES = "https://github.com/runboubou/boubou/releases/download"
+DOWNLOADS = "https://dl.runboubou.com/windows"  # One folder for each version
 RUNNER, INDEX = "runner.tar.gz", "index.json"  # The names that build_archive.py writes
 TEXT = (".json", ".sha256", ".txt")
 TEXT_LIMIT = 16 * 1024 * 1024
@@ -38,7 +38,7 @@ def check(folder, target, signatures, approved):
     the SHA-256 that their build recorded. It must name the Setup, because an older inventory matches an older Setup.
     The runner's index holds the SHA-256 of its archive.
     """
-    url = f"{RELEASES}/v{stage.cargo_version()}/{release.BOUBOU_SETUP}"
+    url = f"{DOWNLOADS}/{stage.cargo_version()}/{release.BOUBOU_SETUP}"
     stage.require(target == url, f"The download is {target}, not {url}")
     inventory = json.loads(signatures.read_bytes())
     stage.require(inventory["schema_version"] == 1, "Unknown inventory of signatures")

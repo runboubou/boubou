@@ -16,27 +16,23 @@ concurrency:
 
 env:
   TARGET: x86_64-pc-windows-msvc
+  # Players get BouBou-Setup.exe, runner.tar.gz and index.json from <this>/<version>/.
+  DOWNLOADS: https://dl.runboubou.com/windows
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  desktop:
+  tag:
     if: github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-2025
-    timeout-minutes: 25
-    outputs:
-      sha256: ${{ steps.build.outputs.sha256 }}
-      licenses: ${{ steps.build.outputs.licenses }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
       - name: Require the version's tag and passing Quality on main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,9 +47,9 @@ jobs:
         run: |
           set -euo pipefail
           # That workflow runs only for some files. The last commit that changed one of them speaks for this one.
-          mapfile -t paths < <(tr -d '\r' < .github/workflows/qwen-windows.yml | awk -F"'" '
+          mapfile -t paths < <(awk -F"'" '
             /^  push:/ {on = 1; next} /^  [a-z_]+:/ {on = 0}
-            on && /^      - / {print sub(/^!/, "", $2) ? ":(exclude,glob)" $2 : ":(glob)" $2}')
+            on && /^      - / {print sub(/^!/, "", $2) ? ":(exclude,glob)" $2 : ":(glob)" $2}' .github/workflows/qwen-windows.yml)
           test "${#paths[@]}" -gt 0
           for commit in "$(git log -1 --format=%H -- "${paths[@]}")" "$(git rev-parse HEAD)"; do
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen-windows.yml/runs?head_sha=$commit&status=success" \
@@ -62,10 +58,31 @@ jobs:
           done
           echo "No passing run of qwen-windows.yml for this commit. Start one on it, or wait for it." >&2
           exit 1
+
+  # It holds the address and the digest of this run's runner, so it is built after it.
+  desktop:
+    needs: pack-runner
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+      licenses: ${{ steps.build.outputs.licenses }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
       - name: Build the desktop and collect its license texts
         id: build
+        env:
+          BOUBOU_WINDOWS_RUNNER_INDEX_SHA256: ${{ needs.pack-runner.outputs.index }}
+          BOUBOU_WINDOWS_RUNNER_INDEX_SIZE: ${{ needs.pack-runner.outputs.index-size }}
         run: |
           set -euo pipefail
+          export BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL="$DOWNLOADS/${GITHUB_REF_NAME#v}/runner.tar.gz"
+          export BOUBOU_WINDOWS_RUNNER_INDEX_URL="$DOWNLOADS/${GITHUB_REF_NAME#v}/index.json"
           rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
           cargo build --locked --release --target "$TARGET" --bin boubou-desktop
@@ -275,7 +292,7 @@ jobs:
 
   # The runner's Python and language server. The models hold no executable files.
   runtime:
-    needs: desktop # It checks the tag.
+    needs: tag
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -398,6 +415,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       index: ${{ steps.pack.outputs.index }}
+      index-size: ${{ steps.pack.outputs.index-size }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -467,6 +485,7 @@ jobs:
           set -euo pipefail
           python -B desktop/packaging/windows/runtime.py pack signed runner packed | tee -a "$GITHUB_STEP_SUMMARY"
           echo "index=$(sha256sum packed/index.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "index-size=$(stat -c %s packed/index.json)" >> "$GITHUB_OUTPUT"
       - name: Run the signed files on speech
         run: |
           set -euo pipefail
@@ -482,8 +501,7 @@ jobs:
           overwrite: true
 
   # Rehearses the choice of public files with the exact bytes of this run. A job that publishes must run this check
-  # on the whole release, with the Mac files and those already uploaded to a draft, and on the address that the
-  # player's page is about to use.
+  # on everything that the version's folder will hold, and on the address that the player's page is about to use.
   public:
     needs: [sign, check, pack-runner]
     runs-on: ubuntu-24.04
@@ -514,7 +532,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B desktop/packaging/windows/public_files.py public \
-            --target "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou-Setup.exe" \
+            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
             --signatures evidence/windows-signatures.json \
             --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Refuse license texts that are still missing

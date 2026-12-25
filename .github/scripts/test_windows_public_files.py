@@ -19,8 +19,8 @@ from test_windows_installer import APP, Fixture, VERSION, digest, pe_image, stag
 import public_files
 
 SETUP = "BouBou-Setup.exe"
-PATH = f"runboubou/boubou/releases/download/v{VERSION}"
-TARGET = f"https://github.com/{PATH}/{SETUP}"
+PATH = f"windows/{VERSION}"
+TARGET = f"https://dl.runboubou.com/{PATH}/{SETUP}"
 
 
 def zipped(name, data):
@@ -56,7 +56,7 @@ class PublicFiles(unittest.TestCase):
                 (APP, "desktop", proof.app))]}))
         self.runner = tarred("py/python.exe", pe_image(tag=9))
         self.index = json.dumps({"version": 1, "sha256": digest(self.runner)}).encode()
-        # A release's address, so that a web server on `site` answers for GitHub.
+        # The path of the address, so that a web server on `site` answers for it.
         self.site = self.root / "site"
         self.public = self.site / PATH
         self.public.mkdir(parents=True)
@@ -186,8 +186,8 @@ class PublicFiles(unittest.TestCase):
     def test_the_download_must_be_this_version_of_setup(self):
         for target in (
             TARGET.replace(SETUP, stage.SETUP), TARGET.replace(SETUP, SETUP.lower()), TARGET + "?x=1", TARGET + "/",
-            TARGET.replace("https", "http"), TARGET.replace("github.com", "example.com"), "",
-            TARGET.replace(VERSION, "1.2.2"), TARGET.replace(f"download/v{VERSION}", "latest/download"),
+            TARGET.replace("https", "http"), TARGET.replace("dl.runboubou.com", "example.com"), "",
+            TARGET.replace(VERSION, "1.2.2"), TARGET.replace(VERSION, "latest"),
         ):
             with self.subTest(target=target):
                 self.refuse("The download is", target=target)
