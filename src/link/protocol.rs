@@ -80,6 +80,9 @@ pub struct Hello {
     /// Request the microphone's state for each reported press that is held.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic_state: Option<bool>,
+    /// Request to name the talk key in each status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named_key: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
     /// Request `tool_choice` with or without the decision model. An older host ignores this,
@@ -153,6 +156,7 @@ impl Hello {
             event_reply: None,
             talk_key: None,
             mic_state: None,
+            named_key: None,
             tool_choice: None,
             turn_tool_choice: None,
             context_budget: None,
@@ -262,6 +266,9 @@ pub struct Welcome {
     /// The host's status carries `mic` while a reported press is held.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic_state: Option<bool>,
+    /// The host listens for the key that the app's status names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named_key: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -624,7 +631,8 @@ pub struct Status {
     /// The app's decision on the speech input covered by this acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<Review>,
-    /// The key that the app's player holds to talk. Without it, BouBou listens for none.
+    /// The key that the app's player holds to talk, once a welcome confirmed `named_key`.
+    /// Without it, BouBou then listens for none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub talk_key: Option<Button>,
 }
@@ -892,6 +900,7 @@ impl Message {
             object.remove("event_reply");
             object.remove("talk_key");
             object.remove("mic_state");
+            object.remove("named_key");
             object.remove("tool_choice");
             object.remove("turn_tool_choice");
             object.remove("context_budget");
@@ -943,6 +952,7 @@ impl Message {
             "event_reply",
             "talk_key",
             "mic_state",
+            "named_key",
             "turn_tool_choice",
             "exact_instructions",
             "app_reply_length",
@@ -964,10 +974,10 @@ impl Message {
             return Err("review_offers requires app_reply and native decision turns".into());
         }
         if (hello || welcome)
-            && object.contains_key("mic_state")
+            && (object.contains_key("mic_state") || object.contains_key("named_key"))
             && !object.contains_key("talk_key")
         {
-            return Err("mic_state requires talk_key".into());
+            return Err("mic_state and named_key require talk_key".into());
         }
         if (hello || welcome)
             && let Some(flag) = object.get("tool_choice")

@@ -1283,16 +1283,9 @@ fn staged_by(
     (game, host, Stage { step, replaced })
 }
 
-/// Right Ctrl, as the app of these tests names it.
-const TALK_KEY: Button = Button::Key(157);
-
-/// Writes messages of this version. A v2 status names the talk key.
 fn app<const N: usize>(mailbox: &Mailbox, version: u64, mut lines: [Value; N]) {
     for line in &mut lines {
         line["v"] = json!(version);
-        if version == 2 && line["t"] == "status" {
-            line["talk_key"] = json!(TALK_KEY);
-        }
     }
     mailbox.app(&lines);
 }
@@ -3658,7 +3651,6 @@ fn desktop_grant_lapse_fences_before_status_recovery() {
         // A fresh status in the same mailbox pass cannot restore pre-fence evidence.
         let mut fresh = status("k3h9x0qa", 4, welcome);
         fresh["v"] = json!(2);
-        fresh["talk_key"] = json!(TALK_KEY);
         game.link
             .handle(Message::parse(&fresh.to_string()).unwrap(), now);
         let old_press = base + Duration::from_millis(20);
@@ -3697,10 +3689,8 @@ fn desktop_key_pause_resume_invalidates_queued_and_claimed_permission() {
     let mut paused = status("k3h9x0qa", 4, s);
     paused["v"] = json!(2);
     paused["paused"] = json!(true);
-    paused["talk_key"] = json!(TALK_KEY);
     let mut resumed = status("k3h9x0qa", 5, s);
     resumed["v"] = json!(2);
-    resumed["talk_key"] = json!(TALK_KEY);
     game.link
         .handle(Message::parse(&paused.to_string()).unwrap(), now);
     game.link
@@ -3815,7 +3805,6 @@ fn desktop_clock_fault_requires_a_new_status_acknowledgement() {
             let mut line = status("k3h9x0qa", seq, ack);
             line["v"] = json!(2);
             line["paused"] = json!(paused);
-            line["talk_key"] = json!(TALK_KEY);
             game.link
                 .handle(Message::parse(&line.to_string()).unwrap(), Instant::now());
         };
@@ -3889,29 +3878,48 @@ fn desktop_key_requires_preceding_ack_and_is_consumed_once() {
     }
 }
 
+const RIGHT_CTRL: Button = Button::Key(157);
+
 #[test]
-fn an_app_names_changes_and_withdraws_its_talk_key() {
-    for named in [Some(TALK_KEY), Some(Button::Mouse(4)), None] {
+fn an_app_that_asks_names_changes_and_withdraws_its_talk_key() {
+    let side = Button::Mouse(4);
+    for (asks, named) in [
+        (true, Some(RIGHT_CTRL)),
+        (true, Some(side)),
+        (true, None),
+        (false, Some(side)),
+        (false, None),
+    ] {
         let mailbox = Mailbox::new();
-        let (mut game, _host, s) = connected(&mailbox, true);
-        assert_eq!(game.talk_until().unwrap().1, TALK_KEY);
+        let mut greeting = hello("k3h9x0qa");
+        if asks {
+            greeting["named_key"] = json!(true);
+        }
+        let (mut game, _host, s) = connected_by(&mailbox, true, greeting);
+        let name = |game: &mut Game, seq, named: Option<Button>| {
+            let mut line = status("k3h9x0qa", seq, s);
+            line["v"] = json!(2);
+            if let Some(named) = named {
+                line["talk_key"] = json!(named);
+            }
+            let message = Message::parse(&line.to_string()).unwrap();
+            game.link.handle(message, Instant::now());
+        };
+        name(&mut game, 4, Some(RIGHT_CTRL));
+        assert_eq!(game.talk_until().unwrap().1, RIGHT_CTRL);
         game.take_key_reset();
         let sample = past_key_sample();
         let (up, earliest, press, at) = key_times(sample);
         let matcher = &mut game.link.epoch.as_mut().unwrap().key_matcher;
         assert!(matcher.arm(sample));
-        assert!(matcher.report(4, up, at, desktop::key::Sample::now().unwrap()));
+        assert!(matcher.report(5, up, at, desktop::key::Sample::now().unwrap()));
 
-        let mut line = status("k3h9x0qa", 5, s);
-        line["v"] = json!(2);
-        if let Some(named) = named {
-            line["talk_key"] = json!(named);
-        }
-        let message = Message::parse(&line.to_string()).unwrap();
-        game.link.handle(message, Instant::now());
-        assert_eq!(game.talk_until().map(|(_, named, _)| named), named);
+        name(&mut game, 6, named);
+        // Without the request it stays Right Ctrl.
+        let counts = if asks { named } else { Some(RIGHT_CTRL) };
+        assert_eq!(game.talk_until().map(|(_, named, _)| named), counts);
         // Speech and reports of the last key end with it.
-        let same = named == Some(TALK_KEY);
+        let same = counts == Some(RIGHT_CTRL);
         assert_eq!(game.take_key_reset(), !same);
         let claim = game.claim_talk_key(Some(earliest), press, None);
         assert_eq!(claim.is_some(), same);
@@ -3924,7 +3932,10 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
     for version in [1, 2] {
         let mailbox = Mailbox::new();
         let (mut game, mut host) = waiting(&mailbox);
-        let app = |line| app(&mailbox, version, [line]);
+        let app = |mut line: Value| {
+            line["v"] = json!(version);
+            mailbox.app(&[line]);
+        };
         let mut greeting = hello("k3h9x0qa");
         if version == 2 {
             greeting["talk_key"] = json!(true);
@@ -3966,7 +3977,7 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
         let end = epoch.game.as_ref().unwrap().at + STALE;
         assert_eq!(
             game.talk_until(),
-            (version == 2).then_some((App::Named("example"), TALK_KEY, end))
+            (version == 2).then_some((App::Named("example"), RIGHT_CTRL, end))
         );
     }
 }
@@ -3980,7 +3991,7 @@ fn held_speech_lasts_until_the_latest_status_goes_stale_or_pauses() {
     game.tick_with(&mut host, false).unwrap();
     assert_eq!(
         game.talk_until(),
-        Some((App::Named("example"), TALK_KEY, first))
+        Some((App::Named("example"), RIGHT_CTRL, first))
     );
     app(&mailbox, 2, [status("k3h9x0qa", 4, s)]);
     game.tick_with(&mut host, false).unwrap();

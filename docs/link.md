@@ -296,9 +296,9 @@ The name must be in `hello.tools` and the original offers. A function offered wi
 
 The app chooses the key that the user holds to speak, so it can offer that choice in its own settings. While the app is in front, BouBou on Windows watches for this key alone. It also sees the key while an overlay, such as Steam's, takes the app's keys, so the app reports each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. An ordinary launch never confirms it or offers voice. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
 
-Request `"talk_key":true` in a v2 `hello`. Name the key in `status` and send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
+Request `"talk_key":true` and `"named_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
 
-Add `talk_key` to every `status` in which the user can hold the key to speak.
+Once the `welcome` also confirms `"named_key":true`, add `talk_key` to every `status` in which the user can hold the key to speak. Without that confirmation BouBou is older and listens for Right Ctrl. Then leave `talk_key` out, because an older BouBou drops a `status` that has it, and report only Right Ctrl. An app that does not request `named_key` also keeps Right Ctrl.
 
 ```json
 {"v":2,"e":"k3h9x0qa","s":40,"t":"status","ack":3,"gen":2,"paused":false,"state":{},"offered":[],"talk_key":{"key":157}}
@@ -310,7 +310,7 @@ Add `talk_key` to every `status` in which the user can hold the key to speak.
 | `{"mouse":4}` | A mouse button. 1 is left, 2 right, 3 middle, 4 back and 5 forward. |
 | omitted | No key. BouBou watches for none. |
 
-BouBou has no default key and keeps none from an earlier `status`. When the user chooses another key, send a `status` at once. Leave the key out while they type in the app, so a letter in a text box is not speech. A changed or omitted key ends a hold. The next one needs a fresh press after BouBou reads the `status`.
+BouBou keeps no key from an earlier `status`. When the user chooses another key, send a `status` at once. Leave the key out while they type in the app, so a letter in a text box is not speech. A changed or omitted key ends a hold. The next one needs a fresh press after BouBou reads the `status`.
 
 The developer desktop requires one game-observed transition for each unambiguous Windows start and enough evidence that the same press remains down through the observation. Each report can authorize at most one press. A missed press requires a fresh press.
 
@@ -552,7 +552,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object or [app text](#decision-turns) |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
-| v2 `hello.talk_key`, `hello.mic_state`, `status.talk_key`, `key` and `status.mic` | Mailbox only |
+| v2 `hello.talk_key`, `hello.mic_state`, `hello.named_key`, `status.talk_key`, `key` and `status.mic` | Mailbox only |
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts or [app text](#decision-turns) and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. To let [decision turns](#decision-turns) choose an action, put the offered functions in `session.tools` and request the response without overrides. The mailbox handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
