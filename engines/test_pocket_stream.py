@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 # Python does not add this folder with -I, as in CI.
 sys.path.insert(0, str(Path(__file__).parent))
+import numpy as np
 import pocket_speech
 
 voice = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("voice.py"))))
@@ -36,6 +37,9 @@ class Audio:
 
     def numel(self):
         return 1
+
+    def __array__(self, dtype=None, copy=None):
+        return np.array([self.value], dtype)
 
     def clamp(self, low, high):
         return Audio(max(low, min(high, self.value)))
@@ -163,6 +167,59 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "The reading failed"):
             await anext(pcm("error", None))
         self.assertEqual([x async for x in pcm("next", None)], [struct.pack("<h", 16383)])
+
+    async def test_a_reply_starts_without_its_quiet(self):
+        ms = 24
+        block, frame = 32 * ms, 80 * ms
+
+        def line(quiet):
+            speech = np.concatenate((np.full(quiet * ms, 0.0015), np.full(200 * ms, 0.5)))
+            return (speech * np.linspace(0.9, 1, len(speech))).astype(np.float32)  # No two samples are the same.
+
+        class Speaker(Model):
+            language = "english"
+
+            def generate_audio_stream(self, state, text, *, stop):
+                self.drained = False
+                for self.made in range(frame, len(self.line) + frame, frame):
+                    yield self.line[self.made - frame:self.made]
+                self.drained = True
+
+            def process(self, item):
+                return self.model.generate_audio_stream(None, item.text)
+
+        speaker = Speaker()
+        speaker.model = speaker
+        voice.finish_pocket_streams(speaker, threading.Event(), None)
+
+        def say(key, speech):
+            speaker.line = speech
+            return speaker.process(SimpleNamespace(text="Hello.", response_key=key))
+
+        def check(key, speech, expected):
+            np.testing.assert_array_equal(np.concatenate(list(say(key, speech))), expected)
+
+        for quiet in (80, 81, 130, 160, 209, 210, 211, 240, 1200):  # The sound can start anywhere in a frame.
+            whole = line(quiet)
+            trimmed = np.concatenate((whole[:block], whole[max(block, (quiet - 50) * ms):]))
+            check(quiet, whole, trimmed)
+            check(quiet, whole, whole)  # In the same reply, it is the pause between two sentences.
+            check(None, whole, trimmed)  # A reading without a key is a whole text.
+        check(None, line(79), line(79))
+        self.assertEqual(sum(map(len, say(None, np.full(5 * frame, 0.0015)))), block + frame)
+
+        # The first block and the first sound go out as soon as Pocket has made them.
+        blocks = say(None, line(410))
+        self.assertEqual((len(next(blocks)), speaker.made), (block, frame))
+        self.assertEqual((max(map(max, (next(blocks), next(blocks)))) > 0.4, speaker.made), (True, 6 * frame))
+
+        # A reader that leaves, before the first sound or after it, still lets Pocket's stream run to its end.
+        for heard in (1, 3, 4):
+            blocks = say(None, line(410))
+            for _ in range(heard):
+                next(blocks)
+            blocks.close()
+            self.assertTrue(speaker.drained, heard)
 
     async def test_disconnect_holds_lease_until_worker_exits_and_next_stop_is_fresh(self):
         model = Model()

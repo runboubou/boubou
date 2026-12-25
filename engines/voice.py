@@ -995,6 +995,36 @@ def _raise_to_24k(voice):
     voice.process = speak
 
 
+def skip_quiet(chunks):
+    """Shorten the quiet before the first sound. Pocket makes 0.2 to 1.2 s of it, depending on the voice.
+
+    The first block still goes out at once, and so does each chunk from the first sound on."""
+    import numpy as np
+
+    block, before = SPEECH_RATE * 32 // 1000, SPEECH_RATE // 20
+    quiet = None
+    for chunk in chunks:
+        # Pocket's quiet peaks at 0.0015. A soft "h" or "f" can start below 0.002, so keep 50 ms before it.
+        sound = np.flatnonzero(np.abs(np.asarray(chunk)) > 0.002)
+        if sound.size:
+            start = sound[0] - before
+            if quiet is not None:
+                if start < 0:
+                    yield quiet[start:]
+                chunk = chunk[max(0, start):]
+            yield chunk
+            # "yield from" would close Pocket's stream with this one, before speak() can drain it.
+            for chunk in chunks:
+                yield chunk
+            return
+        if quiet is None:
+            yield chunk[:block]
+            chunk = chunk[block:]
+        quiet = chunk
+    if quiet is not None:
+        yield quiet
+
+
 # Pocket splits only at the plain marks.
 WIDE_MARKS = str.maketrans("。｡．！？，、；：", "...!?,,;:")
 CLOSERS = "\"'”’)\\]»」』）】》"
@@ -1032,7 +1062,8 @@ def pocket_pieces(split, prepare, tokenizer, text, max_tokens, *args, **options)
 
 
 def finish_pocket_streams(voice, stop, on_failure):
-    """Split text for Pocket, and keep its workers attached to the sentence even if its handler stops reading."""
+    """Split text for Pocket, start each reply without its quiet, and keep the workers attached to the sentence even
+    if the handler stops reading."""
     import logging
     from functools import partial
     from queue import Queue
@@ -1051,7 +1082,7 @@ def finish_pocket_streams(voice, stop, on_failure):
     # The name of a Pocket config starts with its language.
     english = voice.language.startswith("english")
     started, workers = Queue(), []
-    frames = None
+    frames = reply = begun = None
 
     def track(worker):
         def run(*args, **kwargs):
@@ -1074,12 +1105,17 @@ def finish_pocket_streams(voice, stop, on_failure):
         workers.append(started.get())
 
     def audio(state, text, *args, **kwargs):
-        nonlocal frames
+        nonlocal frames, begun
         frames = stream(state, spell_digits(text) if english else text, *args, stop=stop, **kwargs)
-        return frames
+        # The quiet before a later sentence of the same reply is its pause. A reading without a key is whole.
+        if reply is not None and reply == begun:
+            return frames
+        begun = reply
+        return skip_quiet(frames)
 
     def speak(item):
-        nonlocal frames
+        nonlocal frames, reply
+        reply = item.response_key
         try:
             yield from process(item)
         except Exception:
