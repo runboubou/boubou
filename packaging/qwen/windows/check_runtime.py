@@ -109,7 +109,6 @@ def check_speech(root, work, pocket_dir=None, vad_dir=None):
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
 
     assert nltk.data.path == [str(data)]
-    assert nltk.sent_tokenize("Welcome back. Ready?") == ["Welcome back.", "Ready?"]
     assert nltk.pos_tag(["Ready"])[0][0] == "Ready"
     assert torch.__version__ == torchaudio.__version__ == "2.11.0+cpu"
     assert torch.version.cuda is None

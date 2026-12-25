@@ -255,7 +255,7 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertEqual(python.read_bytes(), b"installed")
 
     def test_nltk_rejects_a_junction_before_listing_it(self):
-        junction = self.output / "tokenizers/punkt_tab/english"
+        junction = self.output / "taggers/averaged_perceptron_tagger_eng/english"
         junction.mkdir(parents=True)
         lstat = Path.lstat
 

@@ -45,6 +45,8 @@ request loads no real model. Those run later:
   start [windows-sound.yml](.github/workflows/windows-sound.yml) on your branch
   with `gh workflow run windows-sound.yml --ref <branch>`. It listens to a
   virtual output.
+  [mac-updates.yml](.github/workflows/mac-updates.yml) shows how Sparkle
+  updates a tiny test app on a Mac. BouBou does not use Sparkle yet.
 
 Three ignored tests stay on a real Mac: `speaker_echo_probe` needs speakers and
 a microphone, and the long Liquid conversation and context renewal tests are too
