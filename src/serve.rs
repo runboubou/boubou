@@ -1721,7 +1721,6 @@ impl Door {
             eprintln!("{}\r", Ink::detect().event('○', gone));
         }
         while !stopped.load(Ordering::SeqCst) {
-            crate::update::notice();
             if let Ok(guest) = self.arrivals.recv_timeout(WAITING) {
                 cancel_menu();
                 self.returning.set(true);

@@ -54,29 +54,9 @@ def regular(path):
 
 
 def read_json(path):
-    require(regular(path), "package manifest is not a regular file")
+    require(regular(path), "manifest is not a regular file")
     with path.open("rb") as file:
         return json.load(file)
-
-
-def package(executable, *, platform="darwin-arm64"):
-    require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
-    # npm's .bin/boubou points to boubou/cli.cjs; Node resolves the platform
-    # package from its own node_modules or the containing node_modules.
-    launcher = executable.resolve(strict=True)
-    require(regular(launcher) and launcher.name == "cli.cjs", "expected the installed npm launcher")
-    own = read_json(launcher.parent / "package.json")
-    require(own.get("name") == "boubou" and isinstance(own.get("version"), str) and own["version"], "invalid launcher package")
-    name = f"boubou-{platform}"
-    for node_modules in (launcher.parent / "node_modules", launcher.parent.parent):
-        native = node_modules / name
-        if not (native / "package.json").is_file():
-            continue
-        metadata = read_json(native / "package.json")
-        require(metadata.get("name") == name and metadata.get("version") == own["version"], "platform package does not match launcher")
-        require(regular(native / "boubou"), "missing packaged native executable")
-        return native / "qwen"
-    raise SmokeError(f"missing candidate {platform} platform package")
 
 
 def selected_models(manifest, *, receipts=False):
@@ -288,7 +268,7 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
     if offline:
         args.append("--offline")
     env = (os.environ if env is None else env).copy()
-    env.update(BOUBOU_HOME=str(cache), BOUBOU_NO_UPDATE_CHECK="1", BOUBOU_UPDATE_CHECKED="1")
+    env.update(BOUBOU_HOME=str(cache))
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
     if on_spawn is not None:
         on_spawn(process.pid)
@@ -351,7 +331,7 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--boubou", required=True, type=Path, help="absolute installed npm boubou executable")
+    parser.add_argument("--boubou", required=True, type=Path, help="absolute path of boubou in an unpacked archive")
     parser.add_argument("--cache", required=True, type=Path, help="absolute isolated cold cache directory")
     parser.add_argument("--wav", required=True, type=Path, help="absolute synthetic WAV path")
     parser.add_argument("--platform", choices=("darwin-arm64", "linux-x64"), default="darwin-arm64")
@@ -364,7 +344,7 @@ def main():
     linux = args.platform == "linux-x64"
     if linux:
         require(host_platform.system() == "Linux" and host_platform.machine() == "x86_64", "Linux x86-64 is required")
-    qwen = package(args.boubou, platform=args.platform)
+    qwen = args.boubou.resolve(strict=True).parent / "qwen"
     manifest = read_json(qwen / "models.json")
     expected = linux_selected_models(manifest) if linux else selected_models(manifest)
     cache = cold_cache(args.cache, read_json(qwen / "runtime.json"), platform=args.platform)

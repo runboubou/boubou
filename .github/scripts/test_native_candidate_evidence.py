@@ -35,7 +35,7 @@ def pages():
             job(5, 'native_cli (ubuntu-24.04, linux-x64)', 'ubuntu-24.04', [step(e.RELOCATION)])]
     for i in range(2):
         steps = [step('Verify native shard ' + str(i)), step(e.PREPARE), step(e.PULL),
-                 step(e.INFERENCE), step(e.NPM, 'skipped')]
+                 step(e.INFERENCE)]
         if i == 0:
             steps.append(step(e.RESTART))
         jobs.append(job(6 + i, 'inference (truncated...)', 'macos-15', steps))
@@ -44,7 +44,7 @@ def pages():
 
 
 def check_jobs(value):
-    return e.validate_jobs(value, run_id=10, attempt=1, checkout_sha=SHA, shards=SHARDS, reused='false')
+    return e.validate_jobs(value, run_id=10, attempt=1, checkout_sha=SHA, shards=SHARDS)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -118,13 +118,9 @@ class EvidenceTests(unittest.TestCase):
         split = pages(); split[1]['jobs'][1]['steps'].remove(step(e.PULL)); split[1]['jobs'][2]['steps'].append(step(e.PULL)); cases.append(split)
         no_restart = pages(); no_restart[1]['jobs'][1]['steps'].remove(step(e.RESTART)); cases.append(no_restart)
         bad_marker = pages(); bad_marker[1]['jobs'][2]['steps'][0]['name'] = 'Verify native shard 0'; cases.append(bad_marker)
-        wrong_npm = pages(); wrong_npm[1]['jobs'][1]['steps'][4]['conclusion'] = 'success'; cases.append(wrong_npm)
         for case in cases:
             with self.subTest(case=case), self.assertRaises(e.EvidenceError):
                 check_jobs(case)
-        with self.assertRaises(e.EvidenceError):
-            e.validate_jobs(pages(), run_id=10, attempt=1, checkout_sha=SHA, shards=SHARDS, reused='true')
-
 
 class AssemblyTests(unittest.TestCase):
     def test_real_archives_and_controlled_rest(self):
@@ -132,16 +128,16 @@ class AssemblyTests(unittest.TestCase):
         fixture = native.Candidate('runTest')
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.build('--format', 'native', '--qwen', str(fixture.qwen), '--linux', str(fixture.linux), node=False)
+        fixture.build('--qwen', str(fixture.qwen), '--linux', str(fixture.linux))
         version = native.VERSION
-        config = {'version': version, 'tag': 'v' + version, 'format': 'native', 'shards': SHARDS,
-                  'reused': 'false', 'archives': str(fixture.archives),
+        config = {'version': version, 'tag': 'v' + version, 'shards': SHARDS,
+                  'archives': str(fixture.dest),
                   'linux_binary_sha256': native.smoke.sha256(fixture.linux / 'boubou'),
                   'artifacts': {key: {'id': i, 'digest': PRODUCER_ZIP}
                                 for i, key in enumerate(('linux', 'native', 'runner'), 20)},
                   'platforms': {}}
         for platform, source in [('darwin-arm64', fixture.qwen), ('linux-x64', fixture.linux / 'qwen')]:
-            archive = fixture.archives / f'boubou-{version}-{platform}.tar.gz'
+            archive = fixture.dest / f'boubou-{version}-{platform}.tar.gz'
             config['platforms'][platform] = {'archive_sha256': native.smoke.sha256(archive),
                 'locks': ' '.join(native.smoke.sha256(source / name) for name in ('runtime.json', 'models.json'))}
         env = {'GITHUB_REPOSITORY': 'a/b', 'GITHUB_RUN_ID': '10', 'GITHUB_RUN_ATTEMPT': '1',

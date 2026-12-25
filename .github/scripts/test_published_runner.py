@@ -31,14 +31,16 @@ class Find(unittest.TestCase):
         empty = {"tag_name": "v3", "draft": False, "assets": []}
         self.assertEqual(p.find([empty, other, RELEASE], "a/b", SHA, len(BUILT)), URL)
 
-    def test_refuses_missing_or_inconsistent_assets(self):
+    def test_finds_nothing_without_an_identical_public_runner(self):
         for release in (changed(draft=True), changed({"digest": None}), changed({"digest": "sha256:" + "0" * 64}),
-                        changed({"name": "boubou-qwen-runner-1-linux-x64.tar.gz"}), changed({"state": "starter"}),
-                        changed({"size": 1}), changed({"browser_download_url": URL + "x"})):
-            with self.subTest(release=release), self.assertRaises(p.RunnerError):
-                p.find([release], "a/b", SHA, len(BUILT))
-        with self.assertRaises(p.RunnerError):
-            p.find([], "a/b", SHA, len(BUILT))
+                        changed({"name": "boubou-qwen-runner-1-linux-x64.tar.gz"})):
+            with self.subTest(release=release):
+                self.assertIsNone(p.find([release], "a/b", SHA, len(BUILT)))
+
+    def test_refuses_inconsistent_assets(self):
+        for asset in ({"state": "starter"}, {"size": 1}, {"browser_download_url": URL + "x"}):
+            with self.subTest(asset=asset), self.assertRaises(p.RunnerError):
+                p.find([changed(asset)], "a/b", SHA, len(BUILT))
 
 
 class Publish(unittest.TestCase):
@@ -93,6 +95,10 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.publish(), self.url)
         self.assertEqual(json.loads(self.manifest.read_text()), {**self.runtime, "url": self.url})
         self.assertEqual({path.name for path in self.output.iterdir()}, {"runner.tar.gz", "runtime.json"})
+
+    def test_a_new_runner_keeps_its_own_address(self):
+        self.assertIsNone(p.publish(self.output, "a/b", []))
+        self.assertEqual(json.loads(self.manifest.read_text()), self.runtime)
 
     def test_refuses_an_address_without_ranges(self):
         self.ranges = False

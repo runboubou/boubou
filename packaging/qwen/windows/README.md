@@ -186,7 +186,14 @@ building, or none:
 
 A wrong value fails the build. Both addresses must use HTTPS, except in a debug
 build. Without the variables, an ordinary launch prepares nothing and answers no
-game. No workflow sets them yet, so this includes the signed installer.
+game.
+
+[windows-installer.yml](../../../.github/workflows/windows-installer.yml) signs and
+packs the runner first, and then builds the app for exactly that runner at
+`https://dl.runboubou.com/windows/<version>/`. To publish a version, upload
+`BouBou-Setup.exe`, `runner.tar.gz` and `index.json` of one run there, and never
+change them: an app refuses the runner of another run. The archive is over 5 GiB, so
+Cloudflare R2 needs a multipart upload.
 
 The app checks the PC first and requests nothing if BouBou cannot run on it. It
 then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a
