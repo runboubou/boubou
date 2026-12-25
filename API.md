@@ -370,6 +370,24 @@ From then on, the system message of a `response.create` with `conversation: "non
 
 Spoken replies and text replies in the conversation keep all their rules. See the [Realtime mapping](docs/link.md#realtime-mapping) for a request that also leaves out the history. The [local game link](docs/link.md#use-your-instructions-exactly) has the same setting.
 
+## Reply language
+
+On modular profiles, Boubou tells the model to reply in the voice's language, or in the language of the user's latest message on the profiles that follow it. A sentence in your `instructions`, such as "Always answer in English.", often does not change that. Choose the language with a setting instead:
+
+```json
+{"type":"session.update","session":{"type":"realtime","reply_language":"en"}}
+```
+
+Wait for `"reply_language_confirmed":true` in `session.updated`. Older runners may echo the field without that receipt. From then on, `session.reply_language` in every `session.updated` is the setting in effect. The setting belongs to this session. An update without the field keeps it, and `null` restores the default. After `null`, Kokoro can keep its last voice until the user speaks.
+
+The value is one language code that the running voice speaks. Case and surrounding spaces do not matter. Kokoro takes `en`, `es`, `fr`, `it` and `pt`, and on a Mac also `hi`, `ja` and `zh`. A voice with one fixed language takes only that one. Any other value returns `invalid_value` for `session.reply_language`. The message lists the codes that work, and the whole event changes nothing.
+
+The setting covers all replies requested after it, spoken or as text, to speech, typed messages and tool results, also with other `instructions` in `response.create`. The voice reads them in that language. The model can still miss it now and then.
+
+The one exception is a text reply with [exact instructions](#exact-instructions). It gets no rule at all, so name the language in its `instructions`. You can use both settings in one session, and `session.updated` shows both.
+
+This is not `session.audio.input.transcription.language`, which is about what the user speaks.
+
 ## Length of spoken replies
 
 On modular profiles, Boubou tells the model to keep spoken replies to one or two sentences unless the user asks for more. To decide the length in your own `instructions`, for example to have a whole passage read out, leave that rule out:

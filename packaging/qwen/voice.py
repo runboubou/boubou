@@ -60,6 +60,8 @@ class _PromptFlags(NamedTuple):
     decision_turns: bool = False
     exact_instructions: bool = False
     app_reply_length: bool = False
+    # The code of the language that the app chose.
+    reply_language: str | None = None
 
 
 _prompt_flags = ContextVar("prompt_flags", default=_PromptFlags())
@@ -70,9 +72,10 @@ def flags_for_prompt(session, response):
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
     isolated_text = is_out_of_band(response) and not response_wants_audio(response)
-    return _PromptFlags(getattr(session, "decision_turns", False),
-                        isolated_text and getattr(session, "exact_instructions", False),
-                        getattr(session, "app_reply_length", False))
+    exact = isolated_text and getattr(session, "exact_instructions", False)
+    # fit_context() counts an update before negotiate() has normalized its code.
+    return _PromptFlags(getattr(session, "decision_turns", False), exact, getattr(session, "app_reply_length", False),
+                        None if exact else actions.language_code(getattr(session, "reply_language", None)))
 
 
 def pocket(voice):
@@ -274,6 +277,14 @@ def reply_rule(model_id, options, extra=()):
         else:
             language = "English"
     return f"Always reply in {language}."
+
+
+def only_language(tts, rule):
+    """The code of the one language that the voice speaks, or None if it reads each reply in the reply's own."""
+    from speech_to_speech.speech_languages import normalize_language
+
+    name = re.fullmatch(r"Always reply in (.+)\.", rule)
+    return normalize_language(name[1]) if name and tts not in ("kokoro", "supertonic") else None
 
 
 def arguments(model_id, cache, manifest, work):
@@ -1953,6 +1964,8 @@ def order_replies(unit, link_line=None):
                     if isinstance(output, LLMResponseChunk):
                         # The output processor stores the detected reply language on the live session.
                         output.runtime_config = runtime
+                        if language := request._boubou_prompt_flags.reply_language:
+                            output.selected_language = language  # The voice reads the reply in it.
                     yield output
             if end is not None and not end.error and finish_reason == "length" and not cancelled():
                 end.status, end.reason = "incomplete", "max_output_tokens"
@@ -2681,7 +2694,7 @@ def fit_context(dispatch):
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
     SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities",
-              "context_budget"}
+              "context_budget", "reply_language"}
 
     def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.
@@ -2740,9 +2753,9 @@ def fit_context(dispatch):
             token = _prompt_flags.set(flags_for_prompt(config.session, response))
             try:
                 model._apply_config(chat, instructions, response_wants_audio(chosen))
+                return actions.preview(model, chat, config, response, is_out_of_band(response))
             finally:
                 _prompt_flags.reset(token)
-            return actions.preview(model, chat, config, response, is_out_of_band(response))
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
@@ -2784,9 +2797,9 @@ def fit_context(dispatch):
             model._apply_instructions(
                 chat, instructions, tools, choice, None, spoken,
                 current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
+            messages = actions.mlx_messages(chat.to_transformers_chat)
         finally:
             _prompt_flags.reset(token)
-        messages = actions.mlx_messages(chat.to_transformers_chat)
         if private is not None:
             return actions.mlx_prompt(model, messages, functions, private), actions.limit(config, response)
         reserve, _ = actions.mlx_budget(config, response, model.reply_ceiling)
@@ -2856,9 +2869,9 @@ def fit_context(dispatch):
             token = _prompt_flags.set(flags_for_prompt(config.session, response))
             try:
                 model._apply_config(active, instructions, spoken)
+                return actions.preview(model, active, config, response, False, selected=selected)
             finally:
                 _prompt_flags.reset(token)
-            return actions.preview(model, active, config, response, False, selected=selected)
 
         async def check_owner():
             status = ownership()
@@ -3240,7 +3253,22 @@ def trust_heard_position(dispatch):
     return route
 
 
-def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False):
+def reply_languages(unit, language):
+    """The codes that an app can choose as `reply_language`: only `language` if the voice always speaks that one."""
+    from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+
+    if language is None:
+        service = unit.service
+        codes = set(service.tts_language_capabilities.languages or service.tts_supported_languages or ())
+        if any(getattr(handler, "backend", None) == "kokoro" for handler in unit.handlers):
+            codes -= {"hi", "ja", "zh"}  # Only the Mac's Kokoro has voices for these.
+    else:
+        codes = {language}
+    return sorted(codes & WHISPER_LANGUAGE_TO_LLM_LANGUAGE.keys())
+
+
+def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False, language="en"):
+    """`language` is the only one that the voice speaks, or None if it speaks several."""
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
 
@@ -3275,6 +3303,8 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False
             console.print = lambda *args, **kwargs: None
             set_log_transcripts(False)
         for unit in pool:
+            if (service := getattr(unit, "service", None)) is not None:
+                service.reply_languages = reply_languages(unit, language)
             if not order_replies(unit, link_line):
                 decision_dir = None
             if not link_key and not ordered:
@@ -3334,8 +3364,9 @@ def set_spoken_rules():
 
 
 def set_reply_language(rule, *, kokoro=False):
-    """Install before the handlers import the builders. An opt-in speech recognition
-    hint supplies the rule for that turn. Text and unrecognized speech use the profile."""
+    """Install before the handlers import the builders. An app's `reply_language` takes the place of
+    `rule`. Otherwise an opt-in speech recognition hint supplies the rule for that turn. Text and
+    unrecognized speech use the profile."""
     from speech_to_speech.LLM import text_prompt, voice_prompt
 
     def with_language(build, *, spoken=False):
@@ -3343,6 +3374,9 @@ def set_reply_language(rule, *, kokoro=False):
             flags = _prompt_flags.get()
             if flags.exact_instructions:
                 return session_prompt
+            chosen = chosen_language()
+            if chosen:
+                language_name = None
             # Both builders strip the session prompt. Insert the app's original
             # text after formatting, leaving the tools and channel rules alone.
             template = build("{session_prompt}", language_name=language_name, **kwargs)
@@ -3352,19 +3386,30 @@ def set_reply_language(rule, *, kokoro=False):
                 tools = DECISION_TOOLS if flags.decision_turns else USER_TOOLS
                 template = f"{template.rstrip()}\n{tools}\n"
             text = template.replace("{session_prompt}", session_prompt, 1)
-            return text if language_name else f"{text.rstrip()}\n- {rule}\n"
+            return text if language_name else (
+                f"{text.rstrip()}\n- {f'Always reply in {chosen}.' if chosen else rule}\n")
         return prompt
 
     voice_prompt.build_voice_system_prompt = with_language(voice_prompt.build_voice_system_prompt, spoken=True)
     text_prompt.build_text_system_prompt = with_language(text_prompt.build_text_system_prompt)
-    if kokoro and rule in (KOKORO_RULE, "Always reply in English."):
-        repeat_kokoro_rule(rule)
+    repeat_reply_language(rule if kokoro and rule in (KOKORO_RULE, "Always reply in English.") else None)
 
 
-def repeat_kokoro_rule(rule):
-    """Ask for English right after a message in a script that no Kokoro voice reads, such as Korean. After one
-    in a script that shows its language, such as Chinese, ask for that language if `rule` allows it. The model
-    can miss `rule`, which comes before the whole conversation, and go on in the language of earlier replies.
+def chosen_language():
+    """The name of the app's `reply_language` for the prompt being built, or None."""
+    from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+
+    name = WHISPER_LANGUAGE_TO_LLM_LANGUAGE.get(_prompt_flags.get().reply_language)
+    return name and name.title()
+
+
+def repeat_reply_language(rule):
+    """Ask for the app's `reply_language` right after the user's latest message. The model can miss the same rule
+    in the system message, which comes before the whole conversation, and go on in the language of earlier replies.
+
+    Without that setting, only Kokoro's `rule` is repeated. Ask for English after a message in a script that no
+    Kokoro voice reads, such as Korean. After one in a script that shows its language, such as Chinese, ask for
+    that language if `rule` allows it.
 
     Only the prompt of a reply gets this, for speech and text alike. The history keeps the
     message as it was. The system message does not change, so the model server can reuse all before the message.
@@ -3373,8 +3418,9 @@ def repeat_kokoro_rule(rule):
 
     def with_rule(serialize):
         def messages(chat, *args, **kwargs):
-            system = chat.init_chat_message
-            if not system or not any(f"- {rule}" in (part.text or "") for part in system.content):
+            system, chosen = chat.init_chat_message, chosen_language()
+            if not chosen and not (rule and system and any(
+                    f"- {rule}" in (part.text or "") for part in system.content)):
                 return serialize(chat, *args, **kwargs)
             chat = chat.copy()
             for i, item in reversed(list(enumerate(chat.buffer))):
@@ -3384,7 +3430,7 @@ def repeat_kokoro_rule(rule):
                 text = " ".join(item.content[n].text for n in words)
                 if not text.strip() or text.startswith((CONTEXT_MARK, EVENT_MARK)):
                     continue
-                line = ("Reply in English." if needs_english(text) else
+                line = (f"Reply in {chosen}." if chosen else "Reply in English." if needs_english(text) else
                         SAME_LANGUAGE if rule == KOKORO_RULE and shows_language(text) else None)
                 if line:
                     content = list(item.content)
@@ -5005,8 +5051,8 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
             options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
-        set_reply_language(reply_rule(model, options, extra),
-                           kokoro=(option(extra, "--tts") or option(options, "--tts")) == "kokoro")
+        rule, tts = reply_rule(model, options, extra), option(extra, "--tts") or option(options, "--tts")
+        set_reply_language(rule, kokoro=tts == "kokoro")
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         # That import points PyTorch's cache at the installed package. Correct it before the calls below:
         # they import modules that create the folder at once, and the runner would fail its integrity check.
@@ -5021,7 +5067,7 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         speak_by_sentence()
         use_listener(listener)
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None),
-                        pictures=takes_pictures(options, extra))
+                        pictures=takes_pictures(options, extra), language=only_language(tts, rule))
         set_spoken_rules()
         end_input_on_request()
         speak_at_24k()

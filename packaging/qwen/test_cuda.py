@@ -4695,6 +4695,130 @@ class Context(Fixture):
             self.assertEqual(sent[0], f"{message}\n\n{line}")
             self.assertEqual(sum(line in text for text in sent), 1)
 
+    def check_chosen_language(self, rule, *, kokoro):
+        from speech_to_speech.pipeline.events import TranscriptionCompletedEvent
+        from speech_to_speech.pipeline.messages import TTSInput
+
+        chinese, line, text = "北京的冬天冷吗？", "Reply in Spanish.", {"output_modalities": ["text"]}
+        isolated = {"conversation": "none", "input": [self.user(chinese)], **text}
+
+        def choose(**settings):
+            receipt, = self.send("session.update", session={"type": "realtime", **settings})
+            self.assertEqual(receipt.type, "session.updated")
+            return receipt
+
+        def sent(generate=self.prompted):
+            """The system message and the user messages of the queued reply, which are also the ones counted."""
+            generate()
+            system, *rest = self.replies()[-1]["input"]
+            return system["content"][0]["text"], [
+                part["text"] for item in rest if item.get("role") == "user" for part in item["content"]]
+
+        def ask(*items, **response):
+            for item in items:
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(item))
+            self.accept("response.create", "response.created", response=response)
+            return sent()
+
+        self.keep_prompt_rules(rule, kokoro=kokoro)
+        for link in (False, True):
+            with self.subTest(link=link):
+                self.connect("remembered", link=link, instructions="You are Mara. Always answer in Korean.")
+                self.service.reply_languages = ["en", "es"]
+                voiced, process = [], self.processor.process
+
+                def track(output):
+                    for item in process(output):
+                        if isinstance(item, TTSInput):
+                            voiced.append(item.tts_language_code)
+                        yield item
+
+                self.processor.process = track
+                requests = ({}, text, {"instructions": "Rhyme."}, {"conversation": "none"}, isolated)
+                ask(chinese)
+                before = [ask(**response) for response in requests]
+                self.assertEqual(set(voiced), {None})
+                choose(reply_language="es")
+                voiced.clear()
+                after = [ask(**response) for response in requests]
+                for (old, _), (system, users) in zip(before, after):
+                    self.assertEqual(system, old.replace(f"- {rule}", "- Always reply in Spanish."))
+                    self.assertEqual(users[0], f"{chinese}\n\n{line}")
+                    self.assertEqual("".join(users).count("Reply in "), 1)
+                self.assertEqual(voiced, ["es"] * 3)  # Text needs no voice.
+                # An update without the field keeps it. Only the latest words of the user get the line.
+                choose(tools=[])
+                context = f"{self.STATE} It is night."
+                self.assertEqual(ask("And in summer?", context),
+                                 (after[0][0], [chinese, f"And in summer?\n\n{line}\n{context}"]))
+                self.assertNotIn(line, str(self.state.runtime_config.chat.to_responses_api_chat()))
+                # It also wins over the language that was heard, for the prompt and the voice.
+                self.model.enable_lang_prompt = True
+                self.service.dispatch_pipeline_event(self.session, TranscriptionCompletedEvent(
+                    transcript=chinese, language_code="zh"))
+                system, users = sent()
+                self.assertEqual((system, users[-1], voiced[-1]), (after[0][0], f"{chinese}\n\n{line}", "es"))
+                self.model.enable_lang_prompt = False
+                # Exact instructions stay exact. All other replies keep the language.
+                receipt = choose(exact_instructions=True)
+                self.assertEqual((receipt.session.reply_language, receipt.session.exact_instructions), ("es", True))
+                self.assertEqual(ask(**isolated), ("You are Mara. Always answer in Korean.", [chinese]))
+                system, users = ask("Hello.")
+                self.assertEqual((system, users[-1]), (after[0][0], f"Hello.\n\n{line}"))
+                choose(exact_instructions=False)
+                # A queued reply keeps the prompt that was counted.
+                self.accept("response.create", "response.created", response=isolated)
+                choose(reply_language=None)  # Counts the request after this one.
+                self.assertEqual(sent(self.events), after[-1])
+                # Without the setting, all is as before.
+                self.assertEqual(ask(**isolated), before[-1])
+                self.assertEqual(ask()[0], before[0][0])
+
+    def test_a_chosen_reply_language_takes_the_place_of_the_rule(self):
+        self.check_chosen_language("Always reply in English.", kokoro=False)
+
+    def test_a_chosen_reply_language_takes_the_place_of_the_english_rule_of_kokoro(self):
+        self.check_chosen_language("Always reply in English.", kokoro=True)
+
+    def test_a_chosen_reply_language_takes_the_place_of_the_rule_that_follows_the_user(self):
+        self.check_chosen_language(cuda.voice.KOKORO_RULE, kokoro=True)
+
+    def test_a_reply_language_that_makes_the_request_too_long_is_refused(self):
+        self.keep_prompt_rules()
+        self.connect(instructions="You are Mara.")
+        self.service.reply_languages = ["en", "es"]
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello."))
+
+        def count(**request):
+            text = json.dumps(request)
+            return 10 ** 6 if "Always reply in Spanish." in text and "Hello.\\n\\nReply in Spanish." in text else 100
+
+        with patch.object(self.model.client, "count_tokens", side_effect=count):
+            for code in ("es", " ES "):
+                self.refuse("session.update", "session", session={"type": "realtime", "reply_language": code})
+            self.accept("session.update", "session.updated", session={"type": "realtime", "reply_language": "en"})
+            self.accept("response.create", "response.created")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertIn("Always reply in English.", self.replies()[-1]["input"][0]["content"][0]["text"])
+
+    def test_a_reply_to_a_tool_result_keeps_the_chosen_language(self):
+        self.keep_prompt_rules()
+        self.connect("action", instructions="You are Mara.")
+        self.service.reply_languages = ["en", "es"]
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [self.NOTE], "reply_language": "es"})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow me."))
+        self.accept("response.create", "response.created", response={"tool_choice": "required"})
+        call, = (event for event in self.events() if event.type == "response.function_call_arguments.done")
+        self.assertIn("Follow me.\\n\\nReply in Spanish.", json.dumps(self.replies()[-1]))
+        self.accept("conversation.item.create", "conversation.item.created", item={
+            "type": "function_call_output", "call_id": call.call_id, "output": "done"})
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        self.assertTrue(self.prompted().endswith("\n- Always reply in Spanish.\n"))
+        users = [item["content"][0]["text"] for item in self.replies()[-1]["input"] if item.get("role") == "user"]
+        self.assertEqual(users[0], "Follow me.\n\nReply in Spanish.")
+        self.assertEqual("".join(users).count("Reply in Spanish."), 1)
+
     def test_only_a_rule_that_asks_kokoro_for_english_is_repeated(self):
         """The default profile, the only one here, always asks for English."""
         english = "Always reply in English."
