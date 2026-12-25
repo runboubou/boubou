@@ -4392,9 +4392,10 @@ class Context(Fixture):
                     self.user("[System message]\nThe bridge is shut.\n[/System message]"), self.user("Can I cross?")))
 
     def test_each_sentence_is_spoken_on_its_own_and_before_a_call(self):
-        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm, utils
         from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
 
+        self.enterContext(patch.object(utils, "sent_tokenize_preserving_markdown_code", str))
         self.enterContext(patch.object(llm, "sent_tokenize_preserving_markdown_code", None))
         with self.assertRaisesRegex(RuntimeError, "sentence splitter changed"):
             cuda.voice.speak_by_sentence()

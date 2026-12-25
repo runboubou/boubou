@@ -1277,9 +1277,9 @@ class SpeechPieces(unittest.TestCase):
 
     def loops(self):
         """The runners' own loops with Boubou's splitter, and without the removal of Markdown."""
-        from speech_to_speech.LLM import base_openai_compatible_language_model, language_model
+        from speech_to_speech.LLM import base_openai_compatible_language_model, language_model, utils
 
-        for module in (base_openai_compatible_language_model, language_model):
+        for module in (base_openai_compatible_language_model, language_model, utils):
             for name in ("sent_tokenize_preserving_markdown_code", "remove_markdown", "remove_unspeechable"):
                 self.enterContext(patch.object(module, name, str))
         voice.speak_by_sentence()

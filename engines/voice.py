@@ -825,7 +825,7 @@ def speak_by_sentence():
 
     # Later imports take the splitter from utils. Avoid loading MLX or Transformers just to set it.
     local = sys.modules.get("speech_to_speech.LLM.language_model")
-    for llm in filter(None, (utils, base_openai_compatible_language_model, local)):
+    for llm in filter(None, (base_openai_compatible_language_model, local, utils)):
         if not callable(getattr(llm, "sent_tokenize_preserving_markdown_code", None)):
             raise RuntimeError("The runner's sentence splitter changed.")
         llm.sent_tokenize_preserving_markdown_code = lambda text, tokenizer: actions.speech_pieces(text)
