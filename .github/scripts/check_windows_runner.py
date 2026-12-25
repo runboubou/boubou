@@ -294,7 +294,7 @@ def websocket_fixture(sock, stop, case, key, link):
                     pcm = struct.pack("<2880h", *[5] * 2880)  # Enough to start the reply.
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
                     await send("response.output_audio_transcript.delta", delta="One", **part)
-                    assert await receive() == {"type": "response.cancel"}
+                    assert await receive() == {"type": "response.cancel", "event_id": "boubou-stopped"}
                     count("cancels")
                     pcm = struct.pack("<10h", *[9] * 10)
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
@@ -319,7 +319,7 @@ def websocket_fixture(sock, stop, case, key, link):
                     pcm = struct.pack("<2880h", *[5] * 2880)  # Enough to start the reply.
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
                     await send("response.output_audio_transcript.delta", delta="One", **part)
-                    assert await receive() == {"type": "response.cancel"}
+                    assert await receive() == {"type": "response.cancel", "event_id": "boubou-stopped"}
                     count("cancels")
                     pcm = struct.pack("<10h", *[9] * 10)
                     await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
