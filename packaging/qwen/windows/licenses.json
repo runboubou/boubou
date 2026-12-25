@@ -315,16 +315,6 @@
       }
     }
   },
-  "py/Lib/site-packages/_sounddevice_data/portaudio-binaries/libportaudio64bit-asio.dll": {
-    "sha256": "e38618a0cb83a0287bee3b8bd68a710ae0d34178217ef4fa21ed56f765111943",
-    "texts": {
-      "LICENSE.txt": {
-        "url": "https://raw.githubusercontent.com/PortAudio/portaudio/147dd722548358763a8b649b3e4b41dfffbcfbb6/LICENSE.txt",
-        "sha256": "ec52a1952d701f94e5135719a47376da4ee0b4a0201f1cafb49f61db6480ac3d"
-      }
-    },
-    "missing": "This copy of PortAudio is built with Steinberg's ASIO SDK. The wheel has no text for the SDK, and its build downloads the SDK without a version."
-  },
   "py/Lib/site-packages/torch/lib/libiomp5md.dll": {
     "sha256": "eb14cf741b10a6ca176acded284bff7b069e421f49927e28fef9685c6f62abf3",
     "texts": {

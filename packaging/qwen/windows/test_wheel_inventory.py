@@ -66,6 +66,7 @@ class WheelInventoryTest(unittest.TestCase):
                 "cpu/vendor/other.dist-info/METADATA": b"vendored",
                 "cpu-2+cpu.data/scripts/unused.exe": b"script", "cpu/test.onnx": b"model", "cpu/x.pyc": b"cache",
                 "cpu/tests/test_core.py": b"test", "setuptools/cli-arm64.exe": b"arm64",
+                build_runtime.ASIO: b"asio",
                 "torch/include/ATen/ATen.h": b"header", HEADER: b"licensed header",
             },
             SKLEARN: {
@@ -124,7 +125,8 @@ class WheelInventoryTest(unittest.TestCase):
         self.assertIn("Lib/site-packages/h11-1.dist-info/METADATA", [item["path"] for item in pure["installed"]])
         self.assertEqual({item["member"] for item in cpu["omitted"]},
                          {"cpu-2+cpu.data/scripts/unused.exe", "cpu/test.onnx", "cpu/x.pyc",
-                          "cpu/tests/test_core.py", "setuptools/cli-arm64.exe", "torch/include/ATen/ATen.h"})
+                          "cpu/tests/test_core.py", "setuptools/cli-arm64.exe", "torch/include/ATen/ATen.h",
+                          "_sounddevice_data/portaudio-binaries/libportaudio64bit-asio.dll"})
         self.assertEqual({item["member"] for item in sklearn["omitted"]},
                          {"sklearn/.libs/msvcp140.dll", "sklearn/.libs/vcomp140.dll"})
         loader, = [item for item in sklearn["installed"] if "original" in item]
