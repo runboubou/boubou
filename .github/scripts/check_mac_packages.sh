@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build this commit's Mac packages and check them. A pull request loads no model. After the merge, the team's Mac
-# also loads two voices.
+# also loads two voices and stops their replies.
 #
 #   check_mac_packages.sh build WORK    build and install the packages; needs the network
 #   check_mac_packages.sh check WORK    everything that needs no model, offline
-#   check_mac_packages.sh voices WORK   pull two voices, then speak and listen with them offline
+#   check_mac_packages.sh voices WORK   pull two voices, then speak, listen and stop replies with them offline
 #
 # Building the runner and listing the model files takes three minutes, and few pull requests change what
 # goes into them. A run on main keeps both for later runs, under a name made from their sources:
@@ -114,6 +114,7 @@ voices() {
   for id in "${profiles[@]}"; do
     "$cli" pull "$id" --offline || { status=1; continue; }
     python "$root/packaging/qwen/smoke.py" "$id" "$BOUBOU_HOME/qwen" "$bundle/models.json" || status=1
+    python "$root/packaging/qwen/smoke_stopped_reply.py" "$cli" "$id" || status=1
     "$cli" doctor "$id" || status=1
   done
   bash .github/scripts/check_native_pocket.sh "$root/$dist/native" "$(locks)" "$BOUBOU_HOME" || status=1
