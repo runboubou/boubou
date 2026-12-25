@@ -1,8 +1,8 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=../native/audio.m");
-    println!("cargo:rerun-if-changed=../native/Info.plist");
+    println!("cargo:rerun-if-changed=macos/audio/audio.m");
+    println!("cargo:rerun-if-changed=macos/audio/Info.plist");
     let system = env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets CARGO_CFG_TARGET_OS");
     if system == "windows" {
         let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
@@ -42,9 +42,9 @@ fn main() {
 
     let output =
         PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR")).join("boubou-audio");
-    let plist = PathBuf::from("../native/Info.plist")
+    let plist = PathBuf::from("macos/audio/Info.plist")
         .canonicalize()
-        .expect("../native/Info.plist exists");
+        .expect("macos/audio/Info.plist exists");
     let architecture = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => "arm64",
         Ok("x86_64") => "x86_64",
@@ -93,7 +93,7 @@ fn main() {
             "Foundation",
             "-framework",
             "CoreAudio",
-            "../native/audio.m",
+            "macos/audio/audio.m",
             "-o",
         ])
         .arg(&output)
