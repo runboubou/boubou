@@ -9,13 +9,14 @@
 	<string>com.runboubou.boubou</string>
 	<key>ProgramArguments</key>
 	<array>
+		<!-- For a native copy, use /Users/USER/.local/opt/boubou/boubou here. -->
 		<string>/opt/homebrew/bin/boubou</string>
 		<string>serve</string>
 		<string>kokoro:82m</string>
 		<string>--headless</string>
 		<string>--offline</string>
 	</array>
-	<!-- The npm launcher is a node script, so node must be on PATH. -->
+	<!-- The npm launcher is a node script, so node must be on PATH. For a native copy, delete this key and its dict. -->
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>

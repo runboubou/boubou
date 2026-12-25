@@ -247,6 +247,7 @@ def configure_server(*, whisper_model=None):
             reader.model, reader.ref_audio, reader.ref_text = start
             reader.speaker, reader.language = own
             reader._mlx_ref_audio_cache.pop(str(shared.copy), None)
+            cleared = False
             try:
                 if not isinstance(weights.get("base", ""), str):
                     # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
@@ -259,10 +260,11 @@ def configure_server(*, whisper_model=None):
                 import mlx.core as mx
 
                 mx.clear_cache()
+                cleared = True
             except Exception:
-                # Never read again what cannot be cleared.
-                shared.gone = True
-            shared.close()
+                # The next end of a reading or reply tries again.
+                pass
+            shared.close(cleared)
 
         def named(sentence):
             if isinstance(sentence, EndOfResponse):
