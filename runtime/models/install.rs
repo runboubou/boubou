@@ -19,7 +19,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-#[cfg(any(target_os = "macos", test))]
 use serde_json::json;
 use std::{
     env, fs,
@@ -832,7 +831,6 @@ impl ModelFile {
     }
 
     /// Whether only speech recognition reads this file.
-    #[cfg(any(target_os = "macos", test))]
     pub fn recognizes(&self) -> bool {
         self.components == Some(json!(["stt"]))
     }
