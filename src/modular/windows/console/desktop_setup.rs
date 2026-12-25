@@ -206,6 +206,7 @@ pub(crate) struct Controls {
     /// Why the setup failed. Clearing it tries again.
     pub(crate) trouble: &'static Mutex<Option<Trouble>>,
     /// The graphics card that the setup found, also one that it refuses.
+    #[allow(dead_code)] // Read only on Windows.
     pub(crate) card: &'static Mutex<Option<String>>,
 }
 
