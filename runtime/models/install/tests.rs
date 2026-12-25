@@ -171,6 +171,24 @@ fn linux_combined_inventory_and_host_guards() -> Result<()> {
     assert_eq!(selected.len(), 4);
     assert_eq!(selected[3].path, Path::new(PARAKEET_ASSET));
     assert!(selected[..3].iter().all(|f| f.path != selected[3].path));
+    let mut with_readme = records.clone();
+    let mut readme = records.last().unwrap().clone();
+    readme["path"] = json!(Path::new(PARAKEET_ASSET).with_file_name("README.md"));
+    with_readme.push(readme);
+    let parakeet = |records: &[serde_json::Value]| -> Result<usize> {
+        Ok(selected_model_files(&parse(records)?, &owners, Preparation::ParakeetOnly)?.len())
+    };
+    assert_eq!(parakeet(&with_readme)?, 1);
+    with_readme.remove(records.len() - 1);
+    assert_eq!(
+        parakeet(&with_readme).unwrap_err().to_string(),
+        "Missing Parakeet asset"
+    );
+    with_readme.last_mut().unwrap()["components"] = json!(["stt", "tts"]);
+    assert_eq!(
+        parakeet(&with_readme).unwrap_err().to_string(),
+        "Invalid Parakeet component tags"
+    );
     for index in [0, records.len() - 1] {
         let mut missing = records.clone();
         missing.remove(index);
