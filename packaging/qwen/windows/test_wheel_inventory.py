@@ -66,7 +66,7 @@ class WheelInventoryTest(unittest.TestCase):
                 "cpu/vendor/other.dist-info/METADATA": b"vendored",
                 "cpu-2+cpu.data/scripts/unused.exe": b"script", "cpu/test.onnx": b"model", "cpu/x.pyc": b"cache",
                 "cpu/tests/test_core.py": b"test", "setuptools/cli-arm64.exe": b"arm64",
-                build_runtime.ASIO: b"asio",
+                build_runtime.ASIO: b"asio", "cpu-2+cpu.dist-info/sboms/cpu.json": b"{}",
                 "torch/include/ATen/ATen.h": b"header", HEADER: b"licensed header",
             },
             SKLEARN: {
@@ -150,12 +150,14 @@ class WheelInventoryTest(unittest.TestCase):
         self.assertEqual([i["member"] for i in cpu["notice_candidates"]], ["cpu/COPYING", HEADER])
         self.assertEqual(pure["license_expression"], "MIT")
         self.assertEqual(pure["license_files"][0]["reference"], "nested/TERMS")
+        sbom, = cpu["sboms"]
+        self.assertEqual((self.output / "texts" / sbom["sha256"]).read_bytes(), b"{}")
         self.assertEqual([i["reference"] for i in sklearn["license_files"]], ["LICENSE", "OTHER"])
         self.assertEqual(sklearn["notice_candidates"], [])
         for item in (pure["license_files"][0], pure["notice_candidates"][0], sklearn["license_files"][0]):
             self.assertEqual(item["sha256"], sha256(TERMS))
         self.assertEqual(snapshot(self.output / "texts"),
-                         {Path(sha256(text)): text for text in (TERMS, b"other", b"candidate", b"licensed header")})
+                         {Path(sha256(text)): text for text in (TERMS, b"other", b"candidate", b"licensed header", b"{}")})
         first = self.output.rename(self.work / "first")
         self.assertEqual(before, {k: v for k, v in snapshot(self.work).items() if k.parts[0] != "first"})
         self.root = self.root.rename(self.work / "Moved Python")
