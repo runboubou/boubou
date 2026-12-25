@@ -302,6 +302,7 @@ exec "$@" </dev/null
             reservation: Arc::downgrade(&channel.socket),
             runner_key: channel.key.clone(),
             voices,
+            share: None,
             profile,
             confirms_idle: true,
             stuck: None,

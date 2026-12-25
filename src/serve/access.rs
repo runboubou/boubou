@@ -6,7 +6,10 @@ use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Access {
-    Granted,
+    /// The client sent the key.
+    Key,
+    /// A native app on this computer, which may omit the key.
+    Keyless,
     DeviceApproval(Robot),
 }
 
@@ -79,7 +82,7 @@ impl Route {
             .or(key_value.as_deref())
             .is_some_and(|v| same(v, key))
         {
-            return Ok(Access::Granted);
+            return Ok(Access::Key);
         }
 
         // Only a Bearer header can carry a placeholder. Match the original bytes so a
@@ -89,7 +92,7 @@ impl Route {
             && loopback
             && loopback_host(headers, transport.local.port())
         {
-            return Ok(Access::Granted);
+            return Ok(Access::Keyless);
         }
         Err(Refusal::InvalidKey)
     }
@@ -154,7 +157,7 @@ mod tests {
             "LocalHost:2682",
             "[::1]:2682",
         ] {
-            assert_eq!(check(here.ip(), here, host), Ok(Access::Granted), "{host}");
+            assert_eq!(check(here.ip(), here, host), Ok(Access::Keyless), "{host}");
             assert_eq!(check(here.ip(), lan, host), Err(Refusal::TlsRequired));
             assert_eq!(check(lan.ip(), here, host), Err(Refusal::TlsRequired));
         }
@@ -266,13 +269,13 @@ mod tests {
             assert_eq!(check(lan, auth, true, false), Err(Refusal::InvalidKey));
         }
         let key = Some(&b"Bearer secret"[..]);
-        assert_eq!(check(lan, key, true, false), Ok(Access::Granted));
+        assert_eq!(check(lan, key, true, false), Ok(Access::Key));
         assert_eq!(check(lan, key, false, false), Err(Refusal::TlsRequired));
         // Apps on this computer keep their access.
-        assert_eq!(check(here, None, false, false), Ok(Access::Granted));
+        assert_eq!(check(here, None, false, false), Ok(Access::Keyless));
         assert_eq!(
             check(here, Some(b"Bearer unused"), false, false),
-            Ok(Access::Granted)
+            Ok(Access::Keyless)
         );
     }
 }

@@ -28,7 +28,8 @@ one_voice = voice.read_aloud
 # of the profile BOUBOU_CLONER for a language Qwen3-TTS speaks, VoxCPM2's of BOUBOU_VOXCPM for twenty
 # more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears, once the person accepted its
 # noncommercial terms. BOUBOU_VOICE names a cloned voice that speaks first. The clone page may choose
-# another folder. Boubou clears all of these for `serve`, which never opens the voice library.
+# another folder. Boubou clears all of these for `serve`, which never opens the voice library. For a
+# voice that `serve --share-voice` names, it sets only what reads that voice, and voice.shared holds it.
 CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) for name in (
     "BOUBOU_VOICES", "BOUBOU_CLONER", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE", "BOUBOU_VOICE"))
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -222,12 +223,63 @@ def configure_server(*, whisper_model=None):
         reading = "auto" if str(reader.language).lower() in ("english", "auto") else reader.language
         weights[reader._model_type()] = reader.model
 
+        shared = voice.shared
+
+        def use(clone):
+            if CLONER or VOXCPM or OMNIVOICE:
+                which = kind(clone)
+                if isinstance(weights[which], str):
+                    model = load_model(weights[which])
+                    weights[which] = READERS[which][2](model) if which in READERS else model
+                reader.model = weights[which]
+            reader.ref_audio, reader.ref_text = clone[:2] if clone else (None, reader.ref_text)
+            if clone:
+                # The recording is kept as Qwen3-TTS hears it. Read it afresh, as it may be recorded again.
+                reader._mlx_ref_audio_cache[clone[0]] = clone[0]
+
+        def lost(sentence):
+            # No other voice may speak for it.
+            return iter([ResponseFailedEvent(message=LOST, response_key=sentence.response_key,
+                                             cancel_generation=sentence.cancel_generation)])
+
+        def forget():
+            """Leave nothing of the shared voice behind, however its reading ended."""
+            reader.model, reader.ref_audio, reader.ref_text = start
+            reader.speaker, reader.language = own
+            reader._mlx_ref_audio_cache.pop(str(shared.copy), None)
+            try:
+                if not isinstance(weights.get("base", ""), str):
+                    # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
+                    # heard until the next recording, and its decoder what an unfinished reading said.
+                    weights["base"]._icl_cache.clear()
+                    tokenizer = weights["base"].speech_tokenizer
+                    encoder = tokenizer.encoder_model
+                    encoder.encoder_cache = encoder.encoder_transformer.make_cache()
+                    tokenizer.decoder.reset_streaming_state()
+                import mlx.core as mx
+
+                mx.clear_cache()
+            except Exception:
+                # Never read again what cannot be cleared.
+                shared.gone = True
+            shared.close()
+
         def named(sentence):
             if isinstance(sentence, EndOfResponse):
+                # Before the end reaches the client, and before the gateway hears that the voice is idle.
+                if shared and shared.kept:
+                    forget()
                 return process(sentence)
             # A streamed response outlives its endpoint. The speaker on each sentence
             # is already the engine name from the public inventory.
             asked = getattr(sentence, "speaker", None)
+            if shared and asked == shared.id:
+                try:
+                    use(shared.open())
+                    reader.speaker, reader.language = own[0], shared.language
+                except Exception:
+                    return lost(sentence)
+                return process(sentence)
             # Upstream keeps a speaker until a conversation ends, and a reading is none.
             if asked:
                 reader.speaker, reader.language = asked, reading
@@ -240,19 +292,9 @@ def configure_server(*, whisper_model=None):
                     return process(sentence)
                 clone = own_voice()
                 if not clone:
-                    # Removed since the start. No other voice may speak for it.
-                    return iter([ResponseFailedEvent(message=LOST, response_key=sentence.response_key,
-                                                     cancel_generation=sentence.cancel_generation)])
-            if CLONER or VOXCPM or OMNIVOICE:
-                which = kind(clone)
-                if isinstance(weights[which], str):
-                    model = load_model(weights[which])
-                    weights[which] = READERS[which][2](model) if which in READERS else model
-                reader.model = weights[which]
-            reader.ref_audio, reader.ref_text = clone[:2] if clone else (None, reader.ref_text)
-            if clone:
-                # The recording is kept as Qwen3-TTS hears it. Read it afresh, as it may be recorded again.
-                reader._mlx_ref_audio_cache[clone[0]] = clone[0]
+                    # Removed since the start.
+                    return lost(sentence)
+            use(clone)
             return process(sentence)
 
         reader.process = named

@@ -788,6 +788,15 @@ jobs:
             "$cli" doctor "$id" || status=1
           done
           exit "$status"
+      - name: Share a cloned voice through the public API
+        id: shared_voice
+        if: contains(format(' {0} ', matrix.profiles), ' qwen3-tts:0.6b-customvoice ')
+        env:
+          BOUBOU_HOME: ${{ runner.temp }}/qwen-cache
+        run: |
+          set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
+          python3 -B packaging/qwen/smoke_shared_voice.py "$CLI"
       - name: Check native Pocket speech and offline restart with the same warm cache
         id: pocket
         if: contains(matrix.profiles, 'pocket-tts:english_2026-10')
@@ -920,7 +929,7 @@ jobs:
           for ((index = 0; index < shards; index++)); do
             reports+=("npm-denied-inference-$index"/{pull,speech}.json)
           done
-          reports+=(npm-denied-inference-*/pocket.json)
+          reports+=(npm-denied-inference-*/{shared_voice,pocket}.json)
           if [ "$PUBLISHED" = true ]; then
             reports+=(npm-denied-candidate/published.json)
           fi
