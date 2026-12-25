@@ -198,6 +198,11 @@ lasts until **Resume**, also after a restart. If something fails, the menu says
 why and offers **Try again**, or **Repair** for damaged files. Each launch checks
 the files and replaces damaged ones.
 
+The app keeps a log of at most 768 KiB in `%LOCALAPPDATA%\BouBou\logs`: versions,
+steps, error codes, the runner's exit status, where a panic happened and how long
+replies took. It has no speech, text, app names or paths, and BouBou uploads
+nothing.
+
 Until the runner is ready, a small window shows the same with a progress bar. It
 opens when a person starts the app, but not when Windows or a silent Setup does,
 which pass `--background`. **Run in background**, Esc and closing hide it, and

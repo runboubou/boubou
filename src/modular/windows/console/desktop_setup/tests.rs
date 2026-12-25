@@ -1,6 +1,7 @@
 use super::*;
 use crate::windows::{
     adapter::Unfit,
+    log::tests::logged,
     turn::Script,
     verify::{
         NoSpace,
@@ -212,6 +213,38 @@ fn an_unsupported_pc_downloads_nothing_until_that_is_corrected() {
     );
     assert!(folder.is_some() && refused == 3);
     assert_eq!(desk.counts(), (1, 1));
+}
+
+#[test]
+fn the_log_has_each_step_once_and_why_a_try_failed() {
+    let events = logged("setup", || {
+        let desk = Desk::new();
+        let tries = AtomicUsize::new(0);
+        let mut passes = 0;
+        let folder = desk.run(
+            move || {
+                ensure!(tries.fetch_add(1, Ordering::Relaxed) > 0, Unfit::Driver);
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_| {
+                // Several passes see this step.
+                thread::sleep(Duration::from_millis(350));
+                Ok(())
+            },
+            |_, trouble, _| {
+                passes += usize::from(trouble.is_some());
+                if passes == 3 {
+                    desk.retry();
+                }
+            },
+        );
+        assert!(folder.is_some());
+    });
+    assert_eq!(events[..2], ["setup=Checking", "trouble=Driver"]);
+    // The steps before these can end before anyone sees them.
+    let tested = events.iter().position(|event| event == "setup=Testing");
+    assert_eq!(events[tested.unwrap()..], ["setup=Testing", "setup=Ready"]);
 }
 
 #[test]

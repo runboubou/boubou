@@ -31,7 +31,8 @@ const SETUP: [&str; 5] = [
     "BouBou-Setup.exe",
     "setup.log",
 ];
-const LOGS: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
+/// The log and its old parts, newest first.
+pub(super) const LOGS: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
 /// `boubou run` uses these two and `LINK_LOCK` as well.
 const REPORTS: &str = "reports";
 const GPU_CACHE: &str = "cuda-cache";
