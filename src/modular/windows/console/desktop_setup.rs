@@ -3,10 +3,12 @@
 
 use super::desktop_trouble::{ATTENTION, Trouble};
 use crate::gaps::Stats;
+use crate::windows::log::{Event, note};
 use crate::windows::playback::PlaybackError;
 use crate::windows::turn::{Conversation, Runner, Sink};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -294,6 +296,8 @@ pub(super) fn run<T: Send + 'static>(
 ) -> Result<Option<T>> {
     let attempt = Arc::new(work);
     let mut job: Option<Job<T>> = None;
+    // The last step in the log.
+    let mut noted = None;
     loop {
         let stopping = stop.load(Ordering::Acquire);
         let paused = controls.paused.load(Ordering::Acquire);
@@ -317,11 +321,14 @@ pub(super) fn run<T: Send + 'static>(
                 Ok(done) => {
                     controls.complete.store(true, Ordering::Release);
                     *lock(controls.menu) = Some(Setup::Ready);
+                    note(Event::Setup(Setup::Ready));
                     answer(None)?;
                     return Ok(Some(done));
                 }
                 Err(error) => {
-                    *lock(controls.trouble) = Some(Trouble::from(error).repairable());
+                    let trouble = Trouble::from(error).repairable();
+                    note(Event::Trouble(trouble));
+                    *lock(controls.trouble) = Some(trouble);
                 }
             }
         }
@@ -348,6 +355,12 @@ pub(super) fn run<T: Send + 'static>(
             controls.complete.store(false, Ordering::Release);
         }
         *lock(controls.menu) = Some(step);
+        // After a failure, the next try begins again.
+        let kind = (!failed).then(|| mem::discriminant(&step));
+        if kind.is_some() && noted != kind {
+            note(Event::Setup(step));
+        }
+        noted = kind;
         answer(if failed {
             Some("Open BouBou to see why it could not get ready.")
         } else if paused {

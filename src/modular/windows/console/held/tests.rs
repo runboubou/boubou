@@ -1,6 +1,9 @@
 use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
 use super::*;
+use crate::shared::link::app::App;
 use crate::trace;
+use crate::windows::console::desktop_state::Showing;
+use crate::windows::log::{Event, note, tests::logged};
 use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -84,6 +87,15 @@ impl Rig {
                 .poll(&mut self.runner, &mut self.sink, now)
                 .unwrap();
         }
+    }
+
+    /// The runner's reply `r`, until the speaker has played it.
+    fn reply(&mut self, at: u64) {
+        let audio =
+            json!({"type":"response.output_audio.delta","response_id":"r","delta":"AQABAA=="});
+        self.events(&[created("r"), audio, done("r", "completed")], at);
+        let now = self.base + ms(at);
+        self.talk.step(None, &mut self.sink, now).unwrap();
     }
 
     fn permit(&self) -> PressPermit {
@@ -1193,4 +1205,84 @@ fn discarding_drops_a_press_that_waits() {
     talk.seen.push(rig.base + ms(100));
     rig.tick_with(&mut talk, 140);
     assert!(talk.log.0.is_empty());
+}
+
+#[test]
+fn the_log_times_a_reply_from_the_release_of_its_key() {
+    let events = logged("timing", || {
+        let mut rig = rig();
+        let hold = |rig: &mut Rig, at| {
+            rig.press(at);
+            rig.tick(at);
+            rig.capture(at, &speech(samples(ms(500))));
+            rig.release(at + 500);
+            rig.tick(at + 500);
+        };
+        hold(&mut rig, 0);
+        rig.reply(1_300);
+        // No hold asked for this one.
+        rig.reply(5_000);
+        // Nothing answers this hold, and the tap after it sends nothing.
+        hold(&mut rig, 10_000);
+        rig.press(15_000);
+        rig.tick(15_000);
+        rig.release(15_020);
+        rig.tick(15_200);
+        rig.reply(16_000);
+        // This comes too late to be the answer.
+        hold(&mut rig, 20_000);
+        rig.reply(51_000);
+        hold(&mut rig, 60_000);
+        rig.reply(61_300);
+    });
+    assert_eq!(events, ["first_audio_ms=800"; 2]);
+}
+
+#[test]
+fn a_session_leaves_nothing_private_in_the_log() {
+    let events = logged("private", || {
+        let showing = Showing::new(Box::leak(Box::default()));
+        let mut rig = rig();
+        let app = App::Shared("com.example.marked");
+        for _ in 0..3 {
+            showing.tell(Some(app), None, &rig.sink);
+        }
+        rig.press(0);
+        rig.tick(0);
+        rig.capture(0, &speech(samples(ms(500))));
+        rig.release(500);
+        rig.tick(500);
+        rig.events(
+            &[
+                json!({"type":"input_audio_buffer.speech_started","item_id":"i"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed",
+                    "item_id":"i","transcript":"marked speech"}),
+                created("t"),
+                json!({"type":"response.output_audio_transcript.delta","response_id":"t",
+                    "delta":"marked reply"}),
+                done("t", "completed"),
+            ],
+            800,
+        );
+        rig.reply(900);
+        let typed = rig.base + ms(2_000);
+        (rig.talk)
+            .say(&mut rig.runner, &rig.sink, "marked text", typed)
+            .unwrap();
+        rig.reply(2_500);
+        drop(showing);
+        let error = anyhow::anyhow!(r"Cannot open C:\Users\marked\runner with marked-secret");
+        note(Event::Trouble(error.into()));
+    });
+    // This is the whole file.
+    assert_eq!(
+        events,
+        [
+            "phase=Preparing",
+            "phase=Connected { sound: true }",
+            "first_audio_ms=400",
+            "phase=Released",
+            "trouble=Failed",
+        ]
+    );
 }

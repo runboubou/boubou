@@ -3,6 +3,7 @@
 use super::super::turn::Sink;
 use super::key::front::name;
 use crate::shared::link::app::App;
+use crate::windows::log::{Event, Phase, note};
 use std::sync::{Mutex, PoisonError};
 
 /// The longest app ID that the menu shows in full, about as long as its other lines.
@@ -17,6 +18,15 @@ pub(crate) enum State {
     /// The game has answered. Its app ID, or its name if BouBou knows the game, and the switch for
     /// its voice, if it has one. Then whether replies can sound.
     Connected(Option<String>, Option<Switch>, bool),
+}
+
+impl State {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::Preparing => Phase::Preparing,
+            Self::Connected(_, _, sound) => Phase::Connected { sound: *sound },
+        }
+    }
 }
 
 /// Why replies do not sound, and what to do about it. BouBou keeps looking for an output.
@@ -69,13 +79,20 @@ impl Showing {
     }
 
     fn set(&self, state: State) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+        let mut menu = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let phase = state.phase();
+        let before = menu.replace(state).map(|before| before.phase());
+        drop(menu);
+        if before != Some(phase) {
+            note(Event::Phase(phase));
+        }
     }
 }
 
 impl Drop for Showing {
     fn drop(&mut self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        note(Event::Phase(Phase::Released));
     }
 }
 
