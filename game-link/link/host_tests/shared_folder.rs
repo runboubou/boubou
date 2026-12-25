@@ -186,6 +186,8 @@ fn a_second_mod_in_game_storage_connects_without_registration() {
             group.mailboxes.expire();
             let hello = hello_as("projectzomboid", epoch);
             let ack = desktop_link(&mut group, &mut host, &mailbox, 2, hello);
+            // The game can see the welcome before the writer records its delivery.
+            written(&mut group);
             app(&mailbox, 2, [status(epoch, 3, ack)]);
             desktop_pass(&mut group, &mut host);
             assert_eq!(group.connected(), Some(App::Named("projectzomboid")));
@@ -876,6 +878,34 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         guide_conversation
     );
     assert_eq!(run("k3h9x0q4", &old, 30, &old_messages), old_conversation);
+}
+
+#[test]
+fn a_mod_report_can_only_add_the_declared_game_log() {
+    let home = Home::new();
+    let game = home.0.0.join("Zomboid");
+    let mailbox = Mailbox(game.join("mod_storage/Another Mod"));
+    fs::create_dir_all(&mailbox.0).unwrap();
+    mailbox.app(&[hello_as("projectzomboid", "k3h9x0qa")]);
+    fs::write(game.join("console.txt"), "game log tail").unwrap();
+    fs::write(game.join("other.txt"), "private data").unwrap();
+    let mut watched = home.watch(&[]);
+    watched.look(Instant::now());
+    let (folder, kind) = watched.found().next().unwrap();
+    let mut session = Link::new("m2p7r4tz".into(), Ready::windows(false));
+    session.origin = kind.clone();
+    let bundle = |log: &str| {
+        let report = json!({"note": "It broke.", "turns": [], "mods": [], "log": log});
+        session.bundle(&serde_json::from_value(report).unwrap(), folder)
+    };
+    assert!(bundle("../../console.txt").contains("game log tail"));
+    assert!(!bundle("../../other.txt").contains("Game log"));
+    #[cfg(unix)]
+    {
+        fs::remove_file(game.join("console.txt")).unwrap();
+        std::os::unix::fs::symlink("other.txt", game.join("console.txt")).unwrap();
+        assert!(!bundle("../../console.txt").contains("Game log"));
+    }
 }
 
 #[test]

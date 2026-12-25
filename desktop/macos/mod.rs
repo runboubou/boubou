@@ -56,8 +56,8 @@ mod menu {
     }
 
     static EVENTS: OnceLock<mpsc::Sender<Action>> = OnceLock::new();
-    /// The local server that apps call by request, as `boubou serve` would.
-    static LOCAL: OnceLock<Background> = OnceLock::new();
+    /// One shutdown deadline for the local API and game sessions.
+    static BACKGROUND: OnceLock<Background> = OnceLock::new();
 
     #[unsafe(no_mangle)]
     extern "C" fn bou_action(action: u8) {
@@ -74,9 +74,9 @@ mod menu {
         if let Some(sender) = EVENTS.get() {
             let _ = sender.send(action);
         }
-        if quit && let Some(local) = LOCAL.get() {
+        if quit && let Some(background) = BACKGROUND.get() {
             // AppKit exits once this returns.
-            local.stop(boubou_server::http::SHUTDOWN_WAIT);
+            background.stop(boubou_server::http::SHUTDOWN_WAIT);
         }
     }
 
@@ -126,28 +126,30 @@ mod menu {
             return;
         };
         let runtime = std::sync::Arc::new(boubou_runtime::Runtime::new(&cache, false));
-        let api = runtime.clone();
-        let local = Background::start(move |stopped| {
-            if let Err(error) = boubou_server::local::desktop(&cache, api, stopped) {
-                trace("local_server_failed", format_args!("{error:#}"));
-            }
-        });
-        let _ = LOCAL.set(local);
-        std::thread::spawn(move || {
-            let mut retry = false;
-            let mut automatic = automatic;
-            while let Err(error) = host::run(&runtime, &receive, retry, &mut automatic, show) {
-                show(Status::Attention(error.to_string()));
-                loop {
-                    match receive.recv() {
-                        Ok(Action::Start) => break,
-                        Ok(Action::Assistance(enabled)) => automatic = enabled,
-                        _ => return,
+        let background = Background::start(move |stopped| {
+            std::thread::scope(|scope| {
+                let api = runtime.clone();
+                scope.spawn(move || {
+                    if let Err(error) = boubou_server::local::desktop(&cache, api, stopped) {
+                        trace("local_server_failed", format_args!("{error:#}"));
                     }
+                });
+                let mut retry = false;
+                let mut automatic = automatic;
+                while let Err(error) = host::run(&runtime, &receive, retry, &mut automatic, show) {
+                    show(Status::Attention(error.to_string()));
+                    loop {
+                        match receive.recv() {
+                            Ok(Action::Start) => break,
+                            Ok(Action::Assistance(enabled)) => automatic = enabled,
+                            _ => return,
+                        }
+                    }
+                    retry = true;
                 }
-                retry = true;
-            }
+            });
         });
+        let _ = BACKGROUND.set(background);
     }
 
     pub fn main() -> ExitCode {

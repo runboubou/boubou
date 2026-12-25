@@ -591,7 +591,7 @@ impl Link {
                 Code::UpdateBoubou,
                 "Update BouBou: this version of the game's mod needs a newer one.",
             ))
-        } else if let MailboxKind::Mod(id) = &self.origin
+        } else if let MailboxKind::Mod { id, .. } = &self.origin
             && id != &hello.game
         {
             Some(Refusal::new(
@@ -1157,6 +1157,7 @@ impl Link {
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
             && !files.iter().any(|file| name.eq_ignore_ascii_case(file))
             && (matches!(self.origin, MailboxKind::Fixed)
+                || matches!(&self.origin, MailboxKind::Mod { log: Some(log), .. } if *log == path)
                 || mailbox
                     .canonicalize()
                     .is_ok_and(|own| path.starts_with(own)))
@@ -3591,7 +3592,7 @@ impl Game {
         let Some((folder, _)) = &self.mailbox else {
             return;
         };
-        if matches!(self.link.origin, MailboxKind::Mod(_))
+        if matches!(self.link.origin, MailboxKind::Mod { .. })
             && !folder.canonicalize().is_ok_and(|p| p == *folder)
         {
             return;
@@ -3771,7 +3772,7 @@ impl Game {
                 // A line may be written as this reads it; the reader skips an incomplete last line.
                 // Retry a failed read on the next tick.
                 if *seen != Some(stamp)
-                    && (!matches!(link.origin, MailboxKind::Mod(_))
+                    && (!matches!(link.origin, MailboxKind::Mod { .. })
                         || folder.canonicalize().is_ok_and(|p| p == *folder)
                             && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()))
                     && let Ok(contents) = fs::read(&path)

@@ -59,7 +59,13 @@ impl GameLink {
             folder.symlink_metadata()?.is_dir(),
             "Expected a game folder."
         );
-        let mut game = Game::at(folder.canonicalize()?, MailboxKind::Mod(id.into()))?;
+        let mut game = Game::at(
+            folder.canonicalize()?,
+            MailboxKind::Mod {
+                id: id.into(),
+                log: None,
+            },
+        )?;
         game.runner_key.clear();
         Ok(Self {
             game,
@@ -304,7 +310,6 @@ impl DesktopGroup {
         let fix = fix.unwrap_or(GETTING_READY);
         self.discover();
         for game in &mut self.games {
-            game.link.ready = Ready::Refuse(protocol::Refusal::new(Code::NotReady, fix));
             game.tell(fix);
             tick(game)?;
         }
@@ -419,11 +424,15 @@ impl Game {
     /// Tells the app that waits here, and any later one, why.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn waits(&mut self, why: Waiting) {
-        self.link.ready = Ready::Refuse(protocol::Refusal::new(Code::NotReady, why.fix()));
         self.tell(why.fix());
     }
 
     fn tell(&mut self, fix: &str) {
+        // The next hello and the app already waiting must hear the same reason.
+        if !matches!(&self.link.ready, Ready::Refuse(error) if error.code == Code::NotReady && error.fix == fix)
+        {
+            self.link.ready = Ready::Refuse(protocol::Refusal::new(Code::NotReady, fix));
+        }
         if let Some(epoch) = self.link.epoch.as_mut()
             && let Some(error) = epoch.welcome.error.as_mut()
             && error.code == Code::NotReady

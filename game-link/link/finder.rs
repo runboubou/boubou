@@ -39,7 +39,10 @@ pub(super) enum MailboxKind {
     Fixed,
     Shared(String),
     /// A game owns all mods in this storage folder. A mod's own name is opaque.
-    Mod(String),
+    Mod {
+        id: String,
+        log: Option<PathBuf>,
+    },
 }
 
 struct Mailbox {
@@ -49,10 +52,18 @@ struct Mailbox {
     fixed: bool,
 }
 
+#[derive(Clone, Deserialize)]
+struct Game {
+    id: String,
+    storage: Option<String>,
+    /// One log relative to the game home. Mods cannot grant themselves access to other files.
+    log: Option<String>,
+}
+
 struct Root {
     path: PathBuf,
     /// The game for a mod directory, or None for the shared app directory.
-    game: Option<String>,
+    game: Option<Game>,
     cursor: Option<fs::ReadDir>,
     /// Old mailboxes to check for a second write on the next heartbeat.
     stale: Vec<(PathBuf, (u64, SystemTime))>,
@@ -107,18 +118,13 @@ impl Mailboxes {
             #[serde(default)]
             apps: Vec<Game>,
         }
-        #[derive(Deserialize)]
-        struct Game {
-            id: String,
-            storage: Option<String>,
-        }
         let shipped: Vec<Shipped> = serde_json::from_str(shipped).expect("valid mailbox list");
         let mut all = Self::from(Vec::new());
         let mut fixed = Vec::new();
         let mut add = |folder: &Path, spec: &Shipped, fixed: &mut Vec<PathBuf>| {
             for game in &spec.apps {
                 if let Some(storage) = &game.storage {
-                    all.root(folder.join(storage), Some(game.id.clone()));
+                    all.root(folder.join(storage), Some(game.clone()));
                 }
             }
             for path in &spec.mailboxes {
@@ -151,7 +157,7 @@ impl Mailboxes {
         }
     }
 
-    fn root(&mut self, path: PathBuf, game: Option<String>) {
+    fn root(&mut self, path: PathBuf, game: Option<Game>) {
         if !self.roots.iter().any(|r| r.path == path) {
             self.roots.push(Root {
                 path,
@@ -170,7 +176,7 @@ impl Mailboxes {
     }
 
     pub(super) fn is_mod(&self) -> bool {
-        matches!(&self.watched[..], [m] if matches!(m.origin, MailboxKind::Mod(_)))
+        matches!(&self.watched[..], [m] if matches!(m.origin, MailboxKind::Mod { .. }))
     }
 
     #[cfg(any(target_os = "macos", windows, test))]
@@ -273,7 +279,9 @@ impl Mailboxes {
                 .or_else(|| (m.fixed && m.folder.is_dir()).then(|| m.folder.clone()));
             let Some(real) = &m.real else { return m.fixed };
             if !m.fixed {
-                if matches!(m.origin, MailboxKind::Mod(_)) && !still_a_mod(&m.folder, Some(real)) {
+                if matches!(m.origin, MailboxKind::Mod { .. })
+                    && !still_a_mod(&m.folder, Some(real))
+                {
                     return false;
                 }
                 let path = m.folder.join("to_boubou.txt");
@@ -352,7 +360,13 @@ impl Mailboxes {
                     if real != folder {
                         continue;
                     }
-                    MailboxKind::Mod(game.clone())
+                    MailboxKind::Mod {
+                        id: game.id.clone(),
+                        log: game
+                            .log
+                            .as_ref()
+                            .and_then(|log| Some(base.parent()?.join(log))),
+                    }
                 } else if let Some(id) = name.to_str().filter(|name| is_app_id(name)) {
                     if real != folder && real.parent() == Some(&base) {
                         continue;

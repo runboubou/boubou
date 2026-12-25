@@ -18,7 +18,7 @@ impl<'a> App<'a> {
     pub(super) fn of(origin: &'a super::MailboxKind, game: &'a str) -> Self {
         match origin {
             super::MailboxKind::Shared(id) => Self::Shared(id),
-            super::MailboxKind::Mod(id) => Self::Named(id),
+            super::MailboxKind::Mod { id, .. } => Self::Named(id),
             super::MailboxKind::Fixed => Self::Named(game),
         }
     }
