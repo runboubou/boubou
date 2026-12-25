@@ -543,6 +543,9 @@ them with the [list](../../../desktop/packaging/windows/licenses.json) for a cra
 without a text. The Setup checks on a pull request and the release both refuse a
 package with other members or bytes than these. `resolved` reads this list too.
 
+**Licenses** in the BouBou menu opens the folder beside the app, and `py/licenses`
+of the runner once it is installed.
+
 ## Stage and check the CUDA server
 
 Run [build_llama.py](build_llama.py) with Python 3.11 and network access on
