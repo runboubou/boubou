@@ -24,7 +24,7 @@ on:
       - '.github/scripts/reuse_runner.py'
       - '.github/scripts/release_archives.sh'
       - '.github/scripts/check_release_notes.sh'
-      - 'packaging/release-notes.md'
+      - 'packaging/native-archives.md'
   workflow_dispatch:
     inputs:
       native:

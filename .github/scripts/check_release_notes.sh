@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # check_release_notes.sh darwin-arm64|linux-x64 VERSION DIR
-# Install the archive in DIR with the commands of packaging/release-notes.md. Only the download address is replaced.
+# Install the archive in DIR with the commands of packaging/native-archives.md. Only the download address is replaced.
 # A Mac does it once more with the mark of a browser download, and reports what macOS makes of the marked program.
 set -euo pipefail
 
 platform=$1 version=$2 archives=$(cd "$3" && pwd)
-notes="$PWD/packaging/release-notes.md"
+notes="$PWD/packaging/native-archives.md"
 folder="boubou-$version-$platform"
 case "$platform" in
   darwin-arm64) title='### Mac with Apple silicon' ;;

@@ -3,8 +3,7 @@ name: Release
 # Pushing a v<version> tag (maintainers only) releases that version. It builds the
 # new package, checks it with the two common voices and the models that changed
 # since the last release, publishes that exact tarball, then waits until npm serves it.
-# The GitHub release carries the same program as archives that need no Node.js. They are built and checked with the
-# package, and they are all attached before anything is public. If one of them fails, nothing is published.
+# Keep checking the standalone archives before publishing npm. Distribution review is pending (#1167).
 # A Qwen runner whose sources changed is built and
 # published as a GitHub release asset. Otherwise the package keeps the runner
 # an earlier release published, so people who upgrade do not download it again.
@@ -162,7 +161,6 @@ jobs:
           LINUX_ARCHIVE: ${{ needs.verify.outputs.linux-x64-sha256 }}
         run: |
           bash .github/scripts/release_archives.sh native-archives "$VERSION" "$MAC_ARCHIVE" "$LINUX_ARCHIVE"
-          cp native-archives/* release/
       # The package downloads the runner from a release, so it must be public before npm publish.
       - name: Publish the checked release assets
         env:
@@ -175,6 +173,7 @@ jobs:
             test "$(jq -r .sha256 release/macos-arm64.json)" = "$MAC_SHA"
             test -s release/BouBou.dmg.sha256
           fi
+          shopt -s nullglob  # A reused runner and no installer leave release/ empty.
           bash .github/scripts/publish_release.sh release/*
           if [[ -n "$MAC_SHA" ]]; then
             curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou.dmg" -o mac-readback.dmg
