@@ -9,9 +9,24 @@ use anyhow::{Result, ensure};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Seek},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
+
+/// The extension of a staging folder, its lock, and what is added to the name of a replaced file.
+pub(in crate::windows) const STAGING: &str = "download";
+pub(in crate::windows) const LOCK: &str = "lock";
+pub(in crate::windows) const BAD: &str = ".bad";
+
+/// Each revision has its own folder in `home`. An uninstall finds them all by this.
+pub(in crate::windows) fn folder(home: &Path, revision: &str) -> PathBuf {
+    home.join(revision)
+}
+
+/// Keeps partial and quarantined files outside the exact installation in `root`.
+pub(in crate::windows) fn staging(root: &Path) -> PathBuf {
+    root.with_added_extension(STAGING)
+}
 
 fn present(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
@@ -52,15 +67,14 @@ pub(super) fn install(
     if pending.is_empty() {
         return Ok(());
     }
-    // Keep partial and quarantined files outside the exact installation.
-    let staging = root.with_added_extension("download");
+    let staging = staging(root);
     match fs::create_dir(&staging) {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         result => result?,
     }
     #[cfg(windows)]
     super::local(&staging)?;
-    let _lock = lock(&staging.join("lock"), "Another transfer is still stopping.")?;
+    let _lock = lock(&staging.join(LOCK), "Another transfer is still stopping.")?;
 
     // What an earlier job left behind counts as received.
     let mut received = 0;
@@ -110,7 +124,7 @@ pub(super) fn install(
             super::local(&staging)?;
         }
         if present(&target)? {
-            fs::rename(&target, staging.join(format!("{}.bad", item.path)))?;
+            fs::rename(&target, staging.join(format!("{}{BAD}", item.path)))?;
         }
         fs::rename(&source, target)?;
         received += item.size;

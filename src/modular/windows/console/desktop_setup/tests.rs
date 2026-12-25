@@ -24,6 +24,8 @@ struct Desk {
     home: PathBuf,
     controls: Controls,
     stop: AtomicBool,
+    /// Whether a game waits for BouBou.
+    game: AtomicBool,
     downloads: Arc<AtomicUsize>,
     replies: Arc<AtomicUsize>,
 }
@@ -48,6 +50,7 @@ impl Desk {
                 card: Box::leak(Box::default()),
             },
             stop: AtomicBool::new(false),
+            game: AtomicBool::new(false),
             downloads: Arc::default(),
             replies: Arc::default(),
         }
@@ -95,7 +98,7 @@ impl Desk {
                 let menu = *lock(self.controls.menu);
                 let trouble = *lock(self.controls.trouble);
                 person(menu, trouble, fix);
-                Ok(())
+                Ok(self.game.load(Ordering::Acquire))
             },
         )
         .unwrap()
@@ -167,7 +170,7 @@ fn the_menu_follows_each_step_and_games_only_have_to_wait() {
                 Setup::CheckingFiles => {}
                 Setup::Downloading { .. } => downloaded.send(()).unwrap(),
                 Setup::Testing => replied.send(()).unwrap(),
-                Setup::Paused => panic!("nobody paused"),
+                Setup::Standby | Setup::Paused => panic!("nothing to wait for"),
                 Setup::Ready => {}
             }
         },
@@ -177,6 +180,49 @@ fn the_menu_follows_each_step_and_games_only_have_to_wait() {
     seen.retain(|&step| step != Setup::CheckingFiles);
     assert_eq!(seen, [Setup::Checking, part, Setup::Testing, Setup::Ready]);
     assert_eq!(desk.counts(), (1, 1));
+}
+
+#[test]
+fn nothing_is_downloaded_before_the_first_app_asks() {
+    let desk = Desk::new();
+    let home = desk.home.clone();
+    let launch = |mut person: Box<dyn FnMut(Option<Setup>) + '_>| {
+        let home = home.clone();
+        desk.run(
+            || Ok(()),
+            // As `install` does before it asks for anything.
+            move |_, _| Ok(fs::create_dir_all(&home)?),
+            |_| Ok(()),
+            |menu, trouble, fix| {
+                assert_eq!((trouble, fix), (None, None));
+                person(menu);
+            },
+        )
+    };
+    fs::remove_dir_all(&home).unwrap();
+    // Launched, and nobody comes.
+    let mut passes = 0;
+    let folder = launch(Box::new(|menu| {
+        passes += u32::from(menu == Some(Setup::Standby));
+        desk.stop.store(passes >= 5, Ordering::Release);
+    }));
+    assert_eq!((folder, desk.counts()), (None, (0, 0)));
+    assert!(!home.exists());
+
+    desk.stop.store(false, Ordering::Release);
+    let folder = launch(Box::new(|menu| {
+        // Once the app has asked, the download can begin before the menu stops saying so.
+        if menu == Some(Setup::Standby) && !desk.game.load(Ordering::Acquire) {
+            assert_eq!(desk.counts(), (0, 0));
+            desk.game.store(true, Ordering::Release);
+        }
+    }));
+    assert_eq!((folder.is_some(), desk.counts()), (true, (1, 1)));
+
+    // It has been used, so later launches keep it complete without an app.
+    desk.game.store(false, Ordering::Release);
+    let folder = launch(Box::new(|menu| assert_ne!(menu, Some(Setup::Standby))));
+    assert_eq!((folder.is_some(), desk.counts()), (true, (2, 1)));
 }
 
 #[test]
@@ -429,6 +475,7 @@ fn only_a_failed_connection_blames_the_internet() {
         };
         let work = Work {
             cancelled: Arc::default(),
+            asked: Arc::new(AtomicBool::new(true)),
             step: Mutex::new(Setup::Checking),
         };
         let error = work
@@ -544,6 +591,17 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
             step("Checking your computer", keep, Bar::Busy, true, pause),
         ),
         (
+            Some(Setup::Standby),
+            None,
+            step(
+                "BouBou is installed.",
+                "Open an app that uses BouBou. The download starts then.",
+                Bar::Hidden,
+                true,
+                None,
+            ),
+        ),
+        (
             Some(Setup::CheckingFiles),
             None,
             step("Checking files", keep, Bar::Busy, true, pause),
@@ -628,6 +686,7 @@ fn a_second_click_on_pause_keeps_the_pause() {
     for (action, setup, paused) in [
         (Action::Pause, Some(Setup::Testing), true),
         (Action::Pause, Some(Setup::Paused), true),
+        (Action::Pause, Some(Setup::Standby), false),
         (Action::Pause, Some(Setup::Ready), false),
         (Action::Pause, None, false),
         (Action::Resume, Some(Setup::Paused), false),

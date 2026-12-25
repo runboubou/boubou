@@ -9,6 +9,8 @@ use crate::windows::log::{Event, note};
 #[cfg(windows)]
 use crate::windows::runner::{self, Owner};
 use crate::windows::verify::NoSpace;
+#[cfg(windows)]
+use crate::windows::verify::prepare;
 use anyhow::Result;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,7 +263,7 @@ impl Actions {
 
     /// The owner of the next runner, which has to know the folder before it starts.
     pub(super) fn owner(&self) -> Owner {
-        Owner::with_decision_model(self.folder.join(runner::pinned().revision))
+        Owner::with_decision_model(prepare::folder(&self.folder, &runner::pinned().revision))
     }
 
     /// Runs after each pass of the game that has the runner.

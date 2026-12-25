@@ -487,7 +487,8 @@ impl Source {
             )
         };
         let folder = desktop_setup::run(controls, stop, work, |fix| {
-            group.wait(fix, |game| game::wait(game, &mut io::sink()))
+            group.wait(fix, |game| game::wait(game, &mut io::sink()))?;
+            Ok(group.holds())
         })?;
         Ok(folder.map(|folder| {
             let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));

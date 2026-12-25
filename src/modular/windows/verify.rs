@@ -452,7 +452,7 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
 pub(super) mod download;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod install;
-mod prepare;
+pub(super) mod prepare;
 
 /// A Link launch may name its own empty local folder before the download.
 /// Only a completed check of that folder permits one enable on this launch.

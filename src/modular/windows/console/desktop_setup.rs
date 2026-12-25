@@ -25,6 +25,8 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) enum Setup {
     /// Checks the PC.
     Checking,
+    /// BouBou can run here, but no app has asked for it yet, so it has downloaded nothing.
+    Standby,
     CheckingFiles,
     Downloading {
         done: u64,
@@ -42,6 +44,7 @@ impl Setup {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Checking | Self::CheckingFiles => "Checking",
+            Self::Standby => "Standby",
             Self::Downloading { .. } => "Preparing",
             Self::Testing => "Testing",
             Self::Paused => "Paused",
@@ -64,7 +67,7 @@ impl Setup {
     pub(crate) fn action(self) -> Option<(Action, &'static str)> {
         match self {
             Self::Paused => Some((Action::Resume, "Resume")),
-            Self::Ready => None,
+            Self::Standby | Self::Ready => None,
             _ => Some((Action::Pause, "Pause")),
         }
     }
@@ -72,6 +75,7 @@ impl Setup {
     fn heading(self) -> &'static str {
         match self {
             Self::Checking => "Checking your computer",
+            Self::Standby => "BouBou is installed.",
             Self::CheckingFiles => "Checking files",
             Self::Downloading { .. } => "Getting ready",
             Self::Testing => "Trying a local reply",
@@ -102,7 +106,7 @@ impl Action {
     /// Whether this choice leaves the setup paused, also if it is already. One that ended before
     /// the choice must not start paused the next time.
     pub(crate) fn pauses(self, setup: Option<Setup>) -> bool {
-        self == Self::Pause && setup.is_some_and(|setup| setup != Setup::Ready)
+        self == Self::Pause && setup.is_some_and(|setup| setup.action().is_some())
     }
 }
 
@@ -162,6 +166,10 @@ impl Page {
                     let percent = (done.saturating_mul(100) / total.max(1)).min(100) as u8;
                     page.bar = Bar::Percent(percent);
                     page.amount = progress(done, total);
+                }
+                Setup::Standby => {
+                    page.bar = Bar::Hidden;
+                    page.detail = "Open an app that uses BouBou. The download starts then.".into();
                 }
                 Setup::Testing => page.detail = "Sound and microphone are off.".into(),
                 Setup::Paused => {
@@ -257,6 +265,8 @@ impl std::fmt::Display for Failed {
 /// One try, as its thread sees it.
 pub(super) struct Work {
     pub(super) cancelled: Arc<AtomicBool>,
+    /// Whether an app has asked for BouBou since this launch.
+    asked: Arc<AtomicBool>,
     step: Mutex<Setup>,
 }
 
@@ -271,8 +281,9 @@ impl Work {
     }
 
     /// Prepares the runner in `home`, and returns its folder. `select` refuses a PC that cannot
-    /// run it, before `download` asks for anything. `reply` tries a runner once, not at every
-    /// launch, because that loads its models.
+    /// run it, before `download` asks for anything. The first download waits until an app asks for
+    /// BouBou. From then on `home` exists, and each launch completes or updates what is there.
+    /// `reply` tries a runner once, not at every launch, because that loads its models.
     pub(super) fn prepare(
         &self,
         home: &Path,
@@ -283,6 +294,13 @@ impl Work {
     ) -> Result<PathBuf> {
         let check = || self.check();
         select(&check)?;
+        if !home.exists() {
+            while !self.asked.load(Ordering::Acquire) {
+                self.show(Setup::Standby);
+                check()?;
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
         self.show(Setup::CheckingFiles);
         // Holds the index digest of the runner that has replied.
         let proof = home.join("tested");
@@ -324,14 +342,15 @@ impl Drop for Cancel {
 /// Runs `work` on another thread until one try succeeds, and returns its result. `None` once `stop`
 /// is set. A pause cancels the try, and the next one waits until its thread has ended. Calls
 /// `answer` ten times a second to answer the games, with what they need to know unless they only
-/// have to wait.
+/// have to wait. It returns whether one of them waits for BouBou.
 pub(super) fn run<T: Send + 'static>(
     controls: &Controls,
     stop: &AtomicBool,
     work: impl Fn(&Work) -> Result<T> + Send + Sync + 'static,
-    mut answer: impl FnMut(Option<&'static str>) -> Result<()>,
+    mut answer: impl FnMut(Option<&'static str>) -> Result<bool>,
 ) -> Result<Option<T>> {
     let attempt = Arc::new(work);
+    let asked = Arc::new(AtomicBool::new(false));
     let mut job: Option<Job<T>> = None;
     // The last step in the log.
     let mut noted = None;
@@ -373,6 +392,7 @@ pub(super) fn run<T: Send + 'static>(
         if job.is_none() && !paused && !failed {
             let work = Arc::new(Work {
                 cancelled: Arc::default(),
+                asked: asked.clone(),
                 step: Mutex::new(Setup::Checking),
             });
             let (attempt, own) = (attempt.clone(), work.clone());
@@ -398,13 +418,14 @@ pub(super) fn run<T: Send + 'static>(
             note(Event::Setup(step));
         }
         noted = kind;
-        answer(if failed {
+        let waits = answer(if failed {
             Some("Open BouBou to see why it could not get ready.")
         } else if paused {
             Some("Open BouBou to go on with its setup, which is paused.")
         } else {
             None
         })?;
+        asked.fetch_or(waits, Ordering::AcqRel);
         thread::sleep(Duration::from_millis(100));
     }
 }

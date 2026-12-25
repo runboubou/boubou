@@ -130,7 +130,7 @@ class ReportsTests(unittest.TestCase):
 
 
 class LogTests(unittest.TestCase):
-    EVENTS = ("started version=1", "setup=Downloading { done: 0, total: 1 }", "setup=Ready",
+    EVENTS = ("started version=1", "setup=Standby", "setup=Downloading { done: 0, total: 1 }", "setup=Ready",
               "phase=Preparing", "phase=Connected { sound: false }", "phase=Released",
               "runner=Loading profile=T1 version=00", "runner=Ended status=1",
               "runner=Ended status=71", "runner=Ended status=0", "trouble=Options",
