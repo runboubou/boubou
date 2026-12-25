@@ -21,6 +21,9 @@ RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
 DONE, GAME, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 3, 4, 5
 BROKEN = "0.0.12-boubouproof"
+# What a player has from an earlier installation. An uninstall would remove all but the first.
+PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index", "decision/model.safetensors",
+          "runner/0123456789abcdef/index.json", "runner/0123456789abcdef/runner/model/qwen.gguf"]
 
 
 def build(scratch):
@@ -79,7 +82,14 @@ class Machine:
         require(listed and listed[0] == version.split("-")[0], f"Windows lists {listed} {what}")
         require(not self.previous.exists() and smoke.value(smoke.RUN, RECOVERY) is None,
                 f"Setup left an unfinished switch {what}")
-        require((self.data / "models/proof").read_bytes() == b"model", f"Setup changed data {what}")
+        self.untouched(what)
+        command, _ = smoke.value(UNINSTALL, "UninstallString")
+        require(command.lower() == f'"{self.exe}" --uninstall'.lower(),
+                f"Windows would uninstall BouBou with {command} {what}")
+
+    def untouched(self, what):
+        for name in PLAYER:
+            require((self.data / name).read_bytes() == name.encode(), f"Setup changed {name} {what}")
 
     def quit(self):
         if window := self.owner():
@@ -100,13 +110,15 @@ class Machine:
 
 def check(machine, a, b, broken, game_folder):
     old, new = pair.VERSIONS
-    proof = machine.data / "models/proof"
-    proof.parent.mkdir(parents=True)
-    proof.write_bytes(b"model")
+    for name in PLAYER:
+        proof = machine.data / name
+        proof.parent.mkdir(parents=True, exist_ok=True)
+        proof.write_bytes(name.encode())
 
     machine.setup(broken, REMOVED)
     require(machine.installed() is None and smoke.value(UNINSTALL, "DisplayVersion") is None,
             "Setup kept a first version that does not start")
+    machine.untouched("after a first version that does not start")
     machine.setup(a, DONE)
     machine.settled(old, "after the first install")
     machine.quit()
@@ -125,6 +137,12 @@ def check(machine, a, b, broken, game_folder):
     require(owner.poll() is None and machine.owner() == window and machine.installed() == old,
             "Setup did not leave a game alone")
     require(smoke.value(smoke.RUN, RECOVERY) is None, "Setup changed something although a game runs")
+    game.say(t="status", ack=0, gen=0, paused=True, state={}, offered=[])
+    refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=60)
+    require(refused.returncode == GAME, f"--uninstall ended with {refused.returncode} during a game")
+    require(owner.poll() is None and machine.owner() == window, "--uninstall did not leave a game alone")
+    require(machine.installed() == old, "--uninstall removed the program during a game")
+    machine.untouched("although it was not to be uninstalled during a game")
     time.sleep(6)  # BouBou gives a silent game up after five seconds.
     machine.setup(b, DONE)
     require(owner.wait(timeout=5) == 0, "The old version must quit by itself")
