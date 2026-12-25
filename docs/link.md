@@ -296,7 +296,7 @@ The 500 ms limit runs from the Windows start to the first game observation. Deli
 {"v":2,"e":"k3h9x0qa","s":41,"t":"key","up":1766224800104,"at":1766224800137}
 ```
 
-Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up, or that first up check when there was no earlier check. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
+Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up, or that first up check when there was no earlier check. The press must have begun after `up`, so use an earlier check if the app hears of the key a few frames late. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
 
 Start over after every `welcome`, after a pause, when `voice` turns on, when the key you name changes and in a new epoch. Forget the earlier checks and see the key up before you report a press. If the first check since then found the key up and the next one finds it down, `up` is the time of that first check.
 
