@@ -188,6 +188,14 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertFalse(list(self.output.rglob("*.onnx")))
         self.assertEqual(self.model.read_bytes(), b"test graph")
 
+    def test_downloads_stay_for_the_inventory(self):
+        self.mock_inputs()
+        build_runtime.build(self.output, downloads=self.parent / "kept")
+        self.assertEqual({path.relative_to(self.parent).as_posix() for path in self.parent.glob("kept/*/*")}, {
+            "kept/sources/python.tar.gz", "kept/sources/redist.vsix",
+            *(f"kept/wheels/{name}-test.whl" for name in ("h11", "onnxruntime", "openai", "scikit_learn", "torch"))})
+        self.assertEqual({path.name for path in self.parent.iterdir()}, {"kept", self.output.name})
+
     def test_torch_headers_stay_out_except_those_with_licenses(self):
         self.mock_inputs()
         build_runtime.build(self.output)

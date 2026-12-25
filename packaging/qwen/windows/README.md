@@ -485,16 +485,15 @@ Use the physical test below to qualify an actual selection and model startup.
 
 ## Review the unpacked runner offline
 
-Use host Python 3.11 and the checkout that built the runner. Keep the
-[locked wheels](#review-the-windows-wheels-offline) in `wheels/`. In
-`sources/`, keep exactly the four archives pinned by [build_runtime.py](build_runtime.py)
-as `python.tar.gz`, `redist.vsix`, `punkt_tab.zip` and
-`averaged_perceptron_tagger_eng.zip`. Point `runner` at the directory
-containing all six unpacked components. Choose a new output directory
-outside all three inputs.
+Use host Python 3.11 and the checkout that built the runner. With
+`--downloads downloads`, [build_runtime.py](build_runtime.py) keeps the
+locked wheels in `downloads/wheels` and its four archives in
+`downloads/sources`. Point `runner` at the directory containing all six
+unpacked components. Choose a new output directory outside all three inputs.
+Our signatures change files, so run this before signing.
 
 ```sh
-python3.11 -B packaging/qwen/windows/build_inventory.py wheels sources runner review
+python3.11 -B packaging/qwen/windows/build_inventory.py downloads/wheels downloads/sources runner review
 ```
 
 `review/inventory.json` lists each installed file once in `entries`.
@@ -509,6 +508,35 @@ Follow `license_files` and `notice_candidates` to the original bytes in
 no supplied license file and `wheels.without_license_file` for missing
 `License-File` declarations. Both lists include gaps even when candidates
 exist. Review of embedded libraries and redistribution rights remains pending.
+
+### Release check for license texts
+
+[licenses.json](licenses.json) is the reviewed list of gaps. It names a
+component, a wheel or an installed file, the SHA-256 that was reviewed, and one
+or more of these:
+
+- `supplied`: texts that the wheel holds without declaring them.
+- `texts`: upstream texts to download, each with its source and SHA-256.
+- `missing`: why a text is not available. The release stays blocked.
+
+```sh
+python3.11 -B packaging/qwen/windows/build_licenses.py collect review runner/py/licenses
+python3.11 -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
+```
+
+The first command copies the texts from the inventory and from the list,
+unchanged, into a folder for each component. `components.json` there gives their
+sources. It fails on a gap that is not on the list, on an entry for other bytes and
+on a text that changed upstream. The second fails while any entry has `missing`.
+
+In [windows-installer.yml](../../../.github/workflows/windows-installer.yml), the
+job that packs the runner runs the inventory and `collect` on the complete unsigned
+runner. The last job runs `resolved`. On a pull request,
+[qwen-windows.yml](../../../.github/workflows/qwen-windows.yml) checks only the
+Python packages. To add an entry, read the terms at the source of the exact pinned
+version. An entry is not an approval to redistribute. The check does not find
+libraries linked into a file, so look for them when a pin changes. For a wheel with
+Rust code, its SBOM in `dist-info/sboms` names the crates.
 
 ## Stage and check the CUDA server
 
