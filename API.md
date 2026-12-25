@@ -351,22 +351,24 @@ A `max_output_tokens` in `response.create` overrides the session's for that repl
 On macOS and Linux, with `truncation: "auto"`, an automatic reply to speech that does not fit the [context](#realtime-context-limit) removes the oldest whole turns from the conversation until it fits:
 
 - Your app gets `conversation.item.deleted` with the `item_id` of each removed item. The model no longer sees them.
-- A turn is what your app and the user added since the last reply, with that reply, its calls and their results. The instructions, everything added since the last reply and the turn of a result that came since then always stay.
+- A turn is what your app and the user added since the last reply, with that reply, its calls and their results. The instructions, your input since the last reply and the turn of a result that came since then always stay. There is one exception: an assistant message or a function call that your app adds itself ends a turn too. Boubou keeps the turns that it ends longer than older ones, but removes them if the rest does not fit.
 - Boubou removes more than it must, usually down to about three quarters of the room, so that not every reply has to remove something.
 - A call whose result you have not sent yet can be removed too. It comes back when you send the result.
 - If the latest turn does not fit even alone, the reply fails with `input_too_long` and nothing is removed. A later turn that fits is answered, and can remove the one that failed.
 - With `truncation: "disabled"`, nothing is removed to make room. The reply fails with `input_too_long` until you delete items yourself.
 
-Unlike OpenAI, `"auto"` covers only automatic replies to speech. A `session.update`, `conversation.item.create` or `response.create` that does not fit is [refused](#realtime-context-limit) and removes nothing. Near the limit, that can be the result of a call. Delete old items, then send it again.
+Unlike OpenAI, `"auto"` covers only automatic replies to speech. A `session.update`, `conversation.item.create` or `response.create` that does not fit is [refused](#realtime-context-limit) and removes nothing. Near the limit, that can be the result of a call. Delete old items, then send it again. An app that only types and never deletes items gets `input_too_long` once the context is full.
 
-With either value, Boubou also shortens a conversation by its number of user messages:
+Until then every message stays word for word, however many there are. Earlier versions summarized a conversation above 30 user messages without an event. To keep old facts, summarize them yourself before the context is full:
 
-- On macOS and Linux, when a reply completes and the conversation has more than 30 user messages, the language model summarizes it in the background. The summary replaces everything before the latest user message, except function calls that still wait for a result. No event reports this.
-- If the summary fails, the history stays and Boubou tries again after the next reply.
-- On Windows there is no summary. When a reply completes, the oldest turns above 30 user messages are removed, without an event.
-- On every platform, above 60 user messages each new one removes the oldest turn, again without an event.
+1. Request a summary with a [text reply outside the conversation](docs/link.md#realtime-mapping). Put the old text in its `input`.
+2. Delete the old items with `conversation.item.delete`. Delete a call together with its result.
+3. Add the summary with `conversation.item.create`. It joins the end of the conversation, so say in its text that it is a summary of what came before.
 
-The Windows runner does not check the context yet, and refuses `"disabled"`. So do the other runners with a language model that they cannot check, such as another model server from the pipeline options.
+The Windows runner does not check the context yet, and refuses `"disabled"`. So do the other runners with a language model that they cannot check, such as another model server from the pipeline options. These shorten a conversation by its number of user messages, without an event:
+
+- When a reply completes, Windows removes the oldest turns above 30 user messages. The others let the language model summarize everything before the latest user message in the background, except function calls that still wait for a result. If that fails, they try again after the next reply.
+- Above 60 user messages, each new one removes the oldest turn.
 
 ## Exact instructions
 
@@ -603,7 +605,7 @@ Boubou uses the number exactly or refuses it. The smallest budget is one token m
 
 The budget applies to every later request. A reply that you already requested keeps the budget it was requested with. On Linux, a session that sets a budget has each request counted again just before generation. If that count fails, the reply fails.
 
-The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools, after a [history summary](#realtime-reply-settings) or after old turns were removed. In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, and drops old turns for its typed turns and events too.
+The maximum is the model's limit, not a promise about speed or free memory. Long prompts are slow, and a large budget can use much more memory. On macOS, Boubou keeps what the packaged Qwen models have read until the session ends, so an ordinary reply reads only what is new. It reads the whole prompt again after changed instructions or tools or after old turns were removed. In a long conversation, it also does so after a forced function call or a reply with its own settings. The [local game link](docs/link.md#choose-the-context-budget) has the same setting, and drops old turns for its typed turns and events too.
 
 ## Request errors
 

@@ -2391,20 +2391,8 @@ async def link_ask_never_changes_the_history(link):
     assert link.history() == before
 
 
-async def link_keeps_a_history_summary_longest(link):
-    chat = link.config.chat
-    chat.size = 30  # Link itself sets no limit.
-    for i in range(31):
-        await link.add(f"{link.EVENT} bell<{i}>")
-        await link.reply()
-    chat._compact_thread.join(5)
-    assert chat.buffer[0].content[0].text == "asked"
-    ids = await link.add(f"{link.STATE} port " + "y" * 3220, "Which bell?")
-    prompt = await link.reply()
-    assert "<user>asked<assistant>said" in prompt and "bell<" not in prompt
-    assert [item.id for item in chat.buffer if item.id in ids] == ids
-    # A turn that cannot fit beside any of the others needs few counts.
-    link = await link.another()
+async def link_counts_few_requests(link):
+    # A turn that cannot fit beside any of the others.
     for i in range(65):
         await link.add(f"{link.EVENT} bell<{i}>")
     last = await link.add(f"{link.EVENT} " + "y" * 5000)
@@ -2616,6 +2604,21 @@ async def check_public_history(*args):
     assert link.deleted and "words<" not in prompt
     assert all(text in prompt for text in ("Look it up.", "'lookup'", "found", "A note", "First half", "second half"))
 
+    # A message that the app adds for the assistant looks like a reply. What came before it stays while it can.
+    for size, stays in ((2500, True), (4500, True), (6000, False)):
+        link = PublicSession(*args)
+        await talk(link, 1500, 3)
+        before = link.history()
+        note, = await link.add("A note" + "." * 100)
+        line, = await link.add({"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Welcome back"}]})
+        prompt = await link.heard("words " + "y" * size)
+        assert ("A note" in prompt, "Welcome back" in prompt) == (stays, stays), size
+        if stays:
+            assert link.deleted and link.deleted == before[:len(link.deleted)]
+        else:
+            assert link.deleted == [*before, note, line]
+
     # A call that still runs can go. It comes back with its result.
     link = PublicSession(*args)
     await link.update(tools=[link.lookup])
@@ -2635,6 +2638,19 @@ async def check_public_history(*args):
     assert not link.deleted and link.history()[:-1] == before
     prompt = await link.heard("Hello.")
     assert "yyy" not in prompt and link.deleted[:-1] == before and len(link.history()) == 2
+
+    # No number of messages removes or summarizes anything, and the app can replace old items with its own summary.
+    link = PublicSession(*args)
+    for i in range(61):
+        prompt = await link.heard("My cat is Miso." if i == 0 else f"words<{i}>")
+        assert "My cat is Miso." in prompt and not link.deleted
+        assert re.findall(r"words<(\d+)>", prompt) == [str(n) for n in range(1, i + 1)]
+    assert link.config.chat._compact_thread is None
+    for item in link.history()[:-2]:
+        await link.send("conversation.item.delete", "conversation.item.deleted", item_id=item)
+    await link.add("Summary: Miso")
+    prompt = await link.heard("And now?")
+    assert "Summary: Miso" in prompt and "My cat" not in prompt and re.findall(r"words<\d+>", prompt) == ["words<60>"]
 
     # An app can turn the removal off, and on again.
     link = PublicSession(*args)
@@ -2916,7 +2932,7 @@ LINK_CASES = (link_keeps_every_turn_that_fits, link_drops_the_oldest_whole_turns
               link_forgets_only_a_turn_that_cannot_fit,
               link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
-              link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
+              link_counts_few_requests, link_keeps_room_for_the_limit_that_was_asked_for,
               link_gives_each_session_exactly_its_own_budget, link_keeps_the_settings_of_one_app_from_the_next,
               link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model,
               link_uses_the_reply_limit_of_the_session,

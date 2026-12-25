@@ -265,7 +265,7 @@ def link_turn(config, context_mark, event_mark):
     Return each item's turn, the current turn and the turns with a result that may still wait for its reply."""
     items = config.chat.copy().buffer
     known = getattr(config, "_boubou_turns", {})
-    # Input for this request follows everything an earlier request saw. A new summary of old turns does not.
+    # Input for this request follows everything an earlier request saw.
     start = next((i for i in range(len(items), 0, -1) if items[i - 1].id in known), 0)
     fresh = items[start:]
     users = [item for item in fresh if getattr(item, "role", None) == "user"]
@@ -314,9 +314,12 @@ def public_turns(chat, known):
 
     A turn is what the app and the user added since the last reply, with the reply, calls and results that
     followed. `known` holds the turns of the last request that was not cancelled. Its input ends a turn even
-    without a reply in the history. Return each item's turn, the current turn, and the turns to remember.
-    Only the first count a turn as current when it got a result since the last reply."""
-    turns, calls = {}, {}
+    without a reply in the history. Return each item's turn, the current turn, the turns to keep the longest and
+    the turns to remember. Only the first count a turn as current when it got a result since the last reply.
+
+    An assistant message or a call that the app adds looks like a reply and ends a turn too. No reply has answered
+    the turns before it, so those with input that `known` lacks are kept the longest."""
+    turns, calls, fresh = {}, {}, set()
     turn, answered = chat.buffer[0].id if chat.buffer else None, True
     results = set()  # The turns with a result that came after the last reply.
     for item in chat.buffer:
@@ -325,6 +328,7 @@ def public_turns(chat, known):
             owner = calls.get(item.call_id, turn)
             if item.id not in known:
                 results.add(owner)
+                fresh.add(owner)
         elif item.type == "function_call" or getattr(item, "role", None) == "assistant":
             answered = True
             results.clear()
@@ -336,30 +340,21 @@ def public_turns(chat, known):
         elif answered:
             owner = turn = item.id
             answered = False
+            fresh.add(turn)
         turns[item.id] = owner
-    return {item: turn if owner in results else owner for item, owner in turns.items()}, turn, turns
+    current = {item: turn if owner in results else owner for item, owner in turns.items()}
+    return current, turn, fresh - {turn}, turns
 
 
-def older_turns(chat, turns, current, waiting, summary):
-    """The items of each turn that can go, oldest first, in three groups. Ordinary turns go first,
-    then the runner's summary of old history, then the turns with a waiting result."""
-    older, summarized, kept = {}, {}, {}
-    new_summary = None
+def older_turns(chat, turns, current, waiting):
+    """The items of each turn that can go, oldest first, in two groups. Those of `waiting` turns go last."""
+    older, kept = {}, {}
     for item in chat.buffer:
-        role, turn = getattr(item, "role", None), turns.get(item.id)
-        if summary is not None and role == "user" and item.content[:1] and item.content[0].text == summary:
-            if turn is None:  # It arrived after the request was queued. Its other half comes next.
-                turn = new_summary = item.id
-            summarized[turn] = []
-        else:
-            if turn is None and role == "assistant":
-                turn = new_summary
-            new_summary = None
-        if turn is None or turn == current:  # Other input that arrived after that has no turn yet.
+        turn = turns.get(item.id)
+        if turn is None or turn == current:  # Input that arrived after the request was queued has no turn yet.
             continue
-        group = summarized if turn in summarized else kept if turn in waiting else older
-        group.setdefault(turn, []).append(item)
-    return [list(group.values()) for group in (older, summarized, kept)]
+        (kept if turn in waiting else older).setdefault(turn, []).append(item)
+    return [list(group.values()) for group in (older, kept)]
 
 
 def forget(chat, ids):

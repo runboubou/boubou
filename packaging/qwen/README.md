@@ -375,8 +375,8 @@ RTX 30 needs driver 615.
 
 The runner starts llama.cpp on a private Unix socket for each launch. It
 checks the child process and model readiness before warm-up. Conversations
-and history summaries use that same socket. If the model stops, restart
-Boubou. The runner never falls back to another provider.
+use that same socket. If the model stops, restart Boubou. The runner never
+falls back to another provider.
 
 Build on Ubuntu 24.04 or newer with Python 3.11 or newer and Git. Put the
 runner next to a release build, where `boubou` looks for it. Use an empty folder:

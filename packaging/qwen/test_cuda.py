@@ -2244,18 +2244,12 @@ class Context(Fixture):
         cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
         self.session = self.service.register()
         self.state = self.service._state(self.session)
-        self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
         self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock(return_value=0))
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None,
                                             pending_output_item=None, pending_text_output_items=[])
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock(), link=link)
         self.route = negotiate if link else cuda.voice._order_preparations(
             cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
-
-    def finish_summary(self, chat):
-        """A summary that outlives the server logs its error during another test."""
-        if chat._compact_thread:
-            chat._compact_thread.join(5)
 
     def send(self, kind, **fields):
         """Dispatch one client event and return the events sent back."""
@@ -2282,7 +2276,7 @@ class Context(Fixture):
         self.assertIn("context", event.error.message)
 
     def posts(self, path):
-        # The server may still be writing the last line, for a history summary.
+        # The server may still be writing the last line.
         lines = self.record.read_text().rpartition("\n")[0].splitlines()[1:]
         return [body for sent, _, body in map(json.loads, lines) if sent == path]
 
@@ -2690,7 +2684,7 @@ class Context(Fixture):
         return json.dumps(generated["input"], ensure_ascii=False)
 
     def replies(self):
-        """The generation requests, without the warm-up and history summaries."""
+        """The generation requests, without the warm-up."""
         return [body for body in self.posts("/v1/responses") if body.get("stream")]
 
     def link_history(self):
@@ -2720,7 +2714,7 @@ class Context(Fixture):
         self.assertEqual(len(self.posts("/v1/responses")), requests + turns)
         self.assertIsNone(self.state.runtime_config.chat._compact_thread)
 
-    def test_only_link_with_a_countable_model_ignores_the_number_of_messages(self):
+    def test_only_a_countable_model_ignores_the_number_of_messages(self):
         from queue import Queue
         from threading import Event
         from unittest.mock import Mock
@@ -2728,12 +2722,17 @@ class Context(Fixture):
         from speech_to_speech.api.openai_realtime.service import RealtimeService
         from speech_to_speech.LLM.chat import make_user_message
 
-        for link, countable, kept in ((True, True, 61), (True, False, 60), (False, True, 60)):
+        class Client(Mock):
+            def count_tokens(self, **request):
+                """The packaged model server's client has this method."""
+
+        for link, countable, kept in ((True, True, 61), (True, False, 60), (False, True, 61), (False, False, 60)):
             with self.subTest(link=link, countable=countable):
                 queues = [Queue() for _ in range(3)]
                 service = RealtimeService(text_prompt_queue=queues[0], chat_size=30)
                 model, processor, voice = (
-                    Mock(queue_in=q, queue_out=out, stream=countable, checks_call_stream=True, stop_event=Event(),
+                    Mock(queue_in=q, queue_out=out, stream=countable or not link, checks_call_stream=True,
+                         client=Client() if countable else Mock(), stop_event=Event(),
                          request_timeout=httpx2.Timeout(1)) for q, out in zip(queues, (*queues[1:], Queue())))
                 cuda.voice.order_replies(
                     SimpleNamespace(handlers=[model, processor, voice], service=service, cancel_scope=Mock(),
@@ -2972,27 +2971,7 @@ class Context(Fixture):
                 self.link_items(f"{self.STATE} next", "Next words")
                 self.assertIn("Next words", self.link_reply())
 
-    def test_link_keeps_a_history_summary_longest_and_counts_few_requests(self):
-        from openai.types.realtime.conversation_item import RealtimeConversationItemUserMessage
-        from speech_to_speech.LLM.chat import CompactionResult
-
-        self.connect(link=True)
-        self.state.runtime_config.chat.size = 10  # Link itself sets no limit.
-        for i in range(31):
-            last = self.link_items(f"{self.EVENT} bell<{i}> " + "b" * 100)
-            self.link_reply()
-        chat = self.state.runtime_config.chat
-        self.finish_summary(chat)
-        self.assertEqual(chat.buffer[0].content[0].text, "asked")
-        # The new summary is no input for the next request.
-        current = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
-        self.assertEqual([current], last)
-        ids = self.link_items(f"{self.STATE} port " + "y" * 7250, "Which bell?")
-        sent = self.link_reply()
-        self.assertIn('"asked"', sent)
-        self.assertNotIn("bell<", sent)
-        self.assertEqual([item.id for item in chat.buffer if item.id in ids], ids)
-
+    def test_link_counts_few_requests(self):
         # The estimate and then every halving can fail.
         self.connect(link=True)
         for i in range(59):
@@ -3004,31 +2983,6 @@ class Context(Fixture):
         self.assertLessEqual(count.call_count, 8)
         self.assertEqual(len(self.link_history()), 59)
         self.assertNotIn(ids[0], self.link_history())
-
-    def test_link_drops_a_summary_that_came_after_the_request(self):
-        from threading import Event
-
-        self.connect(link=True)
-        chat, release = self.state.runtime_config.chat, Event()
-        chat.size = 10
-        work = chat._compact_worker
-
-        def late(*args):
-            release.wait(10)
-            work(*args)
-
-        with patch.object(chat, "_compact_worker", late):
-            for i in range(11):
-                self.link_items(f"{self.EVENT} bell<{i}>")
-                self.link_reply()
-            ids = self.link_items(f"{self.STATE} port " + "y" * 7550, "Which bell?")
-            self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
-            release.set()
-            self.finish_summary(chat)
-        self.assertEqual(chat.buffer[0].content[0].text, "asked")
-        self.assertEqual(self.events()[-1].response.status, "completed")
-        self.assertEqual(self.link_history()[:2], ids)
-        self.assertNotIn('"asked"', json.dumps(self.replies()[-1]))
 
     def ask(self, text):
         return dict(conversation="none", output_modalities=["text"], tools=[], input=[self.user(text)])
@@ -3596,12 +3550,39 @@ class Context(Fixture):
         self.assertEqual(errors, [("input_too_long", "response")] if status == "failed" else [])
         return [event.item_id for event in events if event.type == "conversation.item.deleted"]
 
+    def test_a_public_conversation_keeps_every_message_until_the_app_replaces_them(self):
+        self.connect("remembered")
+        count, requests = self.model.client.count_tokens, len(self.posts("/v1/responses"))
+        with patch.object(self.model.client, "count_tokens", side_effect=lambda **body: count(**body) // 4):
+            for i in range(61):
+                text = "My cat is Miso." if i == 0 else f"words<{i}>"
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(text, f"u{i}"))
+                self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                sent = str(self.posts("/v1/responses")[-1]["input"])
+                self.assertIn("My cat is Miso.", sent)
+                self.assertEqual([int(n) for n in re.findall(r"words<(\d+)>", sent)], list(range(1, i + 1)))
+            self.assertEqual(len(self.posts("/v1/responses")), requests + 61)  # None was for a summary.
+
+            # The app summarizes in a request of its own, then replaces the old items.
+            chat = self.state.runtime_config.chat
+            old = [item.id for item in chat.buffer][:-2]
+            self.accept("response.create", "response.created", response=self.ask("Summarize: ..."))
+            self.assertEqual(self.events()[-1].response.status, "completed")
+            for item in old:
+                self.accept("conversation.item.delete", "conversation.item.deleted", item_id=item)
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("Summary: Miso", "s1"))
+            self.assertEqual(self.heard("And now?"), [])
+            sent = str(self.posts("/v1/responses")[-1]["input"])
+            self.assertEqual(re.findall(r"words<\d+>", sent), ["words<60>"])
+            self.assertNotIn("My cat", sent)
+            self.assertIn("Summary: Miso", sent)
+
     def test_speech_past_the_context_drops_the_oldest_whole_turns(self):
         from speech_to_speech.LLM.chat import RealtimeConversationItemFunctionCall
 
         self.connect()
         chat = self.state.runtime_config.chat
-        chat.size = 30  # The runner's own default.
         first = cuts = 0
         for i in range(16):
             before = [item.id for item in chat.buffer]
@@ -5584,101 +5565,6 @@ class Context(Fixture):
 
     def test_changed_transcript_during_scoring_cannot_create_a_response(self):
         self.check_preparation_ownership("score", "transcript")
-
-    def test_a_request_waits_for_a_history_summary_unless_something_else_changes(self):
-        import asyncio
-        import time
-        from threading import Event
-        from unittest.mock import Mock
-        from speech_to_speech.LLM.chat import make_user_message
-
-        tool = {"type": "function", "name": "follow", "parameters": {
-            "type": "object", "properties": {}, "additionalProperties": False}}
-        raw = {"type": "response.create", "event_id": "client", "response": {
-            "input": [self.user("Follow me")], "tools": [tool], "output_modalities": ["text"]}}
-        created, refused, quiet = ["response.created"], ["error"], []
-        for change, expected in (
-            ("none", created), ("late swap", created), ("add", refused), ("delete", refused),
-            ("delete after swap", refused), ("settings", refused), ("speech", refused),
-            ("cancel", quiet), ("released", quiet),
-        ):
-            with self.subTest(change=change):
-                decider = Mock(threshold=0.5)
-                decider.score.return_value = (0.9, 0)
-                self.connect("action", load=Mock(return_value=decider))
-                self.accept("session.update", "session.updated", session={
-                    "type": "realtime", "tools": [], "decision_model": "enabled"})
-                cfg = self.state.runtime_config
-                chat, last = cfg.chat, f"u{cfg.chat.size}"
-                for n in range(chat.size + 1):
-                    self.accept("conversation.item.create", "conversation.item.created",
-                                item=self.user(f"Old line {n}", f"u{n}"))
-                self.accept("response.create", "response.created", response={
-                    "tools": [], "output_modalities": ["text"]})
-                entered, release = Event(), Event()
-                create, swap = self.model.client.responses.create, chat._apply_compaction
-
-                def held(**request):
-                    if not request.get("stream"):  # Only the summary.
-                        entered.set()
-                        if not release.wait(5):
-                            raise AssertionError("summary barrier timed out")
-                    return create(**request)
-
-                def late(*args):
-                    time.sleep(0.2)  # The model is free by now, but the old turns are still in the history.
-                    swap(*args)
-
-                async def scenario():
-                    self.wire.reset_mock()
-                    await self.route(self.unit, self.session, raw, self.wire)
-                    task, = asyncio.all_tasks() - {asyncio.current_task()}
-                    if change == "add":
-                        chat.add_item(make_user_message("Wait"))
-                    elif change == "delete":
-                        chat.delete_item(last)
-                    elif change == "settings":
-                        cfg.session.instructions = "New rules"
-                    elif change == "speech":
-                        self.automatic("Wait")
-                    elif change == "cancel":
-                        await self.route(self.unit, self.session, {"type": "response.cancel"}, self.wire)
-                        await asyncio.wait_for(task, 3)  # The summary still runs.
-                    elif change == "released":
-                        self.unit.session.released_at = 1
-                    release.set()
-                    if change == "delete after swap":
-                        chat._compact_thread.join(5)  # The request cannot look in between.
-                        chat.delete_item(last)
-                    await asyncio.wait_for(task, 5)
-
-                with patch.object(self.model.client.responses, "create", side_effect=held), \
-                     patch.object(chat, "_apply_compaction", late if change == "late swap" else swap):
-                    try:
-                        self.events()  # The end of this reply starts the summary.
-                        self.assertTrue(entered.wait(3), "summary did not start")
-                        asyncio.run(scenario())
-                    finally:
-                        release.set()
-
-                emitted = [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
-                self.assertEqual([event.type for event in emitted], expected)
-                if expected is not created:
-                    for event in emitted:
-                        self.assertEqual((event.error.code, event.error.param, event.error.event_id),
-                                         ("invalid_value", "response", "client"))
-                    decider.score.assert_not_called()
-                    continue
-                count = self.posts("/v1/responses/input_tokens")[-1]
-                self.assertEqual(self.events()[-1].response.status, "completed")
-                generation = self.posts("/v1/responses")[-1]
-                self.assertEqual(count, {key: value for key, value in generation.items()
-                                         if key not in ("stream", "temperature", "max_output_tokens")})
-                sent = json.dumps(generation)
-                self.assertNotIn("Old line 0", sent)
-                for text in ("asked", "said", f"Old line {chat.size}", "Follow me"):
-                    self.assertIn(text, sent)
-                decider.score.assert_called_once()
 
     def end_input_on_request(self):
         """Install the hook until the test ends. Return the real voice detector, without its model."""

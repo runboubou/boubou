@@ -1440,7 +1440,7 @@ def order_replies(unit, link_line=None):
     connection = []  # The socket of the model request that model_thread is waiting for.
     working = 0
     policy = prepared = live_chat = None
-    link_turn = public_turn = summary = None
+    link_turn = public_turn = None
     finish_reason = None
     mlx_context = None  # What the MLX handler counted and wrote for this reply.
     automatic = False
@@ -1631,15 +1631,12 @@ def order_replies(unit, link_line=None):
     def compact_when_idle(snapshot):
         # Rolling back a cancelled reply can trigger a deferred history
         # summary on another thread. It uses the same model as a reply.
-        nonlocal model_thread, summary
+        nonlocal model_thread
         key, generation, session = object(), scope.generation, unit.session
         if session is None or session.released_at is not None or not acquire(key, generation):
             raise RuntimeError("History compaction was interrupted.")
         try:
-            kept.clear()  # The summary replaces what it holds, and needs memory of its own.
-            result = compact(snapshot)
-            summary = result.user_summary
-            return result
+            return compact(snapshot)
         finally:
             model_thread = None
             release(key)
@@ -1716,9 +1713,9 @@ def order_replies(unit, link_line=None):
     def drop_old_turns(active_chat, live, turn, options, counted):
         """Drop the oldest whole turns until this request fits. Change the live history only then.
         Return the shorter chat and its count, or None once the reply is cancelled."""
-        turns, current, waiting = link_turn or (*public_turn[:2], set())
+        turns, current, waiting = link_turn or public_turn[:3]
         history = active_chat.buffer
-        older, *later = actions.older_turns(active_chat, turns, current, waiting, summary)
+        older, *later = actions.older_turns(active_chat, turns, current, waiting)
         dropped = set()
 
         def history_size(number):
@@ -1965,7 +1962,7 @@ def order_replies(unit, link_line=None):
             # A failed reply counts as discarded, but its request is over. A cancelled one goes on with the next.
             if (public_turn is not None and not stale(generation)
                     and model._turn_is_latest(request.turn_id, request.turn_revision)):
-                conversation._boubou_turns = public_turn[2]
+                conversation._boubou_turns = public_turn[3]
             _prompt_flags.reset(token)
             if original_gen_kwargs is not None:
                 model.gen_kwargs = original_gen_kwargs
@@ -2183,8 +2180,7 @@ def order_replies(unit, link_line=None):
                 provider._prepare_request = follow_request(provider._prepare_request)
         logging.getLogger("speech_to_speech.LLM.base_openai_compatible_language_model").addFilter(report_failure)
         if link_line is not None and local:
-            # The Link host gives every reply a deadline and cancels it then. History summaries keep the
-            # limit they were built with, and counting has its own.
+            # The Link host gives every reply a deadline and cancels it then. Counting has its own limit.
             limits = model.request_timeout
             model.request_timeout = type(limits)(**{**limits.as_dict(), "read": None})
     speak = voice.process
@@ -2202,10 +2198,10 @@ def order_replies(unit, link_line=None):
     service = getattr(unit, "service", None)
     if service is not None and (local if link_line is not None else _checked_model(unit) is model):
         service.context_limits = context_limits
-    if service is not None and link_line is not None and local:
         # Only drop_old_turns() drops history. The pinned handlers would also summarize or drop turns above this
         # number of user messages.
         service._chat_size = sys.maxsize
+    if service is not None and link_line is not None and local:
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
     # An HTTP voice reads no exact lines.
@@ -2884,18 +2880,6 @@ def fit_context(dispatch):
                 await reject("The conversation changed while preparing the response.", "invalid_value")
             return status == "current"
 
-        if pending_create.summary is not None:
-            # The summary holds the model, then puts a user and an assistant message in place of old turns.
-            # Wait for it, so the decision and the count use the history it leaves. Any other difference is a
-            # real change. A deleted item looks like a summarized one, but it advances the chat's counter.
-            while cfg.chat._compact_in_flight and ownership() == "current":
-                await asyncio.sleep(0.05)
-            history = cfg.chat.copy(deep=True)
-            ids = {item.id for item in history.buffer}
-            if (cfg.chat._gen_counter == pending_create.summary
-                    and history.buffer[2:] == [item for item in baseline.buffer if item.id in ids]):
-                baseline = history
-                chat = next_request(model, state, "response.create", raw, candidate=True, baseline=baseline)[0]
         if not await check_owner():
             return
         private = cfg.model_copy(update={"session": settings.model_copy(deep=True), "chat": chat})
@@ -2974,9 +2958,6 @@ def fit_context(dispatch):
                     reference=getattr(cfg, "_boubou_decider", None),
                     settings=cfg.session.model_copy(deep=True),
                     handled=deepcopy(getattr(cfg, "_boubou_handled", {})),
-                    # The end of the reply before can start a summary of old turns. Look for it before copying
-                    # the history, which it can replace at any moment.
-                    summary=cfg.chat._gen_counter if cfg.chat._compact_in_flight else None,
                     baseline=cfg.chat.copy(deep=True), turn=unit.service.response_input_turn(session_id),
                     tracker=tracker, cursor=tracker.current_turn() if tracker is not None else None,
                 )
