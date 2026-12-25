@@ -39,7 +39,11 @@ impl Runtime {
 
     #[cfg(feature = "test-support")]
     pub fn with_workers(cache: &Path, workers: Vec<(Model, Server)>) -> Self {
-        let runtime = Self::new(cache, true);
+        // The test workers load no weights, regardless of the host's RAM.
+        let runtime = Self {
+            pool: Pool::new(u64::MAX),
+            ..Self::new(cache, true)
+        };
         for (model, worker) in workers {
             runtime
                 .pool
