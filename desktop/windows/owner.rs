@@ -1,12 +1,17 @@
 //! The one BouBou desktop per user, and what its Setup shares with it.
 
+use super::startup::wide;
 use std::{
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    ptr, thread,
+    time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP,
+};
 
 /// Tests, Setup and a second launch find the owner by this window class.
 pub(super) const CLASS: &str = "BouBou.Desktop";
@@ -22,6 +27,14 @@ pub(super) const PREVIOUS: &str = "previous";
 /// In the data folder: the Setup that can finish the switch.
 pub(super) const SETUP: &str = "BouBou-Setup.exe";
 
+/// The keys below `HKEY_CURRENT_USER` where Windows lists the installed app, by the name of its
+/// folder, and starts Setup after an unfinished switch.
+pub(super) const INSTALLED: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\BouBouApp";
+pub(super) const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub(super) const RECOVERY: &str = "BouBouRecovery";
+/// A desktop that quits gives its runner up to 20 seconds to stop.
+pub(super) const CLAIM_WAIT: Duration = Duration::from_secs(30);
+
 /// The desktop's own per-user data, outside the replaceable program folder.
 pub(super) fn data_folder() -> io::Result<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")
@@ -34,6 +47,14 @@ pub(super) fn data_folder() -> io::Result<PathBuf> {
 /// the process ends.
 pub(super) struct Owner {
     _lock: File,
+}
+
+/// Why nobody else can own the desktop now.
+pub(super) enum Taken {
+    /// A game uses BouBou.
+    Game,
+    Busy,
+    Failed,
 }
 
 impl Owner {
@@ -53,6 +74,33 @@ impl Owner {
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Claims it once a running desktop without a game has quit, which this asks it to do.
+    pub(super) fn take(folder: &Path) -> Result<Self, Taken> {
+        let deadline = Instant::now() + CLAIM_WAIT;
+        loop {
+            match Self::claim(folder) {
+                Ok(Some(owner)) => return Ok(owner),
+                Ok(None) if stays() => return Err(Taken::Game),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+                Ok(None) => return Err(Taken::Busy),
+                Err(_) => return Err(Taken::Failed),
+            }
+        }
+    }
+}
+
+/// Asks a running desktop to quit. `true` if a game keeps it.
+fn stays() -> bool {
+    let class = wide(CLASS);
+    let mut answer = 0;
+    // SAFETY: the class name is NUL-terminated, and `answer` is writable. Both outlive the calls.
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), ptr::null());
+        !window.is_null()
+            && SendMessageTimeoutW(window, LEAVE, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut answer) != 0
+            && answer as isize != LEAVING
     }
 }
 
