@@ -31,15 +31,16 @@ LEFT, CANCELLED = 3, 5
 
 # In the data folder. src/modular/windows/uninstall/tests.rs has the complete list.
 RELEASE = "runner/0123456789abcdef"
+ACTIONS = "decision/0123456789abcdef0123456789abcdef01234567"
 OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
         "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index", "runner/tested",
         f"{RELEASE}/runner/py/python.exe", f"{RELEASE}/runner/llm/llama-server.exe",
-        "runner/fedcba9876543210.partial/runner.tar.gz.0", "decision.download/model.safetensors"]
+        "runner/fedcba9876543210.partial/runner.tar.gz.0", f"{ACTIONS}.download/model.safetensors"]
 MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf",
           f"{RELEASE}/runner/py/licenses/Qwen/LICENSE",
           "runner/fedcba9876543210.partial/index.json",
-          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", "decision/NOTICE",
-          "decision/model.safetensors"]
+          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", f"{ACTIONS}/NOTICE",
+          f"{ACTIONS}/model.safetensors"]
 OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "runner/notes.txt"]
 
 

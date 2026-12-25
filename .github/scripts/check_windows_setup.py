@@ -22,7 +22,8 @@ RECOVERY = "BouBouRecovery"
 DONE, GAME, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 3, 4, 5
 BROKEN = "0.0.12-boubouproof"
 # What a player has from an earlier installation. An uninstall would remove all but the first.
-PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index", "decision/model.safetensors",
+PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index",
+          "decision/0123456789abcdef0123456789abcdef01234567/model.safetensors",
           "runner/0123456789abcdef/index.json", "runner/0123456789abcdef/runner/model/qwen.gguf"]
 
 
