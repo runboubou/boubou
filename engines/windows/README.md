@@ -433,7 +433,7 @@ and the MSVC toolchain. The driver uses pip to download the hash-pinned
 isolated fixture. The tests need no GPU, speech packages or model files.
 
 ```powershell
-cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link -p boubou-desktop
+cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link -p boubou-desktop -p boubou-runtime
 python -B .github/scripts/check_windows_runner.py
 ```
 
@@ -766,7 +766,7 @@ The Windows host owns process creation and job assignment.
    and three null standard handles. Pass only the inheritable read handle
    in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` and its decimal value for `HANDLE`.
    Assign the job at creation with `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
-3. Close the host's read end. The [Rust owner](../../game-link/host/runner.rs)
+3. Close the host's read end. The [Rust owner](../../runtime/workers/windows/owner.rs)
    confirms job membership before resuming the interpreter. If assignment
    fails, close the pipe and socket and end the child. Otherwise call
    `WSADuplicateSocketW` for the child PID, close the original socket and

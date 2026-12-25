@@ -7,7 +7,7 @@ use crate::{
     live::Speaker,
     modular::{self, ModelFile, Voices, decision_files, needed},
     owner::MailboxWriter,
-    profiles::{self, Download},
+    profiles::Download,
     talk::Panel,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -43,6 +43,7 @@ pub enum Status {
     Download(u64, u64),
     /// The connection was lost. The setup goes on by itself.
     Waiting,
+    WaitingForMemory,
     Testing,
     Paused,
     Ready,
@@ -106,14 +107,15 @@ fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
 
 impl Setup for Installation<'_> {
     fn begun(&self) -> Option<&'static str> {
-        match fs::read_to_string(self.root.join(CHOSEN)) {
-            Ok(id) => profiles::for_app(&[id], None).ok(),
-            // An older BouBou set up the only model set that it had.
-            Err(_) => self
-                .root
-                .exists()
-                .then(boubou_runtime::offered::default_profile),
-        }
+        let id = fs::read_to_string(self.root.join(CHOSEN))
+            .ok()
+            .or_else(|| {
+                // Older installations only had the default model.
+                self.root
+                    .exists()
+                    .then(|| boubou_runtime::offered::default_profile().to_owned())
+            })?;
+        boubou_runtime::offered::for_app(&[id]).ok()
     }
 
     fn prepare(
@@ -662,9 +664,27 @@ pub(crate) fn answer(
                     if setup {
                         show(Status::Testing);
                     }
-                    let (server, mut session) = install
-                        .launch(profile, &key, stop)
-                        .context("Could not start BouBou. Try again.")?;
+                    let (server, mut session) = loop {
+                        match install.launch(profile, &key, stop) {
+                            Err(error)
+                                if matches!(
+                                    error.downcast_ref(),
+                                    Some(boubou_runtime::workers::pool::Unavailable::Capacity)
+                                ) =>
+                            {
+                                // A CLI or API session can release the memory on its own.
+                                // Keep the verified files and this game's position in line.
+                                show(Status::WaitingForMemory);
+                                for _ in 0..10 {
+                                    thread::sleep(Duration::from_millis(100));
+                                    check_cancel(stop)?;
+                                }
+                            }
+                            result => {
+                                break result.context("Could not start BouBou. Try again.")?;
+                            }
+                        }
+                    };
                     if setup {
                         self_test(&mut session, stop)
                             .context("BouBou could not complete a local reply. Try again.")?;

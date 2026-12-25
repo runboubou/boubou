@@ -583,10 +583,10 @@ impl Link {
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
         };
-        let chosen = self
-            .choose
-            .zip(hello.profiles.as_deref())
-            .map(|(choose, ids)| choose(ids));
+        let chosen = self.choose.map(|choose| match hello.profiles.as_deref() {
+            Some(ids) => choose(ids),
+            None => choose(&[boubou_runtime::offered::default_profile().into()]),
+        });
         // This side reads its version and the one before; the game reads its own and the one before.
         let refusal = if message.v > VERSION + 1 {
             Some(Refusal::new(

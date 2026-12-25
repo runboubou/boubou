@@ -48,7 +48,6 @@ mod menu {
         ffi::{CString, c_char},
         process::ExitCode,
         sync::{OnceLock, mpsc},
-        time::Duration,
     };
 
     unsafe extern "C" {
@@ -77,7 +76,7 @@ mod menu {
         }
         if quit && let Some(local) = LOCAL.get() {
             // AppKit exits once this returns.
-            local.stop(Duration::from_secs(5));
+            local.stop(boubou_server::http::SHUTDOWN_WAIT);
         }
     }
 
@@ -92,6 +91,12 @@ mod menu {
             ),
             Status::Download(done, total) => (c"Preparing", "", done, total),
             Status::Waiting => (c"Waiting", "BouBou continues by itself.", 0, 0),
+            Status::WaitingForMemory => (
+                c"Waiting for memory",
+                "BouBou will continue when another session finishes.",
+                0,
+                0,
+            ),
             Status::Testing => (c"Testing", "", 0, 0),
             Status::Paused => (c"Paused", "", 0, 0),
             Status::Ready => (c"Ready", "", 0, 0),

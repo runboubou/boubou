@@ -290,13 +290,15 @@ impl Request<'_, '_> {
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
         }
-        let Some(_working) = self.begin() else {
+        let Some(working) = self.begin() else {
             return Refusal::ShuttingDown.send(&mut client, self.cors, false);
         };
         let lease = match self.runtime.run(model, share, &self.desk.closing) {
             Ok(lease) => lease,
             Err(error) => return self.failure(&mut client, error),
         };
+        // Finish draining before a discarded lease waits for its worker to exit.
+        let _working = working;
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
         }
@@ -311,7 +313,7 @@ impl Request<'_, '_> {
     }
 
     fn realtime(&self, mut client: impl Stream + 'static, model: Model) -> Result<()> {
-        let Some(_working) = self.begin() else {
+        let Some(working) = self.begin() else {
             return Refusal::ShuttingDown.send(&mut client, self.cors, false);
         };
         let stop = &self.desk.cancelled;
@@ -319,8 +321,16 @@ impl Request<'_, '_> {
             Ok(lease) => lease,
             Err(error) => return self.failure(&mut client, error),
         };
+        // Finish draining before a discarded lease waits for its worker to exit.
+        let _working = working;
         let api = chat::api(lease.worker(), None, profile(model), false)?;
-        if !api.idle(stop, Instant::now() + CONFIRMING).unwrap_or(false) {
+        if !api
+            .idle(&self.desk.closing, Instant::now() + CONFIRMING)
+            .unwrap_or(false)
+        {
+            if self.desk.closing() {
+                return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+            }
             return Refusal::RunnerUnavailable.send(&mut client, self.cors, false);
         }
         let Ok(runner) = api.connect() else {

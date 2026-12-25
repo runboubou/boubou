@@ -64,12 +64,12 @@ class CensusTests(unittest.TestCase):
         self.assertTrue(self.decide(self.merge()))
 
     def test_mixed_and_prefix_boundaries(self):
-        for path in ("game-link/link/writer.rs", "Cargo.toml", "docs/readme.md", "desktop/host.rs", "desktop/host-extra/x", "desktop/Host/x"):
+        for path in ("game-link/link/writer.rs", "Cargo.toml", "docs/readme.md", "game-link/host.rs", "game-link/host-extra/x", "game-link/Host/x"):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "head")
                 self.git("reset", "--hard", "-q", self.initial)
                 self.put("game-link/host/a", "a")
-                if path == "desktop/Host/x":
+                if path == "game-link/Host/x":
                     # The working tree may alias Host and host; stage the
                     # exact spelling directly rather than letting git add fold it.
                     self.git("config", "core.ignorecase", "true")

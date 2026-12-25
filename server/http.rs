@@ -100,6 +100,8 @@ const ADMITTING: Duration = Duration::from_millis(5);
 /// How long stopping gives admitted requests to answer before the runner stops and Boubou
 /// exits. Each notices the stop within `WAITING`.
 const LEAVING: Duration = Duration::from_secs(1);
+/// Allow the gateway to finish draining and send its last responses on desktop quit.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(DRAIN.as_secs() + LEAVING.as_secs() + 1);
 /// How long stopping lets audio POSTs and leased workers finish before cancelling them. With
 /// `LEAVING` and the runner's own 10 seconds, Boubou stops within launchd's 20.
 #[cfg(not(test))]

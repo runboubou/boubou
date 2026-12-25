@@ -245,6 +245,7 @@ struct MacSetup<'a> {
     /// The model sets that it began to prepare, the last of them at the end.
     begun: Mutex<Vec<&'static str>>,
     prepared: Mutex<Receiver<Result<()>>>,
+    busy_once: AtomicBool,
     stopped: &'a AtomicBool,
 }
 
@@ -269,6 +270,9 @@ impl mac::Setup for MacSetup<'_> {
     }
 
     fn launch(&self, _: &'static str, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+        if self.busy_once.swap(false, Ordering::SeqCst) {
+            return Err(boubou_runtime::workers::pool::Unavailable::Capacity.into());
+        }
         mac::launch_script(&self.script, key, stop)
     }
 
@@ -300,6 +304,7 @@ fn the_mac_app_answers_through_a_failed_setup_a_pause_and_a_lost_runner() {
         script: package.folder.0.join("mac.py"),
         begun: Mutex::default(),
         prepared: Mutex::new(prepared),
+        busy_once: AtomicBool::new(false),
         stopped: &stopped,
     };
     let window = Mutex::new(Vec::new());
@@ -407,6 +412,7 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
             script: package.folder.0.join("mac.py"),
             begun: Mutex::default(),
             prepared: Mutex::new(prepared),
+            busy_once: AtomicBool::new(opened),
             stopped: &stopped,
         };
         let window = Mutex::new(Vec::new());
@@ -439,6 +445,12 @@ fn the_mac_app_prepares_nothing_before_the_first_app_asks() {
             assert!(!reading.welcomed);
             prepare.send(Ok(())).unwrap();
             reading.until(EPOCH, welcomed(EPOCH));
+            // One attempt encountered a competing API worker. No second prepare or Retry.
+            assert_eq!(setup.begun.lock().unwrap().len(), 1);
+            assert_eq!(
+                window.lock().unwrap().contains(&Status::WaitingForMemory),
+                opened
+            );
             assert_eq!(reading.answer(EPOCH, 1, "Hi.")["text"], "Hello.");
             drop(quit);
             app_loop.join().unwrap().unwrap();
@@ -460,6 +472,7 @@ fn the_mac_app_prepares_the_models_that_the_app_names() {
         script: package.folder.0.join("mac.py"),
         begun: Mutex::default(),
         prepared: Mutex::new(prepared),
+        busy_once: AtomicBool::new(false),
         stopped: &stopped,
     };
     thread::scope(|scope| {
