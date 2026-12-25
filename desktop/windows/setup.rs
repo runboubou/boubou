@@ -7,7 +7,10 @@
 //! copy of this program does that at the next sign-in, or when the desktop starts.
 
 use crate::{
-    owner::{CHECK, CLASS, LEAVE, LEAVING, Owner, PREVIOUS, RECOVER, SETUP, data_folder},
+    owner::{
+        CHECK, CLAIM_WAIT, INSTALLED, Owner, PREVIOUS, RECOVER, RECOVERY, RUN, SETUP, Taken,
+        data_folder,
+    },
     startup,
 };
 use std::{
@@ -25,10 +28,7 @@ use windows_sys::Win32::{
         Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
         Registry::{HKEY_CURRENT_USER, RegFlushKey},
     },
-    UI::WindowsAndMessaging::{
-        FindWindowW, MB_ICONINFORMATION, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG,
-        SendMessageTimeoutW,
-    },
+    UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_SETFOREGROUND, MessageBoxW},
 };
 
 /// Velopack's own Setup with this version in it. It checks no game and is never published.
@@ -37,12 +37,8 @@ static VELOPACK: &[u8] = include_bytes!(env!("BOUBOU_VELOPACK_SETUP"));
 const PACKAGE: &str = "BouBouApp";
 const APP: &str = r"current\boubou-desktop.exe";
 const VELOPACK_SETUP: &str = "velopack-setup.exe";
-const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RECOVERY: &str = "BouBouRecovery";
 /// Windows runs no longer command from `Run`.
 const RUN_LIMIT: usize = 260;
-/// A desktop that quits gives its runner up to 20 seconds to stop.
-const CLAIM_WAIT: Duration = Duration::from_secs(30);
 /// Windows can scan a new program before its first start.
 const CHECK_WAIT: Duration = Duration::from_secs(60);
 /// How long Explorer or a virus scan may keep a file open.
@@ -197,16 +193,11 @@ impl Setup {
 
     /// The desktop's lock, once a running desktop without a game has quit.
     fn claim(&self) -> Result<Owner, Trouble> {
-        let deadline = Instant::now() + CLAIM_WAIT;
-        loop {
-            match Owner::claim(&self.data) {
-                Ok(Some(owner)) => return Ok(owner),
-                Ok(None) if stays() => return Err(Trouble::Game),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
-                Ok(None) => return Err(Trouble::Busy),
-                Err(_) => return Err(Trouble::Unchanged),
-            }
-        }
+        Owner::take(&self.data).map_err(|taken| match taken {
+            Taken::Game => Trouble::Game,
+            Taken::Busy => Trouble::Busy,
+            Taken::Failed => Trouble::Unchanged,
+        })
     }
 
     /// Moves the installed version out of Velopack's reach. What brings it back after a power cut
@@ -281,12 +272,12 @@ impl Setup {
         self.put_back()?;
         // Installed apps in Windows Settings would keep the other version's number.
         if let Some(version) = version(&self.app.join(r"current\sq.version")) {
-            let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}");
-            let _ = startup::write_text(&key, "DisplayVersion", &version);
+            let _ = startup::write_text(INSTALLED, "DisplayVersion", &version);
         }
         Ok(())
     }
 
+    /// Velopack removes only the program. What the player already had in the data folder stays.
     fn uninstall(&self) {
         let removed = Command::new(self.app.join("Update.exe"))
             .args(["--uninstall", "--silent"])
@@ -304,19 +295,6 @@ impl Setup {
         let _ = Command::new(self.app.join(APP))
             .args(self.background.then_some(startup::BACKGROUND))
             .spawn();
-    }
-}
-
-/// Asks a running desktop to quit. `true` if a game keeps it.
-fn stays() -> bool {
-    let class = wide(CLASS);
-    let mut answer = 0;
-    // SAFETY: the class name is NUL-terminated, and `answer` is writable. Both outlive the calls.
-    unsafe {
-        let window = FindWindowW(class.as_ptr(), ptr::null());
-        !window.is_null()
-            && SendMessageTimeoutW(window, LEAVE, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut answer) != 0
-            && answer as isize != LEAVING
     }
 }
 
