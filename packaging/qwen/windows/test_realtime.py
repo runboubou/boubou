@@ -514,7 +514,7 @@ def check_application(runner, key, link):
             assert unit.text_prompt_queue.empty()
             assert not list(vad.process(unit.input_queue.get_nowait()))
             if link:
-                output = {"format": {"type": "audio/pcm", "rate": 24000}}
+                output = {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "eve"}
                 ws.send_json({"type": "session.update", "session": {"type": "realtime", "audio": {"output": output}}})
                 assert ws.receive_json()["type"] == "session.updated"
                 ws.send_json(dict(speak, key=link))
@@ -626,7 +626,7 @@ def exercise(case, port):
         load = patches.enter_context(patch.object(parakeet, "load_model"))
 
         client = analyzer = None
-        readings = []
+        readings, speakers = [], set()
 
         def prepare(**kwargs):
             nonlocal client, analyzer
@@ -640,9 +640,11 @@ def exercise(case, port):
             patches.enter_context(patch("speech_to_speech.STT.parakeet_tdt_handler.warm_language_detector"))
             voice = patches.enter_context(patch("pocket_tts.TTSModel.load_model"))
             voice.return_value.sample_rate = 24000
+            voice.return_value.get_state_for_audio_prompt.side_effect = str
 
             def read(state, text, **kwargs):
                 readings.append(text)
+                speakers.add(state)
                 yield torch.zeros(1536)
 
             voice.return_value.generate_audio_stream.side_effect = read
@@ -687,6 +689,7 @@ def exercise(case, port):
                 check_application(runner, key, link)
             assert runner.stop_event.is_set()
             assert not hasattr(runner.unit.handlers[1], "model")
+            assert speakers == {"eve" if link else "alba"}
             if case == "standalone":
                 assert readings == ["private-fixture", LITERAL_READING]
         else:

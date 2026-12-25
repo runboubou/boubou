@@ -22,6 +22,10 @@ FILES = {
         f"{LANGUAGE}/embeddings/alba.safetensors", REVISION, 6244152,
         "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
     ),
+    "eve.safetensors": (
+        f"{LANGUAGE}/embeddings/eve.safetensors", REVISION, 6145848,
+        "4444e6c2671a068ce385bba95fa6dd079e6432e51979ad1bfccd48d618363412",
+    ),
     "tokenizer.json": (
         "english_2026-09/tokenizer.json", "00eac05ed3d16bdc3f6b5d598874019c34a89214", 245020,
         "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
@@ -82,6 +86,18 @@ def install(directory):
                 or kwargs.get("model_name") is not None):
             raise ValueError("Windows T1 requires English Pocket TTS with alba on CPU")
         setup(self, should_listen, device=device, voice=voice, language=LANGUAGE, **kwargs)
+        self.voice_states = {voice: self.voice_state, "eve": self.model.get_state_for_audio_prompt("eve")}
+
+    synthesize = unwrap(PocketTTSHandler._synthesize_input)
+
+    @wraps(synthesize)
+    def with_session_voice(self, tts_input):
+        # The pinned handler always speaks with its startup voice. An app can choose another for its session.
+        config = tts_input.runtime_config
+        audio = config.session.audio if config is not None else None
+        asked = audio.output.voice if audio is not None and audio.output is not None else None
+        self.voice_state = self.voice_states.get(asked, self.voice_states[self.voice])
+        return synthesize(self, tts_input)
 
     tts_model.download_if_necessary = text_conditioner.download_if_necessary = local_file
-    PocketTTSHandler.setup = local_setup
+    PocketTTSHandler.setup, PocketTTSHandler._synthesize_input = local_setup, with_session_voice

@@ -174,7 +174,10 @@ impl Ready {
             model: "Qwen3.5-4B".into(),
             tier: Tier::T1,
             engine: "pocket-tts".into(),
-            voices: AppVoices::only("alba"),
+            voices: AppVoices {
+                startup: "alba".into(),
+                others: vec![("eve", "eve".into())],
+            },
             voice,
         }
     }

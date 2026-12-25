@@ -72,7 +72,7 @@ python3.11 -B packaging/qwen/windows/build_speech_transcription_archive.py \
   parakeet-tdt-0.6b-v3.nemo speech-transcription
 ```
 
-The archive contains only `py/`, three Pocket `tts/` files and three Parakeet
+The archive contains only `py/`, the Pocket `tts/` files and three Parakeet
 `stt/` files. Obtain the exact index SHA-256 separately from the trusted build
 machine. On Windows, check that digest and the archive digest before extracting
 to a new local directory with Python's data filter:
@@ -917,9 +917,10 @@ under `python311._pth` without weights or a GPU.
 Run [build_pocket.py](build_pocket.py) on the build machine with Python
 3.11 and network access. The standard library builder works on Windows and
 Linux. It checks the [pinned sizes and SHA-256 hashes](pocket.py) before
-publishing three files together in a new directory. Pocket TTS 4.0.1 uses
-the public non-cloning `english_2026-10` model, its `alba` voice and the
-`english_2026-09` tokenizer.
+publishing the files together in a new directory. Pocket TTS 4.0.1 uses
+the public non-cloning `english_2026-10` model, its `alba` and `eve` voices and
+the `english_2026-09` tokenizer. The runner starts with `alba`. An app can
+[choose `eve`](../../../docs/link.md#choose-a-voice) for its session.
 
 [build_vad.py](build_vad.py) stages the [verified](vad.py) Silero JIT and
 Smart Turn v3.2 CPU graph together in a new directory. After the private
@@ -939,7 +940,7 @@ It checks silence and resamples Pocket's synthetic 24 kHz speech to 16 kHz
 for the real CPU detectors. All audio stays in memory.
 
 Call `boubou_speech.prepare(pocket_dir=path_to_tts, vad_dir=path_to_vad)`
-before importing the pipeline. It verifies all five files, binds Pocket to
+before importing the pipeline. It verifies all their files, binds Pocket to
 its local assets and loads Silero from verified bytes during handler setup.
 Use `--vad silero` with the bundled `smart-turn.onnx` path supplied by the
 adapter. Set `--tts pocket`, `--pocket_tts_device cpu`,

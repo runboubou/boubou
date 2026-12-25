@@ -541,6 +541,7 @@ fn speech_expected(index: &Index) -> Result<Tree<'_>> {
         "py/pythonw.exe",
         "tts/model.safetensors",
         "tts/alba.safetensors",
+        "tts/eve.safetensors",
         "tts/tokenizer.json",
     ];
     ensure!(
@@ -554,7 +555,7 @@ fn speech_expected(index: &Index) -> Result<Tree<'_>> {
             .iter()
             .filter(|entry| entry.path.starts_with("tts/"))
             .count()
-            == 3
+            == 4
     );
     Ok(tree)
 }
@@ -592,6 +593,7 @@ fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
         "stt/tokenizer.model",
         "tts/model.safetensors",
         "tts/alba.safetensors",
+        "tts/eve.safetensors",
         "tts/tokenizer.json",
     ];
     ensure!(
@@ -599,14 +601,14 @@ fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
             .iter()
             .all(|path| matches!(tree.get(path), Some(Some(_))))
     );
-    for prefix in ["stt/", "tts/"] {
+    for (prefix, files) in [("stt/", 3), ("tts/", 4)] {
         ensure!(
             index
                 .entries
                 .iter()
                 .filter(|entry| entry.path.starts_with(prefix))
                 .count()
-                == 3
+                == files
         );
     }
     Ok(tree)

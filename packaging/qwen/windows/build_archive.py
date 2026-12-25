@@ -127,7 +127,7 @@ def write_archive(root, output, *, profile="T1", compresslevel=3):
         if ("py/pythonw.exe" not in paths
                 or {path for path in paths if path.startswith("tts/")}
                 != {f"tts/{name}" for name in build_pocket.pocket.FILES}):
-            raise ValueError("Expected the speech interpreter and three Pocket files")
+            raise ValueError("Expected the speech interpreter and the Pocket files")
     if profile in ("transcription", "speech-transcription"):
         paths = {name for name, _ in files}
         if ("py/pythonw.exe" not in paths

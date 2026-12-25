@@ -5301,6 +5301,33 @@ fn a_paused_game_gets_each_answer_once_when_it_resumes() {
 }
 
 #[test]
+fn an_app_on_windows_can_choose_eve_and_otherwise_gets_alba() {
+    for (voices, sent, speaks) in [
+        (json!({"pocket-tts": "eve"}), Some("eve"), "eve"),
+        (
+            json!({"kokoro": "af_heart", "pocket-tts": "Eve"}),
+            Some("eve"),
+            "eve",
+        ),
+        (json!({"pocket-tts": "alba"}), None, "alba"),
+        (json!({"pocket-tts": "marius"}), None, "alba"),
+        (json!({"kokoro": "eve"}), None, "alba"),
+        (json!({}), None, "alba"),
+    ] {
+        let mut hello = vectors("valid.json")[1].clone();
+        (hello["v"], hello["voice_id"]) = (json!(2), json!(true));
+        hello["voices"] = voices.clone();
+        let mut game = Game::with_hello(Ready::t1(false), vec![], hello);
+        let output = sent.map(|voice| json!({"voice": voice}));
+        let session = &game.runner.sessions[0]["audio"];
+        assert_eq!(session.get("output"), output.as_ref(), "{voices}");
+        let mail = game.mail();
+        let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
+        assert_eq!(welcome["voice_id"], speaks, "{voices}");
+    }
+}
+
+#[test]
 fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
     let mut hello = vectors("valid.json")[0].clone();
     let instructions = "  Answer briefly.\nKeep this line.  ";

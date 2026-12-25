@@ -137,6 +137,7 @@ def check_speech(root, work, pocket_dir=None, vad_dir=None):
 
 def check_reading(handler_type, config):
     import numpy as np
+    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
     from speech_to_speech.pipeline.messages import TTSInput
 
     with patch("pocket_tts.utils.utils.hf_hub_download", side_effect=AssertionError) as hub:
@@ -144,8 +145,12 @@ def check_reading(handler_type, config):
         try:
             assert not handler.model.has_voice_cloning
             assert handler.sample_rate == handler.model.sample_rate == 24000
-            samples = np.concatenate(list(handler.process(TTSInput(text="Please bring seven apples."))))
-            assert samples.dtype == np.int16 and np.any(samples)
+            for voice in ("eve", "alba"):
+                session = RuntimeConfig(session={"type": "realtime", "audio": {"output": {"voice": voice}}})
+                line = TTSInput(text="Please bring seven apples.", runtime_config=session)
+                samples = np.concatenate(list(handler.process(line)))
+                assert samples.dtype == np.int16 and np.any(samples)
+                assert handler.voice_state is handler.voice_states[voice]
         finally:
             handler.cleanup()
         hub.assert_not_called()  # Pocket can catch a failed lookup and try another model.

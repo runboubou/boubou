@@ -1,4 +1,4 @@
-"""Exercise Pocket staging and preflight with three tiny, local responses."""
+"""Exercise Pocket staging and preflight with tiny, local responses."""
 
 import hashlib
 import io
@@ -29,18 +29,19 @@ class PocketTest(unittest.TestCase):
         self.download = self.enterContext(patch("build_pocket.urlopen"))
         self.download.side_effect = lambda url, timeout: io.BytesIO(url.rsplit("/", 1)[1].encode())
 
-    def test_only_three_public_files_after_relocation(self):
+    def test_only_the_public_files_after_relocation(self):
         build_pocket.build(self.output)
         moved = self.output.rename(self.root / "Moved 语音")
         pocket.verify(moved)
-        self.assertEqual({p.name for p in moved.iterdir()}, {"model.safetensors", "alba.safetensors", "tokenizer.json"})
-        self.assertEqual(self.download.call_count, 3)
+        self.assertEqual({p.name for p in moved.iterdir()},
+                         {"model.safetensors", "alba.safetensors", "eve.safetensors", "tokenizer.json"})
+        self.assertEqual(self.download.call_count, 4)
         for call in self.download.call_args_list:
             self.assertTrue(call.args[0].startswith("https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/"))
         moved.rename(self.output)
         with self.assertRaises(FileExistsError):
             build_pocket.build(self.output)
-        self.assertEqual(self.download.call_count, 3)
+        self.assertEqual(self.download.call_count, 4)
         pocket.verify(self.output)
 
     def test_interrupted_or_bad_download_does_not_publish(self):
@@ -49,7 +50,8 @@ class PocketTest(unittest.TestCase):
             (io.BytesIO(b""), ValueError),
             (io.BytesIO(b"x" * len("alba.safetensors")), ValueError),
         ):
-            self.download.side_effect = [io.BytesIO(b"model.safetensors"), response, io.BytesIO(b"tokenizer.json")]
+            self.download.side_effect = [io.BytesIO(b"model.safetensors"), response,
+                                         io.BytesIO(b"eve.safetensors"), io.BytesIO(b"tokenizer.json")]
             with self.subTest(response=response), self.assertRaises(error):
                 build_pocket.build(self.output)
             self.assertEqual(list(self.root.iterdir()), [])
@@ -97,7 +99,11 @@ class PocketTest(unittest.TestCase):
     def test_rebinding_keeps_one_handler_and_only_the_latest_files(self):
         class Handler:
             def setup(self, should_listen, **kwargs):
-                self.options = kwargs
+                self.options, self.voice, self.voice_state = kwargs, kwargs["voice"], "state of alba"
+                self.model = SimpleNamespace(get_state_for_audio_prompt="state of {}".format)
+
+            def _synthesize_input(self, tts_input):
+                yield self.voice_state
 
         model, tokenizer = SimpleNamespace(), SimpleNamespace()
         modules = {
@@ -107,16 +113,28 @@ class PocketTest(unittest.TestCase):
         }
         build_pocket.build(self.output)
         with patch.dict(sys.modules, modules), patch.dict(os.environ, POCKET_TTS_SAVE_WEIGHTS="1"):
-            original = Handler.setup
+            original, synthesize = Handler.setup, Handler._synthesize_input
             pocket.install(pocket.verify(self.output))
             moved = self.output.rename(self.root / "Moved")
             pocket.install(pocket.verify(moved))
             self.assertIs(Handler.setup.__wrapped__, original)
+            self.assertIs(Handler._synthesize_input.__wrapped__, synthesize)
             self.assertNotEqual(os.environ.get("POCKET_TTS_SAVE_WEIGHTS"), "1")
         handler = Handler()
         handler.setup(None, language="english")
         self.assertEqual(handler.options, dict(language="english_2026-10", device="cpu", voice="alba"))
-        for option in (dict(voice="other"), dict(device="cuda"), dict(language="french"), dict(model_name="other")):
+
+        def speaker(output):
+            audio = output and SimpleNamespace(output=output)
+            config = SimpleNamespace(session=SimpleNamespace(audio=audio))
+            return list(handler._synthesize_input(SimpleNamespace(runtime_config=config)))
+
+        # Each session has its own settings. One that names no voice, or another one, gets the startup voice.
+        for asked, name in (("eve", "eve"), (None, "alba"), ("eve", "eve"), ("marius", "alba"), ("alba", "alba")):
+            self.assertEqual(speaker(SimpleNamespace(voice=asked)), [f"state of {name}"])
+        self.assertEqual(speaker(None), ["state of alba"])
+        self.assertEqual(list(handler._synthesize_input(SimpleNamespace(runtime_config=None))), ["state of alba"])
+        for option in (dict(voice="other"), dict(voice="eve"), dict(device="cuda"), dict(language="french"), dict(model_name="other")):
             with self.assertRaises(ValueError):
                 handler.setup(None, **option)
         self.assertIs(model.download_if_necessary, tokenizer.download_if_necessary)

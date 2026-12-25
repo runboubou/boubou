@@ -131,7 +131,8 @@ class DiagnosticTest(unittest.TestCase):
 
 class ArchiveTest(unittest.TestCase):
     def test_speech_archive_round_trip_and_index_refusal(self):
-        data = {"model.safetensors": b"model", "alba.safetensors": b"alba", "tokenizer.json": b"token"}
+        data = {"model.safetensors": b"model", "alba.safetensors": b"alba", "eve.safetensors": b"eve",
+                "tokenizer.json": b"token"}
         pins = {name: ("unused", "revision", len(value), hashlib.sha256(value).hexdigest())
                 for name, value in data.items()}
         with tempfile.TemporaryDirectory() as temporary, patch.dict(fixture.pocket.FILES, pins, clear=True):

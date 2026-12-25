@@ -318,6 +318,7 @@ class SpeechTranscriptionArchiveTest(unittest.TestCase):
             "stt/model.safetensors": b"stt-model",
             "stt/tokenizer.model": b"stt-tokenizer",
             "tts/alba.safetensors": b"alba",
+            "tts/eve.safetensors": b"eve",
             "tts/model.safetensors": b"tts-model",
             "tts/tokenizer.json": b"tts-tokenizer",
         }
@@ -398,6 +399,7 @@ class SpeechArchiveTest(unittest.TestCase):
             "py/pythonw.exe": b"python",
             "py/Lib/site-packages/helper.py": b"helper",
             "tts/alba.safetensors": b"alba",
+            "tts/eve.safetensors": b"eve",
             "tts/model.safetensors": b"model",
             "tts/tokenizer.json": b"tokenizer",
         }
