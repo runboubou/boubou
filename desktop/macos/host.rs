@@ -1,5 +1,6 @@
 //! The first Mac profile accepts typed turns. No audio device or terminal is opened.
 use super::*;
+pub(crate) use crate::link::desktop::PROFILE;
 use crate::{
     audio::Device,
     check_cancel,
@@ -19,8 +20,6 @@ use std::{
     thread,
     time::Instant,
 };
-
-const PROFILE: &str = "pocket-tts:english_2026-10";
 
 pub enum Action {
     Start,
@@ -52,13 +51,27 @@ pub enum Status {
 
 /// What the loop needs of the installed app. A test puts a stand-in here.
 pub(crate) trait Setup: Sync {
-    /// Whether an earlier setup has begun to download.
-    fn begun(&self) -> bool;
-    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()>;
+    /// The model set of the last setup that began to download.
+    fn begun(&self) -> Option<&'static str>;
+    /// Downloads what is missing.
+    fn prepare(
+        &self,
+        profile: &'static str,
+        stop: &AtomicBool,
+        show: &impl Fn(Status),
+    ) -> Result<()>;
     fn prepare_actions(&self, cancel: &AtomicBool, progress: &Mutex<(u64, u64)>) -> Result<()>;
-    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)>;
+    fn launch(
+        &self,
+        profile: &'static str,
+        key: &str,
+        stop: &AtomicBool,
+    ) -> Result<(Server, Session)>;
     fn remove(&self) -> Result<()>;
 }
+
+/// Holds the ID of the model set that `prepare` last began to download.
+const CHOSEN: &str = "profile";
 
 struct Installation {
     contents: PathBuf,
@@ -85,14 +98,20 @@ fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
 }
 
 impl Setup for Installation {
-    fn begun(&self) -> bool {
-        self.root.exists()
+    fn begun(&self) -> Option<&'static str> {
+        match fs::read_to_string(self.root.join(CHOSEN)) {
+            Ok(id) => profiles::for_app(&[id], None).ok(),
+            // An older BouBou set up the only model set that it had.
+            Err(_) => self.root.exists().then_some(PROFILE),
+        }
     }
 
-    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()> {
-        if !offline {
-            show(Status::Checking);
-        }
+    fn prepare(
+        &self,
+        profile: &'static str,
+        stop: &AtomicBool,
+        show: &impl Fn(Status),
+    ) -> Result<()> {
         let app = self.contents.parent().context("Reinstall BouBou.")?;
         ensure!(
             Command::new("/usr/bin/codesign")
@@ -104,23 +123,31 @@ impl Setup for Installation {
         );
         check_cancel(stop)?;
         let dir = self.contents.join("Resources/qwen");
-        let files = needed(PROFILE, &Voices::default(), &dir)?;
+        let mut files = needed(profile, &Voices::default(), &dir)?;
+        // Nothing here takes held speech.
+        files.retain(|file| !file.recognizes());
         // The desktop owner serializes optional writes separately. A retiring
         // transfer cannot hold the next app's base installation lock.
         let _lock = assets::preparation_lock(&self.root)?;
-        self.install(&files, stop, offline, u32::MAX, show)
+        fs::write(self.root.join(CHOSEN), profile)?;
+        self.install(&files, stop, u32::MAX, show)
     }
 
     fn prepare_actions(&self, cancel: &AtomicBool, progress: &Mutex<(u64, u64)>) -> Result<()> {
         let (_, files) = decision_files();
-        self.install(&files, cancel, false, 1, &|status| {
+        self.install(&files, cancel, 1, &|status| {
             if let Status::Download(done, total) = status {
                 *progress.lock().unwrap() = (done, total);
             }
         })
     }
 
-    fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
+    fn launch(
+        &self,
+        profile: &'static str,
+        key: &str,
+        stop: &AtomicBool,
+    ) -> Result<(Server, Session)> {
         let runtime = self.contents.join("Helpers/BouBou Runtime.app/Contents");
         let dir = self.contents.join("Resources/qwen");
         let mut command = Server::command(runtime.join("MacOS/python3.11"));
@@ -133,12 +160,13 @@ impl Setup for Installation {
             .env("PYTHONHOME", runtime.join("Resources"))
             .env("HF_HUB_OFFLINE", "1")
             .env("BOUBOU_LINK_KEY", key)
+            .env("BOUBOU_TYPED_ONLY", "1")
             // Only an acknowledged, locally verified session can ask the private
             // runner to open this path. It may not exist when chat starts.
             .env("BOUBOU_DECISION_MODEL", self.root.join(decision_files().0))
             .args(["-s", "-P", "-B"])
             .arg(dir.join("mac.py"))
-            .arg(PROFILE)
+            .arg(profile)
             .arg(&self.root)
             .arg(dir.join("models.json"));
         Server::start(command, Duration::from_secs(300), true, stop)
@@ -162,7 +190,6 @@ impl Installation {
         &self,
         files: &[ModelFile],
         stop: &AtomicBool,
-        offline: bool,
         retries: u32,
         show: &impl Fn(Status),
     ) -> Result<()> {
@@ -178,10 +205,6 @@ impl Installation {
                 missing.push((path.as_path(), spec));
             }
         }
-        ensure!(
-            !offline || missing.is_empty(),
-            "Open BouBou to finish setup."
-        );
         let total = transfer_size(&missing, fs2::available_space(root)?)?;
         if total != 0 {
             show(Status::Download(0, total));
@@ -208,7 +231,7 @@ impl Installation {
             check_cancel(stop)?;
             let mut tries = 0;
             let mut kept = None;
-            while let Err(error) = assets::fetch_observed(spec, folder, offline, &|bytes| {
+            while let Err(error) = assets::fetch_observed(spec, folder, false, &|bytes| {
                 check_cancel(stop)?;
                 if let Some(bytes) = bytes {
                     show(Status::Download(done + bytes, total));
@@ -253,7 +276,7 @@ pub(crate) fn fetch_files(
 ) -> Result<()> {
     let files: Vec<ModelFile> = serde_json::from_value(files)?;
     let (contents, root) = (PathBuf::new(), root.to_owned());
-    Installation { contents, root }.install(&files, stop, false, retries, show)
+    Installation { contents, root }.install(&files, stop, retries, show)
 }
 
 /// Starts a test's runner script the way `launch` starts the packaged one.
@@ -404,6 +427,8 @@ pub(crate) fn answer(
         let mut requested = retry;
         let mut setting_up = false;
         let mut failed = false;
+        // The model set of the last job here, or of an earlier launch.
+        let mut profile = install.begun();
         loop {
             let mut unused: Option<(Server, Session)> = None;
             for action in actions.try_iter() {
@@ -545,7 +570,9 @@ pub(crate) fn answer(
                         if wanted {
                             ready = true;
                             previous = None;
-                            if let Some((index, _)) = &selected {
+                            if let Some((index, _)) = &selected
+                                && Some(games[*index].profile()) == profile
+                            {
                                 // Game::tick opens a fresh conversation before sending any app input.
                                 games[*index].runner_key = key;
                                 running = unused.take();
@@ -578,9 +605,11 @@ pub(crate) fn answer(
             }
             // The first download waits until an app asks for BouBou. From then on, each launch
             // completes or updates what is there.
-            if job.is_none() && !install.begun() {
+            if job.is_none() && profile.is_none() {
                 let opened = requested;
-                requested = games.iter().any(|game| game.reserved().is_some());
+                let first = games.iter().find(|game| game.reserved().is_some());
+                profile = first.map(Game::profile);
+                requested = profile.is_some();
                 if opened && !requested {
                     show(Status::Standby);
                 }
@@ -588,6 +617,17 @@ pub(crate) fn answer(
             let eligible = selected
                 .as_ref()
                 .filter(|(index, _)| games[*index].eligible());
+            // This app can need another model set than the last one.
+            if let Some((index, _)) = eligible
+                && profile != Some(games[*index].profile())
+            {
+                if setting_up {
+                    stop.store(true, Ordering::Release);
+                } else if job.is_none() {
+                    profile = Some(games[*index].profile());
+                    (ready, requested) = (false, true);
+                }
+            }
             // Two runners at once could need more memory than the Mac has.
             let stopped = stopping.as_ref().is_none_or(|task| task.is_finished());
             if job.is_none() && running.is_none() && stopped && (requested || eligible.is_some()) {
@@ -601,14 +641,18 @@ pub(crate) fn answer(
                     Some((index, _)) => games[*index].runner_key.clone(),
                     None => link::runner_key()?,
                 };
+                let profile = profile.expect("an app or an earlier setup chose it");
                 job = Some(scope.spawn(move || {
-                    install.prepare(stop, show, !setup)?;
+                    if setup {
+                        show(Status::Checking);
+                    }
+                    install.prepare(profile, stop, show)?;
                     check_cancel(stop)?;
                     if setup {
                         show(Status::Testing);
                     }
                     let (server, mut session) = install
-                        .launch(&key, stop)
+                        .launch(profile, &key, stop)
                         .context("Could not start BouBou. Try again.")?;
                     if setup {
                         self_test(&mut session, stop)
@@ -629,7 +673,7 @@ pub(crate) fn answer(
             {
                 let game = &mut games[*index];
                 if !game.linked() {
-                    game.activate_text(PROFILE);
+                    game.activate_text();
                 }
                 if game.assistance() == Some(false) {
                     match assistance {

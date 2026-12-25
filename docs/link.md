@@ -45,6 +45,30 @@ With the request you can omit `fallback`. An older host ignores a greeting witho
 
 In the Mac app, `not_ready` can also need the person: after a paused or failed setup, `fix` says what they can do. It changes in a new `welcome` when they try again. If the runner stops, the Mac app ends the current turn or `ask` and sends `not_ready` on the same boot and epoch. The next successful `welcome` starts a fresh session, so the model no longer knows the earlier turns.
 
+### Choose what BouBou downloads
+
+BouBou downloads no models by itself. What a person gets depends on the first `hello` of your app:
+
+| Part | Your app gets it with | Otherwise |
+| --- | --- | --- |
+| Language model and voice | `profiles` in a v2 `hello` | A desktop app downloads `pocket-tts:english_2026-10` |
+| [Action model](#optional-decision-model) | `"decision_model":"enabled"` | Not downloaded |
+| Speech recognition | `boubou run`, or the Windows app in a developer's launch | Not downloaded |
+
+`profiles` lists the IDs that `boubou models` shows, best first:
+
+```json
+"profiles":["kokoro:82m-9b","pocket-tts:english_2026-10"]
+```
+
+A desktop app downloads the first one that it offers and that this computer has the memory for. The Windows app offers only `pocket-tts:english_2026-10`, so name that too if your app works with it. Neither offers noncommercial models, because a person has to accept their terms.
+
+The successful `welcome` then has the ID that runs in `profile`. Compare it with your list: with `boubou run` the person's own choice stands, and `custom` means that they chose the parts one by one. If the field is missing, the host is older and ignored your list.
+
+If BouBou offers none of the models, `welcome` has the error `unsupported_model`. If the computer has too little memory for all of them, it is `below_minimum`. Either way BouBou downloads nothing.
+
+A desktop app runs one set at a time. When an app that needs another set takes over, BouBou downloads what is missing and switches.
+
 ### Decision turns
 
 To let the model propose tools on its own initiative, use v2 and replace `fallback` in the example above with `"decision_turns":true`. Omit `decision_model` or set it to `"disabled"` for native tool selection. Wait for both `"decision_turns":true` and `"decision_model":"disabled"` in the successful welcome for this boot and epoch. This requires a matching host and speech runner. An older host may ignore the greeting. With an older speech runner, the successful welcome omits `decision_turns`. BouBou then answers as for other apps, without fallback lines, so a failed reply ends with an empty final `say`.
@@ -500,6 +524,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | --- | --- |
 | `hello.instructions` | `session.update` with `session.instructions` |
 | v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. |
+| v2 `hello.profiles` and `welcome.profile` | Mailbox only. The person who starts the service chooses its models. |
 | v2 `hello.decision_turns` | [`session.decision_turns:true`](../API.md#decision-turns) in the first `session.update`. Wait for server-only top-level `decision_turns_confirmed:true` in `session.updated`. |
 | v2 `hello.exact_instructions` | [`session.exact_instructions:true`](../API.md#exact-instructions) in the first `session.update`. Wait for server-only top-level `exact_instructions_confirmed:true` in `session.updated`. |
 | v2 `hello.app_reply_length` | [`session.app_reply_length:true`](../API.md#length-of-spoken-replies) in the first `session.update`. Wait for server-only top-level `app_reply_length_confirmed:true` in `session.updated`. |

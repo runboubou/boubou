@@ -448,9 +448,11 @@ pub(crate) enum Source {
 #[cfg(windows)]
 impl Source {
     /// Where the runner and its index are, and the digest of that, once the runner is complete.
-    /// `None` once `stop` is set. Meanwhile the games in `group` are told to wait.
+    /// `None` once `stop` is set. Meanwhile the games in `group` are told to wait. Only with
+    /// `speech` does it download what recognizes speech.
     fn prepare(
         &self,
+        speech: bool,
         controls: &Controls,
         stop: &AtomicBool,
         group: &mut crate::shared::link::desktop::DesktopGroup,
@@ -475,10 +477,11 @@ impl Source {
                         card.as_ref().ok().map(ToString::to_string);
                     card?.check(true)
                 },
-                |check, progress| install::install(&home, &release, check, progress),
+                |check, progress| install::install(&home, &release, speech, check, progress),
                 |folder| {
                     let (root, index) = (folder.join(install::RUNNER), folder.join(install::INDEX));
                     let mut owner = Owner::default();
+                    owner.typed_only = !speech;
                     owner.start(&root, &index, pin, false, true, work.cancelled.clone())?;
                     owner.connect(Duration::from_secs(300))?;
                     let replied = desktop_setup::reply(&mut owner);
@@ -507,9 +510,9 @@ impl Source {
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
 /// with the runner has come. `actions` gives a game that asks for it action assistance. Only
 /// `approvals` gives an app in the shared folder voice, and it can change any time.
-/// Without `held_speech`, games get typing and spoken replies but never voice, and the menu says
-/// nothing about it. Only a developer's launch may set it: nobody can tell yet whether the game
-/// had the key throughout a hold (#695).
+/// Without `held_speech`, games get typing and spoken replies but never voice, the menu says
+/// nothing about it, and what recognizes speech is not downloaded. Only a developer's launch may
+/// set it: nobody can tell yet whether the game had the key throughout a hold (#695).
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 #[allow(clippy::too_many_arguments)]
@@ -545,7 +548,7 @@ pub(crate) fn serve(
     ));
     // No game holds BouBou before its runner is ready, so Setup may replace it.
     RESERVED.store(false, Ordering::Release);
-    let Some((root, index, pin)) = source.prepare(controls, &stop, &mut group)? else {
+    let Some((root, index, pin)) = source.prepare(held_speech, controls, &stop, &mut group)? else {
         return Ok(());
     };
     let mut game = game::Games::Desktop {
@@ -587,6 +590,7 @@ pub(crate) fn serve(
             owner = actions.owner();
         }
         owner.showing = Some(desktop_state::Showing::new(state));
+        owner.typed_only = !held_speech;
         let startup = beside(
             &cancel,
             || {

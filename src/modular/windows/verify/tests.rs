@@ -772,7 +772,7 @@ fn cancelling_an_installation_check_leaves_it_untouched() {
     // While listing the files and while hashing them.
     for allowed in [4, 20] {
         let checks = AtomicUsize::new(0);
-        let result = runner_until(&f.root, &f.index, &f.pin, || {
+        let result = runner_until(&f.root, &f.index, &f.pin, true, || {
             ensure!(
                 checks.fetch_add(1, Ordering::Relaxed) < allowed,
                 "Cancelled"
@@ -893,7 +893,7 @@ fn rejects_changed_missing_additional_and_aliased_files() {
 #[test]
 fn launches_hash_the_files_once_and_again_after_a_change_or_a_failure() {
     let f = Fixture::new();
-    let launch_with = |root: &Path, pin: &str| runner_until(root, &f.index, pin, || Ok(()));
+    let launch_with = |root: &Path, pin: &str| runner_until(root, &f.index, pin, true, || Ok(()));
     let launch = || launch_with(&f.root, &f.pin);
     let checked = f.root.join(CHECKED);
     let exe = f.root.join("py/python.exe");
@@ -955,7 +955,7 @@ fn launches_hash_the_files_once_and_again_after_a_change_or_a_failure() {
     // A game that leaves during the check is no failure.
     launch().unwrap();
     let checks = AtomicUsize::new(0);
-    let cancelled = runner_until(&f.root, &f.index, &f.pin, || {
+    let cancelled = runner_until(&f.root, &f.index, &f.pin, true, || {
         ensure!(checks.fetch_add(1, Ordering::Relaxed) < 4, "Cancelled");
         Ok(())
     });
