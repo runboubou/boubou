@@ -10,12 +10,9 @@ use super::{
 };
 use crate::{
     shared::link,
-    windows::{
-        console::{
-            ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status,
-            Switch, Trouble, VoiceOff,
-        },
-        verify,
+    windows::console::{
+        ATTENTION, Approvals, Controls, RESERVED, SILENT, Setup, SetupAction, State, Status,
+        Switch, Trouble, VoiceOff,
     },
 };
 use std::{
@@ -538,26 +535,20 @@ fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
     false
 }
 
-/// Opens the folder that reports are saved in, or says that it can't.
+/// Opens the folder that reports are saved in, or says why it can't.
 fn open_reports(window: HWND) {
-    let opened = link::reports_folder().is_ok_and(|folder| {
-        // A link in its place could lead anywhere.
-        let real = folder
-            .symlink_metadata()
-            .is_ok_and(|info| verify::ordinary(&info));
-        real && open(window, folder.as_os_str())
-    });
-    if opened {
-        return;
-    }
+    let why = match link::reports_folder() {
+        Ok(folder) if open(window, folder.as_os_str()) => return,
+        Ok(_) => "Windows could not show the folder.".into(),
+        Err(error) => error.to_string(),
+    };
     // On a thread of its own, so the menu and Quit still work.
     let _ = thread::Builder::new()
         .name("reports message".into())
-        .spawn(|| {
-            let text = wide(
-                "BouBou could not open the reports folder.\n\n\
-                 Check that %LOCALAPPDATA%\\BouBou\\reports is an ordinary folder.",
-            );
+        .spawn(move || {
+            let text = wide(&format!(
+                "BouBou could not open %LOCALAPPDATA%\\BouBou\\reports.\n\n{why}"
+            ));
             let title = wide("BouBou");
             let style = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND;
             // SAFETY: both texts are NUL-terminated and outlive the call.

@@ -409,7 +409,7 @@ def folder_windows(folder, close=False):
 
 
 def removed(folder):
-    """Remove an empty folder or a junction. Only a later call finds it gone, because Windows can
+    """Remove an empty folder. Only a later call finds it gone, because Windows can
     keep it until the last program lets go."""
     try:
         folder.rmdir()
@@ -426,18 +426,21 @@ def no_reports():
     ignores LOCALAPPDATA."""
     folder = Path(os.environ["LOCALAPPDATA"], "boubou", "reports")
     kept = folder.with_name("reports-kept-by-check")
+    if os.path.lexists(kept):
+        raise AssertionError(f"An earlier check left reports in {kept}. Move them back to {folder}")
     if existed := os.path.lexists(folder):
         folder.rename(kept)
     try:
         yield folder
     finally:
-        wait(lambda: removed(folder), "the check's own reports folder to go")
+        wait(lambda: removed(folder), "the check's own reports folder to go."
+             f" Any earlier reports are in {kept}")
         if existed:
             kept.rename(folder)
 
 
-def check_reports(exe, data, env):
-    """The menu creates and opens the reports folder, but does not follow a link in its place."""
+def check_reports(exe, env):
+    """The menu creates and opens the reports folder, or says why it can't."""
     with no_reports() as folder:
         if folder_windows(folder):
             raise AssertionError("A window already shows the reports folder")
@@ -453,14 +456,15 @@ def check_reports(exe, data, env):
         wait(lambda: not folder_windows(folder), "the window of the reports folder to close")
         wait(lambda: removed(folder), "the empty reports folder to go")
 
-        elsewhere = data / "elsewhere"
-        elsewhere.mkdir()
-        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", folder, elsewhere], check=True,
-                       stdout=subprocess.DEVNULL)
-        choose(exe, env, owner, REPORTS)
-        said = wait(lambda: notice(owner), "the reason why the reports folder stays closed")
-        if "could not open the reports folder" not in said:
-            raise AssertionError(f"The message must name the reports folder, not say {said!r}")
+        folder.touch()
+        try:
+            choose(exe, env, owner, REPORTS)
+            said = wait(lambda: notice(owner), "the reason why the reports folder stays closed")
+        finally:
+            folder.unlink()
+        # ERROR_ALREADY_EXISTS: a file has the folder's name.
+        if "reports" not in said or "os error 183" not in said:
+            raise AssertionError(f"The message must say why the folder did not open, not {said!r}")
         quiet(exe, env, owner, "after a folder that did not open")
         close(owner, window)
 
@@ -1192,7 +1196,7 @@ def check(exe, data):
     close(owner, window)
 
     check_assistance(exe, env)
-    check_reports(exe, data, env)
+    check_reports(exe, env)
     check_troubles(exe, data, env)
     check_games(exe, data, env)
     check_setup(exe, data, env, data / "stand-in/pair")
@@ -1235,7 +1239,7 @@ def main():
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
           " answer, tried again when asked, remembered the choice about action assistance,"
-          " opened the reports folder but no link in its place,"
+          " opened the reports folder or said why it could not,"
           " gave a game assistance with verified files, linked apps in the shared folder one after"
           " the other, approved a program for voice in one of them, downloaded a runner only for a"
           " PC that can run it, paused, resumed and repaired that, showed it in a window that only a"

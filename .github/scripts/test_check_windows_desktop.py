@@ -119,6 +119,15 @@ class ReportsTests(unittest.TestCase):
                 self.assertEqual(left, ["boubou", "boubou/reports", "boubou/reports/game-link-1.txt"]
                                  if own else ["boubou"])
 
+    def test_reports_that_an_earlier_check_left_are_not_forgotten(self):
+        with tempfile.TemporaryDirectory() as data, patch.dict(os.environ, LOCALAPPDATA=data):
+            kept = Path(data, "boubou/reports-kept-by-check")
+            kept.mkdir(parents=True)
+            with self.assertRaisesRegex(AssertionError, "reports-kept-by-check"), \
+                    desktop.no_reports():
+                pass
+            self.assertTrue(kept.is_dir())
+
 
 class WriterLockTests(unittest.TestCase):
     def test_only_a_held_lock_is_a_conflict(self):
