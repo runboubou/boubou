@@ -173,6 +173,8 @@ A service never asks a question at startup. If it cannot start, it exits with st
 
 Add `--lan` to also serve apps on the local network, for example `boubou serve kokoro:82m --headless --lan`. It needs `--headless` and cannot be combined with `--local`. Like interactive `serve`, it then listens on every IPv4 interface, so every peer with a private address can reach it, not only those on the reported network. If no Wi-Fi or Ethernet interface has a private IPv4 address, Boubou exits with an error. Every request from another computer needs HTTPS or WSS: plaintext requests get `403 tls_required`, even with the key, and HTTPS requests without the key get `401 invalid_api_key`. Nobody is at a terminal to approve a robot, so the address-only robot exception and remembered approvals are off. Apps on this computer keep their loopback access. The ready line also gives the network API base and the path of Boubou's own certificate for this computer's address, `serve/<address>/certificate.der` in Boubou's cache. When the names service certified a name, the line gives the named base first, then the address for networks whose router does not let the name reach a local address. Apps that use the address must trust that certificate.
 
+Add `--wyoming-port <port>` to offer the voices and the transcription through the Wyoming protocol as well, for [Home Assistant on this computer](docs/service.md#home-assistant).
+
 ### Migrating saved URLs
 
 Remove `?key=` from HTTP and WS URLs, even on loopback. For REST, use a Bearer header. HTTPS REST accepts query keys for one transition release.
