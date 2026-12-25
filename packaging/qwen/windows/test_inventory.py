@@ -95,6 +95,18 @@ class InventoryTest(unittest.TestCase):
             self.enterContext(patch.dict(build_runtime.ARCHIVES, {key: sha256(package.read_bytes())}))
             self.enterContext(patch.dict(boubou_speech.DATA, {key: checksum}))
 
+    def crate(self, name, files):
+        """Put a crate where `download` finds it."""
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:gz") as archive:
+            for path, content in ({"Cargo.toml": b"", "src/license.rs": b"mod"} | files).items():
+                member = tarfile.TarInfo(f"{name}-1.0.0/{path}")
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+        pin = build_licenses.crate(name, "1.0.0", sha256(data.getvalue()))
+        self.crates[pin["url"]] = data.getvalue()
+        return pin
+
     def packages(self):
         self.wheels = self.work / "wheels"
         self.wheels.mkdir()
@@ -113,6 +125,12 @@ class InventoryTest(unittest.TestCase):
                 if name == "h11":
                     files["h11/__init__.py"] = b"raise AssertionError"
                 else:
+                    self.crates = {}
+                    files["nano_parakeet-1.dist-info/sboms/nano.cyclonedx.json"] = json.dumps({"components": [
+                        {"name": "one", "version": "1.0.0", "purl": "pkg:cargo/one@1.0.0", "hashes": [
+                            {"alg": "SHA-256", "content": self.crate("one", {"LICENSE-MIT": b"one\r\n"})["sha256"]}]},
+                        {"name": "nano", "version": "1", "purl": "pkg:cargo/nano@1?download_url=file://D:\\nano"},
+                        {"name": "zlib", "version": "1", "purl": "pkg:generic/zlib@1"}]}).encode()
                     files["nano_parakeet/tokenizer.model"] = b"tokenizer.model"
                     files["nano_parakeet/model.PYD"] = b"native"
                 with zipfile.ZipFile(wheel, "w") as archive:
@@ -248,7 +266,7 @@ class InventoryTest(unittest.TestCase):
             for item in texts:
                 self.assertEqual((self.output / "texts" / item["sha256"]).read_bytes(),
                                  (self.root / item["path"]).read_bytes())
-        self.assertEqual(len(snapshot(self.output / "texts")), 8)
+        self.assertEqual(len(snapshot(self.output / "texts")), 9)
         first = self.output.rename(self.work / "first")
         self.assertEqual(before, {k: v for k, v in snapshot(self.work).items() if k.parts[0] != "first"})
         self.sources = self.sources.rename(self.work / "sources moved")
@@ -353,10 +371,20 @@ class InventoryTest(unittest.TestCase):
         """A list with one text for every gap of the small runner."""
         self.build()
         data = json.loads((self.output / "inventory.json").read_bytes())
-        self.enterContext(patch.object(build_licenses, "download", lambda url: url.encode()))
-        return {name: {"sha256": data["components"][name]["sha256"],
-                       "texts": {"LICENSE": {"url": f"terms of {name}", "sha256": sha256(f"terms of {name}".encode())}}}
-                for name in data["without_license_file"] if name != "BouBou"}
+        self.enterContext(patch.object(build_licenses, "download", lambda url: self.crates.get(url) or url.encode()))
+        reviewed = {name: {"sha256": data["components"][name]["sha256"], "texts": {"LICENSE": {
+            "url": f"terms of {name}", "sha256": sha256(f"terms of {name}".encode())}}}
+            for name in data["without_license_file"] if name != "BouBou"}
+        wheel = "nano_parakeet-1-py3-none-any.whl"
+        rust = io.BytesIO()
+        with tarfile.open(fileobj=rust, mode="w:xz") as archive:
+            member = tarfile.TarInfo("rustc/COPYRIGHT-library.html")
+            member.size = 3
+            archive.addfile(member, io.BytesIO(b"std"))
+        self.crates["rustc.tar.xz"] = rust.getvalue()
+        reviewed[wheel] = {"sha256": sha256((self.wheels / wheel).read_bytes()), "texts": {build_licenses.RUST: {
+            "url": "rustc.tar.xz", "member": member.name, "sha256": sha256(b"std")}}}
+        return reviewed
 
     def collect(self, reviewed):
         texts = self.work / "licenses"
@@ -374,16 +402,20 @@ class InventoryTest(unittest.TestCase):
                                                 "sha256": sha256(b"packed terms\r\n")}
         reviewed["llm/libomp.dll"] = {"sha256": sha256(b"libomp.dll"), "texts": {"NOTICE": {
             "url": "note", "sha256": sha256(b"note")}}, "missing": "One text is not clear."}
-        with patch.object(build_licenses, "download",
-                          lambda url: archive.getvalue() if url == "cuda.zip" else url.encode()):
-            files = self.collect(reviewed)
+        self.crates["cuda.zip"] = archive.getvalue()
+        files = self.collect(reviewed)
         self.assertEqual(files["BouBou/LICENSE"], b"ours")
         self.assertEqual(files["CPython/py/LICENSE.txt"], TERMS)
         self.assertEqual(files["CUDA/LICENSE"], b"packed terms\r\n")
         self.assertEqual(files["LLVM OpenMP/libomp.dll/NOTICE"], b"note")
         self.assertEqual(files["h11-1/h11-1.dist-info/licenses/LICENSE"], TERMS)
         self.assertEqual(files["nvidia parakeet-tdt-0.6b-v3/LICENSE"], f"terms of {parakeet.MODEL}".encode())
+        self.assertEqual({path: data for path, data in files.items() if path.startswith("Rust crates/")},
+                         {"Rust crates/one-1.0.0/LICENSE-MIT": b"one\r\n"})
+        self.assertEqual(files["nano_parakeet-1/COPYRIGHT-library.html"], b"std")
         index = json.loads(files["components.json"])
+        self.assertEqual(index["nano_parakeet-1"]["crates"], ["one-1.0.0"])
+        self.assertEqual(index["Rust crates"]["crates"].keys(), {"one-1.0.0"})
         self.assertEqual({path.partition("/")[0] for path in files} - {"components.json"}, index.keys())
         self.assertEqual(index["LLVM OpenMP"]["missing"], {"libomp.dll": "One text is not clear."})
         self.assertEqual(build_licenses.missing(reviewed), ["llm/libomp.dll: One text is not clear."])
@@ -428,10 +460,49 @@ class InventoryTest(unittest.TestCase):
         self.build()
         with self.assertRaisesRegex(ValueError, "not in licenses.json: h11-1-py3-none-any.whl"):
             self.collect(reviewed)
-        wheels = json.loads((self.output / "inventory.json").read_bytes())["wheels"]
+        report = self.output / "inventory.json"
+        report.write_text(json.dumps(json.loads(report.read_bytes())["wheels"]))
         with self.assertRaisesRegex(ValueError, "not in licenses.json: h11-1-py3-none-any.whl"):
-            build_licenses.check(wheels, reviewed)
-        build_licenses.check(wheels, {wheel.name: {"sha256": sha256(wheel.read_bytes()), "missing": "Not clear."}})
+            build_licenses.check(self.output, reviewed)
+        rust = "nano_parakeet-1-py3-none-any.whl"
+        build_licenses.check(self.output, {rust: reviewed[rust], wheel.name: {
+            "sha256": sha256(wheel.read_bytes()), "missing": "Not clear."}})
+
+    def test_a_crate_without_a_text_must_be_on_the_list(self):
+        reviewed = self.reviewed()
+        wheel = "h11-1-py3-none-any.whl"
+        pin = self.crate("bare", {"vendor/LICENSE": b"of a library in it"})
+        lock = f'[[package]]\nname = "bare"\nversion = "1.0.0"\nchecksum = "{pin["sha256"]}"\n'
+        self.crates["lock"] = lock.encode()
+        entry = {"lock": {"url": "lock", "sha256": sha256(lock.encode())}, "linked": ["bare-1.0.0"]}
+        reviewed[wheel] = {"sha256": sha256((self.wheels / wheel).read_bytes()), "crates": entry}
+        with self.assertRaisesRegex(ValueError, "not in licenses.json: bare-1.0.0.crate"):
+            self.collect(reviewed)
+        gap = {"sha256": pin["sha256"], "texts": {"LICENSE": {"url": "bare", "sha256": sha256(b"bare")}}}
+        with self.assertRaisesRegex(ValueError, "COPYRIGHT-library.html is not in licenses.json: h11-1"):
+            self.collect(reviewed | {"bare-1.0.0.crate": gap})
+        reviewed[wheel]["texts"] = reviewed["nano_parakeet-1-py3-none-any.whl"]["texts"]
+        with self.assertRaisesRegex(ValueError, "not in the runner: old-1.0.0.crate"):
+            self.collect(reviewed | {"bare-1.0.0.crate": gap, "old-1.0.0.crate": gap})
+        files = self.collect(reviewed | {"bare-1.0.0.crate": gap})
+        self.assertEqual(files["Rust crates/bare-1.0.0/LICENSE"], b"bare")
+        self.assertEqual(files["Rust crates/bare-1.0.0/vendor/LICENSE"], b"of a library in it")
+        report = self.output / "inventory.json"
+        report.write_text(json.dumps(json.loads(report.read_bytes())["wheels"]))
+        build_licenses.check(self.output, reviewed | {"bare-1.0.0.crate": gap})
+
+        entry["linked"].append("other-1.0.0")
+        with self.assertRaisesRegex(ValueError, "Not in Cargo.lock: .'other-1.0.0'"):
+            build_licenses.check(self.output, reviewed)
+        self.crates[pin["url"]] = b"changed"
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch: .*/bare-1.0.0.crate"):
+            build_licenses.crate_texts({"bare-1.0.0": pin})
+
+    def test_a_crate_gives_only_plain_texts(self):
+        self.reviewed()
+        for files in ({"license.exe": b"x"}, {"../LICENSE": b"x"}, {"LICENSE": b"MZ"}, {"LICENSE": b""}):
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                build_licenses.crate_texts({"bad-1.0.0": self.crate("bad", files)})
 
 
 class ReviewedListTest(unittest.TestCase):
@@ -447,7 +518,7 @@ class ReviewedListTest(unittest.TestCase):
         }
         reviewed = json.loads(build_licenses.LIST.read_bytes())
         self.assertEqual({name: item["sha256"] for name, item in reviewed.items()
-                          if not name.endswith(".whl") and not name.startswith("py/")}, pins)
+                          if not name.endswith((".whl", ".crate")) and not name.startswith("py/")}, pins)
         lock = build_wheel_inventory.LOCK.read_text(encoding="utf-8")
         for name, item in reviewed.items():
             self.assertRegex(item["sha256"], "^[0-9a-f]{64}$")

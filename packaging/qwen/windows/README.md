@@ -558,6 +558,8 @@ or more of these:
 
 - `supplied`: texts that the wheel holds without declaring them.
 - `texts`: upstream texts to download, each with its source and SHA-256.
+- `crates`: the Rust crates in a wheel without an SBOM, by name and version. Their
+  SHA-256 come from the pinned `Cargo.lock`.
 - `missing`: why a text is not available. The release stays blocked.
 
 ```sh
@@ -570,17 +572,37 @@ unchanged, into a folder for each component. `components.json` there gives their
 sources. It fails on a gap that is not on the list, on an entry for other bytes and
 on a text that changed upstream. The second fails while any entry has `missing`.
 
+The SBOM in a wheel's `dist-info/sboms` names its Rust crates with their SHA-256.
+The first command downloads each crate from crates.io, about 80 MB in all, and
+takes the license texts from it. A crate without a text in its root needs an entry
+like `alloc-stdlib-0.2.2.crate`. So does a crate that leaves one of its texts out, like
+`brotli-8.0.1.crate`, but the check does not find that. An SBOM also
+names crates that are only for other systems or for the build.
+
 In [windows-installer.yml](../../../.github/workflows/windows-installer.yml), the
 job that packs the runner runs the inventory and `collect` on the complete unsigned
 runner. The last job runs `resolved`. On a pull request,
 [qwen-windows.yml](../../../.github/workflows/qwen-windows.yml) checks only the
-Python packages. To add an entry, read the terms at the source of the exact pinned
+Python packages and their crates. To add an entry, read the terms at the source of the exact pinned
 version. An entry is not an approval to redistribute. The check does not find
-libraries linked into a file, so look for them when a pin changes. For a wheel with
-Rust code, its SBOM in `dist-info/sboms` names the crates.
+libraries linked into a file, so look for them when a pin changes. For Rust code
+without an SBOM, list the crates at the commit that built it, and compare them with
+the crate paths in the file:
 
-The app package has its own texts, for the Rust crates, the Rust standard library
-and Velopack. [licenses.py](../../../desktop/packaging/windows/licenses.py) collects
+```sh
+cargo tree --locked -e normal --target x86_64-pc-windows-msvc --prefix none --features python
+```
+
+Velopack's programs use `-p velopack_bins --features windows` and the target
+`x86_64-win7-windows-msvc`. Neither an SBOM nor `cargo tree` names Rust's standard
+library, which is in these files too. Each wheel with Rust code therefore needs
+`COPYRIGHT-library.html` from the `rustc` package of the version that built it. Look up
+the commit in the `rustc` paths in its library. orjson's library has no such path, so
+its version comes from the release workflow at its tag. `collect` downloads about 600 MB
+for these eight texts. `check` does not download them.
+
+The app package has its own texts, for the Rust crates, the Rust standard library,
+and Velopack with the crates in it. [licenses.py](../../../desktop/packaging/windows/licenses.py) collects
 them with the [list](../../../desktop/packaging/windows/licenses.json) for a crate
 without a text. The Setup checks on a pull request and the release both refuse a
 package with other members or bytes than these. `resolved` reads this list too.

@@ -221,6 +221,8 @@ def omission(name):
         return "example model"
     if name in build_runtime.OTHER_CPUS:
         return "other processor"
+    if name == build_runtime.ASIO:
+        return "ASIO SDK"
     if name.startswith(build_runtime.HEADERS) and name not in build_runtime.NOTICE_HEADERS:
         return "C++ header"
     if "/tests/" in name and name.partition("/")[0] not in build_runtime.ZIP_PACKAGES:
@@ -302,12 +304,14 @@ def inventory(wheels, root, report):
         headers, directory = metadata(archive, wheel, files)
         name = headers["Name"]
         declared, candidates = notices(archive, files, headers, directory, texts)
+        sboms = [{"member": member, **save_notice(texts, member, archive.read(member))}
+                 for member in files if member.startswith(f"{directory}/sboms/")]
         installed, omitted = installed_files(archive, files, expected)
         distributions.append({
             "name": name, "version": headers["Version"], "requirement": requirement,
             "wheel": wheel, "sha256": digest, "metadata_version": headers["Metadata-Version"],
             "license_expression": headers.get("License-Expression"), "license_files": declared,
-            "notice_candidates": candidates, "installed": installed, "omitted": omitted,
+            "notice_candidates": candidates, "sboms": sboms, "installed": installed, "omitted": omitted,
         })
         binaries = [
             item for item in installed if item.get("member", item["path"]).lower().endswith((".dll", ".pyd", ".exe"))

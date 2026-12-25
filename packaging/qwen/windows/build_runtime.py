@@ -54,6 +54,9 @@ OTHER_CPUS = {
       for cpu in ("32bit", "arm64") for asio in ("", "-asio")),
     *(f"setuptools/{kind}{cpu}.exe" for kind in ("cli", "gui") for cpu in ("", "-32", "-arm64")),
 }
+# sounddevice loads this build of PortAudio only if SD_ENABLE_ASIO is set. BouBou never sets it.
+# The file holds code of Steinberg's ASIO SDK, and the wheel has no license text for that.
+ASIO = "_sounddevice_data/portaudio-binaries/libportaudio64bit-asio.dll"
 DEPS_SHA256 = "870dbf6e122be75a9cf84acc83569c1a1cf7c893b7182600ba73625f68ffe850"
 
 
@@ -99,7 +102,7 @@ def unpack_wheels(wheels, site, deps):
             # These wheels store all imports at the root. Skip numba's script, SymPy's
             # man page and ONNX Runtime's example models. No console scripts are needed.
             for name in sorted(archive.namelist()):
-                if ".data/" in name or name.endswith(("/", ".pyc", ".onnx")) or name in OTHER_CPUS:
+                if ".data/" in name or name.endswith(("/", ".pyc", ".onnx")) or name in OTHER_CPUS or name == ASIO:
                     continue
                 if name.startswith(HEADERS) and name not in NOTICE_HEADERS:
                     continue

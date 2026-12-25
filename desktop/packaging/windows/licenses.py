@@ -1,4 +1,4 @@
-"""Collect the license texts of what the Windows app package installs: BouBou, its Rust crates and Velopack.
+"""Collect the license texts of what the Windows app package installs: BouBou, Velopack and the Rust crates in both.
 
 licenses.json is the reviewed list of the texts that a crate or a tool does not bring itself, like the runner's list
 in packaging/qwen/windows. A gap that it does not have stops the build. No check here approves redistribution.
@@ -9,7 +9,6 @@ in packaging/qwen/windows. A gap that it does not have stops the build. No check
 import argparse
 import json
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
@@ -19,25 +18,12 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "packaging/qwen/windows"))
 import build_licenses
+from build_licenses import NAMES, accept
 
 LIST = Path(__file__).with_name("licenses.json")
 TARGET = "x86_64-pc-windows-msvc"
-NAMES = re.compile(r"licen[cs]e|copying|copyright|notice", re.IGNORECASE)
-# What such a file may be called. Nothing here is a program for Windows, or for the tool that signs.
-TEXT = re.compile(r"(un)?(licen[cs]es?|copying|copyrights?|notices?)([-_][\w-]+(\.\d+)*)?(\.(txt|md|html))?", re.IGNORECASE)
 # Parts of the package that are not crates. Cargo does not name them, so the list always does.
 OTHERS = {"Velopack", "Visual C++ runtime"}
-
-
-def accept(name, data):
-    """Refuse everything but a plain text, at a path inside its own part's folder."""
-    *folders, last = name.split("/")
-    if not (name == build_licenses.INDEX or folders and TEXT.fullmatch(last)):
-        raise ValueError(f"Not the name of a license text: {name}")
-    if any(not re.fullmatch(r"[\w+-][\w .+-]*", folder, re.ASCII) for folder in folders):
-        raise ValueError(f"Unexpected folder: {name}")
-    if not data.strip() or b"\0" in data or data.startswith(b"MZ"):
-        raise ValueError(f"Not a text: {name}")
 
 
 def verify(texts):
@@ -87,7 +73,18 @@ def collect(packages, reviewed, rust, output):
         for path in texts:
             save(name, path.relative_to(folder).as_posix(), path.read_bytes())
         index[name] = {key: package[key] for key in ("source", "license")}
-        if all(path.parent != folder for path in texts):  # A nested text can be that of a library in the crate.
+        if build_licenses.without_text(path.relative_to(folder).as_posix() for path in texts):
+            gaps.add(name)
+    crates = {}
+    for item in reviewed.values():
+        if "crates" in item:
+            crates |= build_licenses.locked_crates(item["crates"])
+    crates = {name: pin for name, pin in crates.items() if name not in index}  # BouBou can use the same crate.
+    for name, texts in build_licenses.crate_texts(crates).items():
+        for path, data in texts.items():
+            save(name, path, data)
+        index[name] = crates[name]
+        if build_licenses.without_text(texts):
             gaps.add(name)
     if gaps != reviewed.keys():
         raise ValueError(f"No license text, and not in {LIST.name}: {sorted(gaps - reviewed.keys())}\n"

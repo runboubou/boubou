@@ -18,7 +18,115 @@
         "sha256": "91845db83551c877ebbb1118e0fb92e4e527290d23b995c55dcd438b3293943f"
       }
     },
-    "missing": "Update.exe, the launcher and Velopack's Setup are Rust programs, and Velopack 1.2.161 publishes no texts for the crates in them. Its Cargo.lock names those crates."
+    "crates": {
+      "lock": {
+        "url": "https://raw.githubusercontent.com/velopack/velopack/92d6a1c91716729d449034df5c50307dcce39493/Cargo.lock",
+        "sha256": "4cf7bc6f4ac71341477c7d068e938849d5272f9457b4da5f35fa96c72312b01a"
+      },
+      "linked": [
+        "adler2-2.0.1", "aho-corasick-1.1.5", "aligned-0.4.3", "anstream-1.0.0", "anstyle-1.0.14",
+        "anstyle-parse-1.0.0", "anstyle-query-1.1.5", "anstyle-wincon-3.0.11", "anyhow-1.0.104", "as-slice-0.2.1",
+        "base64-0.23.1", "bitflags-2.13.2", "block-buffer-0.12.1", "bumpalo-3.20.3", "bytemuck-1.25.2",
+        "byteorder-lite-0.1.0", "bytes-1.12.1", "cfg-if-1.0.5", "chacha20-0.10.2", "chrono-0.4.45", "clap-4.6.7",
+        "clap_builder-4.6.7", "clap_derive-4.6.7", "clap_lex-1.1.1", "color_quant-1.1.0", "colorchoice-1.0.5",
+        "const-oid-0.10.2", "cpufeatures-0.3.1", "crc32fast-1.5.2", "crossbeam-deque-0.8.8", "crossbeam-epoch-0.9.21",
+        "crossbeam-utils-0.8.23", "crypto-common-0.2.2", "cvt-0.1.2", "deranged-0.5.8", "derivative-2.2.0",
+        "digest-0.11.3", "displaydoc-0.2.7", "document-features-0.2.12", "either-1.18.0", "equivalent-1.0.2",
+        "fast_image_resize-6.1.0", "fdeflate-0.3.7", "flate2-1.1.10", "fluent-0.17.0", "fluent-bundle-0.16.0",
+        "fluent-langneg-0.13.1", "fluent-langneg-0.14.2", "fluent-syntax-0.12.0", "form_urlencoded-1.2.2",
+        "fs_at-0.2.1", "fs_extra-1.3.0", "getrandom-0.2.17", "getrandom-0.4.3", "gif-0.14.2", "glob-0.3.4",
+        "hashbrown-0.17.1", "heck-0.5.0", "http-1.5.0", "httparse-1.10.1", "hybrid-array-0.4.15",
+        "icu_collections-2.3.0", "icu_locale_core-2.3.0", "icu_locid-1.5.0", "icu_locid_transform-1.5.0",
+        "icu_locid_transform_data-1.5.1", "icu_normalizer-2.3.0", "icu_normalizer_data-2.3.0", "icu_properties-2.3.0",
+        "icu_properties_data-2.3.0", "icu_provider-1.5.0", "icu_provider-2.3.1", "icu_provider_macros-1.5.0",
+        "idna-1.1.0", "idna_adapter-1.2.2", "image-0.25.10", "indexmap-2.14.2", "intl-memoizer-0.5.3",
+        "intl_pluralrules-7.0.2", "is_terminal_polyfill-1.70.2", "itoa-1.0.18", "lazy_static-1.5.0", "libc-0.2.189",
+        "libloading-0.9.0", "litemap-0.7.5", "litemap-0.8.3", "litrs-1.0.0", "log-0.4.34", "log-panics-2.1.0",
+        "memchr-2.8.3", "memmap2-0.9.11", "miniz_oxide-0.8.9", "miniz_oxide-0.9.1", "moxcms-0.8.1", "normpath-1.5.2",
+        "num-conv-0.2.2", "num-traits-0.2.19", "once_cell-1.21.4", "once_cell_polyfill-1.70.2", "oneshot-0.2.1",
+        "os_info-3.15.0", "percent-encoding-2.3.2", "png-0.18.1", "potential_utf-0.1.6", "powerfmt-0.2.0",
+        "pretty-bytes-rust-0.3.0", "proc-macro2-1.0.107", "progress-streams-1.1.0", "pxfm-0.1.30", "quote-1.0.47",
+        "rand-0.10.3", "rand_core-0.10.1", "rayon-1.12.0", "rayon-core-1.13.0", "regex-1.13.1",
+        "regex-automata-0.4.18", "regex-syntax-0.8.11", "remove_dir_all-1.0.0", "ring-0.17.14", "rustc-hash-2.1.3",
+        "rustls-0.23.45", "rustls-pki-types-1.15.1", "rustls-webpki-0.103.15", "same-file-1.0.6", "self_cell-1.3.0",
+        "semver-1.0.28", "serde-1.0.229", "serde_core-1.0.229", "serde_derive-1.0.229", "serde_json-1.0.151",
+        "sha1-0.11.0", "sha1_smol-1.0.1", "sha2-0.11.0", "simd-adler32-0.3.10", "simple-stopwatch-0.1.4",
+        "simplelog-0.12.2", "smallvec-1.16.1", "stable_deref_trait-1.2.1", "strsim-0.11.1", "strum-0.28.0",
+        "strum_macros-0.28.0", "subtle-2.6.1", "syn-1.0.109", "syn-2.0.119", "syn-3.0.6", "synstructure-0.13.2",
+        "synstructure-0.14.0", "sys-locale-0.3.2", "termcolor-1.4.1", "thiserror-2.0.20", "thiserror-impl-2.0.20",
+        "time-0.1.45", "time-0.3.55", "time-core-0.1.9", "time-macros-0.2.32", "tinystr-0.7.6", "tinystr-0.8.4",
+        "type-map-0.5.1", "typed-path-0.12.3", "typenum-1.20.1", "unic-langid-0.9.6", "unic-langid-impl-0.9.6",
+        "unicode-ident-1.0.26", "untrusted-0.9.0", "ureq-3.4.2", "ureq-proto-0.6.4", "url-2.5.8", "utf8-zero-0.8.1",
+        "utf8_iter-1.0.4", "utf8parse-0.2.2", "uuid-1.26.1", "wait-timeout-0.2.1", "walkdir-2.5.0",
+        "webpki-roots-1.0.9", "webview2-com-sys-0.39.1", "weezl-0.1.12", "widestring-1.2.1", "winapi-0.3.9",
+        "winapi-util-0.1.11", "windows-0.62.2", "windows-collections-0.3.2", "windows-core-0.62.2",
+        "windows-future-0.3.2", "windows-implement-0.60.2", "windows-interface-0.59.3", "windows-link-0.2.1",
+        "windows-numerics-0.3.1", "windows-result-0.4.1", "windows-strings-0.5.1", "windows-sys-0.52.0",
+        "windows-sys-0.59.0", "windows-sys-0.61.2", "windows-targets-0.52.6", "windows-threading-0.2.1",
+        "windows_x86_64_msvc-0.52.6", "winreg-0.56.0", "writeable-0.5.5", "writeable-0.6.4", "xdialog-3.1.9",
+        "xml-1.4.0", "yoke-0.7.5", "yoke-0.8.3", "yoke-derive-0.7.5", "yoke-derive-0.8.3", "zerofrom-0.1.8",
+        "zerofrom-derive-0.1.8", "zeroize-1.9.0", "zerotrie-0.2.5", "zerovec-0.10.4", "zerovec-0.11.8",
+        "zerovec-derive-0.10.4", "zerovec-derive-0.11.6", "zip-8.6.0", "zlib-rs-0.6.8", "zmij-1.0.23", "zopfli-0.8.3",
+        "zstd-0.14.0", "zstd-safe-8.0.0", "zstd-sys-2.1.0+zstd.1.5.7", "zune-core-0.5.3", "zune-jpeg-0.5.15"
+      ]
+    }
+  },
+  "fluent-langneg-0.13.1": {
+    "texts": {
+      "LICENSE-APACHE": {
+        "url": "https://raw.githubusercontent.com/projectfluent/fluent-langneg-rs/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-APACHE",
+        "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+      },
+      "LICENSE-MIT": {
+        "url": "https://raw.githubusercontent.com/projectfluent/fluent-langneg-rs/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-MIT",
+        "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac"
+      }
+    }
+  },
+  "fluent-langneg-0.14.2": {
+    "texts": {
+      "LICENSE-APACHE": {
+        "url": "https://raw.githubusercontent.com/projectfluent/fluent-langneg-rs/a161fed4c028436d5584ccadf77c799a65c16232/LICENSE-APACHE",
+        "sha256": "5db2b182453ff32ed40f7da63589c9667a3f8bd8b16b1471b152caae56f77e45"
+      },
+      "LICENSE-MIT": {
+        "url": "https://raw.githubusercontent.com/projectfluent/fluent-langneg-rs/a161fed4c028436d5584ccadf77c799a65c16232/LICENSE-MIT",
+        "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac"
+      }
+    }
+  },
+  "fs_at-0.2.1": {
+    "missing": "Velopack's Update.exe and Setup contain this crate. It says \"Apache-2.0\", but neither the crate nor its repository holds a license text."
+  },
+  "intl_pluralrules-7.0.2": {
+    "texts": {
+      "LICENSE-APACHE": {
+        "url": "https://raw.githubusercontent.com/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+      },
+      "LICENSE-MIT": {
+        "url": "https://raw.githubusercontent.com/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+      }
+    }
+  },
+  "webview2-com-sys-0.39.1": {
+    "texts": {
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE",
+        "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+      },
+      "WebView2 SDK/LICENSE.txt": {
+        "url": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3800.47/microsoft.web.webview2.1.0.3800.47.nupkg",
+        "member": "LICENSE.txt",
+        "sha256": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55"
+      },
+      "WebView2 SDK/NOTICE.txt": {
+        "url": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3800.47/microsoft.web.webview2.1.0.3800.47.nupkg",
+        "member": "NOTICE.txt",
+        "sha256": "106423785c5b7eba0a8e61d1837f2132e9c828e20ad530f565d981c1df60dd90"
+      }
+    }
   },
   "Visual C++ runtime": {
     "missing": "The desktop and BouBou Setup link Microsoft's static C runtime. Its terms come with Visual Studio, on pages without a fixed version, and Rust's texts do not name it."
