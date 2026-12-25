@@ -873,7 +873,8 @@ impl Session {
             "error" => {
                 let error = &event["error"];
                 let message = format!("Modular runtime: {}", error["message"]);
-                // Once the conversation no longer fits, every later reply fails as well.
+                // The runner drops old turns to make room. If a spoken turn still does not fit,
+                // every later reply fails as well.
                 ensure!(
                     error["type"] == "response_failed" && error["code"] != "input_too_long",
                     ReplyFailed(message)
@@ -2044,6 +2045,24 @@ time.sleep(20)
             send(socket, heard("Go on."));
         });
         assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn removed_old_turns_do_not_end_the_conversation() {
+        let (mut session, server) = session(|socket| {
+            send(socket, heard("Go on."));
+            for id in ["old-question", "old-answer"] {
+                let removed = json!({"type":"conversation.item.deleted","item_id":id});
+                send(socket, removed);
+            }
+            send(socket, created("r1"));
+            send(socket, audio("r1", &[1]));
+            send(socket, done("r1", "completed"));
+        });
+        assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
+        assert_eq!(next(&mut session), Output::Audio(vec![1]));
+        assert_eq!(next(&mut session), Output::Done);
         server.join().unwrap();
     }
 
