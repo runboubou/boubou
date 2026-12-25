@@ -211,7 +211,8 @@ fn nothing_is_downloaded_before_the_first_app_asks() {
 
     desk.stop.store(false, Ordering::Release);
     let folder = launch(Box::new(|menu| {
-        if menu == Some(Setup::Standby) {
+        // Once the app has asked, the download can begin before the menu stops saying so.
+        if menu == Some(Setup::Standby) && !desk.game.load(Ordering::Acquire) {
             assert_eq!(desk.counts(), (0, 0));
             desk.game.store(true, Ordering::Release);
         }
