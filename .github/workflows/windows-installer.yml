@@ -16,34 +16,31 @@ concurrency:
 
 env:
   TARGET: x86_64-pc-windows-msvc
+  # The https address, without a slash at its end, that will host the runners. The desktop of this run gets its runner
+  # from <address>/<SHA-256 of index.json>/. While this is empty it gets none, and the last job fails.
+  RUNNER_ADDRESS: ''
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  desktop:
+  tag:
     if: github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-2025
-    timeout-minutes: 25
-    outputs:
-      sha256: ${{ steps.build.outputs.sha256 }}
-      licenses: ${{ steps.build.outputs.licenses }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
       - name: Require the version's tag and passing Quality on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git merge-base --is-ancestor HEAD origin/main
-          version=$(jq -rb .version packaging/package.json)
+          version=$(jq -r .version packaging/package.json)
           test "v$version" = "$GITHUB_REF_NAME"
           grep -qx "version = \"$version\"" Cargo.toml
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
@@ -53,9 +50,9 @@ jobs:
         run: |
           set -euo pipefail
           # That workflow runs only for some files. The last commit that changed one of them speaks for this one.
-          mapfile -t paths < <(tr -d '\r' < .github/workflows/qwen-windows.yml | awk -F"'" '
+          mapfile -t paths < <(awk -F"'" '
             /^  push:/ {on = 1; next} /^  [a-z_]+:/ {on = 0}
-            on && /^      - / {print sub(/^!/, "", $2) ? ":(exclude,glob)" $2 : ":(glob)" $2}')
+            on && /^      - / {print sub(/^!/, "", $2) ? ":(exclude,glob)" $2 : ":(glob)" $2}' .github/workflows/qwen-windows.yml)
           test "${#paths[@]}" -gt 0
           for commit in "$(git log -1 --format=%H -- "${paths[@]}")" "$(git rev-parse HEAD)"; do
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen-windows.yml/runs?head_sha=$commit&status=success" \
@@ -64,10 +61,35 @@ jobs:
           done
           echo "No passing run of qwen-windows.yml for this commit. Start one on it, or wait for it." >&2
           exit 1
+
+  # It holds the address and the digest of this run's runner, so it is built after it.
+  desktop:
+    needs: pack-runner
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+      licenses: ${{ steps.build.outputs.licenses }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
       - name: Build the desktop and collect its license texts
         id: build
+        env:
+          INDEX: ${{ needs.pack-runner.outputs.index }}
+          INDEX_SIZE: ${{ needs.pack-runner.outputs.index-size }}
         run: |
           set -euo pipefail
+          if [ -n "$RUNNER_ADDRESS" ]; then
+            export BOUBOU_WINDOWS_RUNNER_ARCHIVE_URL="$RUNNER_ADDRESS/$INDEX/runner.tar.gz"
+            export BOUBOU_WINDOWS_RUNNER_INDEX_URL="$RUNNER_ADDRESS/$INDEX/index.json"
+            export BOUBOU_WINDOWS_RUNNER_INDEX_SIZE="$INDEX_SIZE" BOUBOU_WINDOWS_RUNNER_INDEX_SHA256="$INDEX"
+            echo "The desktop gets its runner from $RUNNER_ADDRESS/$INDEX/" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
           cargo build --locked --release --target "$TARGET" --bin boubou-desktop
@@ -277,7 +299,7 @@ jobs:
 
   # The runner's Python and language server. The models hold no executable files.
   runtime:
-    needs: desktop # It checks the tag.
+    needs: tag
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -400,6 +422,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       index: ${{ steps.pack.outputs.index }}
+      index-size: ${{ steps.pack.outputs.index-size }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -469,6 +492,7 @@ jobs:
           set -euo pipefail
           python -B desktop/packaging/windows/runtime.py pack signed runner packed | tee -a "$GITHUB_STEP_SUMMARY"
           echo "index=$(sha256sum packed/index.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "index-size=$(stat -c %s packed/index.json)" >> "$GITHUB_OUTPUT"
       - name: Run the signed files on speech
         run: |
           set -euo pipefail
@@ -523,3 +547,6 @@ jobs:
         run: >-
           python -B packaging/qwen/windows/build_licenses.py resolved packaging/qwen/windows/licenses.json
           desktop/packaging/windows/licenses.json
+      - name: Refuse a desktop that does not know where to get its runner
+        if: ${{ !cancelled() }}
+        run: test -n "$RUNNER_ADDRESS"

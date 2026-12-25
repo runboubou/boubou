@@ -186,7 +186,14 @@ building, or none:
 
 A wrong value fails the build. Both addresses must use HTTPS, except in a debug
 build. Without the variables, an ordinary launch prepares nothing and answers no
-game. No workflow sets them yet, so this includes the signed installer.
+game.
+
+[windows-installer.yml](../../../.github/workflows/windows-installer.yml) signs and
+packs the runner first, and then builds the app for exactly that runner. Its
+`RUNNER_ADDRESS` names the host. While that is empty, the app gets no runner and the
+workflow's last job fails. To publish a run, upload `runner.tar.gz` and `index.json`
+unchanged to the address in the run's summary. Its last folder is the index's
+SHA-256, so a later run never replaces them.
 
 The app checks the PC first and requests nothing if BouBou cannot run on it. It
 then downloads what is missing to `%LOCALAPPDATA%\BouBou\runner` and, after a
