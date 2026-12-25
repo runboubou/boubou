@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import xml.etree.ElementTree as ET
 
 import check_mac_updates as proof
 
+ROOT = Path(__file__).resolve().parents[2]
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
@@ -251,6 +253,22 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(len(ids), len(names))
         for value in ids:
             self.assertRegex(value, r"\A[a-z0-9.-]+\Z")
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_it_runs_by_hand_or_for_its_own_files_with_a_pinned_sparkle(self):
+        workflow = (ROOT / ".github/workflows/mac-updates.yml").read_text()
+        self.assertIn("\n  workflow_dispatch:\n", workflow)
+        self.assertNotIn("\n  push:", workflow)
+        paths = re.findall(r"^      - '(.+)'$", workflow, re.M)
+        self.assertEqual(len(paths), 4)
+        for path in paths:
+            self.assertTrue((ROOT / path).is_file(), path)
+        self.assertIn("\npermissions:\n  contents: read\n", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertRegex(workflow, r"\n  SPARKLE: 2\.\d+\.\d+\n  SPARKLE_SHA256: [0-9a-f]{64}\n")
+        for action in re.findall(r"uses: (\S+)", workflow):
+            self.assertRegex(action, r"@[0-9a-f]{40}\Z")
 
 
 if __name__ == "__main__":
