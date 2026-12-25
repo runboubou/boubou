@@ -897,8 +897,8 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
         let own = |host: &Scripted, id: &str, voice: &str| {
             let session = &host.sent[0]["session"];
             assert_eq!(session["instructions"], format!("You are {id}."));
-            // The Windows runner has only the voice it started with.
-            assert!(session["audio"].get("output").is_none());
+            let chosen = (voice != "alba").then(|| json!({"voice": voice}));
+            assert_eq!(session["audio"].get("output"), chosen.as_ref());
             let all = json!(host.sent).to_string();
             let other = if voice == "alba" { "marius" } else { "alba" };
             assert!(all.contains(voice) && !all.contains(other), "{all}");

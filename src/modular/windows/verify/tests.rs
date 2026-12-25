@@ -84,6 +84,13 @@ fn recalculate(value: &mut Value) {
     value["installed_size"] = json!(installed);
 }
 
+fn add_voice(index: &mut Value) {
+    let mut entry = index["entries"][0].clone();
+    entry["path"] = json!("tts/another.safetensors");
+    index["entries"].as_array_mut().unwrap().push(entry);
+    recalculate(index);
+}
+
 fn valid_speech(value: Value) -> bool {
     serde_json::from_value::<Index>(value).is_ok_and(|index| speech_expected(&index).is_ok())
 }
@@ -146,6 +153,9 @@ fn combined_index_requires_exact_selected_components_and_files() {
         recalculate(&mut changed);
         assert!(!valid_combined(changed), "{extra}");
     }
+    let mut voices = good.clone();
+    add_voice(&mut voices);
+    assert!(valid_combined(voices));
     let mut duplicate = good.clone();
     let entry = duplicate["entries"][0].clone();
     duplicate["entries"].as_array_mut().unwrap().push(entry);
@@ -238,6 +248,9 @@ fn speech_index_requires_only_the_complete_pinned_component_shapes() {
         recalculate(&mut changed);
         assert!(!valid_speech(changed), "{extra}");
     }
+    let mut voices = good.clone();
+    add_voice(&mut voices);
+    assert!(valid_speech(voices));
     let mut changed = good;
     changed["profile"] = json!("T1");
     assert!(!valid_speech(changed));

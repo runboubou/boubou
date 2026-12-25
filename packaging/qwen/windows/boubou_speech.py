@@ -123,7 +123,7 @@ def prepare(*, pocket_dir=None, vad_dir=None):
 
 
 def speech_app(directory, key, *, voices=None):
-    """Build the private, speech-only CPU app from the three pinned Pocket files."""
+    """Build the private, speech-only CPU app from the pinned Pocket files."""
     directory = Path(directory).absolute()
     prepare(pocket_dir=directory)
     from pocket_tts import TTSModel

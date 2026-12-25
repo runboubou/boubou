@@ -1,4 +1,4 @@
-"""Download the three public Pocket TTS files into a new Windows T1 directory."""
+"""Download the public Pocket TTS files into a new Windows T1 directory."""
 
 import argparse
 import os
@@ -31,5 +31,5 @@ def build(output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="New directory for the voice, model and tokenizer")
+    parser.add_argument("output", type=Path, help="New directory for the voices, model and tokenizer")
     build(parser.parse_args().output)

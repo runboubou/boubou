@@ -535,6 +535,13 @@ pub(super) fn decision_until(
     Ok(package.files.len())
 }
 
+/// Pocket can have any number of voices. The pinned index says which.
+fn is_voice(path: &str) -> bool {
+    path.strip_prefix("tts/")
+        .and_then(|name| name.strip_suffix(".safetensors"))
+        .is_some_and(|name| !name.contains('/'))
+}
+
 fn speech_expected(index: &Index) -> Result<Tree<'_>> {
     let tree = expected_for(index, "speech", &["py", "tts"])?;
     let required = [
@@ -553,8 +560,7 @@ fn speech_expected(index: &Index) -> Result<Tree<'_>> {
             .entries
             .iter()
             .filter(|entry| entry.path.starts_with("tts/"))
-            .count()
-            == 3
+            .all(|entry| required.contains(&entry.path.as_str()) || is_voice(&entry.path))
     );
     Ok(tree)
 }
@@ -599,16 +605,13 @@ fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
             .iter()
             .all(|path| matches!(tree.get(path), Some(Some(_))))
     );
-    for prefix in ["stt/", "tts/"] {
-        ensure!(
-            index
-                .entries
-                .iter()
-                .filter(|entry| entry.path.starts_with(prefix))
-                .count()
-                == 3
-        );
-    }
+    ensure!(
+        index
+            .entries
+            .iter()
+            .filter(|entry| !entry.path.starts_with("py/"))
+            .all(|entry| required.contains(&entry.path.as_str()) || is_voice(&entry.path))
+    );
     Ok(tree)
 }
 

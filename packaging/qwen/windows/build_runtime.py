@@ -127,7 +127,7 @@ def unpack_wheels(wheels, site, deps):
 def stage_scripts(site):
     for script in (
         "boubou_runner.py", "boubou_realtime.py", "boubou_responses.py", "boubou_speech.py",
-        "parakeet.py", "pocket.py", "vad.py",
+        "parakeet.py", "pocket.py", "pocket_voices.json", "vad.py",
         "launch_llama.py", "cuda_device.py", "qwen.py", "build_llama.py", "build_runtime.py",
     ):
         shutil.copyfile(HERE / script, site / script)

@@ -1,6 +1,7 @@
 """Verified Pocket TTS 4.0.1 files for Windows T1."""
 
 import hashlib
+import json
 import os
 import stat
 from functools import wraps
@@ -12,20 +13,22 @@ from parakeet import is_reparse_point
 REPO = "kyutai/pocket-tts-without-voice-cloning"
 LANGUAGE = "english_2026-10"
 REVISION = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"
+# The voices that an app can choose, with their bytes and SHA-256. The desktop app reads the same file. After adding
+# one, put the new VOICES_SHA256 in licenses.json. cosette and jean allow noncommercial use only, so leave them out.
+VOICES = json.loads(Path(__file__).with_name("pocket_voices.json").read_bytes())
+VOICES_SHA256 = hashlib.sha256("".join(digest for _, digest in VOICES.values()).encode()).hexdigest()
 # Source below languages/, revision, bytes and SHA-256. October uses September's tokenizer.
 FILES = {
     "model.safetensors": (
         f"{LANGUAGE}/model.safetensors", REVISION, 219029196,
         "4c56cbd171c63e8a26ea61f5d48b8a0cd8f3c51f4652c0ab9a19bfcced8c931d",
     ),
-    "alba.safetensors": (
-        f"{LANGUAGE}/embeddings/alba.safetensors", REVISION, 6244152,
-        "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
-    ),
     "tokenizer.json": (
         "english_2026-09/tokenizer.json", "00eac05ed3d16bdc3f6b5d598874019c34a89214", 245020,
         "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
     ),
+    **{f"{name}.safetensors": (f"{LANGUAGE}/embeddings/{name}.safetensors", REVISION, *pin)
+       for name, pin in VOICES.items()},
 }
 
 
@@ -82,6 +85,21 @@ def install(directory):
                 or kwargs.get("model_name") is not None):
             raise ValueError("Windows T1 requires English Pocket TTS with alba on CPU")
         setup(self, should_listen, device=device, voice=voice, language=LANGUAGE, **kwargs)
+        self.voice_states = {voice: self.voice_state}
+
+    synthesize = unwrap(PocketTTSHandler._synthesize_input)
+
+    @wraps(synthesize)
+    def with_session_voice(self, tts_input):
+        # The pinned handler always speaks with its startup voice. An app can choose another for its session.
+        config = tts_input.runtime_config
+        audio = config.session.audio if config is not None else None
+        asked = audio.output.voice if audio is not None and audio.output is not None else None
+        name = asked if asked in VOICES else self.voice
+        if name not in self.voice_states:
+            self.voice_states[name] = self.model.get_state_for_audio_prompt(name)
+        self.voice_state = self.voice_states[name]
+        return synthesize(self, tts_input)
 
     tts_model.download_if_necessary = text_conditioner.download_if_necessary = local_file
-    PocketTTSHandler.setup = local_setup
+    PocketTTSHandler.setup, PocketTTSHandler._synthesize_input = local_setup, with_session_voice

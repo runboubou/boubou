@@ -136,8 +136,8 @@
       }
     }
   },
-  "Pocket TTS alba.safetensors": {
-    "sha256": "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
+  "Pocket TTS voices": {
+    "sha256": "8eb96cda3b2d5ad5d959eb198836bb4b9d01bc2bc3da4f7083948954824d0c00",
     "texts": {
       "README.md": {
         "url": "https://huggingface.co/kyutai/tts-voices/resolve/323332d33f997de8394f24a193e1a76df720e01a/README.md",

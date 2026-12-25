@@ -317,9 +317,7 @@ class SpeechTranscriptionArchiveTest(unittest.TestCase):
             "stt/manifest.json": b"manifest",
             "stt/model.safetensors": b"stt-model",
             "stt/tokenizer.model": b"stt-tokenizer",
-            "tts/alba.safetensors": b"alba",
-            "tts/model.safetensors": b"tts-model",
-            "tts/tokenizer.json": b"tts-tokenizer",
+            **{f"tts/{name}": name.encode() for name in build_archive.build_pocket.pocket.FILES},
         }
         for name, data in self.files.items():
             path = self.root / name
@@ -397,9 +395,7 @@ class SpeechArchiveTest(unittest.TestCase):
         self.files = {
             "py/pythonw.exe": b"python",
             "py/Lib/site-packages/helper.py": b"helper",
-            "tts/alba.safetensors": b"alba",
-            "tts/model.safetensors": b"model",
-            "tts/tokenizer.json": b"tokenizer",
+            **{f"tts/{name}": name.encode() for name in build_archive.build_pocket.pocket.FILES},
         }
         for name, data in self.files.items():
             path = self.root / name
