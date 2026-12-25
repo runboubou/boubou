@@ -470,17 +470,21 @@ fn the_terminal_can_revoke_an_idle_session_and_manage_another_during_its_retry()
 fn terminal_reports_and_bracketed_pastes_never_select_a_robot_or_answer() {
     for data in [
         b"\x1b]l1\x1b\\".as_slice(), // The window title is "1".
+        b"\x1b]lW\x07",
         b"\x1b]52;c;R\x07",
-        b"\x1b[200~L1\rYR\x1b[201~",
+        b"\x1b[200~L1\rWYR\x1b[201~",
         b"\x9b200~1\r\x9b201~",
     ] {
         for size in 1..=data.len() {
             let mut input = approval::Input::default();
             for chunk in data.chunks(size) {
-                let key = input.read(chunk, |_| panic!("Menu received terminal data"));
+                let key = input.read(chunk, true, |_| panic!("Menu received terminal data"));
                 assert_eq!(key.decision(), None);
             }
-            assert_eq!(input.read(b"Y", |_| false).decision(), Some(UntilExit));
+            assert_eq!(
+                input.read(b"Y", true, |_| false).decision(),
+                Some(UntilExit)
+            );
         }
     }
 }
