@@ -443,9 +443,13 @@ def check_application(runner, key, link):
     assert torch.get_num_threads() == 1
     assert vad.vad == "silero" and vad.iterator.min_silence_samples == 30 * 16000
     assert vad.smart_turn_analyzer is not None
-    assert stt.backend == "nano_parakeet" and stt.device == tts.device == "cpu"
+    if link:  # Its host installed no files to recognize speech with.
+        assert not list(stt.process(None)) and not hasattr(stt, "backend")
+    else:
+        assert stt.backend == "nano_parakeet" and stt.device == "cpu" and stt.sample_rate == 16000
+    assert tts.device == "cpu"
     assert (tts.voice, tts.language) == ("alba", "english_2026-10")
-    assert vad.sample_rate == stt.sample_rate == 16000 and tts.sample_rate == 24000
+    assert vad.sample_rate == 16000 and tts.sample_rate == 24000
     assert isinstance(model, ResponsesApiModelHandler) and model.stream and not model.enable_lang_prompt
     assert model.queue_in is notifier.queue_out is unit.text_prompt_queue
     assert model.queue_out is processor.queue_in
@@ -591,6 +595,8 @@ def exercise(case, port):
     os.environ.pop("BOUBOU_DECISION_MODEL", None)
     if case == "linked":
         os.environ["BOUBOU_DECISION_MODEL"] = str(root / "Action 语音")
+    else:
+        (root / "stt").mkdir()
     site = Path(sys.executable).parent / "Lib/site-packages" if PRIVATE else root
     for module in (boubou_realtime, boubou_voice, boubou_speech, launch_llama):
         assert Path(module.__file__).parent == site
@@ -697,7 +703,10 @@ def exercise(case, port):
             raise AssertionError("Reused the interpreter")
         assert process.poll() == 0
         verify.assert_called_once_with(root / "tts")
-        load.assert_called_once_with(root / "stt")
+        if case == "linked":
+            load.assert_not_called()
+        else:
+            load.assert_called_once_with(root / "stt")
         analyzer.assert_called_once_with(model_path=str(graph), threshold=0.5, cpu_count=1)
         # The root logger is at DEBUG here. These would log model inputs and private HTTP details.
         for name in ("openai", "httpx2", "httpcore2"):

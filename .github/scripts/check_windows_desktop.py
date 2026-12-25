@@ -87,6 +87,8 @@ def menu_with(name, *said, show=STATUS):
 SILENT = [] if ctypes.WinDLL("winmm").waveOutGetNumDevs() else [
     "BouBou cannot open a sound output.", "Check your speakers or headset. Typing goes on."]
 QUIET = menu_with("BouBou")
+# The only model set that the app has.
+MODELS = "pocket-tts:english_2026-10"
 PREPARING = menu_with("BouBou\tPreparing")
 CONNECTED = menu_with("BouBou\tConnected", *SILENT)
 PAUSED = menu_with("BouBou\tPaused", "Your progress is saved.", "Resume", show=SETUP)
@@ -1092,14 +1094,17 @@ def check_setup(exe, data, env, pair):
         show_setup(exe, env, owner)
         close(owner, window)
 
-        # No game has asked for BouBou yet, so a PC that can run it downloads nothing either.
+        # No game has asked for BouBou yet, so a PC that can run it downloads nothing either. Nor does
+        # it for a game that works with other models only.
         driver.write_text("61692")
         owner, window = launch(exe, carded)
         shows("BouBou is installed.", None)
+        with Game(mailbox, "p4w7e2rt", app, version=2, profiles=["future:1b"]).playing() as game:
+            wait(lambda: game.welcome().get("error", {}).get("code") == "unsupported_model", "the refusal")
+            time.sleep(1)
         says(exe, env, owner, STANDBY)
-        time.sleep(1)
         if site.asked or folder.parent.exists():
-            raise AssertionError(f"Without a game, BouBou must ask for nothing, not {site.asked}")
+            raise AssertionError(f"Without a game to serve, BouBou must ask for nothing, not {site.asked}")
         close(owner, window)
 
         driver.write_text("61691")
@@ -1168,7 +1173,7 @@ def check_setup(exe, data, env, pair):
             raise AssertionError("Quit must end a download soon")
         site.slow.clear()
         owner, window = launch(exe, carded)
-        with Game(mailbox, "u6i1o9pa", app, version=2, talk_key=True).playing() as game:
+        with Game(mailbox, "u6i1o9pa", app, version=2, talk_key=True, profiles=["future:1b", MODELS]).playing() as game:
             says(exe, env, owner, TESTING, 60)
             shows("Trying a local reply", "Pause")
             told(game, "Wait for BouBou")
@@ -1181,6 +1186,8 @@ def check_setup(exe, data, env, pair):
             welcome = game.welcome()
             if welcome.get("b") != game.boot or welcome.get("voice") is not False:
                 raise AssertionError(f"The game must link without a new hello or voice, not {welcome}")
+            if welcome.get("profile") != MODELS or (folder / "runner/stt").exists():
+                raise AssertionError("BouBou must run the game's models without what recognizes speech")
             answered(game, "Hello.")
         says(exe, env, owner, READY)
         close(owner, window)

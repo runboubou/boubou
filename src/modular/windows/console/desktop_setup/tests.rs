@@ -211,7 +211,8 @@ fn nothing_is_downloaded_before_the_first_app_asks() {
 
     desk.stop.store(false, Ordering::Release);
     let folder = launch(Box::new(|menu| {
-        if menu == Some(Setup::Standby) {
+        // Once the app has asked, the download can begin before the menu stops saying so.
+        if menu == Some(Setup::Standby) && !desk.game.load(Ordering::Acquire) {
             assert_eq!(desk.counts(), (0, 0));
             desk.game.store(true, Ordering::Release);
         }
@@ -407,7 +408,7 @@ fn each_failure_waits_for_the_person_and_says_why() {
                 Some("refused") => Err(anyhow!(r"C:\Users\Mara\runner")),
                 Some("damaged") => {
                     let absent = Path::new("absent");
-                    runner_until(absent, absent, &"0".repeat(64), || Ok(())).map(|_| ())
+                    runner_until(absent, absent, &"0".repeat(64), true, || Ok(())).map(|_| ())
                 }
                 Some(_) => panic!("expected by this test"),
                 None => Ok(()),
@@ -482,7 +483,7 @@ fn only_a_failed_connection_blames_the_internet() {
                 home,
                 PIN,
                 |_| Ok(()),
-                |check, progress| install(home, &release, check, progress),
+                |check, progress| install(home, &release, true, check, progress),
                 |_| Ok(()),
             )
             .unwrap_err();
