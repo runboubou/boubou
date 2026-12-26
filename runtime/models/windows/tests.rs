@@ -723,6 +723,10 @@ fn answer(listener: &TcpListener, response: &str) -> (String, TcpStream) {
 
 #[test]
 fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
     interrupted_decision_repair("decision", |_, _| {})
 }
 

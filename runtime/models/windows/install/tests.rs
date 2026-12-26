@@ -300,8 +300,14 @@ pub fn link_folder(target: &Path, link: &Path) {
     }
 }
 
+// On Unix another test's child can inherit the install lock until it starts. Tests that need
+// the same folder unlocked for their next install run in a process of their own.
 #[test]
 fn a_new_runner_is_downloaded_once() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     let seen = Mutex::new(Vec::new());
     f.install_with(&f.pin(), &|| Ok(()), &|bytes, total| {
@@ -334,6 +340,10 @@ fn a_new_runner_is_downloaded_once() {
 
 #[test]
 fn a_lost_connection_continues_and_a_new_file_on_the_server_starts_again() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     for (tag, damaged) in [("a", false), ("b", false), ("b", true)] {
         let f = Fixture::new();
         f.site().limit = Some(200_000);
@@ -368,6 +378,10 @@ fn a_lost_connection_continues_and_a_new_file_on_the_server_starts_again() {
 
 #[test]
 fn a_range_starts_again_at_its_own_start() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     let model = f.installed().join(RUNNER).join("model/qwen.gguf");
@@ -385,6 +399,10 @@ fn a_range_starts_again_at_its_own_start() {
 
 #[test]
 fn a_server_without_ranges_cannot_repair() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     fs::remove_file(f.installed().join(RUNNER).join("py/python.exe")).unwrap();
@@ -395,6 +413,10 @@ fn a_server_without_ranges_cannot_repair() {
 
 #[test]
 fn an_index_with_another_digest_is_refused_before_the_archive() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     let good = f.pin();
     f.site().index[0] = b' ';
@@ -476,6 +498,10 @@ fn links_and_other_names_in_the_archive_are_refused() {
 
 #[test]
 fn repair_fetches_only_what_is_damaged_or_missing() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     let runner = f.installed().join(RUNNER);
@@ -504,6 +530,10 @@ fn repair_fetches_only_what_is_damaged_or_missing() {
 
 #[test]
 fn other_files_in_the_folder_do_not_stop_a_repair() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     for name in ["desktop.ini", "notes.txt"] {
@@ -519,6 +549,10 @@ fn other_files_in_the_folder_do_not_stop_a_repair() {
 
 #[test]
 fn a_damaged_file_is_gone_before_its_replacement_needs_space() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     let runner = f.installed().join(RUNNER);
@@ -577,6 +611,10 @@ pub fn models_that_an_uninstall_kept_are_checked_and_reused(
 
 #[test]
 fn an_update_reuses_an_unfinished_download() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     let ended = f.staging();
@@ -617,6 +655,10 @@ fn a_second_setup_is_refused_while_one_runs() {
 
 #[test]
 fn an_update_reuses_the_older_runner_and_keeps_it_until_the_next_call() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     let old = f.installed();
@@ -690,6 +732,10 @@ fn a_full_drive_is_reported_before_the_archive() {
 
 #[test]
 fn a_drive_that_fills_up_is_reported_and_the_job_continues_later() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     let staged = f.staging().join(RUNNER).join("py/python.exe");
     let error = f
@@ -712,6 +758,10 @@ fn a_drive_that_fills_up_is_reported_and_the_job_continues_later() {
 
 #[test]
 fn a_cancelled_job_ends_and_continues_later() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     let received = AtomicUsize::new(0);
     let part = f.staging().join("runner.tar.gz.0");
@@ -736,6 +786,10 @@ fn a_cancelled_job_ends_and_continues_later() {
 
 #[test]
 fn links_in_the_folders_are_never_followed() {
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let f = Fixture::new();
     f.complete(&files());
     let outside = f.home.with_added_extension("outside");
