@@ -177,8 +177,10 @@ def check_offline(executable, cwd, env, cache):
     worker = executable.with_name("boubou-pocket")
     require(not worker.is_symlink() and worker.is_file() and os.access(worker, os.X_OK),
             "missing native Pocket worker")
-    for stream in (False, True):
-        with service(executable, cache, True, profile=None, api="speech", env=env, cwd=cwd) as (port, key):
+    link = cwd / "boubou"
+    link.symlink_to(executable)
+    for command, stream in ((executable, False), (link, True)):
+        with service(command, cache, True, profile=None, api="speech", env=env, cwd=cwd) as (port, key):
             pocket.exercise(port, key, stream=stream)
         print(f"Offline {'restart PCM' if stream else 'WAV'} passed; listener released", flush=True)
 

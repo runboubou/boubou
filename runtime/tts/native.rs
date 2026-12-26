@@ -31,7 +31,10 @@ pub const MAX_AUDIO_SECONDS: usize = 600;
 pub(crate) const PEAK: u64 = 1 << 30;
 
 pub(crate) fn executable() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?.with_file_name("boubou-pocket");
+    // Resolve a CLI link before looking up its sibling worker and build receipt.
+    let exe = std::env::current_exe()?
+        .canonicalize()?
+        .with_file_name("boubou-pocket");
     let meta = exe.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.permissions().mode() & 0o111 != 0,

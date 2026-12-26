@@ -192,19 +192,17 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
         let service = Service::Local(runtime.clone(), None);
         let door = Door::bind(0, &root, None, service, None, false, true, Ink::default())?;
         let link = &door.links.here;
-        let read = |text, stream| {
+        let post = |text, stream| {
             let body = serde_json::json!({"model": POCKET, "input": text, "response_format": "pcm", "stream": stream}).to_string();
-            request(
-                link,
-                &format!(
-                    "POST /v1/audio/speech HTTP/1.1\r\nHost: {}\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
-                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    address(link),
-                    key(link),
-                    body.len()
-                ),
+            format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: {}\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                address(link),
+                key(link),
+                body.len()
             )
         };
+        let read = |text, stream| request(link, &post(text, stream));
         let first = read("clean", true);
         assert!(first.contains("Boubou-Backend: xn\r\n"));
         assert!(first.ends_with("2\r\n\x01\x02\r\n0\r\n\r\n"));
@@ -218,6 +216,15 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
             }
             "no audio" => api_error(&read(failure, true), 500, "inference_failed"),
             _ => {
+                // Queue the entire request and EOF before the gateway reads anything.
+                // Dispatching "no audio" would retire this healthy worker.
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                let mut client = TcpStream::connect(listener.local_addr()?)?;
+                client.write_all((post("no audio", false) + &"\r\n".repeat(2048)).as_bytes())?;
+                client.shutdown(Shutdown::Write)?;
+                accept(listener.accept()?.0, &door.desk.upgrade().unwrap())?;
+                assert!(runtime.state(model).1);
+
                 let left = std::cell::Cell::new(false);
                 let reading = runtime.speak(binding, "clean", &|| {
                     ensure!(!left.replace(true), Cancelled);

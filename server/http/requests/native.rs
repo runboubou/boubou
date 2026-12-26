@@ -32,12 +32,9 @@ impl Request<'_, '_> {
         let client = RefCell::new(client);
         let check = |stop| {
             crate::check_cancel(stop)?;
-            // Read through TLS as well as TCP. This service accepts one request per connection.
+            // Discard trailing bytes so they cannot hide EOF on this one-request connection.
             self.socket.set_nonblocking(true)?;
-            let connected = matches!(
-                receive(&mut *client.borrow_mut(), &mut [0; 256]),
-                Ok(Some(_))
-            );
+            let connected = connected(&mut *client.borrow_mut(), &mut Vec::new());
             self.socket.set_nonblocking(false)?;
             ensure!(connected, boubou_runtime::Cancelled);
             Ok(())

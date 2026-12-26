@@ -40,7 +40,8 @@ const TICK: Duration = Duration::from_millis(100);
 
 pub fn preparation_lock(cache_dir: &Path) -> Result<File> {
     lock_while(cache_dir, &|| {
-        bail!("Another Boubou process is preparing models; wait for it to finish")
+        Err(crate::workers::pool::Unavailable::Busy)
+            .context("Another Boubou process is preparing models; wait for it to finish")
     })
 }
 
@@ -693,6 +694,10 @@ pub mod tests {
         let spec = spec("", &digest);
         for (source, target) in [(&api, &desktop), (&desktop, &api)] {
             let first = preparation_lock(&api)?;
+            assert!(matches!(
+                preparation_lock(&api).unwrap_err().downcast_ref(),
+                Some(crate::workers::pool::Unavailable::Busy)
+            ));
             assert!(
                 lock_while(&api, &|| Err(crate::Cancelled.into()))
                     .unwrap_err()

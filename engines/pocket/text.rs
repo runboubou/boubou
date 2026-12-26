@@ -138,7 +138,7 @@ fn sentence(mut text: String) -> String {
 pub(super) fn prompts(tokenizer: &dyn Tokenizer, input: &str) -> Result<Vec<Chunk>> {
     // Kyutai keeps titles with names and avoids a sentence end at a decimal point.
     static CONTINUES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:Mr|Mrs|Ms|Dr|Prof|Rev|vs|e\.g|i\.e)\.$|\d[.,]\d+\W*$").unwrap()
+        Regex::new(r"^(?:Mr|Mrs|Ms|Dr|Prof|Rev|vs|e\.g|i\.e)\.$|\d[.,]\d+[^\w.!?…]*$").unwrap()
     });
     let mut pending = vec![normalize(input)?];
     let mut chunks = Vec::new();
@@ -246,6 +246,10 @@ mod tests {
             (
                 "There was a fee of $822.95, which was due before the next evening.",
                 "$822.95, which",
+            ),
+            (
+                "The two ferry tickets cost us $12.50. Everybody waited beside the harbour until dawn.",
+                "cost us $12.50.",
             ),
             (
                 "Before the last ferry sailed, we stopped at a small cafe by the sea.",
