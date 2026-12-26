@@ -1,5 +1,5 @@
 //! Qwen3.5 text generation. The verified GGUF supplies the template and vocabulary.
-use crate::protocol::{CONTEXT, Finish, Prompt};
+use crate::protocol::{Finish, Prompt};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
     context::{LlamaContext, params::LlamaContextParams},
@@ -24,11 +24,11 @@ pub(super) struct Model {
 
 pub(super) struct Generator<'a> {
     model: &'a Model,
-    ctx: LlamaContext<'a>,
+    ctx: Option<(u32, LlamaContext<'a>)>,
 }
 
 impl Model {
-    pub(super) fn load(path: &Path) -> Result<Self> {
+    pub(super) fn load(path: &Path, maximum: u32) -> Result<Self> {
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
         let metal = list_llama_ggml_backend_devices()
@@ -44,7 +44,7 @@ impl Model {
                 && weights.meta_val_str("general.size_label")? == "4B"
                 // LLAMA_FTYPE_MOSTLY_Q4_K_M. Other exports have different memory costs.
                 && weights.meta_val_str("general.file_type")? == "15"
-                && weights.n_ctx_train() >= CONTEXT,
+                && weights.n_ctx_train() == maximum,
             "Incompatible Qwen model"
         );
         let mut template = Environment::new();
@@ -57,13 +57,13 @@ impl Model {
         })
     }
 
-    pub(super) fn generator(&self) -> Result<Generator<'_>> {
-        // Bound non-interruptible Metal prefill independently of the context size.
-        let options = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(CONTEXT))
-            .with_n_batch(128);
-        let ctx = self.weights.new_context(&self.backend, options)?;
-        Ok(Generator { model: self, ctx })
+    pub(super) fn generator(&self, initial: u32) -> Result<Generator<'_>> {
+        let mut generator = Generator {
+            model: self,
+            ctx: None,
+        };
+        generator.context(initial)?;
+        Ok(generator)
     }
 
     fn prepare(&self, prompt: &Prompt) -> Result<(Vec<LlamaToken>, Vec<u8>)> {
@@ -175,9 +175,39 @@ fn offered(prompt: &Prompt) -> impl Iterator<Item = &Value> {
     })
 }
 
-impl Generator<'_> {
-    pub(super) fn count(&self, prompt: &Prompt) -> Result<usize> {
-        Ok(self.model.prepare(prompt)?.0.len())
+impl<'a> Generator<'a> {
+    fn context(&mut self, limit: u32) -> Result<&mut LlamaContext<'a>> {
+        if self
+            .ctx
+            .as_ref()
+            .is_none_or(|(current, _)| *current != limit)
+        {
+            ensure!(
+                (1..=self.model.weights.n_ctx_train()).contains(&limit),
+                "Unsupported context size"
+            );
+            // Only one KV cache is reserved. A failed allocation retires the worker.
+            self.ctx = None;
+            let options = LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(limit))
+                // Bound non-interruptible Metal prefill independently of the context size.
+                .with_n_batch(128);
+            let ctx = self
+                .model
+                .weights
+                .new_context(&self.model.backend, options)?;
+            ensure!(ctx.n_ctx() >= limit, "Insufficient decoder context");
+            self.ctx = Some((limit, ctx));
+        }
+        Ok(&mut self.ctx.as_mut().unwrap().1)
+    }
+
+    pub(super) fn count(&mut self, prompt: &Prompt) -> Result<usize> {
+        let count = self.model.prepare(prompt)?.0.len();
+        if prompt.fits(count) {
+            self.context(prompt.context_tokens)?;
+        }
+        Ok(count)
     }
 
     pub(super) fn generate(
@@ -186,30 +216,33 @@ impl Generator<'_> {
         emit: impl FnMut(&str) -> Result<()>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Finish> {
-        let result = self.decode(prompt, emit, cancelled);
+        let model = self.model;
+        let ctx = self.context(prompt.context_tokens)?;
+        let result = model.decode(ctx, prompt, emit, cancelled);
         // An abort may leave partial batches. Clear both attention and recurrent state
         // before the worker reports idle, including on write or inference failure.
-        self.ctx.synchronize();
-        self.ctx.clear_kv_cache();
+        ctx.synchronize();
+        ctx.clear_kv_cache();
         result
     }
+}
 
+impl Model {
     fn decode(
-        &mut self,
+        &self,
+        ctx: &mut LlamaContext<'_>,
         prompt: &Prompt,
         mut emit: impl FnMut(&str) -> Result<()>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Finish> {
-        let (tokens, mut pending) = self.model.prepare(prompt)?;
-        ensure!(
-            tokens.len() + prompt.max_tokens as usize <= self.ctx.n_ctx() as usize,
-            "Context limit exceeded"
-        );
-        for chunk in tokens.chunks(self.ctx.n_batch() as usize) {
+        let (tokens, mut pending) = self.prepare(prompt)?;
+        // llama.cpp rounds physical capacity up. Padding is never part of the app's budget.
+        ensure!(prompt.fits(tokens.len()), "Context limit exceeded");
+        for chunk in tokens.chunks(ctx.n_batch() as usize) {
             if cancelled() {
                 return Ok(Finish::Cancelled);
             }
-            self.ctx.decode(&mut LlamaBatch::get_one(chunk)?)?;
+            ctx.decode(&mut LlamaBatch::get_one(chunk)?)?;
         }
         let mut sampler = if prompt.temperature == 0.0 {
             LlamaSampler::chain_simple([LlamaSampler::greedy()])
@@ -220,9 +253,9 @@ impl Generator<'_> {
                 LlamaSampler::dist(u32::MAX),
             ])
         };
-        let vocab = self.model.weights.vocab();
+        let vocab = self.weights.vocab();
         for left in (0..prompt.max_tokens).rev() {
-            let token = sampler.sample(&self.ctx, -1);
+            let token = sampler.sample(ctx, -1);
             if cancelled() {
                 return Ok(Finish::Cancelled);
             }
@@ -241,7 +274,7 @@ impl Generator<'_> {
                 pending.clear();
             }
             if left > 0 {
-                self.ctx.decode(&mut LlamaBatch::get_one(&[token])?)?;
+                ctx.decode(&mut LlamaBatch::get_one(&[token])?)?;
             }
         }
         let tail = incomplete_text(&pending);

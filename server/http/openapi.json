@@ -4029,7 +4029,7 @@
           },
           "operations": {
             "type": "object",
-            "description": "Each selectable operation names its `default_backend`. Entries in `backends` list the backend ID, state and limits. Speech entries list `voices` and `default_voice`. Native transcription entries list `language_codes`."
+            "description": "Each selectable operation names its `default_backend`. Entries in `backends` list the backend ID, state and limits. Speech entries list `voices` and `default_voice`. Native transcription entries list `language_codes` and the supported `temperature`. Generation entries give the binding's token ceiling in `context_tokens` and worker request limit in `max_prompt_bytes`. Opening defaults are `default_context_tokens`, `default_max_output_tokens`, `default_temperature` and `default_top_p`. Runtime checks available memory when the app requests a context."
           },
           "components": {
             "$ref": "#/components/schemas/Components"

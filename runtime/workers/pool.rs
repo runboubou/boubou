@@ -50,7 +50,7 @@ pub struct Lease<'a> {
     model: Model,
     worker: Option<Server>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fresh: bool,
+    pub(super) fresh: bool,
 }
 
 /// Free RAM already excludes the working sets. Reserve only the growth still possible.

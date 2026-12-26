@@ -10,6 +10,8 @@ pub(super) struct Item {
     pub id: String,
     pub turn: u64,
     pub value: Value,
+    // A Game Link insertion is tentative until the app commits the turn.
+    pub trim_before: u64,
     pub playback: Option<Playback>,
 }
 
@@ -19,6 +21,7 @@ impl Item {
             id: value["id"].as_str().unwrap().to_owned(),
             turn,
             value,
+            trim_before: 0,
             playback: None,
         }
     }
@@ -33,6 +36,18 @@ pub(super) fn text(value: &Value) -> &str {
 }
 
 impl History {
+    pub fn staged_trim(&self) -> usize {
+        let Some(last) = self.items.last().filter(|item| item.turn == self.turn) else {
+            return 0;
+        };
+        self.items.partition_point(|i| i.turn < last.trim_before)
+    }
+
+    pub fn commit_script(&mut self) {
+        self.items.drain(..self.staged_trim());
+        self.turn += 1;
+    }
+
     pub fn item_id(&self) -> String {
         loop {
             let candidate = id("item");

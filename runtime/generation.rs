@@ -8,10 +8,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 #[path = "../engines/llama/protocol.rs"]
 mod protocol;
-pub(crate) use protocol::MAX_PROMPT;
+pub use protocol::MAX_PROMPT;
 use protocol::Output;
 pub(crate) use protocol::READY;
-pub use protocol::{CONTEXT, Finish, Prompt};
+pub use protocol::{Finish, Prompt};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -87,8 +87,9 @@ impl Runtime {
         validate_tools(&prompt.tools, &prompt.tool_choice)
             .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
         ensure!(
-            self.ops.count(binding, prompt, check)? + prompt.max_tokens as usize
-                <= CONTEXT as usize,
+            self.ops
+                .count(binding, prompt, check)?
+                .is_some_and(|n| prompt.fits(n)),
             "Context limit exceeded"
         );
         let finish = self.ops.generate(binding, prompt, emit, check)?;
@@ -111,21 +112,27 @@ impl Operations {
         prompt: &Prompt,
         count: bool,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Job<'_>> {
+    ) -> Result<Option<Job<'_>>> {
         ensure!(
             prompt.max_tokens > 0
-                && prompt.max_tokens < CONTEXT
-                && (0.0..=2.0).contains(&prompt.temperature)
-                && (0.0..=1.0).contains(&prompt.top_p),
-            "Invalid sampling options"
+                && prompt.max_tokens < prompt.context_tokens
+                && prompt.context_tokens <= binding.context_tokens,
+            "Invalid context or output limit"
         );
+        binding
+            .sampling(prompt.temperature.into(), prompt.top_p.into())
+            .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
         let request = serde_json::to_vec(&(count, prompt))?;
-        ensure!(request.len() <= MAX_PROMPT, "Prompt too large");
-        Job::begin(
-            self.lease(Model::Generation(binding), check)?,
+        if request.len() > MAX_PROMPT {
+            return Ok(None);
+        }
+        self.language_request(
+            Model::Generation(binding),
+            prompt.context_tokens,
             &request,
             check,
         )
+        .map(Some)
     }
 
     pub(crate) fn count(
@@ -133,8 +140,11 @@ impl Operations {
         binding: &'static LanguageModel,
         prompt: &Prompt,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<usize> {
-        let mut job = self.language_job(binding, prompt, true, check)?;
+    ) -> Result<Option<usize>> {
+        let Some(mut job) = self.language_job(binding, prompt, true, check)? else {
+            // A large serialized prompt can still fit after removing old turns.
+            return Ok(None);
+        };
         let mut buf = [0; 64];
         let n = job
             .next(&mut buf, false, check)?
@@ -142,11 +152,14 @@ impl Operations {
         let Output::Count(count) = serde_json::from_slice(&buf[..n])? else {
             bail!("Expected token count")
         };
+        if !prompt.fits(count) {
+            job.refused_context();
+        }
         ensure!(
             job.next(&mut [], true, check)?.is_none(),
             "Unexpected token count"
         );
-        Ok(count)
+        Ok(Some(count))
     }
 
     pub(crate) fn generate(
@@ -156,8 +169,10 @@ impl Operations {
         mut emit: impl FnMut(&str) -> Result<()>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Finish> {
-        let mut job = self.language_job(binding, prompt, false, check)?;
-        let mut buf = vec![0; 256 * 1024];
+        let mut job = self
+            .language_job(binding, prompt, false, check)?
+            .context("Prompt too large")?;
+        let mut buf = vec![0; MAX_PROMPT];
         while let Some(n) = job.next(&mut buf, false, check)? {
             match serde_json::from_slice(&buf[..n])? {
                 Output::Text(text) => emit(&text)?,

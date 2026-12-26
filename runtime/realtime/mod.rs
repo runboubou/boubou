@@ -8,7 +8,7 @@ mod settings;
 
 use crate::{
     Runtime,
-    generation::{CONTEXT, Finish, Prompt},
+    generation::{Finish, Prompt},
     models::catalog::Selection,
 };
 use anyhow::{Context, Result, ensure};
@@ -42,23 +42,6 @@ pub struct Session(RefCell<State>);
 pub struct InvalidSetting {
     pub field: &'static str,
     pub range: Option<(u32, u32)>,
-}
-
-fn token_range(field: &str, settings: &Value, current: u32) -> Option<(u32, u32)> {
-    match field {
-        "context_budget.total_tokens" => Some((1025, CONTEXT)),
-        "max_output_tokens" => {
-            let total = settings.get("context_budget").map_or(current, |budget| {
-                budget["total_tokens"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|n| (1025..=CONTEXT).contains(n))
-                    .unwrap_or(CONTEXT)
-            });
-            Some((1, total - 1))
-        }
-        _ => None,
-    }
 }
 
 // A reply has its own output settings. Audio controls do not change the
@@ -150,14 +133,21 @@ struct State {
 impl Session {
     /// Check initial settings before acquiring or downloading any models.
     /// Only the loaded model can check the rendered prompt's token count.
-    pub fn validate(models: Selection, mode: Mode, raw: &Value) -> Result<(), InvalidSetting> {
-        Settings::new(models, mode)
-            .change(raw, models, false, mode)
-            .map(drop)
-            .map_err(|field| InvalidSetting {
-                field,
-                range: token_range(field, raw, CONTEXT),
-            })
+    pub fn validate(
+        mut models: Selection,
+        mode: Mode,
+        raw: &Value,
+    ) -> Result<Selection, InvalidSetting> {
+        let defaults = Settings::new(models, mode);
+        let settings =
+            defaults
+                .change(raw, models, false, mode)
+                .map_err(|field| InvalidSetting {
+                    field,
+                    range: defaults.token_range(field, raw, models),
+                })?;
+        models.budget = settings.budget;
+        Ok(models)
     }
 
     fn new(models: Selection, mode: Mode, jobs: Jobs) -> Self {
@@ -234,7 +224,7 @@ impl State {
     }
 
     fn error(&mut self, event: &Value, code: &str, param: &str) {
-        let kind = if code == "inference_failed" {
+        let kind = if matches!(code, "inference_failed" | "insufficient_capacity") {
             "server_error"
         } else {
             "invalid_request_error"
@@ -244,10 +234,17 @@ impl State {
         });
         if code == "invalid_value"
             && let Some((scope, field)) = param.split_once('.')
-            && let Some((minimum, maximum)) = token_range(field, &event[scope], self.settings.limit)
+            && let Some((minimum, maximum)) =
+                self.settings.token_range(field, &event[scope], self.models)
         {
+            error["message"] =
+                format!("Choose a whole number of tokens from {minimum} to {maximum} for {param}.")
+                    .into();
             error["minimum"] = minimum.into();
             error["maximum"] = maximum.into();
+        }
+        if code == "insufficient_capacity" {
+            error["message"] = "Not enough memory for the selected models and context.".into();
         }
         self.emit(json!({"type":"error","error":error}));
     }
@@ -279,6 +276,7 @@ impl State {
 
     fn input(&mut self, input: Input) -> Result<()> {
         ensure!(self.events.len() < 256, "Client stopped reading");
+        let mut position = self.waiting.len();
         if let Input::Event(v) = &input {
             match v["type"].as_str() {
                 Some("response.cancel") => {
@@ -305,7 +303,22 @@ impl State {
                     }
                     return Ok(());
                 }
-                Some("conversation.item.truncate") => return self.truncate(v),
+                Some("conversation.item.truncate") => {
+                    // A settings count can already have resized the decoder.
+                    // Settle it first, then apply playback corrections in
+                    // arrival order before any queued work sees history.
+                    position = self.waiting.partition_point(|i| {
+                        matches!(i, Input::Event(e) if e["type"] == "conversation.item.truncate")
+                    });
+                    if position == 0
+                        && !self
+                            .preparing
+                            .as_ref()
+                            .is_some_and(|p| matches!(p.change, Change::Settings))
+                    {
+                        return self.truncate(v);
+                    }
+                }
                 _ => (),
             }
         }
@@ -314,10 +327,10 @@ impl State {
         if !self
             .preparing
             .as_ref()
-            .is_some_and(|p| p.event.pointer("/session/audio/input").is_some())
+            .is_some_and(|p| self.settings.resets_input(&p.event["session"]))
             && self.waiting.iter().all(|i| match i {
                 Input::Event(event) => {
-                    event.pointer("/session/audio/input").is_none()
+                    !self.settings.resets_input(&event["session"])
                         && !matches!(
                             event["type"].as_str(),
                             Some("input_audio_buffer.clear" | "input_audio_buffer.commit")
@@ -342,7 +355,7 @@ impl State {
                 return Ok(());
             }
             ensure!(self.waiting.len() < 64, "Too many pending requests");
-            self.waiting.push_back(input);
+            self.waiting.insert(position, input);
             Ok(())
         } else {
             self.dispatch(input)
@@ -452,6 +465,7 @@ impl State {
                 self.error(&event, "invalid_value", "session")
             }
             "session.update" => self.prepare(event, Change::Settings, 0)?,
+            "conversation.item.truncate" => self.truncate(&event)?,
             "conversation.item.create" => {
                 let item = &event["item"];
                 let duplicate = item.get("id").is_some_and(|v| {
@@ -572,7 +586,7 @@ impl State {
             }
             // A text-only game supplied its own line. The preceding context
             // can leave as a complete turn, just as after a spoken line.
-            "boubou.link.end_turn" if self.mode == Mode::Game => self.history.turn += 1,
+            "boubou.link.end_turn" if self.mode == Mode::Game => self.history.commit_script(),
             "boubou.link.speak" if self.mode == Mode::Game && self.models.tts.is_some() => {
                 if let Some(text) = event["text"].as_str().filter(|s| {
                     !s.trim().is_empty() && s.chars().count() <= crate::models::MAX_INPUT_CHARS
@@ -672,9 +686,10 @@ impl State {
                 }
             };
         if self.models.llm.is_none() || audio_update(&event) {
-            self.apply(settings);
+            self.apply(settings, &options);
             return Ok(());
         }
+        let mut skip = skip;
         let messages = if let Some(items) = options["input"].as_array() {
             let Some(input) = items.iter().map(message).collect::<Option<Vec<_>>>() else {
                 self.error(&event, "invalid_value", "response.input");
@@ -689,9 +704,16 @@ impl State {
             } else {
                 None
             };
+            if self.mode == Mode::Game && !matches!(change, Change::Settings) {
+                skip = skip.max(self.history.staged_trim());
+            }
             self.history.messages(skip, extra)
         };
-        let prompt = settings.prompt(messages);
+        let mut prompt = settings.prompt(messages);
+        // A game sends the offers and reply limit on response.create.
+        if self.mode == Mode::Game && matches!(change, Change::Insert(_)) {
+            prompt.max_tokens = 1;
+        }
         let ticket = self.jobs.submit(Work::Count(prompt.clone()))?;
         self.preparing = Some(Preparation {
             ticket,
@@ -704,25 +726,19 @@ impl State {
         Ok(())
     }
 
-    fn counted(&mut self, plan: Preparation, tokens: usize) -> Result<()> {
+    fn counted(&mut self, plan: Preparation, tokens: Option<usize>) -> Result<()> {
         let Preparation {
             event,
             settings,
             change,
-            prompt,
+            mut prompt,
             skip,
             ..
         } = plan;
-        // A game sends the turn's offers and reply limit on response.create.
-        // Keep room for the minimum reply until we can count that exact request.
-        let reserve = if self.mode == Mode::Game && matches!(change, Change::Insert(_)) {
-            1
-        } else {
-            settings.max
-        };
-        if tokens > (settings.limit - reserve) as usize
-            || matches!(&change, Change::Insert(v) if !self.history.fits(skip,&v.value))
-        {
+        let Some(tokens) = tokens.filter(|&n| {
+            prompt.fits(n)
+                && !matches!(&change, Change::Insert(v) if !self.history.fits(skip,&v.value))
+        }) else {
             let inherited = event["response"].get("input").is_none()
                 && event["response"]["conversation"] != "none";
             if inherited
@@ -732,6 +748,17 @@ impl State {
                 && (next < self.history.items.len() || !matches!(change, Change::Reply))
             {
                 return self.prepare(event, change, next);
+            }
+            // An unanswered spoken turn is still committed. Let a later
+            // input trim it, without deleting anything on this refusal.
+            if inherited
+                && matches!(change, Change::Reply)
+                && self.mode == Mode::Public
+                && self.history.items.last().is_some_and(|i| {
+                    i.turn == self.history.turn && i.value["content"][0]["type"] == "input_audio"
+                })
+            {
+                self.history.turn += 1;
             }
             self.error(
                 &event,
@@ -743,42 +770,91 @@ impl State {
                 },
             );
             return Ok(());
+        };
+        // Do not discard an older turn to make room for game state or
+        // held speech the app can still withdraw before response.create.
+        if self.mode == Mode::Game
+            && let Change::Insert(mut item) = change
+        {
+            item.trim_before = self
+                .history
+                .items
+                .get(skip)
+                .map_or(self.history.turn, |i| i.turn);
+            self.insert(item);
+            return Ok(());
         }
+        self.trim_history(skip);
+        match change {
+            Change::Settings => self.apply(settings, &event["session"]),
+            Change::Insert(value) => self.insert(value),
+            Change::Reply => {
+                if settings.budget.output.is_none() {
+                    prompt.max_tokens = settings.budget.total - tokens as u32;
+                }
+                self.generate(settings, prompt, &event["response"])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn trim_history(&mut self, skip: usize) {
         let removed: Vec<_> = self.history.items.drain(..skip).collect();
         if self.mode == Mode::Public {
             for item in removed {
                 self.emit(json!({"type":"conversation.item.deleted","item_id":item.id}));
             }
         }
-        match change {
-            Change::Settings => self.apply(settings),
-            Change::Insert(value) => self.insert(value),
-            Change::Reply => self.generate(settings, prompt, &event["response"])?,
-        }
-        Ok(())
     }
 
-    fn apply(&mut self, settings: Settings) {
-        if self.settings.detect != settings.detect
-            || self.settings.input_rate != settings.input_rate
-        {
+    // Speech commits before any request to generate. Never remove a turn
+    // still receiving an answer, or anything at all on a refused transcript.
+    fn admit_transcript(&mut self, value: &Value) -> bool {
+        let mut skip = 0;
+        while !self.history.fits(skip, value) {
+            let Some(next) = self.history.trim_to(skip) else {
+                return false;
+            };
+            if !self.settings.trim
+                || self.reply.as_ref().and_then(|r| r.turn) == Some(self.history.items[skip].turn)
+            {
+                return false;
+            }
+            skip = next;
+        }
+        self.trim_history(skip);
+        true
+    }
+
+    fn apply(&mut self, settings: Settings, requested: &Value) {
+        if self.settings.resets_input(requested) {
             self.audio = Buffer::default();
             self.speech = None;
+        } else if let Some(vad) = &settings.detect {
+            self.audio.trim_idle(vad);
         }
         self.settings = settings;
-        if self.mode == Mode::Public {
-            self.emit(json!({"type":"session.updated","session":self.describe()}));
-            return;
+        let mut updated = if self.mode == Mode::Game {
+            json!({
+                "decision_model_confirmed":true, "decision_turns_confirmed":true,
+                "exact_instructions_confirmed":true,"app_reply_length_confirmed":true,
+                "max_output_tokens_confirmed":self.models.llm.is_some(),"host_deadlines_confirmed":true,
+                "long_reply_confirmed":{"maximum_characters":crate::models::MAX_INPUT_CHARS},
+                "reply_language_confirmed":true
+            })
+        } else {
+            json!({})
+        };
+        updated["type"] = "session.updated".into();
+        updated["session"] = self.describe();
+        if let Some(model) = self.models.llm
+            && requested.get("context_budget").is_some()
+        {
+            updated["context_budget_confirmed"] = json!({
+                "total_tokens":self.settings.budget.total,"maximum_tokens":model.context_tokens
+            });
         }
-        self.emit(json!({
-            "type":"session.updated","session":self.describe(),
-            "context_budget_confirmed":{"total_tokens":self.settings.limit,"maximum_tokens":CONTEXT},
-            "decision_model_confirmed":true, "decision_turns_confirmed":true,
-            "exact_instructions_confirmed":true,"app_reply_length_confirmed":true,
-            "max_output_tokens_confirmed":true,"host_deadlines_confirmed":true,
-            "long_reply_confirmed":{"maximum_characters":crate::models::MAX_INPUT_CHARS},
-            "reply_language_confirmed":true
-        }));
+        self.emit(updated);
     }
 
     fn insert(&mut self, item: Item) {
@@ -798,13 +874,13 @@ impl State {
     fn receive(&mut self, (id, part): Update) -> Result<()> {
         if let Some(active) = self.recognition.take_if(|r| r.ticket.owns(&id)) {
             let item = active.item;
-            if let ResultPart::Transcript(text) = part
+            if let ResultPart::Transcript(text) = &part
                 && !text.trim().is_empty()
             {
-                let value = audio_item(&item, &text);
+                let value = audio_item(&item, text);
                 if self.mode == Mode::Public
                     && self.models.llm.is_some()
-                    && !self.history.fits(0, &value)
+                    && !self.admit_transcript(&value)
                 {
                     self.failed_input = Some("input_audio_transcription_failed");
                     self.emit(json!({"type":"conversation.item.input_audio_transcription.failed","item_id":item,"content_index":0,
@@ -827,12 +903,24 @@ impl State {
                 if active.manual {
                     self.failed_input = Some("input_audio_transcription_failed");
                 }
+                let error = if matches!(part, ResultPart::Capacity) {
+                    json!({"code":"insufficient_capacity","message":"Not enough memory for transcription."})
+                } else {
+                    json!({"code":"transcription_failed","message":"No transcript available."})
+                };
                 self.emit(json!({"type":"conversation.item.input_audio_transcription.failed","item_id":item,"content_index":0,
-                    "error":{"code":"transcription_failed","message":"No transcript available."}}));
+                    "error":error}));
             }
         } else if let Some(prep) = self.preparing.take_if(|p| p.ticket.owns(&id)) {
             if let ResultPart::Count(n) = part {
                 self.counted(prep, n)?;
+            } else if let ResultPart::Capacity = part {
+                let param = if prep.event["session"].get("context_budget").is_some() {
+                    "session.context_budget.total_tokens"
+                } else {
+                    "llm"
+                };
+                self.error(&prep.event, "insufficient_capacity", param);
             } else {
                 self.error(&prep.event, "inference_failed", "llm");
             }

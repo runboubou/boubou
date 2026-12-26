@@ -19,11 +19,12 @@ pub(super) enum Work {
 #[derive(Debug)]
 pub(super) enum ResultPart {
     Transcript(String),
-    Count(usize),
+    Count(Option<usize>),
     Text(String),
     Finished(Finish),
     Pcm(Vec<i16>),
     Spoken,
+    Capacity,
     Failed,
 }
 
@@ -130,8 +131,11 @@ impl Jobs {
                         }
                     };
                     let check = || {
+                        // Qwen reports progress at each prefill batch, long
+                        // before it can send text. Native reads bound a stall.
                         ensure!(
-                            progress.get().elapsed() < Duration::from_secs(120),
+                            matches!(model, Model::Generation(_))
+                                || progress.get().elapsed() < Duration::from_secs(120),
                             "Inference stalled"
                         );
                         crate::check_cancel(&cancelled)
@@ -176,8 +180,19 @@ impl Jobs {
                             _ => unreachable!("job routed by operation"),
                         }
                     };
-                    if run().is_err() && !cancelled.load(Ordering::Acquire) {
-                        let _ = send(ResultPart::Failed);
+                    if let Err(error) = run()
+                        && !cancelled.load(Ordering::Acquire)
+                    {
+                        let _ = send(
+                            if matches!(
+                                error.downcast_ref(),
+                                Some(crate::workers::pool::Unavailable::Capacity)
+                            ) {
+                                ResultPart::Capacity
+                            } else {
+                                ResultPart::Failed
+                            },
+                        );
                     }
                 }
             })?;

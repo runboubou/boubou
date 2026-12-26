@@ -36,6 +36,9 @@ pub(crate) struct Asset {
 }
 
 impl Speech {
+    /// Pocket generates at the voice's native speed.
+    pub const SPEED: u8 = 1;
+
     pub fn with_voice(&self, voice: Option<&str>) -> Result<&Self, Unsupported> {
         if voice.is_none_or(|id| id == self.voice) {
             Ok(self)

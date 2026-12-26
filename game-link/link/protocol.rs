@@ -27,6 +27,15 @@ pub const STAGES: [&str; 6] = [
     "tts_backend",
 ];
 
+const MODEL_SETTINGS: [&str; 6] = [
+    "context_budget",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "language",
+    "reply_language",
+];
+
 /// Game facts: a flat object of strings, numbers and booleans.
 pub type Flat = BTreeMap<String, Value>;
 
@@ -102,17 +111,10 @@ pub struct Hello {
     /// but drops a greeting with `tool_choice` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_tool_choice: Option<bool>,
-    /// The tokens that a prompt and its reply share. Any value reads, so that the runner can
-    /// answer a bad one with its range.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub context_budget: Option<Value>,
-    /// The most tokens that any reply of this epoch can use.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u64>,
+    /// Preserve explicit values, including null, for a field-specific
+    /// refusal from Runtime. Ignore unrelated extensions to the greeting.
+    #[serde(flatten, deserialize_with = "model_settings")]
+    pub settings: Map<String, Value>,
     /// Request a deadline for each `ask`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<bool>,
@@ -142,9 +144,9 @@ pub struct Hello {
         skip_serializing_if = "Option::is_none"
     )]
     pub model: Option<Value>,
-    /// Keep the greeting readable so the host can refuse the repeated selector by name.
+    /// Keep the greeting readable so the host can refuse the repeated setting by name.
     #[serde(skip)]
-    pub duplicate_stage: Option<&'static str>,
+    pub duplicate_setting: Option<&'static str>,
     /// See `STAGES`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
@@ -158,6 +160,12 @@ pub struct Hello {
     pub llm_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tts_backend: Option<String>,
+}
+
+fn model_settings<'de, D: Deserializer<'de>>(d: D) -> Result<Map<String, Value>, D::Error> {
+    let mut values = Map::deserialize(d)?;
+    values.retain(|key, _| MODEL_SETTINGS.contains(&key.as_str()));
+    Ok(values)
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -320,6 +328,15 @@ pub struct Welcome {
     /// The limit in effect, only for an app that asked for it, once the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// Effective values, only for settings the app requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     /// Only for an app that sent `ask_timeout`, once the runner has left the deadlines to the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<AskTimeout>,
@@ -425,6 +442,7 @@ pub enum Code {
     UnsupportedModel,
     UnsupportedBackend,
     BelowMinimum,
+    InsufficientCapacity,
     TooLong,
     /// Only for an app that sent the setting.
     UnsupportedSetting,
@@ -648,6 +666,7 @@ impl Answer {
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     Busy,
+    InsufficientCapacity,
     TooLong,
     Timeout,
     Error,
@@ -877,7 +896,10 @@ impl<'de> serde::de::Visitor<'de> for Fields {
         let mut duplicate = None;
         while let Some((key, value)) = map.next_entry::<String, Value>()? {
             if duplicate.is_none() && object.contains_key(&key) {
-                duplicate = STAGES.into_iter().find(|field| *field == key);
+                duplicate = STAGES
+                    .into_iter()
+                    .chain(MODEL_SETTINGS)
+                    .find(|field| *field == key);
             }
             object.insert(key, value);
         }
@@ -996,14 +1018,13 @@ impl Message {
         ];
         let requests = ["ask_timeout", "long_reply", "voice_id"];
         if hello && (reader == 1 || v != 2) {
-            let settings = [
-                "review_offers",
-                "tool_choice",
-                "context_budget",
-                "max_output_tokens",
-                "profiles",
-            ];
-            for key in flags.into_iter().chain(requests).chain(settings) {
+            let settings = ["review_offers", "tool_choice", "profiles"];
+            for key in flags
+                .into_iter()
+                .chain(requests)
+                .chain(settings)
+                .chain(MODEL_SETTINGS)
+            {
                 object.remove(key);
             }
         }
@@ -1025,8 +1046,14 @@ impl Message {
             }
         }
         let review = object.get("review").filter(|_| !hello);
+        // Native settings reach Runtime even when malformed, so it can
+        // answer the first hello with a field and the model's actual range.
+        let native = hello && STAGES.iter().any(|key| object.contains_key(*key));
         for (field, limit) in [
-            ("max_output_tokens", object.get("max_output_tokens")),
+            (
+                "max_output_tokens",
+                object.get("max_output_tokens").filter(|_| !native),
+            ),
             (
                 "review.max_output_tokens",
                 review.and_then(|review| review.get("max_output_tokens")),
@@ -1120,7 +1147,7 @@ impl Message {
         let object = Value::Object(object);
         let mut body = Body::deserialize(&object).map_err(|error| misshapen(&object, &error))?;
         if let Body::Hello(hello) = &mut body {
-            hello.duplicate_stage = duplicate;
+            hello.duplicate_setting = duplicate;
         }
         let message = Self { v, e, s, body };
         message.check(version, longest)?;

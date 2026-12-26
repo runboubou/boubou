@@ -99,9 +99,10 @@ the first turn. An invalid update leaves the previous settings in effect.
   By default Earshot interrupts on speech and ends the turn after 480 ms
   of silence. With an LLM, the final transcript starts a reply. Set
   `interrupt_response` and `create_response` independently in
-  `session.audio.input.turn_detection` with `"type":"server_vad"`. If
-  noise interrupts replies, disable automatic interruption and let the
-  app decide when to stop.
+  `session.audio.input.turn_detection` with `"type":"server_vad"`.
+  A partial update keeps the other controls and any active utterance.
+  A null control restores its default. Leave room in the turn for the
+  requested prefix, speech and closing silence.
 - **Commit manually.** Set `session.audio.input.turn_detection` to `null`.
   Append at least 32 ms of audio and send `input_audio_buffer.commit`.
   Send `response.create` for a reply. It waits for recognition. A failed
@@ -122,11 +123,41 @@ the first turn. An invalid update leaves the previous settings in effect.
   `function_call_output` item per `call_id` through
   `conversation.item.create` with the result string in `output`. Request
   a continuation with `response.create`.
-- **Manage context.** Qwen shares 8,192 tokens between the rendered
-  prompt and reply. The default reply allowance is 1,024. Automatic
-  truncation removes whole old turns and reports deletions. Set
+- **Choose the reply.** Set `temperature` and `top_p` on the session or
+  one response. Qwen defaults to greedy decoding at temperature zero.
+  Use a positive temperature to sample with `top_p` (default 1).
+  An explicit `session.reply_language` adds a language
+  instruction. For example, use `"zh"` with `"output_modalities":["text"]`.
+  Spoken replies must also suit the selected voice. Pocket English
+  accepts `"en"`. Set `reply_language` to null to clear the instruction.
+- **Manage history.** Automatic truncation removes whole old turns and
+  reports deletions. Set
   `session.truncation` to `"disabled"` to reject overflow instead. Use
   `"conversation":"none"` in `response` for an isolated request.
+
+### Choose a context budget
+
+Qwen defaults to 8,192 tokens for the rendered prompt and reply together,
+with 1,024 reserved for the reply. Check `operations.generation.backends`
+in `GET /v1/models` for the selected binding's defaults, `context_tokens`
+ceiling and `max_prompt_bytes` limit on the serialized worker request.
+For a different budget, send both limits in a single update.
+
+```json
+{"type":"session.update","session":{"context_budget":{"total_tokens":33002},"max_output_tokens":512}}
+```
+
+Wait for `session.updated`. Its top-level `context_budget_confirmed` gives
+the exact `total_tokens` and the binding's `maximum_tokens`. Omit the
+budget to keep it or send `"context_budget":{}` to reset it. A response
+can override `max_output_tokens`. A null session reply limit restores the
+model default. In public Realtime, `"inf"` allows the
+reply to use the remaining tokens after counting the prompt.
+
+An invalid range, a prompt that cannot fit or insufficient memory rejects
+the update without changing the session. Look for `invalid_value`,
+`input_too_long` or `insufficient_capacity`. Reducing the budget can
+release memory. Internal cache alignment gives the app no extra tokens.
 
 See the [HTTP and handshake contract](../server/http/openapi.json) and
 [WebSocket client](smoke_stopped_reply.py). The client checks the stored
@@ -138,6 +169,12 @@ On Mac, use [mailbox v2](../game-link/link/protocol.rs). Append one JSON
 message per line to `to_boubou.txt`. Put the same stage and optional backend
 fields in `hello`. Omit `profiles`. A ready `welcome` in `to_game.json`
 confirms the selection for that epoch. Start a new epoch to change it.
+Set `context_budget` and a positive integer `max_output_tokens` in
+`hello` to request the same limits. With a budget, check the confirmed
+`welcome.context_budget`. A game waiting for memory keeps its selection.
+The native `hello` also accepts Whisper's `language` hint and the same
+`reply_language`, `temperature` and `top_p` as Realtime. Check the ready
+`welcome` for each requested value.
 Keep acknowledging messages in `status` while the game runs.
 The app sends typed input in `turn`, offers actions and decides whether to
 execute each `act`. Report the outcome with `result`. Separate action scoring
@@ -189,9 +226,10 @@ Hugging Face. `doctor` verifies locally. Neither runs inference.
 Runtime reserves the whole selection before launching its workers. File
 jobs can run alongside live sessions when memory permits. They share
 verified files and keep separate workers. A busy file worker returns 409.
-Insufficient capacity or missing offline assets return 503. Workers have
-30 seconds to report progress on startup. Realtime cancels a job after
-120 seconds without output, excluding time waiting for output space.
+Insufficient capacity or missing offline assets return 503. Worker reads
+have a 30-second deadline. Decoder progress counts during long prompt
+processing, before the first visible token. Audio jobs in Realtime also
+time out after 120 seconds without output, excluding output backpressure.
 Game Link also enforces the app's deadline for each ask. After cancellation,
 Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.

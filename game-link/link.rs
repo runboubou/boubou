@@ -80,6 +80,7 @@ const ACCEPT: &str = "boubou.link.accept";
 /// Drops the held turn that was not accepted.
 const DISCARD: &str = "boubou.link.discard";
 const NEEDS_LLM: &str = "without an llm, only the app's own reply can answer";
+const NO_MEMORY: &str = "Not enough memory is available. Free some memory and try again.";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
@@ -93,7 +94,7 @@ pub(crate) enum Ready {
     Refuse(Refusal),
 }
 
-/// What this host runs for an app: the models that it named for each stage.
+/// The selected models and the exact context their session must reserve.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 type Choice = Selection;
 /// What this host runs for an app: one of the model sets that it named.
@@ -472,14 +473,15 @@ fn session_settings(hello: &Hello) -> Value {
     if hello.app_reply_length.is_some() {
         session["app_reply_length"] = json!(true);
     }
-    if let Some(budget) = &hello.context_budget {
-        session["context_budget"] = budget.clone();
-    } else if hello.rejections.is_some() {
-        // Keep the default, and learn it for a turn that does not fit.
+    if hello.rejections.is_some() {
+        // Learn the default for a turn that does not fit unless the app
+        // supplies its own budget below.
         session["context_budget"] = json!({});
     }
-    if let Some(limit) = hello.max_output_tokens {
-        session["max_output_tokens"] = json!(limit);
+    for (name, value) in &hello.settings {
+        if name != "language" {
+            session[name] = value.clone();
+        }
     }
     session
 }
@@ -1033,17 +1035,43 @@ impl Link {
                 && let Ok(budget) = serde_json::from_value::<ContextBudget>(
                     event["context_budget_confirmed"].clone(),
                 )
-                && (epoch.hello.context_budget.as_ref())
+                && epoch
+                    .hello
+                    .settings
+                    .get("context_budget")
                     .and_then(|asked| asked.get("total_tokens"))
                     .is_none_or(|total| *total == budget.total_tokens)
             {
                 epoch.context_tokens = Some(budget.total_tokens);
-                epoch.welcome.context_budget =
-                    epoch.hello.context_budget.is_some().then_some(budget);
+                epoch.welcome.context_budget = epoch
+                    .hello
+                    .settings
+                    .contains_key("context_budget")
+                    .then_some(budget);
             }
             // An older runner echoes the limit without promising to use it.
             if epoch.runner_session.is_none() && event["max_output_tokens_confirmed"] == true {
-                epoch.welcome.max_output_tokens = epoch.hello.max_output_tokens;
+                epoch.welcome.max_output_tokens = epoch
+                    .hello
+                    .settings
+                    .get("max_output_tokens")
+                    .and_then(Value::as_u64);
+            }
+            if epoch.runner_session.is_none() && epoch.welcome.model.is_none() {
+                let asked = &epoch.hello.settings;
+                let welcome = &mut epoch.welcome;
+                welcome.language = asked.get("language").and_then(|_| {
+                    session["audio"]["input"]["transcription"]["language"]
+                        .as_str()
+                        .map(str::to_owned)
+                });
+                welcome.reply_language = asked
+                    .get("reply_language")
+                    .and_then(|_| session["reply_language"].as_str().map(str::to_owned));
+                welcome.temperature = asked
+                    .get("temperature")
+                    .and(session["temperature"].as_f64());
+                welcome.top_p = asked.get("top_p").and(session["top_p"].as_f64());
             }
             // An older runner would still give up on a silent model after 20 seconds.
             if epoch.runner_session.is_none()
@@ -1103,9 +1131,12 @@ impl Link {
                 // The next tick ends the session. The app can start a new epoch.
             } else if epoch.welcome.model.is_none()
                 && matches!(kind, Write::Item | Write::AcceptedSpeech)
-                && event["error"]["code"] == "input_too_long"
+                && matches!(
+                    event["error"]["code"].as_str(),
+                    Some("input_too_long" | "insufficient_capacity")
+                )
             {
-                epoch.reject_input(id, out, now);
+                epoch.reject_input(id, &event["error"], out, now);
             } else if epoch.welcome.model.is_none()
                 && kind == Write::Delete
                 && event["error"]["code"] == "item_not_found"
@@ -1352,15 +1383,23 @@ impl Epoch {
     /// Refuses the epoch if the runner's error is about its context budget or token limit, and
     /// says which values the runner takes.
     fn refuse_setting(&mut self, error: &Value, out: &mut Out) -> bool {
+        if self.configuring() && error["code"] == "insufficient_capacity" {
+            self.refuse(Refusal::new(Code::InsufficientCapacity, NO_MEMORY));
+            return true;
+        }
         if self.configuring() && error["code"] == "input_too_long" {
             self.refuse(Refusal::new(Code::TooLong, "Shorten the game's instructions or leave more room for them in the context budget."));
             return true;
         }
         let (field, name) = match error["param"].as_str() {
-            Some("session.context_budget.total_tokens") if self.hello.context_budget.is_some() => {
+            Some("session.context_budget.total_tokens")
+                if self.hello.settings.contains_key("context_budget") =>
+            {
                 ("context_budget.total_tokens", "context budget")
             }
-            Some("session.max_output_tokens") if self.hello.max_output_tokens.is_some() => {
+            Some("session.max_output_tokens")
+                if self.hello.settings.contains_key("max_output_tokens") =>
+            {
                 ("max_output_tokens", "max_output_tokens")
             }
             _ => return false,
@@ -1713,17 +1752,21 @@ impl Epoch {
                 },
             );
         } else {
-            self.over_budget(origin);
+            self.reject_turn(origin, error);
         }
     }
 
-    fn over_budget(&mut self, origin: Origin) {
-        let fault = Fault {
-            maximum: self.context_tokens,
-            ..Fault::at(
-                "context_budget.total_tokens",
-                "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens",
-            )
+    fn reject_turn(&mut self, origin: Origin, error: &Value) {
+        let fault = if error["code"] == "insufficient_capacity" {
+            NO_MEMORY.into()
+        } else {
+            Fault {
+                maximum: self.context_tokens,
+                ..Fault::at(
+                    "context_budget.total_tokens",
+                    "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens",
+                )
+            }
         };
         self.reject(origin, fault);
     }
@@ -2395,7 +2438,7 @@ impl Epoch {
 
     /// An item can fail before response.create. Do not advance to a reply
     /// based on the preceding turn, or remove another turn's inputs.
-    fn reject_input(&mut self, id: &str, out: &mut Out, now: Instant) {
+    fn reject_input(&mut self, id: &str, error: &Value, out: &mut Out, now: Instant) {
         let Some(pos) = self.next.iter().position(|next| next.has_item(id)) else {
             return;
         };
@@ -2403,7 +2446,7 @@ impl Epoch {
             Some(Next::Reply(mut reply)) => {
                 self.rollback(std::mem::take(&mut reply.items), Some(id), out, now);
                 if reply.r#gen == self.r#gen {
-                    self.over_budget(reply.origin());
+                    self.reject_turn(reply.origin(), error);
                     self.fail(reply, out);
                 }
             }
@@ -2413,7 +2456,7 @@ impl Epoch {
                 r#gen,
                 ..
             }) if r#gen == self.r#gen => {
-                self.over_budget(Origin::Message(s));
+                self.reject_turn(Origin::Message(s), error);
                 self.end_empty(turn, r#gen, DeliveryStatus::Failed);
             }
             _ => (),
@@ -3010,7 +3053,10 @@ impl Epoch {
 
     fn expire_response(&mut self, out: &mut Out, now: Instant) {
         self.expire_ask(out, now);
-        if let Some(response) = &self.response
+        // Native workers report progress to Runtime during prefill, before
+        // Link can see a single generated token. Only fixed runners need this timer.
+        if self.welcome.model.is_some()
+            && let Some(response) = &self.response
             && matches!(response.target, Target::Reply(_) | Target::Reading)
             && now >= response.deadline
         {
@@ -3086,7 +3132,11 @@ impl Epoch {
             }
             let heard = event["transcript"].as_str().unwrap_or_default().trim();
             if end == "failed" || heard.is_empty() {
-                out.note(format!("Heard nothing in {}", speech.turn));
+                if event["error"]["code"] == "insufficient_capacity" {
+                    self.reject(Origin::Speech(speech.turn.clone()), NO_MEMORY.into());
+                } else {
+                    out.note(format!("Heard nothing in {}", speech.turn));
+                }
                 self.speaking = None;
                 self.discard(None, out, now);
                 return None;
@@ -3163,14 +3213,15 @@ impl Epoch {
                     "The runner rejected response.create for the {purpose}."
                 ));
                 // No shorter input can make room for a reply limit as large as the context budget.
-                let status = if event["error"]["code"] == "input_too_long"
-                    || event["error"]["param"] == "response.max_output_tokens"
-                {
-                    "input_too_long"
-                } else {
-                    "failed"
+                let status = match event["error"]["code"].as_str() {
+                    Some("insufficient_capacity") => "insufficient_capacity",
+                    Some("input_too_long") => "input_too_long",
+                    _ if event["error"]["param"] == "response.max_output_tokens" => {
+                        "input_too_long"
+                    }
+                    _ => "failed",
                 };
-                if status == "input_too_long" {
+                if status != "failed" {
                     self.unfit(&response.target, &event["error"]);
                 }
                 self.done(response, status, out, now);
@@ -3205,13 +3256,16 @@ impl Epoch {
                         "The runner ended the {purpose} with status {status}."
                     ));
                 }
-                let status = if status == "failed"
-                    && event["response"]["status_details"]["error"]["type"] == "input_too_long"
-                {
-                    "input_too_long"
+                let details = &event["response"]["status_details"];
+                let status = if status == "failed" {
+                    match &details["error"] {
+                        e if e["code"] == "insufficient_capacity" => "insufficient_capacity",
+                        e if e["type"] == "input_too_long" => "input_too_long",
+                        _ => status,
+                    }
                 } else if status == "incomplete"
                     && matches_id
-                    && event["response"]["status_details"]["reason"] == "max_output_tokens"
+                    && details["reason"] == "max_output_tokens"
                     // Any other app gets the words, but no other sign of the cut.
                     && (self.welcome.max_output_tokens.is_some()
                         || matches!(response.target, Target::Reply(_)) && !response.text.is_empty())
@@ -3220,8 +3274,7 @@ impl Epoch {
                 } else {
                     status
                 };
-                if status == "input_too_long" {
-                    let details = &event["response"]["status_details"];
+                if matches!(status, "input_too_long" | "insufficient_capacity") {
                     self.unfit(&response.target, &details["error"]);
                 }
                 self.done(response, status, out, now);
@@ -3329,6 +3382,7 @@ impl Epoch {
                 "completed" => Answer::Done { id, text },
                 "cancelled" => Answer::Cancelled { id },
                 "input_too_long" => Answer::failed(id, Failure::TooLong),
+                "insufficient_capacity" => Answer::failed(id, Failure::InsufficientCapacity),
                 "max_output_tokens" => Answer::failed(id, Failure::MaxOutputTokens),
                 _ => Answer::failed(id, Failure::Error),
             };
@@ -3360,7 +3414,9 @@ impl Epoch {
                 self.write(kind, function_output(&call, output), out, now);
             }
             if let Target::Reply(mut reply) = target {
-                if status == "input_too_long" && self.welcome.llm.is_some() {
+                if matches!(status, "input_too_long" | "insufficient_capacity")
+                    && self.welcome.llm.is_some()
+                {
                     self.rollback(std::mem::take(&mut reply.items), None, out, now);
                 }
                 if cut {

@@ -271,6 +271,14 @@ fn detection_and_discovery_name_their_backends() {
         let offer = &model["operations"][operation];
         assert_eq!(offer["default_backend"], backend, "{id}");
         assert_eq!(offer["backends"][0]["id"], backend, "{id}");
+        if operation == "generation" {
+            let native = &offer["backends"][0];
+            assert_eq!(native["default_context_tokens"], 8192);
+            assert_eq!(native["context_tokens"], 262144);
+            assert_eq!(native["default_max_output_tokens"], 1024);
+            assert_eq!(native["default_temperature"], 0.);
+            assert_eq!(native["default_top_p"], 1.);
+        }
         assert_eq!(
             offer["backends"][0]["installed"], model["installed"][operation],
             "{id}"

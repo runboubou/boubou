@@ -135,6 +135,7 @@ pub fn run(
     let mut ready = false;
     let mut previous = None;
     let stop = AtomicBool::new(false);
+    let waiting_for_memory = AtomicBool::new(false);
     thread::scope(|scope| {
         let _cancel = Cancel(&stop);
         let mut opening: Option<thread::ScopedJoinHandle<'_, Result<Session>>> = None;
@@ -175,6 +176,8 @@ pub fn run(
                     Waiting::Busy
                 } else if failed {
                     Waiting::Failed
+                } else if owns && waiting_for_memory.load(Ordering::Acquire) {
+                    Waiting::Memory
                 } else {
                     Waiting::Loading
                 });
@@ -203,6 +206,7 @@ pub fn run(
             }
             if opening.as_ref().is_some_and(|task| task.is_finished()) {
                 let result = opening.take().unwrap().join().expect("session preparation");
+                waiting_for_memory.store(false, Ordering::Release);
                 if !stop.load(Ordering::Acquire)
                     && let Some((i, _)) = &selected
                 {
@@ -241,8 +245,8 @@ pub fn run(
                 && let Some(models) = games[i].selection()
             {
                 stop.store(false, Ordering::Release);
-                let (stop, show) = (&stop, &show);
-                opening = Some(scope.spawn(move || open(runtime, models, stop, show)));
+                let (stop, show, waiting) = (&stop, &show, &waiting_for_memory);
+                opening = Some(scope.spawn(move || open(runtime, models, stop, waiting, show)));
             }
             if !failed {
                 let status = if paused {
@@ -274,9 +278,9 @@ fn open(
     runtime: &Runtime,
     models: Selection,
     stop: &AtomicBool,
+    waiting: &AtomicBool,
     show: &impl Fn(Status),
 ) -> Result<Session> {
-    let mut waiting = false;
     let reported = std::cell::Cell::new(None);
     let progress = || {
         check_cancel(stop)?;
@@ -297,9 +301,8 @@ fn open(
         }
         match runtime.open(models, Mode::Game, &progress) {
             Err(error) if matches!(error.downcast_ref(), Some(Unavailable::Capacity)) => {
-                if !waiting {
+                if !waiting.swap(true, Ordering::AcqRel) {
                     show(Status::WaitingForMemory);
-                    waiting = true;
                 }
                 for _ in 0..10 {
                     check_cancel(stop)?;

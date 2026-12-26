@@ -16,6 +16,11 @@ fn repeated_or_unsupported_stage_selectors_are_refused_before_loading() {
     };
     refused(r#""stt":"other","stt":"whisper-base""#, "stt");
     refused(r#""llm":"requested","llm":null"#, "llm");
+    refused(r#""top_p":0.2,"top_p":0.5"#, "top_p");
+    refused(
+        r#""context_budget":{},"context_budget":{}"#,
+        "context_budget",
+    );
     refused(
         r#""stt":"whisper-base","stt_backend":"other","stt\u005fbackend":"whisper.cpp""#,
         "stt_backend",

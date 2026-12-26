@@ -10,33 +10,33 @@ pub(super) struct Reply {
     pub item: String,
     pub settings: Settings,
     metadata: Value,
-    isolated: bool,
     pub uses_history: bool,
-    turn: u64,
+    pub turn: Option<u64>,
     generation: Option<Ticket>,
     synthesis: Option<Ticket>,
     finish: Option<Finish>,
     text: String,
     sent: usize,
+    boundary: Sentence,
     playback: Playback,
     convert: Downsample,
     pub heard: Option<u64>,
 }
 
 impl Reply {
-    fn new(item: String, settings: Settings, metadata: Value, isolated: bool) -> Self {
+    fn new(item: String, settings: Settings, metadata: Value, turn: Option<u64>) -> Self {
         Self {
             id: id("resp"),
             item,
-            uses_history: !isolated,
+            uses_history: turn.is_some(),
             metadata,
-            isolated,
-            turn: 0,
+            turn,
             generation: None,
             synthesis: None,
             finish: None,
             text: String::new(),
             sent: 0,
+            boundary: Sentence::default(),
             playback: Playback::new(settings.output_rate),
             settings,
             convert: Downsample::default(),
@@ -53,7 +53,7 @@ impl Reply {
 
     fn response(&self, status: &str, conversation: &str) -> Value {
         json!({"object":"realtime.response","id":self.id,"status":status,"output":[],
-            "conversation_id":(!self.isolated).then_some(conversation),"metadata":self.metadata,
+            "conversation_id":self.turn.map(|_| conversation),"metadata":self.metadata,
             "output_modalities":[if self.settings.audio{"audio"}else{"text"}]})
     }
 
@@ -77,9 +77,10 @@ impl Reply {
     fn stage(&mut self, jobs: &Jobs) -> Result<()> {
         while self.settings.audio && self.synthesis.is_none() {
             let remaining = &self.text[self.sent..];
-            let Some(len) = sentence(remaining, self.finish.is_some()) else {
+            let Some(len) = self.boundary.next(remaining, self.finish.is_some()) else {
                 return Ok(());
             };
+            self.boundary = Sentence::default();
             let sentence = &remaining[..len];
             self.sent += len;
             if !sentence.contains(char::is_alphanumeric) {
@@ -95,21 +96,42 @@ impl Reply {
     }
 }
 
-fn sentence(text: &str, done: bool) -> Option<usize> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut splits = text.char_indices().peekable();
-    while let Some((i, c)) = splits.next() {
-        if matches!(c, '!' | '?' | '.' | '\n' | '。' | '！' | '？')
-            && let Some((at, next)) = splits.peek()
-            && (next.is_whitespace() || matches!(c, '\n' | '。' | '！' | '？'))
-            && !text[..i].trim().is_empty()
-        {
-            return Some(*at);
+// A delta can end just before the whitespace that completes a sentence.
+// Keep that last character for the next scan, even across UTF-8 boundaries.
+#[derive(Default)]
+struct Sentence {
+    bytes: usize,
+    chars: usize,
+}
+
+impl Sentence {
+    fn next(&mut self, text: &str, done: bool) -> Option<usize> {
+        let mut rest = text[self.bytes..].chars().peekable();
+        while let Some(c) = rest.next() {
+            let end = self.bytes + c.len_utf8();
+            if matches!(c, '!' | '?' | '.' | '\n' | '。' | '！' | '？')
+                && let Some(next) = rest.peek()
+                && (next.is_whitespace() || matches!(c, '\n' | '。' | '！' | '？'))
+                && !text[..self.bytes].trim().is_empty()
+            {
+                return Some(end);
+            }
+            if self.chars + 1 == crate::models::MAX_INPUT_CHARS {
+                return Some(
+                    text[..end]
+                        .rmatch_indices(char::is_whitespace)
+                        .next()
+                        .map_or(end, |(i, space)| i + space.len()),
+                );
+            }
+            if rest.peek().is_none() {
+                break;
+            }
+            self.bytes = end;
+            self.chars += 1;
         }
+        (done && !text.is_empty()).then_some(text.len())
     }
-    done.then_some(text.len())
 }
 
 impl State {
@@ -123,12 +145,11 @@ impl State {
             self.history.item_id(),
             settings,
             options["metadata"].clone(),
-            options["conversation"] == "none",
+            (options["conversation"] != "none").then_some(self.history.turn),
         );
         reply.uses_history &= options.get("input").is_none();
         reply.generation = Some(self.jobs.submit(Work::Generate(prompt))?);
-        if !reply.isolated {
-            reply.turn = self.history.turn;
+        if reply.turn.is_some() {
             self.history.turn += 1;
         }
         self.created(&reply);
@@ -141,11 +162,11 @@ impl State {
             self.history.item_id(),
             self.settings.clone(),
             json!({"boubou_request":event["event_id"]}),
-            true,
+            None,
         );
         // The game can end a turn by supplying its own line instead of
         // generating one. Previous input can now leave as a complete turn.
-        self.history.turn += 1;
+        self.history.commit_script();
         reply.settings.audio = true;
         self.created(&reply);
         self.delta(&mut reply, text);
@@ -214,6 +235,10 @@ impl State {
                 r.synthesis = None;
                 r.playback.sentences.last_mut().unwrap().1 = r.playback.samples;
             }
+            ResultPart::Capacity => {
+                self.finish(r, "insufficient_capacity", vec![]);
+                return Ok(());
+            }
             _ => {
                 self.finish(r, "failed", vec![]);
                 return Ok(());
@@ -253,9 +278,16 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn finish(&mut self, mut r: Reply, status: &str, calls: Vec<Value>) {
+    pub(super) fn finish(&mut self, mut r: Reply, reason: &str, calls: Vec<Value>) {
+        let status = if reason == "insufficient_capacity" {
+            "failed"
+        } else {
+            reason
+        };
         let mut response = r.response(status, &self.id);
-        response["status_details"] = match status {
+        response["status_details"] = match reason {
+            "insufficient_capacity" => json!({"type":"failed","error":{"type":"server_error",
+                "code":reason,"message":"Not enough memory for the selected models."}}),
             "incomplete" => json!({"type":"incomplete","reason":"max_output_tokens"}),
             "failed" => {
                 json!({"type":"failed","error":{"type":"inference_failed","message":"The selected model could not complete this response."}})
@@ -302,12 +334,13 @@ impl State {
             part["part"] = item["content"][0].clone();
             self.emit(part);
             self.emit(json!({"type":"response.output_item.done","response_id":r.id,"output_index":0,"item":item}));
-            if !r.isolated
+            if let Some(turn) = r.turn
                 && (status == "completed" || (status == "cancelled" && r.playback.samples > 0))
             {
                 self.history.insert(Item {
                     id: r.item,
-                    turn: r.turn,
+                    turn,
+                    trim_before: 0,
                     value: item.clone(),
                     playback: r.settings.audio.then_some(r.playback),
                 });
@@ -323,8 +356,8 @@ impl State {
             self.emit(json!({"type":"response.function_call_arguments.done","response_id":r.id,"output_index":index,"item_id":item["id"],
                 "call_id":item["call_id"],"name":item["name"],"arguments":item["arguments"]}));
             self.emit(json!({"type":"response.output_item.done","response_id":r.id,"output_index":index,"item":item}));
-            if !r.isolated {
-                self.history.insert(Item::new(item.clone(), r.turn));
+            if let Some(turn) = r.turn {
+                self.history.insert(Item::new(item.clone(), turn));
             }
             output.push(item);
         }

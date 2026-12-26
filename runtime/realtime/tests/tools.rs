@@ -150,6 +150,23 @@ fn only_a_game_can_make_room_for_new_offers_by_trimming_complete_turns() {
 }
 
 #[test]
+fn withdrawing_a_game_input_also_withdraws_its_proposed_history_trim() {
+    let d = Driver::new(Mode::Game, all());
+    d.insert("old fact");
+    d.send(json!({"type":"boubou.link.end_turn"}));
+    d.send(user("tentative"));
+    let (id, _) = d.job();
+    // An oversized serialized prompt uses the same whole-turn trim path.
+    assert!(d.finish(&id, ResultPart::Count(None)).is_empty());
+    let new = d.count(80);
+    let item = &find(&new, "conversation.item.created")["item"]["id"];
+    d.send(json!({"type":"conversation.item.delete","item_id":item}));
+    d.insert("replacement");
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(contents(&prompt), ["old fact", "replacement"]);
+}
+
+#[test]
 fn a_text_only_game_can_trim_a_scripted_turn_and_use_a_smaller_reply_limit() {
     let models = Selection::resolve([("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
     let d = Driver::new(Mode::Game, models);
@@ -212,7 +229,7 @@ fn a_delayed_result_is_budgeted_in_the_originating_turn() {
         panic!()
     };
     find(
-        &d.finish(&id, ResultPart::Count(100)),
+        &d.finish(&id, ResultPart::Count(Some(100))),
         "conversation.item.created",
     );
     let (_, actual) = d.begin(json!({}));

@@ -1,6 +1,7 @@
 //! Inspect the jobs at the operation boundary. Keep old senders so a
 //! worker can deliver late results even after cancellation.
 use super::*;
+const CONTEXT: u32 = 8192;
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 mod conversation;
@@ -100,7 +101,7 @@ impl Driver {
         let (id, Work::Count(_)) = self.job() else {
             panic!("expected count")
         };
-        self.finish(&id, ResultPart::Count(n))
+        self.finish(&id, ResultPart::Count(Some(n)))
     }
 
     fn update(&self, session: Value) -> Value {

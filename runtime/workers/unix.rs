@@ -144,7 +144,7 @@ fn private_ready(mut stream: TcpStream, key: &str, deadline: Instant, api: Priva
 enum Transport {
     Http(SocketAddr, Option<Channel>),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    Native(std::os::unix::net::UnixStream),
+    Native(std::os::unix::net::UnixStream, std::fs::File),
 }
 
 /// Supervise the same process group regardless of the private transport.
@@ -258,21 +258,29 @@ exec "$@" </dev/null
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn native(mut command: Command) -> Result<Self> {
+    pub(crate) fn native(mut command: Command, reservation: std::fs::File) -> Result<Self> {
         let (host, child) = std::os::unix::net::UnixStream::pair()?;
         inherit(&mut command, child.as_raw_fd(), Some(4))?;
         host.set_read_timeout(Some(Duration::from_millis(40)))?;
         host.set_write_timeout(Some(Duration::from_millis(40)))?;
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        Self::begin(command, Transport::Native(host))
+        Self::begin(command, Transport::Native(host, reservation))
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn stream(&self) -> Result<&std::os::unix::net::UnixStream> {
         match self.transport.as_ref() {
-            Some(Transport::Native(socket)) => Ok(socket),
+            Some(Transport::Native(socket, _)) => Ok(socket),
             _ => bail!("Missing native worker channel"),
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn reservation(&self) -> &std::fs::File {
+        let Some(Transport::Native(_, record)) = self.transport.as_ref() else {
+            unreachable!("only native workers resize their context")
+        };
+        record
     }
 
     /// Keep the worker's reservation alive through connect, even on a late request.

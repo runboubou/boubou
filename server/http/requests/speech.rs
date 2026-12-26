@@ -166,7 +166,7 @@ impl Request<'_, '_> {
                 "stream" => value.is_boolean(),
                 "response_format" => matches!(value.as_str(), Some("wav" | "pcm")),
                 "stream_format" => value == "audio",
-                "speed" => value.as_f64() == Some(1.),
+                "speed" => value.as_f64() == Some(catalog::Speech::SPEED.into()),
                 "instructions" => value.as_str().is_some_and(|s| s.trim().is_empty()),
                 _ => false,
             };

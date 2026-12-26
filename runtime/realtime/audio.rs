@@ -2,6 +2,8 @@
 use super::{Settings, settings::Detection};
 use crate::audio::{MAX_TURN_SAMPLES, MIN_TURN_SAMPLES, Resampler};
 
+pub(super) const FRAME: usize = 256;
+
 #[derive(Default)]
 pub(super) struct Downsample(Option<Resampler>);
 impl Downsample {
@@ -50,7 +52,7 @@ impl Buffer {
         if let Some(vad) = &config.detect {
             let mut framed = std::mem::take(&mut self.tail);
             framed.extend(self.convert.push(pcm, config.input_rate == 24000));
-            let (frames, tail) = framed.as_chunks::<256>();
+            let (frames, tail) = framed.as_chunks::<FRAME>();
             for frame in frames {
                 self.frame(frame, vad, &mut events);
             }
@@ -71,7 +73,17 @@ impl Buffer {
         events
     }
 
-    fn frame(&mut self, frame: &[i16; 256], vad: &Detection, events: &mut Vec<Boundary>) {
+    pub fn trim_idle(&mut self, vad: &Detection) {
+        if !self.active {
+            let excess = self
+                .samples
+                .len()
+                .saturating_sub(vad.prefix_padding_ms * 16);
+            self.samples.drain(..excess);
+        }
+    }
+
+    fn frame(&mut self, frame: &[i16; FRAME], vad: &Detection, events: &mut Vec<Boundary>) {
         let voiced = self.detector.predict_i16(frame) >= vad.threshold;
         if voiced && !self.active {
             self.active = true;
@@ -79,17 +91,13 @@ impl Buffer {
                 (self.elapsed - self.samples.len() as u64) / 16,
             ));
         }
-        self.elapsed += 256;
+        self.elapsed += FRAME as u64;
         self.samples.extend_from_slice(frame);
         if !self.active {
-            let excess = self
-                .samples
-                .len()
-                .saturating_sub(vad.prefix_padding_ms * 16);
-            self.samples.drain(..excess);
+            self.trim_idle(vad);
             return;
         }
-        self.quiet = if voiced { 0 } else { self.quiet + 256 };
+        self.quiet = if voiced { 0 } else { self.quiet + FRAME };
         if self.samples.len() > MAX_TURN_SAMPLES {
             if !self.overflow {
                 events.push(Boundary::Overflow(self.elapsed / 16));

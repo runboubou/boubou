@@ -10,6 +10,7 @@ fn request() -> Prompt {
             }
         })],
         tool_choice: json!("required"),
+        context_tokens: 8192,
         max_tokens: 64,
         temperature: 0.0,
         top_p: 1.0,
@@ -46,8 +47,8 @@ fn only_complete_offered_calls_leave_the_decoder() -> Result<()> {
 fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
     use std::cell::Cell;
     let path = std::env::var_os("BOUBOU_TEST_QWEN_GGUF").expect("set BOUBOU_TEST_QWEN_GGUF");
-    let model = Model::load(Path::new(&path))?;
-    let mut generator = model.generator()?;
+    let model = Model::load(Path::new(&path), 262_144)?;
+    let mut generator = model.generator(8192)?;
     let mut next = request();
     next.messages.extend([
         json!({"role":"system","content":"Return the matching location."}),
@@ -78,8 +79,11 @@ fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
     );
 
     let mut prompt = request();
+    prompt.context_tokens = 33_002;
     let count = generator.count(&prompt)? as u32;
-    prompt.max_tokens = CONTEXT - count + 1;
+    // A count must prepare the real context before the host confirms it.
+    assert_eq!(generator.ctx.as_ref().unwrap().1.n_ctx(), 33_024);
+    prompt.max_tokens = prompt.context_tokens - count + 1;
     assert!(generator.generate(&prompt, |_| Ok(()), || false).is_err());
     prompt.max_tokens -= 1;
     let Finish::Calls(expected) = generator.generate(&prompt, |_| panic!(), || false)? else {
@@ -87,6 +91,7 @@ fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
     };
 
     let mut interrupted = request();
+    interrupted.context_tokens = prompt.context_tokens;
     interrupted.tool_choice = json!("none");
     interrupted.messages[0]["content"] = json!("Count to twenty in words.");
     let started = Cell::new(false);
@@ -103,6 +108,16 @@ fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
         panic!("missing tool call after cancellation");
     };
     assert_eq!(actual, expected);
+
+    let mut small = request();
+    small.context_tokens = 512;
+    let Finish::Calls(actual) = generator.generate(&small, |_| panic!(), || false)? else {
+        panic!("missing tool call after shrinking context");
+    };
+    assert_eq!(actual, expected);
+    assert_eq!(generator.ctx.as_ref().unwrap().1.n_ctx(), 512);
+    small.context_tokens = 262_145;
+    assert!(generator.count(&small).is_err());
     Ok(())
 }
 

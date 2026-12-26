@@ -125,6 +125,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
         ..GENERATORS[0]
     };
     let models = Selection {
+        budget: LLM.defaults,
         stt: Some(&STT),
         llm: Some(&LLM),
         tts: None,
@@ -168,6 +169,7 @@ fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<
     );
     let runtime = Runtime::new(&dir, true);
     let models = Selection {
+        budget: TokenBudget::default(),
         stt: Some(&STT),
         llm: None,
         tts: None,

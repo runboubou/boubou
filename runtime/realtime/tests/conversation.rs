@@ -1,5 +1,98 @@
 use super::*;
 
+#[test]
+fn budget_updates_confirm_the_binding_and_count_the_exact_next_prompt() {
+    let d = Driver::new(Mode::Public, all());
+    let apply = |total, instructions: &str| {
+        d.send(json!({"type":"session.update","session":{
+            "instructions":instructions,"context_budget":{"total_tokens":total}
+        }}))
+    };
+    for total in [2000, 4000, 10000, 33002] {
+        assert!(apply(total, "keep").is_empty());
+        let events = d.count(100);
+        let updated = find(&events, "session.updated");
+        assert_eq!(
+            updated["context_budget_confirmed"],
+            json!({"total_tokens":total,"maximum_tokens":262144})
+        );
+    }
+    let refused = apply(262145, "lose");
+    let error = &find(&refused, "error")["error"];
+    assert_eq!(error["param"], "session.context_budget.total_tokens");
+    assert_eq!(
+        (error["minimum"].as_u64(), error["maximum"].as_u64()),
+        (Some(1025), Some(262144))
+    );
+    d.idle();
+
+    assert!(apply(2000, "lose").is_empty());
+    assert_eq!(
+        find(&d.count(2500), "error")["error"]["code"],
+        "input_too_long"
+    );
+    assert!(apply(65536, "lose").is_empty());
+    let (id, _) = d.job();
+    assert_eq!(
+        find(&d.finish(&id, ResultPart::Capacity), "error")["error"]["code"],
+        "insufficient_capacity"
+    );
+    assert!(
+        d.send(json!({"type":"response.create","response":{"max_output_tokens":9000}}))
+            .is_empty()
+    );
+    find(&d.count(24002), "response.created");
+    let (id, Work::Generate(prompt)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(contents(&prompt), ["keep"]);
+    assert_eq!((prompt.context_tokens, prompt.max_tokens), (33002, 9000));
+    let events = d.finish(&id, ResultPart::Capacity);
+    let failure = &find(&events, "response.done")["response"];
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(
+        failure["status_details"]["error"]["code"],
+        "insufficient_capacity"
+    );
+    d.send(json!({"type":"response.create","response":{"max_output_tokens":9000}}));
+    find(&d.count(24003), "error");
+    let (_, prompt) = d.begin(json!({"max_output_tokens":"inf"}));
+    assert_eq!(
+        (prompt.context_tokens, prompt.max_tokens),
+        (33002, 33002 - 80)
+    );
+    d.cancel();
+    assert_eq!(
+        d.update(json!({"context_budget":{}}))["context_budget"]["total_tokens"],
+        8192
+    );
+}
+
+#[test]
+fn a_small_explicit_budget_and_text_language_follow_the_selected_output() {
+    let d = Driver::new(Mode::Public, all());
+    let invalid = d.send(json!({"type":"session.update","session":{
+        "context_budget":{"total_tokens":512},"max_output_tokens":0
+    }}));
+    let error = &find(&invalid, "error")["error"];
+    assert_eq!(error["param"], "session.max_output_tokens");
+    assert_eq!(error["maximum"], 511);
+    let settings = d.update(
+        json!({"context_budget":{"total_tokens":512},"max_output_tokens":64,
+        "reply_language":"ZH","output_modalities":["text"],"temperature":2.5,"top_p":0.4}),
+    );
+    assert_eq!(settings["reply_language"], "zh");
+    let bad = d.send(json!({"type":"response.create","response":{"output_modalities":["audio"]}}));
+    assert_eq!(
+        find(&bad, "error")["error"]["param"],
+        "response.reply_language"
+    );
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!((prompt.context_tokens, prompt.max_tokens), (512, 64));
+    assert_eq!((prompt.temperature, prompt.top_p), (2.5, 0.4));
+    assert_eq!(contents(&prompt), ["Reply in Chinese."]);
+}
+
 fn heard(d: &Driver, item: &Value, ms: u64) {
     find(&d.send(json!({"type":"conversation.item.truncate","item_id":item,"audio_end_ms":ms,"content_index":0})),"conversation.item.truncated");
 }
@@ -48,6 +141,35 @@ fn a_sentence_can_play_before_generation_and_synthesis_end_without_replaying_a_t
 }
 
 #[test]
+fn playback_corrections_wait_for_resize_but_precede_the_next_response() {
+    let d = Driver::new(Mode::Public, all());
+    let (g, _) = d.begin(json!({}));
+    let (voice, item) = d.read(&g, "Alpha beta gamma delta.");
+    d.finish(&voice, ResultPart::Pcm(vec![200; 48000]));
+    d.finish(&voice, ResultPart::Spoken);
+    heard(&d, &item, 0);
+    d.send(json!({"type":"session.update","session":{"context_budget":{"total_tokens":33002}}}));
+    let (count, Work::Count(_)) = d.job() else {
+        panic!()
+    };
+    d.send(json!({"type":"response.create"}));
+    for ms in [2000, 1000] {
+        assert!(
+            d.send(json!({"type":"conversation.item.truncate","item_id":item,"audio_end_ms":ms}))
+                .is_empty()
+        );
+    }
+    assert!(!count.load(Ordering::Acquire));
+    let events = d.finish(&count, ResultPart::Count(Some(16)));
+    assert_eq!(events[0].event["type"], "session.updated");
+    assert_eq!(events[1].event["audio_end_ms"], 2000);
+    assert_eq!(events[2].event["audio_end_ms"], 1000);
+    let (_, prompt) = d.generate();
+    assert_eq!(prompt.context_tokens, 33002);
+    assert_eq!(contents(&prompt), ["Alpha beta"]);
+}
+
+#[test]
 fn queued_audio_corrections_invalidate_a_pending_count_and_rebuild_the_exact_next_input() {
     let d = Driver::new(Mode::Public, all());
     let mut items = vec![];
@@ -65,7 +187,7 @@ fn queued_audio_corrections_invalidate_a_pending_count_and_rebuild_the_exact_nex
     heard(&d, &items[1], 0);
     for count in [first, second] {
         assert!(count.load(Ordering::Acquire));
-        assert!(d.finish(&count, ResultPart::Count(100)).is_empty());
+        assert!(d.finish(&count, ResultPart::Count(Some(100))).is_empty());
     }
     // A new correction can arrive before the worker takes the revised count.
     heard(&d, &items[1], 2000);
@@ -150,6 +272,31 @@ fn a_closing_symbol_alone_does_not_start_a_second_speech_job() {
 }
 
 #[test]
+fn long_unpunctuated_speech_respects_the_synthesizer_limit_and_keeps_all_text() {
+    let d = Driver::new(Mode::Public, all());
+    let (g, _) = d.begin(json!({}));
+    let words = "café ".repeat(crate::models::MAX_INPUT_CHARS / 5);
+    let line = format!("{words}remaining words");
+    d.finish(&g, ResultPart::Text(words.clone()));
+    d.finish(&g, ResultPart::Text("remaining words".into()));
+    let (first, Work::Speak(part)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(part, words.trim());
+    d.finish(&g, ResultPart::Finished(Finish::Stop));
+    d.finish(&first, ResultPart::Pcm(vec![1; 24000]));
+    d.finish(&first, ResultPart::Spoken);
+    let (second, Work::Speak(part)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(part, "remaining words");
+    d.finish(&second, ResultPart::Pcm(vec![1; 24000]));
+    done(&d.finish(&second, ResultPart::Spoken), "completed");
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), [line]);
+}
+
+#[test]
 fn a_symbol_between_sentences_does_not_discard_the_last_sentence() {
     let d = Driver::new(Mode::Public, all());
     let (g, _) = d.begin(json!({}));
@@ -182,7 +329,9 @@ fn cancelling_while_notifying_history_deletions_cannot_create_a_reply() {
     let (count, Work::Count(_)) = d.job() else {
         panic!()
     };
-    d.updates.send((count, ResultPart::Count(100))).unwrap();
+    d.updates
+        .send((count, ResultPart::Count(Some(100))))
+        .unwrap();
     assert_eq!(
         d.session.read().unwrap().unwrap().event["type"],
         "conversation.item.deleted"

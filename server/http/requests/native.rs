@@ -34,11 +34,16 @@ pub(super) fn describe(model: Model, _: &mut Value) -> Value {
             json!({
                 "id": binding.backend, "formats": FORMATS,
                 "incremental": false, "sample_rate_hz": 16000, "max_seconds": MAX_SECONDS,
-                "language_codes": codes.collect::<Vec<_>>()
+                "language_codes": codes.collect::<Vec<_>>(), "temperature": catalog::Recognizer::TEMPERATURE
             })
         }
         Model::Generation(binding) => {
-            json!({"id": binding.backend,"context_tokens":boubou_runtime::generation::CONTEXT,"incremental":true,"tools":true})
+            let (temperature, top_p) = binding.default_sampling();
+            json!({"id": binding.backend,"context_tokens":binding.context_tokens,
+                "default_context_tokens":binding.defaults.total,"default_max_output_tokens":binding.defaults.output,
+                "default_temperature":temperature,"default_top_p":top_p,
+                "max_prompt_bytes":boubou_runtime::generation::MAX_PROMPT,
+                "incremental":true,"tools":true})
         }
         _ => Value::Null,
     }
@@ -99,7 +104,10 @@ impl Request<'_, '_> {
                 "response_format" => FORMATS.contains(value),
                 "language" => language.is_empty() || binding.accepts_language(&language),
                 "prompt" => value.trim().is_empty(),
-                "temperature" => value.trim().parse::<f64>().is_ok_and(|t| t == 0.),
+                "temperature" => value
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|t| t == catalog::Recognizer::TEMPERATURE),
                 "stream" => *value == "false",
                 _ => false,
             };

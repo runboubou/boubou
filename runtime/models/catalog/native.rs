@@ -14,12 +14,29 @@ pub struct Recognizer {
     pub(crate) languages: usize,
 }
 
+/// The prompt and reply share one budget. An uncapped reply may use
+/// what remains after counting the actual input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TokenBudget {
+    pub total: u32,
+    pub output: Option<u32>,
+}
+
+impl TokenBudget {
+    pub(crate) fn reserve(self) -> u32 {
+        self.output.unwrap_or(1)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct LanguageModel {
     pub model: &'static str,
     pub backend: &'static str,
+    pub context_tokens: u32,
+    pub defaults: TokenBudget,
     weights: Asset,
     peak: u64,
+    kv_bytes: u64,
 }
 
 const RECOGNIZERS: &[Recognizer] = &[
@@ -50,6 +67,13 @@ const RECOGNIZERS: &[Recognizer] = &[
 const GENERATORS: &[LanguageModel] = &[LanguageModel {
     model: "Qwen3.5-4B-Q4_K_M",
     backend: "llama.cpp",
+    context_tokens: 262_144,
+    defaults: TokenBudget {
+        total: 8192,
+        output: Some(1024),
+    },
+    // FP16 keys and values for 8 attention layers, 4 heads, width 256.
+    kv_bytes: 2 * 2 * 8 * 4 * 256,
     weights: Asset {
         path: "hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
         size: 2740937888,
@@ -59,10 +83,56 @@ const GENERATORS: &[LanguageModel] = &[LanguageModel {
 }];
 
 impl Recognizer {
+    // The native Whisper binding runs greedy decoding without retries.
+    pub const TEMPERATURE: f64 = 0.;
+
     pub fn accepts_language(&self, language: &str) -> bool {
         crate::profiles::LANGUAGES[..self.languages]
             .iter()
             .any(|(code, _)| *code == language)
+    }
+}
+
+impl LanguageModel {
+    pub fn default_sampling(&self) -> (f64, f64) {
+        (0., 1.)
+    }
+
+    /// Qwen can take a language instruction independently of speech.
+    /// Only use names known to the runtime in a rendered system message.
+    pub(crate) fn reply_language(&self, code: &str) -> Option<(&'static str, &'static str)> {
+        crate::profiles::LANGUAGES
+            .iter()
+            .copied()
+            .find(|(id, _)| id.eq_ignore_ascii_case(code.trim()))
+    }
+
+    // The default cache is included in the launch peak. llama.cpp rounds
+    // physical capacity to 256 slots, never the caller's logical budget.
+    pub(crate) fn peak_for(&self, tokens: u32) -> u64 {
+        let blocks = tokens
+            .div_ceil(256)
+            .saturating_sub(self.defaults.total.div_ceil(256));
+        self.peak + u64::from(blocks) * 256 * self.kv_bytes
+    }
+
+    pub(crate) fn sampling(&self, temperature: f64, top_p: f64) -> Result<(), &'static str> {
+        // Reject out-of-range values before converting to the sampler's
+        // precision. Underflow to zero would silently switch to greedy.
+        let underflows = |n: f64| n != 0. && n as f32 == 0.;
+        if !(0.0..=f64::from(f32::MAX)).contains(&temperature) || underflows(temperature) {
+            return Err("temperature");
+        }
+        if !(0.0..=1.0).contains(&top_p) || underflows(top_p) {
+            return Err("top_p");
+        }
+        Ok(())
+    }
+}
+
+impl Speech {
+    pub(crate) fn speaks(&self, language: &str) -> bool {
+        crate::profiles::pocket(self.model).is_some_and(|(title, _)| title == language)
     }
 }
 
@@ -105,10 +175,14 @@ impl Model {
     }
 
     pub(crate) fn peak(self) -> u64 {
+        self.peak_for(0)
+    }
+
+    pub(crate) fn peak_for(self, context: u32) -> u64 {
         match self {
             Self::Speech(_) => crate::tts::native::PEAK,
             Self::Recognition(b) => b.peak,
-            Self::Generation(b) => b.peak,
+            Self::Generation(b) => b.peak_for(context),
             Self::PrivateVoice => unreachable!("not a native job"),
         }
     }
@@ -134,6 +208,8 @@ pub struct Selection {
     pub stt: Option<&'static Recognizer>,
     pub llm: Option<&'static LanguageModel>,
     pub tts: Option<&'static Speech>,
+    // Only the opening request. Later edits belong to the session.
+    pub(crate) budget: TokenBudget,
 }
 
 impl Selection {
@@ -198,11 +274,23 @@ impl Selection {
         if stt.is_none() && llm.is_none() && tts.is_none() {
             return Err(invalid("selection"));
         }
-        Ok(Self { stt, llm, tts })
+        let budget = llm.map(|b| b.defaults).unwrap_or_default();
+        Ok(Self {
+            stt,
+            llm,
+            tts,
+            budget,
+        })
+    }
+
+    pub fn context_tokens(self) -> u32 {
+        self.budget.total
     }
 
     pub fn required_memory(self) -> u64 {
-        self.models().map(Model::peak).sum()
+        self.models()
+            .map(|model| model.peak_for(self.context_tokens()))
+            .sum()
     }
 
     /// A selection that exceeds physical RAM cannot recover by waiting

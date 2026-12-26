@@ -9,7 +9,7 @@ pub(super) fn start() -> Result<Server> {
     command
         .args(["--exact", thread::current().name().unwrap()])
         .env(CHILD, "1");
-    Server::native(command)
+    Server::native(command, std::fs::File::open("/dev/null")?)
 }
 
 pub fn loaded() -> Result<Server> {

@@ -90,6 +90,11 @@ impl Operations {
         if let Model::Recognition(binding) = model {
             command.arg(binding.languages.to_string());
         }
+        if let Model::Generation(binding) = model {
+            command
+                .arg(binding.context_tokens.to_string())
+                .arg(binding.defaults.total.to_string());
+        }
         Ok(command)
     }
 
@@ -114,8 +119,11 @@ impl Operations {
             .map(|(m, exe)| Ok((m, self.command(m, exe, check).context(m)?)))
             .collect::<Result<Vec<_>>>()?;
         check()?;
-        self.with_capacity(|| {
-            let mut claims: Vec<_> = commands.iter_mut().map(|(m, c)| (c, m.peak())).collect();
+        let records = self.with_capacity(|| {
+            let mut claims: Vec<_> = commands
+                .iter_mut()
+                .map(|(m, c)| (c, m.peak_for(choices.context_tokens())))
+                .collect();
             budget::reserve_all(&mut claims, check)
         })?;
         let session = Self {
@@ -127,9 +135,9 @@ impl Operations {
         // Start the independent model loads together. Failure drops the
         // entire private pool and every unconsumed reservation.
         let mut workers = Vec::new();
-        for (model, command) in commands {
+        for ((model, command), record) in commands.into_iter().zip(records) {
             check()?;
-            workers.push((model, Server::native(command).context(model)?));
+            workers.push((model, Server::native(command, record).context(model)?));
         }
         for (model, worker) in workers {
             session
@@ -152,21 +160,32 @@ impl Operations {
         Ok(session)
     }
 
-    pub(crate) fn lease(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
+    fn acquire(
+        &self,
+        model: Model,
+        peak: u64,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Lease<'_>> {
         check()?;
-        let peak = model.peak();
-        let lease = self.pool.acquire_ready(
+        self.pool.acquire_ready(
             model,
-            peak,
+            // The pool owns one slot per binding. Dynamic context growth
+            // is charged to the worker across all sessions and processes.
+            model.peak(),
             || {
                 self.with_capacity(|| budget::check(peak, check))?;
                 let mut command = self.command(model, install::native_worker(model)?, check)?;
-                self.with_capacity(|| budget::reserve_all(&mut [(&mut command, peak)], check))?;
+                let mut records =
+                    self.with_capacity(|| budget::reserve_all(&mut [(&mut command, peak)], check))?;
                 check()?;
-                Server::native(command)
+                Server::native(command, records.pop().unwrap())
             },
             |s| ready(s, model, check),
-        )?;
+        )
+    }
+
+    pub(crate) fn lease(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
+        let lease = self.acquire(model, model.peak(), check)?;
         if let Err(error) = self
             .with_capacity(|| budget::check(0, check))
             .and_then(|_| check())
@@ -175,6 +194,34 @@ impl Operations {
             return Err(error);
         }
         Ok(lease)
+    }
+
+    pub(crate) fn language_request(
+        &self,
+        model: Model,
+        context: u32,
+        request: &[u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Job<'_>> {
+        let peak = model.peak_for(context);
+        let lease = self.acquire(model, peak, check)?;
+        let record = lease.worker().reservation();
+        let previous = match self.with_capacity(|| budget::grow(record, peak, check)) {
+            // A cold direct request reserved the full proposed size before
+            // launch. Its decoder still has only the default if counting fails.
+            Ok(_) if lease.fresh => model.peak(),
+            Ok(bytes) => bytes,
+            Err(error) => {
+                lease.release_unused();
+                return Err(error);
+            }
+        };
+        Job::start(
+            lease,
+            request,
+            check,
+            (previous != peak).then_some((previous, peak)),
+        )
     }
 }
 
@@ -209,18 +256,33 @@ fn receive(
 pub(crate) struct Job<'a> {
     lease: Option<Lease<'a>>,
     id: u32,
+    resize: Option<(u64, u64)>,
 }
 
 impl<'a> Job<'a> {
     pub(crate) fn begin(
         lease: Lease<'a>,
+        input: &[u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        Self::start(lease, input, check, None)
+    }
+
+    fn start(
+        lease: Lease<'a>,
         mut input: &[u8],
         check: &dyn Fn() -> Result<()>,
+        resize: Option<(u64, u64)>,
     ) -> Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut socket = lease.worker().stream()?;
         if let Err(error) = check() {
+            if let Some((old, new)) = resize
+                && old < new
+            {
+                budget::write_peak(lease.worker().reservation(), old)?;
+            }
             lease.release_unused();
             return Err(error);
         }
@@ -247,7 +309,14 @@ impl<'a> Job<'a> {
         Ok(Self {
             lease: Some(lease),
             id,
+            resize,
         })
+    }
+
+    /// The decoder keeps its previous cache when the counted prompt
+    /// cannot fit. Undo a tentative growth only after the worker is idle.
+    pub(crate) fn refused_context(&mut self) {
+        self.resize = self.resize.map(|(old, new)| (new, old));
     }
 
     pub(crate) fn retire(&mut self) {
@@ -288,6 +357,16 @@ impl<'a> Job<'a> {
                     receive(socket, &mut message, &mut active)?;
                     ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
                     ensure!(parse(message) == (id, IDLE), "Missing worker reset");
+                    if let Some((old, new)) = self.resize {
+                        // A cancelled count may have discarded the only
+                        // evidence of which size the decoder kept.
+                        if let Some((error, _)) = cancelled.take() {
+                            return Err(error);
+                        }
+                        if new < old {
+                            budget::write_peak(lease.worker().reservation(), new)?;
+                        }
+                    }
                     lease.release();
                     if let Some((error, _)) = cancelled {
                         return Err(error);

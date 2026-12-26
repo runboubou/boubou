@@ -3,9 +3,11 @@ use super::{pool::Unavailable, unix::inherit};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    fs::{self, File, OpenOptions},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt as _, OpenOptionsExt},
+    },
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -15,13 +17,13 @@ use std::{
 /// record. The OS frees it once the command is dropped and the worker's processes have exited,
 /// also when BouBou itself was killed.
 pub(crate) fn reserve(command: &mut Command, peak: u64, alone: u64) -> Result<()> {
-    admit(&mut [(command, peak)], peak, alone, None)
+    admit(&mut [(command, peak)], peak, alone, 0, None).map(drop)
 }
 
 /// Check a proposed peak before preparation, or zero to recheck existing reservations.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn check(bytes: u64, active: &dyn Fn() -> Result<()>) -> Result<()> {
-    admit(&mut [], bytes, bytes, Some(active))
+    admit(&mut [], bytes, bytes, 0, Some(active)).map(drop)
 }
 
 /// Reserve every process of a conversation under the same file lock. No
@@ -30,25 +32,56 @@ pub(crate) fn check(bytes: u64, active: &dyn Fn() -> Result<()>) -> Result<()> {
 pub(crate) fn reserve_all(
     commands: &mut [(&mut Command, u64)],
     active: &dyn Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<Vec<File>> {
     let peak = commands.iter().map(|(_, bytes)| *bytes).sum();
-    admit(commands, peak, peak, Some(active))
+    Ok(admit(commands, peak, peak, 0, Some(active))?.1)
+}
+
+/// A leased worker is the only writer of its reservation. Check and
+/// publish growth under the same lock as a competing cold launch.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn grow(record: &File, peak: u64, active: &dyn Fn() -> Result<()>) -> Result<u64> {
+    let previous = read_peak(record)?;
+    // Check the proposed smaller cache under pressure too. Only this
+    // worker can use the credit until it acknowledges the resize.
+    let extra = peak.saturating_sub(previous);
+    let reclaim = previous.saturating_sub(peak);
+    let _guard = admit(&mut [], extra, extra, reclaim, Some(active))?;
+    if extra != 0 {
+        write_peak(record, peak)?;
+    }
+    Ok(previous)
+}
+
+fn read_peak(record: &File) -> Result<u64> {
+    let mut text = [0; PEAK_WIDTH];
+    record.read_exact_at(&mut text, 0)?;
+    std::str::from_utf8(&text)?
+        .parse()
+        .context("Invalid worker memory record")
+}
+
+pub(super) fn write_peak(record: &File, peak: u64) -> Result<()> {
+    record.write_all_at(format!("{peak:0PEAK_WIDTH$}").as_bytes(), 0)?;
+    Ok(())
 }
 
 fn admit(
     commands: &mut [(&mut Command, u64)],
     peak: u64,
     alone: u64,
+    reclaim: u64,
     active: Option<&dyn Fn() -> Result<()>>,
-) -> Result<()> {
+) -> Result<(File, Vec<File>)> {
     let folder = dirs::data_local_dir()
         .context("Cannot find a folder for BouBou's data")?
         .join("boubou/workers");
     claim(&folder, commands, peak, alone, active, || {
         #[cfg(target_os = "macos")]
-        return Some((crate::platform::memory()?, crate::platform::available()?));
+        let memory = (crate::platform::memory()?, crate::platform::available()?);
         #[cfg(not(target_os = "macos"))]
-        Some((crate::profiles::memory().unwrap_or(u64::MAX), u64::MAX))
+        let memory = (crate::profiles::memory().unwrap_or(u64::MAX), u64::MAX);
+        Some((memory.0, memory.1.saturating_add(reclaim)))
     })
 }
 
@@ -64,7 +97,7 @@ fn claim(
     alone: u64,
     active: Option<&dyn Fn() -> Result<()>>,
     memory: impl FnOnce() -> Option<(u64, u64)>,
-) -> Result<()> {
+) -> Result<(File, Vec<File>)> {
     fs::create_dir_all(folder).with_context(|| format!("Cannot create {}", folder.display()))?;
     let open = |name: &str| {
         OpenOptions::new()
@@ -118,11 +151,7 @@ fn claim(
                 }
             }
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                let mut text = String::new();
-                (&record)
-                    .take(PEAK_WIDTH as u64)
-                    .read_to_string(&mut text)?;
-                let held: u64 = text.parse().context("Invalid worker memory record")?;
+                let held = read_peak(&record)?;
                 used = used.saturating_add(held);
                 #[cfg(target_os = "macos")]
                 let resident = crate::platform::resident(record.as_raw_fd(), PEAK_WIDTH as i64);
@@ -141,8 +170,9 @@ fn claim(
             bail!(Unavailable::Capacity)
         }
     }
+    let mut records = Vec::with_capacity(commands.len());
     for (command, peak) in commands {
-        let mut record = match free.pop() {
+        let record = match free.pop() {
             Some(record) => record,
             None => {
                 let record = open(&next.to_string())?;
@@ -152,13 +182,14 @@ fn claim(
             }
         };
         record.set_len(0)?;
-        write!(record, "{peak:0PEAK_WIDTH$}")?;
+        write_peak(&record, *peak)?;
         let fd = inherit(command, record.as_raw_fd(), None)?;
         #[cfg(target_os = "macos")]
         crate::platform::identify(command, fd, PEAK_WIDTH as i64);
         command.env("BOUBOU_MEMORY_FD", fd.to_string());
+        records.push(record);
     }
-    Ok(())
+    Ok((admission, records))
 }
 
 #[cfg(test)]
@@ -257,6 +288,31 @@ mod tests {
         budget.assert_refused(3);
         drop(llm);
         drop(budget.claim(6)?);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> {
+        if passed_alone() {
+            return Ok(());
+        }
+        let mut worker = Command::new("/bin/sh");
+        let record = reserve_all(&mut [(&mut worker, 40)], &|| Ok(()))?
+            .pop()
+            .unwrap();
+        assert_eq!(grow(&record, 80, &|| Ok(()))?, 40);
+        assert_eq!(read_peak(&record)?, 80);
+        assert!(matches!(
+            grow(&record, u64::MAX, &|| Ok(()))
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Unavailable::Capacity)
+        ));
+        assert_eq!(grow(&record, 40, &|| Ok(()))?, 80);
+        assert_eq!(read_peak(&record)?, 80);
+        write_peak(&record, 40)?;
+        assert_eq!(read_peak(&record)?, 40);
         Ok(())
     }
 

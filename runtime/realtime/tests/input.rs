@@ -190,6 +190,35 @@ fn a_queued_edit_cannot_block_audio_or_barge_in() {
 }
 
 #[test]
+fn pending_detector_edits_keep_listening_until_the_whole_update_commits() {
+    for split in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        d.update(json!({"audio":{"input":{"turn_detection":{"threshold":0.0}}}}));
+        let (job, _) = d.begin(json!({}));
+        let mut update = json!({"type":"session.update","session":{"instructions":"new"}});
+        if split {
+            d.send(update.clone());
+            update["session"] = json!({});
+        }
+        update["session"]["audio"] = json!({"input":{"format":{"rate":24000},
+            "turn_detection":{"threshold":0.8,"interrupt_response":false}}});
+        assert!(d.send(update).is_empty());
+        d.session.append(vec![0; 1024]).unwrap();
+        let events = d.take();
+        find(&events, "input_audio_buffer.speech_started");
+        done(&events, "cancelled");
+        assert!(job.load(Ordering::Acquire));
+        let applied = d.count(42);
+        let session = &applied.last().unwrap().event["session"];
+        assert_eq!(session["instructions"], "new");
+        assert_eq!(
+            session["audio"]["input"]["turn_detection"]["interrupt_response"],
+            false
+        );
+    }
+}
+
+#[test]
 fn manual_chunks_waiting_for_a_mode_change_are_limited_by_duration() {
     let d = Driver::new(Mode::Public, all());
     d.send(
@@ -250,8 +279,8 @@ fn a_game_can_supersede_an_approval_while_counting_and_refuse_an_oversized_turn(
     let old = approve("superseded");
     let too_big = approve("over budget");
     assert!(old.load(Ordering::Acquire));
-    assert!(d.finish(&old, ResultPart::Count(18)).is_empty());
-    let events = d.finish(&too_big, ResultPart::Count(CONTEXT as usize));
+    assert!(d.finish(&old, ResultPart::Count(Some(18))).is_empty());
+    let events = d.finish(&too_big, ResultPart::Count(Some(CONTEXT as usize)));
     assert_eq!(find(&events, "error")["error"]["event_id"], "over budget");
     d.insert("typed");
     let (_, prompt) = d.begin(json!({}));
@@ -374,4 +403,154 @@ fn a_24khz_turn_cannot_hide_excess_samples_in_resampling_lookahead() {
     d.idle();
     find(&commit(&d, limit), "input_audio_buffer.committed");
     recognition(&d, MAX_TURN_SAMPLES);
+}
+
+#[test]
+fn changing_idle_padding_applies_to_the_next_voiced_frame() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"audio":{"input":{"format":{"rate":16000},
+        "turn_detection":{"prefix_padding_ms":1000,"threshold":1.0}}}}));
+    d.session.append(vec![0; 16384]).unwrap();
+    assert!(d.take().is_empty());
+    d.update(json!({"audio":{"input":{"turn_detection":{"prefix_padding_ms":0,"threshold":0.0}}}}));
+    d.session.append(vec![123; 512]).unwrap();
+    let events = d.take();
+    assert_eq!(
+        find(&events, "input_audio_buffer.speech_started")["audio_start_ms"],
+        1024
+    );
+}
+
+#[test]
+fn a_full_conversation_makes_room_for_speech_only_by_dropping_complete_turns() {
+    let d = Driver::new(Mode::Public, all());
+    manual(&d);
+    d.update(json!({"truncation":"disabled"}));
+    let id = d.insert("previous");
+    let (job, _) = d.begin(json!({"output_modalities":["text"]}));
+    d.finish(
+        &job,
+        ResultPart::Text("a".repeat(crate::generation::MAX_PROMPT)),
+    );
+    d.finish(&job, ResultPart::Finished(Finish::Stop));
+    let hear = || {
+        commit(&d, 512);
+        d.finish(&recognition(&d, 512), ResultPart::Transcript("next".into()))
+    };
+    let events = hear();
+    find(
+        &events,
+        "conversation.item.input_audio_transcription.failed",
+    );
+    assert!(d.session.0.borrow().history.contains(&id));
+    d.update(json!({"truncation":"auto"}));
+    let events = hear();
+    find(
+        &events,
+        "conversation.item.input_audio_transcription.completed",
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event["type"] == "conversation.item.deleted")
+            .count(),
+        2
+    );
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["next"]);
+}
+
+#[test]
+fn live_vad_controls_keep_the_active_turn_and_all_its_samples() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(
+        json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.0}}}}),
+    );
+    d.session.append(vec![123; 1024]).unwrap();
+    let start = find(&d.take(), "input_audio_buffer.speech_started")["item_id"].clone();
+    d.update(json!({"audio":{"input":{"turn_detection":{"interrupt_response":false}}}}));
+    let end = commit(&d, 512);
+    assert_eq!(find(&end, "input_audio_buffer.committed")["item_id"], start);
+    recognition(&d, 1536);
+}
+
+#[test]
+fn rejecting_a_whole_spoken_turn_allows_the_next_short_utterance() {
+    let d = Driver::new(Mode::Public, all());
+    let hear = |text: &str| {
+        d.session
+            .0
+            .borrow_mut()
+            .commit(vec![0; 512], Some(true))
+            .unwrap();
+        d.finish(&recognition(&d, 512), ResultPart::Transcript(text.into()));
+    };
+    hear("oversized");
+    let failure = d.count(CONTEXT as usize);
+    assert_eq!(failure.len(), 1);
+    assert_eq!(failure[0].event["error"]["code"], "input_too_long");
+    hear("short");
+    assert!(d.count(CONTEXT as usize).is_empty());
+    let events = d.count(30);
+    find(&events, "conversation.item.deleted");
+    let (_, Work::Generate(prompt)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(contents(&prompt), ["short"]);
+}
+
+#[test]
+fn partial_audio_updates_preserve_the_robot_controls_until_reset() {
+    let d = Driver::new(Mode::Public, all());
+    let initial = d.update(json!({}));
+    let mut expected = d.update(json!({"audio":{
+        "input":{"format":{"type":"audio/pcm","rate":16000},"transcription":{"language":"en"},
+            "turn_detection":{"type":"server_vad","threshold":0.3,"prefix_padding_ms":10000,
+                "create_response":false,"interrupt_response":false}},
+        "output":{"format":{"type":"audio/pcm","rate":16000}}
+    }}));
+    let changed = d.update(json!({"audio":{
+        "input":{"format":{"type":"audio/pcm"},"transcription":{},
+            "turn_detection":{"threshold":null}},
+        "output":{"format":{"type":"audio/pcm"}}
+    }}));
+    expected["audio"]["input"]["turn_detection"]["threshold"] =
+        initial["audio"]["input"]["turn_detection"]["threshold"].clone();
+    assert_eq!(changed, expected);
+    let manual = d.update(json!({"audio":{
+        "input":{"format":null,"transcription":null,"turn_detection":null},
+        "output":{"format":{"type":"audio/pcm","rate":null}}
+    }}));
+    assert!(manual["audio"]["input"]["turn_detection"].is_null());
+    assert_eq!(
+        d.update(json!({"audio":{"input":{"turn_detection":{"type":"server_vad"}}}})),
+        initial
+    );
+}
+
+#[test]
+fn detection_resets_respect_the_selected_stages_and_turn_capacity() {
+    let d = Driver::new(
+        Mode::Public,
+        Selection::resolve([("stt", "whisper-base")]).unwrap(),
+    );
+    let configure = |settings| {
+        d.send(json!({"type":"session.update","session":{"audio":{
+            "input":{"turn_detection":settings}
+        }}}))
+    };
+    find(&configure(Value::Null), "session.updated");
+    find(&configure(json!({})), "error");
+    let settings = configure(json!({"type":"server_vad","create_response":null}));
+    let input = &find(&settings, "session.updated")["session"]["audio"]["input"];
+    assert_eq!(input["turn_detection"]["create_response"], false);
+    for invalid in [
+        json!({"type":"server_vad","create_response":true}),
+        json!({"type":"server_vad","prefix_padding_ms":MAX_TURN_SAMPLES / 16 + 1}),
+        json!({"silence_duration_ms":30000,"prefix_padding_ms":0}),
+        json!({"silence_duration_ms":20000,"prefix_padding_ms":10000}),
+    ] {
+        find(&configure(invalid), "error");
+    }
+    d.idle();
 }

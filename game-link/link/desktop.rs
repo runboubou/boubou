@@ -15,11 +15,11 @@ fn refuse(code: Code, field: &str, fix: &str) -> protocol::Refusal {
 /// The models that the app names, each with its backend. Nothing starts for a hello that this
 /// refuses.
 fn choose(version: u64, hello: &Hello) -> Result<Choice, protocol::Refusal> {
-    if let Some(field) = hello.duplicate_stage {
+    if let Some(field) = hello.duplicate_setting {
         return Err(refuse(
             Code::InvalidRequest,
             field,
-            "Send each model or backend only once.",
+            "Send each model and setting only once.",
         ));
     }
     choose_models(version, hello)
@@ -27,6 +27,7 @@ fn choose(version: u64, hello: &Hello) -> Result<Choice, protocol::Refusal> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn choose_models(version: u64, hello: &Hello) -> Result<Choice, protocol::Refusal> {
+    use boubou_runtime::realtime::{Mode, Session};
     if version == 1
         || hello.model.is_some()
         || hello.profiles.is_some()
@@ -72,29 +73,64 @@ fn choose_models(version: u64, hello: &Hello) -> Result<Choice, protocol::Refusa
             ));
         }
     }
-    if selection.llm.is_some() {
-        use boubou_runtime::realtime::{Mode, Session};
-        if let Err(invalid) = Session::validate(selection, Mode::Game, &session_settings(hello)) {
+    if selection.llm.is_none()
+        && let Some(field) = hello.settings.keys().find(|k| *k != "language")
+    {
+        return Err(refuse(
+            Code::InvalidRequest,
+            field,
+            "Name an llm to set reply options.",
+        ));
+    }
+    if selection.stt.is_none() && hello.settings.contains_key("language") {
+        return Err(refuse(
+            Code::InvalidRequest,
+            "language",
+            "Name an stt for a language hint.",
+        ));
+    }
+    let selection = Session::validate(selection, Mode::Game, &native_settings(selection, hello))
+        .map_err(|invalid| {
             let mut error = refuse(
-                Code::UnsupportedSetting,
-                invalid.field,
+                Code::InvalidRequest,
+                match invalid.field {
+                    "audio.input.transcription.language" => "language",
+                    field => field,
+                },
                 "Check the game's conversation settings.",
             );
             if let Some((min, max)) = invalid.range {
+                error.code = Code::UnsupportedSetting;
                 error.minimum = Some(min.into());
                 error.maximum = Some(max.into());
             }
-            return Err(error);
-        }
-    }
+            error
+        })?;
     if !selection.fits() {
         let gib = selection.required_memory().div_ceil(1 << 30);
         return Err(protocol::Refusal::new(
             Code::BelowMinimum,
-            format!("The selected models need at least {gib} GiB of memory."),
+            format!("The selected models and context need at least {gib} GiB of memory."),
         ));
     }
     Ok(selection)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn native_settings(selection: Selection, hello: &Hello) -> Value {
+    let mut session = if selection.llm.is_some() {
+        session_settings(hello)
+    } else {
+        json!({"type":"realtime"})
+    };
+    if selection.stt.is_some() {
+        // The key ends each turn, and the link requests each reply.
+        session["audio"]["input"]["turn_detection"] = Value::Null;
+        if let Some(language) = hello.settings.get("language") {
+            session["audio"]["input"]["transcription"]["language"] = language.clone();
+        }
+    }
+    session
 }
 
 /// The first model set that the app names, or the default one, that the desktop app of this
@@ -106,6 +142,17 @@ fn choose_models(_version: u64, hello: &Hello) -> Result<Choice, protocol::Refus
             Code::InvalidRequest,
             field,
             "This host requires a fixed model set.",
+        ));
+    }
+    if let Some(field) = hello
+        .settings
+        .keys()
+        .find(|k| !matches!(k.as_str(), "context_budget" | "max_output_tokens"))
+    {
+        return Err(refuse(
+            Code::InvalidRequest,
+            field,
+            "This host cannot set that model option.",
         ));
     }
     let default = [boubou_runtime::offered::default_profile().to_owned()];
@@ -179,8 +226,9 @@ impl GameLink {
         })
     }
 
-    /// Poll regularly, initially with None. Load the returned models, then keep
-    /// passing them and their host while the session is live. A new request
+    /// Poll regularly, initially with None. On Apple silicon the selection
+    /// includes the opening token budget for Runtime::open.
+    /// Keep passing the selection and its host while the session is live. A new request
     /// does not activate until the previous host has disconnected.
     pub fn poll(&mut self, loaded: Option<(Choice, &mut dyn Host)>) -> Result<Option<Choice>> {
         let game = &mut self.game;
@@ -294,6 +342,8 @@ pub(crate) enum Waiting {
     Loading,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Busy,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Memory,
     /// The person paused the setup.
     Paused,
     /// The setup failed or the runner stopped. Only the person can start another try.
@@ -308,6 +358,8 @@ impl Waiting {
             Self::Loading => GETTING_READY,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Busy => IN_USE,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Memory => NO_MEMORY,
             Self::Paused => "Open BouBou and choose Resume to finish the setup.",
             Self::Failed => "Open BouBou to see what went wrong, then choose Retry.",
         }
@@ -625,15 +677,7 @@ impl Game {
         // Arm key matching at the actual welcome write, before the game's first report.
         epoch.guarded_promotion =
             epoch.hello.talk_key == Some(true) && epoch.hello.named_key == Some(true);
-        let mut session = if selection.llm.is_some() {
-            session_settings(&epoch.hello)
-        } else {
-            json!({"type":"realtime"})
-        };
-        if selection.stt.is_some() {
-            // The key ends each turn, and the link requests each reply.
-            session["audio"]["input"]["turn_detection"] = Value::Null;
-        }
+        let session = native_settings(selection, &epoch.hello);
         epoch.welcome.select(&epoch.hello, &selection);
         let voice = epoch.guarded_promotion
             && epoch.hears()

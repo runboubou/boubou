@@ -66,8 +66,15 @@ impl Native {
         game.step();
         let mut session = game.sent[0]["session"].clone();
         session["id"] = json!("live");
+        let models = game.live.selection().unwrap();
+        let total = models.context_tokens();
+        let budget = models
+            .llm
+            .filter(|_| session.get("context_budget").is_some())
+            .map(|llm| json!({"total_tokens":total,"maximum_tokens":llm.context_tokens}));
         game.event(json!({"type": "session.updated", "session": session,
-            "decision_turns_confirmed": true}));
+            "context_budget_confirmed":budget, "max_output_tokens_confirmed":true,
+            "decision_turns_confirmed": true, "host_deadlines_confirmed": true}));
         let welcome = welcomed(&mut game.live, game.now);
         game.status(welcome["s"].clone());
         (game, welcome)
@@ -214,6 +221,41 @@ fn a_mac_refuses_what_it_cannot_run_before_anything_starts() {
             json!({"llm": LLM, "decision_model": "enabled"}),
             "invalid_request",
             Some("decision_model"),
+        ),
+        (
+            json!({"tts": TTS, "app_reply": true, "context_budget": {}}),
+            "invalid_request",
+            Some("context_budget"),
+        ),
+        (
+            json!({"stt": "whisper-base", "app_reply": true, "max_output_tokens": 32}),
+            "invalid_request",
+            Some("max_output_tokens"),
+        ),
+        (
+            json!({"llm": LLM, "temperature": -1}),
+            "invalid_request",
+            Some("temperature"),
+        ),
+        (
+            json!({"llm": LLM, "top_p": 1.1}),
+            "invalid_request",
+            Some("top_p"),
+        ),
+        (
+            json!({"llm": LLM, "language": "en"}),
+            "invalid_request",
+            Some("language"),
+        ),
+        (
+            json!({"llm": LLM, "stt":"whisper-base", "language": "xx"}),
+            "invalid_request",
+            Some("language"),
+        ),
+        (
+            json!({"llm": LLM, "tts": TTS, "reply_language": "zh"}),
+            "invalid_request",
+            Some("reply_language"),
         ),
     ] {
         let mut game = Native::open(fields.clone());
@@ -443,26 +485,80 @@ fn a_partial_turn_cannot_leak_into_a_hold_or_overtake_the_previous_delivery() {
 }
 
 #[test]
-fn an_oversized_opening_names_the_problem_in_the_welcome() {
-    let mut game = Native::open(json!({"llm":LLM}));
-    game.live.activate_mac(|_| false);
-    game.step();
-    game.event(json!({"type":"error","error":{
-        "event_id":game.sent[0]["event_id"],"code":"input_too_long","param":"session.context_budget"}}));
-    let mail = game.mail();
-    let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
-    assert_eq!(welcome["error"]["code"], "too_long");
-    Message::parse_for(&welcome.to_string(), 2).unwrap();
+fn a_failed_opening_names_the_problem_in_the_welcome() {
+    for (code, expected) in [
+        ("input_too_long", "too_long"),
+        ("insufficient_capacity", "insufficient_capacity"),
+    ] {
+        let mut game = Native::open(json!({"llm":LLM}));
+        game.live.activate_mac(|_| false);
+        game.step();
+        game.event(json!({"type":"error","error":{
+            "event_id":game.sent[0]["event_id"],"code":code,"param":"session.context_budget"}}));
+        let mail = game.mail();
+        let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
+        assert_eq!(welcome["error"]["code"], expected);
+        Message::parse_for(&welcome.to_string(), 2).unwrap();
+    }
 }
 
 #[test]
-fn an_over_budget_input_removes_only_its_own_items_and_keeps_the_game() {
-    for kind in ["state", "typed", "review", "event", "script", "reply"] {
+fn native_prefill_can_outlast_the_ask_default_but_not_an_apps_deadline() {
+    let (mut game, welcome) = Native::start(json!({"llm":LLM, "ask_timeout":true}));
+    game.app(json!({"t":"turn","id":"g1","gen":1,"input":"Hi.","state":{},"offered":[]}));
+    game.step();
+    game.step();
+    let create = game.sent.last().unwrap();
+    assert_eq!(create["type"], "response.create");
+    game.event(json!({"type":"response.created","response":{
+        "id":"prefill","metadata":create["response"]["metadata"]}}));
+    game.now += REPLY_LIMIT + Duration::from_secs(1);
+    game.event(json!({"type":"response.output_text.delta","response_id":"prefill","delta":"Hi."}));
+    game.event(json!({"type":"response.done","response":{"id":"prefill","status":"completed"}}));
+    game.status(welcome["s"].clone());
+    game.step();
+    assert_eq!(game.count("response.cancel"), 0);
+    assert!(
+        game.mail()
+            .iter()
+            .any(|m| m["t"] == "say" && m["text"] == "Hi.")
+    );
+
+    let mut question = ask("a1");
+    question["timeout_ms"] = 45000.into();
+    game.app(question);
+    game.step();
+    assert_eq!(game.count("response.create"), 2);
+    game.now += REPLY_LIMIT;
+    game.status(welcome["s"].clone());
+    game.step();
+    assert_eq!(game.count("response.cancel"), 0);
+    game.now += Duration::from_secs(15);
+    game.status(welcome["s"].clone());
+    game.step();
+    assert_eq!(game.count("response.cancel"), 1);
+    assert!(
+        game.mail()
+            .iter()
+            .any(|m| m["t"] == "answer" && m["reason"] == "timeout")
+    );
+}
+
+#[test]
+fn a_rejected_input_removes_only_its_own_items_and_keeps_the_game() {
+    for kind in [
+        "state", "typed", "review", "event", "script", "reply", "capacity",
+    ] {
         let mut fields = reviewed();
         fields["rejections"] = true.into();
         let (mut game, _) = Native::start(fields);
         let refuse = |g: &mut Native, id: &Value| {
-            g.event(json!({"type":"error","error":{"event_id":id,"code":"input_too_long"}}));
+            let code = if kind == "capacity" {
+                "insufficient_capacity"
+            } else {
+                "input_too_long"
+            };
+            g.event(json!({"type":"error","error":{"event_id":id,"code":code}}));
         };
         if kind == "review" {
             let item = game.speak("Too many words.");
@@ -496,7 +592,12 @@ fn an_over_budget_input_removes_only_its_own_items_and_keeps_the_game() {
         game.step();
         let mail = game.mail();
         let rejected = mail.iter().find(|m| m["t"] == "rejected").unwrap();
-        assert_eq!(rejected["field"], "context_budget.total_tokens", "{kind}");
+        if kind == "capacity" {
+            assert_eq!(rejected["rule"], NO_MEMORY);
+            assert!(rejected.get("maximum").is_none());
+        } else {
+            assert_eq!(rejected["field"], "context_budget.total_tokens", "{kind}");
+        }
         assert!(mail.iter().any(|m| m["t"] == "say" && m["final"] == true));
         let removed = match kind {
             "event" | "script" => 0,
@@ -518,13 +619,105 @@ fn an_over_budget_input_removes_only_its_own_items_and_keeps_the_game() {
 }
 
 #[test]
+fn the_game_can_set_recognition_and_generation_independently() {
+    let mut fields = all_stages();
+    fields["language"] = "fr".into();
+    fields["reply_language"] = "en".into();
+    fields["temperature"] = 0.75.into();
+    fields["top_p"] = 0.5.into();
+    let (game, welcome) = Native::start(fields.clone());
+    let session = &game.sent[0]["session"];
+    assert_eq!(session["audio"]["input"]["transcription"]["language"], "fr");
+    assert_eq!(welcome["language"], "fr");
+    for key in ["reply_language", "temperature", "top_p"] {
+        assert_eq!(session[key], fields[key]);
+        assert_eq!(welcome[key], fields[key]);
+    }
+    Message::parse_for(&welcome.to_string(), 2).unwrap();
+}
+
+#[test]
+fn the_hello_budget_reaches_both_model_admission_and_the_ready_welcome() {
+    for (budget, total, limit) in [
+        (json!({}), 8192, 1024),
+        (json!({"total_tokens": 33002}), 33002, 9000),
+        (json!({"total_tokens": 512}), 512, 64),
+    ] {
+        let (game, welcome) =
+            Native::start(json!({"llm":LLM, "context_budget":budget, "max_output_tokens":limit}));
+        assert_eq!(game.live.selection().unwrap().context_tokens(), total);
+        let session = &game.sent[0]["session"];
+        assert_eq!(session["context_budget"], budget);
+        assert_eq!(session["max_output_tokens"], limit);
+        let receipt = json!({"total_tokens":total, "maximum_tokens":262144});
+        assert_eq!(welcome["context_budget"], receipt);
+        assert_eq!(welcome["max_output_tokens"], limit);
+        Message::parse_for(&welcome.to_string(), 2).unwrap();
+    }
+}
+
+#[test]
 fn incompatible_context_and_reply_bounds_fail_before_opening_a_session() {
-    let game = Native::open(
-        json!({"llm":LLM,"context_budget":{"total_tokens":2048},"max_output_tokens":4096}),
-    );
-    let error = &game.first["error"];
-    assert_eq!(error["field"], "max_output_tokens");
-    assert_eq!(error["minimum"], 1);
-    assert_eq!(error["maximum"], 2047);
-    assert!(game.live.selection().is_none() && !game.live.eligible());
+    let field = "context_budget.total_tokens";
+    for (mut fields, name, minimum, maximum) in [
+        (
+            json!({"context_budget":{"total_tokens":512},"max_output_tokens":0}),
+            "max_output_tokens",
+            1,
+            511,
+        ),
+        (
+            json!({"max_output_tokens":"65"}),
+            "max_output_tokens",
+            1,
+            8191,
+        ),
+        (
+            json!({"context_budget":{"total_tokens":2048},"max_output_tokens":4096}),
+            "max_output_tokens",
+            1,
+            2047,
+        ),
+        (
+            json!({"context_budget":{"total_tokens":1024}}),
+            field,
+            1025,
+            262144,
+        ),
+        (json!({"context_budget":null}), field, 1025, 262144),
+        (
+            json!({"context_budget":{"total_tokens":262145},"max_output_tokens":64}),
+            field,
+            2,
+            262144,
+        ),
+    ] {
+        fields["llm"] = LLM.into();
+        let game = Native::open(fields);
+        let error = &game.first["error"];
+        assert_eq!(error["code"], "unsupported_setting");
+        assert_eq!(error["field"], name);
+        assert_eq!(error["minimum"], minimum);
+        assert_eq!(error["maximum"], maximum);
+        Message::parse_for(&game.first.to_string(), 2).unwrap();
+        assert!(game.live.selection().is_none() && !game.live.eligible());
+    }
+}
+
+#[test]
+fn unreadable_or_out_of_range_model_options_get_a_refusal_in_the_first_welcome() {
+    for (key, value) in [
+        ("temperature", Value::Null),
+        ("temperature", json!(1e-50)),
+        ("top_p", json!(1.00000001)),
+        ("top_p", json!("0.5")),
+        ("language", json!(4)),
+        ("reply_language", json!(false)),
+    ] {
+        let mut settings = all_stages();
+        settings[key] = value;
+        let game = Native::open(settings);
+        assert_eq!(game.first["error"]["field"], key);
+        assert!(game.live.selection().is_none() && !game.live.eligible());
+    }
 }
