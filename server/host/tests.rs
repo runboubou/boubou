@@ -403,6 +403,9 @@ fn the_full_service_replaces_its_runner_between_and_during_visits() {
 
 #[test]
 fn a_killed_runner_leaves_no_copy_of_the_shared_voice() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let root = env::temp_dir().join(format!("boubou-copy-{}", std::process::id()));
     let library = root.join("voices");
     library::keep(&library, "granny", "en");

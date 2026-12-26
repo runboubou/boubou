@@ -8,6 +8,11 @@ const IN_USE: &str = "BouBou is in use.";
 /// The first model set in `asked` that the desktop app of this system offers and this computer
 /// has the memory for.
 fn choose(asked: &[String]) -> Result<&'static str, protocol::Refusal> {
+    // Scripted hosts load no models. Give them a fixed machine so a small
+    // CI runner can exercise both eligible and oversized selections.
+    #[cfg(all(test, unix))]
+    let chosen = boubou_runtime::profiles::for_app(asked, Some(16 << 30));
+    #[cfg(not(all(test, unix)))]
     let chosen = boubou_runtime::offered::for_app(asked);
     chosen.map_err(|least: Option<u64>| match least {
         Some(gib) => protocol::Refusal::new(

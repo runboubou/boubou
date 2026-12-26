@@ -492,6 +492,13 @@ fn the_mac_app_prepares_the_models_that_the_app_names() {
         reading.heartbeats("none0001");
         assert!(begun().is_empty());
 
+        #[cfg(target_os = "macos")]
+        {
+            let mut reading = App::naming(&reader, "large001", json!(["kokoro:82m-27b"]));
+            reading.until("large001", code("large001", "below_minimum"));
+            assert!(begun().is_empty());
+        }
+
         let mut reading = App::hello(&reader, 2, READER, "default1");
         reading.wait("default1", || {
             begun() == [boubou_runtime::offered::default_profile()]
