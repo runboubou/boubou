@@ -31,9 +31,7 @@ class CapabilitiesExample(unittest.TestCase):
             "idle": ("ready",) * 3,
             "busy": ("busy",) * 3,
             "unavailable": ("not ready",) * 3,
-            "speech_only": ("ready", none, none),
             "transcription_only": (none, "ready", none),
-            "speech_and_transcription": ("ready", "ready", none),
             "realtime_only": (none, none, "ready"),
         }
         self.assertEqual({name: tuple(check(example, operation) for operation in OPERATIONS)

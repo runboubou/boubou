@@ -4,7 +4,6 @@ use crate::progress::{self, Step};
 use anyhow::{Result, ensure};
 pub use boubou_runtime::models::install::*;
 pub use chat::{Server, Session};
-use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -60,171 +59,41 @@ fn keep_serving(
     }
 }
 
-pub use standalone::{serve_speech, serve_speech_transcription, serve_transcription};
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-fn speech_catalog() -> String {
-    json!({"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]}).to_string()
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-mod standalone {
-    use super::*;
-    use crate::http::{Api, Beside, Door, Options, Profile, Service};
-    use std::sync::atomic::AtomicBool;
-
-    const POCKET: Profile = Profile {
-        id: POCKET_SPEECH_PROFILE,
-        tools: false,
-        decision_model: false,
-        beside: Beside::ALL,
-    };
-
-    fn speech_api(server: &Server) -> Result<Api> {
-        chat::api(server, Some(speech_catalog()), POCKET, false)
-    }
-
-    fn transcription_api(
-        server: &Server,
-        backend: TranscriptionBackend,
-        replaceable: bool,
-    ) -> Result<Api> {
-        let profile = match backend {
-            TranscriptionBackend::Whisper => Profile {
-                id: WHISPER_PROFILE,
-                ..POCKET
+pub fn serve_transcription(
+    cache: &Path,
+    offline: bool,
+    options: &crate::http::Options,
+    stopped: &std::sync::atomic::AtomicBool,
+    front: &impl Front,
+) -> Result<()> {
+    use crate::http::{Beside, Door, Profile, Service};
+    let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
+    let service = |server: &Server| {
+        let profile = Profile {
+            id: match backend {
+                TranscriptionBackend::Whisper => WHISPER_PROFILE,
+                TranscriptionBackend::Parakeet => POCKET_SPEECH_PROFILE,
             },
-            TranscriptionBackend::Parakeet => POCKET,
+            tools: false,
+            decision_model: false,
+            beside: Beside::ALL,
         };
-        chat::api(server, None, profile, replaceable)
-    }
-
-    fn listen(
-        options: &Options,
-        cache: &Path,
-        stopped: &AtomicBool,
-        front: &impl Front,
-        service: Service,
-        run: impl FnOnce(&Door) -> Result<()>,
-    ) -> Result<()> {
-        let door = Door::open(options, cache, service)?;
-        front.announce(&door)?;
-        let result = run(&door);
-        drop(door);
-        crate::check_cancel(stopped)?;
-        result
-    }
-
-    pub fn serve_speech(
-        cache: &Path,
-        offline: bool,
-        options: &Options,
-        stopped: &AtomicBool,
-        front: &impl Front,
-    ) -> Result<()> {
-        let mut server = start_speech(cache, offline, stopped)?;
-        let service = Service::Speech(speech_api(&server)?);
-        listen(options, cache, stopped, front, service, |door| {
-            door.wait(stopped, || server.check())
-        })
-    }
-
-    pub fn serve_speech_transcription(
-        cache: &Path,
-        offline: bool,
-        options: &Options,
-        stopped: &AtomicBool,
-        front: &impl Front,
-    ) -> Result<()> {
-        let (mut pair, backend) = start_speech_transcription(cache, offline, stopped)?;
-        let service = Service::SpeechTranscription {
-            speech: speech_api(&pair.speech)?,
-            transcription: transcription_api(&pair.transcription, backend, false)?,
+        Ok(Service::Transcription(
+            chat::api(server, None, profile, true)?,
             backend,
-        };
-        let mut check = || {
-            pair.speech.check()?;
-            pair.transcription.check()
-        };
-        crate::check_cancel(stopped)?;
-        check()?;
-        listen(options, cache, stopped, front, service, |door| {
-            door.wait(stopped, check)
-        })
-    }
-
-    pub fn serve_transcription(
-        cache: &Path,
-        offline: bool,
-        options: &Options,
-        stopped: &AtomicBool,
-        front: &impl Front,
-    ) -> Result<()> {
-        let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
-        let service = |server: &Server| {
-            let api = transcription_api(server, backend, true)?;
-            Ok(Service::Transcription(api, backend))
-        };
-        let initial = service(&server)?;
-        listen(options, cache, stopped, front, initial, |door| {
-            keep_serving(
-                door,
-                &mut server,
-                stopped,
-                Server::stop,
-                launch,
-                service,
-                |server| door.wait(stopped, || server.check()),
-            )
-        })
-    }
-}
-
-#[cfg(not(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)))]
-mod standalone {
-    use super::*;
-    use crate::http::Options;
-    use std::sync::atomic::AtomicBool;
-
-    pub fn serve_speech_transcription(
-        _cache: &Path,
-        _offline: bool,
-        _options: &Options,
-        _stopped: &AtomicBool,
-        _front: &impl Front,
-    ) -> Result<()> {
-        anyhow::bail!("--apis speech,transcription requires Apple Silicon or x86-64 Linux.")
-    }
-
-    pub fn serve_speech(
-        _cache: &Path,
-        _offline: bool,
-        _options: &Options,
-        _stopped: &AtomicBool,
-        _front: &impl Front,
-    ) -> Result<()> {
-        anyhow::bail!("--apis speech requires Apple Silicon or x86-64 Linux.")
-    }
-
-    pub fn serve_transcription(
-        _cache: &Path,
-        _offline: bool,
-        _options: &Options,
-        _stopped: &AtomicBool,
-        _front: &impl Front,
-    ) -> Result<()> {
-        anyhow::bail!("--apis transcription requires Apple Silicon or x86-64 Linux.")
-    }
+        ))
+    };
+    let door = Door::open(options, cache, service(&server)?)?;
+    front.announce(&door)?;
+    keep_serving(
+        &door,
+        &mut server,
+        stopped,
+        Server::stop,
+        launch,
+        service,
+        |server| door.wait(stopped, || server.check()),
+    )
 }
 
 /// Someone at a terminal reads the warning and talks without action decisions. A service asked
@@ -366,7 +235,7 @@ fn serve_with(
             id: public_id,
             tools: uses_packaged_llm(pipeline),
             decision_model: decision.is_some(),
-            beside: options.beside,
+            beside: options.files.unwrap_or(crate::http::Beside::ALL),
         };
         let mut api = chat::api(server, voices.public.clone(), profile, true)?;
         api.share = voices.share.clone();

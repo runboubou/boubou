@@ -8,7 +8,6 @@ pub use crate::profiles::{
     LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, whisper,
 };
 pub use crate::stt::{TranscriptionBackend, start_transcription};
-pub use crate::tts::start_speech;
 use crate::voices::selection::language;
 pub use crate::voices::selection::{CLONE, Voices, speech, uses_packaged_llm, voices};
 use crate::{
@@ -17,8 +16,10 @@ use crate::{
     progress::{self, Step},
 };
 use anyhow::{Context, Result, ensure};
-pub use local::reserve_conversation;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use local::speech_worker;
 pub(crate) use local::{Inventory, bundled, interpreter, prepare_model, reserve};
+pub use local::{desktop_root, fetch_desktop, reserve_conversation};
 use local::{host, prepare_bundled};
 use serde::Deserialize;
 use serde_json::json;
@@ -63,13 +64,6 @@ impl Host {
         match self {
             Self::Mac { .. } => "mac.py",
             Self::Cuda { .. } => "cuda.py",
-        }
-    }
-
-    fn speech_entry(&self) -> &'static str {
-        match self {
-            Self::Mac { .. } => self.entry(),
-            Self::Cuda { .. } => "pocket_speech.py",
         }
     }
 }
@@ -183,9 +177,7 @@ fn check_linux_requirements(
     );
     if !matches!(
         preparation,
-        Preparation::PocketSpeech
-            | Preparation::ParakeetOnly
-            | Preparation::LinuxSpeechTranscription
+        Preparation::PocketSpeech | Preparation::ParakeetOnly
     ) {
         let text = driver()?;
         let driver = nvidia_driver(&text).context("Cannot read the NVIDIA driver version")?;
@@ -219,9 +211,7 @@ fn check_platform(host: &Host, preparation: Preparation) -> Result<()> {
         } => {
             let driver = if matches!(
                 preparation,
-                Preparation::PocketSpeech
-                    | Preparation::ParakeetOnly
-                    | Preparation::LinuxSpeechTranscription
+                Preparation::PocketSpeech | Preparation::ParakeetOnly
             ) {
                 ensure!(
                     cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -284,8 +274,6 @@ enum Preparation {
     WhisperOnly,
     PocketSpeech,
     ParakeetOnly,
-    SpeechTranscription,
-    LinuxSpeechTranscription,
 }
 
 fn verified_model_paths(
@@ -296,26 +284,7 @@ fn verified_model_paths(
     offline: bool,
     preparation: Preparation,
 ) -> Result<Vec<PathBuf>> {
-    let transcription = match preparation {
-        Preparation::SpeechTranscription => Some((WHISPER_PROFILE, WHISPER_INVENTORY.len())),
-        Preparation::LinuxSpeechTranscription => Some((POCKET_SPEECH_PROFILE, 1)),
-        _ => None,
-    };
-    if let Some((owner, count)) = transcription {
-        ensure!(
-            matches!(owners, [id] if id == POCKET_SPEECH_PROFILE),
-            "Unsupported speech and transcription profile"
-        );
-        ensure!(
-            selected.len() == POCKET_SPEECH_ASSET_COUNT + count,
-            "Incomplete speech and transcription inventory"
-        );
-        let (speech, transcription) = selected.split_at(POCKET_SPEECH_ASSET_COUNT);
-        verified_models(owners, root, files, speech, offline)?;
-        verified_models(&[owner.to_owned()], root, files, transcription, offline)?;
-    } else {
-        verified_models(owners, root, files, selected, offline)?;
-    }
+    verified_models(owners, root, files, selected, offline)?;
     Ok(if preparation != Preparation::Full {
         selected.iter().map(|file| file.path.clone()).collect()
     } else {
@@ -353,32 +322,15 @@ fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
 }
 
 fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
-    if matches!(
-        preparation,
-        Preparation::ParakeetOnly | Preparation::LinuxSpeechTranscription
-    ) {
-        ensure!(
-            matches!(host, Host::Cuda { .. }),
-            "This preparation requires the Linux modular runtime."
-        );
-    }
-    if !matches!(host, Host::Mac { .. }) {
-        match preparation {
-            Preparation::Full => {}
-            Preparation::WhisperOnly => {
-                anyhow::bail!("Whisper-only preparation requires the macOS modular runtime.")
-            }
-            Preparation::PocketSpeech
-            | Preparation::ParakeetOnly
-            | Preparation::LinuxSpeechTranscription => {}
-            Preparation::SpeechTranscription => {
-                anyhow::bail!(
-                    "Speech and transcription preparation requires the macOS modular runtime."
-                )
-            }
+    match (host, preparation) {
+        (Host::Mac { .. }, Preparation::ParakeetOnly | Preparation::PocketSpeech) => {
+            anyhow::bail!("This preparation requires the Linux modular runtime.")
         }
+        (Host::Cuda { .. }, Preparation::WhisperOnly) => {
+            anyhow::bail!("Whisper-only preparation requires the macOS modular runtime.")
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result<PathBuf> {
@@ -408,31 +360,14 @@ fn prepare_selected(
     let mut current = tree_matches(&installed, &runner.tree_sha256)?;
     // Download everything first, then verify everything, so startup reads as two clear steps.
     progress::step(Step::Download);
-    let mut prefetch_runtime = || -> Result<()> {
-        if !current {
-            current = incremental::install(&runner, &root, &installed, offline);
-        }
-        if !current && runner.url.is_some() {
-            assets::prefetch(&runner.archive(), &engine, offline)?;
-        }
-        Ok(())
-    };
-    let select_before_runtime = matches!(
-        preparation,
-        Preparation::SpeechTranscription | Preparation::LinuxSpeechTranscription
-    ) || (matches!(
-        preparation,
-        Preparation::PocketSpeech | Preparation::ParakeetOnly
-    ) && matches!(runner.host, Host::Cuda { .. }));
-    if !select_before_runtime {
-        prefetch_runtime()?;
-    }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
     let selected = selected_model_files(&files, &owner_ids, preparation)?;
-    // Reject invalid combined and Linux speech receipts before runtime or model prefetch.
-    if select_before_runtime {
-        prefetch_runtime()?;
+    if !current {
+        current = incremental::install(&runner, &root, &installed, offline);
+    }
+    if !current && runner.url.is_some() {
+        assets::prefetch(&runner.archive(), &engine, offline)?;
     }
     prefetch_models(&selected, &root, offline)?;
     progress::step(Step::Verify);
@@ -485,139 +420,6 @@ pub(crate) fn private_command(
         .env_remove("BOUBOU_LINK_KEY")
         .env_remove("BOUBOU_DECISION_MODEL");
     command
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-fn combined_commands(
-    installed: &Path,
-    speech_entry: &Path,
-    transcription_entry: &Path,
-    cache: &Path,
-    paths: &[PathBuf],
-    backend: TranscriptionBackend,
-) -> Result<(Command, Command)> {
-    let count = match backend {
-        TranscriptionBackend::Whisper => WHISPER_INVENTORY.len(),
-        TranscriptionBackend::Parakeet => 1,
-    };
-    ensure!(
-        paths.len() == POCKET_SPEECH_ASSET_COUNT + count,
-        "Incomplete speech and transcription inventory"
-    );
-    let (speech, transcription) = paths.split_at(POCKET_SPEECH_ASSET_COUNT);
-    Ok((
-        private_command(installed, speech_entry, cache, speech, PrivateApi::Speech),
-        crate::stt::transcription_command(
-            installed,
-            transcription_entry,
-            cache,
-            transcription,
-            backend,
-        ),
-    ))
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-/// The runners of `--apis speech,transcription`. They stop at the same time, so that both fit in
-/// the time that a service manager allows.
-pub struct Pair {
-    pub speech: Server,
-    pub transcription: Server,
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-impl Drop for Pair {
-    fn drop(&mut self) {
-        std::thread::scope(|scope| {
-            scope.spawn(|| self.speech.end());
-            self.transcription.end();
-        });
-    }
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-fn start_private_pair(
-    speech: Command,
-    transcription: Command,
-    patience: std::time::Duration,
-    stopped: &std::sync::atomic::AtomicBool,
-) -> Result<Pair> {
-    crate::check_cancel(stopped)?;
-    let speech = Server::start_speech(speech, patience, stopped)?;
-    crate::check_cancel(stopped)?;
-    let mut pair = Pair {
-        speech,
-        transcription: Server::begin_transcription(transcription)?,
-    };
-    pair.transcription
-        .transcription_ready(patience, stopped, || pair.speech.check())?;
-    crate::check_cancel(stopped)?;
-    pair.speech.check()?;
-    pair.transcription.check()?;
-    Ok(pair)
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
-pub fn start_speech_transcription(
-    cache: &Path,
-    offline: bool,
-    stopped: &std::sync::atomic::AtomicBool,
-) -> Result<(Pair, TranscriptionBackend)> {
-    crate::check_cancel(stopped)?;
-    let dir = release_dir()?;
-    let host = host(&dir)?;
-    let (preparation, backend) = match host {
-        Host::Mac { .. } => (
-            Preparation::SpeechTranscription,
-            TranscriptionBackend::Whisper,
-        ),
-        Host::Cuda { .. } => (
-            Preparation::LinuxSpeechTranscription,
-            TranscriptionBackend::Parakeet,
-        ),
-    };
-    check_selection_host(&host, preparation)?;
-    let (installed, paths) = prepare_selected(
-        POCKET_SPEECH_PROFILE,
-        &Voices::default(),
-        cache,
-        offline,
-        preparation,
-    )?;
-    crate::check_cancel(stopped)?;
-    let (mut speech, mut transcription) = combined_commands(
-        &installed,
-        &dir.join(host.speech_entry()),
-        &dir.join(host.entry()),
-        cache,
-        &paths,
-        backend,
-    )?;
-    reserve(&mut speech, Model::Speech, cache)?;
-    reserve(&mut transcription, Model::Transcription, cache)?;
-    let patience = std::time::Duration::from_secs(300);
-    let pair = start_private_pair(speech, transcription, patience, stopped)?;
-    Ok((pair, backend))
 }
 
 /// The checklist's download chips: speech-to-text, language model, voice and runner.
@@ -776,18 +578,12 @@ pub use super::POCKET_SPEECH_PROFILE;
 const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
 const PARAKEET_README: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md";
 
-const POCKET_SPEECH_INVENTORY: [&str; 3] = [
-    "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
-    "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/embeddings/alba.safetensors",
-    "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english_2026-09/tokenizer.json",
-];
-const POCKET_SPEECH_ASSET_COUNT: usize = POCKET_SPEECH_INVENTORY.len();
-
 fn selected_model_files<'a>(
     files: &'a [ModelFile],
     owner_ids: &[String],
     preparation: Preparation,
 ) -> Result<Vec<&'a ModelFile>> {
+    let pocket = super::catalog::POCKET.files().map(|f| f.path);
     let (owner, component, name, inventory): (_, _, _, &[&str]) = match preparation {
         Preparation::Full => {
             return Ok(files
@@ -795,37 +591,8 @@ fn selected_model_files<'a>(
                 .filter(|file| applies_to_any(file, owner_ids))
                 .collect());
         }
-        Preparation::SpeechTranscription | Preparation::LinuxSpeechTranscription => {
-            ensure!(
-                matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
-                "Unsupported speech and transcription profile"
-            );
-            let mut speech = selected_model_files(files, owner_ids, Preparation::PocketSpeech)?;
-            let transcription = if preparation == Preparation::SpeechTranscription {
-                selected_model_files(
-                    files,
-                    &[WHISPER_PROFILE.to_owned()],
-                    Preparation::WhisperOnly,
-                )?
-            } else {
-                selected_model_files(files, owner_ids, Preparation::ParakeetOnly)?
-            };
-            ensure!(
-                speech
-                    .iter()
-                    .all(|s| transcription.iter().all(|t| s.path != t.path)),
-                "Overlapping speech and transcription assets"
-            );
-            speech.extend(transcription);
-            return Ok(speech);
-        }
         Preparation::WhisperOnly => (WHISPER_PROFILE, "stt", "Whisper", &WHISPER_INVENTORY),
-        Preparation::PocketSpeech => (
-            POCKET_SPEECH_PROFILE,
-            "tts",
-            "Pocket speech",
-            &POCKET_SPEECH_INVENTORY,
-        ),
+        Preparation::PocketSpeech => (POCKET_SPEECH_PROFILE, "tts", "Pocket speech", &pocket),
         Preparation::ParakeetOnly => (POCKET_SPEECH_PROFILE, "stt", "Parakeet", &[PARAKEET_ASSET]),
     };
     ensure!(
@@ -1076,9 +843,6 @@ pub fn entry(dir: &Path) -> Result<PathBuf> {
     Ok(dir.join(host(dir)?.entry()))
 }
 
-pub(crate) fn speech_entry(dir: &Path) -> Result<PathBuf> {
-    Ok(dir.join(host(dir)?.speech_entry()))
-}
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

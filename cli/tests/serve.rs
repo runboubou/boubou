@@ -35,6 +35,8 @@ fn a_service_checks_its_port_and_key_before_its_models() {
     for options in [
         [pocket, "--apis=speech"],
         [pocket, "--apis=speech,transcription"],
+        ["--apis", "speech"],
+        ["--apis", "speech,transcription"],
         [hears, "--apis=transcription"],
         ["kokoro:82m", "--headless"],
     ] {
@@ -55,14 +57,22 @@ fn a_service_checks_its_port_and_key_before_its_models() {
             assert_eq!(output.status.code(), Some(1), "{error}");
             assert!(error.contains(step), "{options:?}: {error}");
         };
+        if options[1].starts_with("--apis=speech") {
+            fails(port, "without a model");
+            assert!(!key.exists());
+            continue;
+        }
         fails(port, &format!("Cannot listen on port {port}."));
         fs::write(&key, "short").unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         fails(0, &format!("The key in {} is damaged.", key.display()));
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
         fails(0, &format!("Run `chmod 600 {}`", key.display()));
-        // With nothing to report, it goes on to the models and has made no key yet.
         fs::remove_file(&key).unwrap();
+        if options[0] == "--apis" {
+            // File filters use the local service, which starts with no models.
+            continue;
+        }
         let output = serve(0);
         let error = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{error}");

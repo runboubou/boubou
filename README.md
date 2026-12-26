@@ -42,7 +42,7 @@ On Apple Silicon or Windows, open BouBou. From the CLI on those systems or x86-6
 <details>
 <summary>Try it on a Mac or Linux with curl</summary>
 
-List the models, then read one line with Pocket TTS. This needs no speech recognizer or language model.
+List the models, then read one line with Pocket TTS. On Apple silicon, [standalone speech](engines/README.md#standalone-speech-on-apple-silicon) runs in Rust without Python, a recognizer or a language model.
 
 ```sh
 curl -fsS http://127.0.0.1:2682/v1/models

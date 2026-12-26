@@ -151,6 +151,7 @@ case "$1" in
 esac
 ''')
         self.binary.chmod(0o755)
+        self.binary.with_name("boubou-pocket").write_bytes(b"native speech")
         self.linux = self.work / "linux"
         (self.linux / "qwen").mkdir(parents=True)
         (self.linux / "boubou").write_bytes(b"\x7fELF\x02" + b"\x00" * 13 + b"\x3e\x00")
@@ -323,7 +324,10 @@ esac
             self.build(*args)
 
     def test_missing_app_or_license_with_rebuilt_sums(self):
+        (self.dep / "license").write_text("Lowercase license\n")
         root = self.native()
+        receipt = json.loads((root / "BUILD.json").read_text())
+        self.assertEqual(receipt["dependencies"][0]["included_license_files"], ["LICENSE-MIT", "license"])
         for relative, error in (("qwen/voice.py", "missing required files"),
                                 ("licenses/dependencies/fixture-1.0.0/LICENSE-MIT", "missing license texts")):
             with self.subTest(relative=relative):
@@ -357,6 +361,7 @@ esac
         for relative, data, rebuild, error in (
             ("boubou", b"replaced", False, "checksum mismatch: boubou"),
             ("boubou", b"replaced", True, "BUILD receipt mismatch"),
+            ("boubou-pocket", b"replaced", True, "BUILD receipt mismatch"),
             ("qwen/voice.py", b"replaced", True, "source file mismatch: qwen/voice.py"),
             ("extra.json", b"{}", False, "checksum membership mismatch"),
             ("extra.json", b"{}", True, "unexpected archive files"),

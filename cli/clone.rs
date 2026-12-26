@@ -34,7 +34,7 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
         .env("BOUBOU_KEY", &key);
     install::reserve_conversation(&mut command, CLONE, setup, cache)?;
     let (mut server, _) = Server::launch(command, Duration::from_secs(300), &stopped)?;
-    let link = format!("http://127.0.0.1:{}/#{key}", server.address.port());
+    let link = format!("http://127.0.0.1:{}/#{key}", server.address()?.port());
     let opened = Command::new("open").arg(&link).status();
     let note = if opened.is_ok_and(|status| status.success()) {
         "Opened the voice page in your browser."

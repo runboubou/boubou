@@ -253,8 +253,7 @@ fn failed_runner_does_not_leave_its_native_child_running() {
     let descendant: libc::pid_t = line.trim().parse().unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(7));
     drop(Server {
-        address: (Ipv4Addr::LOCALHOST, 0).into(),
-        channel: None,
+        transport: None,
         child,
         output: Arc::default(),
         readers: Vec::new(),
@@ -611,11 +610,13 @@ fn a_restart_ends_the_conversation_and_waits_for_the_runner_to_let_go_of_it() {
         .spawn()
         .unwrap();
     let mut server = Server {
-        address,
-        channel: Some(Channel {
-            socket: Arc::new(socket),
-            key: "private-test-key".into(),
-        }),
+        transport: Some(Transport::Http(
+            address,
+            Some(Channel {
+                socket: Arc::new(socket),
+                key: "private-test-key".into(),
+            }),
+        )),
         child,
         output: Arc::default(),
         readers: Vec::new(),
@@ -798,7 +799,7 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
         .unwrap();
         let error = Session::connect(
             stream,
-            server.address,
+            server.address().unwrap(),
             &server.channel().unwrap().key,
             false,
             &stopped,

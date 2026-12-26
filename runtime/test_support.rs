@@ -1,5 +1,10 @@
 //! Helpers shared by unit tests.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use crate::tts::native::fixture::{
+    loaded as loaded_reader, responding as responding_to_speech,
+};
+
 use std::{
     io::Write,
     path::Path,

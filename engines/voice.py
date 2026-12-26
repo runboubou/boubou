@@ -4416,7 +4416,8 @@ SPEECH_RULES = (
 )
 
 
-def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, readable=lambda text: True, shared=None):
+def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, readable=lambda text: True,
+                    shared=None, backend=None):
     import asyncio
     import math
     import struct
@@ -4598,6 +4599,8 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, reada
         await asyncio.to_thread(wait_for_idle)
         response = Speech(pcm(text, speaker), wanted, stream)
         response.headers["Boubou-Voice"] = selected
+        if backend:
+            response.headers["Boubou-Backend"] = backend
         return response
 
 

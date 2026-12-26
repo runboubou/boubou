@@ -44,9 +44,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::ShuttingDown => ALL,
         Refusal::NotFound | Refusal::DeviceDenied => &[REALTIME],
         Refusal::TranscriptionOnly | Refusal::VoiceAccessDenied => &[VOICES, SPEECH, REALTIME],
-        Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS],
-        Refusal::SpeechOnly => &[TRANSCRIPTIONS, REALTIME],
-        Refusal::SpeechTranscriptionOnly => &[REALTIME],
+        Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
         Refusal::Framing
         | Refusal::BodyTooLarge
         | Refusal::UploadTimeout
@@ -75,8 +73,6 @@ fn refusals() -> Vec<Refusal> {
         Refusal::InvalidKey,
         Refusal::AmbiguousCredentials,
         Refusal::TranscriptionOnly,
-        Refusal::SpeechOnly,
-        Refusal::SpeechTranscriptionOnly,
         Refusal::NotSelected,
         Refusal::Busy,
         Refusal::VoiceUnavailable,
@@ -103,8 +99,6 @@ fn refusals() -> Vec<Refusal> {
             | Refusal::InvalidKey
             | Refusal::AmbiguousCredentials
             | Refusal::TranscriptionOnly
-            | Refusal::SpeechOnly
-            | Refusal::SpeechTranscriptionOnly
             | Refusal::NotSelected
             | Refusal::Busy
             | Refusal::VoiceUnavailable
@@ -467,7 +461,6 @@ fn the_capabilities_examples_are_what_the_server_sends() {
         api.profile.id = id;
         api
     };
-    let pocket = crate::host::POCKET_SPEECH_PROFILE;
     let full = api("kokoro:82m");
     let mut lost = api("kokoro:82m");
     lost.reservation = Weak::new();
@@ -482,14 +475,9 @@ fn the_capabilities_examples_are_what_the_server_sends() {
         ("idle", full.capabilities("idle")),
         ("busy", full.capabilities("busy")),
         ("unavailable", lost.capabilities("idle")),
-        ("speech_only", api(pocket).speech_capabilities("idle")),
         (
             "transcription_only",
             hears.transcription_capabilities("idle", whisper),
-        ),
-        (
-            "speech_and_transcription",
-            api(pocket).combined_capabilities(&hears, "idle", whisper),
         ),
         ("realtime_only", talks.capabilities("idle")),
     ];
@@ -530,72 +518,6 @@ fn discovery_and_lists_match_their_schemas() {
     api.voices = None;
     api.profile.id = "custom";
     check("Capabilities", &api.capabilities("idle"));
-    let mut speech = offers("127.0.0.1:1".parse().unwrap()).unwrap();
-    speech.profile.id = crate::host::POCKET_SPEECH_PROFILE;
-    speech.voices = Some(crate::host::voices(speech.profile.id, None));
-    for (state, ready) in [("idle", true), ("unavailable", false)] {
-        if !ready {
-            speech.reservation = Weak::new();
-        }
-        let capabilities = speech.speech_capabilities("idle");
-        assert_eq!(capabilities["state"], state);
-        assert_eq!(capabilities["speech"]["ready"], ready);
-        assert!(capabilities["components"]["stt"].is_null());
-        assert!(capabilities["components"]["llm"].is_null());
-        assert_eq!(
-            capabilities["components"]["tts"],
-            crate::host::POCKET_SPEECH_PROFILE
-        );
-        assert!(capabilities["transcription"].is_null());
-        assert!(capabilities["realtime"].is_null());
-        check("Capabilities", &capabilities);
-    }
-    let mut speech = offers("127.0.0.1:1".parse().unwrap()).unwrap();
-    speech.profile.id = crate::host::POCKET_SPEECH_PROFILE;
-    speech.voices = Some(crate::host::voices(speech.profile.id, None));
-    let mut transcription = offers("127.0.0.1:2".parse().unwrap()).unwrap();
-    transcription.profile.id = crate::host::WHISPER_PROFILE;
-    for (speech_ready, transcription_ready) in
-        [(true, true), (true, false), (false, true), (false, false)]
-    {
-        let mut s = offers(speech.address).unwrap();
-        s.profile.id = speech.profile.id;
-        s.voices = speech.voices.clone();
-        let mut t = offers(transcription.address).unwrap();
-        t.profile.id = transcription.profile.id;
-        if !speech_ready {
-            s.reservation = Weak::new();
-        }
-        if !transcription_ready {
-            t.reservation = Weak::new();
-        }
-        let capabilities = s.combined_capabilities(&t, "idle", TranscriptionBackend::Whisper);
-        assert_eq!(
-            capabilities["state"],
-            if speech_ready && transcription_ready {
-                "idle"
-            } else {
-                "unavailable"
-            }
-        );
-        assert_eq!(capabilities["speech"]["ready"], speech_ready);
-        assert_eq!(capabilities["transcription"]["ready"], transcription_ready);
-        assert_eq!(capabilities["components"]["stt"], "whisper-large-v3-turbo");
-        assert_eq!(
-            capabilities["components"]["tts"],
-            crate::host::POCKET_SPEECH_PROFILE
-        );
-        assert!(capabilities["components"]["llm"].is_null());
-        assert!(capabilities["realtime"].is_null());
-        check("Capabilities", &capabilities);
-        let capabilities = s.combined_capabilities(&t, "idle", TranscriptionBackend::Parakeet);
-        assert_eq!(capabilities["components"]["stt"], "parakeet-tdt-0.6b-v3");
-        assert_eq!(capabilities["speech"]["ready"], speech_ready);
-        assert_eq!(capabilities["transcription"]["ready"], transcription_ready);
-        assert!(capabilities["components"]["llm"].is_null());
-        assert!(capabilities["realtime"].is_null());
-        check("Capabilities", &capabilities);
-    }
     // The snapshot and the model list come from the door itself.
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let cache = cache();

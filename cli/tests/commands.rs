@@ -42,7 +42,7 @@ fn refused_commands_and_options_leave_no_cache() {
         assert_eq!(boubou(args).status.code(), Some(2), "{args:?}");
     }
     for args in [
-        &["serve", "--apis", "speech"][..],
+        &["serve", "--apis", "realtime"][..],
         &["serve", "--voice", "alba"],
         &["serve", "--language", "en"],
         &["serve", "--share-voice", "granny"],

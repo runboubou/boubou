@@ -1,13 +1,6 @@
 use super::*;
 use crate::{library, profiles};
 use std::{env, fs};
-#[test]
-fn speech_catalog_contains_only_default_alba() {
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&speech_catalog()).unwrap(),
-        json!({"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]})
-    );
-}
 
 /// A voice runner without a model. It starts as `modes` says, one letter per start: `r`eady,
 /// `w`ait for the file `go`, `e`xit at once, `b`usy for ever, `s`low to say that it is busy, or `h`ung when asked. It leaves behind a process
@@ -432,12 +425,13 @@ with open(folder + "/copies", "a") as copies:
 "#;
     fs::write(root.join("mac.py"), format!("{runner}\n{FAKE_RUNNER}")).unwrap();
     let digest = "a".repeat(64);
-    let runtime = json!({"size": 1, "sha256": digest, "tree_sha256": digest, "min_macos": "15"});
+    let runtime =
+        serde_json::json!({"size": 1, "sha256": digest, "tree_sha256": digest, "min_macos": "15"});
     fs::write(root.join("runtime.json"), runtime.to_string()).unwrap();
     fs::create_dir(root.join("bin")).unwrap();
     let python = "#!/bin/sh\nexec python3 \"$@\"\n";
     crate::test_support::write_program(&root.join("bin/python3"), python);
-    use crate::http::{Beside, Door, Options};
+    use crate::http::{Door, Options};
     use std::sync::atomic::AtomicBool;
     struct Headless;
     impl Front for Headless {
@@ -460,7 +454,7 @@ with open(folder + "/copies", "a") as copies:
         self_signed: true,
         headless: true,
         lan: false,
-        beside: Beside::ALL,
+        files: None,
         ink: Default::default(),
     };
     let stopped = std::sync::atomic::AtomicBool::new(false);

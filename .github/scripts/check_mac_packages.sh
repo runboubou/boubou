@@ -58,7 +58,7 @@ runner() {
 }
 binary() {
   cargo fetch --locked
-  cargo build --locked --release --bin boubou
+  cargo build --locked --release --bin boubou --bin boubou-pocket
 }
 
 # Most tests here say nothing when they fail.

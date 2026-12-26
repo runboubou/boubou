@@ -6,6 +6,9 @@ mod local;
 pub use local::Runtime;
 pub mod models;
 pub mod offered;
+#[cfg(target_os = "macos")]
+#[path = "platform/macos.rs"]
+mod platform;
 pub mod progress;
 #[cfg(unix)]
 pub mod stt;

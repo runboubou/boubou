@@ -18,6 +18,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
@@ -38,16 +39,32 @@ pub const CONNECTIONS: usize = 8;
 const TICK: Duration = Duration::from_millis(100);
 
 pub fn preparation_lock(cache_dir: &Path) -> Result<File> {
+    lock_while(cache_dir, &|| {
+        bail!("Another Boubou process is preparing models; wait for it to finish")
+    })
+}
+
+/// A file operation and a game can request the same snapshot at the same time.
+/// Recheck the caller while waiting. The next owner verifies the published files.
+pub fn lock_while(cache_dir: &Path, check: &dyn Fn() -> Result<()>) -> Result<File> {
     fs::create_dir_all(cache_dir).context("Cannot create the Boubou cache")?;
     let lock = OpenOptions::new()
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(cache_dir.join("install.lock"))?;
-    FileExt::try_lock_exclusive(&lock)
-        .context("Another Boubou process is preparing models; wait for it to finish")?;
-    Ok(lock)
+    loop {
+        match FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Ok(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                check()?;
+                thread::sleep(TICK);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Verify a staged runtime before replacing the installed tree.
@@ -211,15 +228,16 @@ pub fn prefetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<()> {
 }
 
 pub fn fetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<PathBuf> {
-    fetch_observed(spec, dir, offline, &|_| Ok(()))
+    fetch_observed(spec, dir, offline, None, &|_| Ok(()))
 }
 
 /// `observe` gets the size of the resumable prefix, or None while the server has sent nothing.
 /// Its error ends the download, also while the server is silent, and keeps that prefix for next time.
-pub fn fetch_observed(
+pub(crate) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
     offline: bool,
+    cached: Option<(&Path, &Path)>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<PathBuf> {
     let destination = dir.join(spec.name);
@@ -227,6 +245,16 @@ pub fn fetch_observed(
         return Ok(destination);
     }
     let partial = dir.join(format!("{}.part", spec.name));
+    // The desktop owns a removable copy. Never share a writable inode, and
+    // check the resulting bytes again before publishing them in this cache.
+    if let Some((root, relative)) = cached
+        && super::integrity::safe_destination(root, relative).is_ok()
+        && verified(&root.join(relative), spec).unwrap_or(false)
+    {
+        observe(None)?;
+        fs::create_dir_all(dir)?;
+        fs::copy(root.join(relative), &partial)?;
+    }
     if verified(&partial, spec)? {
         fs::rename(&partial, &destination)?;
         sync_parent(&destination)?;
@@ -651,6 +679,41 @@ pub mod tests {
             size: 6,
             sha256: hash,
         }
+    }
+
+    #[test]
+    fn a_waiter_reuses_a_verified_copy_without_sharing_writes() -> Result<()> {
+        let dir = TestDir::new();
+        let api = dir.0.join("api");
+        let desktop = dir.0.join("desktop");
+        let digest = sha256(&b"abcdef"[..], None)?;
+        let spec = spec("", &digest);
+        for (source, target) in [(&api, &desktop), (&desktop, &api)] {
+            let first = preparation_lock(&api)?;
+            assert!(
+                lock_while(&api, &|| Err(crate::Cancelled.into()))
+                    .unwrap_err()
+                    .is::<crate::Cancelled>()
+            );
+            fs::write(source.join("weights"), b"abcdef")?;
+            drop(first);
+            let _second = preparation_lock(&api)?;
+            let read = || {
+                fetch_observed(
+                    &spec,
+                    target,
+                    true,
+                    Some((source, Path::new("weights"))),
+                    &|_| Ok(()),
+                )
+            };
+            let path = read()?;
+            fs::write(source.join("weights"), b"broken")?;
+            assert_eq!(fs::read(&path)?, b"abcdef");
+            fs::remove_file(path)?;
+            assert!(read().is_err());
+        }
+        Ok(())
     }
 
     /// Serves `body` with byte ranges on any number of connections. With `fail_from`, ranges

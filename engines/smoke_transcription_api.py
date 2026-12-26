@@ -205,9 +205,9 @@ def private_key(cache):
     return key
 
 
-def http(port, method, path, key=None, body=None, headers=None):
+def http(port, method, path, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT):
     require(0 < port < 65536 and path.startswith("/"), "invalid loopback request")
-    connection = http_client.HTTPConnection("127.0.0.1", port, timeout=HTTP_TIMEOUT)
+    connection = http_client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     request_headers = dict(headers or {})
     if key is not None:
         request_headers["Authorization"] = f"Bearer {key}"
@@ -221,8 +221,8 @@ def http(port, method, path, key=None, body=None, headers=None):
         connection.close()
 
 
-def json_response(port, method, path, expected, key=None, body=None, headers=None):
-    status, data = http(port, method, path, key, body, headers)
+def json_response(port, method, path, expected, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT):
+    status, data = http(port, method, path, key, body, headers, timeout=timeout)
     require(status == expected, "unexpected HTTP status")
     try:
         value = json.loads(data)
@@ -261,7 +261,9 @@ def transcribe(port, key, wav):
 
 @contextlib.contextmanager
 def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None, include_pid=False, on_spawn=None, start_timeout=START_TIMEOUT):
-    args = [str(executable), "--cache-dir", str(cache), "serve", profile]
+    args = [str(executable), "--cache-dir", str(cache), "serve"]
+    if profile is not None:
+        args.append(profile)
     if api is not None:
         args.extend(["--apis", api])
     args.extend(["--headless", "--require-key", "--local", "--port", "0"])
@@ -288,7 +290,7 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
                     line, pending = pending.split(b"\n", 1)
                     if b"Ready. Serving" in line:
                         try:
-                            events.put_nowait(ready_port(line.decode("utf-8", "replace"), cache, profile))
+                            events.put_nowait(ready_port(line.decode("utf-8", "replace"), cache, profile or "local"))
                         except SmokeError:
                             events.put_nowait(None)
                 if len(pending) > 16384:

@@ -56,10 +56,6 @@ def notices(resources, data):
         if name == "espeakng_loader-0.2.4":
             shutil.copyfile(data / "licenses/espeakng-loader/LICENSE", folder / "LICENSE")
 
-    for crate in rust:
-        source = Path(crate["manifest_path"]).parent / "license"
-        if source.is_file():
-            shutil.copyfile(source, licenses / "dependencies" / f"{crate['name']}-{crate['version']}" / "license")
     for name, expected, url in package["pinned_notices"]():
         folder = licenses / "Python" / name
         if folder.exists():
@@ -69,9 +65,6 @@ def notices(resources, data):
         for folder in (licenses / category).iterdir():
             if not any(p.is_file() and p.stat().st_size for p in folder.rglob("*")):
                 raise ValueError(f"Missing offline notice for {folder.name}")
-    for dep in dependencies:
-        folder = licenses / "dependencies" / f"{dep['name']}-{dep['version']}"
-        dep["included_license_files"] = sorted(path.name for path in folder.iterdir())
     (licenses / "dependencies.json").write_text(json.dumps(dependencies, indent=2))
 
 
@@ -97,7 +90,7 @@ def stage(source, output):
     notices(resources, data)
     qwen = resources / "qwen"
     qwen.mkdir()
-    ship_app(qwen)
+    ship_app(qwen, "darwin-arm64")
     shutil.copyfile(source / "models.json", qwen / "models.json")
     icons = output / "BouBou.iconset"
     icons.mkdir()
@@ -114,7 +107,7 @@ def stage(source, output):
 
     messages = subprocess.check_output([
         "cargo", "build", "--manifest-path", ROOT / "Cargo.toml", "--release", "--locked",
-        "--bin", "boubou-desktop", "--message-format=json-render-diagnostics"], text=True)
+        "--bin", "boubou-desktop", "--bin", "boubou-pocket", "--message-format=json-render-diagnostics"], text=True)
     for line in messages.splitlines():
         record = json.loads(line)
         if record["reason"] == "build-script-executed" and record["package_id"].startswith("path+"):
@@ -123,7 +116,9 @@ def stage(source, output):
                 shutil.copy2(helper, app / "Helpers/boubou-audio")
         if record.get("executable") and record["target"]["name"] == "boubou-desktop":
             shutil.copy2(record["executable"], app / "MacOS/BouBou")
-    for path in [app / "Helpers/boubou-audio", app / "MacOS/BouBou", runtime / "MacOS/python3.11"]:
+        if record.get("executable") and record["target"]["name"] == "boubou-pocket":
+            shutil.copy2(record["executable"], app / "MacOS/boubou-pocket")
+    for path in [app / "Helpers/boubou-audio", app / "MacOS/BouBou", app / "MacOS/boubou-pocket", runtime / "MacOS/python3.11"]:
         subprocess.run(["lipo", path, "-verify_arch", "arm64"], check=True)
 
 

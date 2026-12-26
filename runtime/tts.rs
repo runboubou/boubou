@@ -5,19 +5,35 @@ use crate::{
         install,
     },
     voices::Share,
-    workers::unix::{PrivateApi, Server},
+    workers::unix::Server,
 };
 use anyhow::Result;
 use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 
-pub fn start_speech(cache: &Path, offline: bool, stopped: &AtomicBool) -> Result<Server> {
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod native;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use native::{MAX_AUDIO_SECONDS, Reading, SpeechError};
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn start_speech(
+    model: Model,
+    cache: &Path,
+    offline: bool,
+    stopped: &AtomicBool,
+) -> Result<Server> {
     crate::check_cancel(stopped)?;
-    let (installed, paths) = install::prepare_model(Model::Speech, cache, offline)?;
+    let (installed, paths) = install::prepare_model(model, cache, offline)?;
     crate::check_cancel(stopped)?;
-    let entry = install::speech_entry(&install::release_dir()?)?;
-    let mut command =
-        install::private_command(&installed, &entry, cache, &paths, PrivateApi::Speech);
-    install::reserve(&mut command, Model::Speech, cache)?;
+    let entry = install::release_dir()?.join("pocket_speech.py");
+    let mut command = install::private_command(
+        &installed,
+        &entry,
+        cache,
+        &paths,
+        crate::workers::unix::PrivateApi::Speech,
+    );
+    install::reserve(&mut command, model, cache)?;
     Server::start_speech(command, Duration::from_secs(300), stopped)
 }
 

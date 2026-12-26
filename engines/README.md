@@ -1,4 +1,55 @@
-# Qwen runner
+# Local inference
+
+## Standalone speech on Apple silicon
+
+Build the server and its worker together on an Apple silicon Mac. Keep the two
+executables in the same directory.
+
+```sh
+cargo build --locked --release --bin boubou --bin boubou-pocket
+target/release/boubou serve --apis speech
+```
+
+Desktop and `boubou serve` expose the same [speech API](../README.md#connect-your-app).
+Use `--apis speech,transcription` to offer just the two file operations. Send
+the model with each request. The filter starts neither model.
+
+```sh
+curl -fsS http://127.0.0.1:2682/v1/models
+curl -fsS 'http://127.0.0.1:2682/v1/audio/voices?model=pocket-tts:english_2026-10'
+curl -fsS http://127.0.0.1:2682/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"pocket-tts:english_2026-10","input":"The ferry is here.","stream":true,"response_format":"pcm"}' \
+  -o ferry.pcm
+```
+
+Use `operations.speech.default_backend` in the model list to see the hardware
+default. The Mac binding runs [Pocket English](https://github.com/kyutai-labs/pocket-tts/tree/796abfa0037a4172e9334566b3cfbf6df8eec240/rust)
+on xn's CPU backend with Accelerate. Omit `backend` and `voice` or require
+`"backend":"xn"` and `"voice":"alba"`. The response names both in
+`Boubou-Backend` and `Boubou-Voice`. An unsupported override fails before
+preparation. A busy worker returns 409. Capacity or offline file failures
+return 503. No failure changes the selection or replays a request.
+
+The first call fetches only the [three pinned files](../runtime/models/catalog.rs)
+from the Hub. Use `--offline` after that. Discovery checks file metadata.
+Loading checks sizes and SHA-256, including the exact bytes read by the worker.
+The worker receives read-only file descriptors and text through a private
+socket. It returns mono 24 kHz signed 16-bit little-endian samples.
+
+Send 1 to 4,096 characters of English per call. Split longer readings in the
+app. The output limit is 600 seconds. The default is a buffered WAV. Choose
+`response_format` of `pcm` for raw samples or `wav` for a header. With
+`stream: true`, playback can start during synthesis. Live WAV sizes are
+`0xffffffff`. Require the final HTTP chunk for success. Discard incomplete
+audio if the connection breaks. Closing the connection cancels unfinished work.
+The runtime reuses weights after the worker confirms a clean reset and retires
+idle workers after five minutes.
+
+This binding needs no Python or speech-to-speech. Realtime, private voices,
+transcription and the other platforms retain their own runners.
+
+## Qwen runner
 
 On an Apple Silicon Mac, from a clean checkout on macOS 15 or newer, use Python 3.11 or newer and Xcode Command Line Tools to build the shared interpreter and resolve the pinned model manifests. Keep the output outside the checkout so the archive build can verify its source commit.
 
@@ -21,7 +72,7 @@ bash .github/scripts/check_mac_packages.sh check "$work"
 bash .github/scripts/check_mac_packages.sh voices "$work"
 ```
 
-Every runner pins speech-to-speech at upstream `main` commit
+The conversation runners pin speech-to-speech at upstream `main` commit
 `358dbfe225c5d91e6887987d781054fe9070146d`, which PyPI does not publish. The
 wheel is built from that commit with only the version changed, so the build
 is reproducible, and is hosted beside the Linux runner on Hugging Face:

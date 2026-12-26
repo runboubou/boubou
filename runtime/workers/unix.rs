@@ -50,7 +50,7 @@ impl Channel {
 
 /// Keep private handles above the watcher and channel descriptors (3 to 5). Only the
 /// channel needs fixed numbers so the watcher can close both of its handles.
-pub(super) fn inherit(
+pub(crate) fn inherit(
     command: &mut Command,
     source: RawFd,
     target: Option<RawFd>,
@@ -144,10 +144,15 @@ fn private_ready(mut stream: TcpStream, key: &str, deadline: Instant, api: Priva
     false
 }
 
-/// Capture diagnostics only until the runner starts accepting conversations.
+enum Transport {
+    Http(SocketAddr, Option<Channel>),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Native(std::os::unix::net::UnixStream),
+}
+
+/// Supervise the same process group regardless of the private transport.
 pub struct Server {
-    pub address: SocketAddr,
-    channel: Option<Channel>,
+    transport: Option<Transport>,
     child: Child,
     output: Arc<Mutex<Option<VecDeque<String>>>>,
     readers: Vec<thread::JoinHandle<()>>,
@@ -160,9 +165,9 @@ pub struct Server {
 
 impl Server {
     pub fn command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
-        // Watch from a separate process, even while Python is loading or stuck in native code.
-        // The shell execs Python as group leader. Only the watcher reads the lifetime pipe;
-        // Python still gets /dev/null, and the watcher cannot hold its log pipes open.
+        // Watch from a separate process, even while a model is loading or stuck in native code.
+        // The shell execs the worker as group leader. Only the watcher reads the lifetime pipe;
+        // The worker gets /dev/null, and the watcher cannot hold its log pipes open.
         // The watcher survives SIGTERM in case Rust dies while waiting for graceful shutdown.
         // It keeps the memory reservation until the group exits.
         let mut command = Command::new("/bin/sh");
@@ -202,7 +207,7 @@ exec "$@" </dev/null
         )?;
         let session = Session::connect(
             stream,
-            server.address,
+            server.address()?,
             &server.channel()?.key,
             push_to_talk,
             stopped,
@@ -216,37 +221,6 @@ exec "$@" </dev/null
         stopped: &AtomicBool,
     ) -> Result<Self> {
         Self::start_private(command, patience, stopped, PrivateApi::Transcription)
-    }
-
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        test
-    ))]
-    /// Starts a transcription runner without waiting for its models, so that its owner can already
-    /// stop it together with another runner. [`Self::transcription_ready`] waits for them.
-    pub fn begin_transcription(mut command: Command) -> Result<Self> {
-        let channel = Channel::new(&mut command)?;
-        Self::begin(
-            command,
-            Some(channel),
-            LaunchMode::Private(PrivateApi::Transcription),
-        )
-    }
-
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        test
-    ))]
-    pub fn transcription_ready(
-        &mut self,
-        patience: Duration,
-        stopped: &AtomicBool,
-        health: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
-        let mode = LaunchMode::Private(PrivateApi::Transcription);
-        self.ready(mode, patience, stopped, health).map(|_| ())
     }
 
     pub fn start_speech(
@@ -275,16 +249,42 @@ exec "$@" </dev/null
     }
 
     fn channel(&self) -> Result<&Channel> {
-        self.channel
-            .as_ref()
-            .context("Missing private voice channel")
+        match self.transport.as_ref() {
+            Some(Transport::Http(_, Some(channel))) => Ok(channel),
+            _ => bail!("Missing private voice channel"),
+        }
+    }
+
+    pub fn address(&self) -> Result<SocketAddr> {
+        match self.transport {
+            Some(Transport::Http(address, _)) => Ok(address),
+            _ => bail!("No HTTP listener for this worker"),
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn native(mut command: Command) -> Result<Self> {
+        let (host, child) = std::os::unix::net::UnixStream::pair()?;
+        inherit(&mut command, child.as_raw_fd(), Some(4))?;
+        host.set_read_timeout(Some(Duration::from_millis(40)))?;
+        host.set_write_timeout(Some(Duration::from_secs(1)))?;
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        Self::begin(command, Transport::Native(host))
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn stream(&self) -> Result<&std::os::unix::net::UnixStream> {
+        match self.transport.as_ref() {
+            Some(Transport::Native(socket)) => Ok(socket),
+            _ => bail!("Missing native worker channel"),
+        }
     }
 
     /// Keep the worker's reservation alive through connect, even on a late request.
     pub fn endpoint(&self) -> Result<Endpoint> {
         let channel = self.channel()?;
         Ok(Endpoint {
-            address: self.address,
+            address: self.address()?,
             reservation: Arc::downgrade(&channel.socket),
             key: channel.key.clone(),
             stuck: Arc::clone(&self.stuck),
@@ -307,18 +307,12 @@ exec "$@" </dev/null
 
     /// Starts the runner and waits until it listens, which it does once its models are loaded.
     fn spawn(
-        command: Command,
+        mut command: Command,
         channel: Option<Channel>,
         mode: LaunchMode,
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<(Self, TcpStream)> {
-        let mut server = Self::begin(command, channel, mode)?;
-        let stream = server.ready(mode, patience, stopped, || Ok(()))?;
-        Ok((server, stream))
-    }
-
-    fn begin(mut command: Command, channel: Option<Channel>, mode: LaunchMode) -> Result<Self> {
         let address = match &channel {
             Some(channel) => channel
                 .socket
@@ -330,12 +324,19 @@ exec "$@" </dev/null
         if matches!(mode, LaunchMode::PositionalAddress) {
             command.args(["--host", "127.0.0.1", "--port", &address.port().to_string()]);
         }
-        let mut child = command
+        command
             .env("PYTHONUNBUFFERED", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut server = Self::begin(command, Transport::Http(address, channel))?;
+        let stream = server.ready(mode, patience, stopped)?;
+        Ok((server, stream))
+    }
+
+    fn begin(mut command: Command, transport: Transport) -> Result<Self> {
+        let mut child = command
             .process_group(0)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .context("Cannot start the modular voice runner")?;
         drop(command);
@@ -364,8 +365,7 @@ exec "$@" </dev/null
             })
             .collect();
         Ok(Self {
-            address,
-            channel,
+            transport: Some(transport),
             child,
             output,
             readers,
@@ -374,13 +374,12 @@ exec "$@" </dev/null
         })
     }
 
-    /// Waits until the runner listens. `health` can end the wait early.
+    /// Waits until the runner listens.
     fn ready(
         &mut self,
         mode: LaunchMode,
         patience: Duration,
         stopped: &AtomicBool,
-        mut health: impl FnMut() -> Result<()>,
     ) -> Result<TcpStream> {
         let progress = crate::progress::Progress::new("Starting the local voice engine", None);
         let deadline = Instant::now() + patience;
@@ -395,7 +394,6 @@ exec "$@" </dev/null
         ));
         loop {
             crate::check_cancel(stopped)?;
-            health()?;
             self.check()?;
             // The port opens once the models are loaded.
             let probe_deadline = match mode {
@@ -415,7 +413,7 @@ exec "$@" </dev/null
                 LaunchMode::Private(_) => probe_deadline.saturating_duration_since(Instant::now()),
             };
             if !remaining.is_zero()
-                && let Ok(stream) = TcpStream::connect_timeout(&self.address, remaining)
+                && let Ok(stream) = TcpStream::connect_timeout(&self.address()?, remaining)
             {
                 let ready = match mode {
                     LaunchMode::PositionalAddress => true,
@@ -427,7 +425,6 @@ exec "$@" </dev/null
                 if ready {
                     if matches!(mode, LaunchMode::Private(_)) {
                         crate::check_cancel(stopped)?;
-                        health()?;
                         ensure!(
                             Instant::now() < deadline,
                             "The modular voice runner did not become ready within {} seconds.{}",
@@ -462,12 +459,12 @@ exec "$@" </dev/null
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             self.check()?;
-            let session = TcpStream::connect_timeout(&self.address, Duration::from_secs(1))
+            let session = TcpStream::connect_timeout(&self.address()?, Duration::from_secs(1))
                 .map_err(anyhow::Error::from)
                 .and_then(|stream| {
                     Session::connect(
                         stream,
-                        self.address,
+                        self.address()?,
                         &self.channel()?.key,
                         push_to_talk,
                         stopped,
@@ -520,9 +517,9 @@ exec "$@" </dev/null
         };
         let lines: Vec<_> = lines.iter().map(String::as_str).collect();
         let output = format!("\nLast runner output:\n{}", lines.join("\n"));
-        let redacted = match &self.channel {
-            Some(channel) => output.replace(&channel.key, "[redacted]"),
-            None => output,
+        let redacted = match self.channel() {
+            Ok(channel) => output.replace(&channel.key, "[redacted]"),
+            Err(_) => output,
         };
         redacted
             .lines()
@@ -536,13 +533,17 @@ impl Server {
     /// Ends the runner and every process it started, by force if needed. Fails if it cannot
     /// confirm that they are gone.
     pub fn stop(&mut self) -> Result<()> {
-        // Release the port first: from now on the gateway reports the runner as unavailable.
-        self.channel = None;
+        let grace = if matches!(self.transport.take(), Some(Transport::Http(..))) {
+            Duration::from_secs(10)
+        } else {
+            // The native process has no files to flush or session to persist.
+            Duration::from_millis(100)
+        };
         // Keep the lifetime pipe open during orderly shutdown so the EOF watcher
         // does not bypass SIGTERM. Stop descendants even if the group leader exited.
         let group = self.child.id() as libc::pid_t;
         unsafe { libc::kill(-group, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + grace;
         while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
             thread::sleep(Duration::from_millis(50));
         }

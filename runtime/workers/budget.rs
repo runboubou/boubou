@@ -3,30 +3,50 @@ use super::{pool::Unavailable, unix::inherit};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     process::Command,
 };
 
-/// Holds `bytes` for the worker that `command` starts. The worker inherits the lock on its
+/// Holds `peak` for the worker that `command` starts. The worker inherits the lock on its
 /// record. The OS frees it once the command is dropped and the worker's processes have exited,
 /// also when BouBou itself was killed.
-pub(crate) fn reserve(command: &mut Command, bytes: u64) -> Result<()> {
+pub(crate) fn reserve(command: &mut Command, peak: u64, alone: u64) -> Result<()> {
+    admit(Some(command), peak, alone)
+}
+
+/// Check a proposed peak before preparation, or zero to recheck existing reservations.
+#[cfg(target_os = "macos")]
+pub(crate) fn check(bytes: u64) -> Result<()> {
+    admit(None, bytes, bytes)
+}
+
+fn admit(command: Option<&mut Command>, peak: u64, alone: u64) -> Result<()> {
     let folder = dirs::data_local_dir()
         .context("Cannot find a folder for BouBou's data")?
         .join("boubou/workers");
-    let capacity = crate::profiles::memory().unwrap_or(u64::MAX);
-    let record = claim(&folder, capacity, bytes)?;
-    let fd = inherit(command, record.as_raw_fd(), None)?;
-    command.env("BOUBOU_MEMORY_FD", fd.to_string());
-    Ok(())
+    claim(&folder, command, peak, alone, || {
+        #[cfg(target_os = "macos")]
+        return Some((crate::platform::memory()?, crate::platform::available()?));
+        #[cfg(not(target_os = "macos"))]
+        Some((crate::profiles::memory().unwrap_or(u64::MAX), u64::MAX))
+    })
 }
 
-/// Locks a numbered record of `bytes`. A record that nobody locks is free, whatever it says.
+// Leave the decimal peak readable while the child appends its identity.
+const PEAK_WIDTH: usize = 21;
+
+/// Locks a numbered record of `peak`. A record that nobody locks is free, whatever it says.
 /// Inspect all existing records, even when a previously free record has been removed.
-fn claim(folder: &Path, capacity: u64, bytes: u64) -> Result<File> {
+fn claim(
+    folder: &Path,
+    command: Option<&mut Command>,
+    peak: u64,
+    alone: u64,
+    memory: impl FnOnce() -> Option<(u64, u64)>,
+) -> Result<()> {
     fs::create_dir_all(folder).with_context(|| format!("Cannot create {}", folder.display()))?;
     let open = |name: &str| {
         OpenOptions::new()
@@ -45,6 +65,7 @@ fn claim(folder: &Path, capacity: u64, bytes: u64) -> Result<File> {
         .lock_exclusive()
         .context("Cannot lock the worker memory records")?;
     let mut used = 0_u64;
+    let mut growth = 0_u64;
     let mut free = None;
     let mut next = 0_u64;
     for entry in fs::read_dir(folder)? {
@@ -61,18 +82,31 @@ fn claim(folder: &Path, capacity: u64, bytes: u64) -> Result<File> {
             Ok(()) => free = free.or(Some(record)),
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 let mut text = String::new();
-                record.take(21).read_to_string(&mut text)?;
+                (&record)
+                    .take(PEAK_WIDTH as u64)
+                    .read_to_string(&mut text)?;
                 let held: u64 = text.parse().context("Invalid worker memory record")?;
                 used = used.saturating_add(held);
+                #[cfg(target_os = "macos")]
+                let resident = crate::platform::resident(record.as_raw_fd(), PEAK_WIDTH as i64);
+                #[cfg(not(target_os = "macos"))]
+                let resident = 0;
+                growth = growth.saturating_add(held.saturating_sub(resident));
             }
             Err(error) => return Err(error).context("Cannot lock a worker memory record"),
         }
     }
-    // The caller decides whether a model fits this computer. This only keeps workers from
-    // exceeding it together.
-    if used > 0 && used.saturating_add(bytes) > capacity {
-        bail!(Unavailable::Capacity)
+    // Check current headroom even on retry after evicting the last idle worker.
+    if cfg!(target_os = "macos") || used > 0 || command.is_none() {
+        let (total, available) = memory().ok_or(Unavailable::Capacity)?;
+        let required = if used == 0 { alone } else { peak };
+        if used.saturating_add(required) > total || growth.saturating_add(required) > available {
+            bail!(Unavailable::Capacity)
+        }
     }
+    let Some(command) = command else {
+        return Ok(());
+    };
     let mut record = match free {
         Some(record) => record,
         None => {
@@ -82,8 +116,12 @@ fn claim(folder: &Path, capacity: u64, bytes: u64) -> Result<File> {
         }
     };
     record.set_len(0)?;
-    record.write_all(bytes.to_string().as_bytes())?;
-    Ok(record)
+    write!(record, "{peak:0PEAK_WIDTH$}")?;
+    let fd = inherit(command, record.as_raw_fd(), None)?;
+    #[cfg(target_os = "macos")]
+    crate::platform::identify(command, fd, PEAK_WIDTH as i64);
+    command.env("BOUBOU_MEMORY_FD", fd.to_string());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -109,8 +147,10 @@ mod tests {
             Self(path)
         }
 
-        fn claim(&self, bytes: u64) -> Result<File> {
-            claim(&self.0, 10, bytes)
+        fn claim(&self, bytes: u64) -> Result<Command> {
+            let mut command = Command::new("/bin/sh");
+            claim(&self.0, Some(&mut command), bytes, bytes, || Some((10, 10)))?;
+            Ok(command)
         }
 
         fn assert_refused(&self, bytes: u64) {
@@ -142,43 +182,100 @@ mod tests {
         budget.assert_refused(3);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_solo_profile_charges_its_full_peak_to_competing_workers() {
+        if passed_alone() {
+            return;
+        }
+        let budget = Scratch::new("profile");
+        let mut game = Command::new("/bin/sh");
+        let start =
+            |game: &mut Command, free| claim(&budget.0, Some(game), 10, 4, || Some((10, free)));
+        assert!(start(&mut game, 3).is_err());
+        let file = budget.claim(1).unwrap();
+        assert!(start(&mut game, 10).is_err());
+        drop(file);
+        start(&mut game, 4).unwrap();
+        budget.assert_refused(1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_warm_recheck_charges_growth_but_not_resident_weights_twice() {
+        if passed_alone() {
+            return;
+        }
+        let budget = Scratch::new("warm");
+        let check = |bytes, free| claim(&budget.0, None, bytes, bytes, || Some((10, free)));
+        let mut command = budget.claim(8).unwrap();
+        // Most of the machine is claimed but no memory is resident yet.
+        assert!(check(0, 7).is_err());
+        check(2, 10).unwrap();
+        let mut child = command
+            .args(["-c", "echo ready; read line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(command);
+        let line = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "ready");
+        // The shell's footprint covers this tiny claim. Only the incoming job needs RAM.
+        check(0, 0).unwrap();
+        check(2, 2).unwrap();
+        assert!(check(2, 1).is_err());
+        assert!(check(3, 10).is_err());
+        child.wait().unwrap();
+        check(10, 10).unwrap();
+    }
+
     #[test]
     fn memory_stays_held_until_the_last_process_of_a_worker_exits() {
         if passed_alone() {
             return;
         }
         let budget = Scratch::new("last");
-        // Alone, a worker may need more than the estimate allows.
-        let alone = budget.claim(12).unwrap();
-        budget.assert_refused(1);
-        drop(alone);
+        if cfg!(target_os = "macos") {
+            budget.assert_refused(12);
+            let mut game = Command::new("/bin/sh");
+            assert!(claim(&budget.0, Some(&mut game), 8, 8, || Some((10, 7))).is_err());
+        } else {
+            let alone = budget.claim(12).unwrap();
+            budget.assert_refused(1);
+            drop(alone);
+        }
 
-        // The first process exits at once and leaves another one running.
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "sleep 60 & echo $!"])
-            .stdout(Stdio::piped());
-        let record = budget.claim(6).unwrap();
-        inherit(&mut command, record.as_raw_fd(), None).unwrap();
-        drop(record);
-        budget.assert_refused(5);
-        let mut child = command.spawn().unwrap();
-        drop(command);
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        child.wait().unwrap();
-        budget.assert_refused(5);
-        let beside = budget.claim(4).unwrap();
-        budget.assert_refused(1);
-        drop(beside);
+        // File before game and game before file. The first leader leaves a child behind.
+        for (first, second) in [(3, 8), (8, 3)] {
+            let mut command = budget.claim(first).unwrap();
+            command
+                .args(["-c", "sleep 60 & echo $!"])
+                .stdout(Stdio::piped());
+            budget.assert_refused(second);
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            child.wait().unwrap();
+            budget.assert_refused(second);
+            assert!(claim(&budget.0, None, 0, 0, || Some((10, first - 1))).is_err());
+            let beside = budget.claim(10 - first).unwrap();
+            budget.assert_refused(1);
+            drop(beside);
 
-        unsafe { libc::kill(line.trim().parse().unwrap(), libc::SIGKILL) };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while budget.claim(5).is_err() {
-            assert!(Instant::now() < deadline, "still held");
-            thread::sleep(Duration::from_millis(10));
+            unsafe { libc::kill(line.trim().parse().unwrap(), libc::SIGKILL) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while budget.claim(second).is_err() {
+                assert!(Instant::now() < deadline, "still held");
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         // Two records and the admission lock. A refused claim creates no record.
         assert_eq!(fs::read_dir(&budget.0).unwrap().count(), 3);
@@ -206,9 +303,7 @@ while True:
         peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
         ]);
-        let record = budget.claim(6).unwrap();
-        inherit(&mut command, record.as_raw_fd(), None).unwrap();
-        drop(record);
+        claim(&budget.0, Some(&mut command), 6, 6, || Some((10, 10))).unwrap();
         let mut server =
             Server::start_speech(command, Duration::from_secs(5), &AtomicBool::new(false)).unwrap();
         budget.assert_refused(5);

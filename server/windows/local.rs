@@ -273,8 +273,12 @@ impl Service {
             }
             ("GET", "/v1/audio/voices") => {
                 return match params.as_slice() {
-                    [] => ok(input::voices()),
-                    [(k, v)] if k == "model" && v == POCKET_SPEECH_PROFILE => ok(input::voices()),
+                    [] => ok(input::voices(
+                        boubou_runtime::models::definitions::speech_voice(),
+                    )),
+                    [(k, v)] if k == "model" && v == POCKET_SPEECH_PROFILE => ok(input::voices(
+                        boubou_runtime::models::definitions::speech_voice(),
+                    )),
                     _ => invalid(input::MODEL_ERROR),
                 };
             }
@@ -312,10 +316,25 @@ impl Service {
         };
         let kind = field("Content-Type").flatten().unwrap_or("");
         let (component, bytes, data) = if path == "/v1/audio/speech" {
-            let mut data = match input::speech(kind, &body, false) {
-                Ok(v) => v,
-                Err(e) => return invalid(e),
+            if !input::json_content(kind) {
+                return invalid(("invalid_content_type", "Use application/json for speech."));
+            }
+            let Ok(mut data) = serde_json::from_slice::<Value>(&body) else {
+                return invalid(("invalid_json", "Expected a JSON object."));
             };
+            if data["model"] != POCKET_SPEECH_PROFILE {
+                return invalid(input::MODEL_ERROR);
+            }
+            if !data["input"].as_str().is_some_and(input::valid_text) {
+                return invalid(("invalid_input", "Provide between 1 and 4096 characters."));
+            }
+            if !data["voice"].is_null() {
+                let voice = boubou_runtime::models::definitions::speech_voice();
+                if data["voice"] != voice && data["voice"] != "default" {
+                    return invalid(("unsupported_voice", "Choose a voice offered by this model."));
+                }
+                data["voice"] = voice.into();
+            }
             data["model"] = MODEL.into();
             (
                 Component::Speech,

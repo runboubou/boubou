@@ -6,23 +6,21 @@ fn linux_speech_uses_private_entry_and_exact_pinned_assets() {
         min_nvidia_driver: "580.65.06".into(),
         min_glibc: "2.39".into(),
     };
-    let mac = Host::Mac {
-        min_macos: "15".into(),
-    };
-    assert_eq!(host.speech_entry(), "pocket_speech.py");
-    assert_eq!(host.entry(), "cuda.py");
-    assert_eq!(mac.speech_entry(), "mac.py");
+    check_selection_host(&host, Preparation::PocketSpeech).unwrap();
     let installed = Path::new("/installed");
-    let entry = Path::new("/package/qwen").join(host.speech_entry());
+    let entry = Path::new("/package/qwen/pocket_speech.py");
     let cache = Path::new("/cache");
-    let paths: Vec<_> = POCKET_SPEECH_INVENTORY.iter().map(PathBuf::from).collect();
-    let command = private_command(installed, &entry, cache, &paths, PrivateApi::Speech);
+    let paths: Vec<_> = crate::models::catalog::POCKET
+        .files()
+        .map(|asset| PathBuf::from(asset.path))
+        .into();
+    let command = private_command(installed, entry, cache, &paths, PrivateApi::Speech);
     let args: Vec<_> = command.get_args().collect();
     let mut expected = vec![
         installed.join("bin/python3").into_os_string(),
         "-I".into(),
         "-B".into(),
-        entry.into_os_string(),
+        entry.as_os_str().to_owned(),
         "serve-speech".into(),
         cache.join("qwen").into_os_string(),
     ];
@@ -35,6 +33,16 @@ fn linux_speech_uses_private_entry_and_exact_pinned_assets() {
                 .collect::<Vec<_>>()
         )
     );
+    let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+    for name in ["HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"] {
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(name)),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+    }
+    for name in ["BOUBOU_LINK_KEY", "BOUBOU_DECISION_MODEL"] {
+        assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None));
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -76,11 +84,7 @@ fn linux_cpu_speech_requires_glibc_but_only_full_requires_driver() -> Result<()>
     )
     .unwrap_err();
     assert!(error.to_string().contains("glibc 2.39"));
-    for preparation in [
-        Preparation::Full,
-        Preparation::WhisperOnly,
-        Preparation::SpeechTranscription,
-    ] {
+    for preparation in [Preparation::Full, Preparation::WhisperOnly] {
         let error = check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
             anyhow::bail!("no NVIDIA driver")
         })
@@ -150,6 +154,16 @@ fn parakeet_selection_and_cpu_requirements() -> Result<()> {
                 .is_err()
         );
     }
+    let mut mixed = readme;
+    mixed["components"] = json!(["stt", "tts"]);
+    assert!(
+        selected_model_files(
+            &parse(vec![asset, mixed])?,
+            &owners,
+            Preparation::ParakeetOnly
+        )
+        .is_err()
+    );
     assert!(selected_model_files(&files, &["other".into()], Preparation::ParakeetOnly).is_err());
     check_linux_requirements(
         "2.39",

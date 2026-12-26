@@ -195,7 +195,7 @@ def private_app(key, model, state, voice, *, voices=None):
     voice.register_idle(app, wait_for_idle)
     voice.register_speech(app, {"default": None} if voices is None else voices, pcm,
                           invalid=invalid, departed=departed,
-                          wait_for_idle=wait_for_idle)
+                          wait_for_idle=wait_for_idle, backend="torch")
     return voice.runner_access(key)(app)
 
 
@@ -239,7 +239,7 @@ def main(args):
             model, state = load(args[1], tuple(args[2:]))
             import uvicorn
 
-            app = private_app(key, model, state, voice)
+            app = private_app(key, model, state, voice, voices={relative_path(ALBA).stem: None})
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 

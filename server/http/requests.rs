@@ -1,4 +1,7 @@
 //! Dispatch a validated local request to one model. Public credentials terminate here.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
+mod speech;
 use super::*;
 use crate::{
     host::chat,
@@ -14,6 +17,7 @@ use serde_json::{Value, json};
 
 pub(super) struct Request<'a, 'h> {
     pub runtime: &'a Runtime,
+    pub files: Option<Beside>,
     pub desk: &'a Arc<Desk>,
     pub socket: &'a TcpStream,
     pub parsed: &'a httparse::Request<'h, 'h>,
@@ -30,21 +34,52 @@ impl Drop for Working<'_> {
     }
 }
 
-fn models(runtime: &Runtime) -> Vec<Value> {
-    let mut data = vec![input::model(DETECTOR, "detection", true, true)];
+fn models(runtime: &Runtime, files: Option<Beside>) -> Vec<Value> {
+    let mut data = Vec::new();
+    if files.is_none() {
+        data.push(input::model(DETECTOR, "detection", true, true));
+    }
     for model in Model::supported() {
+        if files.is_some_and(|allowed| match model {
+            Model::Speech(_) => !allowed.speech,
+            Model::Transcription => !allowed.transcription,
+            Model::Realtime(_) | Model::PrivateVoice => true,
+        }) {
+            continue;
+        }
         let (installed, loaded) = runtime.state(model);
         let op = model.operation();
         let item = if let Some(pos) = data.iter().position(|item| item["id"] == model.id()) {
             let item = &mut data[pos];
-            item["capabilities"].as_array_mut().unwrap().push(op.into());
-            item["installed"][op] = installed.into();
-            item["loaded"][op] = loaded.into();
+            // The summary describes the default. Keep every backend's state below.
+            if item["installed"][op].is_null() {
+                item["capabilities"].as_array_mut().unwrap().push(op.into());
+                item["installed"][op] = installed.into();
+                item["loaded"][op] = loaded.into();
+            }
             item
         } else {
             data.push(input::model(model.id(), op, installed, loaded));
             data.last_mut().unwrap()
         };
+        if let Model::Speech(binding) = model {
+            let operation = &mut item["operations"]["speech"];
+            if operation.is_null() {
+                *operation = json!({"default_backend": binding.backend, "backends": []});
+            }
+            let backends = operation["backends"].as_array_mut().unwrap();
+            backends.push(json!({
+                "id": binding.backend, "installed": installed, "loaded": loaded,
+                "default_voice": binding.voice, "voices": [binding.voice],
+                "formats": ["pcm", "wav"], "sample_rate_hz": 24000, "channels": 1,
+                "incremental": true, "max_input_chars": MAX_INPUT_CHARS
+            }));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                backends.last_mut().unwrap()["max_audio_seconds"] =
+                    boubou_runtime::tts::MAX_AUDIO_SECONDS.into();
+            }
+        }
         if let Model::Realtime(id) = model {
             let (stt, llm, tts) = components(id);
             item["components"] = json!({"tts": tts, "stt": stt, "llm": llm});
@@ -115,32 +150,32 @@ impl Request<'_, '_> {
     ) -> Result<()> {
         match route {
             Route::Capabilities => {
-                let cloner = Model::select("speech", CLONER).is_some();
-                let details = input::capabilities(RECOGNIZER, cloner, true);
+                let cloner = self.files.is_none() && Model::select("speech", CLONER).is_some();
+                let mut details = input::capabilities(RECOGNIZER, cloner, self.files.is_none());
+                if boubou_runtime::models::catalog::speech(
+                    boubou_runtime::models::POCKET_SPEECH_PROFILE,
+                    None,
+                )
+                .is_err()
+                {
+                    details["speech"] = Value::Null;
+                }
+                if let Some(files) = self.files {
+                    details["detection"] = Value::Null;
+                    if !files.speech {
+                        details["speech"] = Value::Null;
+                    }
+                    if !files.transcription {
+                        details["transcription"] = Value::Null;
+                    }
+                }
                 return self.send(&mut client, "200 OK", details);
             }
             Route::Models => {
-                let list = json!({"object": "list", "data": models(self.runtime)});
+                let list = json!({"object": "list", "data": models(self.runtime, self.files)});
                 return self.send(&mut client, "200 OK", list);
             }
-            Route::Voices => {
-                let pairs: Vec<_> = form_urlencoded::parse(query.as_bytes())
-                    .filter(|(k, _)| k != "key")
-                    .collect();
-                let id = match pairs.as_slice() {
-                    [] => Model::Speech.id(),
-                    [(k, v)] if k == "model" => v.as_ref(),
-                    _ => return self.invalid(&mut client, MODEL_ERROR),
-                };
-                let list = if id == Model::Speech.id() {
-                    input::voices()
-                } else if let Some(model) = Model::select("realtime", id) {
-                    serde_json::from_str(&crate::host::voices(model.id(), None))?
-                } else {
-                    return self.invalid(&mut client, MODEL_ERROR);
-                };
-                return self.send(&mut client, "200 OK", list);
-            }
+            Route::Voices => return self.voices(&mut client, query),
             Route::Realtime => {
                 let fields =
                     form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "key");
@@ -176,38 +211,9 @@ impl Request<'_, '_> {
             Err(end) => return finish(end, &mut client, self.socket, self.cors),
         };
         if path == "/v1/audio/speech" {
-            return self.speech(client, kind, &body);
+            return self.speech(client, kind, query, &body);
         }
         self.recording(client, path, kind, &body)
-    }
-
-    fn speech(&self, mut client: impl Stream, kind: &str, body: &[u8]) -> Result<()> {
-        let private_voice = Model::select("speech", CLONER).is_some();
-        let mut data = match input::speech(kind, body, private_voice) {
-            Ok(data) => data,
-            Err(error) => return self.invalid(&mut client, error),
-        };
-        let grant = if data["model"] == CLONER {
-            let Some(voice) = data["voice"]
-                .as_str()
-                .and_then(|id| self.runtime.voices.get(id, self.field("Boubou-Voice-Key")?))
-            else {
-                return Refusal::VoiceAccessDenied.send(&mut client, self.cors, false);
-            };
-            if self.access != Access::Key {
-                return Refusal::VoiceAccessDenied.send(&mut client, self.cors, false);
-            }
-            Some(voice)
-        } else {
-            None
-        };
-        let model = if grant.is_some() {
-            Model::PrivateVoice
-        } else {
-            Model::Speech
-        };
-        data["model"] = MODEL.into();
-        self.post(client, model, &serde_json::to_vec(&data)?, kind, grant)
     }
 
     fn recording(

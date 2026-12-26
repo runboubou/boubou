@@ -62,6 +62,48 @@ impl Runtime {
         (self.files.state(model).0, self.pool.loaded(model))
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn speak(
+        &self,
+        binding: &'static crate::models::catalog::Speech,
+        input: &str,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<crate::tts::Reading<'_>> {
+        use crate::{tts::native, workers::budget};
+        anyhow::ensure!(
+            !input.trim().is_empty() && input.chars().count() <= crate::models::MAX_INPUT_CHARS,
+            native::SpeechError::InvalidInput
+        );
+        check()?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let preparing = || {
+            check()?;
+            anyhow::ensure!(Instant::now() < deadline, native::SpeechError::Timeout);
+            Ok(())
+        };
+        let lease = self.pool.acquire_ready(
+            Model::Speech(binding),
+            native::PEAK,
+            || {
+                let exe = install::speech_worker()?;
+                if !self.offline {
+                    self.with_capacity(|| budget::check(native::PEAK))?;
+                }
+                let files = self.files.speech_files(binding, self.offline, &preparing)?;
+                self.with_capacity(|| {
+                    preparing()?;
+                    native::start(&exe, binding, &files)
+                })
+            },
+            |server| native::ready(server, &preparing),
+        )?;
+        // Headroom may have changed during load or while this worker was
+        // idle. Retire the lease if either check fails before dispatch.
+        self.with_capacity(|| budget::check(0))?;
+        preparing()?;
+        native::Reading::begin(lease, input)
+    }
+
     pub fn run<'a>(
         &'a self,
         model: Model,
@@ -69,6 +111,11 @@ impl Runtime {
         stop: &AtomicBool,
     ) -> Result<Lease<'a>> {
         crate::check_cancel(stop)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        anyhow::ensure!(
+            !matches!(model, Model::Speech(_)),
+            "Use Runtime::speak for native speech"
+        );
         let cache = &self.cache;
         let offline = self.offline;
         let (_, bytes) = self.files.state(model);
@@ -76,7 +123,10 @@ impl Runtime {
             self.with_capacity(|| {
                 crate::check_cancel(stop)?;
                 match model {
-                    Model::Speech => crate::tts::start_speech(cache, offline, stop),
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    Model::Speech(_) => crate::tts::start_speech(model, cache, offline, stop),
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    Model::Speech(_) => unreachable!(),
                     Model::Transcription => {
                         Ok(crate::stt::start_transcription(cache, offline, stop)?.0)
                     }
