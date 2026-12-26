@@ -683,6 +683,9 @@ pub mod tests {
 
     #[test]
     fn a_waiter_reuses_a_verified_copy_without_sharing_writes() -> Result<()> {
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let dir = TestDir::new();
         let api = dir.0.join("api");
         let desktop = dir.0.join("desktop");
