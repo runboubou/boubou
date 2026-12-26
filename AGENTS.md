@@ -1,26 +1,23 @@
 # Repository rules
 
-- Write repository content and GitHub metadata in English; check authored text before publishing. Model input languages are unrestricted.
-- Keep secrets, recordings, transcripts and personal diagnostics out of commits.
-- Preserve unrelated work. Editing current text does not erase history; deleting GitHub content/repositories or rewriting Git history requires specific authorization.
+- Write and proofread repository content and GitHub metadata in English. Model inputs may use any language.
+- Keep secrets, recordings, transcripts and personal diagnostics out of commits. Preserve unrelated work. Get explicit permission to delete GitHub content (including repositories) or rewrite Git history.
 
-## Writing
+## Writing and distribution
 
-- Write for humans: lead with the result, command or decision. Keep only what the reader needs to act.
-- Give each fact one home and link to details. Omit repeated explanations, task logs, historical snapshots and speculative plans.
-- Keep README focused on getting started. Describe changes, relevant failures and verification in the pull request.
-- Preserve upstream license texts unchanged in distributed artifacts; obtain pinned, verified copies during packaging instead of maintaining source copies.
+- Lead with the result, command or decision. State each fact once and link to details. Omit logs, historical snapshots and speculative plans. Keep the README focused on getting started.
+- Package verified, pinned copies of upstream licenses unchanged. Fetch them during packaging instead of keeping source copies.
 
 ## Engineering
 
-- BouBou provides general infrastructure. Apps own their prompts, tools, offers and decisions about effects. Keep app policy and fixed tool counts out of shared interfaces. Check actual transport and model capacity where each resource is used. A new app or a larger catalogue should need no protocol change.
+- BouBou provides reusable infrastructure. Apps own prompts, tools, offers and effect decisions. Keep app policy and fixed tool counts out of shared interfaces. Check actual transport and model limits where each resource is used. New apps and larger catalogs should require no protocol changes.
+- Keep code small and specific to the Rust runtime and supported platforms. Avoid speculative infrastructure.
+- Maintain Specs for general BouBou features as public issues here with the `[SPEC]` prefix and `Spec` type. Omit internal plans and private links. Report vulnerabilities privately per [SECURITY.md](SECURITY.md).
+- Link the relevant Spec in each implementation PR. Describe behavior, interface, asset and privacy changes, relevant failures and verification.
 
-- Keep code small, direct and specific to this Rust/macOS runtime. Add no speculative infrastructure.
-- Create and maintain Specs for general BouBou features as public issues here. Start the title with `[SPEC]` and select the `Spec` issue type.
-- Omit internal plans and links to private resources. Follow [SECURITY.md](SECURITY.md) to report vulnerabilities privately.
-- Link the relevant Spec in each implementation pull request. Explain material behavior, interface, asset and privacy changes in the pull request description.
-- Test changed behavior and important failures with ordinary Rust tests. CI does not establish real microphone/model acceptance.
-- Keep Rust tests that need private access in the owning module. Use `#[cfg(test)]` for inline tests or a separate test module such as `tests.rs` or `host_tests.rs`. Split large suites by behavior into private child modules.
-- Keep shared fixtures close to their callers, usually in the nearest common parent. Reuse the `test-support` feature for fixtures shared across crates. Do not widen production visibility for tests.
-- Reserve each package's top-level `tests/` directory for integration tests of public APIs and binaries. When `lib.rs` or `main.rs` sits beside `Cargo.toml`, give internal test directories a different name to avoid Cargo's automatic discovery.
-- Run the checks in [.github/workflows/quality.yml](.github/workflows/quality.yml). Review the final diff and current checks before merging; self-review is sufficient unless GitHub requires approval.
+## Testing and review
+
+- Cover changed behavior and important failures with Rust tests. CI alone cannot verify real microphones or models.
+- Keep private tests in their owning module under `#[cfg(test)]`. Split large suites by behavior into private child modules. Share fixtures in the nearest common parent or across crates via `test-support`. Never widen production visibility for tests.
+- Reserve package-level `tests/` for public API and binary integration tests. When `lib.rs` or `main.rs` sits beside `Cargo.toml`, give internal test directories another name to avoid Cargo discovery.
+- Run [Quality checks](.github/workflows/quality.yml). Review the final diff and current checks before merging. Self-review suffices unless GitHub requires approval.
