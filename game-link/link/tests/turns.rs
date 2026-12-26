@@ -231,6 +231,39 @@ fn a_new_turn_can_race_response_created_without_losing_its_reply() {
 }
 
 #[test]
+fn only_the_users_own_stop_is_marked_for_the_runner() {
+    let stop = [Some("boubou-stopped")];
+    for (end, expected) in [
+        ("hold", &stop[..]),
+        ("cancel", &stop),
+        ("turn", &[None]),
+        ("event", &[None]),
+        ("status", &[None]),
+    ] {
+        let mut game = Game::new(talk(), vec![FOLLOW_CALL]);
+        game.turn("g1", 1, "Follow me.");
+        assert_eq!(game.runner.responses, 1);
+        match end {
+            "hold" => game.link.speech(game.now),
+            "cancel" => game.append(json!({"t":"cancel","gen":2})),
+            "turn" => game.append(
+                json!({"t":"turn","id":"g2","gen":2,"input":"Come.","state":{},"offered":[]}),
+            ),
+            "event" => game.append(json!({"t":"event","id":"g2","gen":2,"kind":"door","facts":{}})),
+            _ => game.append(
+                json!({"t":"status","ack":0,"gen":2,"paused":false,"state":{},"offered":[]}),
+            ),
+        }
+        game.link.read(&game.file, game.now);
+        let cancels: Vec<_> = (game.link.out.runner.iter())
+            .filter(|event| event["type"] == "response.cancel")
+            .map(|event| event["event_id"].as_str())
+            .collect();
+        assert_eq!(cancels, expected, "{end}");
+    }
+}
+
+#[test]
 fn a_missing_cancel_acknowledgement_ends_the_link_without_another_request() {
     let mut game = Game::new(talk(), vec![text_reply("Discard.")]);
     game.ask("a");

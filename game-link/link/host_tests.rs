@@ -1,5 +1,6 @@
 //! One mailbox conversation on a scripted host, on every platform.
 mod ownership;
+mod playback;
 mod recovery;
 mod settings;
 mod shared_folder;
@@ -260,6 +261,16 @@ fn hello(epoch: &str) -> Value {
         "tools": [], "voices": {}, "fallback": {"no_answer": ["What?"], "refused": ["No."]}})
 }
 
+fn v2(mut line: Value) -> Value {
+    line["v"] = json!(2);
+    line
+}
+
+fn first_turn(epoch: &str) -> Value {
+    json!({"v": 2, "e": epoch, "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
+        "state": {}, "offered": []})
+}
+
 fn status(epoch: &str, s: u64, ack: u64) -> Value {
     json!({"v": 1, "e": epoch, "s": s, "t": "status", "ack": ack, "gen": 0, "paused": false,
         "state": {}, "offered": []})
@@ -280,214 +291,6 @@ fn until(
         }
         assert!(Instant::now() < deadline, "{:?}", mailbox.host());
         std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-#[test]
-fn an_embedded_host_serves_only_its_requested_text_session() {
-    use crate::{GameLink, owner::MailboxWriter};
-
-    #[cfg(unix)]
-    if crate::test_support::passed_alone() {
-        return;
-    }
-    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
-    let claim = || MailboxWriter::claim_in(&data.0).unwrap();
-    let mut link = GameLink::with_owner(&mailbox.0, "example", claim().unwrap()).unwrap();
-    assert!(claim().is_none());
-    let mut host = Scripted::default();
-    let epoch = "k3h9x0qa";
-    let mut greeting = hello(epoch);
-    greeting["talk_key"] = json!(true);
-    greeting["profiles"] = json!([boubou_runtime::offered::default_profile()]);
-    app(&mailbox, 2, [greeting]);
-    assert_eq!(link.poll(None).unwrap(), None);
-    app(&mailbox, 2, [status(epoch, 2, 0)]);
-    let profile = link.poll(None).unwrap().unwrap();
-    assert_eq!(profile, boubou_runtime::offered::default_profile());
-    assert_eq!(
-        link.poll(Some(("unrelated", &mut host))).unwrap(),
-        Some(profile)
-    );
-    assert!(host.sent.is_empty());
-
-    let mut wait = |wanted: fn(&Value) -> bool| {
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            link.poll(Some((profile, &mut host))).unwrap();
-            if let Some(m) = mailbox.host().into_iter().find(wanted) {
-                break m;
-            }
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    let ready = wait(|m| m["t"] == "welcome" && m["text"] == true);
-    assert_eq!(ready["voice"], false);
-    let ack = ready["s"].as_u64().unwrap();
-    app(&mailbox, 2, [status(epoch, 3, ack), turn(4)]);
-    let say = wait(|m| m["t"] == "say" && m["final"] == true);
-    assert_eq!(say["text"], "Hello.");
-    assert_eq!(host.restarts, [true]);
-    assert!(host.sent.iter().all(|e| e.get("key").is_none()));
-    drop(link);
-    assert!(claim().is_some());
-}
-
-#[test]
-fn a_rejected_session_returns_the_embedded_host_before_choosing_another_model() {
-    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
-    let owner = crate::owner::MailboxWriter::claim_in(&data.0)
-        .unwrap()
-        .unwrap();
-    let mut link = crate::GameLink::with_owner(&mailbox.0, "example", owner).unwrap();
-    let mut host = Scripted {
-        withheld: true,
-        ..Scripted::default()
-    };
-    let epoch = "k3h9x0qa";
-    let mut greeting = hello(epoch);
-    greeting["profiles"] = json!(["kokoro:82m", boubou_runtime::offered::default_profile()]);
-    app(&mailbox, 2, [greeting]);
-    link.poll(None).unwrap();
-    app(&mailbox, 2, [status(epoch, 2, 0)]);
-    let profile = link.poll(None).unwrap().unwrap();
-    link.poll(Some((profile, &mut host))).unwrap();
-    let rejected = &host.sent[0]["event_id"];
-    assert!(rejected.is_string());
-    host.events.clear();
-    host.events
-        .push_back(json!({"type":"error","error":{"event_id": rejected}}));
-    host.withheld = false;
-    assert_eq!(link.poll(Some((profile, &mut host))).unwrap(), None);
-    assert_eq!(host.restarts, [true, false]);
-    assert_eq!(link.poll(None).unwrap(), None);
-}
-
-#[test]
-fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
-    let mailbox = Mailbox::new();
-    let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
-    let welcomed = |epoch: &'static str| {
-        move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
-    };
-
-    mailbox.app(&[hello("k3h9x0qa")]);
-    let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
-    assert_eq!(welcome["model"], "Qwen3.5-4B");
-    assert_eq!(welcome["tier"], "T1");
-    assert_eq!(welcome["voice"], false);
-    assert_eq!(host.restarts, [true]);
-    assert!(game.linked());
-
-    mailbox.app(&[
-        status("k3h9x0qa", 2, 1),
-        json!({"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
-            "state": {}, "offered": []}),
-    ]);
-    let say = until(&mut game, &mut host, &mailbox, |m| {
-        m["t"] == "say" && m["final"] == true
-    });
-    assert_eq!(
-        (&say["turn"], &say["text"]),
-        (&json!("g1"), &json!("Hello."))
-    );
-    assert_eq!(host.played, [1, -2]);
-    assert_eq!(host.finished, [2], "the end follows the speech");
-    // The speaker also learns of an end that the link itself has no use for.
-    for status in ["incomplete", "cancelled", "failed"] {
-        host.events.push_back(
-            json!({"type": "response.done", "response": {"id": "old", "status": status}}),
-        );
-    }
-    game.tick_with(&mut host, false).unwrap();
-    assert_eq!(host.finished, [2; 4]);
-    assert_eq!(host.shown.concat().matches("Hello.").count(), 1);
-    // Without voice there is no key to press.
-    assert!(!host.shown.concat().contains("to talk to the game"));
-
-    let silenced = host.silenced;
-    mailbox.app(&[hello("m4j0y1rb")]);
-    until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
-    assert_eq!(host.restarts, [true, true]);
-    assert!(host.silenced > silenced);
-
-    // Neither the launcher secret nor an old message reaches the next game.
-    let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
-    assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
-}
-
-#[test]
-fn an_app_in_a_given_folder_itself_is_welcomed_and_answered() {
-    let mailbox = Mailbox::new();
-    let mut host = Scripted::default();
-    // Without a home folder, the test stays out of the real mailboxes.
-    let folders = Mailboxes::configured(
-        include_str!("mailboxes.json"),
-        None,
-        vec![mailbox.0.clone()],
-    );
-    let mut game = Game::new(folders, Ready::windows(false)).unwrap();
-    mailbox.app(&[hello("k3h9x0qa")]);
-    until(&mut game, &mut host, &mailbox, |m| {
-        m["t"] == "welcome" && m["text"] == true
-    });
-    app(&mailbox, 1, [status("k3h9x0qa", 2, 1), turn(3)]);
-    let say = until(&mut game, &mut host, &mailbox, |m| {
-        m["t"] == "say" && m["final"] == true
-    });
-    assert_eq!(say["text"], "Hello.");
-}
-
-#[test]
-fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut() {
-    for expected in ["completed", "interrupted", "text_only"] {
-        let mailbox = Mailbox::new();
-        let mut host = Scripted {
-            playing: true,
-            no_speaker: expected == "text_only",
-            ..Scripted::default()
-        };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
-        let epoch = "k3h9x0qa";
-        let mut greeting = hello(epoch);
-        greeting.as_object_mut().unwrap().remove("fallback");
-        greeting["decision_turns"] = json!(true);
-        app(&mailbox, 2, [greeting]);
-        let welcome = until(&mut game, &mut host, &mailbox, |m| {
-            m["decision_turns"] == true
-        });
-        assert_eq!(welcome["decision_model"], "disabled");
-        app(
-            &mailbox,
-            2,
-            [status(epoch, 2, welcome["s"].as_u64().unwrap()), turn(3)],
-        );
-        let say = until(&mut game, &mut host, &mailbox, |m| {
-            m["t"] == "say" && m["final"] == true
-        });
-        assert_eq!(host.played, [1, -2]);
-        let mut ack = status(epoch, 4, say["s"].as_u64().unwrap());
-        ack["gen"] = json!(1);
-        app(&mailbox, 2, [ack]);
-        game.beat = Instant::now();
-        until(&mut game, &mut host, &mailbox, |m| {
-            m["t"] == "status" && m["ack"] == 4
-        });
-        assert!(mailbox.host().iter().all(|m| m["t"] != "delivery"));
-        if expected == "interrupted" {
-            app(&mailbox, 2, [json!({"e":epoch,"s":5,"t":"cancel","gen":2})]);
-        } else {
-            host.playing = false;
-        }
-        let delivery = until(&mut game, &mut host, &mailbox, |m| m["t"] == "delivery");
-        assert_eq!(delivery["status"], expected);
-        assert_eq!(delivery["b"], welcome["b"]);
-        assert_eq!(delivery["say"], say["s"]);
-        for key in ["turn", "e", "gen"] {
-            assert_eq!(delivery[key], say[key]);
-        }
     }
 }
 
@@ -655,34 +458,6 @@ fn away(game: &mut Game, ms: u64) {
     }
 }
 
-#[cfg(windows)]
-#[test]
-fn a_report_hides_the_short_name_of_the_home_folder() {
-    // This account's own names. Windows may keep no short one, which then equals the long one.
-    let home = dirs::home_dir().unwrap();
-    let short = short(&home).unwrap();
-    assert_eq!(short.canonicalize().unwrap(), home.canonicalize().unwrap());
-    let user = short.file_name().unwrap().to_string_lossy();
-    let text = format!(
-        "{} {} {user}, {}",
-        home.join("Zomboid").display(),
-        short.join("Zomboid").display(),
-        user.to_lowercase()
-    );
-    assert_eq!(
-        anonymous(&text),
-        "~\\Zomboid ~\\Zomboid <user>, <user>",
-        "{text}"
-    );
-
-    // Names that do not depend on this account.
-    let text = r"C:\Users\JOHNSM~1\Zomboid c:\\users\\johnsm~1\\mods JOHNSM~10";
-    assert_eq!(
-        without(text, Path::new(r"C:\Users\JOHNSM~1")),
-        r"~\Zomboid c:\\users\\<user>\\mods JOHNSM~10"
-    );
-}
-
 /// A desktop game that has answered its ready welcome. Also returns the welcome's `s`. The
 /// game's next message is its fourth.
 fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
@@ -828,4 +603,189 @@ impl DesktopKeyFixture {
         self.game.key_accepted();
         s
     }
+}
+
+#[test]
+fn an_embedded_host_serves_only_its_requested_text_session() {
+    use crate::{GameLink, owner::MailboxWriter};
+
+    #[cfg(unix)]
+    if crate::test_support::passed_alone() {
+        return;
+    }
+    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
+    let claim = || MailboxWriter::claim_in(&data.0).unwrap();
+    let mut link = GameLink::with_owner(&mailbox.0, "example", claim().unwrap()).unwrap();
+    assert!(claim().is_none());
+    let mut host = Scripted::default();
+    let epoch = "k3h9x0qa";
+    let mut greeting = hello(epoch);
+    greeting["talk_key"] = json!(true);
+    greeting["profiles"] = json!([boubou_runtime::offered::default_profile()]);
+    app(&mailbox, 2, [greeting]);
+    assert_eq!(link.poll(None).unwrap(), None);
+    app(&mailbox, 2, [status(epoch, 2, 0)]);
+    let profile = link.poll(None).unwrap().unwrap();
+    assert_eq!(profile, boubou_runtime::offered::default_profile());
+    assert_eq!(
+        link.poll(Some(("unrelated", &mut host))).unwrap(),
+        Some(profile)
+    );
+    assert!(host.sent.is_empty());
+
+    let mut wait = |wanted: fn(&Value) -> bool| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            link.poll(Some((profile, &mut host))).unwrap();
+            if let Some(m) = mailbox.host().into_iter().find(wanted) {
+                break m;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ready = wait(|m| m["t"] == "welcome" && m["text"] == true);
+    assert_eq!(ready["voice"], false);
+    let ack = ready["s"].as_u64().unwrap();
+    app(&mailbox, 2, [status(epoch, 3, ack), turn(4)]);
+    let say = wait(|m| m["t"] == "say" && m["final"] == true);
+    assert_eq!(say["text"], "Hello.");
+    assert_eq!(host.restarts, [true]);
+    assert!(host.sent.iter().all(|e| e.get("key").is_none()));
+    drop(link);
+    assert!(claim().is_some());
+}
+
+#[test]
+fn a_rejected_session_returns_the_embedded_host_before_choosing_another_model() {
+    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
+    let owner = crate::owner::MailboxWriter::claim_in(&data.0)
+        .unwrap()
+        .unwrap();
+    let mut link = crate::GameLink::with_owner(&mailbox.0, "example", owner).unwrap();
+    let mut host = Scripted {
+        withheld: true,
+        ..Scripted::default()
+    };
+    let epoch = "k3h9x0qa";
+    let mut greeting = hello(epoch);
+    greeting["profiles"] = json!(["kokoro:82m", boubou_runtime::offered::default_profile()]);
+    app(&mailbox, 2, [greeting]);
+    link.poll(None).unwrap();
+    app(&mailbox, 2, [status(epoch, 2, 0)]);
+    let profile = link.poll(None).unwrap().unwrap();
+    link.poll(Some((profile, &mut host))).unwrap();
+    let rejected = &host.sent[0]["event_id"];
+    assert!(rejected.is_string());
+    host.events.clear();
+    host.events
+        .push_back(json!({"type":"error","error":{"event_id": rejected}}));
+    host.withheld = false;
+    assert_eq!(link.poll(Some((profile, &mut host))).unwrap(), None);
+    assert_eq!(host.restarts, [true, false]);
+    assert_eq!(link.poll(None).unwrap(), None);
+}
+
+#[test]
+fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted::default();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
+    let welcomed = |epoch: &'static str| {
+        move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
+    };
+
+    mailbox.app(&[hello("k3h9x0qa")]);
+    let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
+    assert_eq!(welcome["model"], "Qwen3.5-4B");
+    assert_eq!(welcome["tier"], "T1");
+    assert_eq!(welcome["voice"], false);
+    assert_eq!(host.restarts, [true]);
+    assert!(game.linked());
+
+    mailbox.app(&[
+        status("k3h9x0qa", 2, 1),
+        json!({"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
+            "state": {}, "offered": []}),
+    ]);
+    let say = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(
+        (&say["turn"], &say["text"]),
+        (&json!("g1"), &json!("Hello."))
+    );
+    assert_eq!(host.played, [1, -2]);
+    assert_eq!(host.finished, [2], "the end follows the speech");
+    // The speaker also learns of an end that the link itself has no use for.
+    for status in ["incomplete", "cancelled", "failed"] {
+        host.events.push_back(
+            json!({"type": "response.done", "response": {"id": "old", "status": status}}),
+        );
+    }
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(host.finished, [2; 4]);
+    assert_eq!(host.shown.concat().matches("Hello.").count(), 1);
+    // Without voice there is no key to press.
+    assert!(!host.shown.concat().contains("to talk to the game"));
+
+    let silenced = host.silenced;
+    mailbox.app(&[hello("m4j0y1rb")]);
+    until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
+    assert_eq!(host.restarts, [true, true]);
+    assert!(host.silenced > silenced);
+
+    // Neither the launcher secret nor an old message reaches the next game.
+    let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
+    assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
+}
+
+#[test]
+fn an_app_in_a_given_folder_itself_is_welcomed_and_answered() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted::default();
+    // Without a home folder, the test stays out of the real mailboxes.
+    let folders = Mailboxes::configured(
+        include_str!("mailboxes.json"),
+        None,
+        vec![mailbox.0.clone()],
+    );
+    let mut game = Game::new(folders, Ready::windows(false)).unwrap();
+    mailbox.app(&[hello("k3h9x0qa")]);
+    until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["text"] == true
+    });
+    app(&mailbox, 1, [status("k3h9x0qa", 2, 1), turn(3)]);
+    let say = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(say["text"], "Hello.");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_report_hides_the_short_name_of_the_home_folder() {
+    // This account's own names. Windows may keep no short one, which then equals the long one.
+    let home = dirs::home_dir().unwrap();
+    let short = short(&home).unwrap();
+    assert_eq!(short.canonicalize().unwrap(), home.canonicalize().unwrap());
+    let user = short.file_name().unwrap().to_string_lossy();
+    let text = format!(
+        "{} {} {user}, {}",
+        home.join("Zomboid").display(),
+        short.join("Zomboid").display(),
+        user.to_lowercase()
+    );
+    assert_eq!(
+        anonymous(&text),
+        "~\\Zomboid ~\\Zomboid <user>, <user>",
+        "{text}"
+    );
+
+    // Names that do not depend on this account.
+    let text = r"C:\Users\JOHNSM~1\Zomboid c:\\users\\johnsm~1\\mods JOHNSM~10";
+    assert_eq!(
+        without(text, Path::new(r"C:\Users\JOHNSM~1")),
+        r"~\Zomboid c:\\users\\<user>\\mods JOHNSM~10"
+    );
 }
