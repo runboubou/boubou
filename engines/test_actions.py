@@ -13,7 +13,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import nltk
 from openai.types.realtime.conversation_item import (
@@ -851,16 +851,10 @@ class Decisions(unittest.TestCase):
         user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next."}]}
         items = [{"type": "function_call", "name": "old", "call_id": "x", "arguments": "{}"},
                  {"type": "function_call_output", "call_id": "x", "output": "Confirmed."}, user]
-        messages = [{"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "x"}]},
-                    {"role": "assistant", "content": "", "tool_calls": [{"id": "y"}]},
-                    {"role": "tool", "tool_call_id": "x", "name": "old", "content": "Confirmed."},
-                    {"role": "user", "content": "Next."}]
-        before = json.dumps([items, messages])
+        before = json.dumps(items)
         self.assertEqual(actions._decision_input(items), [
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": context}]}, user])
-        self.assertEqual(actions._decision_input(messages), [
-            {"role": "assistant", "content": "Checking."}, {"role": "user", "content": context}, messages[-1]])
-        self.assertEqual(json.dumps([items, messages]), before)
+        self.assertEqual(json.dumps(items), before)
 
     def test_required_and_named_prompts_stay_the_same(self):
         rules = ("\n\nReturn a single JSON object. Its only key is the requested function name, its value the "
@@ -885,13 +879,8 @@ class Decisions(unittest.TestCase):
         model = SimpleNamespace(model_name="qwen", _extra_body=None, _reasoning_kwargs=dict)
         sent = actions._private_request(model, items, [LOOKUP, TALK], "assisted")["input"]
         self.assertEqual(sent[0]["content"][0]["text"], rule + prompt)
-        model.tokenizer = Mock()
-        messages = [{"role": item["role"], "content": item["content"][0]["text"]} for item in items]
-        model.tokenizer.apply_chat_template.side_effect = lambda messages, **_: messages[0]["content"]
-        self.assertEqual(actions.mlx_prompt(model, messages, [LOOKUP, TALK], "assisted"),
-                         rule + prompt + actions.MLX_PREFIX)
 
-    def test_a_model_server_gets_a_system_message_as_an_mlx_model_does(self):
+    def test_a_model_server_gets_a_system_message_as_a_local_model_does(self):
         chat = Chat(10)
         for item in (make_user_message("Hello"), make_assistant_message("Hi"), make_system_message("The bridge is shut.")):
             chat.add_item(item)
@@ -899,205 +888,6 @@ class Decisions(unittest.TestCase):
         self.assertIn("The bridge is shut.", json.dumps(items))
         self.assertEqual([(item["role"], item["content"][0]["text"]) for item in items],
                          [(message["role"], message["content"]) for message in chat.to_transformers_chat()])
-
-    def test_mlx_native_requires_lossless_tool_blocks(self):
-        from speech_to_speech.LLM import language_model as lm
-
-        def native(text):
-            ctx = lm.StreamContext(raw_generated_text=text, function_tools=[lm.FunctionTool(**LOOKUP)],
-                                   block_regex=lm.build_block_regex(), enter_code=lm.ENTER_CODE, end_code=lm.END_CODE)
-            ctx._boubou_finished = True
-            chunks, _, _ = lm.BaseLanguageModelHandler._process_printable_text(None, text, None, [], ctx)
-            return actions.mlx(None, lambda *_: chunks, [LOOKUP], "auto", lambda: False,
-                               SimpleNamespace(to_transformers_chat=list), None, None, ctx, None, None)
-
-        first = "<code>lookup(1)</code>"
-        second = '<tool_call>{"name":"lookup","arguments":{"n":2}}</tool_call>'
-        self.assertEqual([json.loads(t.arguments) for chunk in native(first + second) for t in chunk.tools],
-                         [{"n": 1}, {"n": 2}])
-        prefixed = "<code>function lookup(n=7)</code>"
-        self.assertEqual(self.mlx_reply([prefixed], [LOOKUP]), ("", [("lookup", {"n": 7})]))
-        for bad in ('<code>lookup(n=1,n=9)</code>', '<code>lookup(1,target=9)</code>',
-                    '<code>function lookup(n=1,n=9)</code>', '<code>ignore lookup(n=1)</code>',
-                    second.replace('"n":2', '"n":1,"n":9'), second.replace('"n":2', '"n":1,"target":9'),
-                    '<tool_call>{"name":"lookup","arguments":"{\\"n\\":1,\\"n\\":9}"}</tool_call>',
-                    '<code>lookup(n=2)', '<tool_call>{"name":"lookup"'):
-            with self.subTest(block=bad), self.assertRaises(ValueError):
-                next(native(first + bad))
-
-    def mlx_reply(self, pieces, tools, *, modality="audio", finished=True, cut_off=False, markup=False):
-        """Stream text through the pinned MLX parser. Returns the spoken text and the calls, None if it fails."""
-        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
-        from speech_to_speech.LLM import language_model as lm
-
-        class Model(lm.BaseLanguageModelHandler):
-            cancel_scope = speculative_turns = _mlx_generation_stream = None
-            stop_event, stream_batch_sentences = Mock(is_set=lambda: False), 1
-
-            def __init__(self):
-                pass
-
-            def _load_model(self, *args):
-                pass
-
-            def _generate(self, chat, language, gen, ctx, config, response):
-                yield from self._stream_tokens(iter(pieces), gen, language, ctx, config, response)
-                ctx._boubou_finished, ctx._boubou_cut_off = finished, cut_off
-
-        ctx = lm.StreamContext(function_tools=[lm.FunctionTool(**tool) for tool in tools],
-                               block_regex=lm.build_block_regex(), enter_code=lm.ENTER_CODE, end_code=lm.END_CODE)
-        response = RealtimeResponseCreateParams(output_modalities=[modality])
-        text, calls, model = "", [], Model()
-        # As voice.speak_by_sentence() does on a Mac.
-        with (patch.object(lm, "sent_tokenize_preserving_markdown_code", lambda text, _: actions.speech_pieces(text)),
-              patch.object(lm, "find_json_tool_call_end", lm.find_json_tool_call_end),
-              patch.object(lm, "parse_json_tool_call_block", lm.parse_json_tool_call_block)):
-            actions.read_text_calls(lm)
-            try:
-                for chunk in actions.mlx(model, model._generate, tools, "auto" if tools else "none", lambda: False,
-                                         SimpleNamespace(to_transformers_chat=list), None, None, ctx, None, response):
-                    text += chunk.text or ""
-                    calls += [(call.name, json.loads(call.arguments)) for call in chunk.tools]
-                text += ctx.printable_text
-            except (ValueError, actions.UnusableCall):
-                calls = None
-        if not markup:
-            self.assertNotRegex(text, r"[<>]|tool_call|function|parameter")
-        return text.strip(), calls
-
-    def test_mlx_text_form_calls_at_every_chunk_boundary(self):
-        call = "<tool_call>\n<function=talk>\n</function>\n</tool_call>"
-        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
-        native = '<tool_call>\n{"name": "lookup", "arguments": {"n": 2}}\n</tool_call>'
-        said = "One moment."
-        text = f"{said}\n\n{call}\n{lookup}\n{native}"
-        expected = (said, [("talk", {}), ("lookup", {"n": 7}), ("lookup", {"n": 2})])
-        for modality in ("audio", "text"):
-            self.assertEqual(self.mlx_reply(list(text), [LOOKUP, TALK], modality=modality), expected)
-            for at in range(len(text) + 1):
-                with self.subTest(modality=modality, at=at):
-                    reply = self.mlx_reply([text[:at], text[at:]], [LOOKUP, TALK], modality=modality)
-                    self.assertEqual(reply, expected)
-        self.assertEqual(self.mlx_reply([call], [LOOKUP, TALK]), ("", [("talk", {})]))
-
-    def test_mlx_text_form_arguments_follow_the_schema(self):
-        properties = {
-            "text": {"type": "string"}, "n": {"type": "integer"}, "x": {"type": "number", "maximum": 0.3},
-            "on": {"type": "boolean"}, "where": {"$ref": "#/$defs/side"},
-            "list": {"type": "array", "items": {"type": "integer"}},
-            "place": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
-            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "any": {},
-        }
-        tool = dict(LOOKUP, parameters={"type": "object", "properties": properties, "additionalProperties": False,
-                                        "$defs": {"side": {"enum": ["left", "right", 5]}}})
-
-        def reply(*pairs):
-            block = "".join(f"<parameter={name}>\n{text}\n</parameter>\n" for name, text in pairs)
-            _, calls = self.mlx_reply([f"<tool_call>\n<function=lookup>\n{block}</function>\n</tool_call>"], [tool])
-            return calls and calls[0][1]
-
-        for name, text, value in (
-                ("text", "7", "7"), ("text", "true", "true"), ("text", "None", "None"), ("text", "", ""),
-                ("text", '"Hi"', '"Hi"'), ("text", ' 5" tall,\n<b>café</b>\\ ', ' 5" tall,\n<b>café</b>\\ '),
-                ("text", "<code>x()</code>", "<code>x()</code>"),
-                ("text", "vector<function<int()>> <parameter>", "vector<function<int()>> <parameter>"),
-                ("n", "-7", -7), ("x", "0.3", 0.3), ("on", "true", True), ("on", "False", False),
-                ("where", "left", "left"), ("where", "5", 5), ("list", "[1, 2]", [1, 2]),
-                ("place", '{"x": 1}', {"x": 1}),
-                ("note", "None", None), ("note", "null and void", "null and void"), ("any", "5", 5),
-                ("any", "five", "five")):
-            with self.subTest(name=name, text=text):
-                self.assertEqual(reply((name, text)), {name: value})
-        self.assertEqual(reply(("n", "1"), ("text", "2")), {"n": 1, "text": "2"})
-        for name, text in (("n", "seven"), ("n", "1.5"), ("n", "true"), ("n", '"7"'), ("n", ""),
-                           ("x", "0.4"), ("x", "NaN"), ("on", "yes"), ("where", "up"), ("list", '["a"]'),
-                           ("place", "{}"), ("place", '{"x": 1, "x": 2}'), ("other", "1"), ("text", "</parameter>"),
-                           ("text", "</tool_call> Hello there. How are you?")):
-            with self.subTest(name=name, text=text):
-                self.assertIsNone(reply((name, text)))
-        self.assertIsNone(reply(("n", "1"), ("n", "1")))
-
-    def test_mlx_unusable_text_form_call_is_refused(self):
-        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
-        for block in (lookup.replace("=lookup", "=other"), lookup.replace("=lookup", "=look"),
-                      lookup.replace("=n>", "=m>"), lookup.replace("\n7\n", "\n</parameter>\n<parameter=n>\n7\n"),
-                      lookup.replace("</function>", ""), lookup.replace("</parameter>", ""),
-                      lookup.replace("</function>", "x</function>"),
-                      "<tool_call>\n<function=lookup>\n</function>\n</tool_call>",
-                      "<tool_call>\n<function=talk\n</function>\n</tool_call>", "<tool_call>open the gate</tool_call>"):
-            for text in (block, "One moment. " + block, lookup + block, block + lookup):
-                with self.subTest(text=text):
-                    self.assertIsNone(self.mlx_reply(list(text), [LOOKUP, TALK])[1])
-            # Nothing after the block is spoken.
-            text = block + " Done. The gate is open."
-            self.assertEqual(self.mlx_reply(list(text), [LOOKUP, TALK]), ("", None))
-
-    def test_mlx_reply_with_only_an_unusable_call_does_not_complete(self):
-        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
-        for block in ('<tool_call>{"name": "other", "arguments": {}}</tool_call>', '<tool_call>{"name": "lookup"',
-                      "<tool_call>[]</tool_call>", "<code>other()</code>", "<code>lookup(n=", "<code", *(
-                          lookup[:end] for end in (len("<tool_call>"), 40, len(lookup) - 1))):
-            for text in (block, "One moment. " + block):
-                with self.subTest(text=text):
-                    self.assertIsNone(self.mlx_reply(list(text), [LOOKUP])[1])
-        # Without tools, copied markup is dropped. It fails a reply that has nothing else.
-        native = '<tool_call>{"name": "lookup", "arguments": {"n": 7}}</tool_call>'
-        for block in (lookup, native, "<code>lookup(n=7)</code>"):
-            self.assertEqual(self.mlx_reply(list("It is open. " + block), []), ("It is open.", []))
-            self.assertEqual(self.mlx_reply(list(block), []), ("", None))
-        # A reply that is reported as cut off keeps that status. Any other unfinished call fails.
-        for text in (lookup[:40], "One moment. " + lookup[:40]):
-            self.assertEqual(self.mlx_reply(list(text), [LOOKUP], finished=False, cut_off=True)[1], [])
-            self.assertIsNone(self.mlx_reply(list(text), [LOOKUP], finished=False)[1])
-        # So does one whose call was complete, but the call is not released.
-        self.assertEqual(self.mlx_reply(list(lookup), [LOOKUP], finished=False, cut_off=True), ("", []))
-        self.assertIsNone(self.mlx_reply(list(lookup), [LOOKUP], finished=False)[1])
-        # All its words are kept.
-        reply = f"Sure. {lookup} It is red. It is blue. {lookup} It is gre"
-        for modality in ("audio", "text"):
-            for pieces in (list(reply), [reply]):
-                text, calls = self.mlx_reply(pieces, [LOOKUP], modality=modality, finished=False, cut_off=True)
-                self.assertEqual(("".join(text.split()), calls), ("Sure.Itisred.Itisblue.Itisgre", []))
-        # Tags outside a block are never spoken.
-        for tools in ([], [LOOKUP]):
-            for text in ("<function=lookup>\n</function>", "Sure.\n</tool_call>", "One. <function=lookup> Two. Three."):
-                self.assertIsNone(self.mlx_reply(list(text), tools)[1])
-        self.assertEqual(self.mlx_reply(["No calls ", "here."], [LOOKUP]), ("No calls here.", []))
-
-    def test_mlx_stray_markup_around_a_call_is_refused(self):
-        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
-        native = '<tool_call>{"name": "lookup", "arguments": {"n": 7}}</tool_call>'
-        code = "<code>lookup(n=7)</code>"
-        for modality in ("audio", "text"):
-            for block in (lookup, native, code):
-                for stray in ("</tool_call>", "</function>\n</tool_call>", lookup.removeprefix("<tool_call>\n"),
-                              "</tool_call>\n" + native, "<parameter=n>7</parameter> Done. Bye.",
-                              "</parameter> Done. Bye."):
-                    for tools, said in (([LOOKUP], ""), ([], "It is open. ")):
-                        with self.subTest(modality=modality, block=block, stray=stray, tools=bool(tools)):
-                            text = f"{said}{block}\n{stray}"
-                            self.assertEqual(self.mlx_reply([text], tools, modality=modality), ("", None))
-                            said, calls = self.mlx_reply(list(text), tools, modality=modality, markup=True)
-                            self.assertIsNone(calls)
-                            self.assertNotRegex(said, "[=>]|Done")
-                self.assertEqual(self.mlx_reply(list(block + " Done."), [LOOKUP], modality=modality),
-                                 ("Done.", [("lookup", {"n": 7})]))
-
-    def test_mlx_nothing_is_spoken_after_an_unusable_call(self):
-        for block in ('<tool_call>{"name": "other", "arguments": {}}</tool_call>', "<tool_call>[]</tool_call>",
-                      '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>', "<code>other()</code>"):
-            text = block + " Done. The gate is open. Bye."
-            for modality in ("audio", "text"):
-                for pieces in (list(text), [text]):
-                    with self.subTest(block=block, modality=modality, pieces=len(pieces)):
-                        self.assertEqual(self.mlx_reply(pieces, [LOOKUP], modality=modality), ("", None))
-                self.assertEqual(self.mlx_reply(["One moment. ", *text], [LOOKUP], modality=modality),
-                                 ("One moment.", None))
-
-    def test_mlx_reply_without_tools_can_mention_other_tags(self):
-        for text in ('Use this. <pre><code class="js">x</code></pre> Ok.', "In F#, write f <| x. That works.",
-                     "End it with </code>. That works.", "Use vector<function<int()>> here. That works."):
-            self.assertEqual(self.mlx_reply(list(text), [], modality="text", markup=True), (text, []))
 
     def test_decimal_limits_match_the_numbers_on_the_wire(self):
         def parse(number, **limits):
@@ -1121,61 +911,6 @@ class Decisions(unittest.TestCase):
                         '{"lookup":{"n":1,"n":2}}', '{"talk":{},"talk":{}}', 'null', '{"talk":{}} more'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse(invalid)
-
-    def test_mlx_decision_that_ended_by_itself_can_lack_only_closing_brackets(self):
-        from speech_to_speech.LLM import language_model as lm
-
-        save = {"type": "function", "name": "save", "parameters": {
-            "type": "object", "required": ["story"], "additionalProperties": False, "properties": {
-                "story": {"type": "string"}, "pages": {"type": "integer"}, "final": {"type": "boolean"},
-                "tags": {"type": "array", "items": {"type": "string"}}, "place": {"type": "object"}}}}
-
-        def decide(text, choice="assisted", *, reason="stop", cap=9000, cancelled=False):
-            """What mlx() makes of a generated text, one token per character."""
-            def tokens(*_, **options):
-                for at, char in enumerate(text[2:], 1):  # The runner writes the first two itself.
-                    yield SimpleNamespace(text=char, finish_reason=reason if at == len(text) - 2 else None)
-
-            model = SimpleNamespace(
-                model=None, _generation_lock=MagicMock(), gen_kwargs={"max_new_tokens": cap},
-                tokenizer=SimpleNamespace(apply_chat_template=lambda *_, **options: "", encode=list),
-                _check_stop=lambda *_: False, _finish_mlx_generation=lambda iterator: None)
-            ctx = SimpleNamespace(tools=[], printable_text="", turn_id=None, turn_revision=None)
-            chat = SimpleNamespace(to_transformers_chat=lambda: [{"role": "user", "content": "Save it."}])
-            with (patch.object(lm, "mlx_stream_generate", tokens, create=True),
-                  patch.object(lm, "MLXLockContext", MagicMock()), patch.object(actions, "mlx_keys")):
-                chunks = list(actions.mlx(model, None, [save], choice, lambda: cancelled, chat, None, None, ctx,
-                                          None, None))
-            self.assertEqual([call for chunk in chunks for call in chunk.tools], ctx.tools)
-            return [json.loads(call.arguments) for call in ctx.tools] or ctx.printable_text
-
-        story = 'The keeper wrote "{[" and \\ in his log.\n' * 60
-        whole = json.dumps({"save": {"story": story}})
-        for choice in ("assisted", "required"):
-            for text in (whole, whole[:-1], whole[:-1] + "\n", whole[:-2]):
-                with self.subTest(choice=choice, end=text[-3:]):
-                    self.assertEqual(decide(text, choice), [{"story": story}])
-        for end, value in ((',"tags":["a"', {"tags": ["a"]}), (',"tags":[]', {"tags": []}),
-                           (',"place":{"at":["sea"', {"place": {"at": ["sea"]}}), (',"final":true', {"final": True}),
-                           (',"pages":2}', {"pages": 2})):
-            with self.subTest(end=end):
-                self.assertEqual(decide('{"save":{"story":"x"' + end), [{"story": "x", **value}])
-        self.assertEqual(decide('{"?":"Which story?"'), "Which story?")
-
-        start = '{"save":{"story":"x"'
-        for bad in (whole[:-3], '{"save":{"story":"x\\"', '{"save":{"story":"x}', '{"save":{"story":',
-                    '{"save":{"story"', '{"save":{', '{"save":{}', '{"save"', '{"', start + ",",
-                    start + ',"final"', start + ',"final":', start + ',"final":tru', start + ',"pages":2',
-                    start + ',"pages":"2"', start + ',"tags":[', start + ',"tags":["a",', start + ',"tags":["a"}',
-                    start + ',"place":{', start + ',"other":"y"', start + ',"story":"y"',
-                    start + '},"save":{"story":"y"}', start + "} Done", start + "]", whole + "}",
-                    whole + whole[:-1], '{"other":{"story":"x"}', '{"?":"Which', '{"?":"<tool_call>"'):
-            with self.subTest(bad=bad[-30:]), self.assertRaises(ValueError):
-                decide(bad)
-        for options in ({"cap": len(whole) - 3}, {"reason": "length"}, {"reason": None}):
-            with self.subTest(options), self.assertRaises(ValueError):
-                decide(whole[:-1], **options)
-        self.assertEqual(decide(whole[:-1], cancelled=True), "")
 
     def test_a_cut_spoken_answer_keeps_its_whole_characters(self):
         asked = SimpleNamespace(session=SimpleNamespace(max_output_tokens=60))
@@ -1258,8 +993,8 @@ class SpeechPieces(unittest.TestCase):
         yield from lm.BaseOpenAICompatibleHandler._consume_events(
             model, (lm.TextDelta(text=delta) for delta in deltas), lm._GenState(), turn)
 
-    def mlx_loop(self, deltas, tools=()):
-        """Speak streamed text through the loop that a Mac uses. A call comes out as its name."""
+    def local_loop(self, deltas, tools=()):
+        """Speak streamed text through the loop of a local Transformers model. A call comes out as its name."""
         from speech_to_speech.LLM import language_model as lm
 
         class Model(lm.BaseLanguageModelHandler):
@@ -1286,7 +1021,7 @@ class SpeechPieces(unittest.TestCase):
             for name in ("sent_tokenize_preserving_markdown_code", "remove_markdown", "remove_unspeechable"):
                 self.enterContext(patch.object(module, name, str))
         voice.speak_by_sentence()
-        return self.openai_loop, self.mlx_loop
+        return self.openai_loop, self.local_loop
 
     @staticmethod
     def stream(deltas):
@@ -1431,39 +1166,6 @@ class SpeechPieces(unittest.TestCase):
                 with self.assertRaisesRegex((AttributeError, RuntimeError), name):
                     install()
 
-    def test_a_batch_option_of_the_user_wins(self):
-        from speech_to_speech.s2s_pipeline import parse_arguments
-
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
-            root = Path(folder)
-            (root / "models.json").write_text(json.dumps([
-                {"path": f"hub/models--{repo}/snapshots/pinned/config.json", **owner} for repo, owner in (
-                    ("mlx-community--parakeet-tdt-0.6b-v3", {}), ("mlx-community--Qwen3.5-4B-4bit", {}),
-                    ("gradium--phonon-31m-en", {"profile": "phonon:31m-en"}))]))
-            options = voice.arguments("phonon:31m-en", root / "cache", root / "models.json", root)
-        for extra, size in (([], 1), (["--stream-batch-sentences", "3"], 3)):
-            parsed = str(parse_arguments([*options, *extra]))
-            self.assertIn(f"stream_batch_sentences': {size}", parsed)
-            self.assertIn("max_trailing_silence_ms': 120", parsed)
-
-    def test_chattts_streams_every_sentence_of_a_piece(self):
-        calls = []
-
-        class Chat:
-            def infer(self, text, stream=False, lang=None, split_text=True, params_infer_code=None):
-                calls.append((text, stream, split_text))
-
-        self.addCleanup(os.chdir, os.getcwd())
-        with tempfile.TemporaryDirectory() as work, \
-                patch.dict(sys.modules, ChatTTS=SimpleNamespace(Chat=Chat)):
-            voice.chattts(work)
-            chat = object.__new__(sys.modules["ChatTTS"].Chat)
-            os.chdir("/")
-        chat.infer("Okay. Here it is.", params_infer_code=None, stream=True)
-        chat.infer("Okay. Here it is.")
-        chat.infer("Okay. Here it is.", stream=True, split_text=True)
-        self.assertEqual([call[1:] for call in calls], [(True, False), (False, True), (True, True)])
-
 
 class SpokenDigits(unittest.TestCase):
     def test_phone_numbers_and_codes_become_words(self):
@@ -1514,11 +1216,6 @@ class SpokenDigits(unittest.TestCase):
             for end in range(1, len(text) + 1):
                 *ready, _ = actions.speech_pieces(text[:end])
                 self.assertIn(ready, ([], [f"The number to call is {number}."]))
-
-    def test_chattts_keeps_the_zero(self):
-        with patch.dict(sys.modules, num2words=SimpleNamespace(num2words=lambda number: f"<{number}>")):
-            self.assertEqual(voice.spell_numbers("Call 555-0142 at 5% off."),
-                             "Call five five five, zero one four two at <5> percent off.")
 
     def test_an_interrupted_reply_keeps_the_words_heard_and_the_written_number(self):
         from speech_to_speech.api.openai_realtime.handlers import response
@@ -1776,7 +1473,7 @@ def ready():
     assert nltk.download is blocked
     # The packaged model on Linux must not wait for this import.
     assert "speech_to_speech.LLM.language_model" not in sys.modules
-    # Every reply is split in one of these, and `transformers` and `mlx-lm` are imported only now.
+    # Every reply is split in one of these, and `transformers` is imported only now.
     from speech_to_speech.LLM import base_openai_compatible_language_model, language_model
     for llm in (base_openai_compatible_language_model, language_model):
         assert llm.sent_tokenize_preserving_markdown_code("I am here. Go on. It is", llm.sent_tokenize) == [
@@ -1835,8 +1532,6 @@ voice.run("serve", "test", "cache", "manifest", prepare=lambda *_: ([], ready())
                     tts_supported_languages=session,
                     tts_language_capabilities=SpeechLanguageCapabilities(languages=codes))), language)
 
-        self.assertEqual(languages(KOKORO_NATIVE_LANGUAGES, backend="mlx"),
-                         ["en", "es", "fr", "hi", "it", "ja", "pt", "zh"])
         self.assertEqual(languages(KOKORO_NATIVE_LANGUAGES, backend="kokoro"), ["en", "es", "fr", "it", "pt"])
         self.assertEqual(languages({"en", "zh"}, "en"), ["en"])
         self.assertEqual(languages(None, session={"de", "en", "na"}), ["de", "en"])

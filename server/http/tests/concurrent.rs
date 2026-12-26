@@ -18,7 +18,7 @@ fn worker(folder: &Path, realtime: bool) -> Server {
         .arg("r");
     let (patience, stopped) = (Duration::from_secs(8), AtomicBool::new(false));
     if realtime {
-        Server::start(command, patience, false, &stopped).unwrap().0
+        Server::launch(command, patience, &stopped).unwrap()
     } else {
         Server::start_transcription(command, patience, &stopped).unwrap()
     }
@@ -171,71 +171,4 @@ fn a_file_is_transcribed_on_its_own_worker_while_realtime_talks() {
         assert_eq!(free, 0, "a worker process is left");
     }
     fs::remove_dir_all(root).unwrap();
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> {
-    use crate::test_support::{loaded_reader, passed_alone, responding_to_speech};
-    use boubou_runtime::{Cancelled, models::catalog};
-    if responding_to_speech()? || passed_alone() {
-        return Ok(());
-    }
-    let binding = catalog::speech(POCKET, None).unwrap();
-    let model = Model::Speech(binding);
-    for failure in ["dirty", "no audio", "cancel"] {
-        let root = cache();
-        let runtime = Arc::new(Runtime::with_workers(
-            &root,
-            vec![(model, loaded_reader()?)],
-        ));
-        let service = Service::Local(runtime.clone(), None);
-        let door = Door::bind(0, &root, None, service, None, false, true, Ink::default())?;
-        let link = &door.links.here;
-        let post = |text, stream| {
-            let body = serde_json::json!({"model": POCKET, "input": text, "response_format": "pcm", "stream": stream}).to_string();
-            format!(
-                "POST /v1/audio/speech HTTP/1.1\r\nHost: {}\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                address(link),
-                key(link),
-                body.len()
-            )
-        };
-        let read = |text, stream| request(link, &post(text, stream));
-        let first = read("clean", true);
-        assert!(first.contains("Boubou-Backend: xn\r\n"));
-        assert!(first.ends_with("2\r\n\x01\x02\r\n0\r\n\r\n"));
-        // A legacy HTTP caller cannot take the idle native worker.
-        assert!(runtime.run(model, None, &AtomicBool::new(false)).is_err());
-        assert!(read("clean", false).ends_with("Content-Length: 2\r\n\r\n\x01\x02"));
-        match failure {
-            "dirty" => {
-                let cut = read(failure, true);
-                assert!(cut.starts_with("HTTP/1.1 200 ") && cut.ends_with("2\r\n\x01\x02\r\n"));
-            }
-            "no audio" => api_error(&read(failure, true), 500, "inference_failed"),
-            _ => {
-                // Queue the entire request and EOF before the gateway reads anything.
-                // Dispatching "no audio" would retire this healthy worker.
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-                let mut client = TcpStream::connect(listener.local_addr()?)?;
-                client.write_all((post("no audio", false) + &"\r\n".repeat(2048)).as_bytes())?;
-                client.shutdown(Shutdown::Write)?;
-                accept(listener.accept()?.0, &door.desk.upgrade().unwrap())?;
-                assert!(runtime.state(model).1);
-
-                let left = std::cell::Cell::new(false);
-                let reading = runtime.speak(binding, "clean", &|| {
-                    ensure!(!left.replace(true), Cancelled);
-                    Ok(())
-                });
-                assert!(reading.err().unwrap().is::<Cancelled>());
-            }
-        }
-        assert!(!runtime.state(model).1);
-        drop(door);
-        fs::remove_dir_all(root)?;
-    }
-    Ok(())
 }

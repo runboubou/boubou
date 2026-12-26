@@ -1,19 +1,26 @@
 //! Dispatch a validated local request to one model. Public credentials terminate here.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod realtime;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+mod runner;
 mod speech;
 use super::*;
-use crate::{
-    host::chat,
-    input::{self, MODEL_ERROR},
-};
+use crate::input::{self, MODEL_ERROR};
 use boubou_runtime::{
     Runtime,
-    models::catalog::{CLONER, DETECTOR, Model, RECOGNIZER, components},
+    models::catalog::{CLONER, DETECTOR, DETECTOR_BACKEND, Model},
     voices::registry::Registered,
     workers::pool::Unavailable,
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use native::describe;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use runner::describe;
 use serde_json::{Value, json};
+
+const BACKEND_ERROR: &str = "Choose a backend offered for this model.";
 
 pub(super) struct Request<'a, 'h> {
     pub runtime: &'a Runtime,
@@ -37,18 +44,23 @@ impl Drop for Working<'_> {
 fn models(runtime: &Runtime, files: Option<Beside>) -> Vec<Value> {
     let mut data = Vec::new();
     if files.is_none() {
-        data.push(input::model(DETECTOR, "detection", true, true));
+        let mut item = input::model(DETECTOR, "detection", true, true);
+        item["operations"]["detection"] = json!({
+            "default_backend": DETECTOR_BACKEND,
+            "backends": [{"id": DETECTOR_BACKEND, "installed": true, "loaded": true}]
+        });
+        data.push(item);
     }
     for model in Model::supported() {
-        if files.is_some_and(|allowed| match model {
-            Model::Speech(_) => !allowed.speech,
-            Model::Transcription => !allowed.transcription,
-            Model::Realtime(_) | Model::PrivateVoice => true,
+        let op = model.operation();
+        if files.is_some_and(|allowed| match op {
+            "speech" => !allowed.speech || model == Model::PrivateVoice,
+            "transcription" => !allowed.transcription,
+            _ => true,
         }) {
             continue;
         }
         let (installed, loaded) = runtime.state(model);
-        let op = model.operation();
         let item = if let Some(pos) = data.iter().position(|item| item["id"] == model.id()) {
             let item = &mut data[pos];
             // The summary describes the default. Keep every backend's state below.
@@ -62,33 +74,42 @@ fn models(runtime: &Runtime, files: Option<Beside>) -> Vec<Value> {
             data.push(input::model(model.id(), op, installed, loaded));
             data.last_mut().unwrap()
         };
-        if let Model::Speech(binding) = model {
-            let operation = &mut item["operations"]["speech"];
-            if operation.is_null() {
-                *operation = json!({"default_backend": binding.backend, "backends": []});
-            }
-            let backends = operation["backends"].as_array_mut().unwrap();
-            backends.push(json!({
-                "id": binding.backend, "installed": installed, "loaded": loaded,
+        let mut backend = match model {
+            Model::Speech(binding) => json!({
+                "id": binding.backend,
                 "default_voice": binding.voice, "voices": [binding.voice],
                 "formats": ["pcm", "wav"], "sample_rate_hz": 24000, "channels": 1,
                 "incremental": true, "max_input_chars": MAX_INPUT_CHARS
-            }));
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            {
-                backends.last_mut().unwrap()["max_audio_seconds"] =
-                    boubou_runtime::tts::MAX_AUDIO_SECONDS.into();
-            }
+            }),
+            _ => describe(model, item),
+        };
+        if backend.is_null() {
+            continue;
         }
-        if let Model::Realtime(id) = model {
-            let (stt, llm, tts) = components(id);
-            item["components"] = json!({"tts": tts, "stt": stt, "llm": llm});
-            let offered = boubou_runtime::offered::Conversation::app(id).voices;
-            item["realtime_voices"] =
-                json!(offered.choices().map(|(id, _)| id).collect::<Vec<_>>());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if op == "speech" {
+            backend["max_audio_seconds"] = boubou_runtime::tts::MAX_AUDIO_SECONDS.into();
         }
+        backend["installed"] = installed.into();
+        backend["loaded"] = loaded.into();
+        let operation = &mut item["operations"][op];
+        if operation.is_null() {
+            *operation = json!({"default_backend": backend["id"], "backends": []});
+        }
+        operation["backends"].as_array_mut().unwrap().push(backend);
     }
     data
+}
+
+/// The model and backend that a form names. An error is the field to correct.
+fn choice<'a>(form: &form::Form<'a>) -> Result<(&'a str, Option<&'a str>), &'static str> {
+    let named = |name: &str| form.fields.get(name).copied();
+    let model = named("model").filter(|id| !id.trim().is_empty());
+    let backend = named("backend");
+    if backend.is_some_and(|id| id.trim().is_empty()) {
+        return Err("backend");
+    }
+    Ok((model.ok_or("model")?, backend))
 }
 
 impl Request<'_, '_> {
@@ -108,23 +129,38 @@ impl Request<'_, '_> {
         )
     }
 
+    fn complete(
+        &self,
+        stream: &mut impl Write,
+        kind: &str,
+        backend: &str,
+        body: &str,
+    ) -> Result<()> {
+        let headers = format!("{}Boubou-Backend: {backend}\r\n", self.cors);
+        respond(stream, "200 OK", kind, &headers, Some(body))
+    }
+
     fn invalid(&self, stream: &mut impl Write, (code, detail): (&str, &str)) -> Result<()> {
         self.send(
             stream,
             "400 Bad Request",
-            json!({"error":{"type":"invalid_request_error","message":detail,"code":code}}),
+            json!({"error":{"type":"invalid_request_error","message":detail,"code":code,"param":null}}),
         )
     }
 
     fn failure(&self, stream: &mut impl Write, error: anyhow::Error) -> Result<()> {
         match error.downcast_ref::<Unavailable>() {
             None if error.is::<boubou_runtime::Cancelled>() => {
+                if !self.desk.closing() {
+                    // The client has left.
+                    return Ok(());
+                }
                 Refusal::ShuttingDown.send(stream, self.cors, false)
             }
             Some(Unavailable::Busy) => Refusal::Busy.send(stream, self.cors, false),
             Some(Unavailable::Capacity) => {
                 let error = json!({"code":"insufficient_capacity", "type":"server_error",
-                    "message":"The model set exceeds local capacity."});
+                    "message":"The model set exceeds local capacity.", "param":null});
                 self.send(stream, "503 Service Unavailable", json!({"error": error}))
             }
             None => Refusal::RunnerUnavailable.send(stream, self.cors, false),
@@ -151,7 +187,12 @@ impl Request<'_, '_> {
         match route {
             Route::Capabilities => {
                 let cloner = self.files.is_none() && Model::select("speech", CLONER).is_some();
-                let mut details = input::capabilities(RECOGNIZER, cloner, self.files.is_none());
+                let recognizer = Model::supported()
+                    .find(|model| model.operation() == "transcription")
+                    .map_or("", Model::id);
+                let mut details = input::capabilities(recognizer, cloner, self.files.is_none());
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                native::capabilities(&mut details);
                 if boubou_runtime::models::catalog::speech(
                     boubou_runtime::models::POCKET_SPEECH_PROFILE,
                     None,
@@ -176,14 +217,7 @@ impl Request<'_, '_> {
                 return self.send(&mut client, "200 OK", list);
             }
             Route::Voices => return self.voices(&mut client, query),
-            Route::Realtime => {
-                let fields =
-                    form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "key");
-                let Some(model) = Model::realtime(fields) else {
-                    return self.invalid(&mut client, MODEL_ERROR);
-                };
-                return self.realtime(client, model);
-            }
+            Route::Realtime => return self.realtime(client, query),
             Route::Transcriptions | Route::Speech => {}
         }
         if let Some(id) = path.strip_prefix("/v1/audio/voices/") {
@@ -210,8 +244,16 @@ impl Request<'_, '_> {
             Ok(body) => body,
             Err(end) => return finish(end, &mut client, self.socket, self.cors),
         };
+        if let Some((field, _)) = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k != "key")
+        {
+            return self.bad(
+                &mut client,
+                &field,
+                "Send audio options in the request body.",
+            );
+        }
         if path == "/v1/audio/speech" {
-            return self.speech(client, kind, query, &body);
+            return self.speech(client, kind, &body);
         }
         self.recording(client, path, kind, &body)
     }
@@ -229,16 +271,44 @@ impl Request<'_, '_> {
                 ("invalid_audio", "Send a multipart file and its model."),
             );
         };
-        let model = form.fields.get("model").copied().unwrap_or("");
         if path == "/v1/audio/detections" {
+            let (model, backend) = match choice(&form) {
+                Ok(choice) => choice,
+                Err(field) => return self.bad(&mut client, field, "Specify a non-empty value."),
+            };
+            let known = |name: &&String| matches!(name.as_str(), "model" | "backend");
+            if let Some(name) = form.fields.keys().find(|name| !known(name)) {
+                return self.bad(&mut client, name, "Unsupported detection option.");
+            }
+            let backend = match boubou_runtime::models::catalog::detection(model, backend) {
+                Ok(id) => id,
+                Err(error) => return self.unsupported(&mut client, error),
+            };
             return match input::detection(model, form.file) {
-                Ok(spans) => self.send(&mut client, "200 OK", spans),
+                Ok(spans) => {
+                    let spans = spans.to_string();
+                    self.complete(&mut client, "application/json", backend, &spans)
+                }
                 Err(error) => self.invalid(&mut client, error),
             };
         }
         if path == "/v1/audio/voices" {
+            let model = form.fields.get("model").copied().unwrap_or("");
             if model != CLONER || Model::select("speech", model).is_none() {
                 return self.invalid(&mut client, MODEL_ERROR);
+            }
+            if form.fields.contains_key("backend") {
+                return self.unsupported(
+                    &mut client,
+                    boubou_runtime::models::catalog::Unsupported::Backend,
+                );
+            }
+            if let Some(name) = form
+                .fields
+                .keys()
+                .find(|k| !matches!(k.as_str(), "model" | "text" | "language" | "consent"))
+            {
+                return self.bad(&mut client, name, "Unsupported registration option.");
             }
             let (Some(text), Some(lang)) = (form.fields.get("text"), form.fields.get("language"))
             else {
@@ -271,16 +341,7 @@ impl Request<'_, '_> {
                 json!({"id":reg.id,"model":CLONER,"voice_key":reg.token}),
             );
         }
-        if model != RECOGNIZER {
-            return self.invalid(&mut client, MODEL_ERROR);
-        }
-        self.post(
-            client,
-            Model::Transcription,
-            &form.replace_model(MODEL),
-            kind,
-            None,
-        )
+        self.transcription(client, kind, &form)
     }
 
     fn post(
@@ -291,7 +352,7 @@ impl Request<'_, '_> {
         kind: &str,
         voice: Option<Arc<Registered>>,
     ) -> Result<()> {
-        let share = voice.as_ref().map(|v| &v.share);
+        let share = voice.as_deref();
         let stop = &self.desk.cancelled;
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
@@ -308,7 +369,7 @@ impl Request<'_, '_> {
         if share.is_some_and(|s| !s.on()) {
             return Refusal::VoiceUnavailable.send(&mut client, self.cors, false);
         }
-        let api = chat::api(lease.worker(), None, profile(model), false)?;
+        let api = Api::new(lease.worker())?;
         let path = self.parsed.path.unwrap().split('?').next().unwrap();
         let post = upload::Post::buffered(&api, path, kind, body.len(), share);
         let end = post.relay(&mut client, self.socket, body, self.cors, stop);
@@ -316,63 +377,6 @@ impl Request<'_, '_> {
             lease.release()
         }
         finish(end?, &mut client, self.socket, self.cors)
-    }
-
-    fn realtime(&self, mut client: impl Stream + 'static, model: Model) -> Result<()> {
-        let Some(working) = self.begin() else {
-            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
-        };
-        let stop = &self.desk.cancelled;
-        let lease = match self.runtime.run(model, None, &self.desk.closing) {
-            Ok(lease) => lease,
-            Err(error) => return self.failure(&mut client, error),
-        };
-        // Finish draining before a discarded lease waits for its worker to exit.
-        let _working = working;
-        let api = chat::api(lease.worker(), None, profile(model), false)?;
-        if !api
-            .idle(&self.desk.closing, Instant::now() + CONFIRMING)
-            .unwrap_or(false)
-        {
-            if self.desk.closing() {
-                return Refusal::ShuttingDown.send(&mut client, self.cors, false);
-            }
-            return Refusal::RunnerUnavailable.send(&mut client, self.cors, false);
-        }
-        let Ok(runner) = api.connect() else {
-            return Refusal::RunnerUnavailable.send(&mut client, self.cors, false);
-        };
-        let request = realtime_request(&api, "", self.parsed.headers);
-        let protocol = protocols(self.parsed.headers).any(|name| name == "realtime");
-        let mut visitor = Stamped::new(
-            client,
-            (!self.cors.is_empty()).then_some(API_CORS.as_bytes()),
-            Some(protocol),
-        );
-        visitor.model = Some(model.id());
-        let result = relay(
-            visitor,
-            self.socket,
-            runner,
-            request,
-            self.early.to_vec(),
-            None,
-            &self.desk.closing,
-            &self.desk.ink,
-        );
-        if api.idle(stop, Instant::now() + CONFIRMING).unwrap_or(false) {
-            lease.release()
-        }
-        result
-    }
-}
-
-fn profile(model: Model) -> Profile {
-    Profile {
-        id: model.id(),
-        tools: matches!(model, Model::Realtime(_)),
-        decision_model: false,
-        beside: Beside::ALL,
     }
 }
 
@@ -385,8 +389,18 @@ pub(super) fn finish(
     let refuse = |why: Refusal, stream: &mut _| why.send(stream, cors, false);
     match end {
         upload::End::Done => Ok(()),
-        upload::End::BadFraming => refuse(Refusal::Framing, stream),
-        upload::End::TooLarge => refuse(Refusal::BodyTooLarge, stream),
+        upload::End::BadFraming | upload::End::TooLarge => {
+            refuse(
+                if matches!(end, upload::End::TooLarge) {
+                    Refusal::BodyTooLarge
+                } else {
+                    Refusal::Framing
+                },
+                stream,
+            )?;
+            let _ = finish_refused_upload(socket);
+            Ok(())
+        }
         upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, stream),
         upload::End::Stalled => Ok(()),
         upload::End::Unavailable => refuse(Refusal::RunnerUnavailable, stream),

@@ -1,45 +1,26 @@
 //! Pocket English on xn's f32 CPU backend. The host passes only read-only
 //! descriptors and a private socket. No model search, network or audio device.
+#[path = "../frames.rs"]
+mod frames;
 mod protocol;
 mod text;
+#[path = "../worker.rs"]
+mod worker;
 
 use anyhow::{Context, Result, bail, ensure};
-use protocol::{END, FAILED, FRAME_BYTES, IDLE, MAX_TEXT_BYTES, READY, header, parse};
+use protocol::{FRAME_BYTES, MAX_TEXT_BYTES, READY};
 use ptts::{
     flow_lm::{FlowLMState, NormalRng, StepInput},
     plan::{Chunk, EosPolicy},
     transformer::{LayerAttentionState, StreamingMHAState, StreamingTransformerState},
     tts_model::{TTSConfig, TTSModel, TTSState},
 };
-use sha2::{Digest, Sha256};
-use std::{
-    env,
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    process::ExitCode,
-};
+use std::{env, process::ExitCode};
 use xn::{CPU, CpuDevice, Tensor, Unquantized, nn::VB};
 
 type Cpu = Unquantized<f32, CpuDevice>;
 type Voice = StreamingTransformerState<f32, CpuDevice>;
 const FRAME_RATE: f64 = 12.5;
-
-// Check the bytes we actually decode, even if the file changed after publication.
-fn read_asset(args: &mut impl Iterator<Item = String>) -> Result<Vec<u8>> {
-    let fd: u32 = args.next().context("Missing file")?.parse()?;
-    let size: u64 = args.next().context("Missing size")?.parse()?;
-    let digest = args.next().context("Missing digest")?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    File::open(format!("/dev/fd/{fd}"))?
-        .take(size + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == size
-            && data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)) == digest,
-        "Invalid asset"
-    );
-    Ok(bytes)
-}
 
 // Stock voices contain a filled K/V prefix in each attention layer, not
 // the speaker embeddings accepted by the generic ptts voice loader.
@@ -90,17 +71,31 @@ struct Pocket {
     voice: Voice,
 }
 
+fn tokenizer(bytes: &[u8], config: &TTSConfig) -> Result<ptts::tok::Tok> {
+    let spec: serde_json::Value = serde_json::from_slice(bytes)?;
+    let model = &spec["model"];
+    ensure!(
+        model["type"] == "Unigram"
+            && model["vocab"]
+                .as_array()
+                .is_some_and(|entries| entries.len() == config.flow_lm.n_bins),
+        "Tokenizer does not match the voice model"
+    );
+    Ok(ptts::tok::Tok::from_bytes(bytes)?)
+}
+
 impl Pocket {
     fn load() -> Result<Self> {
         let mut args = env::args().skip(1);
         let config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
-        let tokenizer = ptts::tok::Tok::from_bytes(&read_asset(&mut args)?)?;
-        let voice = voice(&read_asset(&mut args)?, &config)?;
+        let tokenizer = tokenizer(&worker::asset(&mut args, true)?.1, &config)?;
+        let voice = voice(&worker::asset(&mut args, true)?.1, &config)?;
         let weights = VB::from_bytes_with_key_map(
-            vec![read_asset(&mut args)?],
+            vec![worker::asset(&mut args, true)?.1],
             CPU,
             ptts::loader::remap_key,
         )?;
+        ensure!(args.next().is_none(), "Unexpected speech resource");
         let model = TTSModel::load(
             &weights.root(),
             Box::new(tokenizer),
@@ -214,45 +209,18 @@ impl Pocket {
     }
 }
 
-fn serve() -> Result<()> {
-    let mut channel = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fd/4")?;
-    xn::set_num_threads(4);
-    let pocket = Pocket::load()?;
-    channel.write_all(READY)?;
-    loop {
-        let mut request = [0; 8];
-        channel.read_exact(&mut request)?;
-        let (job, size) = parse(request);
-        ensure!(
-            (1..=MAX_TEXT_BYTES).contains(&(size as usize)),
-            "Invalid text size"
-        );
-        let mut input = vec![0; size as usize];
-        channel.read_exact(&mut input)?;
-        let result = pocket.speak(std::str::from_utf8(&input)?, |pcm| {
-            channel.write_all(&header(job, pcm.len() as u32))?;
-            channel.write_all(pcm)?;
-            Ok(())
-        });
-        if result.is_err() {
-            channel.write_all(&header(job, FAILED))?;
-            return result;
-        }
-        channel.write_all(&header(job, END))?;
-        drop(input);
-        channel.write_all(&header(job, IDLE))?;
-    }
-}
-
 fn main() -> ExitCode {
-    if serve().is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    worker::main(|| {
+        xn::set_num_threads(4);
+        let pocket = Pocket::load()?;
+        worker::serve(READY, MAX_TEXT_BYTES, |input, job| {
+            let result = pocket.speak(std::str::from_utf8(input)?, |pcm| {
+                ensure!(!job.cancelled(), "Cancelled");
+                job.send(pcm)
+            });
+            if job.cancelled() { Ok(()) } else { result }
+        })
+    })
 }
 
 #[cfg(test)]
@@ -262,6 +230,15 @@ mod tests {
         Dtype,
         tensor::{TensorView, serialize},
     };
+
+    #[test]
+    fn a_valid_tokenizer_for_a_different_vocabulary_is_not_a_match() -> Result<()> {
+        let config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
+        let other=br#"{"version":"1.0","added_tokens":[],"model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["a",-1.0]]}}"#;
+        ptts::tok::Tok::from_bytes(other)?;
+        assert!(tokenizer(other, &config).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stock_voices_use_the_filled_key_and_value_planes_in_every_layer() -> Result<()> {

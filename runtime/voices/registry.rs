@@ -10,7 +10,10 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// The most voices one service holds at once.
@@ -26,8 +29,15 @@ pub struct Registration {
 
 /// An enrolled voice. It holds no credential, so whoever is handed one cannot open others.
 pub struct Registered {
-    pub share: super::Share,
+    pub(crate) runner: String,
+    on: AtomicBool,
     folder: Folder,
+}
+
+impl Registered {
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
 }
 
 /// A private folder that is removed with everything in it when dropped.
@@ -97,8 +107,12 @@ impl Registry {
             voice.reader == crate::profiles::Reader::Qwen,
             "Unsupported reference language"
         );
+        let (code, language) = voice.language;
         let voice = Arc::new(Registered {
-            share: super::Share::with_id(&voice, id.clone())?,
+            runner: json!({
+                "id": id, "code": code, "language": language.to_lowercase(), "files": voice.files()?,
+            }).to_string(),
+            on: AtomicBool::new(true),
             folder,
         });
         voices.insert(
@@ -127,7 +141,7 @@ impl Registry {
             return false;
         }
         let entry = voices.remove(id).expect("the entry was just found");
-        entry.voice.share.revoke();
+        entry.voice.on.store(false, Ordering::Release);
         drop(voices);
         let _ = fs::remove_dir_all(&entry.voice.folder.0);
         true
@@ -171,24 +185,24 @@ mod tests {
         let theirs = registry.enroll(&wav, "你好。", "zh").unwrap();
         assert_ne!(mine.token, theirs.token);
         let held = registry.get(&mine.id, &mine.token).unwrap();
-        assert_eq!(held.share.voice().language.0, "en");
+        let runner: serde_json::Value = serde_json::from_str(&held.runner).unwrap();
+        assert_eq!(runner["code"], "en");
         assert!(registry.get(&mine.id, &theirs.token).is_none());
         assert!(registry.get(&theirs.id, &mine.token).is_none());
 
-        let files = held.share.voice().files().unwrap();
-        let recording = Path::new(files[0]["path"].as_str().unwrap());
+        let recording = Path::new(runner["files"][0]["path"].as_str().unwrap());
         assert_eq!(mode(recording.parent().unwrap()), 0o700);
         assert_eq!(mode(recording), 0o600);
 
         // Another token cannot revoke it. Its own token revokes it while it is in use.
         assert!(!registry.revoke(&mine.id, &theirs.token));
         assert!(registry.revoke(&mine.id, &mine.token));
-        assert!(!held.share.on());
-        assert!(held.share.voice().changed());
+        assert!(!held.on());
+        assert!(!recording.exists());
         assert!(registry.get(&mine.id, &mine.token).is_none());
         assert!(!registry.revoke(&mine.id, &mine.token));
         let other = registry.get(&theirs.id, &theirs.token).unwrap();
-        assert!(other.share.on() && !other.share.voice().changed());
+        assert!(other.on() && other.folder.0.join("voice.wav").is_file());
 
         // At capacity, enrollment fails until a voice is revoked.
         for _ in 1..CAPACITY {
@@ -213,6 +227,8 @@ mod tests {
             (&wav[..wav.len() / 2], "Hello.", "en"),
             (wav.as_slice(), " ", "en"),
             (wav.as_slice(), "Hello.", "xx"),
+            (wav.as_slice(), "Hello.", "th"),
+            (wav.as_slice(), "Hello.", "yue"),
         ] {
             assert!(
                 registry.enroll(wav, text, language).is_err(),

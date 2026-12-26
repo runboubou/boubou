@@ -1,15 +1,18 @@
 //! Verify, prepare and start the requested local models.
 use super::catalog::Model;
-use crate::workers::unix::{PrivateApi, Server};
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+use crate::workers::unix::PrivateApi;
+use crate::workers::unix::Server;
 mod incremental;
 mod local;
 use crate::models::{decision, integrity};
 pub use crate::profiles::{
-    LANGUAGES, OMNIVOICE, Reader, VOXCPM, base, clones, packaged, reader, release_dir, whisper,
+    LANGUAGES, OMNIVOICE, Reader, VOXCPM, clones, packaged, reader, release_dir,
 };
-pub use crate::stt::{TranscriptionBackend, start_transcription};
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub use crate::stt::start_transcription;
 use crate::voices::selection::language;
-pub use crate::voices::selection::{CLONE, Voices, speech, uses_packaged_llm, voices};
+pub use crate::voices::selection::{CLONE, Voices, uses_packaged_llm, voices};
 use crate::{
     assets,
     profiles::{self, Download},
@@ -17,11 +20,12 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use local::speech_worker;
+pub(crate) use local::native_worker;
 pub(crate) use local::{Inventory, bundled, interpreter, prepare_model, reserve};
-pub use local::{desktop_root, fetch_desktop, reserve_conversation};
+pub use local::{desktop_root, reserve_conversation};
 use local::{host, prepare_bundled};
 use serde::Deserialize;
+#[cfg(test)]
 use serde_json::json;
 use std::{
     env,
@@ -59,7 +63,7 @@ enum Host {
 }
 
 impl Host {
-    /// The packaged script, beside the runner manifest, that serves the conversation.
+    /// The script beside the runner manifest for this host.
     fn entry(&self) -> &'static str {
         match self {
             Self::Mac { .. } => "mac.py",
@@ -271,7 +275,6 @@ fn verified_models(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Preparation {
     Full,
-    WhisperOnly,
     PocketSpeech,
     ParakeetOnly,
 }
@@ -325,9 +328,6 @@ fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
     match (host, preparation) {
         (Host::Mac { .. }, Preparation::ParakeetOnly | Preparation::PocketSpeech) => {
             anyhow::bail!("This preparation requires the Linux modular runtime.")
-        }
-        (Host::Cuda { .. }, Preparation::WhisperOnly) => {
-            anyhow::bail!("Whisper-only preparation requires the macOS modular runtime.")
         }
         _ => Ok(()),
     }
@@ -398,6 +398,7 @@ fn prepare_selected(
     Ok((installed, paths))
 }
 
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) fn private_command(
     installed: &Path,
     entry: &Path,
@@ -427,28 +428,11 @@ pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Pa
     let dir = release_dir()?;
     let runner = runner(&dir)?;
     let root = cache.join("qwen");
-    let preset = profiles::preset(id);
-    let name = |pick: fn(&profiles::Preset) -> &'static str, fallback: &str| {
-        preset.map_or_else(|| fallback.to_owned(), |preset| pick(preset).to_owned())
-    };
-    let mut parts = vec![
-        progress::Part {
-            name: name(|p| p.stt, "Speech-to-text"),
+    let mut parts =
+        ["Speech-to-text", "Language model", "Voice", "Speech engine"].map(|name| progress::Part {
+            name: name.into(),
             files: Vec::new(),
-        },
-        progress::Part {
-            name: name(|p| p.llm, "Language model"),
-            files: Vec::new(),
-        },
-        progress::Part {
-            name: name(|p| p.tts, "Voice"),
-            files: Vec::new(),
-        },
-        progress::Part {
-            name: "Speech engine".into(),
-            files: Vec::new(),
-        },
-    ];
+        });
     let engine = runtime_dir(&root, &runner)?;
     // An installed runner has no archive left to download or verify.
     if !engine.join("installed").is_dir() {
@@ -467,8 +451,10 @@ pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Pa
         };
         parts[part].files.push((root.join(&f.path), f.size));
     }
-    parts.retain(|part| !part.files.is_empty());
-    Ok(parts)
+    Ok(parts
+        .into_iter()
+        .filter(|part| !part.files.is_empty())
+        .collect())
 }
 
 pub fn doctor(id: &str, cache: &Path) -> Result<()> {
@@ -527,11 +513,6 @@ impl ModelFile {
         self.profile.as_deref().is_none_or(|profile| profile == id)
             && (self.profiles.is_empty() || self.profiles.iter().any(|profile| profile == id))
     }
-
-    /// Whether only speech recognition reads this file.
-    pub fn recognizes(&self) -> bool {
-        self.components == Some(json!(["stt"]))
-    }
 }
 
 /// The profiles whose files `id` reads: its own, any local clone readers,
@@ -542,15 +523,10 @@ fn owners(id: &str, voices: &Voices) -> Vec<String> {
     let preset = profiles::pocket(id)
         .zip(voices.selected.as_ref())
         .filter(|((_, own), (name, _))| own != name)
-        .map(|(_, (name, _))| format!("{}/{name}", profiles::tts(id)));
+        .map(|(_, (name, _))| format!("{id}/{name}"));
     [id.to_owned()]
         .into_iter()
-        .chain(
-            voices
-                .readers
-                .iter()
-                .map(|(_, profile)| (*profile).to_owned()),
-        )
+        .chain(voices.readers.iter().map(|profile| (*profile).to_owned()))
         .chain(preset)
         .collect()
 }
@@ -559,21 +535,6 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
     owner_ids.iter().any(|id| file.applies_to(id))
 }
 
-// Only this preset and these two revisions have an isolated Whisper receipt.
-// A pin change requires a new receipt; untagged files are not generally unnecessary.
-pub const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
-const WHISPER_INVENTORY: [&str; 10] = [
-    "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/config.json",
-    "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/weights.safetensors",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/added_tokens.json",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/merges.txt",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/normalizer.json",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/preprocessor_config.json",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
-    "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/vocab.json",
-];
 pub use super::POCKET_SPEECH_PROFILE;
 const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
 const PARAKEET_README: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md";
@@ -584,25 +545,20 @@ fn selected_model_files<'a>(
     preparation: Preparation,
 ) -> Result<Vec<&'a ModelFile>> {
     let pocket = super::catalog::POCKET.files().map(|f| f.path);
-    let (owner, component, name, inventory): (_, _, _, &[&str]) = match preparation {
+    let (component, name, inventory): (_, _, &[&str]) = match preparation {
         Preparation::Full => {
             return Ok(files
                 .iter()
                 .filter(|file| applies_to_any(file, owner_ids))
                 .collect());
         }
-        Preparation::WhisperOnly => (WHISPER_PROFILE, "stt", "Whisper", &WHISPER_INVENTORY),
-        Preparation::PocketSpeech => (POCKET_SPEECH_PROFILE, "tts", "Pocket speech", &pocket),
-        Preparation::ParakeetOnly => (POCKET_SPEECH_PROFILE, "stt", "Parakeet", &[PARAKEET_ASSET]),
+        Preparation::PocketSpeech => ("tts", "Pocket speech", &pocket),
+        Preparation::ParakeetOnly => ("stt", "Parakeet", &[PARAKEET_ASSET]),
     };
+    let owner = POCKET_SPEECH_PROFILE;
     ensure!(
         matches!(owner_ids, [id] if id == owner),
-        "Unsupported {} profile",
-        if preparation == Preparation::WhisperOnly {
-            "Whisper-only"
-        } else {
-            name
-        }
+        "Unsupported {name} profile"
     );
 
     // Match the exact manifest spelling, including separators, and retain manifest order.
@@ -670,64 +626,6 @@ fn model_files(id: &str, dir: &Path) -> Result<Vec<ModelFile>> {
     let files = read_model_files(dir)?;
     require_model_profile(id, &files)?;
     Ok(files)
-}
-
-pub struct Requirements {
-    /// Zeros for the Linux runner. `supported` checks its computer.
-    pub min_macos: (u32, u32, u32),
-    pub download: u64,
-    pub disk: u64,
-}
-
-/// Whether the packaged runner can hold a conversation on this computer, or why not.
-pub fn supported() -> Result<()> {
-    check_host(&runner(&release_dir()?)?)
-}
-
-pub fn requirements(id: &str, cache: &Path) -> Result<Requirements> {
-    estimate(id, cache, &release_dir()?)
-}
-
-// Estimates use sizes only. Preparation still verifies every selected file by SHA-256.
-fn estimate(id: &str, cache: &Path, dir: &Path) -> Result<Requirements> {
-    let runner = runner(dir)?;
-    // The Linux archive is 3.6 GB and unpacks to 6.5 GB.
-    let (min_macos, unpacked) = match &runner.host {
-        Host::Mac { min_macos } => (version(min_macos)?, 8),
-        Host::Cuda { .. } => ((0, 0, 0), 2),
-    };
-    let root = cache.join("qwen");
-    let mut download = 0;
-    for file in needed(id, &Voices::local(id, None, cache), dir)? {
-        integrity::safe_destination(&root, &file.path)?;
-        if !root
-            .join(&file.path)
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == file.size)
-        {
-            download += file.size;
-        }
-    }
-    let engine = runtime_dir(&root, &runner)?;
-    // An installed runtime no longer keeps its archive. A corrupt one may still need
-    // repair; preparation remains authoritative.
-    let installed = engine.join("installed/bin/python3").is_file();
-    if runner.url.is_some()
-        && !installed
-        && !engine
-            .join("runner.tar.gz")
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == runner.size)
-    {
-        download += runner.size;
-    }
-    // Allow unpacking and staging when the interpreter is not installed.
-    let disk = download + if installed { 0 } else { unpacked * runner.size };
-    Ok(Requirements {
-        min_macos,
-        download,
-        disk,
-    })
 }
 
 // None checks the cache in place. Some(offline) performs verified preparation.
@@ -816,6 +714,7 @@ pub fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
 }
 
 /// The command that serves `id`. It holds the model's memory from here on.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn conversation(
     installed: &Path,
     dir: &Path,
@@ -831,7 +730,7 @@ pub fn conversation(
         .arg(id)
         .arg(cache.join("qwen"))
         .arg(dir.join("models.json"));
-    voices.configure(&mut command, id, cache, explicit_language, pipeline);
+    voices.configure(&mut command, id, explicit_language, pipeline);
     command
         .env("HF_HUB_OFFLINE", "1")
         .env_remove("BOUBOU_DECISION_MODEL");

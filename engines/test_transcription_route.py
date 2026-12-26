@@ -7,7 +7,7 @@ import logging
 import sys
 import threading
 import types
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import unittest
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -31,9 +31,8 @@ class TranscriptionRoute(unittest.TestCase):
                                            "param": param, "message": message}}, status_code=status,
                                 headers={"Cache-Control": "no-store"})
 
-        def transcribe(recording, response_format, left, hint):
+        def transcribe(recording, response_format, left):
             self.assertEqual(recording.read(), b"audio bytes")
-            self.assertEqual(hint, "")
             self.assertEqual(response_format, "json")
             self.assertFalse(left.is_set())
             return {"text": "Park Street."}
@@ -92,14 +91,14 @@ class PrivateTranscriptionApp(unittest.TestCase):
                 asyncio.run(rejected(headers))
         recognize.assert_not_called()
 
-    def test_factory_does_not_import_pipeline_or_mlx(self):
+    def test_factory_does_not_import_the_pipeline(self):
         import builtins
 
         actual_import = builtins.__import__
 
         def guarded(name, *args, **kwargs):
-            if name == "mlx" or name.startswith(("mlx.", "mlx_audio", "speech_to_speech")):
-                raise AssertionError(f"unexpected model or pipeline import: {name}")
+            if name.startswith("speech_to_speech"):
+                raise AssertionError(f"unexpected pipeline import: {name}")
             return actual_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=guarded):
@@ -129,7 +128,7 @@ class PrivateTranscriptionApp(unittest.TestCase):
             for path in ("/v1/audio/speech", "/v1/realtime", "/docs", "/openapi.json", "/redoc"):
                 self.assertEqual(client.post(path, headers=headers).status_code, 404)
 
-    def test_language_hint_reaches_only_a_recognizer_with_codes(self):
+    def test_a_language_is_refused_and_a_blank_one_changes_nothing(self):
         def ask(client, *fields):
             files = [("file", ("a.wav", self.recording())), *((name, (None, value)) for name, value in fields)]
             response = client.post("/v1/audio/transcriptions", files=files,
@@ -139,29 +138,19 @@ class PrivateTranscriptionApp(unittest.TestCase):
 
         several = [(("languages", "en"),), (("languages[]", "en"), ("languages[]", "de")),
                    (("language", " "), ("languages", "en"))]
-        for codes in ((), ("fr", "th", "yue")):
-            recognize = Mock(return_value=("Bonjour.", "fr"))
-            with self.subTest(codes=codes), TestClient(voice._private_transcription_app(
-                    self.key, recognize, codes)) as client:
-                for value in ("xx", "auto", "th-TH", "thai", "fr,th", "fr th"):
-                    self.assertEqual(ask(client, ("language", value)), (400, "unsupported_parameter", "language"))
-                if not codes:
-                    self.assertEqual(ask(client, ("language", "fr")), (400, "unsupported_parameter", "language"))
-                self.assertEqual(ask(client, ("language", "fr"), ("language", "fr")),
-                                 (400, "invalid_request", "language"))
-                for fields in several:
-                    self.assertEqual(ask(client, *fields), (400, "unsupported_parameter", fields[-1][0]))
-                    self.assertEqual(ask(client, *fields[-1:], ("language", "fr")),
-                                     (400, "invalid_request", fields[-1][0]))
-                recognize.assert_not_called()
-                verbose = ("response_format", "verbose_json")
-                for value in ("fr", " TH ", "Yue\n") if codes else ():
-                    self.assertEqual(ask(client, ("language", value), verbose)["language"], "")
-                    self.assertEqual(recognize.call_args.kwargs, {"language": value.strip().lower()})
-                # The next file is detected afresh, and blank fields change nothing.
-                for fields in ((), (("language", " "), ("languages", ""), ("languages[]", " "), ("languages[]", ""))):
-                    self.assertEqual(ask(client, *fields, verbose)["language"], "fr")
-                    self.assertEqual(recognize.call_args.kwargs, {})
+        recognize = Mock(return_value=("Bonjour.", "fr"))
+        with TestClient(voice._private_transcription_app(self.key, recognize)) as client:
+            for value in ("fr", "auto", "xx"):
+                self.assertEqual(ask(client, ("language", value)), (400, "unsupported_parameter", "language"))
+            self.assertEqual(ask(client, ("language", "fr"), ("language", "fr")),
+                             (400, "invalid_request", "language"))
+            for fields in several:
+                self.assertEqual(ask(client, *fields), (400, "unsupported_parameter", fields[-1][0]))
+                self.assertEqual(ask(client, *fields[-1:], ("language", "fr")),
+                                 (400, "invalid_request", fields[-1][0]))
+            recognize.assert_not_called()
+            for fields in ((), (("language", " "), ("languages", ""), ("languages[]", " "), ("languages[]", ""))):
+                self.assertEqual(ask(client, *fields, ("response_format", "verbose_json"))["language"], "fr")
 
     def test_silence_has_no_words(self):
         recognize = Mock(return_value=("Thank you.", "en"))
@@ -375,86 +364,20 @@ class PrivateTranscriptionApp(unittest.TestCase):
 
 class FullServiceTranscription(unittest.TestCase):
     @contextmanager
-    def service(self, *, match=True, whisper=True, recognizer=None, platform="linux"):
-        import numpy as np
-
+    def service(self, ears):
         from speech_to_speech.api.openai_realtime import server
-        from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
-        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
-        class Processor:
-            def batch_decode(self, ids, **kwargs):
-                return [" marker "]
-
-        class WhisperSTTHandler(BaseSTTHandler):
-            def __init__(self):
-                self.model = types.SimpleNamespace(
-                    name_or_path="tiny" if match else "other",
-                    config=types.SimpleNamespace(max_target_positions=448),
-                    generation_config=types.SimpleNamespace(eos_token_id=99))
-                self.processor = Processor()
-                self.gen_kwargs = {"max_new_tokens": 128, "language": "en"}
-                self.start_language = self.last_language = "en"
-                self.calls, self.outcomes = [], []
-
-            def process(self, item):
-                self.calls.append((item.audio.copy(), dict(self.gen_kwargs)))
-                outcome = self.outcomes.pop(0) if self.outcomes else "ok"
-                if isinstance(outcome, tuple):
-                    entered, release = outcome
-                    entered.set()
-                    if not release.wait(5):
-                        raise RuntimeError("test timed out")
-                    outcome = "ok"
-                if outcome == "raise":
-                    raise RuntimeError("private diagnostic")
-                if outcome == "failure":
-                    yield TranscriptionFailure(message="private diagnostic")
-                    return
-                if outcome == "missing":
-                    return
-                if outcome == "log":
-                    logging.getLogger(type(self).__module__).error("private diagnostic")
-                    yield Transcription(text=" ", language_code="en-auto")
-                    return
-                if outcome == "other_log":
-                    thread = threading.Thread(target=logging.getLogger(type(self).__module__).error,
-                                              args=("other thread",))
-                    thread.start()
-                    thread.join()
-                ids = np.array([[1] * 130 + ([99] if outcome != "eos" else [98])])
-                text = self.processor.batch_decode(ids)[0]
-                if outcome in ("first", "middle", "last"):
-                    text = f" {outcome} repeat "
-                yield Transcription(text=text, language_code="en-auto")
-
-        class OtherHandler(BaseSTTHandler):
-            def __init__(self):
-                self.calls = []
-
-            def process(self, item):
-                self.calls.append((item.audio.copy(), {}))
-                yield Transcription(text=" other ", language_code="en-auto")
-
-        class Qwen3TTSHandler:
-            pass
-
-        whisper_module = types.ModuleType("speech_to_speech.STT.whisper_stt_handler")
-        whisper_module.WhisperSTTHandler = WhisperSTTHandler
         tts_module = types.ModuleType("speech_to_speech.TTS.qwen3_tts_handler")
-        tts_module.Qwen3TTSHandler = Qwen3TTSHandler
-        modules = {"speech_to_speech.STT.whisper_stt_handler": whisper_module,
-                   "speech_to_speech.TTS.qwen3_tts_handler": tts_module}
-        ears = recognizer if recognizer is not None else WhisperSTTHandler() if whisper else OtherHandler()
+        tts_module.Qwen3TTSHandler = type("Qwen3TTSHandler", (), {})
         output = object()
         mouth = types.SimpleNamespace(queue_out=output, process=lambda item: iter(()))
         unit = types.SimpleNamespace(handlers=[ears, mouth], output_queue=output, session=None)
-        with patch.dict(sys.modules, modules), patch.object(server, "create_app", lambda **kwargs: FastAPI()), \
-                patch.object(voice, "sys", Mock(wraps=sys, platform=platform)):
-            voice.read_aloud(whisper_model="tiny")
+        with patch.dict(sys.modules, {tts_module.__name__: tts_module}), \
+                patch.object(server, "create_app", lambda **kwargs: FastAPI()):
+            voice.read_aloud()
             app = server.create_app(pool=[unit], stop_event=threading.Event())
             with TestClient(app) as client:
-                yield client, ears
+                yield client
 
     @contextmanager
     def parakeet(self):
@@ -481,12 +404,6 @@ class FullServiceTranscription(unittest.TestCase):
                 tokens = self.tokens(audio)
                 # As on CUDA. On a CPU there are two values.
                 return [piece for piece, _, _ in tokens], [(start, end) for _, start, end in tokens], 0
-
-            def chunk(self, audio, verbose):
-                tokens = [types.SimpleNamespace(text=piece.replace("\u2581", " "), start=start * 0.08, end=end * 0.08)
-                          for piece, start, end in self.tokens(audio)]
-                return types.SimpleNamespace(text="".join(token.text for token in tokens),
-                                             sentences=[types.SimpleNamespace(tokens=tokens)] if tokens else [])
 
             def transcribe(self, audio):
                 self.calls.append(audio.copy())
@@ -519,16 +436,6 @@ class FullServiceTranscription(unittest.TestCase):
             yield ears, model
 
     @staticmethod
-    @contextmanager
-    def mlx(ears):
-        mlx = types.ModuleType("mlx")
-        mlx.core = Mock(array=lambda samples, dtype: samples)
-        ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
-        ears.model.decode_chunk = ears.model.chunk
-        with patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
-            yield mlx
-
-    @staticmethod
     def post(client, samples, fmt="json", rate=16000):
         import soundfile
         data = io.BytesIO()
@@ -539,7 +446,7 @@ class FullServiceTranscription(unittest.TestCase):
     def test_parakeet_threshold_coverage_and_quiet_repetitions(self):
         import numpy as np
 
-        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+        with self.parakeet() as (ears, model), self.service(ears) as client:
             streaming = ears.streaming_handler
             streaming.fixed_sentences = ["live words"]
             streaming.fixed_end_time = 1.25
@@ -578,7 +485,7 @@ class FullServiceTranscription(unittest.TestCase):
     def test_parakeet_sparse_silence_and_limit(self):
         import numpy as np
 
-        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+        with self.parakeet() as (ears, model), self.service(ears) as client:
             samples = np.zeros(600 * 16000, np.float32)
             for index, start in enumerate((0, 300, 594), 1):
                 samples[start * 16000:(start + 6) * 16000] = index / 8
@@ -602,31 +509,15 @@ class FullServiceTranscription(unittest.TestCase):
             self.assertEqual((response.status_code, response.json()["error"]["code"]), (413, "audio_too_long"))
             self.assertEqual(self.post(client, np.full(1600, 0.125, np.float32)).json(), {"text": "marker"})
 
-    def test_parakeet_overrides_remain_single_call(self):
+    def test_another_parakeet_model_remains_a_single_call(self):
         import numpy as np
 
-        for field, value in (("backend", "mlx"), ("model_name", "other")):
-            with self.parakeet() as (ears, model):
-                setattr(ears, field, value)
-                if field == "backend":
-                    ears._process_mlx_final = lambda audio: model.transcribe(audio)
-                with self.service(recognizer=ears) as (client, _):
-                    response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
-                    self.assertEqual(response.status_code, 200, response.text)
-                    self.assertEqual(len(model.calls), 1)
-
-    def test_parakeet_mac_cuts_long_recordings_and_releases_buffers(self):
-        import numpy as np
-
-        samples = np.full(50 * 16000, 0.125, np.float32)
-        with self.parakeet() as (ears, model), self.mlx(ears) as mlx:
-            ears.streaming_handler.fixed_sentences = ["live words"]
-            with self.service(recognizer=ears, platform="darwin") as (client, _):
-                response = self.post(client, samples)
-                self.assertEqual(response.json(), {"text": "marker marker"})
-            np.testing.assert_array_equal(np.concatenate(model.calls), samples)
-            self.assertEqual(mlx.core.clear_cache.call_count, 2)
-            self.assertEqual(ears.streaming_handler.fixed_sentences, ["live words"])
+        with self.parakeet() as (ears, model):
+            ears.model_name = "other"
+            with self.service(ears) as client:
+                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(model.calls), 1)
 
     # Five sentences of a 30-second part, each spoken for 1.5 seconds. The recognizer passed over the fourth.
     SPOKEN = [(1, 2.5), (6, 7.5), (11, 12.5), (17, 18.5), (24, 25.5)]
@@ -652,28 +543,24 @@ class FullServiceTranscription(unittest.TestCase):
         import numpy as np
 
         samples, find = self.part(self.SPOKEN)
-        for platform in ("linux", "darwin"):
-            with self.subTest(platform=platform), self.parakeet() as (ears, model), \
-                    (self.mlx(ears) if platform == "darwin" else nullcontext()) as mlx:
-                model.finder.return_value = find
-                with self.service(recognizer=ears, platform=platform) as (client, _):
-                    model.outcomes[:] = [self.HEARD, "Four is back."]
-                    ears._detect_language_from_text.side_effect = ["en", "nl"]
-                    self.assertEqual(self.post(client, samples, "verbose_json").json(), {
-                        "task": "transcribe", "language": "en", "duration": 30.0,
-                        "text": "One begins. Two goes. Three stays. Four is back. Five ends."})
-                    whole, again = model.calls
-                    np.testing.assert_array_equal(whole, samples)
-                    # The sentence with a quarter of a second on each side.
-                    np.testing.assert_array_equal(again, samples[round(16.75 * 16000):round(18.75 * 16000)])
-                    if mlx:
-                        self.assertEqual(mlx.core.clear_cache.call_count, 2)
-                    # A text of its own gives an otherwise empty part its language.
-                    model.outcomes[:] = ["", "Alone."]
-                    ears._detect_language_from_text.side_effect = ["fr"]
-                    alone, _ = self.part([(3, 4.5)], 8)
-                    result = self.post(client, alone, "verbose_json").json()
-                    self.assertEqual((result["text"], result["language"]), ("Alone.", "fr"))
+        with self.parakeet() as (ears, model):
+            model.finder.return_value = find
+            with self.service(ears) as client:
+                model.outcomes[:] = [self.HEARD, "Four is back."]
+                ears._detect_language_from_text.side_effect = ["en", "nl"]
+                self.assertEqual(self.post(client, samples, "verbose_json").json(), {
+                    "task": "transcribe", "language": "en", "duration": 30.0,
+                    "text": "One begins. Two goes. Three stays. Four is back. Five ends."})
+                whole, again = model.calls
+                np.testing.assert_array_equal(whole, samples)
+                # The sentence with a quarter of a second on each side.
+                np.testing.assert_array_equal(again, samples[round(16.75 * 16000):round(18.75 * 16000)])
+                # A text of its own gives an otherwise empty part its language.
+                model.outcomes[:] = ["", "Alone."]
+                ears._detect_language_from_text.side_effect = ["fr"]
+                alone, _ = self.part([(3, 4.5)], 8)
+                result = self.post(client, alone, "verbose_json").json()
+                self.assertEqual((result["text"], result["language"]), ("Alone.", "fr"))
 
     def test_parakeet_reads_nothing_again_without_skipped_speech(self):
         dense = [(f"word{index}", index * 0.4, index * 0.4 + 0.3) for index in range(75)]
@@ -691,7 +578,7 @@ class FullServiceTranscription(unittest.TestCase):
             finder = Mock(side_effect=find)
             with self.subTest(name), self.parakeet() as (ears, model):
                 model.finder.return_value = finder
-                with self.service(recognizer=ears) as (client, _):
+                with self.service(ears) as client:
                     model.outcomes[:] = [heard]
                     self.assertEqual(self.post(client, samples).json(), {"text": " ".join(word[0] for word in heard)})
                     self.assertEqual(len(model.calls), 1)
@@ -744,7 +631,7 @@ class FullServiceTranscription(unittest.TestCase):
         samples, find = self.part(spoken)
         with self.parakeet() as (ears, model):
             model.finder.return_value = find
-            with self.service(recognizer=ears) as (client, _):
+            with self.service(ears) as client:
                 model.outcomes[:] = ["", "a", ".", "", "b", "c", "d", "e", "f"]
                 self.assertEqual(self.post(client, samples).json(), {"text": "a b c d e f"})
                 self.assertEqual(len(model.calls), 9)
@@ -757,7 +644,7 @@ class FullServiceTranscription(unittest.TestCase):
         samples, find = self.part(self.SPOKEN)
         with self.parakeet() as (ears, model):
             model.finder.return_value = find
-            with self.service(recognizer=ears) as (client, _), patch.object(voice, "IDLE_PATIENCE", 0):
+            with self.service(ears) as client, patch.object(voice, "IDLE_PATIENCE", 0):
                 model.outcomes[:] = [self.HEARD, RuntimeError("private diagnostic")]
                 result = self.post(client, samples)
                 self.assertEqual((result.status_code, result.json()["error"]["code"]), (500, "inference_failed"))
@@ -785,7 +672,7 @@ class FullServiceTranscription(unittest.TestCase):
         import numpy as np
 
         samples = np.full(50 * 16000, 0.125, np.float32)
-        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+        with self.parakeet() as (ears, model), self.service(ears) as client:
             for codes, texts, expected in (
                 (["en", "en"], ["first", "last"], "en"),
                 (["en", "fr"], ["first", "last"], ""),
@@ -817,7 +704,7 @@ class FullServiceTranscription(unittest.TestCase):
         from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
 
         samples = np.full(60 * 16000, 0.125, np.float32)
-        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+        with self.parakeet() as (ears, model), self.service(ears) as client:
             handler = type(ears)
             process = handler.process
             for failure in ("sdk", "raise", "failure", "failure_with_text", "missing"):
@@ -872,7 +759,7 @@ class FullServiceTranscription(unittest.TestCase):
         import numpy as np
         import soundfile
 
-        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _), \
+        with self.parakeet() as (ears, model), self.service(ears) as client, \
                 patch.object(voice, "IDLE_PATIENCE", 0):
             entered, release = threading.Event(), threading.Event()
 
@@ -893,110 +780,35 @@ class FullServiceTranscription(unittest.TestCase):
             self.assertEqual(len(model.calls), 2)
             self.assertEqual(self.post(client, np.full(1600, 0.125, np.float32)).json(), {"text": "marker"})
 
-    def test_windows_formats_silence_and_limits(self):
+    def test_a_recording_is_mixed_to_one_channel_and_resampled_for_the_recognizer(self):
         import numpy as np
 
-        with self.service() as (client, ears):
-            original = ears.processor
-            for size in (30 * 16000 - 1, 30 * 16000, 30 * 16000 + 1, 36 * 16000,
-                         42 * 16000, 60 * 16000 + 160, 600 * 16000):
-                ears.calls.clear()
-                samples = np.full(size, 0.125, dtype=np.float32)
-                response = self.post(client, samples, "verbose_json")
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(response.json()["duration"], round(size / 16000, 3))
-                self.assertEqual(response.json()["language"], "")
-                self.assertEqual(response.json()["text"], " ".join(["marker"] * len(ears.calls)))
-                self.assertTrue(np.array_equal(np.concatenate([c[0] for c in ears.calls]), samples))
-                self.assertTrue(all(len(c[0]) <= (30 if size <= 30 * 16000 else 25) * 16000
-                                    and c[1]["max_new_tokens"] == 444
-                                    and c[1]["force_unique_generate_call"] for c in ears.calls))
-                if size <= 30 * 16000:
-                    self.assertEqual(len(ears.calls), 1)
-            self.assertEqual(ears.gen_kwargs["max_new_tokens"], 128)
-            self.assertIs(ears.processor, original)
-            list(ears.process(types.SimpleNamespace(audio=np.ones(10), mode="final")))
-            self.assertEqual(ears.calls[-1][1], {"max_new_tokens": 128, "language": "en"})
-            ears.calls.clear()
-            samples = np.zeros(36 * 16000, np.float32)
-            samples[30 * 16000:] = 1 / 32768
-            response = self.post(client, samples, "text")
-            self.assertEqual(response.text, "marker")
-            self.assertTrue(all(np.any(call[0]) for call in ears.calls))
-            ears.calls.clear()
-            for rate in (2000, 16000):
-                response = self.post(client, np.zeros(600 * rate + 1, np.float32), rate=rate)
-                self.assertEqual((response.status_code, response.json()["error"]["code"]), (413, "audio_too_long"))
-                self.assertFalse(ears.calls)
-
-    def test_sparse_markers_and_resampling(self):
-        import numpy as np
-
-        with self.service() as (client, ears):
-            samples = np.zeros(600 * 16000, np.float32)
-            for start in (0, 300, 594):
-                samples[start * 16000:(start + 6) * 16000] = 1 / 32768
-            ears.outcomes[:] = ["first", "middle", "last"]
-            result = self.post(client, samples, "verbose_json")
-            self.assertEqual(result.json(), {"task": "transcribe", "language": "", "duration": 600.0,
-                                             "text": "first repeat middle repeat last repeat"})
-            self.assertEqual(len(ears.calls), 3)
-            ears.calls.clear()
-            stereo = np.full((42 * 8000, 2), 0.125, np.float32)
-            result = self.post(client, stereo, rate=8000)
-            self.assertEqual(result.json(), {"text": " ".join("marker" for _ in ears.calls)})
-            joined = np.concatenate([call[0] for call in ears.calls])
+        with self.parakeet() as (ears, model), self.service(ears) as client:
+            result = self.post(client, np.full((42 * 8000, 2), 0.125, np.float32), rate=8000)
+            self.assertEqual(result.json(), {"text": "marker marker"})
+            joined = np.concatenate(model.calls)
             self.assertEqual(len(joined), 42 * 16000)
             self.assertTrue(np.allclose(joined[1000:-1000], 0.125, atol=1e-4))
 
-    def test_late_failures_are_atomic_and_next_file_succeeds(self):
+    def test_another_recognizer_hears_the_whole_recording_at_once(self):
         import numpy as np
+        from speech_to_speech.pipeline.messages import Transcription
+        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
-        with self.service() as (client, ears):
-            samples = np.full(36 * 16000, 0.125, np.float32)
-            for failure in ("raise", "failure", "missing", "log", "eos"):
-                ears.calls.clear()
-                ears.outcomes[:] = ["ok", failure]
-                result = self.post(client, samples)
-                self.assertEqual(result.status_code, 500)
-                self.assertEqual(result.json()["error"]["code"], "inference_failed")
-                self.assertNotIn("marker", result.text)
-                self.assertNotIn("private", result.text)
-                self.assertEqual(len(ears.calls), 2)
-                ears.outcomes[:] = ["other_log"]
-                self.assertEqual(self.post(client, samples[:1600]).json(), {"text": "marker"})
-            ears.outcomes[:] = ["first", "middle"]
-            response = self.post(client, samples, "text")
-            self.assertEqual(response.text, "first repeat middle repeat")
+        class Ears(BaseSTTHandler):
+            def __init__(self):
+                self.calls = []
 
-    def test_departure_during_a_window_keeps_ownership_until_return(self):
-        import numpy as np
-        import soundfile
+            def process(self, item):
+                self.calls.append(item.audio)
+                yield Transcription(text=" other ", language_code="en-auto")
 
-        with self.service() as (client, ears), patch.object(voice, "IDLE_PATIENCE", 0):
-            entered, release = threading.Event(), threading.Event()
-            ears.outcomes[:] = ["ok", (entered, release)]
-            audio = io.BytesIO()
-            soundfile.write(audio, np.full(60 * 16000, 0.125, np.float32), 16000,
-                            format="WAV", subtype="PCM_16")
-            body = (b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
-                    b'Content-Type: audio/wav\r\n\r\n' + audio.getvalue() + b'\r\n--boundary--\r\n')
-
-            self.assert_abandoned(client, body, entered, release)
-            self.assertEqual(len(ears.calls), 2)
-            self.assertEqual(self.post(client, np.full(1600, 0.125, np.float32)).json(), {"text": "marker"})
-
-    def test_other_handlers_and_overridden_models_remain_single_call(self):
-        import numpy as np
-
-        for match, whisper in ((False, True), (True, False)):
-            with self.service(match=match, whisper=whisper) as (client, ears):
-                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(len(ears.calls), 1)
-                self.assertEqual(len(ears.calls[0][0]), 42 * 16000)
-                if whisper:
-                    self.assertEqual(ears.calls[0][1]["max_new_tokens"], 128)
+        ears = Ears()
+        with self.service(ears) as client:
+            response = self.post(client, np.full(42 * 16000, 0.125, np.float32), "verbose_json")
+            self.assertEqual(response.json(), {
+                "task": "transcribe", "language": "en", "duration": 42.0, "text": "other"})
+            self.assertEqual([len(call) for call in ears.calls], [42 * 16000])
 
 
 if __name__ == "__main__":

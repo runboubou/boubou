@@ -1,42 +1,10 @@
 import hashlib
-import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import smoke_transcription_api as smoke
-
-
-class ModelOwners(unittest.TestCase):
-    def records(self):
-        return [
-            {
-                "path": f"hub/model/{index}",
-                "profiles": [smoke.PROFILE],
-                "components": ["stt"],
-                "size": 1,
-                "sha256": "a" * 64,
-            }
-            for index in range(10)
-        ]
-
-    def test_owner_fields_must_match_manifest_types(self):
-        for field, invalid in [("profiles", None), ("profiles", smoke.PROFILE),
-                               ("profiles", [smoke.PROFILE, 1]), ("profile", 1)]:
-            with self.subTest(field=field, invalid=invalid):
-                records = self.records()
-                records[0][field] = invalid
-                with self.assertRaises(smoke.SmokeError):
-                    smoke.selected_models(records)
-
-    def test_missing_empty_and_nullable_single_owner(self):
-        records = self.records()
-        records[0].pop("profiles")
-        records[1]["profiles"] = []
-        records[1]["profile"] = None
-        records[2]["profile"] = smoke.PROFILE
-        self.assertEqual(len(smoke.selected_models(records)), 10)
 
 
 class LinuxParakeet(unittest.TestCase):
@@ -76,15 +44,15 @@ class LinuxParakeet(unittest.TestCase):
             data = b"synthetic model"
             path.write_bytes(data)
             expected = {smoke.PARAKEET: (len(data), hashlib.sha256(data).hexdigest())}
-            first = smoke.inventory(cache, expected, receipts=True)
-            self.assertEqual(smoke.inventory(cache, expected, receipts=True), first)
+            first = smoke.inventory(cache, expected)
+            self.assertEqual(smoke.inventory(cache, expected), first)
             path.write_bytes(b"x" * len(data))
             with self.assertRaises(smoke.SmokeError):
-                smoke.inventory(cache, expected, receipts=True)
+                smoke.inventory(cache, expected)
             path.write_bytes(data)
             (path.parent / "extra").write_bytes(b"extra")
             with self.assertRaises(smoke.SmokeError):
-                smoke.inventory(cache, expected, receipts=True)
+                smoke.inventory(cache, expected)
 
     def test_linux_exercise_requires_parakeet_capability(self):
         capability = {"profile_id": smoke.LINUX_PROFILE,
@@ -116,9 +84,9 @@ class CandidatePlatform(unittest.TestCase):
         linux = {"sha256": digest, "size": len(data), "min_glibc": "2.39"}
         with TemporaryDirectory() as directory:
             cache = Path(directory).resolve()
-            self.assertEqual(smoke.cold_cache(cache, mac), cache)
+            self.assertEqual(smoke.cold_cache(cache), cache)
             self.assertEqual(smoke.cold_cache(cache, linux, platform="linux-x64"), cache)
-            for runtime, platform in [(linux, "darwin-arm64"), (mac, "linux-x64"),
+            for runtime, platform in [(mac, "linux-x64"),
                                       ({**linux, "min_glibc": None}, "linux-x64"),
                                       ({**linux, "min_macos": "15"}, "linux-x64")]:
                 with self.subTest(runtime=runtime, platform=platform), self.assertRaises(smoke.SmokeError):
@@ -126,6 +94,8 @@ class CandidatePlatform(unittest.TestCase):
             archive = cache / "qwen" / "runtimes" / digest / "runner.tar.gz"
             archive.parent.mkdir(parents=True)
             archive.write_bytes(data)
+            with self.assertRaises(smoke.SmokeError):
+                smoke.cold_cache(cache)
             self.assertEqual(smoke.cold_cache(cache, linux, platform="linux-x64"), cache)
             archive.write_bytes(b"x" * len(data))
             with self.assertRaises(smoke.SmokeError):

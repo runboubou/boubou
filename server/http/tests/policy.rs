@@ -62,7 +62,7 @@ fn realtime_checks_key_offers_before_capacity() {
         api_error(&invalid, 401, "invalid_api_key");
         api_error(&send("", site, "realtime"), 401, "invalid_api_key");
         api_error(&send("", site, &valid), 409, "busy");
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
     }
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -138,7 +138,7 @@ fn malformed_upgrades_never_reach_the_model_server() {
     api_error(&request(link, &format!("{speech}\r\n")), 409, "busy");
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn a_bad_credential_never_falls_back_to_loopback_access() {
     api_error(&post(&url, web), 400, "key_in_url");
     api_error(&post("", &format!("{web}{auth}")), 409, "busy");
     api_refusal(&post("", "Authorization: Bearer unused\r\n"), 409, "busy");
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
@@ -254,8 +254,8 @@ fn a_sender_already_uploading_receives_the_complete_access_error() {
         upload.read_to_string(&mut reply).unwrap();
         api_error(&reply, status, code);
     }
-    assert!(door.asks.is_empty());
-    assert!(network.asks.is_empty());
+    assert!(door.console.asks.is_empty());
+    assert!(network.console.asks.is_empty());
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
@@ -302,7 +302,7 @@ fn require_key_covers_every_api_route_but_leaves_the_phone_page_alone() {
             _ => api_refusal(&reply, 409, "busy"),
         }
     }
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
@@ -313,7 +313,7 @@ fn lan_requests_check_the_route_then_tls_before_keys_or_capacity() {
     let cache = cache();
     for require_key in [false, true] {
         let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), require_key);
-        remember_both(&door.approvals);
+        remember_both(&door.console.approvals);
         let key = key(&link);
         let tls = || lan_tls(&cache, &link);
         let _seat = seated(&door);
@@ -377,7 +377,7 @@ fn lan_requests_check_the_route_then_tls_before_keys_or_capacity() {
         }
         let offer = format!("{UPGRADE}Sec-WebSocket-Protocol: realtime, {KEY_PROTOCOL}{key}\r\n");
         api_error(&ask("GET /v1/realtime", &offer), 403, "tls_required");
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
     }
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -393,7 +393,7 @@ fn require_key_skips_the_robot_prompt_and_preserves_saved_approvals() {
             remember_both(&Approvals::load(&cache));
         }
         let (door, link) = lan(&cache, offers(server), true);
-        let notices = door.approvals.startup(false);
+        let notices = door.console.approvals.startup(false);
         assert_eq!(notices.len(), if saved { 2 } else { 0 });
         assert!(notices.iter().all(|line| line.contains("inactive")));
         for credential in [None, Some("DUMMY"), Some("unused"), Some("wrong")] {
@@ -412,12 +412,12 @@ fn require_key_skips_the_robot_prompt_and_preserves_saved_approvals() {
         let url = format!("wss://{}/v1/realtime{query}", address(&link));
         let mut keyed = handshake(url, lan_tls(&cache, &link)).unwrap();
         assert_eq!(keyed.read().unwrap().to_text().unwrap(), "created");
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
     }
     let (door, link) = lan(&cache, offers(server), false);
     let _robot = realtime(&link, "", Some("DUMMY"), None).unwrap();
     assert_eq!(status(robot(&cache, &link, true)), 409);
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -427,7 +427,7 @@ fn a_service_on_the_lan_takes_only_the_key_over_tls_and_ignores_saved_approvals(
     let server = model_server();
     remember_both(&Approvals::load(&cache));
     let (door, link) = lan_door(&cache, offers(server), false, true);
-    assert!(!door.approvals_active);
+    assert!(!door.console.approvals_active);
     for credential in [None, Some("DUMMY"), Some("unused")] {
         let auth = credential.map_or(String::new(), |v| format!("Authorization: Bearer {v}\r\n"));
         let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
@@ -448,7 +448,7 @@ fn a_service_on_the_lan_takes_only_the_key_over_tls_and_ignores_saved_approvals(
     let url = format!("wss://{}/v1/realtime?key={}", address(&link), key(&link));
     let mut keyed = handshake(url, lan_tls(&cache, &link)).unwrap();
     assert_eq!(keyed.read().unwrap().to_text().unwrap(), "created");
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -459,7 +459,7 @@ fn only_a_direct_realtime_robot_can_use_device_approval() {
     let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
     for saved in [false, true] {
         if saved {
-            remember_both(&door.approvals);
+            remember_both(&door.console.approvals);
         }
         for route in [
             "GET /v1/capabilities",
@@ -511,7 +511,7 @@ fn only_a_direct_realtime_robot_can_use_device_approval() {
             status(realtime(&link, "?key=wrong", Some("DUMMY"), None)),
             403
         );
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
     }
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -524,7 +524,7 @@ fn robots_and_programs_are_carried_to_the_realtime_api() {
     let door = loopback(&cache, offers(model_server()), false);
     fs::remove_dir_all(cache).unwrap();
     let guide = door.links.guide(&Ink::default(), 80, &[]).join("\n");
-    assert!(door.links.bare.is_none());
+    assert!(door.links.guide.bare.is_none());
     assert!(!guide.contains("DUMMY") && !guide.contains(approval::CHOICES));
     let link = door.links.here.clone();
     let key = key(&link);
@@ -534,14 +534,14 @@ fn robots_and_programs_are_carried_to_the_realtime_api() {
     let here = format!("http://{}/v1", address(&link));
     assert_eq!(door.links.api_here, here);
     assert_eq!(door.links.api_elsewhere, here);
-    assert!(door.links.key == key);
-    assert_eq!(door.links.voice.as_deref(), Some("default"));
+    assert!(door.links.guide.key == key);
+    assert_eq!(door.links.guide.voice.as_deref(), Some("default"));
     for credential in [None, Some("wrong"), Some("unused"), Some("DUMMY")] {
         assert_eq!(status(realtime(&link, "", credential, SITE)), 401);
     }
     assert_eq!(status(realtime(&link, "?key=wrong", Some(key), SITE)), 400);
     assert_eq!(status(realtime(&link, "", Some("DUMMY"), None)), 401);
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
 
     // A program on this computer needs neither the key nor a question.
     let mut own = realtime(&link, "", None, None).unwrap();

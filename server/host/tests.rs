@@ -1,5 +1,4 @@
 use super::*;
-use crate::{library, profiles};
 use std::{env, fs};
 
 /// A voice runner without a model. It starts as `modes` says, one letter per start: `r`eady,
@@ -262,7 +261,7 @@ fn with_fake_service(
         let patience = Duration::from_secs(8);
         match offer {
             Offer::Transcription => Server::start_transcription(command, patience, &stopped),
-            _ => Ok(Server::start(command, patience, false, &stopped)?.0),
+            _ => Server::launch(command, patience, &stopped),
         }
     };
     let service = |server: &Server| {
@@ -273,12 +272,9 @@ fn with_fake_service(
             beside: crate::http::Beside::ALL,
         };
         let voices = (offer != Offer::Transcription).then(|| r#"["alba"]"#.into());
-        let api = chat::api(server, voices, profile, true)?;
+        let api = crate::http::Fixed::new(server, voices, profile)?;
         Ok(match offer {
-            Offer::Transcription => crate::http::Service::Transcription(
-                api,
-                crate::http::TranscriptionBackend::Parakeet,
-            ),
+            Offer::Transcription => crate::http::Service::Transcription(api),
             _ => crate::http::Service::Modular(api),
         })
     };
@@ -399,115 +395,6 @@ fn the_full_service_replaces_its_runner_between_and_during_visits() {
     );
     result.unwrap();
     assert_eq!(launches, 3);
-}
-
-#[test]
-fn a_killed_runner_leaves_no_copy_of_the_shared_voice() {
-    if crate::test_support::passed_alone() {
-        return;
-    }
-    let root = env::temp_dir().join(format!("boubou-copy-{}", std::process::id()));
-    let library = root.join("voices");
-    library::keep(&library, "granny", "en");
-    let id = "qwen3-tts:0.6b-customvoice";
-    let model = profiles::Model(id);
-    let voice = library::read(Some(library), "granny").unwrap();
-    let voices = Voices::serve(model, None, None, &[], &root);
-    let voices = voices.share(id, &voice).unwrap();
-    // Keeps a copy until it is killed, as during a reading, and notes the copies it can find.
-    let runner = r#"
-import glob, os, sys, tempfile
-folder = os.path.dirname(os.path.abspath(__file__))
-sys.argv = ["runner", folder, "rr"]
-work = tempfile.mkdtemp(prefix="boubou-qwen-")
-with open(work + "/shared.wav", "w") as copy:
-    copy.write("private")
-with open(folder + "/copies", "a") as copies:
-    print(tempfile.gettempdir(), oct(os.stat(tempfile.gettempdir()).st_mode & 0o777),
-          len(glob.glob(tempfile.gettempdir() + "/*/shared.wav")), file=copies)
-"#;
-    fs::write(root.join("mac.py"), format!("{runner}\n{FAKE_RUNNER}")).unwrap();
-    let digest = "a".repeat(64);
-    let runtime =
-        serde_json::json!({"size": 1, "sha256": digest, "tree_sha256": digest, "min_macos": "15"});
-    fs::write(root.join("runtime.json"), runtime.to_string()).unwrap();
-    fs::create_dir(root.join("bin")).unwrap();
-    let python = "#!/bin/sh\nexec python3 \"$@\"\n";
-    crate::test_support::write_program(&root.join("bin/python3"), python);
-    use crate::http::{Door, Options};
-    use std::sync::atomic::AtomicBool;
-    struct Headless;
-    impl Front for Headless {
-        fn announce(&self, _: &Door) -> Result<()> {
-            Ok(())
-        }
-        fn wait(
-            &self,
-            door: &Door,
-            stopped: &AtomicBool,
-            idle: &mut dyn FnMut() -> Result<()>,
-        ) -> Result<()> {
-            door.wait(stopped, idle)
-        }
-    }
-    let door = Options {
-        port: 0,
-        local: true,
-        require_key: false,
-        self_signed: true,
-        headless: true,
-        lan: false,
-        files: None,
-        ink: Default::default(),
-    };
-    let stopped = std::sync::atomic::AtomicBool::new(false);
-    let lines = |name: &str| -> Vec<String> {
-        let text = fs::read_to_string(root.join(name)).unwrap_or_default();
-        text.lines().map(Into::into).collect()
-    };
-    let result = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let started = |count| {
-                let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                let talked = |pid: &String| root.join(format!("talks-{pid}")).exists();
-                while lines("starts").iter().filter(|pid| talked(pid)).count() < count {
-                    if std::time::Instant::now() > deadline {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            };
-            started(1);
-            if let Some(pid) = lines("starts").last() {
-                unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
-                started(2);
-            }
-            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        serve_with(
-            id,
-            &root.join("cache"),
-            true,
-            &door,
-            false,
-            &voices,
-            false,
-            &[],
-            &stopped,
-            &Headless,
-            || Ok((root.clone(), root.clone())),
-        )
-    });
-    result.unwrap();
-    // Both runners used the same private folder, and the second found only its own copy.
-    let copies = lines("copies");
-    assert_eq!(copies.len(), 2);
-    assert_eq!(copies[0], copies[1]);
-    let (folder, rest) = copies[0].split_once(' ').unwrap();
-    assert_eq!(rest, "0o700 1");
-    assert_ne!(Path::new(folder), env::temp_dir());
-    assert!(!Path::new(folder).exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -731,7 +618,7 @@ fn a_service_asked_for_action_decisions_does_not_start_without_them() {
 
 #[test]
 fn a_service_whose_engine_stops_names_one_step_before_its_output() {
-    let mut command = chat::Server::command("python3");
+    let mut command = Server::command("python3");
     command.args([
         "-I",
         "-B",
@@ -739,7 +626,7 @@ fn a_service_whose_engine_stops_names_one_step_before_its_output() {
         "import sys; print('no weights'); sys.exit(3)",
     ]);
     let stopped = std::sync::atomic::AtomicBool::new(false);
-    let error = chat::Server::start(command, Duration::from_secs(30), false, &stopped)
+    let error = Server::launch(command, Duration::from_secs(30), &stopped)
         .err()
         .expect("startup must fail");
     let message = format!("{:#}", startup_failed("test:1b", error));

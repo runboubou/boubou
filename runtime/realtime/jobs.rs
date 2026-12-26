@@ -1,0 +1,247 @@
+//! Blocking model calls stay outside the ordered session. Each selected
+//! component serializes its own jobs, so cancellation can race a fresh turn.
+use super::*;
+use crate::{generation::Finish, local::Operations, models::catalog::Model};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, SyncSender},
+};
+use std::thread::JoinHandle;
+
+pub(super) enum Work {
+    Recognize(Vec<i16>, Option<String>),
+    Count(Prompt),
+    Generate(Prompt),
+    Speak(String),
+}
+
+#[derive(Debug)]
+pub(super) enum ResultPart {
+    Transcript(String),
+    Count(Option<usize>),
+    Text(String),
+    Finished(Finish),
+    Pcm(Vec<i16>),
+    Spoken,
+    Capacity,
+    Failed,
+}
+
+pub(super) struct Ticket(Arc<AtomicBool>);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Ticket {
+    pub(super) fn owns(&self, id: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.0, id)
+    }
+}
+
+pub(super) type Update = (Arc<AtomicBool>, ResultPart);
+type Request = (Arc<AtomicBool>, Work);
+// Each stage has at most one live request. A burst of cancellations must
+// replace queued work even when the previous call is still returning.
+pub(super) type Slot = Arc<Mutex<Option<Request>>>;
+
+struct Stage {
+    notify: SyncSender<Slot>,
+    next: Slot,
+}
+
+impl Stage {
+    fn new(notify: SyncSender<Slot>) -> Self {
+        Self {
+            notify,
+            next: Slot::default(),
+        }
+    }
+
+    fn submit(&self, request: Request) -> Result<()> {
+        let mut next = self.next.lock().unwrap();
+        if let Some((cancelled, _)) = next.as_ref() {
+            ensure!(cancelled.load(Ordering::Acquire), "Stage already busy");
+        } else {
+            self.notify
+                .try_send(self.next.clone())
+                .map_err(|_| anyhow::anyhow!("Stage unavailable"))?;
+        }
+        *next = Some(request);
+        Ok(())
+    }
+}
+
+pub(super) struct Jobs {
+    stt: Option<Stage>,
+    llm: Option<Stage>,
+    tts: Option<Stage>,
+    pub(super) results: Receiver<Update>,
+    // Drop the channels before joining. No worker can block on a full
+    // result queue or retain its model reservations beyond session exit.
+    _threads: Threads,
+}
+
+#[derive(Default)]
+struct Threads(Vec<JoinHandle<()>>);
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        for thread in self.0.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Jobs {
+    pub(super) fn start(ops: Arc<Operations>, selection: Selection) -> Result<Self> {
+        let (output, results) = mpsc::sync_channel(64);
+        let mut threads = Threads::default();
+        let mut start = |model| {
+            let (sender, requests) = mpsc::sync_channel::<Slot>(1);
+            let ops = ops.clone();
+            let output = output.clone();
+            let thread = std::thread::Builder::new().spawn(move || {
+                for slot in requests {
+                    let (cancelled, work) = slot.lock().unwrap().take().unwrap();
+                    let progress = std::cell::Cell::new(Instant::now());
+                    let send = |part| {
+                        let mut update = (Arc::clone(&cancelled), part);
+                        loop {
+                            // Suppress stale delivery and let the next worker
+                            // read request cancellation and verify reset.
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            match output.try_send(update) {
+                                Ok(()) => {
+                                    progress.set(Instant::now());
+                                    return Ok(());
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    return Err(crate::Cancelled.into());
+                                }
+                                Err(mpsc::TrySendError::Full(pending)) => {
+                                    update = pending;
+                                    std::thread::sleep(Duration::from_millis(4));
+                                }
+                            }
+                        }
+                    };
+                    let check = || {
+                        // Qwen reports progress at each prefill batch, long
+                        // before it can send text. Native reads bound a stall.
+                        ensure!(
+                            matches!(model, Model::Generation(_))
+                                || progress.get().elapsed() < Duration::from_secs(120),
+                            "Inference stalled"
+                        );
+                        crate::check_cancel(&cancelled)
+                    };
+                    let run = || -> Result<()> {
+                        check()?;
+                        match (model, work) {
+                            (Model::Recognition(b), Work::Recognize(pcm, lang)) => {
+                                send(ResultPart::Transcript(ops.recognize(
+                                    b,
+                                    &pcm,
+                                    lang.as_deref(),
+                                    &check,
+                                )?))
+                            }
+                            (Model::Generation(b), Work::Count(prompt)) => {
+                                send(ResultPart::Count(ops.count(b, &prompt, &check)?))
+                            }
+                            (Model::Generation(b), Work::Generate(prompt)) => {
+                                let finish = ops.generate(
+                                    b,
+                                    &prompt,
+                                    |text| send(ResultPart::Text(text.to_owned())),
+                                    &check,
+                                )?;
+                                send(ResultPart::Finished(finish))
+                            }
+                            (Model::Speech(b), Work::Speak(text)) => {
+                                let mut reading = ops.speak(b, &text, &check)?;
+                                while let Some(frame) = reading.next_pcm(&check)? {
+                                    let pcm = frame
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .copied()
+                                        .map(i16::from_le_bytes)
+                                        .collect();
+                                    send(ResultPart::Pcm(pcm))?;
+                                }
+                                send(ResultPart::Spoken)
+                            }
+                            _ => unreachable!("job routed by operation"),
+                        }
+                    };
+                    if let Err(error) = run()
+                        && !cancelled.load(Ordering::Acquire)
+                    {
+                        let _ = send(
+                            if matches!(
+                                error.downcast_ref(),
+                                Some(crate::workers::pool::Unavailable::Capacity)
+                            ) {
+                                ResultPart::Capacity
+                            } else {
+                                ResultPart::Failed
+                            },
+                        );
+                    }
+                }
+            })?;
+            threads.0.push(thread);
+            Ok::<_, anyhow::Error>(Stage::new(sender))
+        };
+        Ok(Self {
+            stt: selection
+                .stt
+                .map(|b| start(Model::Recognition(b)))
+                .transpose()?,
+            llm: selection
+                .llm
+                .map(|b| start(Model::Generation(b)))
+                .transpose()?,
+            tts: selection.tts.map(|b| start(Model::Speech(b))).transpose()?,
+            results,
+            _threads: threads,
+        })
+    }
+
+    pub(super) fn submit(&self, work: Work) -> Result<Ticket> {
+        let sender = match work {
+            Work::Recognize(..) => &self.stt,
+            Work::Count(_) | Work::Generate(_) => &self.llm,
+            Work::Speak(_) => &self.tts,
+        };
+        let id = Arc::new(AtomicBool::new(false));
+        sender
+            .as_ref()
+            .context("Stage unavailable")?
+            .submit((id.clone(), work))?;
+        Ok(Ticket(id))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn controlled() -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {
+    let (sender, work) = mpsc::sync_channel(8);
+    let (updates, results) = mpsc::channel();
+    (
+        Jobs {
+            stt: Some(Stage::new(sender.clone())),
+            llm: Some(Stage::new(sender.clone())),
+            tts: Some(Stage::new(sender)),
+            results,
+            _threads: Threads::default(),
+        },
+        work,
+        updates,
+    )
+}

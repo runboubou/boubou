@@ -3,8 +3,7 @@ use super::*;
 #[test]
 fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
     let cache = cache();
-    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
-    let service = Service::Modular(offers(runner.local_addr().unwrap()).unwrap());
+    let service = local_service(&cache);
     let door = Door::bind(0, &cache, None, service, None, false, true, Ink::default()).unwrap();
     let links = &door.links;
     assert!(links.network.is_none());
@@ -38,12 +37,11 @@ fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
 
     // On the network it adds the HTTPS address and the certificate that apps there trust.
     let lan = Ipv4Addr::LOCALHOST;
-    let service = Service::Modular(offers(runner.local_addr().unwrap()).unwrap());
     let _door = Door::bind(
         0,
         &cache,
         Some(lan),
-        service,
+        local_service(&cache),
         None,
         false,
         true,
@@ -51,7 +49,14 @@ fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
     )
     .unwrap();
     let links = &_door.links;
-    assert!(links.bare.is_none() && links.fallback.is_none());
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    assert!(
+        !_door
+            .guide(&Ink::default(), 80, &[])
+            .join("\n")
+            .contains("DUMMY")
+    );
+    assert!(links.fallback.is_none());
     let own = cache.join(format!("serve/{lan}/certificate.der"));
     assert!(own.is_file());
     let ready = links.ready("kokoro:82m", Some(lan), &cache);
@@ -90,10 +95,10 @@ fn a_stalled_holder_of_the_key_folder_names_one_step() {
         0,
         &cache,
         Some(Ipv4Addr::LOCALHOST),
-        echo(),
+        local_service(&cache),
         None,
         false,
-        false,
+        true,
         Ink::default(),
     )
     .err()
@@ -222,6 +227,7 @@ fn a_service_refuses_a_key_file_that_other_users_can_read() {
     fs::remove_dir_all(cache).unwrap();
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn the_page_is_public_and_everything_else_is_missing() {
     let (_door, link) = local();
@@ -265,7 +271,7 @@ fn the_page_is_public_and_everything_else_is_missing() {
 }
 
 #[test]
-fn the_network_talks_over_https_with_a_certificate_that_lasts() {
+fn the_network_connects_over_https_with_a_certificate_that_lasts() {
     let cache = cache();
     // Loopback stands in for the Wi-Fi address.
     let network = Ipv4Addr::LOCALHOST;
@@ -273,10 +279,10 @@ fn the_network_talks_over_https_with_a_certificate_that_lasts() {
         0,
         &cache,
         Some(network),
-        echo(),
+        local_service(&cache),
         None,
         false,
-        false,
+        true,
         Ink::default(),
     )
     .unwrap();
@@ -289,16 +295,12 @@ fn the_network_talks_over_https_with_a_certificate_that_lasts() {
     let certificate = fs::read(&stored).unwrap();
     let port = address(link).parse::<SocketAddr>().unwrap().port();
     let stream = client(&certificate, IpAddr::from(network).into(), port);
-    let url = format!("wss://{}/v1/realtime?key={}", address(link), key(link));
-    let mut socket = handshake(url, stream).unwrap();
-    assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
-    socket.send("hello".into()).unwrap();
-    assert_eq!(socket.read().unwrap().to_text().unwrap(), "hello");
-    drop(socket);
+    let models = models(link);
+    assert!(exchange(stream, &models).starts_with("HTTP/1.1 200 "));
 
     // This computer still reaches the same door without encryption.
     assert_eq!(key(&links.here), key(link));
-    assert!(request(&links.here, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200 "));
+    assert!(request(&links.here, &models).starts_with("HTTP/1.1 200 "));
 
     // A later start presents the same certificate and key, so a browser's trust and a
     // saved link carry over.
@@ -306,10 +308,10 @@ fn the_network_talks_over_https_with_a_certificate_that_lasts() {
         0,
         &cache,
         Some(network),
-        echo(),
+        local_service(&cache),
         None,
         false,
-        false,
+        true,
         Ink::default(),
     )
     .unwrap();
@@ -325,10 +327,10 @@ fn the_network_talks_over_https_with_a_certificate_that_lasts() {
         0,
         &cache,
         Some(network),
-        echo(),
+        local_service(&cache),
         None,
         false,
-        false,
+        true,
         Ink::default(),
     );
     assert!(damaged.is_err());
@@ -409,9 +411,14 @@ fn names_service(authority: rcgen::Issuer<'static, rcgen::KeyPair>) -> (String, 
     (format!("http://{address}/v1/certificate"), requests)
 }
 
-/// A TLS client that trusts only `root` and asks for `name`.
+/// Lists the models with the key in `link`.
+fn models(link: &str) -> String {
+    let key = key(link);
+    format!("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n")
+}
+
 #[test]
-fn phones_reach_the_page_by_a_name_browsers_trust() {
+fn the_network_reaches_the_api_by_a_name_browsers_trust() {
     let cache = cache();
     let network = Ipv4Addr::LOCALHOST;
     let authority_key = rcgen::KeyPair::generate().unwrap();
@@ -428,10 +435,10 @@ fn phones_reach_the_page_by_a_name_browsers_trust() {
         0,
         &cache,
         Some(network),
-        echo(),
+        local_service(&cache),
         Some(&service),
         false,
-        false,
+        true,
         Ink::default(),
     )
     .unwrap();
@@ -446,19 +453,13 @@ fn phones_reach_the_page_by_a_name_browsers_trust() {
     let fallback = links.fallback.as_deref().unwrap();
     assert_eq!(fallback, format!("https://127.0.0.1:{port}/#{}", key(link)));
 
-    // A client that asks for the name gets the certificate for it, and talks.
+    // A client that asks for the name gets the certificate for it.
     let stream = client(&root, name.clone().try_into().unwrap(), port);
-    let url = format!("wss://{}/v1/realtime?key={}", address(link), key(link));
-    let mut socket = handshake(url, stream).unwrap();
-    assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
-    drop(socket);
+    assert!(exchange(stream, &models(link)).starts_with("HTTP/1.1 200 "));
     // One that asks for the address gets Boubou's own certificate for it.
     let own = fs::read(cache.join("serve/127.0.0.1/certificate.der")).unwrap();
-    let mut stream = client(&own, IpAddr::from(network).into(), port);
-    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    let mut page = String::new();
-    let _ = stream.read_to_string(&mut page);
-    assert!(page.starts_with("HTTP/1.1 200 "), "{page}");
+    let stream = client(&own, IpAddr::from(network).into(), port);
+    assert!(exchange(stream, &models(link)).starts_with("HTTP/1.1 200 "));
 
     // A later start uses the kept certificate without asking again, also when the service
     // is gone.
@@ -471,10 +472,10 @@ fn phones_reach_the_page_by_a_name_browsers_trust() {
         0,
         &cache,
         Some(network),
-        echo(),
+        local_service(&cache),
         Some(&gone),
         false,
-        false,
+        true,
         Ink::default(),
     )
     .unwrap();
@@ -486,16 +487,16 @@ fn phones_reach_the_page_by_a_name_browsers_trust() {
         0
     );
 
-    // Without a certificate, and the service gone, phones are sent to the address.
+    // Without a certificate, and the service gone, apps are sent to the address.
     fs::remove_file(cache.join("serve/name/certificate.json")).unwrap();
     let alone = Door::bind(
         0,
         &cache,
         Some(network),
-        echo(),
+        local_service(&cache),
         Some(&gone),
         false,
-        false,
+        true,
         Ink::default(),
     )
     .unwrap();

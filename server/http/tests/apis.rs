@@ -15,7 +15,7 @@ fn apis_with_realtime_answer_only_the_routes_they_name() {
         let _door = Door::bind(0, &cache, None, service, None, true, true, Ink::default()).unwrap();
         let links = &_door.links;
         fs::remove_dir_all(cache).unwrap();
-        assert_eq!(links.reads_aloud, speech, "{case}");
+        assert_eq!(links.guide.reads_aloud, speech, "{case}");
         let link = &links.here;
         let host = address(link);
         let bearer = format!("Authorization: Bearer {}\r\n", key(link));

@@ -36,15 +36,14 @@ fn claim(
     mut pause: impl FnMut(),
 ) -> Result<Option<Door>> {
     while !stopped.load(Ordering::SeqCst) {
-        if vacant(port) {
-            match Door::open(
-                &loopback(port),
-                cache,
-                Service::Local(runtime.clone(), None),
-            ) {
-                Err(error) if taken(&error) => {}
-                door => return door.map(Some),
-            }
+        match Door::open(
+            &loopback(port),
+            cache,
+            Service::Local(runtime.clone(), None),
+        ) {
+            // Game Link can own sessions before Desktop owns the API port.
+            Err(error) if taken(&error) => runtime.expire(Instant::now()),
+            door => return door.map(Some),
         }
         pause();
     }
@@ -53,7 +52,7 @@ fn claim(
 
 /// Binding alone cannot tell: macOS lets a loopback listener take local traffic from one on every
 /// address, such as `boubou serve --lan`.
-fn vacant(port: u16) -> bool {
+pub(crate) fn vacant(port: u16) -> bool {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), RETRY)
         .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
 }
@@ -116,6 +115,7 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
                 && !options.require_key
                 && !options.lan
                 && !offline
+                && dirs::cache_dir().is_some_and(|p| p.join("boubou") == cache)
                 && taken(&error)
                 && running(options.port) =>
         {
@@ -181,6 +181,8 @@ mod tests {
         .unwrap();
         assert!(door.is_none());
         assert!(!vacant(port));
+        let result = serve(&cache, true, &loopback(port), &stopped);
+        assert!(taken(&result.unwrap_err()));
     }
 
     #[test]

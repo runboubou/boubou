@@ -1,5 +1,4 @@
-"""Compare the audio settings that a session reports with those its detector and resamplers use.
-The tests of the macOS and Linux runners both call this."""
+"""Check the Linux runner's reported audio settings against its detector and resamplers."""
 
 import base64
 import json

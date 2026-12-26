@@ -1,6 +1,6 @@
 // Test-only experiment. Never infer actual endpoints or zero-fallback safety from readback.
 // Build like audio_tests.m, adding -framework AudioToolbox. Run from a signed app with
-// the existing microphone-purpose plist. No hardware is opened by --help or bad arguments.
+// a microphone-purpose plist. No hardware is opened by --help or bad arguments.
 //
 // To repeat a measurement (macOS 14 or later; earlier versions always end inconclusive):
 // 1. Quiet the room. Play a steady 440 Hz tone into the microphone under test, and 880 Hz into the
@@ -28,14 +28,57 @@
 // silence never proves that nothing was captured. The probe polls, so even a clean run can miss a shorter
 // switch: the observer's log decides. One clean run does not qualify the microphone and speaker options.
 // That remains in https://github.com/runboubou/boubou/issues/752.
-#define main boubouAudioEntry
-#include "audio.m"
-#undef main
+#import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
-#include <stdlib.h>
+#import <CoreAudio/CoreAudio.h>
+#import <Foundation/Foundation.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
+#include <math.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
 #include "audio_route_probe_checks.h"
+
+static const AudioObjectPropertyAddress defaultInputAddress = {
+    kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+enum { InventoryLimit = 65536 };
+
+static BOOL inventoryUInt32(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 *value) {
+    UInt32 size = sizeof *value;
+    return AudioObjectGetPropertyData(object, address, 0, NULL, &size, value) == noErr &&
+        size == sizeof *value;
+}
+
+// -1: unreadable, 0: no channels, 1: at least one channel. Never inspect a buffer's data pointer.
+static int channelLayout(const AudioBufferList *list, UInt32 size) {
+    const size_t header = offsetof(AudioBufferList, mBuffers);
+    if (size < header || list->mNumberBuffers > (size - header) / sizeof(AudioBuffer)) return -1;
+    const AudioBuffer *buffers = list->mBuffers;
+    for (UInt32 i = 0; i < list->mNumberBuffers; i++) {
+        if (buffers[i].mNumberChannels > 0) return 1;
+    }
+    return 0;
+}
+
+static int deviceChannels(AudioObjectID device, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress address = {
+        kAudioDevicePropertyStreamConfiguration, scope, kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &size) != noErr ||
+        size < offsetof(AudioBufferList, mBuffers) || size > InventoryLimit) return -1;
+    NSMutableData *storage = [NSMutableData dataWithLength:size];
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, storage.mutableBytes) != noErr ||
+        size > storage.length) return -1;
+    return channelLayout(storage.bytes, size);
+}
 
 static _Atomic bool captureEnabled;
 

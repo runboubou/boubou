@@ -16,6 +16,26 @@ pub const VERSION: u64 = 2;
 /// The longest exact `reply` without a confirmed `long_reply`.
 pub const REPLY_CHARACTERS: usize = 256;
 
+/// The models that an app names and the backends that it insists on. A stage without a model
+/// stays off.
+pub const STAGES: [&str; 6] = [
+    "stt",
+    "llm",
+    "tts",
+    "stt_backend",
+    "llm_backend",
+    "tts_backend",
+];
+
+const MODEL_SETTINGS: [&str; 6] = [
+    "context_budget",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "language",
+    "reply_language",
+];
+
 /// Game facts: a flat object of strings, numbers and booleans.
 pub type Flat = BTreeMap<String, Value>;
 
@@ -32,7 +52,7 @@ pub struct Message {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Body {
     Hello(Box<Hello>),
-    Welcome(Welcome),
+    Welcome(Box<Welcome>),
     Turn(Turn),
     Say(Say),
     Delivery(Delivery),
@@ -91,17 +111,10 @@ pub struct Hello {
     /// but drops a greeting with `tool_choice` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_tool_choice: Option<bool>,
-    /// The tokens that a prompt and its reply share. Any value reads, so that the runner can
-    /// answer a bad one with its range.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub context_budget: Option<Value>,
-    /// The most tokens that any reply of this epoch can use.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u64>,
+    /// Preserve explicit values, including null, for a field-specific
+    /// refusal from Runtime. Ignore unrelated extensions to the greeting.
+    #[serde(flatten, deserialize_with = "model_settings")]
+    pub settings: Map<String, Value>,
     /// Request a deadline for each `ask`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<bool>,
@@ -121,8 +134,38 @@ pub struct Hello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<bool>,
     /// The model sets that the app works with, best first. A desktop app downloads one of them.
+    /// A host that takes `STAGES` refuses this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<String>>,
+    /// Retain even a null whole-session selector so a native host can refuse it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<Value>,
+    /// Keep the greeting readable so the host can refuse the repeated setting by name.
+    #[serde(skip)]
+    pub duplicate_setting: Option<&'static str>,
+    /// See `STAGES`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stt_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_backend: Option<String>,
+}
+
+fn model_settings<'de, D: Deserializer<'de>>(d: D) -> Result<Map<String, Value>, D::Error> {
+    let mut values = Map::deserialize(d)?;
+    values.retain(|key, _| MODEL_SETTINGS.contains(&key.as_str()));
+    Ok(values)
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -131,6 +174,19 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, 
 }
 
 impl Hello {
+    /// The `STAGES` that the app sent.
+    pub fn stages(&self) -> impl Iterator<Item = (&str, &str)> {
+        let values = [
+            &self.stt,
+            &self.llm,
+            &self.tts,
+            &self.stt_backend,
+            &self.llm_backend,
+            &self.tts_backend,
+        ];
+        (STAGES.into_iter().zip(values)).filter_map(|(key, value)| Some((key, value.as_deref()?)))
+    }
+
     /// A hello from a version this host cannot read, kept only to refuse it.
     fn newer(object: &Map<String, Value>) -> Self {
         let text = |key: &str| {
@@ -219,10 +275,24 @@ pub struct Welcome {
     pub voice: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<bool>,
+    /// `tier` and `model` describe a runner with fixed models. Otherwise the stages below do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The model and backend of each stage that runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stt_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Refusal>,
     /// A ready v2 welcome confirms the decision status. Pending and failed welcomes omit it.
@@ -258,6 +328,15 @@ pub struct Welcome {
     /// The limit in effect, only for an app that asked for it, once the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// Effective values, only for settings the app requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     /// Only for an app that sent `ask_timeout`, once the runner has left the deadlines to the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<AskTimeout>,
@@ -279,6 +358,17 @@ pub struct Welcome {
     /// The model set that runs, only for an app that sent `profiles`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+}
+
+impl Welcome {
+    /// Each stage with its model and backend.
+    pub fn stages(&self) -> [(&'static str, &Option<String>, &Option<String>); 3] {
+        [
+            ("stt", &self.stt, &self.stt_backend),
+            ("llm", &self.llm, &self.llm_backend),
+            ("tts", &self.tts, &self.tts_backend),
+        ]
+    }
 }
 
 /// How long an exact `reply` can be.
@@ -319,9 +409,10 @@ pub enum DecisionStatus {
 pub struct Refusal {
     pub code: Code,
     pub fix: String,
-    /// The refused setting and its range, only with `unsupported_setting`.
+    /// The refused field of the hello.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
+    /// The range of the refused setting, only with `unsupported_setting`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,8 +437,12 @@ pub enum Code {
     UpdateMod,
     UpdateBoubou,
     NotReady,
+    /// The hello's fields do not go together, or this host cannot honor one of them.
+    InvalidRequest,
     UnsupportedModel,
+    UnsupportedBackend,
     BelowMinimum,
+    InsufficientCapacity,
     TooLong,
     /// Only for an app that sent the setting.
     UnsupportedSetting,
@@ -571,6 +666,7 @@ impl Answer {
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     Busy,
+    InsufficientCapacity,
     TooLong,
     Timeout,
     Error,
@@ -785,6 +881,32 @@ fn misshapen(object: &Value, error: &serde_json::Error) -> Fault {
     }
 }
 
+// A plain JSON map would silently keep the last choice for each stage.
+struct Fields;
+
+impl<'de> serde::de::Visitor<'de> for Fields {
+    type Value = (Map<String, Value>, Option<&'static str>);
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a message object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = Map::new();
+        let mut duplicate = None;
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            if duplicate.is_none() && object.contains_key(&key) {
+                duplicate = STAGES
+                    .into_iter()
+                    .chain(MODEL_SETTINGS)
+                    .find(|field| *field == key);
+            }
+            object.insert(key, value);
+        }
+        Ok((object, duplicate))
+    }
+}
+
 impl Message {
     /// Reads one line. An error names the rule the message breaks.
     pub fn parse(line: &str) -> Result<Self, Fault> {
@@ -806,8 +928,11 @@ impl Message {
         if !matches!(reader, 1 | 2) || !matches!(version, 1 | 2) {
             return Err("unsupported reader version".into());
         }
-        let mut object: Map<String, Value> =
-            serde_json::from_str(line).map_err(|_| "a message is one JSON object")?;
+        let mut decoder = serde_json::Deserializer::from_str(line);
+        let (mut object, mut duplicate) = match decoder.deserialize_map(Fields) {
+            Ok(fields) if decoder.end().is_ok() => fields,
+            _ => return Err("a message is one JSON object".into()),
+        };
         let mut number = |key: &str| object.remove(key).and_then(|value| value.as_u64());
         let (v, s) = (number("v"), number("s"));
         let e = object.remove("e");
@@ -860,9 +985,23 @@ impl Message {
                 ));
             }
         }
-        // Legacy greetings treat this as an extension.
+        // Legacy greetings treat these as extensions.
         if hello && (reader == 1 || v == 1) {
-            object.remove("decision_model");
+            duplicate = None;
+            for key in ["decision_model"].into_iter().chain(STAGES) {
+                object.remove(key);
+            }
+        } else if hello && let Some(key) = duplicate {
+            // Refuse the repeated field even if the last value would not parse.
+            object.remove(key);
+        }
+        for key in STAGES {
+            if hello && object.get(key).is_some_and(|value| !value.is_string()) {
+                return Err(Fault::at(
+                    key,
+                    "name one model or backend, otherwise omit it",
+                ));
+            }
         }
         let flags = [
             "decision_turns",
@@ -879,14 +1018,13 @@ impl Message {
         ];
         let requests = ["ask_timeout", "long_reply", "voice_id"];
         if hello && (reader == 1 || v != 2) {
-            let settings = [
-                "review_offers",
-                "tool_choice",
-                "context_budget",
-                "max_output_tokens",
-                "profiles",
-            ];
-            for key in flags.into_iter().chain(requests).chain(settings) {
+            let settings = ["review_offers", "tool_choice", "profiles"];
+            for key in flags
+                .into_iter()
+                .chain(requests)
+                .chain(settings)
+                .chain(MODEL_SETTINGS)
+            {
                 object.remove(key);
             }
         }
@@ -908,8 +1046,14 @@ impl Message {
             }
         }
         let review = object.get("review").filter(|_| !hello);
+        // Native settings reach Runtime even when malformed, so it can
+        // answer the first hello with a field and the model's actual range.
+        let native = hello && STAGES.iter().any(|key| object.contains_key(*key));
         for (field, limit) in [
-            ("max_output_tokens", object.get("max_output_tokens")),
+            (
+                "max_output_tokens",
+                object.get("max_output_tokens").filter(|_| !native),
+            ),
             (
                 "review.max_output_tokens",
                 review.and_then(|review| review.get("max_output_tokens")),
@@ -1001,7 +1145,10 @@ impl Message {
             return Err("codes are strings".into());
         }
         let object = Value::Object(object);
-        let body = Body::deserialize(&object).map_err(|error| misshapen(&object, &error))?;
+        let mut body = Body::deserialize(&object).map_err(|error| misshapen(&object, &error))?;
+        if let Body::Hello(hello) = &mut body {
+            hello.duplicate_setting = duplicate;
+        }
         let message = Self { v, e, s, body };
         message.check(version, longest)?;
         Ok(message)
@@ -1102,12 +1249,21 @@ impl Message {
                     "decision turns use native selection",
                 )?;
                 rule(!welcome.boubou.is_empty(), "boubou names a version")?;
+                let stages = welcome.stages();
+                let selected = stages.iter().any(|(_, model, _)| model.is_some());
+                rule(
+                    stages
+                        .iter()
+                        .all(|(_, model, backend)| model.is_some() == backend.is_some()),
+                    "a stage names both its model and its backend",
+                )?;
                 rule(
                     welcome.decision_model.is_some() == (self.v == 2 && welcome.error.is_none()),
                     "only a successful v2 welcome carries decision_model",
                 )?;
                 rule(
-                    (welcome.decision_turns.is_none()
+                    (!selected
+                        && welcome.decision_turns.is_none()
                         && welcome.silent_failure.is_none()
                         && welcome.app_reply.is_none()
                         && welcome.event_reply.is_none()
@@ -1151,31 +1307,36 @@ impl Message {
                     "a default ask timeout is between 1 and its maximum",
                 )?;
                 if let Some(error) = &welcome.error {
-                    let refused = error.code == Code::UnsupportedSetting;
+                    let ranged = error.code == Code::UnsupportedSetting;
+                    let named = match error.code {
+                        Code::UnsupportedSetting
+                        | Code::InvalidRequest
+                        | Code::UnsupportedBackend => error.field.is_some(),
+                        Code::UnsupportedModel => true,
+                        _ => error.field.is_none(),
+                    };
                     rule(
-                        error.field.is_some() == refused
-                            && error.minimum.is_some() == refused
-                            && error.maximum.is_some() == refused
-                            && (self.v == 2 || !refused),
-                        "only a v2 unsupported_setting names a field and its range",
+                        named
+                            && error.minimum.is_some() == ranged
+                            && error.maximum.is_some() == ranged
+                            && (self.v == 2 || error.field.is_none()),
+                        "a v2 refusal of a field names it, and unsupported_setting also its range",
                     )?;
                 }
-                let ready = [
-                    welcome.voice.is_some(),
-                    welcome.text.is_some(),
-                    welcome.tier.is_some(),
-                    welcome.model.is_some(),
-                ];
+                let ready = [welcome.voice.is_some(), welcome.text.is_some()];
+                let fixed = [welcome.tier.is_some(), welcome.model.is_some()];
                 match &welcome.error {
                     Some(error) => rule(
                         !error.fix.is_empty()
                             && !error.fix.contains(['\r', '\n'])
-                            && !ready.iter().any(|&field| field),
+                            && !ready.into_iter().chain(fixed).any(|field| field),
                         "a welcome carries capabilities or an error, not both",
                     ),
                     None => rule(
-                        ready.iter().all(|&field| field) && welcome.model.as_deref() != Some(""),
-                        "a welcome is complete",
+                        ready == [true; 2]
+                            && fixed == [!selected; 2]
+                            && welcome.model.as_deref() != Some(""),
+                        "a welcome is complete, with either fixed models or stages",
                     ),
                 }
             }

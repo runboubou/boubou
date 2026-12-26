@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import platform
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -92,4 +93,15 @@ class IndexedRunnerTests(unittest.TestCase):
                     main(output)
                     self.assertEqual(json.loads((output / "runtime.json").read_text()),
                                      {**manifest, "url": "https://example.com/new"})
-                    self.assertTrue((output / "voice.py").is_file())
+                    self.assertTrue((output / "boubou_speech_api.py").is_file())
+
+    def test_the_mac_voice_editor_loads_from_the_files_it_ships(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            build_runner.ship_app(Path(temporary), "darwin-arm64")
+            subprocess.run([sys.executable, "-I", "-B", "-c", "import runpy, sys; runpy.run_path(sys.argv[1])",
+                            Path(temporary, "mac.py")], check=True)
+            self.assertEqual({p.name for p in Path(temporary).iterdir()}, {"clone.html", "mac.py", "boubou_speech_api.py"})
+
+    def test_the_published_linux_runner_matches_its_sources(self):
+        published = json.loads((build_runner.HERE / "runner-linux-x64.json").read_text())
+        self.assertEqual(published["sources_sha256"], build_runner.sources_digest(build_runner.TARGETS["Linux", "x86_64"]))

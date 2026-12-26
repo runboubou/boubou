@@ -127,7 +127,7 @@ fn realtime_negotiates_with_the_client_and_keeps_credentials_out_of_the_runner()
         for name in ["authorization:", "sec-websocket-protocol:", "cookie:"] {
             assert!(!sent.to_ascii_lowercase().contains(name));
         }
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
     }
     fs::remove_dir_all(cache).unwrap();
 }

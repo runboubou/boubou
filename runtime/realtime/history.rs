@@ -1,0 +1,221 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct History {
+    pub items: Vec<Item>,
+    pub turn: u64,
+}
+
+pub(super) struct Item {
+    pub id: String,
+    pub turn: u64,
+    pub value: Value,
+    // A Game Link insertion is tentative until the app commits the turn.
+    pub trim_before: u64,
+    pub playback: Option<Playback>,
+}
+
+impl Item {
+    pub fn new(value: Value, turn: u64) -> Self {
+        Self {
+            id: value["id"].as_str().unwrap().to_owned(),
+            turn,
+            value,
+            trim_before: 0,
+            playback: None,
+        }
+    }
+}
+
+pub(super) fn text(value: &Value) -> &str {
+    let part = &value["content"][0];
+    part["text"]
+        .as_str()
+        .or_else(|| part["transcript"].as_str())
+        .unwrap_or("")
+}
+
+impl History {
+    pub fn staged_trim(&self) -> usize {
+        let Some(last) = self.items.last().filter(|item| item.turn == self.turn) else {
+            return 0;
+        };
+        self.items.partition_point(|i| i.turn < last.trim_before)
+    }
+
+    pub fn commit_script(&mut self) {
+        self.items.drain(..self.staged_trim());
+        self.turn += 1;
+    }
+
+    pub fn item_id(&self) -> String {
+        loop {
+            let candidate = id("item");
+            if !self.contains(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.items.iter().any(|item| item.id == id)
+    }
+
+    // Manual audio may be committed indefinitely without requesting a
+    // reply. Count the whole item, including fields outside the template.
+    pub fn fits(&self, skip: usize, next: &Value) -> bool {
+        let used: usize = self.items[skip..]
+            .iter()
+            .map(|i| i.value.to_string().len())
+            .sum();
+        used + next.to_string().len() <= crate::generation::MAX_PROMPT
+    }
+
+    pub fn insert(&mut self, item: Item) {
+        // Non-interrupting speech can finish recognition before the
+        // previous reply. Keep that reply beside its original input.
+        let at = self.items.partition_point(|i| i.turn <= item.turn);
+        self.items.insert(at, item);
+    }
+
+    pub fn pending(&self, call: &Value) -> Option<u64> {
+        let mut calls = self
+            .items
+            .iter()
+            .filter(|i| i.value["type"] != "message" && i.value["call_id"] == *call);
+        let first = calls.next()?;
+        (first.value["type"] == "function_call" && calls.next().is_none()).then_some(first.turn)
+    }
+
+    pub fn messages(&self, skip: usize, extra: Option<&Item>) -> Vec<Value> {
+        let mut messages: Vec<Value> = Vec::new();
+        // Count a late tool result in exactly the place it will be committed.
+        let items = &self.items[skip..];
+        let at = extra.map_or(items.len(), |v| items.partition_point(|i| i.turn <= v.turn));
+        for item in items[..at].iter().chain(extra).chain(&items[at..]) {
+            let v = &item.value;
+            match v["type"].as_str() {
+                Some("function_call") => {
+                    let call = json!({"type":"function","id":v["call_id"],"function":{"name":v["name"],"arguments":v["arguments"]}});
+                    if let Some(calls) = messages
+                        .last_mut()
+                        .and_then(|m| m.get_mut("tool_calls"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        calls.push(call);
+                    } else {
+                        messages.push(json!({"role":"assistant","content":"","tool_calls":[call]}));
+                    }
+                }
+                Some("function_call_output") => messages
+                    .push(json!({"role":"tool","tool_call_id":v["call_id"],"content":v["output"]})),
+                _ if !text(v).is_empty() => {
+                    messages.push(json!({"role":v["role"],"content":text(v)}))
+                }
+                _ => (),
+            }
+        }
+        messages
+    }
+
+    /// Only complete old turns may leave, and a call stays with its result.
+    pub fn trim_to(&self, from: usize) -> Option<usize> {
+        let turn = self.items.get(from)?.turn;
+        if turn == self.turn {
+            return None;
+        }
+        let end = self.items.partition_point(|i| i.turn <= turn);
+        let outstanding = self.items[from..end].iter().any(|i| {
+            i.value["type"] == "function_call" && self.pending(&i.value["call_id"]).is_some()
+        });
+        (!outstanding).then_some(end)
+    }
+
+    /// Delivery can finish well before playback. A client-supplied position
+    /// takes precedence over this clock, even if it arrives after the stop.
+    pub fn stop_audio(&mut self, now: Instant) {
+        for item in &mut self.items {
+            if let Some(playback) = &mut item.playback
+                && playback.until.is_some_and(|t| t > now)
+            {
+                item.value["content"][0]["transcript"] =
+                    playback.heard(playback.elapsed(now)).into();
+                playback.until = None;
+            }
+        }
+    }
+
+    pub fn truncate(&mut self, id: &str, ms: u64, queued_until: &mut Instant) -> Option<bool> {
+        let item = self.items.iter_mut().find(|item| item.id == id)?;
+        let playback = item.playback.as_mut()?;
+        if playback.until.take() == Some(*queued_until) {
+            *queued_until = Instant::now();
+        }
+        let heard = playback.heard(ms);
+        let transcript = &mut item.value["content"][0]["transcript"];
+        let changed = *transcript != heard;
+        *transcript = heard.into();
+        Some(changed)
+    }
+}
+
+/// Sentence boundaries are measured in samples. Estimate the position
+/// inside one sentence conservatively, stopping at a whole word.
+pub(super) struct Playback {
+    pub rate: u32,
+    pub until: Option<Instant>,
+    pub samples: usize,
+    pub sentences: Vec<(String, usize)>,
+}
+
+impl Playback {
+    pub fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            until: None,
+            samples: 0,
+            sentences: Vec::new(),
+        }
+    }
+
+    pub fn queued(&mut self, start: Instant, samples: usize) -> Instant {
+        self.samples += samples;
+        let end = start + Duration::from_secs_f64(samples as f64 / self.rate as f64);
+        self.until = Some(end);
+        end
+    }
+
+    pub fn elapsed(&self, now: Instant) -> u64 {
+        let sent = self.samples as u64 * 1000 / u64::from(self.rate);
+        let remaining = self.until.map_or(0, |end| {
+            end.saturating_duration_since(now).as_millis() as u64
+        });
+        sent.saturating_sub(remaining)
+    }
+
+    pub fn heard(&self, ms: u64) -> String {
+        let heard = (ms.saturating_mul(u64::from(self.rate)) / 1000).min(self.samples as u64);
+        let mut out = String::new();
+        let mut start = 0;
+        for (sentence, end) in &self.sentences {
+            if heard <= start as u64 {
+                break;
+            }
+            if heard >= *end as u64 {
+                out.push_str(sentence);
+            } else {
+                let n = sentence.chars().count() * (heard as usize - start) / (*end - start);
+                let mut chars = sentence.chars();
+                let partial = chars.by_ref().take(n).collect::<String>();
+                if chars.next().is_some_and(char::is_whitespace) {
+                    out.push_str(&partial);
+                } else if let Some((whole, _)) = partial.rsplit_once(char::is_whitespace) {
+                    out.push_str(whole);
+                }
+                break;
+            }
+            start = *end;
+        }
+        out.trim().into()
+    }
+}

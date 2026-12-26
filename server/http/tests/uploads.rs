@@ -15,7 +15,7 @@ fn a_runner_that_stops_before_accepting_an_upload_is_reported_unavailable() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut api = offers(listener.local_addr().unwrap()).unwrap();
     let reservation = Arc::new(listener.into());
-    api.reservation = Arc::downgrade(&reservation);
+    api.worker.0.reservation = Arc::downgrade(&reservation);
     let _door = loopback(&cache, Some(api), true);
     fs::remove_dir_all(&cache).unwrap();
     let mut client = robot_stream(&cache, &_door.links.here, false);
@@ -753,7 +753,17 @@ impl Drop for QueuedRunner {
 /// Waits until `count` audio POSTs hold or wait for a turn.
 pub(super) fn line_holds(door: &Door, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while door.desk.upgrade().unwrap().line.lock().unwrap().len() != count {
+    while door
+        .desk
+        .upgrade()
+        .unwrap()
+        .queue
+        .line
+        .lock()
+        .unwrap()
+        .len()
+        != count
+    {
         assert!(Instant::now() < deadline, "The line never held {count}");
         thread::sleep(Duration::from_millis(2));
     }
@@ -864,7 +874,14 @@ fn a_post_waits_only_behind_posts_and_not_too_long() {
     drop(seat);
     line_holds(&door, 0);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while door.desk.upgrade().unwrap().seated.load(Ordering::SeqCst) {
+    while door
+        .desk
+        .upgrade()
+        .unwrap()
+        .queue
+        .seated
+        .load(Ordering::SeqCst)
+    {
         assert!(Instant::now() < deadline, "The visit never left");
         thread::sleep(Duration::from_millis(2));
     }

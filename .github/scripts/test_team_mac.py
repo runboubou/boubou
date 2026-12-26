@@ -10,6 +10,13 @@ def status(state, promise=0, context=CONTEXT, account=team_mac.CONTROLLER):
 
 
 class TeamMacTests(unittest.TestCase):
+    def test_latest_trusted_voice_result_wins(self):
+        name = "team-mac/voices"
+        other = status("success", context=name, account=123)
+        self.assertIsNone(team_mac.trusted(name, [other, status("success")]))
+        latest = status("failure", context=name)
+        self.assertEqual(team_mac.trusted(name, [other, latest, status("success", context=name)]), latest)
+
     def check(self, posted, expected, seconds):
         """`posted` holds the second at which each status appears."""
         now = 1000

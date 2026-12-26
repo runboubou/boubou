@@ -191,7 +191,7 @@ impl Pinned {
         !self.files.iter().all(same)
     }
 
-    /// Both files as `Shared` in `engines/voice.py` compares them. The device is left out:
+    /// Both files as `Shared` in `engines/boubou_speech_api.py` compares them. The device is left out:
     /// Python can report another number for it on macOS, and a new mount changes it.
     pub fn files(&self) -> Result<Value> {
         let file = |(path, version, digest): &(PathBuf, Version, String)| {

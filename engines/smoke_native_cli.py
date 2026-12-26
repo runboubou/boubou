@@ -57,7 +57,7 @@ def unpack(archive, destination, name):
             relative = "/".join(parts[1:])
             file = root.joinpath(*parts[1:])
             file.parent.mkdir(parents=True, exist_ok=True)
-            executable = relative in ("boubou", "boubou-pocket")
+            executable = relative == "boubou" or relative in BUILD["MAC_WORKERS"]
             if executable:
                 require(member.mode == 0o755, f"{relative} mode is not 0755")
             with tar.extractfile(member) as stream, file.open("xb") as output:
@@ -85,7 +85,7 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
     root, checksums = unpack(archive, destination, BUILD["native_name"](version, platform))
     required = {"boubou", "BUILD.json", "LICENSE", "THIRD_PARTY_NOTICES.txt", "qwen/runtime.json", "qwen/models.json"}
     if platform == "darwin-arm64":
-        required.add("boubou-pocket")
+        required.update(BUILD["MAC_WORKERS"])
     locked = {"LICENSE": ROOT / "LICENSE"}
     for name in app_files(platform):
         path = HERE / name
@@ -120,12 +120,13 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
         "binary_sha256": checksums["boubou"], "public_distribution_review": "pending",
     }
     if platform == "darwin-arm64":
-        expected["pocket_sha256"] = checksums["boubou-pocket"]
+        expected.update({field: checksums[name] for name, field in BUILD["MAC_WORKERS"].items()})
     require(isinstance(build, dict) and all(build.get(key) == value for key, value in expected.items()),
             "native BUILD receipt mismatch")
-    mac_fields = {"rustc", "clang", "sdk", "signing", "notarization", "another_mac_acceptance", "profiles", "pocket_sha256"}
+    mac_fields = {"rustc", "clang", "sdk", "signing", "notarization", "another_mac_acceptance",
+                  "models", *BUILD["MAC_WORKERS"].values()}
     if platform == "darwin-arm64":
-        require(all(build.get(key) for key in mac_fields) and build["profiles"] == catalog(platform),
+        require(all(build.get(key) for key in mac_fields) and build["models"] == catalog(platform),
                 "macOS BUILD provenance or catalog mismatch")
     else:
         require(not mac_fields & build.keys(), "unexpected macOS provenance in Linux receipt")
@@ -137,14 +138,23 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
         require(checksums.get(relative) == license["sha256"], f"license text mismatch: {relative}")
     deps = build.get("dependencies")
     require(isinstance(deps, list) and deps, "missing dependency license receipts")
+    packages = set()
     for dep in deps:
         require(isinstance(dep, dict) and all(re.fullmatch(r"[\w.+-]+", str(dep.get(key, "")))
                                              for key in ("name", "version"))
                 and isinstance(dep.get("included_license_files"), list), "invalid dependency license receipt")
+        package = f"{dep['name']}-{dep['version']}"
+        if platform == "darwin-arm64":
+            packages.add(package)
+            require(dep["included_license_files"], f"missing license for {package}")
         for name in dep["included_license_files"]:
             require(isinstance(name, str) and Path(name).name == name and name not in ("", ".", ".."),
                     "invalid dependency license name")
-            required.add(f"licenses/dependencies/{dep['name']}-{dep['version']}/{name}")
+            required.add(f"licenses/dependencies/{package}/{name}")
+    for package, digest, _, filename in BUILD["pinned_notices"]():
+        if package in packages:
+            relative = f"licenses/dependencies/{package}/{filename}"
+            require(checksums.get(relative) == digest, f"license text mismatch: {relative}")
     optional = {"licenses/Rust-COPYRIGHT.html", "licenses/Rust-COPYRIGHT-library.html"}
     require(required <= checksums.keys(), f"missing license texts: {sorted(required - checksums.keys())}")
     require(checksums.keys() <= required | optional, f"unexpected archive files: {sorted(checksums.keys() - required - optional)}")
@@ -155,28 +165,20 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
 
 
 def catalog(platform):
-    profiles = json.loads((HERE / "catalog.json").read_bytes())["profiles"]
-    # Mirror Model::all and on_linux in runtime/models/profiles.rs, not private model-file owners.
-    if platform == "linux-x64":
-        profiles = [id for id in profiles if not (id.endswith("-whisper") or id.startswith(("qwen3-tts:", "chattts:")))]
-    else:
-        profiles += [preset["id"] for preset in json.loads((HERE / "runtimes.json").read_bytes())
-                     if preset["id"] not in profiles]
-    return profiles
+    if platform == "darwin-arm64":
+        return [pocket.PROFILE, "whisper-large-v3-turbo", "whisper-base", "Qwen3.5-4B-Q4_K_M"]
+    return json.loads((HERE / "catalog.json").read_bytes())["profiles"]
 
 
-def check_cli(executable, cwd, env, version, profiles):
+def check_cli(executable, cwd, env, version, models):
     def run(*args):
         return subprocess.check_output([executable, *args], cwd=cwd, env=env, text=True, timeout=30)
     require(run("--version").splitlines() == [f"boubou {version}"], "CLI version mismatch")
-    require(run("list").splitlines() == profiles, "CLI catalog mismatch")
+    require(run("list").splitlines() == models, "CLI catalog mismatch")
     require("Usage: boubou serve" in run("serve", "--help"), "unexpected serve help")
 
 
 def check_offline(executable, cwd, env, cache):
-    worker = executable.with_name("boubou-pocket")
-    require(not worker.is_symlink() and worker.is_file() and os.access(worker, os.X_OK),
-            "missing native Pocket worker")
     link = cwd / "boubou"
     link.symlink_to(executable)
     for command, stream in ((executable, False), (link, True)):
@@ -277,10 +279,10 @@ def main():
             tmp = work / "tmp"
             tmp.mkdir(mode=0o700)
             env.update(TMPDIR=str(tmp), CUDA_VISIBLE_DEVICES="")
-        profiles = catalog(platform)
-        check_cli(root / "boubou", cwd, env, version, profiles)
+        models = catalog(platform)
+        check_cli(root / "boubou", cwd, env, version, models)
         moved = root.rename(work / "BouBou déplacé 原生")
-        check_cli(moved / "boubou", cwd, env, version, profiles)
+        check_cli(moved / "boubou", cwd, env, version, models)
         print(f"{args.archive.name}: verified archive and CLI before/after relocation", flush=True)
         if args.offline_cache is not None:
             check_offline(moved / "boubou", cwd, env, args.offline_cache.resolve(strict=True))

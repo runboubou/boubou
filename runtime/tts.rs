@@ -4,7 +4,7 @@ use crate::{
         catalog::{CLONER, Model},
         install,
     },
-    voices::Share,
+    voices::registry::Registered,
     workers::unix::Server,
 };
 use anyhow::Result;
@@ -13,7 +13,7 @@ use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod native;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use native::{MAX_AUDIO_SECONDS, Reading, SpeechError};
+pub use native::{MAX_AUDIO_SECONDS, Reading};
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) fn start_speech(
@@ -40,7 +40,7 @@ pub(crate) fn start_speech(
 pub fn start_clone(
     cache: &Path,
     offline: bool,
-    share: &Share,
+    share: &Registered,
     stopped: &AtomicBool,
 ) -> Result<Server> {
     crate::check_cancel(stopped)?;

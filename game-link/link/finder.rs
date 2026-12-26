@@ -97,6 +97,7 @@ impl From<Vec<PathBuf>> for Mailboxes {
 }
 
 impl Mailboxes {
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     pub fn new(given: Vec<PathBuf>) -> Self {
         let all = Self::configured(include_str!("mailboxes.json"), dirs::home_dir(), given);
         // Windows does not take the home folder from an environment variable.
