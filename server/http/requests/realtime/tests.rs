@@ -74,6 +74,22 @@ fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session
             for (sent, param) in [
                 ("no JSON", "type"),
                 ("[]", "type"),
+                (
+                    r#"{"type":"session.update","session":{"context_budget":{"total_tokens":512,"total_tokens":4096}}}"#,
+                    "session.context_budget.total_tokens",
+                ),
+                (
+                    r#"{"type":"response.create","event_id":"mine","response":null}"#,
+                    "type",
+                ),
+                (
+                    r#"{"type":"input_audio_buffer.commit","type":"response.cancel"}"#,
+                    "type",
+                ),
+                (
+                    r#"{"type":"session.update","event_id":"mine","session":{"temperature":1,"temperature":0}}"#,
+                    "session.temperature",
+                ),
                 (r#"{"type":1,"event_id":"mine"}"#, "type"),
                 (r#"{"type":"input_audio_buffer.append"}"#, "audio"),
                 (

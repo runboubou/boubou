@@ -204,7 +204,14 @@ fn wire(Event { mut event, pcm }: Event) -> Message {
 
 /// The session checks what an event means. This checks only what the wire adds.
 fn parse(text: &str) -> Result<Input, Value> {
-    let event: Value = serde_json::from_str(text).unwrap_or_default();
+    let (event, duplicate) = fields(text.as_bytes()).map_err(|_| {
+        // A malformed options object may still have a valid envelope.
+        let event = serde_json::from_str(text).unwrap_or_default();
+        invalid(&event, "type", "Send an event with object options.")
+    })?;
+    if let Some(key) = duplicate {
+        return Err(invalid(&event, &key, "Send each field only once."));
+    }
     let Some(kind) = event["type"].as_str() else {
         return Err(invalid(&event, "type", "Send a JSON object with a type."));
     };

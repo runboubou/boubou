@@ -105,6 +105,14 @@ impl Runtime {
     }
 }
 
+impl Prompt {
+    pub(crate) fn request(&self, count: bool) -> Result<Option<Vec<u8>>> {
+        let bytes = serde_json::to_vec(&(count, self))?;
+        // The decode request must fit too. JSON false is one byte longer than true.
+        Ok((bytes.len() + usize::from(count) <= MAX_PROMPT).then_some(bytes))
+    }
+}
+
 impl Operations {
     fn language_job(
         &self,
@@ -122,10 +130,9 @@ impl Operations {
         binding
             .sampling(prompt.temperature.into(), prompt.top_p.into())
             .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
-        let request = serde_json::to_vec(&(count, prompt))?;
-        if request.len() > MAX_PROMPT {
+        let Some(request) = prompt.request(count)? else {
             return Ok(None);
-        }
+        };
         self.language_request(
             Model::Generation(binding),
             prompt.context_tokens,
@@ -188,4 +195,28 @@ impl Operations {
         }
         bail!("Missing completion reason")
     }
+}
+
+#[test]
+fn counting_refuses_a_prompt_that_cannot_be_sent_for_generation() -> Result<()> {
+    let binding = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
+    let mut prompt = Prompt {
+        messages: vec![],
+        tools: vec![serde_json::json!({"type":"function","name":"unused","description":""})],
+        tool_choice: Value::from("none"),
+        context_tokens: binding.defaults.total,
+        max_tokens: 64,
+        temperature: 0.,
+        top_p: 1.,
+    };
+    let padding = MAX_PROMPT - serde_json::to_vec(&(true, &prompt))?.len();
+    prompt.tools[0]["description"] = "a".repeat(padding).into();
+    let runtime = Runtime::new(&std::env::temp_dir().join("unused-boubou-cache"), true);
+    assert_eq!(
+        runtime
+            .ops
+            .count(binding, &prompt, &|| panic!("started a worker"))?,
+        None
+    );
+    Ok(())
 }

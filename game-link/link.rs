@@ -2113,28 +2113,50 @@ impl Epoch {
         let settle_calls = matches!(response.target, Target::Reply(_));
         let mut target =
             std::mem::replace(&mut response.target, Target::Cancelled { settle_calls });
-        // Until response.created the model is still counting a held turn.
+        // Until response.created the model is still counting the input.
         if response.id.is_none()
             && let Target::Reply(reply) = &mut target
-            && reply.message.is_none()
+            && !reply.items.is_empty()
+            && (reply.message.is_none() || self.welcome.llm.is_some())
         {
-            self.rollback(std::mem::take(&mut reply.items), None, out, now);
+            self.cancel_input(
+                std::mem::take(&mut reply.items),
+                reply.message.is_some(),
+                out,
+                now,
+            );
         }
         Some(target)
+    }
+
+    // Acknowledged app input survives interruption, but must be trimmable
+    // before the next turn. A partial write or superseded hold is withdrawn.
+    fn cancel_input(&mut self, items: Vec<String>, typed: bool, out: &mut Out, now: Instant) {
+        if typed && self.receipts.is_empty() {
+            out.runner.push(json!({"type":"boubou.link.end_turn"}));
+        } else {
+            self.rollback(items, None, out, now);
+        }
     }
 
     fn cancel(&mut self, stopped: bool, out: &mut Out, now: Instant) {
         self.deliver(Some(DeliveryStatus::Interrupted));
         self.expire_ask(out, now);
-        // A superseded count must leave no partial input. Preserve committed
-        // typed turns. A hold can still be discarded until the reply starts.
         if self.welcome.llm.is_some()
-            && let Some(Next::Reply(reply)) = self.next.front()
-            && !reply.items.is_empty()
-            && (reply.message.is_none() || !self.receipts.is_empty())
-            && let Some(Next::Reply(reply)) = self.next.pop_front()
+            && let Some(next) = self.next.pop_front()
         {
-            self.rollback(reply.items, None, out, now);
+            match next {
+                Next::Reply(reply) if !reply.items.is_empty() => {
+                    self.cancel_input(reply.items, reply.message.is_some(), out, now);
+                }
+                Next::Reading {
+                    source: Some(LineSource::Item(_, item)),
+                    ..
+                } => {
+                    self.cancel_input(vec![item], true, out, now);
+                }
+                other => self.next.push_front(other),
+            }
         }
         if self.take_speech().is_some() {
             // An older runner has no way to drop it. The input that follows supersedes its words.

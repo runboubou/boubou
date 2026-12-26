@@ -2797,9 +2797,9 @@
       "get": {
         "operationId": "connectRealtime",
         "summary": "Start a Realtime conversation over WebSocket",
-        "description": "HTTP/1.1 GET with a WebSocket upgrade, over WS on loopback or WSS. The documented responses cover the handshake only. See https://runboubou.com/docs/realtime/ for events and realtime-examples.json for examples. Apple silicon builds do not offer robot approval. On other hosts, approval requires an interactive terminal without `--headless` or `--require-key`. Both addresses must be private IPv4. The robot may connect over WS or WSS with no `Authorization` or with `Authorization: Bearer DUMMY` (exact bytes) and wait up to 60 seconds for terminal approval. An `Origin`, `Sec-Fetch-*`, forwarding or `Proxy-*` header, a `key` query parameter, a key offer or a second credential rules it out. A headless service returns 403 `tls_required` over plaintext or 401 `invalid_api_key` over WSS. Browsers hide handshake statuses. Check the key with `GET /models`.",
+        "description": "HTTP/1.1 GET with a WebSocket upgrade, over WS on loopback or WSS. The documented responses cover the handshake only. See the [Apple silicon Realtime guide](https://github.com/runboubou/boubou/blob/main/engines/README.md#realtime) for native session events and realtime-examples.json for Linux runner examples. Apple silicon builds do not offer robot approval. On other hosts, approval requires an interactive terminal without `--headless` or `--require-key`. Both addresses must be private IPv4. The robot may connect over WS or WSS with no `Authorization` or with `Authorization: Bearer DUMMY` (exact bytes) and wait up to 60 seconds for terminal approval. An `Origin`, `Sec-Fetch-*`, forwarding or `Proxy-*` header, a `key` query parameter, a key offer or a second credential rules it out. A headless service returns 403 `tls_required` over plaintext or 401 `invalid_api_key` over WSS. Browsers hide handshake statuses. Check the key with `GET /models`.",
         "externalDocs": {
-          "description": "Example messages of Realtime conversations",
+          "description": "Realtime examples for the Linux runner",
           "url": "realtime-examples.json"
         },
         "tags": [

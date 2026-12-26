@@ -256,6 +256,8 @@ pub fn run(
                         games[*i]
                             .connected_app()
                             .map_or(Status::Loading, |name| Status::Connected(name.to_owned()))
+                    } else if waiting_for_memory.load(Ordering::Acquire) {
+                        Status::WaitingForMemory
                     } else {
                         Status::Checking
                     }
@@ -301,9 +303,7 @@ fn open(
         }
         match runtime.open(models, Mode::Game, &progress) {
             Err(error) if matches!(error.downcast_ref(), Some(Unavailable::Capacity)) => {
-                if !waiting.swap(true, Ordering::AcqRel) {
-                    show(Status::WaitingForMemory);
-                }
+                waiting.store(true, Ordering::Release);
                 for _ in 0..10 {
                     check_cancel(stop)?;
                     thread::sleep(Duration::from_millis(100));

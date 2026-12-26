@@ -10,7 +10,7 @@ on:
 
 permissions:
   contents: read
-  actions: read # qwen-macos.yml asks for it.
+  actions: read # macos-installer.yml asks for it.
 
 jobs:
   # A tag that cannot be released fails here in seconds, not after an hour of model checks.
@@ -40,6 +40,10 @@ jobs:
 
   verify:
     needs: tag
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     uses: ./.github/workflows/qwen-macos.yml
     with:
       all_profiles: true

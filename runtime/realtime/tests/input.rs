@@ -315,6 +315,12 @@ fn stt_only_vad_never_requests_an_implicit_reply() {
         Mode::Public,
         Selection::resolve([("stt", "whisper-base")]).unwrap(),
     );
+    let denied =
+        d.send(json!({"type":"session.update","session":{"stt":"whisper-large-v3-turbo"}}));
+    assert_eq!(
+        find(&denied, "error")["error"]["param"],
+        "session.selection"
+    );
     let events=d.send(json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","threshold":0.4}}}}}));
     let settings = &find(&events, "session.updated")["session"];
     assert_eq!(

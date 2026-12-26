@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct History {
     pub items: Vec<Item>,
     pub turn: u64,
+    // An announced item cancelled before its first frame has no transcript to store.
+    pub unplayed: Option<String>,
 }
 
 pub(super) struct Item {
@@ -72,6 +74,7 @@ impl History {
     }
 
     pub fn insert(&mut self, item: Item) {
+        self.unplayed.take_if(|id| *id == item.id);
         // Non-interrupting speech can finish recognition before the
         // previous reply. Keep that reply beside its original input.
         let at = self.items.partition_point(|i| i.turn <= item.turn);
@@ -146,6 +149,9 @@ impl History {
     }
 
     pub fn truncate(&mut self, id: &str, ms: u64, queued_until: &mut Instant) -> Option<bool> {
+        if ms == 0 && self.unplayed.as_deref() == Some(id) {
+            return Some(false);
+        }
         let item = self.items.iter_mut().find(|item| item.id == id)?;
         let playback = item.playback.as_mut()?;
         if playback.until.take() == Some(*queued_until) {

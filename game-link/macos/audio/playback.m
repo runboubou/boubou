@@ -114,9 +114,9 @@ intptr_t bou_speaker_play(void *handle, const int16_t *samples, size_t count) {
                 BouSpeaker *current = weak;
                 // AVAudioPlayerNode.stop waits on this callback while holding the engine lock.
                 // Check the engine only when the game loop drains the completions.
-                if (!current || current.lost) return;
+                if (!current) return;
                 @synchronized (current) {
-                    if (current->epoch == epoch) current->completed += count;
+                    if (current->epoch == epoch && !current.lost) current->completed += count;
                 }
             }];
         return gap;
@@ -130,7 +130,8 @@ size_t bou_speaker_clear(void *handle) {
         AVAudioFramePosition now = speaker->engine.running ? playerTime(speaker) : 0;
         size_t unplayed;
         @synchronized (speaker) {
-            unplayed = speaker->queued;
+            // A route change can precede the poll that drains completed buffers.
+            unplayed = speaker->queued - speaker->completed;
             if (!speaker.lost && now > 0) {
                 AVAudioFramePosition left = MAX(0, speaker->scheduledEnd - now);
                 unplayed = MIN(unplayed, (size_t)left);

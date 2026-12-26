@@ -1,30 +1,5 @@
 use super::*;
 use boubou_runtime::models::catalog::{self, Unsupported};
-use serde::de::{Deserializer, MapAccess, Visitor};
-
-// A map built by serde_json alone silently keeps the last occurrence. Dispatch
-// must see duplicate controls before an untrusted field can select a worker.
-struct Fields;
-impl<'de> Visitor<'de> for Fields {
-    type Value = Result<Value, String>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a speech request")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut object = serde_json::Map::new();
-        let mut duplicate = None;
-        while let Some((key, value)) = map.next_entry::<String, Value>()? {
-            if object.contains_key(&key) {
-                duplicate.get_or_insert(key);
-            } else {
-                object.insert(key, value);
-            }
-        }
-        Ok(duplicate.map_or(Ok(Value::Object(object)), Err))
-    }
-}
 
 impl Request<'_, '_> {
     pub(super) fn bad(&self, client: &mut impl Write, field: &str, reason: &str) -> Result<()> {
@@ -102,10 +77,9 @@ impl Request<'_, '_> {
                 "Use application/json for speech.",
             );
         }
-        let mut decoder = serde_json::Deserializer::from_slice(body);
-        let mut data = match decoder.deserialize_map(Fields) {
-            Ok(Ok(data)) if decoder.end().is_ok() => data,
-            Ok(Err(key)) => return self.bad(&mut client, &key, "Send each field only once."),
+        let mut data = match fields(body) {
+            Ok((data, None)) => data,
+            Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
             _ => return self.bad(&mut client, "body", "Expected a JSON object."),
         };
         let Some(model) = data["model"].as_str().filter(|s| !s.trim().is_empty()) else {

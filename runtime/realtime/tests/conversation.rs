@@ -69,6 +69,29 @@ fn budget_updates_confirm_the_binding_and_count_the_exact_next_prompt() {
 }
 
 #[test]
+fn an_uncapped_reply_must_fit_after_the_rendered_prompt_is_counted() {
+    let d = Driver::new(Mode::Public, all());
+    let start = |description: &str| {
+        d.send(json!({"type":"response.create","response":{
+            "tools":[{"type":"function","name":"unused","description":description}],
+            "tool_choice":"none","max_output_tokens":"inf"
+        }}));
+        let (id, Work::Count(prompt)) = d.job() else {
+            panic!()
+        };
+        (id, prompt)
+    };
+    let (_, empty) = start("");
+    d.cancel();
+    let padding =
+        crate::generation::MAX_PROMPT - serde_json::to_vec(&(false, empty)).unwrap().len();
+    let (count, _) = start(&"x".repeat(padding));
+    let refused = d.finish(&count, ResultPart::Count(Some(80)));
+    assert_eq!(find(&refused, "error")["error"]["code"], "input_too_long");
+    d.idle();
+}
+
+#[test]
 fn a_small_explicit_budget_and_text_language_follow_the_selected_output() {
     let d = Driver::new(Mode::Public, all());
     let invalid = d.send(json!({"type":"session.update","session":{
@@ -462,13 +485,19 @@ fn cancelling_between_item_events_pairs_the_markers_without_delivering_a_delta()
     let events = d.cancel();
     assert_eq!(events[0].event["type"], "response.content_part.added");
     find(&events, "response.content_part.done");
-    find(&events, "response.output_item.done");
+    let item = &find(&events, "response.output_item.done")["item"]["id"];
     done(&events, "cancelled");
     assert!(
         !events
             .iter()
             .any(|e| e.pcm.is_some() || e.event.get("delta").is_some())
     );
+    heard(&d, item, 0);
+    for (id, ms) in [(json!("unknown"), 0), (item.clone(), 1)] {
+        let refused =
+            d.send(json!({"type":"conversation.item.truncate","item_id":id,"audio_end_ms":ms}));
+        assert_eq!(find(&refused, "error")["error"]["code"], "item_not_found");
+    }
     let (_, next) = d.begin(json!({}));
     assert!(next.messages.is_empty());
 }

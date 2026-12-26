@@ -735,10 +735,17 @@ impl State {
             skip,
             ..
         } = plan;
-        let Some(tokens) = tokens.filter(|&n| {
-            prompt.fits(n)
-                && !matches!(&change, Change::Insert(v) if !self.history.fits(skip,&v.value))
-        }) else {
+        let fits = match (tokens.filter(|&n| prompt.fits(n)), &change) {
+            (None, _) => false,
+            (Some(_), Change::Insert(item)) => self.history.fits(skip, &item.value),
+            (Some(n), Change::Reply) if settings.budget.output.is_none() => {
+                // The resolved limit may need more digits than the one-token reservation.
+                prompt.max_tokens = settings.budget.total - n as u32;
+                prompt.request(false)?.is_some()
+            }
+            _ => true,
+        };
+        if !fits {
             let inherited = event["response"].get("input").is_none()
                 && event["response"]["conversation"] != "none";
             if inherited
@@ -788,12 +795,7 @@ impl State {
         match change {
             Change::Settings => self.apply(settings, &event["session"]),
             Change::Insert(value) => self.insert(value),
-            Change::Reply => {
-                if settings.budget.output.is_none() {
-                    prompt.max_tokens = settings.budget.total - tokens as u32;
-                }
-                self.generate(settings, prompt, &event["response"])?;
-            }
+            Change::Reply => self.generate(settings, prompt, &event["response"])?,
         }
         Ok(())
     }

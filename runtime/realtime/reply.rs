@@ -334,8 +334,10 @@ impl State {
             part["part"] = item["content"][0].clone();
             self.emit(part);
             self.emit(json!({"type":"response.output_item.done","response_id":r.id,"output_index":0,"item":item}));
-            if let Some(turn) = r.turn
-                && (status == "completed" || (status == "cancelled" && r.playback.samples > 0))
+            if status == "cancelled" && r.settings.audio && r.playback.samples == 0 {
+                self.history.unplayed = Some(r.item);
+            } else if let Some(turn) = r.turn
+                && (status == "completed" || (status == "cancelled" && r.settings.audio))
             {
                 self.history.insert(Item {
                     id: r.item,

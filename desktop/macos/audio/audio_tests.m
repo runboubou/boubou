@@ -55,7 +55,15 @@ int main(void) {
         handle = bou_speaker_new();
         require(handle && bou_speaker_play(handle, silence, 480) >= 0, "replacement route failed");
         waitFor(0.3);
-        require(bou_speaker_pending(handle) == 0, "replacement playback failed");
+        speaker = (__bridge BouSpeaker *)handle;
+        @synchronized (speaker) {
+            require(speaker->completed == 480, "replacement playback failed");
+        }
+        // The device changes after playback but before the game polls the completion.
+        [NSNotificationCenter.defaultCenter postNotificationName:AVAudioEngineConfigurationChangeNotification
+                                                           object:speaker->engine];
+        require(bou_speaker_pending(handle) < 0 && bou_speaker_clear(handle) == 0,
+                "route loss counted a completed buffer as unheard");
         bou_speaker_drop(handle);
     }
 }

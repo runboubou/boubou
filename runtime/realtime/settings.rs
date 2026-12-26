@@ -167,6 +167,11 @@ impl Settings {
                     if !once && mode == Mode::Game && v == true => {}
                 "decision_model" if !once && mode == Mode::Game && v == "disabled" => (),
                 "audio" => next.audio(v, selection, once)?,
+                "model" | "llm" | "tts" | "stt" | "llm_backend" | "tts_backend" | "stt_backend" => {
+                    return Err("selection");
+                }
+                "decision_model" => return Err("decision_model"),
+                "type" => return Err("type"),
                 _ if selection.llm.is_none() => return Err("llm"),
                 "instructions" => next.instructions = v.as_str().ok_or("instructions")?.into(),
                 "tools" => {
@@ -231,14 +236,7 @@ impl Settings {
                         )
                     };
                 }
-                _ => {
-                    return Err(match name.as_str() {
-                        "model" | "llm" | "tts" | "stt" | "llm_backend" | "tts_backend"
-                        | "stt_backend" => "selection",
-                        "decision_model" => "decision_model",
-                        _ => "type",
-                    });
-                }
+                _ => return Err("type"),
             }
         }
         if let Some(binding) = selection.llm {

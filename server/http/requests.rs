@@ -18,9 +18,59 @@ use boubou_runtime::{
 use native::describe;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use runner::describe;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 
 const BACKEND_ERROR: &str = "Choose a backend offered for this model.";
+
+// Refuse ambiguous controls before serde_json::Value keeps only the last occurrence.
+// Keep the event ID so a WebSocket caller can match the refusal to its request.
+struct Fields;
+
+impl<'de> DeserializeSeed<'de> for Fields {
+    type Value = (Value, Option<String>);
+
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        decoder.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = (Value, Option<String>);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a request object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        let mut duplicate = None;
+        while let Some(key) = map.next_key::<String>()? {
+            let value = if matches!(key.as_str(), "session" | "response" | "context_budget") {
+                let (options, repeated) = map.next_value_seed(Fields)?;
+                if let Some(field) = repeated {
+                    duplicate.get_or_insert_with(|| format!("{key}.{field}"));
+                }
+                options
+            } else {
+                map.next_value()?
+            };
+            if object.contains_key(&key) {
+                duplicate.get_or_insert(key);
+            } else {
+                object.insert(key, value);
+            }
+        }
+        Ok((Value::Object(object), duplicate))
+    }
+}
+
+fn fields(body: &[u8]) -> serde_json::Result<(Value, Option<String>)> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let result = Fields.deserialize(&mut decoder)?;
+    decoder.end()?;
+    Ok(result)
+}
 
 pub(super) struct Request<'a, 'h> {
     pub runtime: &'a Runtime,

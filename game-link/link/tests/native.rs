@@ -426,6 +426,37 @@ fn a_superseded_approval_never_blocks_a_fresh_turn() {
 }
 
 #[test]
+fn a_superseded_typed_turn_can_leave_history_even_before_generation_starts() {
+    for (scripted, dispatched) in [(false, false), (false, true), (true, false)] {
+        let (mut game, _) = Native::start(reviewed());
+        let turn = |n| json!({"t":"turn","id":format!("g{n}"),"gen":n,"input":"Hi.","state":{},"offered":[]});
+        let mut first = turn(1);
+        if scripted {
+            first["reply"] = json!("Hello.");
+        }
+        game.app(first);
+        game.step();
+        assert_eq!(
+            game.count("conversation.item.create"),
+            if scripted { 1 } else { 2 }
+        );
+        if dispatched {
+            game.step();
+            assert_eq!(game.count("response.create"), 1);
+        }
+        let start = game.sent.len();
+        game.app(turn(2));
+        game.step();
+        assert_eq!(game.count("conversation.item.delete"), 0);
+        assert_eq!(game.count("boubou.link.end_turn"), 1);
+        assert_eq!(
+            game.sent[start + usize::from(dispatched)]["type"],
+            "boubou.link.end_turn"
+        );
+    }
+}
+
+#[test]
 fn superseding_a_hold_during_the_reply_count_removes_its_state_and_words() {
     for started in [false, true] {
         let (mut game, _) = Native::start(all_stages());
