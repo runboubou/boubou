@@ -114,6 +114,7 @@ impl Inventory {
         &self,
         binding: &crate::models::catalog::Speech,
         offline: bool,
+        lock_wait: std::time::Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<fs::File>> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -145,7 +146,16 @@ impl Inventory {
             let path = root.join(relative);
             if !assets::verified(&path, &spec)? {
                 integrity::safe_destination(root, Path::new("install.lock"))?;
-                let _lock = assets::lock_while(root, check)?;
+                // Bound contention only. Downloads and worker reads have their own timeouts.
+                let waiting = std::time::Instant::now();
+                let _lock = assets::lock_while(root, &|| {
+                    check()?;
+                    ensure!(
+                        waiting.elapsed() < lock_wait,
+                        crate::workers::pool::Unavailable::Busy
+                    );
+                    Ok(())
+                })?;
                 check()?;
                 integrity::safe_destination(root, relative)?;
                 assets::fetch_observed(

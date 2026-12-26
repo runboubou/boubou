@@ -1,5 +1,37 @@
 use super::*;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let cache = env::temp_dir().join(format!("boubou-speech-lock-{}", std::process::id()));
+    let inventory = Inventory::new(&cache);
+    let prepare = || {
+        inventory
+            .speech_files(
+                &crate::models::catalog::POCKET,
+                true,
+                std::time::Duration::ZERO,
+                &|| Ok(()),
+            )
+            .unwrap_err()
+    };
+    let held = assets::preparation_lock(&cache.join("qwen"))?;
+    assert!(matches!(
+        prepare().downcast_ref(),
+        Some(crate::workers::pool::Unavailable::Busy)
+    ));
+    drop(held);
+    assert!(matches!(
+        prepare().downcast_ref(),
+        Some(crate::tts::SpeechError::MissingFiles)
+    ));
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
 #[test]
 fn linux_verifies_only_the_requested_component_offline() -> Result<()> {
     let dir = env::temp_dir().join(format!("boubou-linux-files-{}", std::process::id()));

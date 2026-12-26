@@ -75,12 +75,6 @@ impl Runtime {
             native::SpeechError::InvalidInput
         );
         check()?;
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let preparing = || {
-            check()?;
-            anyhow::ensure!(Instant::now() < deadline, native::SpeechError::Timeout);
-            Ok(())
-        };
         let lease = self.pool.acquire_ready(
             Model::Speech(binding),
             native::PEAK,
@@ -89,18 +83,23 @@ impl Runtime {
                 if !self.offline {
                     self.with_capacity(|| budget::check(native::PEAK))?;
                 }
-                let files = self.files.speech_files(binding, self.offline, &preparing)?;
+                let files = self.files.speech_files(
+                    binding,
+                    self.offline,
+                    Duration::from_secs(300),
+                    check,
+                )?;
                 self.with_capacity(|| {
-                    preparing()?;
+                    check()?;
                     native::start(&exe, binding, &files)
                 })
             },
-            |server| native::ready(server, &preparing),
+            |server| native::ready(server, check),
         )?;
         // Headroom may have changed during load or while this worker was
         // idle. Retire the lease if either check fails before dispatch.
         self.with_capacity(|| budget::check(0))?;
-        preparing()?;
+        check()?;
         native::Reading::begin(lease, input)
     }
 
