@@ -22,7 +22,7 @@ impl<'de> Visitor<'de> for Fields {
                 object.insert(key, value);
             }
         }
-        Ok(duplicate.map_or_else(|| Ok(Value::Object(object)), Err))
+        Ok(duplicate.map_or(Ok(Value::Object(object)), Err))
     }
 }
 

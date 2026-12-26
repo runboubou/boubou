@@ -5,6 +5,7 @@ from pathlib import Path, PureWindowsPath
 import stat
 import struct
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 from unittest.mock import patch
 import warnings
@@ -613,12 +614,15 @@ class Pair(unittest.TestCase):
         lock = (stage.ROOT / "Cargo.lock").read_text(encoding="utf-8")
         with TemporaryDirectory() as folder:
             pair.set_fixture_version(Path(folder), manifest, lock, pair.VERSIONS[0])
+            packages = tomllib.loads((Path(folder) / "Cargo.lock").read_text())["package"]
+            self.assertEqual({p["version"] for p in packages if "source" not in p}, {pair.VERSIONS[0]})
 
     def test_scoped_version_rewrite(self):
         manifest = '[workspace.package]\nversion = "1.0.0"\n\n[workspace]\nmembers = []\n'
         lock = "version = 4\n" + "".join(
             f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n'
-            for name in ("boubou", "boubou-runtime", "boubou-desktop", "boubou-game-link", "boubou-server", "unrelated"))
+            for name in ("boubou", "boubou-runtime", "boubou-desktop", "boubou-game-link", "boubou-server",
+                         "boubou-pocket", "unrelated"))
         with TemporaryDirectory() as folder:
             source = Path(folder)
             pair.set_fixture_version(source, manifest, lock, pair.VERSIONS[0])
