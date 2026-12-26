@@ -8,30 +8,17 @@ from pathlib import Path
 
 import smoke_speech_api as speech
 import smoke_transcription_api as shared
+from smoke_transcription_api import transcribe
 
 require = shared.require
 SmokeError = shared.SmokeError
 
 
-def selected_models(manifest, *, platform_name="darwin-arm64"):
-    require(platform_name in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
+def linux_models(manifest):
     pocket = speech.selected_models(manifest)
-    stt = (shared.linux_selected_models(manifest) if platform_name == "linux-x64"
-           else shared.selected_models(manifest, receipts=True))
-    count = 1 if platform_name == "linux-x64" else 10
-    require(len(pocket) == 3 and len(stt) == count and not (pocket.keys() & stt.keys()), "combined model inventories overlap or are incomplete")
+    stt = shared.linux_selected_models(manifest)
+    require(not (pocket.keys() & stt.keys()), "combined model inventories overlap")
     return {**pocket, **stt}
-
-
-def transcribe(port, key, wav, stt, *, timeout=shared.HTTP_TIMEOUT):
-    body = (b'--fixture\r\nContent-Disposition: form-data; name="model"\r\n\r\n' + stt.encode() +
-            b'\r\n--fixture\r\nContent-Disposition: form-data; name="file"; filename="test.wav"\r\n'
-            b'Content-Type: audio/wav\r\n\r\n' + wav + b'\r\n--fixture--\r\n')
-    result = shared.json_response(port, "POST", "/v1/audio/transcriptions", 200, key, body,
-                                  {"Content-Type": "multipart/form-data; boundary=fixture"}, timeout=timeout)
-    text = result.get("text")
-    require(isinstance(text, str) and all(word in text.lower() for word in ("hello", "dinner", "ready")),
-            "synthetic transcription did not contain expected words")
 
 
 def main():
@@ -47,17 +34,26 @@ def main():
     with args.wav.open("rb") as file:
         wav = file.read(shared.MAX_WAV + 1)
     require(0 < len(wav) <= shared.MAX_WAV, "invalid WAV size")
-    qwen = args.boubou.resolve(strict=True).parent / "qwen"
-    expected = selected_models(shared.read_json(qwen / "models.json"), platform_name=args.platform)
-    cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=args.platform)
-    linux = args.platform == "linux-x64"
-    stt = "parakeet-tdt-0.6b-v3" if linux else "whisper-large-v3-turbo"
+    if args.platform == "linux-x64":
+        qwen = args.boubou.resolve(strict=True).parent / "qwen"
+        expected = linux_models(shared.read_json(qwen / "models.json"))
+        cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=args.platform)
+        pocket_files = {path: expected[path] for path in speech.EXPECTED}
+        stt = "parakeet-tdt-0.6b-v3"
+    else:
+        expected = pocket_files = None
+        cache = shared.cold_cache(args.cache)
+        stt = shared.WHISPER
     print("cold combined launch", flush=True)
     with shared.service(args.boubou, cache, False, profile=None, api="speech,transcription") as (port, key):
         speech.exercise(port, key, stream=False, stt=stt, installed=False, timeout=shared.START_TIMEOUT)
-        pocket = speech.inventory(cache, {path: expected[path] for path in speech.EXPECTED})
+        pocket = speech.inventory(cache, pocket_files)
+        require(len(pocket) == len(speech.EXPECTED), "speech fetched additional models")
         transcribe(port, key, wav, stt, timeout=shared.START_TIMEOUT)
+        if expected is None:
+            shared.verify_native(args.boubou, cache, speech.PROFILE, stt)
         initial = speech.inventory(cache, expected)
+        require(len(initial) == len(pocket) + 1, "transcription fetched additional models")
         require(pocket.items() <= initial.items(), "transcription changed Pocket files")
         print("cold public WAV speech, transcription and route checks passed", flush=True)
 
@@ -70,7 +66,7 @@ def main():
         check_inventory()
         speech.exercise(port, key, stream=True, stt=stt)
         check_inventory()
-        transcribe(port, key, wav, stt)
+        transcribe(port, key, wav, stt, backend="whisper.cpp" if stt == shared.WHISPER else None)
         check_inventory()
         print("warm public streaming PCM, transcription and route checks passed", flush=True)
     check_inventory()

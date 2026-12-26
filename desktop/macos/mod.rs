@@ -47,7 +47,7 @@ mod menu {
     use std::{
         ffi::{CString, c_char},
         process::ExitCode,
-        sync::{OnceLock, mpsc},
+        sync::{Arc, OnceLock, atomic::Ordering, mpsc},
     };
 
     unsafe extern "C" {
@@ -64,8 +64,6 @@ mod menu {
         let action = match action {
             b's' => Action::Start,
             b'p' => Action::Pause,
-            b'a' => Action::Assistance(true),
-            b'd' => Action::Assistance(false),
             b'r' => Action::Remove,
             b'q' => Action::Quit,
             _ => return,
@@ -83,30 +81,23 @@ mod menu {
     fn show(status: Status) {
         let (state, detail, done, total) = match status {
             Status::Checking => (c"Checking", "", 0, 0),
+            Status::Download(done, total) => (c"Preparing", "", done, total),
             Status::Standby => (
                 c"Standby",
                 "Open an app that uses BouBou. The download starts then.",
                 0,
                 0,
             ),
-            Status::Download(done, total) => (c"Preparing", "", done, total),
-            Status::Waiting => (c"Waiting", "BouBou continues by itself.", 0, 0),
             Status::WaitingForMemory => (
                 c"Waiting for memory",
                 "BouBou will continue when another session finishes.",
                 0,
                 0,
             ),
-            Status::Testing => (c"Testing", "", 0, 0),
             Status::Paused => (c"Paused", "", 0, 0),
             Status::Ready => (c"Ready", "", 0, 0),
-            Status::StoppingDownload => (c"Stopping download", "", 0, 0),
             Status::Loading => (c"Connecting", "", 0, 0),
             Status::Connected(ref name) => (c"Connected", name.as_str(), 0, 0),
-            Status::PreparingActions(ref name, done, total) => {
-                (c"Preparing actions", name.as_str(), done, total)
-            }
-            Status::ActionsUnavailable(ref name) => (c"Chat only", name.as_str(), 0, 0),
             Status::Attention(ref message) => (c"Needs attention", message.as_str(), 0, 0),
             Status::Removed => (c"Removed", "", 0, 0),
         };
@@ -116,7 +107,7 @@ mod menu {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn bou_start(automatic: bool) {
+    extern "C" fn bou_start() {
         let (send, receive) = mpsc::channel();
         if EVENTS.set(send).is_err() {
             return;
@@ -125,29 +116,48 @@ mod menu {
             show(Status::Attention("Cannot locate the model cache.".into()));
             return;
         };
-        let runtime = std::sync::Arc::new(boubou_runtime::Runtime::new(&cache, false));
+        let Ok(root) = boubou_runtime::models::install::desktop_root() else {
+            show(Status::Attention("Cannot locate the model cache.".into()));
+            return;
+        };
         let background = Background::start(move |stopped| {
-            std::thread::scope(|scope| {
-                let api = runtime.clone();
-                scope.spawn(move || {
-                    if let Err(error) = boubou_server::local::desktop(&cache, api, stopped) {
-                        trace("local_server_failed", format_args!("{error:#}"));
-                    }
-                });
-                let mut retry = false;
-                let mut automatic = automatic;
-                while let Err(error) = host::run(&runtime, &receive, retry, &mut automatic, show) {
-                    show(Status::Attention(error.to_string()));
-                    loop {
-                        match receive.recv() {
-                            Ok(Action::Start) => break,
-                            Ok(Action::Assistance(enabled)) => automatic = enabled,
-                            _ => return,
+            loop {
+                let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
+                let remove = std::thread::scope(|scope| {
+                    let api = runtime.clone();
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        if let Err(error) = boubou_server::local::desktop(cache, api, stopped) {
+                            trace("local_server_failed", format_args!("{error:#}"));
                         }
-                    }
-                    retry = true;
+                    });
+                    let remove = loop {
+                        match host::run(&runtime, &receive, show) {
+                            Ok(action) => break matches!(action, Action::Remove),
+                            Err(error) => show(Status::Attention(error.to_string())),
+                        }
+                        if !matches!(receive.recv(), Ok(Action::Start)) {
+                            break false;
+                        }
+                    };
+                    stopped.store(true, Ordering::Release);
+                    remove
+                });
+                if !remove {
+                    break;
                 }
-            });
+                match runtime.remove_desktop_files() {
+                    Ok(()) => {
+                        show(Status::Removed);
+                        break;
+                    }
+                    Err(error) => show(Status::Attention(error.to_string())),
+                }
+                if !matches!(receive.recv(), Ok(Action::Start)) {
+                    break;
+                }
+                stopped.store(false, Ordering::Release);
+            }
         });
         let _ = BACKGROUND.set(background);
     }

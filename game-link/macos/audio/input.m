@@ -1,0 +1,277 @@
+// Verify the actual foreground process. A folder name or a field in hello never grants input.
+#import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/CoreAudio.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
+#import <Security/Security.h>
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+
+static const AudioObjectPropertyAddress inputAddress = {
+    kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+
+static AudioDeviceID defaultInput(void) {
+    AudioDeviceID device;
+    UInt32 size = sizeof device;
+    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &inputAddress, 0, NULL, &size, &device) == noErr
+        ? device : kAudioObjectUnknown;
+}
+
+static NSDictionary *signature(NSRunningApplication *app) {
+    NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid: @(app.processIdentifier)};
+    SecCodeRef code;
+    if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, 0, &code) != errSecSuccess) return nil;
+    CFDictionaryRef info = NULL;
+    if (SecCodeCheckValidity(code, kSecCSDefaultFlags, NULL) == errSecSuccess) {
+        SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &info);
+    }
+    CFRelease(code);
+    return CFBridgingRelease(info);
+}
+
+static bool verified(NSRunningApplication *app, NSString *identifier, const char *program) {
+    if (!app || app.terminated || ![app.bundleIdentifier isEqual:identifier]) return false;
+    // Only cache this running instance. NSRunningApplication equality distinguishes a reused PID.
+    static NSRunningApplication *last;
+    static NSDictionary *signedInfo;
+    NSDictionary *info;
+    @synchronized (NSRunningApplication.class) {
+        if (![app isEqual:last]) {
+            last = app;
+            signedInfo = signature(app);
+        }
+        info = signedInfo;
+    }
+    NSURL *image = info[(__bridge NSString *)kSecCodeInfoMainExecutable];
+    NSDictionary *plist = info[(__bridge NSString *)kSecCodeInfoPList];
+    char resolved[PATH_MAX];
+    if (![image.path isEqual:app.executableURL.path] ||
+        !realpath(image.fileSystemRepresentation, resolved) || strcmp(image.fileSystemRepresentation, resolved) ||
+        ![info[(__bridge NSString *)kSecCodeInfoIdentifier] isEqual:identifier] ||
+        ![plist[@"CFBundleIdentifier"] isEqual:identifier]) return false;
+    if (!program) return plist[@"BouBouGameLink"] == (__bridge id)kCFBooleanTrue;
+    NSString *suffix = [@"/" stringByAppendingString:[NSString stringWithUTF8String:program]];
+    return [image.path hasSuffix:suffix];
+}
+
+// Even a short interruption between two polls invalidates the entire hold.
+static _Atomic uint32_t changes;
+static _Atomic bool denied;
+
+static void checkAccess(void) {
+    AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    denied = access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted;
+}
+
+static bool observeChanges(void) {
+    static dispatch_once_t once;
+    static bool listening;
+    dispatch_once(&once, ^{
+        checkAccess();
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        for (NSString *name in @[NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceWillSleepNotification,
+                                NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification]) {
+            [workspace addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *__unused note) { changes++; }];
+        }
+        [workspace addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil
+            usingBlock:^(NSNotification *__unused note) {
+                if (denied) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ checkAccess(); });
+            }];
+        [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"com.apple.screenIsLocked"
+            object:nil queue:nil usingBlock:^(NSNotification *__unused note) { changes++; }];
+        AudioObjectPropertyListenerBlock changed =
+            ^(UInt32 __unused count, const AudioObjectPropertyAddress *__unused addresses) { changes++; };
+        AudioObjectPropertyAddress outputAddress = inputAddress;
+        outputAddress.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
+        dispatch_queue_t events = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        listening = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &inputAddress, events, changed) == noErr &&
+            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &outputAddress, events, changed) == noErr;
+    });
+    return listening;
+}
+
+bool bou_input_available(const char *bundle, const char *program) {
+    @autoreleasepool {
+        if (!observeChanges() || denied || defaultInput() == kAudioObjectUnknown) return false;
+        NSString *id = [NSString stringWithUTF8String:bundle];
+        for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:id]) {
+            if (verified(app, id, program)) return true;
+        }
+        return false;
+    }
+}
+
+// AppKit's activation snapshot can lag while its main loop is busy. Require the
+// Window Server's frontmost normal window to agree. No window names or images.
+static bool ownsWindow(pid_t process) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *window in windows) {
+        if ([window[(__bridge NSString *)kCGWindowLayer] intValue] == 0)
+            return [window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == process;
+    }
+    return false;
+}
+
+// Inspect only the named button, and only while the right process is in front.
+uint64_t bou_button(const char *bundle, const char *program, int key, bool *down, uint64_t *instant) {
+    @autoreleasepool {
+        uint32_t generation = changes;
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!app.active || !verified(app, [NSString stringWithUTF8String:bundle], program) ||
+            !ownsWindow(app.processIdentifier)) return 0;
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        if (![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] ||
+            [session[@"CGSSessionScreenIsLocked"] boolValue]) return 0;
+        *instant = mach_absolute_time();
+        // Quartz reports modifier presses as flags changes, not ordinary key-downs.
+        const CGEventSourceStateID source = kCGEventSourceStateHIDSystemState;
+        static const CGEventFlags modifiers[] = {
+            NX_DEVICERCMDKEYMASK, NX_DEVICELCMDKEYMASK, NX_DEVICELSHIFTKEYMASK, 0,
+            NX_DEVICELALTKEYMASK, NX_DEVICELCTLKEYMASK, NX_DEVICERSHIFTKEYMASK,
+            NX_DEVICERALTKEYMASK, NX_DEVICERCTLKEYMASK
+        };
+        if (key < 0) *down = CGEventSourceButtonState(source, -key - 1);
+        else if (key >= 54 && key <= 62 && modifiers[key - 54])
+            *down = (CGEventSourceFlagsState(source) & modifiers[key - 54]) != 0;
+        else *down = CGEventSourceKeyState(source, (CGKeyCode)key);
+        if (generation != changes || !app.active) return 0;
+        return ((uint64_t)generation << 32) | (uint32_t)app.processIdentifier;
+    }
+}
+
+// Audio Queue converts the current input to mono 16 kHz PCM16. Opening a Bluetooth or
+// sleeping device can take longer than a complete press. Never block the game loop on it.
+@interface BouCapture : NSObject {
+@public
+    AudioQueueRef queue;
+    dispatch_queue_t opening;
+    AudioDeviceID device;
+    uint32_t generation;
+    int16_t *samples;
+    size_t count, limit;
+    uint64_t first, began;
+    _Atomic uint64_t through;
+    _Atomic bool ready, failed, stopping;
+}
+@end
+
+static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *stamp,
+                    UInt32 __unused packets, const AudioStreamPacketDescription *__unused descriptions) {
+    BouCapture *mic = (__bridge BouCapture *)context;
+    size_t count = buffer->mAudioDataByteSize / sizeof(int16_t);
+    if (!count || mic->failed) return;
+    uint64_t now = mach_absolute_time();
+    uint64_t last = mic->through;
+    if (mic->generation != changes || (now > last && [AVAudioTime secondsForHostTime:now - last] > 0.25) ||
+        !(stamp->mFlags & kAudioTimeStampHostTimeValid) ||
+        count > mic->limit - mic->count) {
+        mic->failed = true;
+        if (!mic->stopping) AudioQueueStop(queue, false);
+        return;
+    }
+    if (!mic->count) mic->first = stamp->mHostTime;
+    memcpy(mic->samples + mic->count, buffer->mAudioData, buffer->mAudioDataByteSize);
+    mic->count += count;
+    mic->ready = true;
+    if (!mic->stopping && AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr && !mic->stopping) {
+        mic->failed = true;
+    }
+}
+
+static bool receiving(BouCapture *mic) {
+    UInt32 running = 0;
+    UInt32 size = sizeof running;
+    return AudioQueueGetProperty(mic->queue, kAudioQueueProperty_IsRunning, &running, &size) == noErr && running;
+}
+
+@implementation BouCapture
+- (BOOL)start {
+    AudioStreamBasicDescription format = {
+        .mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        .mBitsPerChannel = 16, .mChannelsPerFrame = 1, .mBytesPerFrame = 2,
+        .mFramesPerPacket = 1, .mBytesPerPacket = 2
+    };
+    if (AudioQueueNewInput(&format, capture, (__bridge void *)self, NULL, NULL, 0, &queue) != noErr) return NO;
+    for (int i = 0; i < 4; i++) {
+        AudioQueueBufferRef buffer;
+        if (AudioQueueAllocateBuffer(queue, 320 * sizeof(int16_t), &buffer) != noErr ||
+            AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr) return NO;
+    }
+    return !stopping && generation == changes && device == defaultInput() && AudioQueueStart(queue, NULL) == noErr;
+}
+
+- (void)close {
+    if (queue) {
+        if (AudioQueueStop(queue, true) != noErr) failed = true;
+        if (AudioQueueDispose(queue, true) != noErr) failed = true;
+    }
+}
+
+- (void)dealloc {
+    free(samples);
+}
+@end
+
+void *bou_mic_new(size_t limit, uint64_t owner) {
+    @autoreleasepool {
+        AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (access == AVAuthorizationStatusNotDetermined && [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
+            // Resolving the dialog does not authorize this old press. Wait for a new one.
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { denied = !granted; }];
+        }
+        denied = access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted;
+        if (access != AVAuthorizationStatusAuthorized) return NULL;
+        BouCapture *mic = [BouCapture new];
+        mic->began = mic->through = mach_absolute_time();
+        mic->device = defaultInput();
+        mic->generation = owner >> 32;
+        if (mic->generation != changes || mic->device == kAudioObjectUnknown) return NULL;
+        mic->limit = limit;
+        mic->samples = calloc(limit, sizeof(int16_t));
+        if (!mic->samples) return NULL;
+        mic->opening = dispatch_queue_create("ai.entropy.boubou.mic", DISPATCH_QUEUE_SERIAL);
+        dispatch_async(mic->opening, ^{
+            if (![mic start]) mic->failed = true;
+        });
+        return (__bridge_retained void *)mic;
+    }
+}
+
+// Called only for confirmed down observations. Trim the release buffer to the last one.
+int bou_mic_poll(void *handle, uint64_t instant) {
+    @autoreleasepool {
+        BouCapture *mic = (__bridge BouCapture *)handle;
+        if (mic->failed || mic->generation != changes || mic->device != defaultInput()) return -1;
+        mic->through = instant;
+        if (!mic->ready) return 0;
+        return receiving(mic) ? 1 : -1;
+    }
+}
+
+// Consumes one retained handle. Discarded holds never return samples, even if startup finishes late.
+size_t bou_mic_end(void *handle, int16_t *output) {
+    @autoreleasepool {
+        BouCapture *mic = CFBridgingRelease(handle);
+        mic->stopping = true;
+        if (!output || !mic->ready || mic->failed || !receiving(mic)) {
+            mic->failed = true;
+            dispatch_async(mic->opening, ^{ [mic close]; });
+            return 0;
+        }
+        dispatch_sync(mic->opening, ^{ [mic close]; });
+        if (mic->failed || mic->generation != changes || mic->device != defaultInput() ||
+            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized ||
+            mic->through <= mic->first) return 0;
+        size_t elapsed = [AVAudioTime secondsForHostTime:mic->through - mic->first] * 16000;
+        size_t start = mic->first < mic->began ?
+            (size_t)ceil([AVAudioTime secondsForHostTime:mic->began - mic->first] * 16000) : 0;
+        size_t end = MIN(elapsed, mic->count);
+        if (start >= end) return 0;
+        memcpy(output, mic->samples + start, (end - start) * sizeof(int16_t));
+        return end - start;
+    }
+}

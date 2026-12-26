@@ -418,10 +418,6 @@ def arguments(model_id, cache, manifest, work):
             continue
         if parts[4:] == ("config.json",):
             owned.append(str(snapshot))
-        elif parts[4:] == ("asset", "gpt", "config.json"):
-            # Keep ChatTTS's working directory temporary, so nothing is written into the verified snapshot.
-            (work / "asset").symlink_to(cache.joinpath(*parts[:5]), target_is_directory=True)
-            owned.append(str(work))
         elif parts[-2] == "embeddings":
             owned.append(str(cache / entry["path"]))
     (tts,) = owned

@@ -11,8 +11,6 @@ mod finder;
 mod host_tests;
 #[cfg(test)]
 pub(crate) use host_tests::DesktopKeyFixture;
-#[cfg(unix)]
-mod mac;
 mod protocol;
 #[cfg(all(test, unix))]
 mod tests;
@@ -22,11 +20,11 @@ use crate::gaps::{self, HEARD};
 #[cfg(windows)]
 use crate::host::runner::random_hex as token;
 use anyhow::{Context, Result};
-#[cfg(any(windows, test))]
-use app::App;
-use app::Button;
+use app::{App, Button};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use boubou_runtime::offered::{AppVoices, Conversation};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use boubou_runtime::models::catalog::Selection;
+use boubou_runtime::offered::Conversation;
 use finder::MailboxKind;
 pub(crate) use finder::Mailboxes;
 pub use protocol::DeliveryStatus;
@@ -77,9 +75,16 @@ const EVENT_MARK: &str = "[event, not said by the user]";
 const UNCONFIRMED: &str = "send this only while the latest welcome confirms it";
 const SPEAK: &str = "boubou.link.speak";
 const HOLD: &str = "boubou.link.hold";
+/// Puts a held turn's transcript into the history. Until then no reply can read it.
+const ACCEPT: &str = "boubou.link.accept";
+/// Drops the held turn that was not accepted.
+const DISCARD: &str = "boubou.link.discard";
+const NEEDS_LLM: &str = "without an llm, only the app's own reply can answer";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
+    /// A runner with fixed models. A Mac opens a session for the models of each app instead.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Talk {
         offer: Conversation,
         /// Whether held speech reaches the game. Without it, only the app's own turns do.
@@ -88,8 +93,15 @@ pub(crate) enum Ready {
     Refuse(Refusal),
 }
 
-/// Picks a model set from those that an app names, or says why it cannot have any.
-type Choose = fn(&[String]) -> Result<&'static str, Refusal>;
+/// What this host runs for an app: the models that it named for each stage.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type Choice = Selection;
+/// What this host runs for an app: one of the model sets that it named.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+type Choice = &'static str;
+
+/// Resolves what a hello of this protocol version names, or says why the app cannot have it.
+type Choose = fn(u64, &Hello) -> Result<Choice, Refusal>;
 
 impl Ready {
     #[cfg(any(windows, test))]
@@ -111,7 +123,7 @@ pub(crate) struct Link {
     b: String,
     ready: Ready,
     origin: MailboxKind,
-    /// How this host chooses what to download for an app.
+    /// How this host chooses what to run for an app.
     choose: Option<Choose>,
     /// The first read of a mailbox applies the start rule.
     started: bool,
@@ -135,6 +147,9 @@ pub(crate) struct Link {
 struct Out {
     /// Realtime events for the epoch's session, in order.
     runner: Vec<Value>,
+    /// The samples that came with the event being handled. The next event replaces them, so
+    /// those of a stale reply never play.
+    pcm: Option<Vec<i16>>,
     /// Playback must stop.
     silence: bool,
     /// See `Host::asked`.
@@ -167,6 +182,7 @@ struct Record {
 
 /// A desktop upgrade has two boundaries. The host must verify the files
 /// before loading, and the app must acknowledge the upgrade before acting.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(PartialEq)]
 enum DecisionGate {
     WaitingForFiles,
@@ -177,11 +193,11 @@ enum DecisionGate {
 struct Epoch {
     e: String,
     version: u64,
-    /// The model set that this host downloads for the app, if the app named any.
-    profile: Option<&'static str>,
+    /// What this host runs for the app, unless its models are fixed.
+    choice: Option<Choice>,
     hello: Hello,
     catalogue: HashMap<String, usize>,
-    welcome: Welcome,
+    welcome: Box<Welcome>,
     runner_session: Option<String>,
     talking: bool,
     /// An app that was told to wait must see a new welcome after the initial session update.
@@ -189,17 +205,12 @@ struct Epoch {
     guarded_promotion: bool,
     provisional_welcome: Option<Message>,
     promotion_ticket: Option<writer::Ticket>,
-    #[cfg(any(windows, test))]
     key_matcher: desktop::key::Matcher,
     /// None means no hard fence; Some(None) awaits a new host status.
-    #[cfg(any(windows, test))]
     key_fence: Option<Option<u64>>,
-    #[cfg(any(windows, test))]
     key_welcome: Option<u64>,
-    #[cfg(any(windows, test))]
     staged_key_sample: Option<desktop::key::Sample>,
     /// The `s` of the key message behind the press that is held.
-    #[cfg(any(windows, test))]
     mic_key: Option<u64>,
     mic: Option<Mic>,
     /// What the last status said of it.
@@ -218,7 +229,6 @@ struct Epoch {
     /// The successful welcome sequence still awaiting its first usable status reply.
     awaiting_state: Option<u64>,
     /// Voice is off only until the runner answers a change of action assistance.
-    #[cfg(any(windows, test))]
     voice_waits: bool,
     r#gen: u64,
     /// Keep a cancelled request here until the runner acknowledges it.
@@ -263,6 +273,8 @@ struct Speech {
     turn: String,
     hold: String,
     item: Option<String>,
+    /// A native hold writes its context only when its words are accepted.
+    state: Option<String>,
     r#gen: u64,
     tools: Vec<Offer>,
     released: Option<Instant>,
@@ -276,7 +288,6 @@ struct GameStatus {
     paused: bool,
     state: Flat,
     offered: Vec<Offer>,
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     talk_key: Option<Button>,
 }
 
@@ -292,6 +303,7 @@ enum Write {
     Session,
     Decision,
     Item,
+    AcceptedSpeech,
     Delete,
     DiscardedCall,
 }
@@ -350,17 +362,36 @@ enum Next {
     Reading {
         /// Fallbacks already have a subtitle. App lines wait for the input or result receipt.
         subtitle_for: Option<String>,
+        /// The app message and the context item that must fit before it plays.
+        source: Option<LineSource>,
         r#gen: u64,
         text: String,
     },
+}
+
+enum LineSource {
+    Context(u64, String),
+    Item(u64, String),
 }
 
 impl Next {
     fn reading(subtitle_for: Option<String>, r#gen: u64, text: String) -> Self {
         Self::Reading {
             subtitle_for,
+            source: None,
             r#gen,
             text,
+        }
+    }
+
+    fn has_item(&self, id: &str) -> bool {
+        match self {
+            Self::Reply(reply) => reply.items.iter().any(|item| item == id),
+            Self::Reading {
+                source: Some(LineSource::Item(_, item)),
+                ..
+            } => item == id,
+            _ => false,
         }
     }
 }
@@ -380,6 +411,8 @@ struct ReplyTo {
     r#gen: u64,
     /// State and words waiting for the preceding action's result.
     pending_input: Option<(String, String)>,
+    /// These items form one input. A refused turn must leave none of them behind.
+    items: Vec<String>,
     tools: Vec<Offer>,
     choice: Option<ToolChoice>,
     /// The token limit that the app's message set, also for a correction and a follow-up.
@@ -393,6 +426,13 @@ struct ReplyTo {
     spoke: bool,
 }
 
+impl ReplyTo {
+    fn origin(&self) -> Origin {
+        self.message
+            .map_or_else(|| Origin::Speech(self.turn.clone()), Origin::Message)
+    }
+}
+
 fn linked_note(hello: &Hello) -> String {
     format!(
         "Linked with {} {} · {}",
@@ -400,13 +440,10 @@ fn linked_note(hello: &Hello) -> String {
     )
 }
 
-fn session_settings(hello: &Hello, engine: &str, voices: &AppVoices, out: &mut Out) -> Value {
-    let mut session = json!({
-        "type": "realtime",
-        "instructions": hello.instructions,
-        "tools": [],
-    });
-    match hello.voices.get(engine).map(|asked| voices.choose(asked)) {
+/// The settings for a runner with fixed models.
+fn offered_settings(hello: &Hello, offer: &Conversation, out: &mut Out) -> Value {
+    let mut session = session_settings(hello);
+    match (hello.voices.get(offer.engine)).map(|asked| offer.voices.choose(asked)) {
         Some(Ok(Some(voice))) => session["audio"] = json!({"output": {"voice": voice}}),
         // Without the app's text, which can be a path or a private name.
         Some(Err(())) => {
@@ -417,6 +454,15 @@ fn session_settings(hello: &Hello, engine: &str, voices: &AppVoices, out: &mut O
     // Link interrupts at key-down and requests a reply after transcription.
     // A delayed speech event must neither cancel nor start a newer reply.
     session["audio"]["input"]["turn_detection"] = reviewed_detection();
+    session
+}
+
+fn session_settings(hello: &Hello) -> Value {
+    let mut session = json!({
+        "type": "realtime",
+        "instructions": hello.instructions,
+        "tools": [],
+    });
     if hello.decision_turns.is_some() {
         session["decision_turns"] = json!(true);
     }
@@ -591,10 +637,7 @@ impl Link {
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
         };
-        let chosen = self.choose.map(|choose| match hello.profiles.as_deref() {
-            Some(ids) => choose(ids),
-            None => choose(&[boubou_runtime::offered::default_profile().into()]),
-        });
+        let chosen = self.choose.map(|choose| choose(version, &hello));
         // This side reads its version and the one before; the game reads its own and the one before.
         let refusal = if message.v > VERSION + 1 {
             Some(Refusal::new(
@@ -631,8 +674,7 @@ impl Link {
         };
         let session = if let (Ready::Talk { offer, voice }, None) = (&self.ready, &refusal) {
             welcome.offer(&hello, offer, *voice);
-            (!inherited)
-                .then(|| session_settings(&hello, offer.engine, &offer.voices, &mut self.out))
+            (!inherited).then(|| offered_settings(&hello, offer, &mut self.out))
         } else {
             None
         };
@@ -665,21 +707,16 @@ impl Link {
         let mut epoch = Epoch {
             e: message.e,
             version,
-            profile: chosen.and_then(Result::ok),
+            choice: chosen.and_then(Result::ok),
             talking: session.is_some(),
             promoting: false,
             guarded_promotion: false,
             provisional_welcome: None,
             promotion_ticket: None,
-            #[cfg(any(windows, test))]
             key_matcher: desktop::key::Matcher::new(),
-            #[cfg(any(windows, test))]
             key_fence: None,
-            #[cfg(any(windows, test))]
             key_welcome: None,
-            #[cfg(any(windows, test))]
             staged_key_sample: None,
-            #[cfg(any(windows, test))]
             mic_key: None,
             mic: None,
             told_mic: None,
@@ -691,7 +728,7 @@ impl Link {
                 .map(|(i, tool)| (tool.name.clone(), i))
                 .collect(),
             hello: *hello,
-            welcome,
+            welcome: Box::new(welcome),
             runner_session: None,
             handled,
             next_s: 1,
@@ -700,7 +737,6 @@ impl Link {
             heard: now,
             game: None,
             awaiting_state: None,
-            #[cfg(any(windows, test))]
             voice_waits: false,
             r#gen: 0,
             response: None,
@@ -800,7 +836,6 @@ impl Link {
                     // Released apps that cannot name a key expect Right Ctrl.
                     Some(Button::Key(157))
                 };
-                #[cfg(any(windows, test))]
                 if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
                     if let Some(sample) = desktop::key::Sample::now()
                         && epoch.key_matcher.arm(sample)
@@ -810,7 +845,6 @@ impl Link {
                         epoch.hard_fence_key();
                     }
                 }
-                #[cfg(any(windows, test))]
                 if epoch.guarded_promotion
                     && (paused
                         || epoch.key_welcome.is_some_and(|s| ack < s)
@@ -844,7 +878,6 @@ impl Link {
                 epoch.sent.retain(|message| message.s > game.ack);
                 epoch.game = Some(game);
             }
-            #[cfg(any(windows, test))]
             Body::Key(key) => {
                 if epoch.key_eligible(now) {
                     if let Some(sample) = desktop::key::Sample::now() {
@@ -917,11 +950,11 @@ impl Link {
     }
 
     /// The hold ended and none of its audio was sent, so no transcript will come.
-    #[cfg(any(windows, test))]
     fn unspoken(&mut self) {
         if let Some(epoch) = &mut self.epoch
             && let Some(speech) = epoch.speaking.take_if(|speech| speech.released.is_none())
         {
+            epoch.discard(None, &mut self.out, Instant::now());
             self.out
                 .note(format!("Nothing was sent in {}", speech.turn));
         }
@@ -1033,14 +1066,13 @@ impl Link {
             }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];
-                let required = reviewed_detection();
-                if session["id"].as_str().is_none_or(str::is_empty)
-                    || required
-                        .as_object()
-                        .unwrap()
-                        .iter()
-                        .any(|(k, v)| &detection[k] != v)
-                {
+                let manual = if epoch.welcome.model.is_some() {
+                    let required = reviewed_detection();
+                    (required.as_object().unwrap().iter()).all(|(k, v)| &detection[k] == v)
+                } else {
+                    detection.is_null()
+                };
+                if session["id"].as_str().is_none_or(str::is_empty) || !manual {
                     self.close("the runner did not confirm manual replies for held speech");
                     return None;
                 }
@@ -1069,8 +1101,19 @@ impl Link {
                 epoch.confirm(DecisionStatus::Unavailable);
             } else if kind == Write::Session && epoch.refuse_setting(&event["error"], out) {
                 // The next tick ends the session. The app can start a new epoch.
+            } else if epoch.welcome.model.is_none()
+                && matches!(kind, Write::Item | Write::AcceptedSpeech)
+                && event["error"]["code"] == "input_too_long"
+            {
+                epoch.reject_input(id, out, now);
+            } else if epoch.welcome.model.is_none()
+                && kind == Write::Delete
+                && event["error"]["code"] == "item_not_found"
+            {
+                // A sibling was also refused or the approval was still pending.
             } else if kind != Write::DiscardedCall
                 || event["error"]["type"] != "invalid_conversation_item"
+                    && event["error"]["code"] != "invalid_conversation_item"
             {
                 self.close("the runner rejected an item or session update");
             }
@@ -1113,6 +1156,11 @@ impl Link {
                 "Game: {} {} · mod {} · save {} · {}\n",
                 hello.game, hello.game_version, hello.mod_version, hello.save, hello.name
             );
+            for (stage, model, backend) in epoch.welcome.stages() {
+                if let (Some(model), Some(backend)) = (model, backend) {
+                    text += &format!("{stage}: {model} · {backend}\n");
+                }
+            }
         }
         text += &format!("Mods ({}): {}\n", report.mods.len(), report.mods.join(", "));
         text += "\nLast turns:\n";
@@ -1225,6 +1273,14 @@ fn user_message(text: &str) -> Value {
     json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
 }
 
+/// The samples of an audio delta from a host that relays the wire format.
+fn wire_pcm(event: &Value) -> Option<Vec<i16>> {
+    let bytes = STANDARD.decode(event["delta"].as_str()?).ok()?;
+    let (samples, tail) = bytes.as_chunks::<2>();
+    tail.is_empty()
+        .then(|| samples.iter().copied().map(i16::from_le_bytes).collect())
+}
+
 /// Keep the private connection's full push-to-talk window when replacing turn detection.
 fn reviewed_detection() -> Value {
     json!({"type":"server_vad", "interrupt_response":false, "create_response":false,
@@ -1246,26 +1302,60 @@ impl Welcome {
             .map(|_| offer.voices.speaking(hello.voices.get(offer.engine)));
         self.profile = hello.profiles.as_ref().map(|_| offer.profile.into());
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn select(&mut self, hello: &Hello, selection: &Selection) {
+        let fields = selection.fields();
+        let field = |key: &str| fields[key].as_str().map(str::to_owned);
+        self.text = Some(true);
+        (self.stt, self.stt_backend) = (field("stt"), field("stt_backend"));
+        (self.llm, self.llm_backend) = (field("llm"), field("llm_backend"));
+        (self.tts, self.tts_backend) = (field("tts"), field("tts_backend"));
+        self.voice_id = (hello.voice_id.and(selection.tts)).map(|tts| tts.voice.into());
+    }
 }
 
 impl Epoch {
-    /// Opens the conversation of an app that was told to wait. A new welcome on this epoch
-    /// follows once the runner confirms the session and the app is neither paused nor silent.
+    #[cfg(any(windows, test))]
     fn promote(&mut self, ready: &Ready, out: &mut Out, now: Instant) {
         let Ready::Talk { offer, voice } = ready else {
             return;
         };
-        let session = session_settings(&self.hello, offer.engine, &offer.voices, out);
+        let session = offered_settings(&self.hello, offer, out);
+        self.welcome.offer(&self.hello, offer, *voice);
+        self.begin(session, out, now);
+    }
+
+    /// Opens the conversation of an app that was told to wait. A new welcome on this epoch
+    /// follows once the runner confirms the session and the app is neither paused nor silent.
+    fn begin(&mut self, session: Value, out: &mut Out, now: Instant) {
         self.talking = true;
         self.promoting = true;
         self.welcome.error = None;
-        self.welcome.offer(&self.hello, offer, *voice);
         self.write(Write::Session, session, out, now);
+    }
+
+    /// Whether held speech can reach something that answers it. Fixed models have every stage.
+    fn hears(&self) -> bool {
+        self.welcome.model.is_some()
+            || self.welcome.stt.is_some() && (self.generates() || self.hello.app_reply.is_some())
+    }
+
+    fn generates(&self) -> bool {
+        self.welcome.model.is_some() || self.welcome.llm.is_some()
+    }
+
+    fn speaks(&self) -> bool {
+        self.welcome.model.is_some() || self.welcome.tts.is_some()
     }
 
     /// Refuses the epoch if the runner's error is about its context budget or token limit, and
     /// says which values the runner takes.
     fn refuse_setting(&mut self, error: &Value, out: &mut Out) -> bool {
+        if self.configuring() && error["code"] == "input_too_long" {
+            self.refuse(Refusal::new(Code::TooLong, "Shorten the game's instructions or leave more room for them in the context budget."));
+            return true;
+        }
         let (field, name) = match error["param"].as_str() {
             Some("session.context_budget.total_tokens") if self.hello.context_budget.is_some() => {
                 ("context_budget.total_tokens", "context budget")
@@ -1299,7 +1389,7 @@ impl Epoch {
         self.talking = false;
         self.promoting = false;
         self.receipts.clear();
-        self.welcome = Welcome {
+        *self.welcome = Welcome {
             b: self.welcome.b.clone(),
             boubou: self.welcome.boubou.clone(),
             error: Some(refusal),
@@ -1344,7 +1434,6 @@ impl Epoch {
     }
 
     /// A desktop welcome offers held speech only together with the key reports it needs.
-    #[cfg(any(windows, test))]
     fn confirm_talk_key(&mut self, voice: bool) {
         self.welcome.talk_key = voice.then_some(true);
         self.welcome.mic_state = self.hello.mic_state.filter(|_| voice);
@@ -1353,7 +1442,6 @@ impl Epoch {
 
     fn confirm(&mut self, strategy: DecisionStatus) {
         // One welcome says both. Two would make the app acknowledge twice before it may act.
-        #[cfg(any(windows, test))]
         if self.voice_waits && !self.deciding() {
             self.voice_waits = false;
             self.welcome.voice = Some(true);
@@ -1493,8 +1581,7 @@ impl Epoch {
                 .is_some_and(|r| matches!(r.target, Target::Cancelled { .. }) && now >= r.deadline)
     }
 
-    fn write(&mut self, kind: Write, mut body: Value, out: &mut Out, now: Instant) {
-        #[cfg(any(windows, test))]
+    fn write(&mut self, kind: Write, mut body: Value, out: &mut Out, now: Instant) -> String {
         if kind == Write::Decision && self.guarded_promotion {
             self.reset_key();
         }
@@ -1507,7 +1594,7 @@ impl Epoch {
                 json!({"type": "conversation.item.create", "event_id": id, "item": body})
             });
         self.receipts.push(Receipt {
-            id,
+            id: id.clone(),
             kind,
             deadline: now
                 + if kind == Write::Decision {
@@ -1516,6 +1603,7 @@ impl Epoch {
                     ACK_LIMIT
                 },
         });
+        id
     }
 
     fn output(&mut self, call: &str, output: &str, out: &mut Out, now: Instant) {
@@ -1537,6 +1625,8 @@ impl Epoch {
             Body::Event(event) => {
                 if event.reply.is_some() && welcome.event_reply.is_none() {
                     unconfirmed("reply")
+                } else if event.reply.is_none() && !self.generates() {
+                    Some(Fault::at("reply", NEEDS_LLM))
                 } else if event.max_output_tokens.is_some() && welcome.max_output_tokens.is_none() {
                     unconfirmed("max_output_tokens")
                 } else if event.offered.is_none() {
@@ -1605,38 +1695,41 @@ impl Epoch {
     fn unfit(&mut self, target: &Target, error: &Value) {
         let limit = error["param"] == "response.max_output_tokens";
         let origin = match target {
-            Target::Reply(reply) => match reply.message {
-                Some(s) => Origin::Message(s),
-                None => Origin::Speech(reply.turn.clone()),
-            },
+            Target::Reply(reply) => reply.origin(),
             Target::Ask(_) if limit => Origin::Message(self.asked),
             _ => return,
         };
-        let fault = if limit {
+        if limit {
             let field = match origin {
                 Origin::Speech(_) => "review.max_output_tokens",
                 _ => "max_output_tokens",
             };
-            Fault {
-                minimum: error["minimum"].as_u64(),
-                maximum: error["maximum"].as_u64(),
-                ..Fault::at(field, "max_output_tokens is below the context budget")
-            }
+            self.reject(
+                origin,
+                Fault {
+                    minimum: error["minimum"].as_u64(),
+                    maximum: error["maximum"].as_u64(),
+                    ..Fault::at(field, "max_output_tokens is below the context budget")
+                },
+            );
         } else {
-            Fault {
-                maximum: self.context_tokens,
-                ..Fault::at(
-                    "context_budget.total_tokens",
-                    "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens",
-                )
-            }
+            self.over_budget(origin);
+        }
+    }
+
+    fn over_budget(&mut self, origin: Origin) {
+        let fault = Fault {
+            maximum: self.context_tokens,
+            ..Fault::at(
+                "context_budget.total_tokens",
+                "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens",
+            )
         };
         self.reject(origin, fault);
     }
 
     /// Keep only the latest welcome, status, rejected status and say per turn.
     fn queue(&mut self, body: Body) {
-        #[cfg(any(windows, test))]
         if self.guarded_promotion && matches!(body, Body::Welcome(_)) {
             self.key_matcher.fence();
         }
@@ -1686,7 +1779,6 @@ impl Epoch {
             };
             if immediate || (kept.is_empty() && !held && line.len() < FULL) {
                 let (v, e, s) = (self.version, self.e.clone(), self.next_s);
-                #[cfg(any(windows, test))]
                 if matches!(body, Body::Status(_)) && self.key_fence == Some(None) {
                     self.key_fence = Some(Some(s));
                 }
@@ -1695,7 +1787,6 @@ impl Epoch {
                     self.heard = now;
                 }
                 if let Body::Welcome(welcome) = &body {
-                    #[cfg(any(windows, test))]
                     if self.guarded_promotion {
                         self.key_welcome = (self.talking && welcome.error.is_none()).then_some(s);
                         self.key_matcher.fence();
@@ -1767,10 +1858,7 @@ impl Epoch {
         view.push(&message);
         let line = ascii(&view) + "\n";
         self.provisional_welcome = Some(message);
-        #[cfg(any(windows, test))]
-        {
-            self.staged_key_sample = desktop::key::Sample::now();
-        }
+        self.staged_key_sample = desktop::key::Sample::now();
         Some((line, not_after))
     }
 
@@ -1813,14 +1901,12 @@ impl Epoch {
         };
         // A newer welcome takes this one's place.
         let newer = self.welcome_pending();
-        #[cfg(any(windows, test))]
         let staged_key_sample = self.staged_key_sample.take();
         match receipt {
             writer::Receipt::Delivered => {
                 self.sent
                     .retain(|sent| !matches!(sent.body, Body::Welcome(_)));
                 let s = message.s;
-                #[cfg(any(windows, test))]
                 if !newer {
                     self.key_welcome = self.talking.then_some(s);
                     self.key_matcher.fence();
@@ -1848,12 +1934,10 @@ impl Epoch {
         }
     }
 
-    #[cfg(any(windows, test))]
     fn reset_key(&mut self) {
         self.reset_key_with(desktop::key::Sample::now());
     }
 
-    #[cfg(any(windows, test))]
     fn reset_key_with(&mut self, sample: Option<desktop::key::Sample>) {
         if self.key_fence.is_some() {
             self.key_matcher.fence();
@@ -1873,13 +1957,11 @@ impl Epoch {
         }
     }
 
-    #[cfg(any(windows, test))]
     fn hard_fence_key(&mut self) {
         self.key_matcher.fence();
         self.key_fence = Some(None);
     }
 
-    #[cfg(any(windows, test))]
     fn check_key_clock(&mut self, sample: Option<desktop::key::Sample>) {
         if self.key_fence.is_none()
             && self.key_matcher.armed()
@@ -1889,7 +1971,6 @@ impl Epoch {
         }
     }
 
-    #[cfg(any(windows, test))]
     fn key_eligible(&self, now: Instant) -> bool {
         self.key_fence.is_none()
             && self.key_matcher.armed()
@@ -1934,7 +2015,6 @@ impl Epoch {
     /// playback. `stopped` is as in `gaps::cancel`.
     fn see(&mut self, r#gen: u64, stopped: bool, out: &mut Out, now: Instant) {
         if r#gen > self.r#gen {
-            #[cfg(any(windows, test))]
             if self.guarded_promotion {
                 self.reset_key();
             }
@@ -1967,7 +2047,9 @@ impl Epoch {
                 maximum: Some(ASK_TIMEOUT.maximum_ms),
             }));
         };
-        if self.ask.is_some() || self.ask_active() {
+        if !self.generates() {
+            self.queue(Body::Answer(Answer::failed(ask.id, Failure::Error)));
+        } else if self.ask.is_some() || self.ask_active() {
             self.queue(Body::Answer(Answer::failed(ask.id, Failure::Busy)));
         } else {
             self.ask = Some((ask, now + limit));
@@ -1986,16 +2068,35 @@ impl Epoch {
         out.runner.push(gaps::cancel(stopped));
         response.deadline = now + ACK_LIMIT;
         let settle_calls = matches!(response.target, Target::Reply(_));
-        Some(std::mem::replace(
-            &mut response.target,
-            Target::Cancelled { settle_calls },
-        ))
+        let mut target =
+            std::mem::replace(&mut response.target, Target::Cancelled { settle_calls });
+        // Until response.created the model is still counting a held turn.
+        if response.id.is_none()
+            && let Target::Reply(reply) = &mut target
+            && reply.message.is_none()
+        {
+            self.rollback(std::mem::take(&mut reply.items), None, out, now);
+        }
+        Some(target)
     }
 
     fn cancel(&mut self, stopped: bool, out: &mut Out, now: Instant) {
         self.deliver(Some(DeliveryStatus::Interrupted));
         self.expire_ask(out, now);
-        self.take_speech();
+        // A superseded count must leave no partial input. Preserve committed
+        // typed turns. A hold can still be discarded until the reply starts.
+        if self.welcome.llm.is_some()
+            && let Some(Next::Reply(reply)) = self.next.front()
+            && !reply.items.is_empty()
+            && (reply.message.is_none() || !self.receipts.is_empty())
+            && let Some(Next::Reply(reply)) = self.next.pop_front()
+        {
+            self.rollback(reply.items, None, out, now);
+        }
+        if self.take_speech().is_some() {
+            // An older runner has no way to drop it. The input that follows supersedes its words.
+            self.discard(None, out, now);
+        }
         if let Some((ask, _)) = self.ask.take() {
             self.queue(Body::Answer(Answer::Cancelled { id: ask.id }));
         }
@@ -2065,6 +2166,9 @@ impl Epoch {
         if let Some(text) = reply {
             return Ok(Next::reading(Some(turn), r#gen, text));
         }
+        if !self.generates() {
+            return Err(Fault::at("reply", NEEDS_LLM));
+        }
         if max_output_tokens.is_some() && self.welcome.max_output_tokens.is_none() {
             return Err(Fault::at("max_output_tokens", UNCONFIRMED));
         }
@@ -2092,6 +2196,7 @@ impl Epoch {
             message: None,
             r#gen,
             pending_input: None,
+            items: Vec::new(),
             tools,
             choice,
             max_output_tokens,
@@ -2127,24 +2232,32 @@ impl Epoch {
         if let Next::Reply(reply) = &mut next {
             reply.message = Some(s);
         }
-        self.take_speech();
         out.asked = true;
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
         let state = self.context(&turn.state);
-        // The runner checks the newest item for a request. A call can still
-        // arrive in the cancelled response, even before we send it to the app.
+        // Serialize native input groups with their receipts and delivery.
+        // A call can still arrive in the cancelled response.
         let settling = matches!(
             self.response.as_ref().map(|r| &r.target),
             Some(Target::Cancelled { settle_calls: true })
         );
-        if let Next::Reply(reply) = &mut next
-            && (settling || !self.calls.is_empty())
-        {
-            reply.pending_input = Some((state, turn.input));
-        } else {
-            let words = matches!(next, Next::Reply(_)).then_some(turn.input.as_str());
-            self.write_input(&state, words, out, now);
+        match &mut next {
+            Next::Reply(reply)
+                if self.welcome.llm.is_some() || settling || !self.calls.is_empty() =>
+            {
+                reply.pending_input = Some((state, turn.input));
+            }
+            Next::Reply(_) => {
+                self.write_input(&state, &turn.input, out, now);
+            }
+            Next::Reading { source, .. } if self.welcome.llm.is_some() => {
+                *source = Some(LineSource::Context(s, state));
+            }
+            Next::Reading { .. } if self.generates() => {
+                self.write_context(&state, out, now);
+            }
+            _ => {}
         }
         self.next.push_back(next);
     }
@@ -2159,18 +2272,27 @@ impl Epoch {
         serde_json::to_string(facts).expect("facts serialize")
     }
 
-    fn write_input(&mut self, state: &str, words: Option<&str>, out: &mut Out, now: Instant) {
+    // An app-only answer contributes context but no unanswered question.
+    fn write_context(&mut self, state: &str, out: &mut Out, now: Instant) -> String {
         self.write(
             Write::Item,
             user_message(&format!("{STATE_MARK} {state}")),
             out,
             now,
-        );
-        // The context item also supersedes any late transcript. An app-only
-        // question would look unanswered to the next model turn.
-        if let Some(words) = words {
-            self.write(Write::Item, user_message(words), out, now);
-        }
+        )
+    }
+
+    fn write_input(
+        &mut self,
+        state: &str,
+        words: &str,
+        out: &mut Out,
+        now: Instant,
+    ) -> Vec<String> {
+        vec![
+            self.write_context(state, out, now),
+            self.write(Write::Item, user_message(words), out, now),
+        ]
     }
 
     /// A hold binds its offers at key-down. Reviewed decision turns can use
@@ -2190,12 +2312,19 @@ impl Epoch {
             .game
             .as_ref()
             .map_or_else(Vec::new, |game| self.offered(&game.offered));
-        if self.welcome.decision_turns.is_none() || self.welcome.app_reply.is_none() {
-            let state = self
+        let mut state = None;
+        if self.generates()
+            && (self.welcome.decision_turns.is_none() || self.welcome.app_reply.is_none())
+        {
+            let context = self
                 .game
                 .as_ref()
                 .map_or_else(|| "{}".to_owned(), |game| self.context(&game.state));
-            self.write_input(&state, None, out, now);
+            if self.welcome.stt.is_some() {
+                state = Some(context);
+            } else {
+                self.write_context(&context, out, now);
+            }
         }
         let hold = self.request_id();
         out.runner.push(json!({"type": HOLD, "event_id": hold}));
@@ -2206,6 +2335,7 @@ impl Epoch {
         self.speaking = Some(Speech {
             turn,
             r#gen: self.r#gen,
+            state,
             tools,
             hold,
             item: None,
@@ -2222,17 +2352,96 @@ impl Epoch {
         Some(speech)
     }
 
-    // A transcript with no in-conversation answer must not become a
-    // pending request in the next model turn.
-    fn discard_transcript(&mut self, id: String, out: &mut Out, now: Instant) {
+    /// Drops a held turn. An older runner has already written the transcript `written`. With no
+    /// answer in the conversation, it must not become a pending request in the next model turn.
+    fn discard(&mut self, written: Option<String>, out: &mut Out, now: Instant) {
+        if self.welcome.stt.is_some() {
+            out.runner.push(json!({"type": DISCARD}));
+        } else if let Some(id) = written {
+            self.delete(id, out, now);
+        }
+    }
+
+    fn delete(&mut self, id: String, out: &mut Out, now: Instant) {
+        // The original create can still return an error for this item.
+        let request = format!("delete_{id}");
         out.runner.push(json!({
-            "type":"conversation.item.delete", "event_id":id, "item_id":id
+            "type":"conversation.item.delete", "event_id":request, "item_id":id
         }));
         self.receipts.push(Receipt {
-            id,
+            id: request,
             kind: Write::Delete,
             deadline: now + ACK_LIMIT,
         });
+    }
+
+    fn rollback(&mut self, items: Vec<String>, failed: Option<&str>, out: &mut Out, now: Instant) {
+        for id in items {
+            if let Some(index) = self
+                .receipts
+                .iter()
+                .position(|r| r.kind == Write::AcceptedSpeech && r.id == id)
+            {
+                // Stop a pending count. A completed write may already have a
+                // receipt in flight, so remove its item in either case.
+                self.receipts.remove(index);
+                self.discard(None, out, now);
+            }
+            if Some(id.as_str()) != failed {
+                self.delete(id, out, now);
+            }
+        }
+    }
+
+    /// An item can fail before response.create. Do not advance to a reply
+    /// based on the preceding turn, or remove another turn's inputs.
+    fn reject_input(&mut self, id: &str, out: &mut Out, now: Instant) {
+        let Some(pos) = self.next.iter().position(|next| next.has_item(id)) else {
+            return;
+        };
+        match self.next.remove(pos) {
+            Some(Next::Reply(mut reply)) => {
+                self.rollback(std::mem::take(&mut reply.items), Some(id), out, now);
+                if reply.r#gen == self.r#gen {
+                    self.over_budget(reply.origin());
+                    self.fail(reply, out);
+                }
+            }
+            Some(Next::Reading {
+                source: Some(LineSource::Item(s, _)),
+                subtitle_for: Some(turn),
+                r#gen,
+                ..
+            }) if r#gen == self.r#gen => {
+                self.over_budget(Origin::Message(s));
+                self.end_empty(turn, r#gen, DeliveryStatus::Failed);
+            }
+            _ => (),
+        }
+    }
+
+    /// Lets the next reply read a held turn. An older runner does so without this.
+    fn accept(
+        &mut self,
+        reply: &mut ReplyTo,
+        state: Option<String>,
+        id: String,
+        out: &mut Out,
+        now: Instant,
+    ) {
+        if let Some(state) = state {
+            reply.items.push(self.write_context(&state, out, now));
+        }
+        if self.welcome.stt.is_some() {
+            reply.items.push(id.clone());
+            out.runner
+                .push(json!({"type": ACCEPT, "event_id": id, "item_id": id}));
+            self.receipts.push(Receipt {
+                id,
+                kind: Write::AcceptedSpeech,
+                deadline: now + ACK_LIMIT,
+            });
+        }
     }
 
     /// Keep the held order. A review may remove tools or narrow the same declared enum.
@@ -2302,7 +2511,7 @@ impl Epoch {
             }
             let rule = "a review keeps to the offers of its turn, with review_offers confirmed";
             let offers = Fault::at("review.offered", rule);
-            let next = tools.ok_or(offers).and_then(|tools| {
+            let mut next = tools.ok_or(offers).and_then(|tools| {
                 let answer = self.answer(
                     speech.turn,
                     speech.r#gen,
@@ -2314,16 +2523,22 @@ impl Epoch {
                 answer.map_err(|fault| Fault {
                     field: Some(match fault.field {
                         Some("tool_choice") => "review.tool_choice",
+                        Some("reply") => "review.reply",
                         _ => "review.max_output_tokens",
                     }),
                     ..fault
                 })
             });
-            if !matches!(next, Ok(Next::Reply(_))) {
-                self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
-            } else if self.welcome.decision_turns.is_some() {
-                let state = self.context(&game.state);
-                self.write_input(&state, None, out, now);
+            let item = speech.item.expect("transcribed speech");
+            if let Ok(Next::Reply(reply)) = &mut next {
+                let state = self
+                    .welcome
+                    .decision_turns
+                    .map(|_| self.context(&game.state))
+                    .or(speech.state);
+                self.accept(reply, state, item, out, now);
+            } else {
+                self.discard(Some(item), out, now);
             }
             // No event may insert a new item ahead of the reviewed turn.
             match next {
@@ -2363,7 +2578,8 @@ impl Epoch {
     }
 
     fn offer(&mut self, tools: &[Offer], out: &mut Out, now: Instant) {
-        if self.tools != tools {
+        // Native sessions receive the full offer on the one reply it belongs to.
+        if self.welcome.model.is_some() && self.tools != tools {
             self.write(
                 Write::Session,
                 json!({"type": "realtime", "tools": self.entries(tools)}),
@@ -2597,8 +2813,20 @@ impl Epoch {
                 return;
             }
             let s = self.speaking.take().expect("transcribed speech");
-            if let Ok(next) = self.answer(s.turn, s.r#gen, s.tools, None, None, None) {
-                self.next.push_front(next);
+            if let Ok(Next::Reply(mut reply)) =
+                self.answer(s.turn, s.r#gen, s.tools, None, None, None)
+            {
+                self.accept(
+                    &mut reply,
+                    s.state,
+                    s.item.expect("transcribed speech"),
+                    out,
+                    now,
+                );
+                self.next.push_front(Next::Reply(reply));
+            }
+            if !self.receipts.is_empty() {
+                return;
             }
         }
         while let Some(next) = self.next.pop_front() {
@@ -2607,9 +2835,20 @@ impl Epoch {
                     subtitle_for,
                     r#gen,
                     text,
+                    source,
                 } => {
                     if r#gen < self.r#gen {
                         continue;
+                    }
+                    if let Some(LineSource::Context(s, state)) = source {
+                        let item = self.write_context(&state, out, now);
+                        self.next.push_front(Next::Reading {
+                            subtitle_for,
+                            r#gen,
+                            text,
+                            source: Some(LineSource::Item(s, item)),
+                        });
+                        return;
                     }
                     if let Some(turn) = subtitle_for {
                         if let Some(record) = out.turn(&turn) {
@@ -2617,10 +2856,17 @@ impl Epoch {
                             record.reply.clone_from(&text);
                             record.done = Some(now - record.began);
                         }
-                        self.end(turn, r#gen, text.clone(), None);
+                        let unheard = (!self.speaks()).then_some(DeliveryStatus::TextOnly);
+                        self.end(turn, r#gen, text.clone(), unheard);
                         out.shown
                             .push(Shown::Reply(self.hello.name.clone(), text.clone()));
                         out.shown.push(Shown::ReplyDone);
+                    }
+                    if !self.speaks() {
+                        if self.generates() {
+                            out.runner.push(json!({"type":"boubou.link.end_turn"}));
+                        }
+                        return;
                     }
                     let request = self.expect_response(Target::Reading, now + REPLY_LIMIT);
                     out.runner
@@ -2634,10 +2880,16 @@ impl Epoch {
                     if let Some(call) = &event.call {
                         item += &format!(" (call {call})");
                     }
-                    self.write(Write::Item, user_message(&item), out, now);
+                    let item = self
+                        .generates()
+                        .then(|| self.write(Write::Item, user_message(&item), out, now));
                     if let Some(text) = event.reply {
-                        self.next
-                            .push_front(Next::reading(Some(event.id), event.r#gen, text));
+                        self.next.push_front(Next::Reading {
+                            subtitle_for: Some(event.id),
+                            r#gen: event.r#gen,
+                            text,
+                            source: item.map(|id| LineSource::Item(s, id)),
+                        });
                         return;
                     }
                     self.next.push_front(Next::Reply(ReplyTo {
@@ -2645,6 +2897,7 @@ impl Epoch {
                         message: Some(s),
                         r#gen: event.r#gen,
                         pending_input: None,
+                        items: item.into_iter().collect(),
                         tools: self.offered(&event.offered.unwrap_or_default()),
                         choice: None,
                         max_output_tokens: event.max_output_tokens,
@@ -2657,7 +2910,7 @@ impl Epoch {
                 }
                 Next::Reply(mut reply) if reply.r#gen >= self.r#gen => {
                     if let Some((state, words)) = reply.pending_input.take() {
-                        self.write_input(&state, Some(&words), out, now);
+                        reply.items = self.write_input(&state, &words, out, now);
                         self.next.push_front(Next::Reply(reply));
                         return;
                     }
@@ -2666,6 +2919,8 @@ impl Epoch {
                         json!({"tools": [], "tool_choice": "none"})
                     } else if let Some(choice) = &reply.choice {
                         json!({"tools": self.entries(&reply.tools), "tool_choice":choice})
+                    } else if self.welcome.llm.is_some() {
+                        json!({"tools":self.entries(&reply.tools),"tool_choice":"auto"})
                     } else {
                         self.offer(&reply.tools, out, now);
                         if !self.receipts.is_empty() {
@@ -2736,7 +2991,7 @@ impl Epoch {
                     .get(&speech.turn)
                     .is_some_and(|words| !words.is_empty())
             {
-                self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
+                self.discard(speech.item, out, now);
                 let note = if self.game.as_ref().is_some_and(|game| game.paused) {
                     "The game was paused. Resume and say that again."
                 } else {
@@ -2746,6 +3001,7 @@ impl Epoch {
                 out.note(note.clone());
                 out.shown.push(Shown::Note(note));
             } else {
+                self.discard(None, out, now);
                 out.note(format!("Heard nothing in {}", speech.turn));
             }
         }
@@ -2803,7 +3059,11 @@ impl Epoch {
             .or_else(|| event["response"]["id"].as_str());
         let kind = event["type"].as_str().unwrap_or_default();
         let item = event["item_id"].as_str();
-        if kind == "input_audio_buffer.speech_started" {
+        // Some runners name the item once they hear speech, others when the key commits it.
+        if matches!(
+            kind,
+            "input_audio_buffer.speech_started" | "input_audio_buffer.committed"
+        ) {
             if let (Some(speech), Some(item)) = (&mut self.speaking, item)
                 && speech.item.is_none()
                 && event["boubou_hold"] == speech.hold
@@ -2828,6 +3088,7 @@ impl Epoch {
             if end == "failed" || heard.is_empty() {
                 out.note(format!("Heard nothing in {}", speech.turn));
                 self.speaking = None;
+                self.discard(None, out, now);
                 return None;
             }
             if let Some(record) = out.turn(&speech.turn) {
@@ -2843,14 +3104,18 @@ impl Epoch {
         }
         if kind == "conversation.item.created" {
             let id = event["item"]["id"].as_str()?;
-            self.receipts
-                .retain(|r| !matches!(r.kind, Write::Item | Write::DiscardedCall) || r.id != id);
+            self.receipts.retain(|r| {
+                !matches!(
+                    r.kind,
+                    Write::Item | Write::DiscardedCall | Write::AcceptedSpeech
+                ) || r.id != id
+            });
             return None;
         }
         if kind == "conversation.item.deleted" {
             let id = item?;
             self.receipts
-                .retain(|r| r.kind != Write::Delete || r.id != id);
+                .retain(|r| r.kind != Write::Delete || r.id.strip_prefix("delete_") != Some(id));
             return None;
         }
         let request = event["response"]["metadata"]["boubou_request"].as_str();
@@ -2972,24 +3237,17 @@ impl Epoch {
         if kind == "response.output_audio.delta"
             && matches!(response.target, Target::Reply(_) | Target::Reading)
         {
-            let Some(bytes) = event["delta"]
-                .as_str()
-                .and_then(|s| STANDARD.decode(s).ok())
-            else {
+            let samples = out.pcm.take().or_else(|| wire_pcm(event));
+            let Some(samples) = samples.filter(|samples| !samples.is_empty()) else {
                 response.audio = Audio::Invalid;
                 return None;
             };
-            let (samples, tail) = bytes.as_chunks::<2>();
-            if samples.is_empty() || !tail.is_empty() {
-                response.audio = Audio::Invalid;
-                return None;
-            }
             response.audio_started = true;
             if response.audio != Audio::Invalid {
                 response.audio = Audio::Streaming;
             }
             response.deadline = now + REPLY_LIMIT;
-            return Some(samples.iter().copied().map(i16::from_le_bytes).collect());
+            return Some(samples);
         }
         if kind == "response.function_call_arguments.done"
             && matches!(
@@ -3101,7 +3359,10 @@ impl Epoch {
                 };
                 self.write(kind, function_output(&call, output), out, now);
             }
-            if let Target::Reply(reply) = target {
+            if let Target::Reply(mut reply) = target {
+                if status == "input_too_long" && self.welcome.llm.is_some() {
+                    self.rollback(std::mem::take(&mut reply.items), None, out, now);
+                }
                 if cut {
                     if let Some(record) = out.turn(&reply.turn) {
                         record.done = Some(now - record.began);
@@ -3120,6 +3381,7 @@ impl Epoch {
         let Target::Reply(mut reply) = target else {
             return;
         };
+        reply.items.clear();
         if let Some(record) = out.turn(&reply.turn) {
             record.done = Some(now - record.began);
             record.reply.clone_from(&text);
@@ -3309,7 +3571,7 @@ pub(crate) fn runner_key() -> Result<String> {
 fn token<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(crate::assets::hex(&bytes))
+    Ok(boubou_runtime::assets::hex(&bytes))
 }
 
 /// What a linked game takes over: the runner's one conversation, its playback and the screen.
@@ -3327,6 +3589,11 @@ pub trait Host {
     fn send_event(&mut self, event: Value) -> Result<()>;
     /// Return the next Realtime event or None if none is waiting.
     fn read(&mut self) -> Result<Option<Value>>;
+    /// The samples of the `response.output_audio.delta` that `read` just returned. A host that
+    /// has them leaves `delta` out of the event. The default is for base64 in `delta`.
+    fn take_pcm(&mut self) -> Option<Vec<i16>> {
+        None
+    }
     fn playing(&self) -> bool {
         false
     }
@@ -3459,7 +3726,6 @@ impl Game {
         self.update_voice(voice, false);
     }
 
-    #[cfg(any(windows, test))]
     fn update_voice(&mut self, voice: impl FnOnce(App) -> bool, desktop: bool) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -3472,8 +3738,9 @@ impl Game {
         // The runner reads nothing while it loads the decision model, so nobody would hear speech.
         // The first setup needs no word of this: its welcome waits until the runner has answered.
         let loading = !epoch.configuring() && epoch.deciding();
-        let mut voice =
-            offered && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
+        let mut voice = offered
+            && epoch.hears()
+            && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
         epoch.voice_waits = desktop && voice && loading;
         voice &= !epoch.voice_waits;
         if voice == before {
@@ -3542,9 +3809,6 @@ impl Game {
 
     pub(super) fn finish(&mut self, runner_failed: Option<Instant>) {
         let pending = self.writer.finish();
-        if pending.is_none() && runner_failed.is_none() {
-            return;
-        }
         let Some((folder, _)) = &self.mailbox else {
             return;
         };
@@ -3553,7 +3817,8 @@ impl Game {
         {
             return;
         }
-        let Some(epoch) = &mut self.link.epoch else {
+        // Runner loss can be followed by Drop. Finish this epoch only once.
+        let Some(mut epoch) = self.link.epoch.take() else {
             if pending.is_some() {
                 writer::flush(folder, "[]\n", runner_failed.is_some());
             }
@@ -3568,12 +3833,14 @@ impl Game {
             let _ = epoch.file(now);
         }
 
-        let contents = if runner_failed.is_none() && dirty && !epoch.proposes() {
+        // A delivered proposal stays in the file until the game acknowledges it.
+        let contents = if runner_failed.is_none() && dirty {
             epoch.last_view()
-        } else if epoch
-            .sent
-            .iter()
-            .any(|message| terminal(&message.body) && (dirty || message.s >= before))
+        } else if !clear_due && epoch.proposes()
+            || epoch
+                .sent
+                .iter()
+                .any(|message| terminal(&message.body) && (dirty || message.s >= before))
         {
             epoch.last_messages()
         } else if clear_due {
@@ -3599,7 +3866,6 @@ impl Game {
     }
 
     /// Push to talk began.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn speech_with(
         &mut self,
         now: Instant,
@@ -3615,7 +3881,6 @@ impl Game {
 
     /// The press that claimed the last key report is accepted. Later states of the microphone
     /// are about it.
-    #[cfg(any(windows, test))]
     pub(crate) fn key_accepted(&mut self) {
         if let Some(epoch) = &mut self.link.epoch {
             let claimed = epoch.key_matcher.take_claimed();
@@ -3625,7 +3890,6 @@ impl Game {
 
     /// Whether the microphone delivers audio during the press that is held, or `None` once it is
     /// over. The next tick tells the app of a change.
-    #[cfg(any(windows, test))]
     pub(crate) fn show_mic(&mut self, steady: Option<bool>) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -3644,7 +3908,6 @@ impl Game {
     }
 
     /// Tells the app at once that its microphone opens, which can hold up the next tick.
-    #[cfg(any(windows, test))]
     pub(crate) fn mic_opening(&mut self) {
         self.show_mic(Some(false));
         let link = &mut self.link;
@@ -3659,19 +3922,16 @@ impl Game {
 
     /// Stops the audio of a reply that a press has just ended. Call it before the speaker gets
     /// more audio, or the rest of that reply is heard until the next tick.
-    #[cfg(any(windows, test))]
     pub(crate) fn silence(&mut self, host: &mut impl Host) -> Result<()> {
         silence(&mut self.link, self.linked.as_deref(), host)
     }
 
     /// The held audio went to the runner.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn spoken(&mut self, now: Instant) {
         self.link.spoken(now);
     }
 
     /// The hold is over. Unless its audio went to the runner, nothing waits for it.
-    #[cfg(any(windows, test))]
     pub(crate) fn unspoken(&mut self) {
         self.link.unspoken();
     }
@@ -3695,7 +3955,6 @@ impl Game {
         };
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
-        #[cfg(any(windows, test))]
         if let Some(epoch) = &mut link.epoch
             && epoch.guarded_promotion
         {
@@ -3787,7 +4046,6 @@ impl Game {
             .is_some_and(|epoch| epoch.take_ready_status(now));
         let mic_changed = link.epoch.as_mut().is_some_and(|epoch| {
             // The caller drops the hold after this.
-            #[cfg(any(windows, test))]
             if epoch.key_matcher.invalidated() {
                 (epoch.mic_key, epoch.mic) = (None, None);
             }
@@ -3820,6 +4078,7 @@ impl Game {
                 // As in the microphone loop, leave time for keys, heartbeats and deadlines.
                 for _ in 0..64 {
                     let Some(event) = host.read()? else { break };
+                    link.out.pcm = host.take_pcm();
                     if let Some(pcm) =
                         Self::runner_output(&self.writer, link, &event, Instant::now())
                     {

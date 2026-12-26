@@ -129,7 +129,6 @@ class SharedVoice(unittest.TestCase):
             (client.post("/v1/audio/speech", content=b"", headers={"content-type": "application/octet-stream"}),
              415, "unsupported_media_type"),
             (self.speak(client, sharing=None), 409, "voice_unavailable"),
-            (self.speak(client, sharing="withdrawn"), 409, "voice_unavailable"),
             (self.speak(client, voice="default"), 409, "voice_unavailable"),
             (self.speak(client, voice="vivian"), 409, "voice_unavailable"),
             (self.speak(client, voice="vivian", strict_voice=True), 400, "voice_not_found"),
@@ -191,6 +190,16 @@ class Listener:
 
 
 class ServeClone(unittest.TestCase):
+    def test_editor_is_offline_before_importing_mlx_audio(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        manifest = folder / "models.json"
+        manifest.write_text("[]")
+        with patch.dict(os.environ, {"HF_HUB_OFFLINE": "0", "BOUBOU_KEY": "fixture"}), \
+             patch.dict(sys.modules, {"mlx_audio": None}):
+            with self.assertRaisesRegex(ModuleNotFoundError, "mlx_audio"):
+                mac.clone("qwen3-tts:clone", folder, manifest)
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+
     def test_loads_only_the_verified_base_weights_and_serves_the_inherited_socket(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         manifest = folder / "manifest.json"

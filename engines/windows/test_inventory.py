@@ -229,7 +229,7 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(entries["py/Lib/site-packages/boubou_voice.py"]["source"], "engines/voice.py")
         self.assertEqual(entries["py/Lib/site-packages/boubou_pocket_api.py"]["source"],
                          "engines/pocket_speech.py")
-        for name in ("boubou_actions.py", "boubou_decision.py"):
+        for name in ("boubou_actions.py", "boubou_decision.py", "boubou_speech_api.py"):
             self.assertEqual(entries[f"py/Lib/site-packages/{name}"]["source"], f"engines/{name}")
         self.assertEqual(entries["stt/tokenizer.model"]["owner"], "nano_parakeet-1-py3-none-any.whl")
         self.assertEqual(entries["stt/tokenizer.model"]["member"], "nano_parakeet/tokenizer.model")

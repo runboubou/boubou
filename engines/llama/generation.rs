@@ -1,0 +1,359 @@
+//! Qwen3.5 text generation. The verified GGUF supplies the template and vocabulary.
+use crate::protocol::{CONTEXT, Finish, Prompt};
+use anyhow::{Context, Result, ensure};
+use llama_cpp_2::{
+    context::{LlamaContext, params::LlamaContextParams},
+    list_llama_ggml_backend_devices,
+    llama_backend::LlamaBackend,
+    llama_batch::LlamaBatch,
+    model::{LlamaModel, params::LlamaModelParams},
+    sampling::LlamaSampler,
+    token::LlamaToken,
+};
+use minijinja::{Environment, context, value::Serde};
+use serde_json::{Map, Value, json};
+use std::{collections::HashMap, num::NonZeroU32, path::Path};
+
+const CALL: &str = "<tool_call>";
+
+pub(super) struct Model {
+    weights: LlamaModel,
+    template: Environment<'static>,
+    backend: LlamaBackend,
+}
+
+pub(super) struct Generator<'a> {
+    model: &'a Model,
+    ctx: LlamaContext<'a>,
+}
+
+impl Model {
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        let mut backend = LlamaBackend::init()?;
+        backend.void_logs();
+        let metal = list_llama_ggml_backend_devices()
+            .into_iter()
+            .find(|device| device.backend == "MTL")
+            .context("Metal unavailable")?;
+        let options = LlamaModelParams::default()
+            .with_devices(&[metal.index])?
+            .with_n_gpu_layers(u32::MAX);
+        let weights = LlamaModel::load_from_file(&backend, path, &options)?;
+        ensure!(
+            weights.meta_val_str("general.architecture")? == "qwen35"
+                && weights.meta_val_str("general.size_label")? == "4B"
+                // LLAMA_FTYPE_MOSTLY_Q4_K_M. Other exports have different memory costs.
+                && weights.meta_val_str("general.file_type")? == "15"
+                && weights.n_ctx_train() >= CONTEXT,
+            "Incompatible Qwen model"
+        );
+        let mut template = Environment::new();
+        template.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        template.add_template_owned("chat", weights.chat_template(None)?.to_string()?)?;
+        Ok(Self {
+            weights,
+            template,
+            backend,
+        })
+    }
+
+    pub(super) fn generator(&self) -> Result<Generator<'_>> {
+        // Bound non-interruptible Metal prefill independently of the context size.
+        let options = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(CONTEXT))
+            .with_n_batch(128);
+        let ctx = self.weights.new_context(&self.backend, options)?;
+        Ok(Generator { model: self, ctx })
+    }
+
+    fn prepare(&self, prompt: &Prompt) -> Result<(Vec<LlamaToken>, Vec<u8>)> {
+        let tools = offered(prompt)
+            .map(|tool| {
+                let mut function = tool.clone();
+                function
+                    .as_object_mut()
+                    .context("Invalid function")?
+                    .remove("type");
+                Ok(json!({"type":"function","function":function}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            prompt.tool_choice == "auto" || prompt.tool_choice == "none" || !tools.is_empty(),
+            "Required function unavailable"
+        );
+        let mut text = self.template.get_template("chat")?.render(context!(
+            messages => Serde(messages(&prompt.messages)?), tools => Serde(tools),
+            add_generation_prompt => true, enable_thinking => false
+        ))?;
+        // Constrain required calls in the model's own syntax. Count that prefix too.
+        let prefix = if let Some(name) = prompt.tool_choice["name"].as_str() {
+            format!("{CALL}\n<function={name}>\n")
+        } else if prompt.tool_choice == "required" {
+            format!("{CALL}\n<function=")
+        } else {
+            String::new()
+        };
+        text.push_str(&prefix);
+        Ok((
+            self.weights.vocab().tokenize(text.as_bytes(), true, true),
+            prefix.into_bytes(),
+        ))
+    }
+}
+
+// Qwen takes one leading system message. Its template omits call IDs and
+// associates tool responses by position, regardless of their arrival order.
+fn messages(history: &[Value]) -> Result<Vec<Value>> {
+    let mut system = Vec::new();
+    let mut outputs = HashMap::new();
+    for item in history {
+        match item["role"].as_str() {
+            Some("system") => {
+                system.push(item["content"].as_str().context("Missing instructions")?)
+            }
+            Some("tool") => {
+                let id = item["tool_call_id"].as_str().context("Missing call ID")?;
+                ensure!(outputs.insert(id, item).is_none(), "Duplicate tool output");
+            }
+            _ => {}
+        }
+    }
+    let mut chat = Vec::with_capacity(history.len() + 1);
+    if !system.is_empty() {
+        chat.push(json!({"role":"system","content":system.join("\n\n")}));
+    }
+    for item in history {
+        if matches!(item["role"].as_str(), Some("system" | "tool")) {
+            continue;
+        }
+        let mut message = item.clone();
+        let mut replies = Vec::new();
+        if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            // A partial batch has no placeholder for a pending result.
+            calls.sort_by_key(|call| {
+                !call["id"]
+                    .as_str()
+                    .is_some_and(|id| outputs.contains_key(id))
+            });
+            for call in calls {
+                if let Some(output) = call["id"].as_str().and_then(|id| outputs.remove(id)) {
+                    replies.push(output.clone());
+                }
+                let args = call
+                    .pointer_mut("/function/arguments")
+                    .context("Missing function arguments")?;
+                if let Some(text) = args.as_str() {
+                    *args = serde_json::from_str(text)?;
+                }
+            }
+        }
+        chat.push(message);
+        chat.extend(replies);
+    }
+    ensure!(outputs.is_empty(), "Unmatched tool output");
+    // The template requires a user even on a settings-only count.
+    if !chat.iter().any(|item| item["role"] == "user") {
+        chat.push(json!({"role":"user","content":""}));
+    }
+    // Tokenization must recognize the template's special tokens, never
+    // the same byte sequences in user text or untrusted tool results.
+    for item in &mut chat {
+        if let Some(Value::String(content)) = item.get_mut("content")
+            && content.contains("<|")
+        {
+            *content = content.replace("<|", "<\u{200b}|");
+        }
+    }
+    Ok(chat)
+}
+
+fn offered(prompt: &Prompt) -> impl Iterator<Item = &Value> {
+    let choice = &prompt.tool_choice;
+    let named = choice["name"].as_str();
+    prompt.tools.iter().filter(move |tool| {
+        choice == "auto" || choice == "required" || named.is_some_and(|name| tool["name"] == name)
+    })
+}
+
+impl Generator<'_> {
+    pub(super) fn count(&self, prompt: &Prompt) -> Result<usize> {
+        Ok(self.model.prepare(prompt)?.0.len())
+    }
+
+    pub(super) fn generate(
+        &mut self,
+        prompt: &Prompt,
+        emit: impl FnMut(&str) -> Result<()>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Finish> {
+        let result = self.decode(prompt, emit, cancelled);
+        // An abort may leave partial batches. Clear both attention and recurrent state
+        // before the worker reports idle, including on write or inference failure.
+        self.ctx.synchronize();
+        self.ctx.clear_kv_cache();
+        result
+    }
+
+    fn decode(
+        &mut self,
+        prompt: &Prompt,
+        mut emit: impl FnMut(&str) -> Result<()>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Finish> {
+        let (tokens, mut pending) = self.model.prepare(prompt)?;
+        ensure!(
+            tokens.len() + prompt.max_tokens as usize <= self.ctx.n_ctx() as usize,
+            "Context limit exceeded"
+        );
+        for chunk in tokens.chunks(self.ctx.n_batch() as usize) {
+            if cancelled() {
+                return Ok(Finish::Cancelled);
+            }
+            self.ctx.decode(&mut LlamaBatch::get_one(chunk)?)?;
+        }
+        let mut sampler = if prompt.temperature == 0.0 {
+            LlamaSampler::chain_simple([LlamaSampler::greedy()])
+        } else {
+            LlamaSampler::chain_simple([
+                LlamaSampler::top_p(prompt.top_p, 1),
+                LlamaSampler::temp(prompt.temperature),
+                LlamaSampler::dist(u32::MAX),
+            ])
+        };
+        let vocab = self.model.weights.vocab();
+        for left in (0..prompt.max_tokens).rev() {
+            let token = sampler.sample(&self.ctx, -1);
+            if cancelled() {
+                return Ok(Finish::Cancelled);
+            }
+            if vocab.is_eog(token) {
+                return match str::from_utf8(&pending) {
+                    Ok(text) => finish(prompt, text, emit),
+                    Err(_) => Ok(Finish::Invalid),
+                };
+            }
+            vocab.token_to_piece_into(token, &mut pending, true, None);
+            // Hold partial characters and potential tool markup until unambiguous.
+            if !pending.contains(&b'<')
+                && let Ok(s) = str::from_utf8(&pending)
+            {
+                emit(s)?;
+                pending.clear();
+            }
+            if left > 0 {
+                self.ctx.decode(&mut LlamaBatch::get_one(&[token])?)?;
+            }
+        }
+        let tail = incomplete_text(&pending);
+        if !tail.is_empty() {
+            emit(tail)?;
+        }
+        Ok(Finish::Length)
+    }
+}
+
+fn finish(prompt: &Prompt, tail: &str, mut emit: impl FnMut(&str) -> Result<()>) -> Result<Finish> {
+    let (plain, rest) = tail.split_at(tail.find(CALL).unwrap_or(tail.len()));
+    let Ok(finish) = parse_calls(prompt, rest) else {
+        return Ok(Finish::Invalid);
+    };
+    if markup(plain) {
+        return Ok(Finish::Invalid);
+    }
+    if !plain.is_empty() {
+        emit(plain)?;
+    }
+    Ok(finish)
+}
+
+// A malformed completion is a model result. Only execution or I/O
+// failures should retire the worker.
+fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
+    let mut calls = Vec::new();
+    while !rest.is_empty() {
+        let body = rest.strip_prefix(CALL).context("Expected tool call")?;
+        let body = body
+            .trim_start()
+            .strip_prefix("<function=")
+            .context("Missing function")?;
+        let (name, mut body) = body.split_once('>').context("Incomplete function")?;
+        let tool = offered(prompt)
+            .find(|t| t["name"] == name)
+            .context("Unknown function")?;
+        let mut args = Map::new();
+        while let Some(parameter) = body.trim_start().strip_prefix("<parameter=") {
+            let (key, parameter) = parameter.split_once('>').context("Missing parameter")?;
+            let (value, suffix) = parameter
+                .split_once("</parameter>")
+                .context("Incomplete parameter")?;
+            ensure!(!markup(value), "Nested tool markup");
+            let value = value.strip_prefix('\n').unwrap_or(value);
+            let value = value.strip_suffix('\n').unwrap_or(value);
+            let arg = if tool["parameters"]["properties"][key]["type"] == "string" {
+                Value::from(value)
+            } else {
+                serde_json::from_str(value).unwrap_or_else(|_| Value::from(value))
+            };
+            ensure!(
+                args.insert(key.to_owned(), arg).is_none(),
+                "Duplicate parameter"
+            );
+            body = suffix;
+        }
+        rest = body
+            .trim_start()
+            .strip_prefix("</function>")
+            .context("Incomplete function")?
+            .trim_start()
+            .strip_prefix("</tool_call>")
+            .context("Incomplete tool call")?
+            .trim_start();
+        calls.push(json!({
+            "type": "function",
+            "function": {"name": name, "arguments": serde_json::to_string(&args)?}
+        }));
+    }
+    Ok(if calls.is_empty() {
+        Finish::Stop
+    } else {
+        Finish::Calls(calls)
+    })
+}
+
+const TAGS: &[&str] = &[
+    "<tool_call",
+    "</tool_call",
+    "<function=",
+    "</function>",
+    "<parameter=",
+    "</parameter>",
+    "<think>",
+    "</think>",
+    "<|",
+];
+
+fn markup(s: &str) -> bool {
+    TAGS.iter().any(|tag| s.contains(tag))
+}
+
+// A length stop may split a code point or tool tag. A literal '<' in
+// ordinary text must not hide the rest of the incomplete response.
+fn incomplete_text(bytes: &[u8]) -> &str {
+    let Some(chunk) = bytes.utf8_chunks().next() else {
+        return "";
+    };
+    let s = chunk.valid();
+    for (at, _) in s.match_indices('<') {
+        let tail = &s[at..];
+        if TAGS
+            .iter()
+            .any(|tag| tail.starts_with(tag) || tag.starts_with(tail))
+        {
+            return &s[..at];
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests;

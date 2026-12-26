@@ -28,10 +28,10 @@ impl<'de> Visitor<'de> for Fields {
 
 impl Request<'_, '_> {
     pub(super) fn bad(&self, client: &mut impl Write, field: &str, reason: &str) -> Result<()> {
-        self.speech_error(client, field, "invalid_request", reason)
+        self.option_error(client, field, "invalid_request", reason)
     }
 
-    fn speech_error(
+    pub(super) fn option_error(
         &self,
         client: &mut impl Write,
         field: &str,
@@ -47,15 +47,12 @@ impl Request<'_, '_> {
         )
     }
 
-    fn unsupported(&self, client: &mut impl Write, cause: Unsupported) -> Result<()> {
+    pub(super) fn unsupported(&self, client: &mut impl Write, cause: Unsupported) -> Result<()> {
         match cause {
-            Unsupported::Model => self.speech_error(client, "model", MODEL_ERROR.0, MODEL_ERROR.1),
-            Unsupported::Backend => self.speech_error(
-                client,
-                "backend",
-                "unsupported_backend",
-                "Choose a backend offered for this model.",
-            ),
+            Unsupported::Model => self.option_error(client, "model", MODEL_ERROR.0, MODEL_ERROR.1),
+            Unsupported::Backend => {
+                self.option_error(client, "backend", "unsupported_backend", BACKEND_ERROR)
+            }
             Unsupported::Voice => {
                 self.bad(client, "voice", "Choose a voice offered by this backend.")
             }
@@ -84,6 +81,7 @@ impl Request<'_, '_> {
             .unwrap_or(boubou_runtime::models::POCKET_SPEECH_PROFILE);
         let list = match catalog::speech(id, backend.as_deref()) {
             Ok(binding) => input::voices(binding.voice),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             Err(Unsupported::Model)
                 if self.files.is_none()
                     && backend.is_none()
@@ -96,22 +94,13 @@ impl Request<'_, '_> {
         self.send(client, "200 OK", list)
     }
 
-    pub(super) fn speech(
-        &self,
-        mut client: impl Stream,
-        kind: &str,
-        query: &str,
-        body: &[u8],
-    ) -> Result<()> {
+    pub(super) fn speech(&self, mut client: impl Stream, kind: &str, body: &[u8]) -> Result<()> {
         if !input::json_content(kind) {
             return self.bad(
                 &mut client,
                 "Content-Type",
                 "Use application/json for speech.",
             );
-        }
-        if let Some((key, _)) = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k != "key") {
-            return self.bad(&mut client, &key, "Send speech options in the JSON body.");
         }
         let mut decoder = serde_json::Deserializer::from_slice(body);
         let mut data = match decoder.deserialize_map(Fields) {

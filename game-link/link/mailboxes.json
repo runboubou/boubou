@@ -1,5 +1,7 @@
 [
   {"folder": "~/Zomboid", "mailboxes": ["Lua/Someone"],
    "apps": [{"id": "projectzomboid", "name": "Project Zomboid",
+             "mac_bundle": "Project Zomboid",
+             "mac_program": "Project Zomboid.app/Contents/MacOS/JavaAppLauncher",
              "storage": "mod_storage", "log": "console.txt", "programs": ["ProjectZomboid64.exe"]}]}
 ]

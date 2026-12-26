@@ -622,7 +622,7 @@ class Pair(unittest.TestCase):
         lock = "version = 4\n" + "".join(
             f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n'
             for name in ("boubou", "boubou-runtime", "boubou-desktop", "boubou-game-link", "boubou-server",
-                         "boubou-pocket", "unrelated"))
+                         "boubou-pocket", "boubou-whisper", "boubou-llama", "unrelated"))
         with TemporaryDirectory() as folder:
             source = Path(folder)
             pair.set_fixture_version(source, manifest, lock, pair.VERSIONS[0])

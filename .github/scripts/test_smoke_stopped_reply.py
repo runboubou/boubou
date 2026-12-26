@@ -127,11 +127,16 @@ class StoppedReply(unittest.TestCase):
         with self.assertRaisesRegex(smoke.SmokeError, "in time"):
             smoke.converse(talk, lambda text: None)
 
+    def test_the_answer_can_continue_after_the_number_we_asked_for(self):
+        text = "I said twelve. I can keep going to thirty."
+        self.assertEqual(smoke.number(text, first=True), 12)
+        self.assertEqual(smoke.number(text), 30)
+
     def test_the_last_number(self):
         for text, number in (("One, two, three.", 3), ("I said twenty-one.", 21), ("twenty twenty one", 21),
                              ("19, 20", 20), ("Someone is done.", None)):
             with self.subTest(text):
-                self.assertEqual(smoke.last_number(text), number)
+                self.assertEqual(smoke.number(text), number)
 
 
 if __name__ == "__main__":

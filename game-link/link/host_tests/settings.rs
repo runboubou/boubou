@@ -1,5 +1,33 @@
 use super::*;
 
+#[test]
+fn repeated_or_unsupported_stage_selectors_are_refused_before_loading() {
+    let refused = |fields: &str, key: &str| {
+        let mailbox = Mailbox::new();
+        let mut game = Game::at(mailbox.0.clone(), MailboxKind::Fixed).unwrap();
+        let greeting = v2(hello("k3h9x0qa")).to_string();
+        let line = format!("{{{fields},{}\n", &greeting[1..]);
+        let now = Instant::now();
+        game.link.read(&line, now);
+        let mail: Value = serde_json::from_str(&game.link.file(now)).unwrap();
+        assert_eq!(mail[0]["error"]["code"], "invalid_request", "{mail}");
+        assert_eq!(mail[0]["error"]["field"], key);
+        assert!(game.selection().is_none());
+    };
+    refused(r#""stt":"other","stt":"whisper-base""#, "stt");
+    refused(r#""llm":"requested","llm":null"#, "llm");
+    refused(
+        r#""stt":"whisper-base","stt_backend":"other","stt\u005fbackend":"whisper.cpp""#,
+        "stt_backend",
+    );
+
+    // A host with fixed models must not substitute its default for any stage.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    for key in STAGES {
+        refused(&format!(r#""{key}":"requested""#), key);
+    }
+}
+
 fn budget_hello(epoch: &str, budget: Value) -> Value {
     let mut hello = v2(hello(epoch));
     hello["context_budget"] = budget;

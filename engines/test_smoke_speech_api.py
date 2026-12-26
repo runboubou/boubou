@@ -29,7 +29,7 @@ class SpeechSmoke(unittest.TestCase):
             events.append(("exercise", stream, installed, timeout))
         with patch.object(shared, "service", service), \
              patch.object(smoke, "exercise", exercise), \
-             patch.object(smoke, "inventory", return_value={"model": "same"}):
+             patch.object(smoke, "inventory", return_value=smoke.EXPECTED):
             smoke.check_speech(Path("/boubou"), Path("/cache"), {}, check_runner=lambda: events.append(("runner",)))
         self.assertEqual(events, [("start", False), ("exercise", False, False, shared.START_TIMEOUT),
                                   ("stop", False), ("runner",),
@@ -41,7 +41,7 @@ class SpeechSmoke(unittest.TestCase):
         def service(*args, **kwargs):
             yield 1234, "key"
         with patch.object(shared, "service", service), patch.object(smoke, "exercise"), \
-             patch.object(smoke, "inventory", side_effect=[1, 2]):
+             patch.object(smoke, "inventory", side_effect=[smoke.EXPECTED, {}]):
             with self.assertRaisesRegex(smoke.SmokeError, "cold shutdown"):
                 smoke.check_speech(Path("/boubou"), Path("/cache"), {})
 

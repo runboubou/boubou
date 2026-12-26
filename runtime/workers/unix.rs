@@ -1,8 +1,5 @@
 //! Start and supervise a private inference process on Unix.
-use super::connection::Connection;
-use crate::audio::MAX_TURN_SAMPLES;
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
 use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
@@ -191,12 +188,9 @@ exec "$@" </dev/null
         command
     }
 
-    pub fn start(
-        mut command: Command,
-        patience: Duration,
-        push_to_talk: bool,
-        stopped: &AtomicBool,
-    ) -> Result<(Self, Session)> {
+    /// Only the legacy host needs a WebSocket handshake to verify its runner.
+    #[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+    pub fn launch(mut command: Command, patience: Duration, stopped: &AtomicBool) -> Result<Self> {
         let channel = Channel::new(&mut command)?;
         let (server, stream) = Self::spawn(
             command,
@@ -205,14 +199,15 @@ exec "$@" </dev/null
             patience,
             stopped,
         )?;
-        let session = Session::connect(
+        super::connection::Connection::connect(
             stream,
             server.address()?,
             &server.channel()?.key,
-            push_to_talk,
-            stopped,
+            None,
+            None,
+            || crate::check_cancel(stopped),
         )?;
-        Ok((server, session))
+        Ok(server)
     }
 
     pub fn start_transcription(
@@ -267,7 +262,7 @@ exec "$@" </dev/null
         let (host, child) = std::os::unix::net::UnixStream::pair()?;
         inherit(&mut command, child.as_raw_fd(), Some(4))?;
         host.set_read_timeout(Some(Duration::from_millis(40)))?;
-        host.set_write_timeout(Some(Duration::from_secs(1)))?;
+        host.set_write_timeout(Some(Duration::from_millis(40)))?;
         command.stdout(Stdio::null()).stderr(Stdio::null());
         Self::begin(command, Transport::Native(host))
     }
@@ -291,7 +286,7 @@ exec "$@" </dev/null
         })
     }
     /// The separate clone editor still binds its own port.
-    pub fn launch(
+    pub fn editor(
         command: Command,
         patience: Duration,
         stopped: &AtomicBool,
@@ -453,32 +448,6 @@ exec "$@" </dev/null
         }
     }
 
-    /// A new conversation. The runner holds one at a time and takes a moment to let go of the
-    /// last one, so this keeps trying for a while.
-    pub fn session(&mut self, push_to_talk: bool, stopped: &AtomicBool) -> Result<Session> {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            self.check()?;
-            let session = TcpStream::connect_timeout(&self.address()?, Duration::from_secs(1))
-                .map_err(anyhow::Error::from)
-                .and_then(|stream| {
-                    Session::connect(
-                        stream,
-                        self.address()?,
-                        &self.channel()?.key,
-                        push_to_talk,
-                        stopped,
-                    )
-                });
-            match session {
-                Err(error) if !error.is::<crate::Cancelled>() && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(200));
-                }
-                session => return session,
-            }
-        }
-    }
-
     pub(super) fn finished(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
@@ -631,47 +600,6 @@ fn only_zombies(group: libc::pid_t) -> bool {
 
 /// The runner's model process ended by itself. `MODEL_STOPPED` in `engines/cuda.py`.
 const MODEL_STOPPED: i32 = 71;
-
-pub struct Session {
-    connection: Connection,
-}
-
-impl Session {
-    fn connect(
-        stream: TcpStream,
-        address: SocketAddr,
-        key: &str,
-        push_to_talk: bool,
-        stopped: &AtomicBool,
-    ) -> Result<Self> {
-        // A held turn ends at MAX_TURN_SAMPLES, at 16 samples a millisecond.
-        let silence = push_to_talk.then_some(MAX_TURN_SAMPLES / 16);
-        let connection = Connection::connect(stream, address, key, silence, None, || {
-            crate::check_cancel(stopped)
-        })?;
-        Ok(Self { connection })
-    }
-
-    /// End the current session before the worker starts the next one.
-    pub fn restart(
-        &mut self,
-        server: &mut Server,
-        manual: bool,
-        stopped: &AtomicBool,
-    ) -> Result<()> {
-        self.connection.shutdown();
-        *self = server.session(manual, stopped)?;
-        Ok(())
-    }
-
-    pub fn read(&mut self) -> Result<Option<Value>> {
-        self.connection.read()
-    }
-
-    pub fn send_event(&mut self, value: Value) -> Result<()> {
-        self.connection.send_event(value)
-    }
-}
 
 /// Connection state for a server bound to this worker generation.
 pub struct Endpoint {

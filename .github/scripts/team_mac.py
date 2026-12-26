@@ -19,9 +19,9 @@ CONTROLLER = 70309026  # LuozhuZhang
 CLAIM, ANSWER = 30, 600
 
 
-def statuses(etag=None, latest=()):
-    """Yield the mailbox's statuses, newest first. GitHub does not count a request that finds nothing new."""
-    url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/commits/{MAILBOX}/statuses?per_page=100"
+def statuses(etag=None, latest=(), commit=MAILBOX):
+    """Yield statuses newest first. GitHub does not count a request that finds nothing new."""
+    url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/commits/{commit}/statuses?per_page=100"
     while True:
         headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", **({"If-None-Match": etag} if etag else {})}
         try:
@@ -33,12 +33,16 @@ def statuses(etag=None, latest=()):
         yield latest
 
 
+def trusted(context, latest):
+    return next((s for s in latest if s["context"] == context and s["creator"]["id"] == CONTROLLER), None)
+
+
 def answer(context, polls, clock=time.time, sleep=time.sleep):
     """The controller's final status for this check, or None if there is none in time."""
     start = clock()
     deadline = start + CLAIM
     for latest in polls:
-        status = next((s for s in latest if s["context"] == context and s["creator"]["id"] == CONTROLLER), None)
+        status = trusted(context, latest)
         if status and status["state"] != "pending":
             return status
         if status:
@@ -54,6 +58,14 @@ def report(final):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "voices":
+        # Hardware qualification is reported directly on main, not in the PR mailbox.
+        sha = os.environ['GITHUB_SHA']
+        result = trusted("team-mac/voices", next(statuses(commit=sha)))
+        if not result or result["state"] != "success":
+            sys.exit(f"Full Realtime qualification on the team's Mac is required for {sha}.")
+        print(f"The team's Mac verified both conversations on {sha}.")
+        sys.exit(0)
     final = answer(f"team-mac/{os.environ['GITHUB_SHA']}/{sys.argv[1]}", statuses())
     print(report(final))
     if final and final["state"] == "success":

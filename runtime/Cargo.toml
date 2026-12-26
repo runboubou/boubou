@@ -33,6 +33,10 @@ tungstenite.workspace = true
 libc.workspace = true
 zip.workspace = true
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis"] }
+jsonschema = { version = "0.67", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.6"
 

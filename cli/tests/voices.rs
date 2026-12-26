@@ -98,6 +98,10 @@ fn inspection_reports_the_reader_without_changing_the_library() {
     let home = Home::new("reader");
     let cache = home.0.join("cache/voices");
     tone(&cache);
+    // A cache left by an old installation is never imported or granted.
+    let list = home.run(&[]);
+    assert!(list.status.success());
+    assert!(!String::from_utf8_lossy(&list.stdout).contains("sample"));
     home.rejects(&["--inspect", "sample"]);
     assert!(cache.join("sample.wav").exists() && cache.join("sample.json").exists());
     assert!(!home.data().exists());

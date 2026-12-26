@@ -1,12 +1,20 @@
-//! Resolve operation and model together. A named preset is the entire Realtime chain.
+//! Resolve operation and model together.
 use super::{PARAKEET, POCKET_SPEECH_PROFILE};
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use crate::profiles;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use native::*;
+
 pub use super::{CLONER, DETECTOR};
-pub const RECOGNIZER: &str = match crate::stt::BACKEND {
-    crate::stt::TranscriptionBackend::Whisper => "whisper-large-v3-turbo",
-    crate::stt::TranscriptionBackend::Parakeet => PARAKEET,
-};
+pub const RECOGNIZER: &str = PARAKEET;
+pub const DETECTOR_BACKEND: &str = "earshot";
+
+pub fn detection(model: &str, backend: Option<&str>) -> Result<&'static str, Unsupported> {
+    resolve(&[DETECTOR_BACKEND], model, backend, |id| (DETECTOR, *id)).copied()
+}
 
 /// The hardware order is fixed by this build. Capabilities and cache state
 /// never participate in selection. A resolved binding also keys the pool.
@@ -84,62 +92,82 @@ pub enum Unsupported {
 }
 
 pub fn speech(model: &str, backend: Option<&str>) -> Result<&'static Speech, Unsupported> {
-    resolve(SPEECH, model, backend)
+    resolve(SPEECH, model, backend, |b| (b.model, b.backend))
 }
 
-fn resolve<'a>(
-    bindings: &'a [Speech],
+fn resolve<'a, T>(
+    bindings: &'a [T],
     model: &str,
     backend: Option<&str>,
-) -> Result<&'a Speech, Unsupported> {
-    let mut supported = bindings.iter().filter(|binding| binding.model == model);
-    let default = supported.next().ok_or(Unsupported::Model)?;
-    match backend {
-        Some(id) if default.backend != id => supported
-            .find(|b| b.backend == id)
-            .ok_or(Unsupported::Backend),
-        _ => Ok(default),
-    }
+    ids: impl Fn(&T) -> (&str, &str),
+) -> Result<&'a T, Unsupported> {
+    let mut supported = bindings.iter().filter(|b| ids(b).0 == model).peekable();
+    supported.peek().ok_or(Unsupported::Model)?;
+    supported
+        .find(|b| backend.is_none_or(|id| id == ids(b).1))
+        .ok_or(Unsupported::Backend)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Model {
     Speech(&'static Speech),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Recognition(&'static Recognizer),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Generation(&'static LanguageModel),
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     Transcription,
     PrivateVoice,
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     Realtime(&'static str),
+}
+
+impl std::fmt::Display for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.id(), self.operation())
+    }
 }
 
 impl Model {
     pub fn id(self) -> &'static str {
         match self {
             Self::Speech(binding) => binding.model,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Recognition(b) => b.model,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Generation(b) => b.model,
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             Self::Transcription => RECOGNIZER,
             Self::PrivateVoice => CLONER,
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             Self::Realtime(id) => id,
         }
     }
     pub fn operation(self) -> &'static str {
         match self {
             Self::Speech(_) | Self::PrivateVoice => "speech",
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Recognition(_) => "transcription",
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Generation(_) => "generation",
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             Self::Transcription => "transcription",
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             Self::Realtime(_) => "realtime",
         }
     }
 
     pub fn supported() -> impl Iterator<Item = Self> {
-        SPEECH
-            .iter()
-            .map(Self::Speech)
-            .chain([Self::Transcription])
-            .chain(
-                cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                    .then_some(Self::PrivateVoice),
-            )
-            .chain(profiles::supported().map(Self::Realtime))
+        let speech = SPEECH.iter().map(Self::Speech);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let others = native::supported();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let others =
+            std::iter::once(Self::Transcription).chain(profiles::supported().map(Self::Realtime));
+        speech.chain(others)
     }
 
-    /// An explicit ID or a unique combination of components selects a realtime model.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub fn realtime<S: AsRef<str>>(fields: impl IntoIterator<Item = (S, S)>) -> Option<Self> {
         let keys = ["model", "stt", "llm", "tts"];
         let mut asked = [None, None, None, None];
@@ -172,17 +200,8 @@ impl Model {
 pub fn components(id: &str) -> (&str, &str, &str) {
     if id == "custom" {
         ("custom", "custom", "custom")
-    } else if cfg!(target_os = "linux") {
-        (PARAKEET, "Qwen3.5-4B-Q4_K_M", id)
-    } else if let Some(preset) = profiles::preset(id) {
-        (preset.stt, preset.llm, preset.tts)
     } else {
-        let stt = if profiles::whisper(id) {
-            "whisper-large-v3-turbo"
-        } else {
-            PARAKEET
-        };
-        (stt, "Qwen3.5-4B-4bit", id)
+        (PARAKEET, "Qwen3.5-4B-Q4_K_M", id)
     }
 }
 
@@ -203,7 +222,8 @@ fn host_order_is_stable_across_overrides_and_voice_refusals() {
     }
     for host in [&[A, B], &[B, A]] {
         let [first, second] = host;
-        let choose = |backend| resolve(host, POCKET.model, backend).unwrap();
+        let choose =
+            |backend| resolve(host, POCKET.model, backend, |b| (b.model, b.backend)).unwrap();
         assert_eq!(choose(None), first);
         assert_eq!(
             choose(None).with_voice(Some(second.voice)),
@@ -215,10 +235,13 @@ fn host_order_is_stable_across_overrides_and_voice_refusals() {
         );
         assert_eq!(choose(None), first);
         assert_eq!(
-            resolve(host, POCKET.model, Some("other")),
+            resolve(host, POCKET.model, Some("other"), |b| (b.model, b.backend)),
             Err(Unsupported::Backend)
         );
-        assert_eq!(resolve(host, RECOGNIZER, None), Err(Unsupported::Model));
+        assert_eq!(
+            resolve(host, RECOGNIZER, None, |b| (b.model, b.backend)),
+            Err(Unsupported::Model)
+        );
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "test-support"))]
         {
             use crate::{Runtime, test_support::loaded_reader, workers::pool::Unavailable};
@@ -247,18 +270,19 @@ fn host_order_is_stable_across_overrides_and_voice_refusals() {
     }
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn realtime_offers_every_profile_available_on_this_platform() {
     for &id in &profiles::catalog().profiles {
-        let supported = !cfg!(target_os = "linux") || profiles::on_linux(id);
         assert_eq!(
             Model::select("realtime", id),
-            supported.then_some(Model::Realtime(id)),
+            Some(Model::Realtime(id)),
             "{id}"
         );
     }
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn realtime_requires_one_unambiguous_match() {
     let profile = POCKET_SPEECH_PROFILE;

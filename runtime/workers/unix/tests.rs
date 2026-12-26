@@ -1,8 +1,6 @@
 use super::*;
-use serde_json::json;
 use std::io::ErrorKind;
 use std::sync::{Arc, atomic::Ordering};
-use tungstenite::{Message, WebSocket};
 
 #[test]
 fn transcription_probe_accepts_only_authenticated_media_refusal() {
@@ -531,115 +529,6 @@ time.sleep(20)
     }
 }
 
-pub(super) fn send(socket: &mut WebSocket<TcpStream>, value: Value) {
-    socket
-        .send(Message::Text(value.to_string().into()))
-        .unwrap();
-}
-
-pub(super) fn receive(socket: &mut WebSocket<TcpStream>) -> Value {
-    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
-}
-
-#[allow(clippy::result_large_err)] // tungstenite fixes the callback's error type.
-fn accept(listener: &TcpListener) -> WebSocket<TcpStream> {
-    let (stream, _) = listener.accept().unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    tungstenite::accept_hdr(
-        stream,
-        |request: &tungstenite::handshake::server::Request, reply| {
-            let keys = request.headers().get_all("boubou-runner-key");
-            assert!(keys.iter().eq(["private-test-key"]));
-            assert_eq!(request.uri(), "/v1/realtime");
-            Ok(reply)
-        },
-    )
-    .unwrap()
-}
-
-/// Completes session setup as the runner does, and returns the turn detection asked for.
-fn set_up(socket: &mut WebSocket<TcpStream>) -> Value {
-    send(
-        socket,
-        json!({"type":"session.created","event_id":"created","session":{"id":"session-1","type":"realtime"}}),
-    );
-    let update = receive(socket);
-    let audio = &update["session"]["audio"];
-    assert_eq!(audio["input"]["turn_detection"]["type"], "server_vad");
-    assert_eq!(audio["input"]["turn_detection"]["interrupt_response"], true);
-    send(
-        socket,
-        json!({"type":"session.updated","event_id":"updated","session":{"id":"session-1","type":"realtime","audio":audio}}),
-    );
-    audio["input"]["turn_detection"].clone()
-}
-
-#[test]
-fn a_restart_ends_the_conversation_and_waits_for_the_runner_to_let_go_of_it() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let socket = listener.try_clone().unwrap().into();
-    let runner = thread::spawn(move || {
-        let mut first = accept(&listener);
-        // No pause can end a held turn, which lasts at most 30 s.
-        assert_eq!(set_up(&mut first)["silence_duration_ms"], 30_000);
-        assert_eq!(receive(&mut first), json!({"type":"response.create"}));
-        send(&mut first, json!({"type":"response.created"}));
-        let closed = first.read().unwrap_err();
-        assert!(
-            !matches!(&closed, tungstenite::Error::Io(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
-            "The last conversation is still open"
-        );
-        for _ in 0..2 {
-            let slots = json!({"message":"All 1 session slots are in use."});
-            send(
-                &mut accept(&listener),
-                json!({"type":"error","error":slots}),
-            );
-        }
-        // Open-mic turns end at the runner's own pauses.
-        let detection = set_up(&mut accept(&listener));
-        assert!(detection.get("silence_duration_ms").is_none());
-    });
-    let child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let mut server = Server {
-        transport: Some(Transport::Http(
-            address,
-            Some(Channel {
-                socket: Arc::new(socket),
-                key: "private-test-key".into(),
-            }),
-        )),
-        child,
-        output: Arc::default(),
-        readers: Vec::new(),
-        stopped: false,
-        stuck: Arc::default(),
-    };
-    let stopped = AtomicBool::new(false);
-    let mut session = server.session(true, &stopped).unwrap();
-    session
-        .send_event(json!({"type":"response.create"}))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let event = loop {
-        if let Some(event) = session.read().unwrap() {
-            break event;
-        }
-        assert!(Instant::now() < deadline, "No event arrived");
-    };
-    assert_eq!(event, json!({"type":"response.created"}));
-    session.restart(&mut server, false, &stopped).unwrap();
-    runner.join().unwrap();
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn the_packaged_language_model_is_private_to_its_linux_runner() {
@@ -734,7 +623,7 @@ for key in (None, 2**31, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
                 listener.bind(("127.0.0.1", 0))
                 os.environ["BOUBOU_RUNNER_SOCKET"] = str(listener.detach())
         try:
-            run("serve", "model", "unused", "missing")
+            run("serve", "model", "unused", "missing", prepare=None)
         except RuntimeError as error:
             assert "private voice channel" in str(error)
         else:
@@ -797,12 +686,13 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
             &stopped,
         )
         .unwrap();
-        let error = Session::connect(
+        let error = crate::workers::connection::Connection::connect(
             stream,
             server.address().unwrap(),
             &server.channel().unwrap().key,
-            false,
-            &stopped,
+            None,
+            None,
+            || crate::check_cancel(&stopped),
         )
         .err()
         .expect("The runner refused the probe");
@@ -834,7 +724,7 @@ sys.exit(1)
 "#,
     ]);
     let (mut server, probe) =
-        Server::launch(command, Duration::from_secs(10), &AtomicBool::new(false)).unwrap();
+        Server::editor(command, Duration::from_secs(10), &AtomicBool::new(false)).unwrap();
     drop(probe);
     // Child::wait closes stdin. Keep the runner's lifetime pipe open until it exits.
     let _lifetime = server.child.stdin.take().unwrap();
@@ -867,7 +757,7 @@ sys.exit(71)
             &ready.to_string(),
         ]);
         let stopped = AtomicBool::new(false);
-        let started = Server::launch(command, Duration::from_secs(10), &stopped);
+        let started = Server::editor(command, Duration::from_secs(10), &stopped);
         if ready {
             let (mut server, probe) = started.unwrap();
             drop(probe);
@@ -904,14 +794,9 @@ print("missing weights", key, "é", file=sys.stderr)
 sys.exit(3)
 "#,
     ]);
-    let error = Server::start(
-        command,
-        Duration::from_secs(30),
-        false,
-        &AtomicBool::new(false),
-    )
-    .err()
-    .expect("startup must fail");
+    let error = Server::launch(command, Duration::from_secs(30), &AtomicBool::new(false))
+        .err()
+        .expect("startup must fail");
     let message = format!("{error:#}");
     assert!(message.contains("exit status: 3"), "{message}");
     assert!(message.contains("Last runner output:\n"));
@@ -934,7 +819,7 @@ fn startup_cancellation_stops_a_runner_that_never_becomes_ready() {
     let mut command = Server::command("/bin/sh");
     command.args(["-c", "exec sleep 30"]);
     let began = Instant::now();
-    let error = Server::start(command, Duration::from_secs(30), false, &stopped)
+    let error = Server::launch(command, Duration::from_secs(30), &stopped)
         .err()
         .unwrap();
     cancel.join().unwrap();

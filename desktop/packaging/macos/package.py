@@ -52,7 +52,8 @@ def package(app, output, identity, profile):
         raise ValueError("A Developer ID Application identity is required")
 
     def sign(path):
-        run("codesign", "--force", *options, "--sign", identity, path)
+        entitlement = ["--entitlements", Path(__file__).with_name("BouBou.entitlements")] if path == app else []
+        run("codesign", "--force", *options, *entitlement, "--sign", identity, path)
 
     binaries = []
     for path in runtime.rglob("*"):
@@ -64,7 +65,7 @@ def package(app, output, identity, profile):
     for path in binaries:
         if path.parent != runtime / "Contents/MacOS":
             sign(path)
-    helpers = [app / "Contents/Helpers/boubou-audio", app / "Contents/MacOS/boubou-pocket"]
+    helpers = [app / "Contents/MacOS" / name for name in ("boubou-pocket", "boubou-llama", "boubou-whisper")]
     for helper in helpers:
         sign(helper)
     for path in (runtime, app):

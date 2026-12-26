@@ -42,7 +42,7 @@ On Apple Silicon or Windows, open BouBou. From the CLI on those systems or x86-6
 <details>
 <summary>Try it on a Mac or Linux with curl</summary>
 
-List the models, then read one line with Pocket TTS. On Apple silicon, [standalone speech](engines/README.md#standalone-speech-on-apple-silicon) runs in Rust without Python, a recognizer or a language model.
+List the models, then read one line with Pocket TTS. The [Apple silicon build](engines/README.md#start-a-local-server) runs speech, transcription and Realtime in Rust without Python.
 
 ```sh
 curl -fsS http://127.0.0.1:2682/v1/models
@@ -54,7 +54,13 @@ curl -fsS http://127.0.0.1:2682/v1/audio/speech \
 
 </details>
 
-See the [API guide](https://runboubou.com/docs/api/) for model selection, private voices and Realtime. You can also [serve a fixed profile](https://runboubou.com/docs/api/#serve-a-fixed-profile) or [connect through local files](https://runboubou.com/docs/mailbox/).
+On Apple silicon, choose the models independently for each [Realtime connection](engines/README.md#realtime). A text chat needs only `llm`. Here is a voice connection with all three stages.
+
+```text
+ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocket-tts:english_2026-10
+```
+
+See [Game Link](engines/README.md#game-link) for the local mailbox and the [API guide](https://runboubou.com/docs/api/) for other platforms.
 
 ## Voice as an interface
 
@@ -63,7 +69,7 @@ See the [API guide](https://runboubou.com/docs/api/) for model selection, privat
 An audiobook player can save a **bookmark**, a game can drop a **map pin**, and a robot can record a **waypoint**.
 
 1. **Context.** Your app chooses what information to share and which tools to offer.
-2. **Conversation.** BouBou interprets speech locally. With Realtime tools enabled on `main`, it can answer directly or propose a tool call.
+2. **Conversation.** BouBou interprets speech locally. It can answer directly or propose a tool call.
 3. **Action.** Your app checks permissions, runs approved actions and returns the result. It decides what to remember.
 
 ## Contributors

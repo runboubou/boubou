@@ -23,7 +23,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
             },
             |s| ready(s, &|| Ok(())),
         )?;
-        Reading::begin(lease, text)
+        Reading::begin(lease, text, &|| Ok(()))
     };
     for text in [
         "clean",
@@ -33,6 +33,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
         "wrong job",
         "failed",
         "oversize",
+        "odd",
         "blocked",
         "drop",
     ] {
@@ -61,6 +62,25 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
             assert!(reading.next_pcm(&|| Ok(())).is_err(), "{text}");
         }
         assert!(!pool.loaded(model), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
+    if fixture::responding()? || crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let pool = Pool::new(PEAK);
+    let model = Model::Speech(&POCKET);
+    let lease = || pool.acquire_ready(model, PEAK, fixture::start, |s| ready(s, &|| Ok(())));
+    for warm in [false, true] {
+        if warm {
+            lease()?.release();
+        }
+        let refused = Reading::begin(lease()?, "clean", &|| Err(crate::Cancelled.into()));
+        assert!(refused.err().unwrap().is::<crate::Cancelled>());
+        assert_eq!(pool.loaded(model), warm);
     }
     Ok(())
 }

@@ -36,8 +36,6 @@ def notices(resources, data):
     dependencies = package["write_licenses"](resources, rust)
     shutil.copyfile(ROOT / "LICENSE", licenses / "BouBou.txt")
     shutil.copyfile(data / "lib/python3.11/LICENSE.txt", licenses / "Python.txt")
-    shutil.copytree(data / "licenses", licenses, dirs_exist_ok=True)
-    shutil.copyfile(data / "silero/LICENSE", licenses / "silero.txt")
     site = data / "lib/python3.11/site-packages"
     names = ("license", "licence", "notice", "copying", "copyright", "thirdparty", "third-party", "third_party")
     for record in sorted(site.glob("*.dist-info/RECORD")):
@@ -53,13 +51,11 @@ def notices(resources, data):
                     raise ValueError(f"Invalid notice path in {name}")
                 (folder / path.parent).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(site / path, folder / path)
-        if name == "espeakng_loader-0.2.4":
-            shutil.copyfile(data / "licenses/espeakng-loader/LICENSE", folder / "LICENSE")
 
-    for name, expected, url in package["pinned_notices"]():
+    for name, expected, url, filename in package["pinned_notices"]():
         folder = licenses / "Python" / name
         if folder.exists():
-            package["fetch_license"](folder / Path(url).name, url, expected)
+            package["fetch_license"](folder / filename, url, expected)
 
     for category in ("Python", "dependencies"):
         for folder in (licenses / category).iterdir():
@@ -75,7 +71,8 @@ def stage(source, output):
     if manifest["min_macos"] != "15.0" or digest(archive) != manifest["sha256"]:
         raise ValueError("Expected the verified macOS 15 runner")
     app = bundle(output / "BouBou.app", "ai.entropy.boubou", "BouBou", version,
-                 CFBundleIconFile="BouBou", BouBouVersion=version)
+                 CFBundleIconFile="BouBou", BouBouVersion=version,
+                 NSMicrophoneUsageDescription="BouBou uses your microphone for local voice conversations. Audio stays on this Mac.")
     resources = app / "Resources"
     runtime = bundle(app / "Helpers/BouBou Runtime.app", "ai.entropy.boubou.runtime",
                      "python3.11", version)
@@ -105,21 +102,11 @@ def stage(source, output):
     shutil.rmtree(icons)
     shutil.copyfile(ROOT / "desktop/windows/boubou.ico", resources / "Menu.ico")
 
-    messages = subprocess.check_output([
-        "cargo", "build", "--manifest-path", ROOT / "Cargo.toml", "--release", "--locked",
-        "--bin", "boubou-desktop", "--bin", "boubou-pocket", "--message-format=json-render-diagnostics"], text=True)
-    for line in messages.splitlines():
-        record = json.loads(line)
-        if record["reason"] == "build-script-executed" and record["package_id"].startswith("path+"):
-            helper = Path(record["out_dir"]) / "boubou-audio"
-            if helper.is_file():
-                shutil.copy2(helper, app / "Helpers/boubou-audio")
-        if record.get("executable") and record["target"]["name"] == "boubou-desktop":
-            shutil.copy2(record["executable"], app / "MacOS/BouBou")
-        if record.get("executable") and record["target"]["name"] == "boubou-pocket":
-            shutil.copy2(record["executable"], app / "MacOS/boubou-pocket")
-    for path in [app / "Helpers/boubou-audio", app / "MacOS/BouBou", app / "MacOS/boubou-pocket", runtime / "MacOS/python3.11"]:
-        subprocess.run(["lipo", path, "-verify_arch", "arm64"], check=True)
+    binary = package["build_macos"]("boubou-desktop")
+    shutil.copy2(binary, app / "MacOS/BouBou")
+    for name in package["MAC_WORKERS"]:
+        shutil.copy2(binary.with_name(name), app / "MacOS" / name)
+    subprocess.run(["lipo", runtime / "MacOS/python3.11", "-verify_arch", "arm64"], check=True)
 
 
 if __name__ == "__main__":

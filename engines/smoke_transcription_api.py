@@ -13,7 +13,7 @@ import ipaddress
 import json
 import os
 import platform as host_platform
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import queue
 import re
 import select
@@ -24,7 +24,7 @@ import subprocess
 import sys
 import threading
 
-PROFILE = "qwen3-tts:0.6b-customvoice-whisper"
+WHISPER = "whisper-large-v3-turbo"
 LINUX_PROFILE = "pocket-tts:english_2026-10"
 PARAKEET = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo"
 PARAKEET_SIZE = 2509332480
@@ -34,10 +34,6 @@ MAX_REPLY = 65536
 START_TIMEOUT = 600
 HTTP_TIMEOUT = 180
 STOP_TIMEOUT = 20
-READY = re.compile(
-    rf"Ready\. Serving {re.escape(PROFILE)} at http://([^/:\s]+):([0-9]+)/v1\. "
-    r"Apps read the API key from (.+)\."
-)
 
 
 class SmokeError(Exception):
@@ -57,30 +53,6 @@ def read_json(path):
     require(regular(path), "manifest is not a regular file")
     with path.open("rb") as file:
         return json.load(file)
-
-
-def selected_models(manifest, *, receipts=False):
-    require(isinstance(manifest, list), "invalid model manifest")
-    selected = {}
-    for item in manifest:
-        require(isinstance(item, dict), "invalid model record")
-        owners = item.get("profiles", [])
-        owner = item.get("profile")
-        require(isinstance(owners, list) and all(isinstance(value, str) for value in owners), "invalid model profiles")
-        require(owner is None or isinstance(owner, str), "invalid model profile")
-        # Rust independently enforces the exact pinned paths before the runner becomes ready.
-        applies = (owner is None or owner == PROFILE) and (not owners or PROFILE in owners)
-        if not applies or "stt" not in (item.get("components") or []):
-            continue
-        require(item.get("components") == ["stt"], "invalid STT component tags")
-        path = item.get("path")
-        require(isinstance(path, str), "invalid model path")
-        parts = PurePosixPath(path)
-        require(not parts.is_absolute() and parts.parts and parts.parts[0] == "hub" and all(part not in ("", ".", "..") for part in path.split("/")), "unsafe model path")
-        require(path not in selected and isinstance(item.get("size"), int) and item["size"] > 0 and re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", "")), "invalid or duplicate model record")
-        selected[path] = (item["size"], item["sha256"]) if receipts else item["size"]
-    require(len(selected) == 10, "manifest must select exactly ten STT files")
-    return selected
 
 
 def linux_selected_models(manifest):
@@ -121,22 +93,26 @@ def walk(root):
     return files, directories
 
 
-def cold_cache(cache, runtime, *, platform="darwin-arm64"):
+def cold_cache(cache, runtime=None, *, platform="darwin-arm64"):
     require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
-    require(cache.is_absolute() and cache.is_dir() and not cache.is_symlink(), "cache must be an existing absolute real directory")
+    require(cache.is_absolute(), "cache must be absolute")
+    if platform == "darwin-arm64":
+        cache.mkdir(mode=0o700, exist_ok=True)
+    require(cache.is_dir() and not cache.is_symlink(), "cache must be an existing absolute real directory")
     resolved = cache.resolve(strict=True)
     defaults = [Path.home() / "Library/Caches/boubou", Path.home() / ".cache/boubou"]
     if os.environ.get("XDG_CACHE_HOME"):
         defaults.append(Path(os.environ["XDG_CACHE_HOME"]) / "boubou")
     require(resolved != Path(resolved.anchor) and all(resolved != path.resolve() for path in defaults), "use an isolated cache, not the default cache")
+    if platform == "darwin-arm64":
+        require(not any(resolved.iterdir()), "native smoke requires an empty cache")
+        return resolved
     digest = runtime.get("sha256")
     size = runtime.get("size")
     require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and type(size) is int and size > 0, "invalid runner manifest")
-    if platform == "darwin-arm64":
-        require("min_macos" in runtime and "min_glibc" not in runtime, "invalid Apple Silicon runner manifest")
-    else:
-        glibc = runtime.get("min_glibc")
-        require(isinstance(glibc, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", glibc) and "min_macos" not in runtime, "invalid Linux runner manifest")
+    glibc = runtime.get("min_glibc")
+    require(isinstance(glibc, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", glibc)
+            and "min_macos" not in runtime, "invalid Linux runner manifest")
     files, directories = walk(resolved)
     archive = f"qwen/runtimes/{digest}/runner.tar.gz"
     allowed_dirs = {"qwen", "qwen/runtimes", f"qwen/runtimes/{digest}"}
@@ -151,29 +127,47 @@ def cold_cache(cache, runtime, *, platform="darwin-arm64"):
     return resolved
 
 
-def inventory(cache, expected, *, receipts=False):
-    qwen = cache / "qwen"
-    require(qwen.is_dir() and not qwen.is_symlink(), "model cache is missing or unsafe")
-    hub = qwen / "hub"
-    require(hub.is_dir() and not hub.is_symlink(), "model cache is missing or unsafe")
-    files, _ = walk(hub)
-    actual = {f"hub/{path}": info for path, info in files.items()}
-    require(set(actual) == set(expected), "model inventory does not match the pinned STT files")
-    if receipts:
-        for path, (size, digest) in expected.items():
-            require(actual[path][2] == size, "model file size differs from manifest")
+def inventory(cache, expected):
+    root = cache / "qwen" / "hub"
+    require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(), "model cache is missing or unsafe")
+    files, _ = walk(root)
+    files = {f"hub/{path}": info for path, info in files.items()}
+    if expected is None:
+        require(files and not (cache / "qwen/runtimes").exists(), "unexpected native model cache")
+        return files
+    require(set(files) == set(expected), "model inventory differs from the expected pinned files")
+    result = {}
+    for path, (size, digest) in expected.items():
+        info = files[path]
+        require(info[2] == size, "model size differs from manifest")
+        fd = os.open(cache / "qwen" / path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            before = os.fstat(fd)
+            require(stat.S_ISREG(before.st_mode) and (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == info, "model changed while checking inventory")
             checksum = hashlib.sha256()
-            with (cache / "qwen" / path).open("rb") as file:
+            with os.fdopen(fd, "rb", closefd=False) as file:
                 for block in iter(lambda: file.read(1024 * 1024), b""):
                     checksum.update(block)
-            require(checksum.hexdigest() == digest, "model file digest differs from manifest")
-    else:
-        require(all(actual[path][2] == size for path, size in expected.items()), "model file size differs from manifest")
-    return actual
+            after = os.fstat(fd)
+            require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == info, "model changed while checking inventory")
+        finally:
+            os.close(fd)
+        actual = checksum.hexdigest()
+        require(actual == digest, "model digest differs from manifest")
+        result[path] = (*info, actual)
+    return result
 
 
-def ready_port(line, cache, profile=PROFILE):
-    pattern = READY if profile == PROFILE else re.compile(
+def verify_native(executable, cache, *models):
+    # Let the Rust binding check its own pinned inventory, including its worker.
+    for model in models:
+        result = subprocess.run([executable, "--cache-dir", cache, "doctor", model],
+                                capture_output=True, env={**os.environ, "PATH": ""}, timeout=HTTP_TIMEOUT)
+        require(result.returncode == 0, f"verification failed for {model}")
+
+
+def ready_port(line, cache, profile):
+    pattern = re.compile(
         rf"Ready\. Serving {re.escape(profile)} at http://([^/:\s]+):([0-9]+)/v1\. "
         r"Apps read the API key from (.+)\."
     )
@@ -205,7 +199,7 @@ def private_key(cache):
     return key
 
 
-def http(port, method, path, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT):
+def http(port, method, path, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT, backend=None):
     require(0 < port < 65536 and path.startswith("/"), "invalid loopback request")
     connection = http_client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     request_headers = dict(headers or {})
@@ -214,6 +208,8 @@ def http(port, method, path, key=None, body=None, headers=None, *, timeout=HTTP_
     try:
         connection.request(method, path, body=body, headers=request_headers)
         response = connection.getresponse()
+        if backend:
+            require(response.getheader("Boubou-Backend") == backend, "unexpected transcription backend")
         data = response.read(MAX_REPLY + 1)
         require(len(data) <= MAX_REPLY, "HTTP response exceeds limit")
         return response.status, data
@@ -221,9 +217,9 @@ def http(port, method, path, key=None, body=None, headers=None, *, timeout=HTTP_
         connection.close()
 
 
-def json_response(port, method, path, expected, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT):
-    status, data = http(port, method, path, key, body, headers, timeout=timeout)
-    require(status == expected, "unexpected HTTP status")
+def json_response(port, method, path, expected, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT, backend=None):
+    status, data = http(port, method, path, key, body, headers, timeout=timeout, backend=backend)
+    require(status == expected, f"expected HTTP {expected}, got {status}")
     try:
         value = json.loads(data)
     except (ValueError, UnicodeDecodeError):
@@ -232,13 +228,50 @@ def json_response(port, method, path, expected, key=None, body=None, headers=Non
     return value
 
 
-def exercise(port, key, wav, *, profile=PROFILE, stt="whisper-large-v3-turbo"):
+def file_models(port, key, *, speech, stt, installed):
+    json_response(port, "GET", "/v1/capabilities", 401)
+    capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
+    require(capabilities.get("selection") == "request" and capabilities.get("service") == "boubou"
+            and capabilities.get("realtime", False) is None and capabilities.get("detection", False) is None
+            and capabilities.get("voice_registration") is False, "unexpected file capabilities")
+    entries = json_response(port, "GET", "/v1/models", 200, key).get("data", [])
+    models = {entry["id"]: entry for entry in entries}
+    require(len(models) == len(entries), "duplicate file model")
+    for operation, name in (("speech", speech), ("transcription", stt)):
+        if name:
+            offer = capabilities.get(operation)
+            require(isinstance(offer, dict) and name in models and
+                    (("model" not in offer) if name == WHISPER else offer.get("model") == name),
+                    f"missing {operation} model")
+        else:
+            require(capabilities.get(operation, False) is None, f"unexpected {operation} capability")
+    if stt == WHISPER:
+        require("whisper-base" in models, "second Whisper checkpoint not listed")
+    for name, model in models.items():
+        operation = "speech" if name == speech else "transcription"
+        require((name in (speech, stt) or stt == WHISPER) and model.get("capabilities") == [operation]
+                and model.get("loaded", {}).get(operation) is False, f"unexpected initial {operation} state")
+        if stt == WHISPER and operation == "transcription":
+            offer = model.get("operations", {}).get(operation, {})
+            bindings = offer.get("backends") or []
+            require(offer.get("default_backend") == "whisper.cpp" and bindings
+                    and bindings[0].get("id") == "whisper.cpp" and bindings[0].get("loaded") is False
+                    and bindings[0].get("installed") is (installed and name == stt), "unexpected Whisper state")
+    return models
+
+
+def exercise(port, key, wav, *, profile, stt):
     json_response(port, "GET", "/v1/capabilities", 401)
     capability = json_response(port, "GET", "/v1/capabilities", 200, key)
     components = capability.get("components") or {}
     require(capability.get("profile_id") == profile and components.get("stt") == stt and components.get("llm", False) is None and components.get("tts", False) is None and capability.get("speech", False) is None and capability.get("realtime", False) is None and (capability.get("transcription") or {}).get("ready") is True, "unexpected transcription capabilities")
     models = json_response(port, "GET", "/v1/models", 200, key)
     require(any(item.get("id") == "boubou" for item in models.get("data", []) if isinstance(item, dict)), "public model is not listed")
+    disabled_routes(port, key)
+    transcribe(port, key, wav)
+
+
+def disabled_routes(port, key):
     for method, path, headers in (
         ("GET", "/v1/audio/voices", {}),
         ("POST", "/v1/audio/speech", {"Content-Length": "0"}),
@@ -248,19 +281,25 @@ def exercise(port, key, wav, *, profile=PROFILE, stt="whisper-large-v3-turbo"):
         require((error.get("error") or {}).get("code") == "unsupported_profile", "disabled route returned the wrong error")
     status, _ = http(port, "GET", "/")
     require(status == 404, "phone page is unexpectedly available")
-    transcribe(port, key, wav)
 
 
-def transcribe(port, key, wav):
-    boundary = b"boubou-synthetic-test"
-    payload = (b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\nContent-Type: audio/wav\r\n\r\n' + wav + b"\r\n--" + boundary + b"--\r\n")
-    result = json_response(port, "POST", "/v1/audio/transcriptions", 200, key, payload, {"Content-Type": "multipart/form-data; boundary=boubou-synthetic-test"})
+def transcribe(port, key, wav, stt=None, *, backend=None, timeout=HTTP_TIMEOUT):
+    audio = (b'--fixture\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+             b'Content-Type: audio/wav\r\n\r\n' + wav + b'\r\n')
+    fields = {"model": stt, "backend": backend}
+    options = b"".join(f'--fixture\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+                       for name, value in fields.items() if value)
+    payload = (audio + options if backend else options + audio) + b"--fixture--\r\n"
+    result = json_response(port, "POST", "/v1/audio/transcriptions", 200, key, payload,
+                           {"Content-Type": "multipart/form-data; boundary=fixture"},
+                           timeout=timeout, backend="whisper.cpp" if stt == WHISPER else backend)
     text = result.get("text")
-    require(isinstance(text, str) and all(word in text.lower() for word in ("hello", "dinner", "ready")), "synthetic transcription did not contain expected words")
+    require(isinstance(text, str) and all(word in text.lower() for word in ("hello", "dinner", "ready")),
+            "synthetic transcription did not contain expected words")
 
 
 @contextlib.contextmanager
-def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None, include_pid=False, on_spawn=None, start_timeout=START_TIMEOUT):
+def service(executable, cache, offline, *, profile=None, api="transcription", env=None, cwd=None, include_pid=False, on_spawn=None, start_timeout=START_TIMEOUT):
     args = [str(executable), "--cache-dir", str(cache), "serve"]
     if profile is not None:
         args.append(profile)
@@ -271,6 +310,8 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
         args.append("--offline")
     env = (os.environ if env is None else env).copy()
     env.update(BOUBOU_HOME=str(cache))
+    if sys.platform == "darwin":
+        env["PATH"] = ""
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
     if on_spawn is not None:
         on_spawn(process.pid)
@@ -346,29 +387,33 @@ def main():
     linux = args.platform == "linux-x64"
     if linux:
         require(host_platform.system() == "Linux" and host_platform.machine() == "x86_64", "Linux x86-64 is required")
-    qwen = args.boubou.resolve(strict=True).parent / "qwen"
-    manifest = read_json(qwen / "models.json")
-    expected = linux_selected_models(manifest) if linux else selected_models(manifest)
-    cache = cold_cache(args.cache, read_json(qwen / "runtime.json"), platform=args.platform)
-    profile = LINUX_PROFILE if linux else PROFILE
-    stt = "parakeet-tdt-0.6b-v3" if linux else "whisper-large-v3-turbo"
-    print("cold launch", flush=True)
-    with service(args.boubou, cache, False, profile=profile) as (port, key):
-        initial = inventory(cache, expected, receipts=linux)
-        print(f"cold inventory: {len(expected)} pinned model files", flush=True)
-        exercise(port, key, wav, profile=profile, stt=stt)
-        require(inventory(cache, expected, receipts=linux) == initial, "model inventory changed after cold requests")
-        print("cold public transcription and route checks passed", flush=True)
-    require(inventory(cache, expected, receipts=linux) == initial, "model inventory changed during cold shutdown")
-    print("cold listener released", flush=True)
-    print("warm offline launch", flush=True)
-    with service(args.boubou, cache, True, profile=profile) as (port, key):
-        require(inventory(cache, expected, receipts=linux) == initial, "model inventory changed after warm restart")
-        exercise(port, key, wav, profile=profile, stt=stt)
-        require(inventory(cache, expected, receipts=linux) == initial, "model inventory changed after warm requests")
-        print("warm public transcription and route checks passed", flush=True)
-    require(inventory(cache, expected, receipts=linux) == initial, "model inventory changed during warm shutdown")
-    print("warm listener released; model inventory unchanged", flush=True)
+        qwen = args.boubou.resolve(strict=True).parent / "qwen"
+        expected = linux_selected_models(read_json(qwen / "models.json"))
+        cache = cold_cache(args.cache, read_json(qwen / "runtime.json"), platform=args.platform)
+    else:
+        require(host_platform.system() == "Darwin" and host_platform.machine() == "arm64", "Apple silicon is required")
+        expected = None
+        cache = cold_cache(args.cache)
+    for offline in (False, True):
+        print("warm offline launch" if offline else "cold launch", flush=True)
+        with service(args.boubou, cache, offline, profile=LINUX_PROFILE if linux else None) as (port, key):
+            if offline:
+                require(inventory(cache, expected) == initial, "model inventory changed after warm restart")
+            if linux:
+                if not offline:
+                    initial = inventory(cache, expected)
+                exercise(port, key, wav, profile=LINUX_PROFILE, stt="parakeet-tdt-0.6b-v3")
+            else:
+                file_models(port, key, speech=None, stt=WHISPER, installed=offline)
+                disabled_routes(port, key)
+                transcribe(port, key, wav, WHISPER, backend="whisper.cpp" if offline else None, timeout=START_TIMEOUT)
+                if not offline:
+                    verify_native(args.boubou, cache, WHISPER)
+                    initial = inventory(cache, expected)
+                    require(len(initial) == 1, "unexpected files alongside Whisper")
+            require(inventory(cache, expected) == initial, "model inventory changed during requests")
+        require(inventory(cache, expected) == initial, "model inventory changed during shutdown")
+        print("public transcription and route checks passed, listener released", flush=True)
 
 
 if __name__ == "__main__":

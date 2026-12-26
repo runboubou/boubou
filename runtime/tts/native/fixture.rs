@@ -34,8 +34,9 @@ pub fn responding() -> Result<bool> {
         let mut input = vec![0; size as usize];
         pipe.read_exact(&mut input)?;
         if input == b"no audio" {
-            pipe.write_all(&header(job, FAILED))?;
-            return Ok(true);
+            pipe.write_all(&header(job, END))?;
+            pipe.write_all(&header(job, IDLE))?;
+            continue;
         }
         pipe.write_all(&header(job, 2))?;
         pipe.write_all(&[1, 2])?;
@@ -45,6 +46,12 @@ pub fn responding() -> Result<bool> {
             b"wrong job" => pipe.write_all(&header(job + 1, END))?,
             b"failed" => pipe.write_all(&header(job, FAILED))?,
             b"oversize" => pipe.write_all(&header(job, FRAME_BYTES as u32 + 2))?,
+            b"odd" => {
+                pipe.write_all(&header(job, 1))?;
+                pipe.write_all(&[3])?;
+                pipe.write_all(&header(job, END))?;
+                pipe.write_all(&header(job, IDLE))?;
+            }
             _ => {
                 pipe.write_all(&header(job, END))?;
                 let reset = if input == b"clean" { IDLE } else { END };

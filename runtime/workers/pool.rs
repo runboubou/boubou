@@ -49,6 +49,8 @@ pub struct Lease<'a> {
     pool: &'a Pool,
     model: Model,
     worker: Option<Server>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fresh: bool,
 }
 
 /// Free RAM already excludes the working sets. Reserve only the growth still possible.
@@ -219,6 +221,14 @@ impl Pool {
         self.retire_idle(|at| now.saturating_duration_since(at) >= KEEP_ALIVE);
     }
 
+    /// A live session keeps healthy workers between turns. A crashed
+    /// worker's watcher still holds its claim until we retire it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn reap_session(&self) {
+        self.reap();
+        self.retire_idle(|_| false);
+    }
+
     #[cfg(unix)]
     pub(crate) fn evict_idle(&self) -> bool {
         self.retire_idle(|_| true)
@@ -299,7 +309,8 @@ impl Pool {
             drop(entries);
             self.retire(oldest, retired);
         };
-        if worker.as_mut().is_none_or(|w| w.check().is_err()) {
+        let fresh = worker.as_mut().is_none_or(|w| w.check().is_err());
+        if fresh {
             if let Some(stale) = worker.take() {
                 self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
                 self.stop(model, stale)?;
@@ -322,6 +333,8 @@ impl Pool {
             pool: self,
             model,
             worker,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            fresh,
         })
     }
 }
@@ -335,6 +348,14 @@ impl Lease<'_> {
     #[cfg(unix)]
     pub fn worker(&self) -> &Server {
         self.worker.as_ref().expect("worker started")
+    }
+
+    /// A refusal before dispatch must not leave a new reservation behind.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn release_unused(self) {
+        if !self.fresh {
+            self.release();
+        }
     }
 
     /// Only a worker that has confirmed idle may return to the pool.
@@ -395,6 +416,10 @@ mod tests {
     const SPEECH: Model = Model::Speech(&crate::models::catalog::POCKET);
     #[cfg(windows)]
     const SPEECH: Model = Model::Speech;
+    #[cfg(unix)]
+    const OTHER: Model = Model::PrivateVoice;
+    #[cfg(windows)]
+    const OTHER: Model = Model::Transcription;
 
     #[test]
     fn delayed_exit_blocks_replacement_and_holds_capacity_only_until_confirmed() {
@@ -419,7 +444,7 @@ mod tests {
                 Some(Unavailable::Busy)
             ));
             assert!(matches!(
-                request(Model::Transcription).downcast_ref(),
+                request(OTHER).downcast_ref(),
                 Some(Unavailable::Capacity)
             ));
             exited.send(()).unwrap();
@@ -459,7 +484,7 @@ mod tests {
                 Some(Unavailable::Busy)
             ));
             assert!(matches!(
-                refused(Model::Transcription, 4).downcast_ref(),
+                refused(OTHER, 4).downcast_ref(),
                 Some(Unavailable::Capacity)
             ));
             pool.expire(Instant::now() + KEEP_ALIVE);
@@ -468,7 +493,7 @@ mod tests {
         });
         assert_eq!(failed.err().unwrap().to_string(), "worker failed");
         assert!(pool.entries.lock().unwrap().is_empty());
-        let retry = pool.acquire(Model::Transcription, 8, || bail!("second start"));
+        let retry = pool.acquire(OTHER, 8, || bail!("second start"));
         assert_eq!(retry.err().unwrap().to_string(), "second start");
     }
 }

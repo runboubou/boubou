@@ -13,6 +13,7 @@ path = "main.rs"
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 data-encoding = "2"
 fancy-regex = "0.17"
 safetensors = "0.7"

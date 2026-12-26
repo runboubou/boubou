@@ -1,13 +1,115 @@
-//! Keep the same boot, epoch and sequence numbers while the desktop loads its text profile.
+//! Keep the same boot, epoch and sequence numbers while the desktop prepares a session.
 use super::*;
 #[cfg(any(windows, test))]
 use crate::trace::Refusal;
 
 const IN_USE: &str = "BouBou is in use.";
 
-/// The first model set in `asked` that the desktop app of this system offers and this computer
-/// has the memory for.
-fn choose(asked: &[String]) -> Result<&'static str, protocol::Refusal> {
+fn refuse(code: Code, field: &str, fix: &str) -> protocol::Refusal {
+    protocol::Refusal {
+        field: Some(field.into()),
+        ..protocol::Refusal::new(code, fix)
+    }
+}
+
+/// The models that the app names, each with its backend. Nothing starts for a hello that this
+/// refuses.
+fn choose(version: u64, hello: &Hello) -> Result<Choice, protocol::Refusal> {
+    if let Some(field) = hello.duplicate_stage {
+        return Err(refuse(
+            Code::InvalidRequest,
+            field,
+            "Send each model or backend only once.",
+        ));
+    }
+    choose_models(version, hello)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn choose_models(version: u64, hello: &Hello) -> Result<Choice, protocol::Refusal> {
+    if version == 1
+        || hello.model.is_some()
+        || hello.profiles.is_some()
+        || hello.stages().next().is_none()
+    {
+        return Err(protocol::Refusal::new(
+            Code::UpdateMod,
+            "Update the game's mod. Use mailbox version 2 and name each model with stt, llm or tts.",
+        ));
+    }
+    if hello.decision_model == Some(DecisionRequest::Enabled) {
+        return Err(refuse(
+            Code::InvalidRequest,
+            "decision_model",
+            "Update the game's mod: this BouBou runs no separate decision model.",
+        ));
+    }
+    let selection = Selection::resolve(hello.stages()).map_err(|error| match error.code {
+        "unsupported_model" => refuse(
+            Code::UnsupportedModel,
+            error.field,
+            "Update BouBou and this app: this BouBou does not have a model that the app uses.",
+        ),
+        "unsupported_backend" => refuse(
+            Code::UnsupportedBackend,
+            error.field,
+            "Update BouBou and this app: this BouBou cannot run a model the way the app asks.",
+        ),
+        _ => refuse(
+            Code::InvalidRequest,
+            error.field,
+            "Update the game's mod: its choice of models is incomplete.",
+        ),
+    })?;
+    if let Some(tts) = selection.tts {
+        let engine = tts.model.split(':').next().unwrap_or(tts.model);
+        let voice = hello.voices.get(engine).map(String::as_str);
+        if tts.with_voice(voice).is_err() {
+            return Err(refuse(
+                Code::InvalidRequest,
+                "voices",
+                "Update the game's mod: its model does not have the voice that it asks for.",
+            ));
+        }
+    }
+    if selection.llm.is_some() {
+        use boubou_runtime::realtime::{Mode, Session};
+        if let Err(invalid) = Session::validate(selection, Mode::Game, &session_settings(hello)) {
+            let mut error = refuse(
+                Code::UnsupportedSetting,
+                invalid.field,
+                "Check the game's conversation settings.",
+            );
+            if let Some((min, max)) = invalid.range {
+                error.minimum = Some(min.into());
+                error.maximum = Some(max.into());
+            }
+            return Err(error);
+        }
+    }
+    if !selection.fits() {
+        let gib = selection.required_memory().div_ceil(1 << 30);
+        return Err(protocol::Refusal::new(
+            Code::BelowMinimum,
+            format!("The selected models need at least {gib} GiB of memory."),
+        ));
+    }
+    Ok(selection)
+}
+
+/// The first model set that the app names, or the default one, that the desktop app of this
+/// system offers and this computer has the memory for.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn choose_models(_version: u64, hello: &Hello) -> Result<Choice, protocol::Refusal> {
+    if let Some((field, _)) = hello.stages().next() {
+        return Err(refuse(
+            Code::InvalidRequest,
+            field,
+            "This host requires a fixed model set.",
+        ));
+    }
+    let default = [boubou_runtime::offered::default_profile().to_owned()];
+    let asked = hello.profiles.as_deref().unwrap_or(&default);
     // Scripted hosts load no models. Give them a fixed machine so a small
     // CI runner can exercise both eligible and oversized selections.
     #[cfg(all(test, unix))]
@@ -28,7 +130,6 @@ fn choose(asked: &[String]) -> Result<&'static str, protocol::Refusal> {
     })
 }
 
-#[cfg(any(windows, test))]
 pub(super) mod key;
 
 /// How long the runner stays loaded for a game that went quiet but still runs. Loading a save
@@ -78,19 +179,19 @@ impl GameLink {
         })
     }
 
-    /// Poll regularly, initially with None. Load the returned profile, then keep
-    /// passing that profile and its host while the session is live. A new request
+    /// Poll regularly, initially with None. Load the returned models, then keep
+    /// passing them and their host while the session is live. A new request
     /// does not activate until the previous host has disconnected.
-    pub fn poll(&mut self, loaded: Option<(&str, &mut dyn Host)>) -> Result<Option<&'static str>> {
+    pub fn poll(&mut self, loaded: Option<(Choice, &mut dyn Host)>) -> Result<Option<Choice>> {
         let game = &mut self.game;
-        if let Some((profile, host)) = loaded
+        if let Some((choice, host)) = loaded
             && host.talking()
-            && profile == game.profile()
+            && game.selection() == Some(choice)
         {
             if !game.linked() && game.eligible() {
-                #[cfg(unix)]
-                game.activate_text();
-                #[cfg(windows)]
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                game.activate_mac(|_| false);
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                 if let Some(epoch) = game.reserved().map(str::to_owned) {
                     game.activate_desktop(&epoch, "", |_| false);
                 }
@@ -109,7 +210,9 @@ impl GameLink {
             );
             game.wait()?;
         }
-        Ok((game.eligible() || game.linked()).then(|| game.profile()))
+        Ok(game
+            .selection()
+            .filter(|_| game.eligible() || game.linked()))
     }
 }
 
@@ -189,7 +292,7 @@ pub(crate) fn find_games(
 #[derive(Clone, Copy)]
 pub(crate) enum Waiting {
     Loading,
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Busy,
     /// The person paused the setup.
     Paused,
@@ -203,7 +306,7 @@ impl Waiting {
     fn fix(self) -> &'static str {
         match self {
             Self::Loading => GETTING_READY,
-            #[cfg(not(windows))]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Busy => IN_USE,
             Self::Paused => "Open BouBou and choose Resume to finish the setup.",
             Self::Failed => "Open BouBou to see what went wrong, then choose Retry.",
@@ -248,6 +351,11 @@ impl DesktopGroup {
             &mut self.games,
             [self.selected.as_ref().map(|s| s.0), self.kept.map(|k| k.0)],
         );
+        // The Windows runner has fixed models, also where its scripted tests run on a Mac.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        for game in &mut self.games {
+            game.link.choose = None;
+        }
     }
 
     pub(crate) fn poll<T>(
@@ -384,7 +492,7 @@ impl DesktopGroup {
 }
 
 impl Game {
-    fn at(folder: PathBuf, origin: MailboxKind) -> Result<Self> {
+    pub(super) fn at(folder: PathBuf, origin: MailboxKind) -> Result<Self> {
         let mut game = Self::new(Mailboxes::one(folder, origin), Ready::waiting())?;
         game.link.choose = Some(choose);
         Ok(game)
@@ -449,7 +557,7 @@ impl Game {
     }
 
     /// The runner stopped. Ends the current turn or request and keeps the app waiting on its
-    /// epoch, where `activate_text` can open a fresh session with another runner.
+    /// epoch, where `activate_mac` can open a fresh session with another runner.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn runner_lost(&mut self, now: Instant) {
         self.linked = None;
@@ -497,34 +605,54 @@ impl Game {
         current.confirm_talk_key(voice);
     }
 
-    /// The model set that the app here chose, or the default one.
-    pub(crate) fn profile(&self) -> &'static str {
-        let epoch = self.link.epoch.as_ref();
-        epoch
-            .and_then(|epoch| epoch.profile)
-            .unwrap_or_else(boubou_runtime::offered::default_profile)
+    /// What this host runs for the app here, unless its hello was refused.
+    pub(crate) fn selection(&self) -> Option<Choice> {
+        self.link.epoch.as_ref()?.choice
     }
 
-    #[cfg(any(target_os = "macos", all(test, unix)))]
-    pub(crate) fn activate_text(&mut self) {
-        let profile = self.profile();
+    /// Opens the conversation of a game that was told to wait, once a session for its selection
+    /// is ready. `available` says whether held speech can work for this app.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn activate_mac(&mut self, available: impl FnOnce(App) -> bool) {
+        let Some(selection) = self.selection() else {
+            return;
+        };
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
-        if epoch.version == 2 && epoch.hello.decision_model == Some(DecisionRequest::Enabled) {
-            epoch.decision_gate = DecisionGate::WaitingForFiles;
-        }
-        let ready = Ready::Talk {
-            offer: Conversation::app(profile),
-            voice: false,
+        // The session is this process's own, so its private events need no credential.
+        self.runner_key.clear();
+        // Arm key matching at the actual welcome write, before the game's first report.
+        epoch.guarded_promotion =
+            epoch.hello.talk_key == Some(true) && epoch.hello.named_key == Some(true);
+        let mut session = if selection.llm.is_some() {
+            session_settings(&epoch.hello)
+        } else {
+            json!({"type":"realtime"})
         };
-        epoch.promote(&ready, &mut self.link.out, Instant::now());
+        if selection.stt.is_some() {
+            // The key ends each turn, and the link requests each reply.
+            session["audio"]["input"]["turn_detection"] = Value::Null;
+        }
+        epoch.welcome.select(&epoch.hello, &selection);
+        let voice = epoch.guarded_promotion
+            && epoch.hears()
+            && available(App::of(&self.link.origin, &epoch.hello.game));
+        epoch.welcome.voice = Some(voice);
+        epoch.begin(session, &mut self.link.out, Instant::now());
+        epoch.confirm_talk_key(voice);
     }
 
     /// Update the desktop offer without granting voice to an unsupported client.
-    #[cfg(any(windows, test))]
     pub(crate) fn offer_desktop_voice(&mut self, voice: impl FnOnce(App) -> bool) {
-        self.update_voice(voice, true);
+        if self
+            .link
+            .epoch
+            .as_ref()
+            .is_some_and(|e| e.guarded_promotion)
+        {
+            self.update_voice(voice, true);
+        }
     }
 
     /// The app that has answered this conversation's welcome, while it is live and not paused.
@@ -542,7 +670,6 @@ impl Game {
     /// seconds after its latest status was read. Without a newer status that time passes by
     /// itself, so another thread can keep the answer. `None` if the app's welcome offers no voice
     /// or the app names no key now.
-    #[cfg(any(windows, test))]
     pub(crate) fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
@@ -554,7 +681,6 @@ impl Game {
     }
 
     /// Fence evidence when the old operating grant lapses, before a fresh status can hide it.
-    #[cfg(any(windows, test))]
     pub(crate) fn fence_expired_key(&mut self, now: Instant, grant: Option<Instant>) {
         if let Some(epoch) = &mut self.link.epoch
             && epoch.guarded_promotion
@@ -566,7 +692,6 @@ impl Game {
     }
 
     /// Check the clock after host I/O before desktop speech consumes key permission.
-    #[cfg(any(windows, test))]
     pub(crate) fn check_desktop_key_clock(&mut self) {
         if let Some(epoch) = &mut self.link.epoch
             && epoch.guarded_promotion
@@ -576,7 +701,6 @@ impl Game {
     }
 
     /// Take the sticky interruption of queued or already claimed key permission.
-    #[cfg(any(windows, test))]
     pub(crate) fn take_key_reset(&mut self) -> bool {
         self.link
             .epoch
@@ -584,7 +708,6 @@ impl Game {
             .is_some_and(|epoch| epoch.key_matcher.take_invalidated())
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn claim_talk_key(
         &mut self,
         earliest: Option<Instant>,
@@ -625,7 +748,7 @@ impl Game {
 
     /// None until this client acknowledges a live, usable conversation. Tools
     /// may legitimately be empty until we confirm the requested strategy.
-    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg(any(windows, test))]
     pub(crate) fn assistance(&self) -> Option<bool> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
@@ -637,7 +760,7 @@ impl Game {
     }
 
     /// Revoke permission immediately, even while an older load is completing.
-    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg(any(windows, test))]
     pub(crate) fn withdraw_assistance(&mut self) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -658,7 +781,7 @@ impl Game {
 
     /// Keep the same conversation. A decision receipt can change the next
     /// request, never a held input, an in-flight reply or a pending effect.
-    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg(any(windows, test))]
     pub(crate) fn configure_assistance(&mut self, enable: bool) -> bool {
         if !self.linked() || (enable && self.assistance() != Some(false)) {
             return false;
@@ -692,7 +815,6 @@ impl Game {
 
     /// Whether held speech can go to the runner. It reads nothing while it loads the decision
     /// model, so the write of a recording could time out, or its answer come too late.
-    #[cfg(any(windows, test))]
     pub(crate) fn takes_speech(&self) -> bool {
         self.linked() && !self.configuring() && !self.assistance_pending()
     }
@@ -742,6 +864,7 @@ impl Epoch {
                         subtitle_for: Some(turn),
                         r#gen,
                         text,
+                        ..
                     }),
                 ) => self.end(turn, r#gen, text, failed),
                 _ => {}

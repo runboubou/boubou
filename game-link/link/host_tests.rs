@@ -4,8 +4,6 @@ mod playback;
 mod recovery;
 mod settings;
 mod shared_folder;
-#[cfg(unix)]
-mod startup;
 mod talk_key;
 mod voice;
 mod welcome;
@@ -40,6 +38,10 @@ struct Scripted {
     cuts: bool,
     /// Each reply fails without a word.
     fails: bool,
+    /// Hands over this sample beside the next audio event, like a session in this process, and
+    /// then the number after it.
+    native: Option<i16>,
+    pcm: Option<Vec<i16>>,
     playing: bool,
     no_speaker: bool,
     restarts: Vec<bool>,
@@ -159,7 +161,19 @@ impl Host for Scripted {
         if self.withheld {
             return Ok(None);
         }
-        Ok(self.events.pop_front())
+        let mut event = self.events.pop_front();
+        if let (Some(sample), Some(event)) = (&mut self.native, &mut event)
+            && event["type"] == "response.output_audio.delta"
+        {
+            event.as_object_mut().unwrap().remove("delta");
+            self.pcm = Some(vec![*sample]);
+            *sample += 1;
+        }
+        Ok(event)
+    }
+
+    fn take_pcm(&mut self) -> Option<Vec<i16>> {
+        self.pcm.take()
     }
 
     fn playing(&self) -> bool {
@@ -605,6 +619,50 @@ impl DesktopKeyFixture {
     }
 }
 
+/// Names models in the way of this system, and returns what the link chooses for them.
+fn name_models(hello: &mut Value) -> Choice {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let (llm, tts) = ("Qwen3.5-4B-Q4_K_M", "pocket-tts:english_2026-10");
+        (hello["llm"], hello["tts"]) = (json!(llm), json!(tts));
+        Selection::resolve([("llm", llm), ("tts", tts)]).unwrap()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let profile = boubou_runtime::offered::default_profile();
+        hello["profiles"] = json!([profile]);
+        profile
+    }
+}
+
+/// Models that no app here names.
+fn unrelated() -> Choice {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Selection::resolve([("stt", "whisper-base")]).unwrap()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        "unrelated"
+    }
+}
+
+#[test]
+fn samples_beside_an_event_play_once_and_never_for_another_reply() {
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, _) = connected(&mailbox, false);
+    host.native = Some(1);
+    // Its reply is over, so its samples must not reach the next one.
+    let stale = json!({"type": "response.output_audio.delta", "response_id": "old",
+        "item_id": "said"});
+    host.events.push_back(stale);
+    app(&mailbox, 2, [turn(4)]);
+    until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(host.played, [2]);
+}
+
 #[test]
 fn an_embedded_host_serves_only_its_requested_text_session() {
     use crate::{GameLink, owner::MailboxWriter};
@@ -621,22 +679,21 @@ fn an_embedded_host_serves_only_its_requested_text_session() {
     let epoch = "k3h9x0qa";
     let mut greeting = hello(epoch);
     greeting["talk_key"] = json!(true);
-    greeting["profiles"] = json!([boubou_runtime::offered::default_profile()]);
+    let models = name_models(&mut greeting);
     app(&mailbox, 2, [greeting]);
     assert_eq!(link.poll(None).unwrap(), None);
     app(&mailbox, 2, [status(epoch, 2, 0)]);
-    let profile = link.poll(None).unwrap().unwrap();
-    assert_eq!(profile, boubou_runtime::offered::default_profile());
+    assert_eq!(link.poll(None).unwrap(), Some(models));
     assert_eq!(
-        link.poll(Some(("unrelated", &mut host))).unwrap(),
-        Some(profile)
+        link.poll(Some((unrelated(), &mut host))).unwrap(),
+        Some(models)
     );
     assert!(host.sent.is_empty());
 
     let mut wait = |wanted: fn(&Value) -> bool| {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
-            link.poll(Some((profile, &mut host))).unwrap();
+            link.poll(Some((models, &mut host))).unwrap();
             if let Some(m) = mailbox.host().into_iter().find(wanted) {
                 break m;
             }
@@ -669,19 +726,19 @@ fn a_rejected_session_returns_the_embedded_host_before_choosing_another_model() 
     };
     let epoch = "k3h9x0qa";
     let mut greeting = hello(epoch);
-    greeting["profiles"] = json!(["kokoro:82m", boubou_runtime::offered::default_profile()]);
+    let models = name_models(&mut greeting);
     app(&mailbox, 2, [greeting]);
     link.poll(None).unwrap();
     app(&mailbox, 2, [status(epoch, 2, 0)]);
-    let profile = link.poll(None).unwrap().unwrap();
-    link.poll(Some((profile, &mut host))).unwrap();
+    assert_eq!(link.poll(None).unwrap(), Some(models));
+    link.poll(Some((models, &mut host))).unwrap();
     let rejected = &host.sent[0]["event_id"];
     assert!(rejected.is_string());
     host.events.clear();
     host.events
         .push_back(json!({"type":"error","error":{"event_id": rejected}}));
     host.withheld = false;
-    assert_eq!(link.poll(Some((profile, &mut host))).unwrap(), None);
+    assert_eq!(link.poll(Some((models, &mut host))).unwrap(), None);
     assert_eq!(host.restarts, [true, false]);
     assert_eq!(link.poll(None).unwrap(), None);
 }

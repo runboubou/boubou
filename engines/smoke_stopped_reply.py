@@ -4,21 +4,19 @@
 The user stops a count while it plays, and the app reports how much was heard. Then the assistant says which number
 came last. A second request is stopped before any sound, and the next question still gets its answer.
 
-It fails on an error, a missing answer, a refused position or a reply that was over before it was stopped. A model is
-not exact, so the number that was heard and the one in the answer are only printed. Boubou sends no error for a
-position that it ignores: there the answer is far beyond what was heard.
+Check the stored prefix directly. Compare its last number with recognition of the played sound. The model may
+answer correctly and then continue counting, so report both the first and last numbers in the answer.
 """
 
 import argparse
 import base64
-import io
 import json
 import os
 import re
 import sys
 import time
-import wave
 from pathlib import Path
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import smoke_transcription_api as api
@@ -37,11 +35,12 @@ NUMBER = re.compile(rf"\b(?:\d+|(?:{'|'.join(TENS)})(?:[\s-]+(?:{'|'.join(ONES)}
 require, SmokeError = api.require, api.SmokeError
 
 
-def last_number(text):
+def number(text, *, first=False):
     found = NUMBER.findall(text.lower())
     if not found:
         return None
-    return int(found[-1]) if found[-1].isdigit() else sum(VALUES[word] for word in re.split(r"[\s-]+", found[-1]))
+    value = found[0] if first else found[-1]
+    return int(value) if value.isdigit() else sum(VALUES[word] for word in re.split(r"[\s-]+", value))
 
 
 class Reply:
@@ -77,10 +76,12 @@ class Talk:
             if until is not None and until < limit:
                 return None
             raise SmokeError(f"no {wanted} in time") from None
+        if event["type"] == "conversation.item.input_audio_transcription.failed":
+            raise SmokeError("transcription failed")
         if event["type"] == "error":
             refused = event["error"].get("event_id") == POSITION
             raise SmokeError(f"{'the position was refused' if refused else 'an error came'} instead of {wanted}: "
-                             f"{event['error']}")
+                             f"{event['error'].get('code')}")
         return event
 
     def until(self, kind):
@@ -113,7 +114,7 @@ class Talk:
         while reply.status is None:
             self.take(reply)
         require(reply.status == "completed" and reply.text.strip() and any(reply.pcm),
-                f"no spoken answer to {text!r}: {reply.status}")
+                f"no spoken answer ({reply.status})")
         return " ".join(reply.text.split())
 
     def play(self, reply, seconds):
@@ -151,6 +152,8 @@ class Talk:
         require(reply.status in ("cancelled", "completed"), f"the stopped reply ended as {reply.status}")
         # A late cancel can still end as completed. Then some sound must be left that was not heard.
         require(reply.status == "cancelled" or heard < len(reply.pcm), "the reply was over before it was stopped")
+        if heard:
+            self.stopped = next(iter(reply.items)), reply.text, reply.status
         return reply.pcm[:heard]
 
 
@@ -175,48 +178,77 @@ def converse(talk, say):
 
     story = talk.ask("Tell me a long story about a lighthouse.")
     say(f"stopped a request before any sound: {outcome(story, talk.stop(story))}")
-    say(f"the next answer: {talk.answer('What is the capital of France?')!r}")
+    talk.answer("What is the capital of France?")
+    say("the next answer completed")
     return heard, answer
 
 
-def written_down(port, key, pcm, deadline):
-    file = io.BytesIO()
-    with wave.open(file, "wb") as wav:
-        wav.setparams((1, 2, RATE, 0, "NONE", "NONE"))
-        wav.writeframes(pcm)
-    form = (b'--b\r\nContent-Disposition: form-data; name="file"; filename="heard.wav"\r\n'
-            b"Content-Type: audio/wav\r\n\r\n" + file.getvalue() + b"\r\n--b--\r\n")
-    api.HTTP_TIMEOUT = max(1, min(SILENCE, deadline - time.monotonic()))
-    return api.json_response(port, "POST", "/v1/audio/transcriptions", 200, key, form,
-                             {"Content-Type": "multipart/form-data; boundary=b"})["text"]
+def written_down(talk, pcm):
+    # Transcribe the played audio with the recognizer pinned by this WebSocket.
+    talk.send("session.update", session={"audio": {"input": {
+        "format": {"type": "audio/pcm", "rate": RATE}, "turn_detection": None}}})
+    talk.until("session.updated")
+    for start in range(0, len(pcm), SECOND // 2):
+        talk.send("input_audio_buffer.append", audio=base64.b64encode(pcm[start:start + SECOND // 2]).decode())
+    talk.send("input_audio_buffer.commit")
+    item = talk.until("input_audio_buffer.committed")["item_id"]
+    event = talk.until("conversation.item.input_audio_transcription.completed")
+    require(event["item_id"] == item and event["transcript"].strip(), "the played audio was not recognized")
+    return event["transcript"]
 
 
-def check(executable, cache, profile):
-    from websockets.sync.client import connect  # Only the runner's Python has it.
+def check(executable, cache, selection):
+    from websockets.sync.client import connect
 
     def say(text):
-        print(f"{profile}: {text}", flush=True)
+        print(f"{selection['stt']}: {text}", flush=True)
 
     say("stopping two replies")
     deadline = time.monotonic() + DEADLINE
-    with api.service(executable, cache, True, profile=profile, api=None, start_timeout=DEADLINE) as (port, key):
-        realtime = api.json_response(port, "GET", "/v1/capabilities", 200, key)["realtime"]
-        require(realtime["item_truncate"] is True, "the service takes no playback position")
-        with connect(f"ws://127.0.0.1:{port}/v1/realtime", proxy=None, max_size=None,
+    with api.service(executable, cache, True, api=None, start_timeout=DEADLINE) as (port, key):
+        entries = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
+        models = {entry["id"]: entry["operations"] for entry in entries if "operations" in entry}
+        url = f"ws://127.0.0.1:{port}/v1/realtime?{urlencode(selection)}"
+        with connect(url, proxy=None, open_timeout=SILENCE,
                      additional_headers={"Authorization": f"Bearer {key}"}) as ws:
-            heard, answer = converse(Talk(ws, deadline), say)
-        words = written_down(port, key, heard, deadline)
-        say(f"last number heard: {last_number(words)}, in the answer: {last_number(answer)}"
-            f" (heard {words!r}, answered {answer!r})")
+            talk = Talk(ws, deadline)
+            session = talk.until("session.created")["session"]
+            for stage, operation in (("stt", "transcription"), ("llm", "generation"), ("tts", "speech")):
+                name = selection[stage]
+                require(session[stage] == name and
+                        session[f"{stage}_backend"] == models[name][operation]["default_backend"],
+                        f"the selected {stage} binding does not match discovery")
+            heard, answer = converse(talk, say)
+            item, full, status = talk.stopped
+            talk.send("conversation.item.retrieve", item_id=item)
+            history = talk.until("conversation.item.retrieved")["item"]
+            prefix = history["content"][0]["transcript"]
+            require(history["id"] == item and prefix and full.startswith(prefix)
+                    and (status == "cancelled" or prefix != full), "history did not keep the played prefix")
+            words = written_down(talk, heard)
+        say(f"last number in the transcription {number(words)}, in history {number(prefix)}")
+        say(f"first number in the answer {number(answer, first=True)}, last {number(answer)}")
 
 
 def main():
+    from websockets.exceptions import InvalidStatus
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("boubou", type=Path, help="the installed boubou executable; BOUBOU_HOME names its cache")
-    parser.add_argument("profile")
+    parser.add_argument("stt")
+    parser.add_argument("llm")
+    parser.add_argument("tts")
     args = parser.parse_args()
     # A failure keeps its traceback: a failed shutdown would otherwise hide what went wrong before it.
-    check(args.boubou, Path(os.environ["BOUBOU_HOME"]).resolve(), args.profile)
+    try:
+        check(args.boubou, Path(os.environ["BOUBOU_HOME"]).resolve(),
+              {"stt": args.stt, "llm": args.llm, "tts": args.tts})
+    except InvalidStatus as error:
+        response = error.response
+        if response.status_code == 503 and json.loads(response.body)["error"]["code"] == "insufficient_capacity":
+            print(f"{args.stt}: not enough capacity for this conversation", file=sys.stderr)
+            raise SystemExit(os.EX_TEMPFAIL) from None
+        raise
 
 
 if __name__ == "__main__":
