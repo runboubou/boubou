@@ -47,14 +47,17 @@ fn withdrawing_either_lifetime_closes_both_idle_sockets_and_frees_the_model() {
             });
             let mut socket = asking(&door, || Ok(Some(lifetime)), visit).unwrap();
             for other in [opposite, OTHER] {
-                door.approvals.record(other, Remember, || true).unwrap();
-                door.approvals.revoke(other, Remember).unwrap();
+                door.console
+                    .approvals
+                    .record(other, Remember, || true)
+                    .unwrap();
+                door.console.approvals.revoke(other, Remember).unwrap();
             }
             socket.send("still speaking".into()).unwrap();
             assert_eq!(socket.read().unwrap().to_text().unwrap(), "still speaking");
-            door.approvals.revoke(target, lifetime).unwrap();
+            door.console.approvals.revoke(target, lifetime).unwrap();
             disconnected(&mut socket);
-            assert_eq!(door.approvals.get(target), None);
+            assert_eq!(door.console.approvals.get(target), None);
             assert_eq!(Approvals::load(&cache).get(target), None);
             let mut next = asking(&door, || Ok(Some(UntilExit)), || once_free(visit));
             assert_eq!(next.read().unwrap().to_text().unwrap(), "fresh");
@@ -84,8 +87,12 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
             Approvals::load(&cache).revoke(WS, lifetime).unwrap();
             assert!(old.allows()); // The runner connection must check the file again.
         } else {
-            door.approvals.revoke(WS, lifetime).unwrap();
-            let fresh = door.approvals.record(WS, lifetime, || true).unwrap();
+            door.console.approvals.revoke(WS, lifetime).unwrap();
+            let fresh = door
+                .console
+                .approvals
+                .record(WS, lifetime, || true)
+                .unwrap();
             assert!(!old.allows() && fresh.allows());
         }
         // Even after the last pre-seat check, a stale answer must never send
@@ -100,7 +107,7 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
                 TcpStream::connect(address).unwrap(),
                 UPGRADE.as_bytes().to_vec(),
                 Vec::new(),
-                Some((&old, &door.approvals)),
+                Some((&old, &door.console.approvals)),
                 &door.closing,
                 &Ink::default(),
             )
@@ -109,7 +116,7 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
         let (mut runner, _) = listener.accept().unwrap();
         assert_eq!(runner.read(&mut [0]).unwrap(), 0);
         assert!(!old.allows());
-        door.approvals.revoke(WS, lifetime).unwrap();
+        door.console.approvals.revoke(WS, lifetime).unwrap();
     }
     fs::remove_dir_all(cache).unwrap();
 }
@@ -121,12 +128,12 @@ fn revoking_a_robot_does_not_interrupt_a_key_holder_at_the_same_address() {
     }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
-    remember_both(&door.approvals);
+    remember_both(&door.console.approvals);
     let url = format!("wss://{}/v1/realtime?key={}", address(&link), key(&link));
     let mut keyed = handshake(url, lan_tls(&cache, &link)).unwrap();
     assert_eq!(keyed.read().unwrap().to_text().unwrap(), "created");
     for robot in [WSS, WS] {
-        door.approvals.revoke(robot, Remember).unwrap();
+        door.console.approvals.revoke(robot, Remember).unwrap();
         keyed.send("hello".into()).unwrap();
         assert_eq!(keyed.read().unwrap().to_text().unwrap(), "hello");
     }
@@ -142,7 +149,7 @@ fn a_failed_removal_withdraws_local_access_and_preserves_the_file_for_retry() {
     }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
-    remember_both(&door.approvals);
+    remember_both(&door.console.approvals);
     let file = cache.join("serve/grants.json");
     let before = fs::read(&file).unwrap();
     let visit = || robot(&cache, &link, true);
@@ -150,20 +157,20 @@ fn a_failed_removal_withdraws_local_access_and_preserves_the_file_for_retry() {
     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
     let partial = cache.join("serve/grants.partial");
     fs::create_dir(&partial).unwrap();
-    assert!(door.approvals.revoke(WSS, Remember).is_err());
+    assert!(door.console.approvals.revoke(WSS, Remember).is_err());
     disconnected(&mut socket);
     assert_eq!(status(asking(&door, || Ok(Some(Deny)), visit)), 403);
     assert_eq!(fs::read(&file).unwrap(), before);
     fs::remove_dir(partial).unwrap();
 
     let lock = hold(&cache.join("serve")).unwrap();
-    assert!(door.approvals.revoke(WSS, Remember).is_err());
+    assert!(door.console.approvals.revoke(WSS, Remember).is_err());
     drop(lock);
-    door.approvals.revoke(WSS, Remember).unwrap();
+    door.console.approvals.revoke(WSS, Remember).unwrap();
     let later = Approvals::load(&cache);
     assert_eq!(later.get(WSS), None);
     assert_eq!(later.get(WS), Some(Remember));
-    assert_eq!(door.approvals.get(WSS), Some(Deny));
+    assert_eq!(door.console.approvals.get(WSS), Some(Deny));
     assert_eq!(
         fs::metadata(file).unwrap().permissions().mode() & 0o777,
         0o600
@@ -175,7 +182,7 @@ fn a_failed_removal_withdraws_local_access_and_preserves_the_file_for_retry() {
 fn removing_an_approval_never_overwrites_a_file_in_place_of_the_lock() {
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
-    remember_both(&door.approvals);
+    remember_both(&door.console.approvals);
     let folder = cache.join("serve");
     let grants = fs::read(folder.join("grants.json")).unwrap();
     fs::remove_file(folder.join("lock")).unwrap();
@@ -184,8 +191,8 @@ fn removing_an_approval_never_overwrites_a_file_in_place_of_the_lock() {
     assert!(fs::read_to_string(folder.join("key")).unwrap() == key(&link));
     assert!(message.contains("Could not remove"));
     assert_eq!(fs::read(folder.join("grants.json")).unwrap(), grants);
-    assert_eq!(door.approvals.get(WS), None);
-    assert_eq!(door.approvals.get(WSS), Some(Remember));
+    assert_eq!(door.console.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WSS), Some(Remember));
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -258,10 +265,13 @@ fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
     let (door, link) = lan(&cache, offers(model_server()), false);
     let mut socket = robot(&cache, &link, false).unwrap();
     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
-    door.approvals.record(OTHER, Remember, || true).unwrap();
+    door.console
+        .approvals
+        .record(OTHER, Remember, || true)
+        .unwrap();
     first.revoke(WS, Remember).unwrap();
     disconnected(&mut socket);
-    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WS), None);
     first.revoke(WSS, Remember).unwrap();
     let retry = asking(&door, || Ok(Some(Deny)), || robot(&cache, &link, true));
     assert_eq!(status(retry), 403);
@@ -292,14 +302,14 @@ fn replacing_a_saved_approval_retires_the_previous_session_and_menu_selection() 
             remember_both(&first);
         }
         let (door, _) = lan(&cache, offers(model_server()), false);
-        let old = door.approvals.lookup(WS).unwrap();
+        let old = door.console.approvals.lookup(WS).unwrap();
         manage(&door, b"L");
         // Both edits finish between two reads of the second server's cache.
         first.revoke(WS, Remember).unwrap();
         first.record(WS, Remember, || true).unwrap();
-        assert_eq!(door.approvals.get(WS), None);
+        assert_eq!(door.console.approvals.get(WS), None);
         assert!(!old.allows());
-        assert_eq!(door.approvals.get(WSS), Some(Remember));
+        assert_eq!(door.console.approvals.get(WSS), Some(Remember));
         assert!(manage(&door, b"1\r").contains("approval has changed"));
         assert_eq!(first.get(WS), Some(Remember));
         assert_eq!(Approvals::load(&cache).get(WS), Some(Remember));
@@ -310,12 +320,12 @@ fn replacing_a_saved_approval_retires_the_previous_session_and_menu_selection() 
 fn manage(door: &Door, keys: &[u8]) -> String {
     let mut lines = Vec::new();
     for &key in keys {
-        assert!(
-            door.menu
-                .borrow_mut()
-                .key(key, &door.approvals, door.approvals_active, |line| lines
-                    .push(line.to_owned()))
-        );
+        assert!(door.console.menu.borrow_mut().key(
+            key,
+            &door.console.approvals,
+            door.console.approvals_active,
+            |line| lines.push(line.to_owned())
+        ));
     }
     lines.join("\n")
 }
@@ -327,8 +337,11 @@ fn list_numbers_keep_the_displayed_address_transport_and_lifetime() {
     }
     let cache = cache();
     let (door, _) = lan(&cache, offers(model_server()), false);
-    door.approvals.record(WS, UntilExit, || true).unwrap();
-    door.approvals.record(WSS, Deny, || true).unwrap();
+    door.console
+        .approvals
+        .record(WS, UntilExit, || true)
+        .unwrap();
+    door.console.approvals.record(WSS, Deny, || true).unwrap();
     let other = Approvals::load(&cache);
     other.record(WS, Remember, || true).unwrap();
     other.record(OTHER, Remember, || true).unwrap();
@@ -345,14 +358,14 @@ fn list_numbers_keep_the_displayed_address_transport_and_lifetime() {
     other.revoke(WS, Remember).unwrap();
     manage(&door, b"2\r");
     assert_eq!(other.get(OTHER), Some(Remember));
-    assert_eq!(door.approvals.get(WS), Some(UntilExit));
+    assert_eq!(door.console.approvals.get(WS), Some(UntilExit));
     other.record(WS, Remember, || true).unwrap();
     assert!(manage(&door, b"L0\r").contains("Unknown number"));
     assert!(manage(&door, b"L\r").contains("No approval changed"));
     assert!(manage(&door, b"L1\r").contains("Revoked the temporary approval"));
-    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WS), None);
     assert_eq!(other.get(WS), Some(Remember));
-    assert_eq!(door.approvals.get(WSS), Some(Deny));
+    assert_eq!(door.console.approvals.get(WSS), Some(Deny));
 
     let (strict, _) = lan(&cache, offers(model_server()), true);
     let list = manage(&strict, b"L");
@@ -376,7 +389,7 @@ fn a_damaged_file_cannot_be_overwritten_to_revoke_a_live_approval() {
     }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
-    remember_both(&door.approvals);
+    remember_both(&door.console.approvals);
     let mut socket = robot(&cache, &link, false).unwrap();
     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
     let file = cache.join("serve/grants.json");
@@ -388,8 +401,8 @@ fn a_damaged_file_cannot_be_overwritten_to_revoke_a_live_approval() {
     disconnected(&mut socket);
     assert_eq!(fs::read(&file).unwrap(), b"broken");
     fs::write(&file, valid).unwrap();
-    assert_eq!(door.approvals.get(WS), None);
-    assert_eq!(door.approvals.get(WSS), Some(Remember));
+    assert_eq!(door.console.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WSS), Some(Remember));
     let retry = manage(&door, b"L1\r");
     assert!(retry.contains("inactive this run") && retry.contains("Revoked"));
     assert_eq!(Approvals::load(&cache).get(WS), None);
@@ -403,8 +416,14 @@ fn the_menu_revokes_an_idle_session_and_manages_another_during_its_retry() {
     }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
-    door.approvals.record(WS, UntilExit, || true).unwrap();
-    door.approvals.record(WSS, Remember, || true).unwrap();
+    door.console
+        .approvals
+        .record(WS, UntilExit, || true)
+        .unwrap();
+    door.console
+        .approvals
+        .record(WSS, Remember, || true)
+        .unwrap();
     let mut socket = robot(&cache, &link, false).unwrap();
     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
     let press = |keys: &[u8]| {
@@ -421,27 +440,30 @@ fn the_menu_revokes_an_idle_session_and_manages_another_during_its_retry() {
     // Neither the answers typed after the selection nor a split cursor report answer anything.
     assert_eq!(press(b"1\rYR\x9b20;10").0, Key::Menu);
     disconnected(&mut socket);
-    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WS), None);
     let mut back = TcpStream::connect(address(&link)).unwrap();
     write!(back, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
     let retry = question(&door);
     assert_eq!(retry.1, WS);
     assert_eq!(press(b"R").0, Key::Ignore);
-    assert!(matches!(*door.input.borrow(), approval::Input::Plain));
+    assert!(matches!(
+        *door.console.input.borrow(),
+        approval::Input::Plain
+    ));
     let (_, list) = press(b"L");
     assert!(
         list.contains(&format!("1. {WSS} · remembered until revoked")),
         "{list}"
     );
     assert_eq!(press(b"1\rRy").0, Key::Menu);
-    assert_eq!(door.approvals.get(WSS), None);
+    assert_eq!(door.console.approvals.get(WSS), None);
     // Only a fresh key answers the retry.
     let answer = press(b"\r").0.decision();
     assert_eq!(answer, Some(Deny));
     door.settle(retry, &AtomicBool::new(false), || Ok(answer))
         .unwrap();
     api_refusal(&exchange(back, ""), 403, "device_denied");
-    assert_eq!(door.approvals.get(WS), Some(Deny));
+    assert_eq!(door.console.approvals.get(WS), Some(Deny));
     let later = Approvals::load(&cache);
     assert_eq!(later.get(WS), None);
     assert_eq!(later.get(WSS), None);
@@ -460,13 +482,10 @@ fn terminal_reports_and_bracketed_pastes_never_select_a_robot_or_answer() {
         for size in 1..=data.len() {
             let mut input = approval::Input::default();
             for chunk in data.chunks(size) {
-                let key = input.read(chunk, true, |_| panic!("Menu received terminal data"));
+                let key = input.read(chunk, |_| panic!("Menu received terminal data"));
                 assert_eq!(key.decision(), None);
             }
-            assert_eq!(
-                input.read(b"Y", true, |_| false).decision(),
-                Some(UntilExit)
-            );
+            assert_eq!(input.read(b"Y", |_| false).decision(), Some(UntilExit));
         }
     }
 }
@@ -475,14 +494,17 @@ fn terminal_reports_and_bracketed_pastes_never_select_a_robot_or_answer() {
 fn a_second_key_cannot_turn_an_answer_into_a_revocation() {
     let cache = cache();
     let (door, _) = lan(&cache, offers(model_server()), false);
-    door.approvals.record(WS, Remember, || true).unwrap();
+    door.console
+        .approvals
+        .record(WS, Remember, || true)
+        .unwrap();
     let answer = queue_robot(&door, WSS);
     let ask = question(&door);
     let choice = door.press(b"YL1\r", |_| {}).decision();
     door.settle(ask, &AtomicBool::new(false), || Ok(choice))
         .unwrap();
     assert_eq!(answer.recv().unwrap().unwrap().decision, UntilExit);
-    assert_eq!(door.approvals.get(WS), Some(Remember));
+    assert_eq!(door.console.approvals.get(WS), Some(Remember));
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -504,7 +526,7 @@ fn an_abandoned_question_and_menu_typeahead_cannot_answer_a_new_caller() {
     let choice = door.press(b"Y", |_| {}).decision();
     door.settle(fresh, &AtomicBool::new(false), || Ok(choice))
         .unwrap();
-    assert_eq!(door.approvals.get(WS), Some(UntilExit));
+    assert_eq!(door.console.approvals.get(WS), Some(UntilExit));
     assert!(reply.try_recv().unwrap().is_some());
     assert!(!cache.join("serve/grants.json").exists());
     fs::remove_dir_all(cache).unwrap();

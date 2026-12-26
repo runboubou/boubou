@@ -139,19 +139,20 @@ class Candidate(unittest.TestCase):
         }
         (self.qwen / "runtime.json").write_text(json.dumps(self.runtime))
         (self.qwen / "models.json").write_text('[{"profiles": ["private/owner", "another-private-owner"]}]\n')
-        self.binary = self.root / "target/release/boubou"
+        self.binary = self.root / "target/aarch64-apple-darwin/release/boubou"
         self.binary.parent.mkdir(parents=True)
-        profiles = " ".join(smoke.catalog(MAC))
+        models = " ".join(smoke.catalog(MAC))
         self.binary.write_text(f'''#!/bin/sh
 case "$1" in
   --version) echo 'boubou {VERSION}';;
-  list) printf '%s\\n' {profiles};;
+  list) printf '%s\\n' {models};;
   serve) echo 'Usage: boubou serve [OPTIONS]';;
   *) exit 2;;
 esac
 ''')
         self.binary.chmod(0o755)
-        self.binary.with_name("boubou-pocket").write_bytes(b"native speech")
+        for name in ("boubou-pocket", "boubou-llama", "boubou-whisper"):
+            self.binary.with_name(name).write_text(name)
         self.linux = self.work / "linux"
         (self.linux / "qwen").mkdir(parents=True)
         (self.linux / "boubou").write_bytes(b"\x7fELF\x02" + b"\x00" * 13 + b"\x3e\x00")
@@ -246,7 +247,12 @@ esac
             prepare()
         runner.write_bytes(original)
         prepare()
-        self.assertTrue((dest / "boubou").is_file())
+        self.assertTrue(os.access(dest / "boubou", os.X_OK))
+        receipt = json.loads((dest / "BUILD.json").read_text())
+        for name in ("pocket", "llama", "whisper"):
+            worker = dest / f"boubou-{name}"
+            self.assertTrue(os.access(worker, os.X_OK), name)
+            self.assertEqual(receipt[f"{name}_sha256"], smoke.sha256(worker))
         self.assertTrue((dest / "qwen/models.json").is_file())
         with self.assertRaises(smoke.SmokeError):
             prepare()
@@ -255,7 +261,7 @@ esac
         root = self.native()
         locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
         dest = self.work / "prepared"
-        for relative in ("qwen/runtime.json", "qwen/models.json", "qwen/voice.py"):
+        for relative in ("qwen/runtime.json", "qwen/models.json", "qwen/mac.py"):
             with self.subTest(relative=relative):
                 file = root / relative
                 original = file.read_bytes()
@@ -328,7 +334,7 @@ esac
         root = self.native()
         receipt = json.loads((root / "BUILD.json").read_text())
         self.assertEqual(receipt["dependencies"][0]["included_license_files"], ["LICENSE-MIT", "license"])
-        for relative, error in (("qwen/voice.py", "missing required files"),
+        for relative, error in (("qwen/mac.py", "missing required files"),
                                 ("licenses/dependencies/fixture-1.0.0/LICENSE-MIT", "missing license texts")):
             with self.subTest(relative=relative):
                 file = root / relative
@@ -337,6 +343,16 @@ esac
                 self.repack(root)
                 self.rejects(error)
                 file.write_bytes(data)
+
+    def test_a_shared_notice_keeps_its_pinned_digest_even_after_repacking(self):
+        lock = self.work / "notices.lock"
+        digest = hashlib.sha256(LICENSE_TEXT).hexdigest()
+        lock.write_text(f"other-1,fixture-1.0.0 {digest} https://example.test/LICENSE vendor-MIT.txt\n")
+        with patch.dict(BUILDER, NOTICES=lock):
+            root = self.native()
+            (root / "licenses/dependencies/fixture-1.0.0/vendor-MIT.txt").write_bytes(b"replaced")
+            self.repack(root)
+            self.rejects("license text mismatch")
 
     def test_unsafe_duplicate_and_nonregular_members(self):
         root = self.native()
@@ -362,7 +378,9 @@ esac
             ("boubou", b"replaced", False, "checksum mismatch: boubou"),
             ("boubou", b"replaced", True, "BUILD receipt mismatch"),
             ("boubou-pocket", b"replaced", True, "BUILD receipt mismatch"),
-            ("qwen/voice.py", b"replaced", True, "source file mismatch: qwen/voice.py"),
+            ("boubou-llama", b"replaced", True, "BUILD receipt mismatch"),
+            ("boubou-whisper", b"replaced", True, "BUILD receipt mismatch"),
+            ("qwen/mac.py", b"replaced", True, "source file mismatch: qwen/mac.py"),
             ("extra.json", b"{}", False, "checksum membership mismatch"),
             ("extra.json", b"{}", True, "unexpected archive files"),
         ):

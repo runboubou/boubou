@@ -44,20 +44,18 @@ def install(workspace, voice, expected_sha256, fingerprints):
     loader = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "local_module"]
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Name) and n.func.id == "_silent"]
-    marker = 'if __name__ == "__main__":'
     if (len(definitions) != 1 or len(loader) != 1 or len(calls) != 2
-            or text.count(marker) != 1 or not isinstance(tree.body[-1], ast.If)
-            or tree.body[-1].lineno != text[:text.index(marker)].count("\n") + 1):
+            or not isinstance(tree.body[-1], ast.FunctionDef) or tree.body[-1].name != "run"):
         raise ValueError("unsupported voice call layout")
     helper = voice.with_name("deadline_fixture.py")
     with helper.open("xb") as target, Path(__file__).open("rb") as source:
         shutil.copyfileobj(source, target)
-    setup = ("# Disposable deadline fixture, installed before the entry point.\n"
+    setup = ("\n# The Linux runner imports this module before starting inference.\n"
              "_deadline_fixture = local_module('deadline_fixture')\n"
              f"_silent = _deadline_fixture.initialize(_silent, {str(evidence)!r}, "
              f"{fingerprints!r})\n\n")
     try:
-        voice.write_text(text.replace(marker, setup + marker), encoding="utf-8")
+        voice.write_text(text + setup, encoding="utf-8")
     except BaseException:
         helper.unlink()
         raise

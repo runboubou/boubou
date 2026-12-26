@@ -1,7 +1,7 @@
 //! One audio POST. Only its body and the information needed to read it reach the runner.
 
 #[cfg(unix)]
-use super::{Api, MAX_MESSAGE, Share, Stamped, VoiceAccess, relay_timeouts};
+use super::{Api, MAX_MESSAGE, Registered, Stamped, relay_timeouts};
 use crate::{MAX_HTTP_HEAD, Stream, receive};
 #[cfg(unix)]
 use std::{io, net::Shutdown};
@@ -37,8 +37,7 @@ const SPEECH: &str = "/v1/audio/speech";
 pub(super) struct Post<'a> {
     api: &'a Api,
     /// The private voice that this reading may use.
-    share: Option<&'a Share>,
-    private: bool,
+    share: Option<&'a Registered>,
     expect_continue: bool,
     output: Vec<u8>,
     body: Body,
@@ -187,11 +186,11 @@ pub(super) fn collect(
 
 #[cfg(unix)]
 impl<'a> Post<'a> {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub(super) fn new(
         api: &'a Api,
         path: &str,
         request: &httparse::Request<'_, '_>,
-        share: Option<&'a Share>,
     ) -> Option<Self> {
         let head = head(path, request, true)?;
         Some(Self::open(
@@ -200,7 +199,7 @@ impl<'a> Post<'a> {
             head.content_type,
             head.expect_continue,
             head.body,
-            share,
+            None,
         ))
     }
 
@@ -210,12 +209,10 @@ impl<'a> Post<'a> {
         path: &str,
         content_type: &str,
         length: usize,
-        share: Option<&'a Share>,
+        share: Option<&'a Registered>,
     ) -> Self {
         let body = Body::new(path, length as u64, Next::Done, false);
-        let mut post = Self::open(api, path, Some(content_type.as_bytes()), false, body, share);
-        post.private = share.is_some();
-        post
+        Self::open(api, path, Some(content_type.as_bytes()), false, body, share)
     }
 
     fn open(
@@ -224,13 +221,18 @@ impl<'a> Post<'a> {
         content_type: Option<&[u8]>,
         expect_continue: bool,
         body: Body,
-        share: Option<&'a Share>,
+        share: Option<&'a Registered>,
     ) -> Self {
-        let address = api.address;
+        let address = api.0.address;
         let mut output =
             format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n")
                 .into_bytes();
         api.authorize(&mut output);
+        let speech = path == SPEECH;
+        let share = share.filter(|_| speech);
+        if share.is_some() {
+            output.extend_from_slice(b"Boubou-Shared-Voice: live\r\n");
+        }
         if let Some(value) = content_type {
             output.extend_from_slice(b"Content-Type: ");
             output.extend_from_slice(value);
@@ -241,12 +243,9 @@ impl<'a> Post<'a> {
         } else {
             write!(output, "Content-Length: {}\r\n\r\n", body.remaining).unwrap();
         }
-        // The runner times a reading by its progress.
-        let speech = path == SPEECH;
         Self {
             api,
-            share: share.filter(|_| speech),
-            private: false,
+            share,
             expect_continue,
             output,
             body,
@@ -255,6 +254,7 @@ impl<'a> Post<'a> {
     }
 
     /// A length or chunk size already announced more than the route accepts.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub(super) fn too_large(&self) -> bool {
         self.body.too_large()
     }
@@ -268,11 +268,8 @@ impl<'a> Post<'a> {
         cors: &'static str,
         cancelled: &AtomicBool,
     ) -> io::Result<End> {
-        if let Some(share) = self.share {
-            // The runner reads the shared voice only with this. A client's own header is left out.
-            // The voice may have been withdrawn while this request waited for its turn.
-            self.output.truncate(self.output.len() - b"\r\n".len());
-            write!(self.output, "{}\r\n", share.header())?;
+        if self.share.is_some_and(|share| !share.on()) {
+            return Ok(End::Withdrawn);
         }
         if self.body.append(early, &mut self.output).is_none() {
             return Ok(self.body.failure());
@@ -287,9 +284,24 @@ impl<'a> Post<'a> {
         }
         // Even a native client with no CORS headers needs the final status identified.
         let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
+        let interrupted = |client: &mut Stamped<_>| {
+            let reason = if self.share.is_some_and(|share| !share.on()) {
+                End::Withdrawn
+            } else if cancelled.load(Ordering::SeqCst) {
+                End::ShuttingDown
+            } else {
+                return None;
+            };
+            // An unfinished status must not precede our error. Once a final status
+            // has reached the client, closing the connection marks a short response.
+            client.head.clear();
+            Some(if client.final_started() {
+                End::Stalled
+            } else {
+                reason
+            })
+        };
         let mut early_reply = false;
-        // The start of the runner's reply, whose head names the voice.
-        let mut reply_head = Vec::new();
         let mut buffer = [0; 16 * 1024];
         // When the client last sent body bytes, counting from its turn rather than its arrival,
         // and when the runner last sent part of a response it has started.
@@ -304,20 +316,8 @@ impl<'a> Post<'a> {
         loop {
             // A pass usually takes a few milliseconds, so a stop is seen promptly. Only a write
             // to a peer that stops reading can hold it, for up to its 5-second timeout.
-            if self.private && self.share.is_some_and(|share| !share.on()) {
-                return Ok(if client.final_started() {
-                    End::Stalled
-                } else {
-                    End::Withdrawn
-                });
-            }
-            if cancelled.load(Ordering::SeqCst) {
-                if client.final_started() {
-                    // Closing shows the reply is cut short.
-                    return Ok(End::Stalled);
-                }
-                client.head.clear();
-                return Ok(End::ShuttingDown);
+            if let Some(reason) = interrupted(&mut client) {
+                return Ok(reason);
             }
             if refused.is_none() && self.body.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
@@ -334,9 +334,8 @@ impl<'a> Post<'a> {
                 let mut extra = 0;
                 while extra <= MAX_MESSAGE {
                     // A program that keeps sending must not hold off a stop.
-                    if cancelled.load(Ordering::SeqCst) {
-                        client.head.clear();
-                        return Ok(End::ShuttingDown);
+                    if let Some(reason) = interrupted(&mut client) {
+                        return Ok(reason);
                     }
                     match receive(&mut client, &mut buffer)? {
                         None => return Ok(End::Done),
@@ -344,6 +343,9 @@ impl<'a> Post<'a> {
                         Some(bytes) => extra += bytes.len(),
                     }
                 }
+            }
+            if let Some(reason) = interrupted(&mut client) {
+                return Ok(reason);
             }
             if refused.is_none()
                 && let Err(error) = runner.write_all(&self.output)
@@ -373,20 +375,8 @@ impl<'a> Post<'a> {
                 Ok(None) => return lost(&mut client, io::ErrorKind::UnexpectedEof.into()),
                 Err(error) => return lost(&mut client, error),
             };
-            if let Some(share) = self.share {
-                if reply_head.len() < MAX_HTTP_HEAD {
-                    reply_head.extend_from_slice(reply);
-                }
-                share.note_refusal(&reply_head);
-                // Checked before each write. Much audio can still be between the runner and a slow
-                // client. Closing keeps it back, and shows the reading is cut short.
-                if share.withdrawn_from(&reply_head) {
-                    if client.final_started() {
-                        return Ok(End::Stalled);
-                    }
-                    client.head.clear();
-                    return Ok(End::Withdrawn);
-                }
+            if let Some(reason) = interrupted(&mut client) {
+                return Ok(reason);
             }
             if !reply.is_empty() {
                 client.write_all(reply)?;
@@ -617,6 +607,74 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         (client, listener.accept().unwrap().0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoking_a_registered_voice_stops_the_next_audio_bytes() {
+        use boubou_runtime::{
+            voices::{keep, registry::Registry},
+            workers::unix::Endpoint,
+        };
+        use std::{fs, sync::Arc};
+
+        let folder = crate::http::tests::cache();
+        keep(&folder, "tone", "en");
+        let registry = Registry::default();
+        let registration = registry
+            .enroll(&fs::read(folder.join("tone.wav")).unwrap(), "Hello.", "en")
+            .unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        let held = registry.get(&registration.id, &registration.token).unwrap();
+
+        let worker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reservation = Arc::new(socket2::Socket::from(worker.try_clone().unwrap()));
+        let api = Api(Endpoint {
+            address: worker.local_addr().unwrap(),
+            reservation: Arc::downgrade(&reservation),
+            key: "only-the-gateway".into(),
+            stuck: Arc::default(),
+        });
+        let (mut client, socket) = connected();
+        client.set_read_timeout(Some(RUNNER_IDLE)).unwrap();
+        let post = || Post::buffered(&api, SPEECH, "application/json", 2, Some(&held));
+        let send = || {
+            post()
+                .relay(
+                    &mut socket.try_clone().unwrap(),
+                    &socket,
+                    b"{}",
+                    "",
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+        };
+        thread::scope(|scope| {
+            let response = scope.spawn(send);
+            let mut stream = worker.accept().unwrap().0;
+            stream.set_read_timeout(Some(RUNNER_IDLE)).unwrap();
+            let mut request = String::new();
+            let mut reader = io::BufReader::new(&stream);
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(
+                    io::BufRead::read_line(&mut reader, &mut request).unwrap(),
+                    0
+                );
+            }
+            reader.read_exact(&mut [0; 2]).unwrap();
+            assert!(request.contains("\r\nBoubou-Shared-Voice: live\r\n"));
+            let start = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nheard";
+            stream.write_all(start).unwrap();
+            let mut bytes = vec![0; start.len()];
+            client.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, start);
+            assert!(registry.revoke(&registration.id, &registration.token));
+            let _ = stream.write_all(b"old");
+            assert!(matches!(response.join().unwrap(), End::Stalled));
+        });
+        assert!(matches!(send(), End::Withdrawn));
+        drop(socket);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

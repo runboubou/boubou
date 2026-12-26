@@ -67,16 +67,18 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build.outputs.input }}
-      - name: Verify the same-run input and fetch only the trusted signing tool
+      - name: Verify the same-run input and fetch the trusted signing tool and entitlements
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           echo "$DIGEST  app.tar" | shasum -a 256 -c -
-          gh api "repos/$GITHUB_REPOSITORY/contents/desktop/packaging/macos/package.py?ref=$GITHUB_SHA" \
-            -H 'Accept: application/vnd.github.raw+json' > package.py
-          tar -xf app.tar
+          for file in package.py BouBou.entitlements; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/desktop/packaging/macos/$file?ref=$GITHUB_SHA" \
+              -H 'Accept: application/vnd.github.raw+json' > "$file"
+          done
+          tar -xf app.tar BouBou.app
       - name: Prepare a temporary signing keychain
         env:
           P12: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
@@ -160,5 +162,5 @@ jobs:
             spctl --assess --type execute "$app"
           done
           PYTHONHOME="$PWD/$runtime/Contents/Resources" HF_HUB_OFFLINE=1 \
-            "$runtime/Contents/MacOS/python3.11" -s -P -B -c 'import mlx.core, pocket_tts, speech_to_speech.cli; print(mlx.core.default_device())'
+            "$runtime/Contents/MacOS/python3.11" -s -P -B -c 'import mlx.core, mlx_audio.tts.models.qwen3_tts; print(mlx.core.default_device())'
           echo "sha256=$(shasum -a 256 BouBou.dmg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

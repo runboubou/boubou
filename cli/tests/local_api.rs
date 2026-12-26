@@ -213,13 +213,19 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         400,
         "invalid_request",
     );
-    assert_eq!(pocket["loaded"]["realtime"], false);
-    assert_eq!(pocket["realtime_voices"][0], "alba");
-    let cloner = ids.contains(&"qwen3-tts:0.6b-base");
+    // Apple silicon selects each stage of a conversation. Elsewhere one model holds all of it.
+    let native = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     assert_eq!(
-        cloner,
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        pocket["loaded"]["realtime"],
+        if native { Value::Null } else { json!(false) }
     );
+    assert_eq!(
+        pocket["realtime_voices"][0],
+        if native { Value::Null } else { json!("alba") }
+    );
+    for id in ["whisper-base", "Qwen3.5-4B-Q4_K_M", "qwen3-tts:0.6b-base"] {
+        assert_eq!(ids.contains(&id), native, "{id}: {ids:?}");
+    }
     assert!(!ids.contains(&"boubou"));
     assert!(
         (1..ids.len()).all(|i| !ids[..i].contains(&ids[i])),
@@ -272,11 +278,20 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         "{auth}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
     );
-    for query in ["model=gpt-realtime", "stt=unknown"] {
+    // A native conversation names its stages, never one model for all of them.
+    let whole = if native {
+        "invalid_request"
+    } else {
+        "unsupported_model"
+    };
+    for (query, code) in [
+        ("model=gpt-realtime", whole),
+        ("stt=unknown", "unsupported_model"),
+    ] {
         refused(
             server.send(&format!("GET /v1/realtime?{query}"), &upgrade, b""),
             400,
-            "unsupported_model",
+            code,
         );
     }
 

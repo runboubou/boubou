@@ -8,18 +8,19 @@ fn the_gateway_answers_the_shared_requests() {
     let requests: Vec<Value> = serde_json::from_str(include_str!("../vectors.json")).unwrap();
     for apis in ["speech", "transcription", "speech,transcription"] {
         let cache = cache();
-        let service = if apis == "transcription" {
-            let api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
-            Service::Transcription(api, TranscriptionBackend::Parakeet)
+        let files = Beside {
+            speech: apis.contains("speech"),
+            transcription: apis.contains("transcription"),
+        };
+        let service = Service::Local(Arc::new(Runtime::new(&cache, true)), Some(files));
+        // Only Apple silicon transcribes without a fixed runner.
+        let local = files.speech || cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let service = if local {
+            service
         } else {
-            let runtime = Arc::new(Runtime::new(&cache, true));
-            Service::Local(
-                runtime,
-                Some(Beside {
-                    speech: true,
-                    transcription: apis.contains("transcription"),
-                }),
-            )
+            let api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+            Service::Transcription(api)
         };
         let _door = Door::bind(0, &cache, None, service, None, true, true, Ink::default()).unwrap();
         let links = &_door.links;
@@ -56,14 +57,19 @@ fn the_gateway_answers_the_shared_requests() {
             }
             let body: Value = serde_json::from_str(body).unwrap();
             if let Some(expected) = sent.get("body") {
-                if apis == "transcription" {
+                if !local {
                     assert_eq!(&body, expected, "{case}");
                 } else {
                     // The local service lists the individual models, without a profile alias.
                     let models = body["data"].as_array().unwrap();
-                    let mut ids = vec![boubou_runtime::models::POCKET_SPEECH_PROFILE];
-                    if apis.contains("transcription") {
-                        ids.push(Model::Transcription.id());
+                    let mut ids = Vec::new();
+                    if files.speech {
+                        ids.push(boubou_runtime::models::POCKET_SPEECH_PROFILE);
+                    }
+                    if files.transcription {
+                        let recognizers =
+                            Model::supported().filter(|model| model.operation() == "transcription");
+                        ids.extend(recognizers.map(Model::id));
                     }
                     assert_eq!(models.len(), ids.len());
                     for (model, id) in models.iter().zip(ids) {

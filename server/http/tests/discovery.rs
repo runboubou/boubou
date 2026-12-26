@@ -4,7 +4,7 @@ use super::*;
 fn discovery_separates_tool_support_from_the_optional_component() {
     let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
     api.profile.decision_model = true;
-    let public = api.capabilities("busy");
+    let public = api.capabilities("busy", false);
     assert_eq!(public["state"], "busy");
     assert_eq!(public["realtime"]["decision_model"], true);
     assert_eq!(public["speech"]["default_voice"], "default");
@@ -18,7 +18,7 @@ fn discovery_separates_tool_support_from_the_optional_component() {
     assert_eq!(public["realtime"]["max_message_bytes"], 65536);
     api.voices = Some(r#"{"voices":[{"id":"aiden"}]}"#.into());
     api.profile.id = "kitten-tts:mini-0.8";
-    let single = api.capabilities("idle");
+    let single = api.capabilities("idle", false);
     assert_eq!(single["profile_id"], api.profile.id);
     assert_eq!(single["components"]["tts"], api.profile.id);
     assert_eq!(single["speech"]["voice_selection"], false);
@@ -32,13 +32,13 @@ fn discovery_separates_tool_support_from_the_optional_component() {
         [Some(manual), Some(60.into()), Some(32.into())]
     );
     api.profile.id = "custom";
-    let custom = api.capabilities("idle");
+    let custom = api.capabilities("idle", false);
     assert_eq!(
         turns(&custom),
         [Some(serde_json::json!(["server_vad"])), None, None]
     );
     api.voices = None;
-    let private = api.capabilities("idle");
+    let private = api.capabilities("idle", false);
     assert_eq!(private["profile_id"], "custom");
     assert!(private["realtime"].is_null());
     assert!(private["speech"].is_null());
@@ -46,8 +46,8 @@ fn discovery_separates_tool_support_from_the_optional_component() {
     assert_eq!(private["transcription"]["max_seconds"], 600);
     // Transcription stays permitted, and so does its queue.
     assert_eq!(private["queue"], queue);
-    api.reservation = Weak::new();
-    let unavailable = api.capabilities("idle");
+    api.worker.0.reservation = Weak::new();
+    let unavailable = api.capabilities("idle", false);
     assert_eq!(unavailable["state"], "unavailable");
     assert!(unavailable["speech"].is_null());
     assert!(unavailable["realtime"].is_null());
@@ -55,61 +55,33 @@ fn discovery_separates_tool_support_from_the_optional_component() {
 }
 
 #[test]
-fn discovery_offers_a_language_hint_only_with_the_large_whisper() {
-    let api = |id: &'static str| {
-        let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
-        api.profile.id = id;
-        api
-    };
-    let whisper = crate::host::WHISPER_PROFILE;
-    let pocket = crate::host::POCKET_SPEECH_PROFILE;
-    let (heard, parakeet) = (
-        TranscriptionBackend::Whisper,
-        TranscriptionBackend::Parakeet,
-    );
-    let tiny = crate::profiles::presets()
-        .iter()
-        .find(|preset| preset.stt == "whisper-tiny")
-        .unwrap()
-        .id;
-    let full = |id| api(id).capabilities("idle");
-    for (name, capabilities, hint) in [
-        // Linux runs Parakeet in every full service.
-        ("full", full(whisper), !cfg!(target_os = "linux")),
-        ("Parakeet", full("kokoro:82m"), false),
-        ("whisper-tiny", full(tiny), false),
-        ("pipeline options", full("custom"), false),
-        (
-            "transcription",
-            api(whisper).transcription_capabilities("idle", heard),
-            true,
-        ),
-        (
-            "Linux transcription",
-            api(pocket).transcription_capabilities("idle", parakeet),
-            false,
-        ),
+fn transcription_reports_the_limits_of_the_installed_runner() {
+    let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+    for capabilities in [
+        api.capabilities("idle", false),
+        api.capabilities("idle", true),
     ] {
         let offer = &capabilities["transcription"];
-        assert_eq!(offer["language_hint"], hint, "{name}");
-        let codes = crate::host::LANGUAGES.map(|(code, _)| code);
-        let listed = hint.then(|| codes.as_slice().into());
-        assert_eq!(offer.get("language_codes"), listed.as_ref(), "{name}");
+        assert_eq!(offer["language_hint"], false);
+        assert!(offer.get("language_codes").is_none());
+        assert_eq!(offer["max_file_bytes"], MAX_FILE_BYTES);
+        assert_eq!(offer["max_seconds"], MAX_SECONDS);
     }
-    // An operation that is not offered stays null.
-    let mut api = api(whisper);
     api.profile.beside.transcription = false;
-    assert!(api.capabilities("idle")["transcription"].is_null());
+    assert!(api.capabilities("idle", false)["transcription"].is_null());
 }
 
 #[test]
 fn discovery_publishes_the_limits_the_runner_enforces() {
-    let runner = include_str!("../../../engines/voice.py");
+    let runner = concat!(
+        include_str!("../../../engines/boubou_speech_api.py"),
+        include_str!("../../../engines/voice.py")
+    );
     let value = |name: &str| {
         let line = runner
             .lines()
             .find(|line| line.trim_start().starts_with(&format!("{name} = ")))
-            .unwrap_or_else(|| panic!("voice.py sets {name}"));
+            .unwrap_or_else(|| panic!("the runner sets {name}"));
         line.split('=').nth(1).unwrap().trim().to_string()
     };
     assert_eq!(value("MAX_INPUT_CHARS"), MAX_INPUT_CHARS.to_string());
@@ -144,7 +116,7 @@ fn discovery_checks_browser_and_proxy_credentials_before_revealing_the_profile()
         assert!(reply.contains(r#""tools":true"#) && reply.contains(r#""decision_model":false"#));
         assert!(!reply.contains(RUNNER_KEY));
     }
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }

@@ -1,8 +1,8 @@
 name: Packages
 
 # A pull request that changes the modular runtime builds and checks both platforms' archives, unless all changes
-# are Windows-only. It loads no model: after the merge the team's own Mac loads two voices, and a release loads them
-# in qwen-macos.yml. Linux and the Mac wait for nothing from each other. Quality covers the Rust side.
+# are Windows-only. It loads no model. The team's Mac checks conversations after a merge, as does qwen-macos.yml
+# for a release. Linux and the Mac wait for nothing from each other. Quality covers the Rust side.
 #
 # The team's Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
 #

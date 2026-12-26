@@ -10,39 +10,6 @@ pub enum Tier {
     T3,
 }
 
-/// Complete English speech pipelines, shared with asset locking and the packaged runner.
-#[derive(Deserialize)]
-pub struct Preset {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub guided: bool,
-    pub tts: &'static str,
-    pub stt: &'static str,
-    pub llm: &'static str,
-    #[serde(default)]
-    pub tier: Tier,
-    pub voice: Option<&'static str>,
-    pub recommended_memory_gib: u64,
-    pub memory_gib: u64,
-}
-
-pub fn presets() -> &'static [Preset] {
-    static PRESETS: OnceLock<Vec<Preset>> = OnceLock::new();
-    PRESETS.get_or_init(|| {
-        serde_json::from_str(include_str!("../../engines/runtimes.json"))
-            .expect("valid bundled runtime catalog")
-    })
-}
-
-pub fn preset(id: &str) -> Option<&'static Preset> {
-    presets().iter().find(|preset| preset.id == id)
-}
-
-/// The preset name is an application ID. The speech component selects the engine and voice family.
-pub fn tts(id: &str) -> &str {
-    preset(id).map_or(id, |entry| entry.tts)
-}
-
 /// The packaged runner's profiles and their stock voices, which `lock_models.py` reads too, so
 /// that Boubou offers only what a runner's `models.json` can download.
 #[derive(Deserialize)]
@@ -50,6 +17,8 @@ pub fn tts(id: &str) -> &str {
 pub struct Catalog {
     pub default_profile: &'static str,
     pub windows_llm: &'static str,
+    /// Known memory estimates for the Linux profiles and the editor's reader.
+    pub memory_gib: std::collections::HashMap<&'static str, u64>,
     /// Profiles served by the packaged speech-to-speech runner. Pocket TTS profiles name a stock
     /// config.
     pub profiles: Vec<&'static str>,
@@ -92,7 +61,7 @@ pub fn catalog() -> &'static Catalog {
 
 /// The language a Pocket TTS profile speaks, and the voice it starts with.
 pub fn pocket(id: &str) -> Option<(&'static str, &'static str)> {
-    let config = tts(id).strip_prefix("pocket-tts:")?;
+    let config = id.strip_prefix("pocket-tts:")?;
     let found = catalog()
         .pocket_languages
         .iter()

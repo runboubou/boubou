@@ -9,15 +9,13 @@ import runpy
 import sys
 import time
 import wave
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from functools import partial
 from pathlib import Path
 from queue import Queue
-from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1] / "nltk_data"))
 
@@ -28,10 +26,8 @@ from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.events import ResponseFailedEvent
-from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure, VADAudio
+from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
-from speech_to_speech.STT.mlx_audio_whisper_handler import MLXAudioWhisperSTTHandler
-from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
 from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
 
@@ -75,73 +71,23 @@ def check_transcript():
         assert output.getvalue() == "ordinary!USER:  multi?ordinary [/red]."
 
 
-def check_clone_whisper(load_whisper):
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        cache, work = root / "cache", root / "work"
-        work.mkdir()
-        names = ("whisper-large-v3-turbo", "whisper-large-v3")
-        found = {name: Path(name) for name in names}
-        for name, unique in zip(names, ("weights.safetensors", "tokenizer.json")):
-            snapshot = cache / found[name]
-            snapshot.mkdir(parents=True)
-            (snapshot / unique).write_text(name)
-            (snapshot / "config.json").write_text(name)
-            (snapshot / "README.md").write_text(name)
-
-        loader = Mock(return_value=object())
-        generate = ModuleType("mlx_audio.stt.generate")
-        generate.load_model = loader
-        with patch.dict(sys.modules, {"mlx_audio": ModuleType("mlx_audio"),
-                                      "mlx_audio.stt": ModuleType("mlx_audio.stt"),
-                                      "mlx_audio.stt.generate": generate,
-                                      "mlx_audio.tts": None, "mlx_audio.tts.utils": None,
-                                      "mlx_lm": None, "speech_to_speech.LLM": None}):
-            model = load_whisper(cache, found, work)
-
-        target = work / "whisper"
-        loader.assert_called_once_with(str(target))
-        assert model is loader.return_value
-        assert (target / "weights.safetensors").read_text() == names[0]
-        assert (target / "tokenizer.json").read_text() == names[1]
-        assert (target / "config.json").read_text() == names[0]
-        assert (target / "README.md").read_text() == names[0]
-
-        other_work = root / "injected"
-        other_work.mkdir()
-        injected = Mock(return_value=object())
-        with patch.dict(sys.modules, {"mlx_audio": None, "mlx_audio.stt": None,
-                                      "mlx_audio.stt.generate": None}):
-            model = load_whisper(cache, found, other_work, load_model=injected)
-        injected.assert_called_once_with(str(other_work / "whisper"))
-        assert model is injected.return_value
-        assert (other_work / "whisper" / "config.json").read_text() == names[0]
-
-
-def record(folder, name, pitch=200):
-    with wave.open(str(folder / f"{name}.wav"), "wb") as wav:
-        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
-        tone = np.sin(np.arange(48000) * (2 * np.pi * pitch / 16000))
-        wav.writeframes((tone * 8000).astype("<i2").tobytes())
-    (folder / f"{name}.json").write_text(json.dumps({"text": "Hello.", "language": "en"}))
-
-
 class Qwen(Qwen3TTSHandler):
     """Run the pinned CustomVoice handler up to the call into the model."""
 
-    def setup(self, language):
+    def setup(self):
         self.speaker = self._initial_speaker = "Ryan"
-        self.language, self.backend, self.model_name = language, "mlx", "CustomVoice"
+        self.language, self.backend, self.model_name = "english", "faster", "CustomVoice"
         self.ref_text = self.ref_audio = self.instruct = None
-        self.gen_kwargs, self.streaming_chunk_size, self.max_new_tokens = {}, 4, 1536
+        self.streaming_chunk_size, self.max_new_tokens, self.non_streaming_mode = 4, 1536, False
         self.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="custom_voice"),
-                                     generate_custom_voice=self.generate)
+                                     generate_custom_voice_streaming=self.generate)
 
     def generate(self, speaker, language, **options):
-        yield speaker, language
+        yield [], 24000, (speaker, language)
 
-    def _stream(self, blocks, **options):
-        yield from blocks
+    def _stream(self, parts, *args, **options):
+        for _, _, said in parts:
+            yield said
 
 
 class Kitten(KittenTTSHandler):
@@ -193,7 +139,7 @@ def failed(received, status=500, code="inference_failed"):
 
 
 @patch("speech_to_speech.TTS.qwen3_tts_handler.PIPELINE_SR", 24000)  # As speak_at_24k() sets it.
-async def check_failures(voice, post, unit, name):
+async def check_failures(voice, post, unit):
     """Run the pinned worker, including Qwen's own exception handling and end marker."""
     calls = []
     samples = np.full(128, 4096, dtype="<i2")
@@ -213,7 +159,7 @@ async def check_failures(voice, post, unit, name):
         time.sleep(0.05)
         yield from generate(*args, **options)
 
-    voice.model.generate_custom_voice = generate
+    voice.model.generate_custom_voice_streaming = generate
     voice.blocksize = len(samples)
     voice._stream = Qwen3TTSHandler._stream.__get__(voice)
     worker = Thread(target=voice.run)
@@ -223,7 +169,7 @@ async def check_failures(voice, post, unit, name):
             for parts in (["Failed this time."], ["Partial this time."], ["Speak this first.", "Failed this time."],
                           ["Speak this first.", "Empty this time."]):
                 calls.clear()
-                task, _, received = post(input=" ".join([*parts, "Skip this one."]), voice=name,
+                task, _, received = post(input=" ".join([*parts, "Skip this one."]), voice="Default",
                                          response_format="pcm", stream=stream)
                 if stream and parts != ["Failed this time."]:
                     try:
@@ -231,7 +177,7 @@ async def check_failures(voice, post, unit, name):
                     except RuntimeError as error:
                         assert "PRIVATE" not in str(error)
                     head, body = received.get_nowait(), received.get_nowait()
-                    assert head["status"] == 200 and dict(head["headers"])[b"boubou-voice"] == name.lower().encode()
+                    assert head["status"] == 200 and dict(head["headers"])[b"boubou-voice"] == b"default"
                     assert body["body"] == complete and body["more_body"] and received.empty()
                 else:
                     await task
@@ -239,13 +185,12 @@ async def check_failures(voice, post, unit, name):
                 task, _, received = post(input="Next.", response_format="pcm")
                 await task
                 assert received.get_nowait()["status"] == 200 and received.get_nowait()["body"] == complete
-                speaker = "Ryan" if name == "Default" else name
-                assert calls == [(text, speaker) for text in parts] + [("Next.", "Ryan")], calls
+                assert calls == [(text, "Ryan") for text in (*parts, "Next.")], calls
                 assert unit.output_queue.empty()
         # Each sentence is read on its own, although the later ones are queued while the first is read.
         calls.clear()
         parts = ["This is the first.", "This is the second.", "This is the third.", "This is the fourth."]
-        with patch.object(voice.model, "generate_custom_voice", slow):
+        with patch.object(voice.model, "generate_custom_voice_streaming", slow):
             task, _, received = post(input=" ".join(parts), response_format="pcm")
             await task
         assert received.get_nowait()["status"] == 200 and calls == [(text, "Ryan") for text in parts], calls
@@ -539,126 +484,6 @@ def pipeline(stop, ears, voice, scope):
                            session=None, cancel_scope=scope)
 
 
-class Tiny(WhisperSTTHandler):
-    """Run the pinned handler up to the call into the model, configured as the whisper-tiny profile."""
-
-    def setup(self):
-        self.start_language = self.last_language = "en"
-        self.gen_kwargs = {"language": "en", "max_new_tokens": 128}
-        self.processor = SimpleNamespace(batch_decode=lambda ids, **options: [" Park Street. "])
-        self.model = SimpleNamespace(name_or_path="tiny", config=SimpleNamespace(max_target_positions=448),
-                                     generation_config=SimpleNamespace(eos_token_id=99),
-                                     generate=lambda features, **options: [[1, 99]])
-
-    def prepare_model_inputs(self, audio):
-        return audio
-
-
-def check_language_codes():
-    """The gateway's tests hold its list to the one in the API description. Here that is the pinned model's."""
-    from mlx_audio.stt.models.whisper.tokenizer import LANGUAGES
-
-    spec = json.loads((Path(__file__).resolve().parents[1] / "server/http/openapi.json").read_text())
-    get = spec["paths"]["/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]
-    codes = get["examples"]["transcription_only"]["value"]["transcription"]["language_codes"]
-    assert sorted(codes) == sorted(LANGUAGES), set(codes) ^ set(LANGUAGES)
-
-
-async def check_languages(read_aloud):
-    """A file reports only what the pinned Whisper handlers detected in it."""
-    stop = Event()
-
-    def serve(ears, codes=""):
-        unit = pipeline(stop, ears, Kitten(stop, Queue(), Queue()), CancelScope())
-        with patch.object(server, "create_app", server.create_app), \
-                patch.dict(os.environ, BOUBOU_LANGUAGE_CODES=codes):
-            read_aloud(whisper_model="tiny")
-            assert "BOUBOU_LANGUAGE_CODES" not in os.environ
-            return server.create_app(pool=[unit], stop_event=stop)
-
-    async def transcribe(app, hint="", size=1600):
-        head, content = await post_file(app, *multipart(("file", "a.wav", wav_bytes(size)), ("language", hint),
-                                                        ("response_format", "verbose_json")))
-        if head["status"] == 400:
-            return json.loads(content)["error"]["code"]
-        assert head["status"] == 200, content
-        answer = json.loads(content)
-        assert answer["text"] == "Park Street.", answer
-        return answer["language"]
-
-    result = SimpleNamespace(text=" Park Street. ")
-    model = SimpleNamespace(_processor=object(), generate=lambda audio, **options: result)
-    generate = ModuleType("mlx_audio.stt.generate")
-    generate.load_model = lambda name: model
-
-    def whisper(language):
-        with patch.dict(sys.modules, {"mlx_audio": ModuleType("mlx_audio"),
-                                      "mlx_audio.stt": ModuleType("mlx_audio.stt"),
-                                      "mlx_audio.stt.generate": generate}):
-            return MLXAudioWhisperSTTHandler(stop, Queue(), Queue(), setup_kwargs={"language": language})
-
-    # The handler knows no Thai. Each case is both a first file and one after a French file.
-    wrong = []
-    for detected, expected in (("th", "th"), (None, ""), ("", ""), ("de", "de")):
-        app = serve(whisper("auto"))
-        for before in ("", "fr"):
-            if before:
-                result.language = before
-                assert await transcribe(app) == before
-            result.language = detected
-            if (language := await transcribe(app)) != expected:
-                wrong.append((detected, before, language))
-    del result.language
-    if language := await transcribe(serve(whisper("auto"))):
-        wrong.append(("no attribute", "", language))
-    # A configured language is not a detection.
-    result.language = "fr"
-    if language := await transcribe(serve(whisper("fr"))):
-        wrong.append(("configured", "", language))
-    if language := await transcribe(serve(Tiny(stop, Queue(), Queue()))):
-        wrong.append(("whisper-tiny", "", language))
-    assert not wrong, wrong
-
-    # A conversation still replaces a language outside the list with its own last one, not a file's.
-    ears = whisper("auto")
-    app = serve(ears)
-
-    def converse(detected):
-        result.language = detected
-        (said,) = ears.process(VADAudio(audio=np.ones(1600, np.float32), mode="final"))
-        return said.language_code
-
-    assert converse("th") == "en-auto"
-    assert converse("fr") == "fr-auto"
-    result.language = "de"
-    assert await transcribe(app) == "de"
-    assert converse("th") == converse(None) == "fr-auto"
-
-    # A hint reaches every call into the model for its own file, and nothing after it.
-    told = []
-    model.generate = lambda audio, **options: told.append((len(audio), options.get("language"))) or result
-    app = serve(ears, "de th")
-    for hint in ("th", " DE "):
-        assert await transcribe(app, hint, 95 * 16000) == ""
-        assert sum(size for size, _ in told) == 95 * 16000, told
-        assert {language for _, language in told} == {hint.strip().lower()}, told
-        told.clear()
-        result.language = "fr"
-        assert await transcribe(app) == "fr" and told == [(1600, None)], told
-        told.clear()
-        assert converse("de") == "de-auto" and converse("th") == "de-auto", "a hint reached a conversation"
-        assert [language for _, language in told] == [None, None], told
-        told.clear()
-    assert (ears.start_language, ears.last_language) == ("auto", "de")
-    # Without codes, and for another recognizer even with them, a hint is refused before recognition.
-    apps = (app, serve(whisper("auto")), serve(Tiny(stop, Queue(), Queue()), "de th"))
-    told.clear()  # Loading warms the model up.
-    for refusing in apps:
-        hint = "fr" if refusing is app else "th"
-        assert await transcribe(refusing, hint) == "unsupported_parameter"
-    assert not told, told
-
-
 async def confirmed(app, key=RUNNER_KEY):
     """Ask, as the gateway does, whether the last visit is over."""
     incoming, outgoing = asyncio.Queue(), asyncio.Queue()
@@ -682,12 +507,10 @@ async def check_idle(app, unit):
     assert 0.1 <= time.monotonic() - started < 2
 
 
-async def check(handler, names, folder, language):
+async def check(handler, default):
     stop, scope = Event(), CancelScope()
-    voice = handler(stop, Queue(), Queue(), (language,) if handler is Qwen else ())
-    startup = ("Ryan" if handler is Qwen else "Kiki", language)
-    default, named_voices = names[0], len(names) > 1
-    reading = "auto" if language == "english" else language
+    voice = handler(stop, Queue(), Queue())
+    startup = ("Ryan" if handler is Qwen else "Kiki", "english")
     voice.cancel_scope = scope
     unit = pipeline(stop, BaseSTTHandler(stop, Queue(), Queue()), voice, scope)
     app = server.create_app(pool=[unit], stop_event=stop)
@@ -703,7 +526,7 @@ async def check(handler, names, folder, language):
         assert voice.cancel_scope is scope
     # A reply is plain text. The pinned voices print it as Rich markup, which must not fail it.
     assert list(voice.process(TTSInput(text="Hello [/red] [bold.", response_key="direct"))) == [startup]
-    if handler is Qwen and language == "english":
+    if handler is Qwen:
         text = "Keep [bold]x[/bold] and :smile: as written."
         output = io.StringIO()
         with patch.object(console, "_file", output), patch.object(console, "quiet", False), \
@@ -716,7 +539,7 @@ async def check(handler, names, folder, language):
     if handler is Qwen:
         # Qwen logs a failed generation and stops. A Realtime reply reports it after any audio already read,
         # skips its other sentences and still ends. The next reply is read as usual.
-        original = voice.model.generate_custom_voice
+        original = voice.model.generate_custom_voice_streaming
 
         def broken(*args, **kwargs):
             if partial:
@@ -725,12 +548,9 @@ async def check(handler, names, folder, language):
 
         for partial in (False, True):
             key = f"failed-{partial}"
-            voice.model.generate_custom_voice = broken
-            try:
+            with patch.object(voice.model, "generate_custom_voice_streaming", broken):
                 said = list(voice.process(TTSInput(text="Failed.", response_key=key)))
                 assert not list(voice.process(TTSInput(text="Skipped.", response_key=key)))
-            finally:
-                voice.model.generate_custom_voice = original
             assert said[:-1] == ([startup] if partial else []), said
             assert isinstance(said[-1], ResponseFailedEvent) and said[-1].response_key == key, said
             assert "PRIVATE" not in said[-1].message
@@ -739,32 +559,17 @@ async def check(handler, names, folder, language):
 
         # A sentence that uses all the voice tokens a piece of speech can have was cut before its end.
         # A short sentence has a lower limit with room to spare.
-        def measured(max_tokens, **options):
-            limits.append(max_tokens)
-            yield SimpleNamespace(token_count=4)
-            yield SimpleNamespace(token_count=max_tokens - 4 - unused)
-
-        # The CUDA voice yields audio at 24 kHz, 1920 samples a token.
-        def cuda(max_new_tokens, **options):
+        # The voice yields audio at 24 kHz, 1920 samples a token.
+        def measured(max_new_tokens, **options):
             limits.append(max_new_tokens)
             for tokens in (4, max_new_tokens - 4 - unused):
                 yield np.zeros(tokens * 1920, dtype=np.float32), 24000, {}
 
-        # Mac clones in other languages use models that set their own length.
-        for backend, text, unused, own, cut in (
-                ("mlx", "Word " * 1000, 0, False, True), ("mlx", "Word " * 1000, 1, False, False),
-                ("mlx", "Hello.", 0, False, False), ("mlx", "Word " * 1000, -1000, True, False),
-                ("ggml", "Word " * 1000, 0, False, True), ("ggml", "Word " * 1000, 1, False, False),
-                ("ggml", "Hello.", 0, False, False), ("ggml", "Hello.", 1, False, False)):
-            limits, key = [], f"{backend}-{text[:5]}-{unused}"
-            voice.model.ignores_max_tokens = own
-            voice.model.generate_custom_voice, voice.model.generate_custom_voice_streaming = measured, cuda
-            voice.backend, voice.non_streaming_mode = backend, False
-            try:
+        for text, unused, cut in (("Word " * 1000, 0, True), ("Word " * 1000, 1, False),
+                                  ("Hello.", 0, False), ("Hello.", 1, False)):
+            limits, key = [], f"{text[:5]}-{unused}"
+            with patch.object(voice.model, "generate_custom_voice_streaming", measured):
                 said = list(voice.process(TTSInput(text=text, response_key=key)))
-            finally:
-                voice.model.generate_custom_voice, voice.backend = original, "mlx"
-                del voice.model.ignores_max_tokens, voice.model.generate_custom_voice_streaming
             # An exact line also fails at the lower limit.
             assert voice._boubou_cut == (unused == 0), (key, voice._boubou_cut)
             assert limits == [360 if text == "Hello." else 1536], limits
@@ -895,38 +700,14 @@ async def check(handler, names, folder, language):
 
     first, last = np.arange(161, dtype="<i2"), np.arange(-162, 0, dtype="<i2").tobytes()
     expected = first.tobytes() + last
-    if named_voices:
-        # A reading must stay on the same built-in speaker across changes to the folder.
-        def rename():
-            for suffix in ("wav", "json"):
-                (folder / f"new.{suffix}").rename(folder / f"renamed.{suffix}")
-
-        for name, speaker, change in (
-            ("private", "Ryan", lambda: record(folder, "private", 500)),
-            ("new", "Ryan", lambda: record(folder, "new")),
-            ("renamed", "Ryan", rename),
-            ("ViViAn", "Vivian", lambda: record(folder, "vivian")),
-            ("typo", "Ryan", lambda: (folder / "ryan.json").write_text("{")),
-        ):
-            task, _, received = post(input="This is the first. This is the second.", voice=name, stream=True)
-            for index, sentence in enumerate((await take(), await take())):
-                if index:
-                    change()
-                assert list(voice.process(sentence)) == [(speaker, reading) if speaker == "Vivian" else startup]
-                assert voice.ref_audio is None and voice.ref_text is None
-                emit(sentence, first)
-            emit(await take(), AUDIO_RESPONSE_DONE)
-            await task
-            reported(await received.get(), speaker)
     for fields in ({"stream": True, "response_format": "pcm"}, {"stream": True},
                    {"stream": False, "response_format": "pcm"}, {}):
-        name = ("Vivian" if fields.get("stream") else "Serena") if named_voices else default
         media = b"Application/JSON; charset=utf-8" if fields.get("stream") else b"application/vnd.test+json"
-        task, _, received = post(input="Hello.", voice=name.swapcase(), strict_voice=True, media=media,
+        task, _, received = post(input="Hello.", voice=default.swapcase(), strict_voice=True, media=media,
                                  model="boubou", metadata={"voice": None, "strict_voice": 0}, **fields)
         sentence, end = await take(), await take()
         assert isinstance(end, EndOfResponse)
-        assert list(voice.process(sentence)) == [(name, reading) if named_voices else startup]
+        assert list(voice.process(sentence)) == [startup]
         emit(sentence, first)
         streaming = fields.get("stream")
         if streaming:
@@ -942,7 +723,7 @@ async def check(handler, names, folder, language):
         while not received.empty():
             body += received.get_nowait()["body"]
         headers = dict(head["headers"])
-        reported(head, name)
+        reported(head, default)
         if not streaming:
             assert int(headers[b"content-length"]) == len(body)
         if fields.get("response_format") == "pcm":
@@ -1128,108 +909,20 @@ async def check(handler, names, folder, language):
     task, _, received = post(input="Hello.", stream="false")
     await task
     assert (await received.get())["status"] == 400 and voice.queue_in.empty()
-    if handler is Qwen and language == "english":
+    if handler is Qwen:
         with redirect_stdout(io.StringIO()) as output:
-            await check_failures(voice, post, unit, "Vivian" if named_voices else default)
+            await check_failures(voice, post, unit)
         assert "Partial this time." not in output.getvalue() and "Next." not in output.getvalue()
 
 
-def check_kokoro_voice(local_kokoro_voices, model):
-    """A voice loaded on one thread speaks on another. Only the real MLX ties a lazy load to its thread."""
-    import mlx.core as mx
-    from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
-
-    (model / "voices").mkdir(parents=True)
-    mx.save_safetensors(str(model / "voices/ef_dora.safetensors"), {"voice": mx.random.normal((510, 1, 256))})
-    with patch.object(KokoroPipeline, "load_single_voice", KokoroPipeline.load_single_voice):
-        local_kokoro_voices(model)
-        pack = KokoroPipeline.load_single_voice(SimpleNamespace(voices={}), "ef_dora")
-    with ThreadPoolExecutor(1) as speaker:
-        total = speaker.submit(lambda: (pack[5] * 2).sum().item()).result(timeout=20)
-    assert np.isfinite(total), total
-
-
-def check_own_voice(entry, folder):
-    """A chosen voice that leaves the library fails its replies. No other voice speaks for it."""
-    script = entry["configure_server"].__globals__
-    voice = Qwen(Event(), Queue(), Queue(), ("english",))
-    voice.process, voice._mlx_ref_audio_cache = Mock(return_value=iter(())), {}
-    sentence = TTSInput(text="Hello.", response_key="reply", cancel_generation=3)
-    base = object()
-    with patch.dict(script, OWN="private", CLONES=str(folder), CLONER="base", weights={"base": base}, one_voice=Mock()), \
-            patch.object(server, "create_app", Mock()):
-        entry["configure_server"]()
-        server.create_app([SimpleNamespace(handlers=[voice])])
-        process = voice.process
-        assert list(process(sentence)) == [] and voice.model is base
-        assert (voice.ref_audio, voice.ref_text) == (str((folder / "private.wav").resolve()), "Hello.")
-        script["weights"].pop("base")
-        (unreadable,) = process(sentence)
-        (folder / "private.wav").unlink()
-        script["weights"]["base"] = base
-        (missing,) = process(sentence)
-        for event in (unreadable, missing):
-            assert isinstance(event, ResponseFailedEvent) and "private" not in event.message
-            assert (event.response_key, event.cancel_generation) == ("reply", 3)
-
-
-def check_started_voice(entry, folder):
-    """The model and recording that pipeline options name speak, though the library holds a clone."""
-    script = entry["configure_server"].__globals__
-    voice = Qwen(Event(), Queue(), Queue(), ("english",))
-    voice.process, voice._mlx_ref_audio_cache = Mock(return_value=iter(())), {}
-    voice.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="voice_design"))
-    voice.ref_audio, voice.ref_text = "mine.wav", "Mine."
-    start, stock = (voice.model, "mine.wav", "Mine."), object()
-    with patch.dict(script, OWN=None, CLONES=str(folder), CLONER="base", one_voice=Mock(),
-                    weights={"base": object(), "custom_voice": stock}), patch.object(server, "create_app", Mock()):
-        entry["configure_server"]()
-        server.create_app([SimpleNamespace(handlers=[voice])])
-        process = voice.process
-        for speaker, expected in ((None, start), ("Ryan", (stock, None, "Mine.")), (None, start)):
-            assert list(process(SimpleNamespace(speaker=speaker))) == []
-            assert (voice.model, voice.ref_audio, voice.ref_text) == expected, speaker
-
-
 if __name__ == "__main__":
-    # `serve` names no voice, reader or folder. A folder alone must not give one to a visitor.
-    with TemporaryDirectory() as directory, patch.dict(os.environ, BOUBOU_VOICES=directory):
-        for name in ("BOUBOU_LINK_KEY", "BOUBOU_CLONER", "BOUBOU_VOICE", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE"):
-            os.environ.pop(name, None)
-        entry = runpy.run_path(sys.argv[1])
-        VOICE = entry["voice"]
-        named = "configure_server" in entry
-        if named:
-            assert all(entry[key] is None for key in ("CLONER", "OWN", "VOXCPM", "OMNIVOICE"))
-            check_clone_whisper(entry["load_clone_whisper"])
-            record(Path(directory), "private")
-            record(Path(directory), "ryan")
-            lookup = Mock(wraps=entry["cloned"])
-            entry["configure_server"].__globals__["cloned"] = lookup
-        entry["voice"].wait_for_speech(RUNNER_KEY)
-        check_transcript()
-        if "local_kokoro_voices" in entry:
-            check_kokoro_voice(entry["local_kokoro_voices"], Path(directory, "kokoro"))
-            check_language_codes()
-        asyncio.run(asyncio.wait_for(check_languages(entry["voice"].read_aloud), timeout=20))
-
-        def launch(handler, names, *languages):
-            catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}
-            os.environ["BOUBOU_PUBLIC_VOICES"] = json.dumps(catalog)
-            with patch.object(server, "create_app", server.create_app):
-                entry["voice"].read_aloud()
-                assert "BOUBOU_PUBLIC_VOICES" not in os.environ
-                for language in languages:
-                    case = check(handler, names, Path(directory), language)
-                    asyncio.run(asyncio.wait_for(case, timeout=20))
-
-        launch(Kitten, ["Kiki"], "english")
-        # An external model's default is a public ID, never a speaker named "Default".
-        launch(Qwen, ["Default"], "english")
-        if named:
-            # A subset deliberately omits one of Qwen's built-in speakers.
-            launch(Qwen, ["Ryan", "Vivian", "Serena"], "english", "german")
-            lookup.assert_not_called()
-            record(Path(directory), "private")
-            check_started_voice(entry, Path(directory))
-            check_own_voice(entry, Path(directory))
+    VOICE = runpy.run_path(sys.argv[1])["voice"]
+    VOICE.wait_for_speech(RUNNER_KEY)
+    check_transcript()
+    # An external model's default is a public ID, never a speaker named "Default".
+    for handler, name in ((Kitten, "Kiki"), (Qwen, "Default")):
+        os.environ["BOUBOU_PUBLIC_VOICES"] = json.dumps({"voices": [{"id": name.lower(), "name": name}]})
+        with patch.object(server, "create_app", server.create_app):
+            VOICE.read_aloud()
+            assert "BOUBOU_PUBLIC_VOICES" not in os.environ
+            asyncio.run(asyncio.wait_for(check(handler, name), timeout=20))

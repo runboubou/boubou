@@ -49,7 +49,7 @@ fn a_robot_that_leaves_while_its_retry_is_checked_gets_no_temporary_decision() {
     for choice in [Decision::UntilExit, Decision::Deny] {
         let (answer, replies) = mpsc::channel();
         let join = |connected| {
-            door.asks.join(
+            door.console.asks.join(
                 WS,
                 Waiter {
                     until: Instant::now() + ASKING,
@@ -69,7 +69,7 @@ fn a_robot_that_leaves_while_its_retry_is_checked_gets_no_temporary_decision() {
         }));
         door.settle(ask, &AtomicBool::new(false), || Ok(Some(choice)))
             .unwrap();
-        assert_eq!(door.approvals.get(WS), None);
+        assert_eq!(door.console.approvals.get(WS), None);
         assert!(replies.try_recv().unwrap().is_none());
     }
 }
@@ -101,7 +101,7 @@ fn an_expired_approval_frees_the_terminal_while_the_cache_is_locked() {
             .expect("Still waiting on the cache lock");
     });
     api_refusal(&exchange(client, ""), 403, "device_denied");
-    assert_eq!(door.approvals.get(WSS), None);
+    assert_eq!(door.console.approvals.get(WSS), None);
     assert!(!cache.join("serve/grants.json").exists());
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -171,19 +171,19 @@ fn robots_waiting_for_approval_are_capped_per_address_and_in_all() {
     // One address shares four places over WS and WSS.
     let mut held: Vec<_> = [WS, WS, WSS, WS]
         .into_iter()
-        .map(|robot| hold_question(&door.asks, robot).unwrap())
+        .map(|robot| hold_question(&door.console.asks, robot).unwrap())
         .collect();
-    assert!(hold_question(&door.asks, WSS).is_none());
+    assert!(hold_question(&door.console.asks, WSS).is_none());
     refused_at_once(false);
-    assert_eq!(door.asks.pending().len(), 2);
+    assert_eq!(door.console.asks.pending().len(), 2);
     // Another address still gets its own question.
-    let other = hold_question(&door.asks, OTHER).unwrap();
+    let other = hold_question(&door.console.asks, OTHER).unwrap();
     // A place left by a robot that gave up lets the next one be asked.
     held.pop().unwrap().store(false, Ordering::SeqCst);
     thread::scope(|scope| {
         let visit = scope.spawn(|| robot(&cache, &link, false));
         let until = Instant::now() + ASKING;
-        while door.asks.pending()[0].waiting.len() != 3 {
+        while door.console.asks.pending()[0].waiting.len() != 3 {
             assert!(Instant::now() < until, "The robot was not asked");
             thread::sleep(Duration::from_millis(2));
         }
@@ -195,18 +195,18 @@ fn robots_waiting_for_approval_are_capped_per_address_and_in_all() {
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
     });
     drop((held, other));
-    door.asks.0.lock().unwrap().clear();
+    door.console.asks.0.lock().unwrap().clear();
     // Robots from many addresses wait in at most half of the 32 connections.
     let many: Vec<_> = (1..=16)
         .map(|n| {
             let robot = Robot::realtime(Ipv4Addr::new(192, 168, 2, n), false);
-            hold_question(&door.asks, robot).unwrap()
+            hold_question(&door.console.asks, robot).unwrap()
         })
         .collect();
-    assert!(hold_question(&door.asks, OTHER).is_none());
+    assert!(hold_question(&door.console.asks, OTHER).is_none());
     refused_at_once(true);
     many[0].store(false, Ordering::SeqCst);
-    assert!(hold_question(&door.asks, OTHER).is_some());
+    assert!(hold_question(&door.console.asks, OTHER).is_some());
     drop(many);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -219,11 +219,11 @@ fn robots_keep_their_places_while_their_approval_is_saved() {
     let other = |n| Robot::realtime(Ipv4Addr::new(192, 168, 2, n), false);
     // Four connections share the question to answer, and eleven robots wait behind it.
     let held: Vec<_> = (0..3)
-        .map(|_| hold_question(&door.asks, WS).unwrap())
+        .map(|_| hold_question(&door.console.asks, WS).unwrap())
         .collect();
     let replies = queue_robot(&door, WS);
     for n in 1..=11 {
-        hold_question(&door.asks, other(n)).unwrap();
+        hold_question(&door.console.asks, other(n)).unwrap();
     }
     let ask = question(&door);
     saving(&door, &cache, ask, &stopped, |asks| {
@@ -244,9 +244,9 @@ fn robots_keep_their_places_while_their_approval_is_saved() {
     let approval = replies.try_recv().unwrap().unwrap();
     assert_eq!(approval.decision, Decision::Remember);
     for _ in 0..2 {
-        hold_question(&door.asks, WSS).unwrap();
+        hold_question(&door.console.asks, WSS).unwrap();
     }
-    assert!(hold_question(&door.asks, WSS).is_none());
+    assert!(hold_question(&door.console.asks, WSS).is_none());
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -259,7 +259,7 @@ fn a_robot_that_comes_during_a_save_gets_a_question_of_its_own() {
         if !saves {
             fs::create_dir(cache.join("serve/grants.partial")).unwrap();
         }
-        let first = hold_question(&door.asks, WS).unwrap();
+        let first = hold_question(&door.console.asks, WS).unwrap();
         let ask = question(&door);
         let (late, own) = saving(&door, &cache, ask, &stopped, |asks| {
             let (answer, late) = mpsc::channel();
@@ -287,7 +287,7 @@ fn a_robot_that_comes_during_a_save_gets_a_question_of_its_own() {
             approval.map(|a| a.decision),
             saved.then_some(Decision::Remember)
         );
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
     }
 }
@@ -325,7 +325,7 @@ fn robot_prompts_and_decisions_stay_on_the_requested_transport() {
             assert_eq!(one.1, Robot::realtime(ROBOT, encrypted));
             let second = scope.spawn(|| visit(!encrypted));
             let until = Instant::now() + ASKING;
-            while door.asks.pending().len() != 2 {
+            while door.console.asks.pending().len() != 2 {
                 assert!(Instant::now() < until, "WS and WSS shared a prompt");
                 thread::sleep(Duration::from_millis(2));
             }
@@ -340,7 +340,7 @@ fn robot_prompts_and_decisions_stay_on_the_requested_transport() {
             assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
             assert_eq!(status(visit(encrypted)), 403);
             assert_eq!(status(visit(!encrypted)), 409);
-            assert!(door.asks.is_empty());
+            assert!(door.console.asks.is_empty());
         });
         assert!(!cache.join("serve/grants.json").exists());
         let (later, link) = lan(&cache, offers(server), false);
@@ -365,7 +365,8 @@ fn only_remembered_robot_approvals_survive_restart_and_old_addresses_grant_nothi
         fs::write(cache.join("serve/allowed"), format!("{ROBOT}\n")).unwrap();
         let (door, link) = lan(&cache, offers(server), false);
         assert!(
-            door.approvals
+            door.console
+                .approvals
                 .startup(true)
                 .join("\n")
                 .contains("address-only approvals are ignored")
@@ -384,12 +385,15 @@ fn only_remembered_robot_approvals_survive_restart_and_old_addresses_grant_nothi
 
         let (later, link) = lan(&cache, offers(server), false);
         let saved = Robot::realtime(ROBOT, encrypted);
-        assert_eq!(later.approvals.get(saved), Some(Decision::Remember));
+        assert_eq!(later.console.approvals.get(saved), Some(Decision::Remember));
         assert_eq!(
-            later.approvals.get(Robot::realtime(ROBOT, !encrypted)),
+            later
+                .console
+                .approvals
+                .get(Robot::realtime(ROBOT, !encrypted)),
             None
         );
-        let startup = later.approvals.startup(true).join("\n");
+        let startup = later.console.approvals.startup(true).join("\n");
         let transport = if encrypted { "WSS" } else { "WS" };
         assert!(startup.contains(&format!("{ROBOT} over {transport} (Realtime only)")));
         let mut socket = robot(&cache, &link, encrypted).unwrap();
@@ -400,7 +404,7 @@ fn only_remembered_robot_approvals_survive_restart_and_old_addresses_grant_nothi
             || robot(&cache, &link, !encrypted),
         );
         assert_eq!(status(denied), 403);
-        assert!(later.asks.is_empty());
+        assert!(later.console.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
     }
 }
@@ -415,9 +419,10 @@ fn a_robot_reaches_the_runner_that_serves_when_it_is_allowed() {
         TcpListener::bind("127.0.0.1:0").unwrap(),
         TcpListener::bind("127.0.0.1:0").unwrap(),
     );
-    let api = |listener: &TcpListener, held: &Arc<socket2::Socket>| Api {
-        reservation: Arc::downgrade(held),
-        ..offers(listener.local_addr().unwrap()).unwrap()
+    let api = |listener: &TcpListener, held: &Arc<socket2::Socket>| {
+        let mut fixed = offers(listener.local_addr().unwrap()).unwrap();
+        fixed.worker.0.reservation = Arc::downgrade(held);
+        fixed
     };
     let cache = cache();
     let (door, link) = lan(&cache, Some(api(&gone, &old)), false);
@@ -457,7 +462,7 @@ fn a_robot_reaches_the_runner_that_serves_when_it_is_allowed() {
     drop(new);
     let upgrade = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
     api_refusal(&request(&link, &upgrade), 503, "runner_unavailable");
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -477,7 +482,7 @@ fn a_failed_save_denies_the_visit_without_granting_or_stopping_the_server() {
     api_refusal(&failed, 403, "device_denied");
     assert!(!failed.contains("grants") && !failed.contains(&ROBOT.to_string()));
     assert!(!cache.join("serve/grants.json").exists());
-    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WS), None);
     let retry = asking(&door, || Ok(Some(Decision::Deny)), visit);
     api_refusal(&retry, 403, "device_denied");
     server.set_nonblocking(true).unwrap();
@@ -501,11 +506,11 @@ fn denied_and_expired_robot_upgrades_never_reach_the_runner() {
         let started = Instant::now();
         api_refusal(&visit(), 403, "device_denied");
         assert!(started.elapsed() >= ASKING);
-        assert_eq!(door.asks.next(), Some(first));
+        assert_eq!(door.console.asks.next(), Some(first));
         door.settle(first, &AtomicBool::new(false), || Ok(Some(Decision::Deny)))
             .unwrap();
         assert!(replies.recv().unwrap().is_none());
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
 
         // A key read across the deadline must not count as a decision.
         let expired = asking(
@@ -518,13 +523,13 @@ fn denied_and_expired_robot_upgrades_never_reach_the_runner() {
         );
         api_refusal(&expired, 403, "device_denied");
         let robot = Robot::realtime(ROBOT, encrypted);
-        assert_eq!(door.approvals.get(robot), None);
+        assert_eq!(door.console.approvals.get(robot), None);
 
         let denied = asking(&door, || Ok(Some(Decision::Deny)), visit);
         api_refusal(&denied, 403, "device_denied");
-        assert_eq!(door.approvals.get(robot), Some(Decision::Deny));
+        assert_eq!(door.console.approvals.get(robot), Some(Decision::Deny));
         api_refusal(&visit(), 403, "device_denied");
-        assert!(door.asks.is_empty());
+        assert!(door.console.asks.is_empty());
     }
     assert!(!cache.join("serve/grants.json").exists());
     server.set_nonblocking(true).unwrap();
@@ -575,7 +580,7 @@ fn a_late_answer_cannot_authorize_or_refuse_a_new_robot_upgrade() {
                 if let Some(back) = &mut back {
                     back.write_all(head.as_bytes())?;
                     let until = Instant::now() + Duration::from_secs(5);
-                    while door.asks.next().is_none_or(|q| q == old) {
+                    while door.console.asks.next().is_none_or(|q| q == old) {
                         assert!(Instant::now() < until, "Reused an abandoned prompt");
                         thread::sleep(Duration::from_millis(2));
                     }
@@ -583,7 +588,7 @@ fn a_late_answer_cannot_authorize_or_refuse_a_new_robot_upgrade() {
                 Ok(Some(answer))
             })
             .unwrap();
-            assert_eq!(door.approvals.get(old.1), None);
+            assert_eq!(door.console.approvals.get(old.1), None);
             if let Some(back) = back {
                 let fresh = question(&door);
                 assert_eq!(fresh.1, old.1);
@@ -592,7 +597,7 @@ fn a_late_answer_cannot_authorize_or_refuse_a_new_robot_upgrade() {
                     .unwrap();
                 api_refusal(&exchange(back, ""), 403, "device_denied");
             }
-            assert!(door.asks.is_empty());
+            assert!(door.console.asks.is_empty());
         }
     }
     assert!(!cache.join("serve/grants.json").exists());
@@ -614,7 +619,7 @@ fn a_robot_without_the_key_talks_once_the_person_lets_it_in() {
     let mut socket = asking(
         &door,
         || {
-            while door.asks.pending().front().unwrap().waiting.len() < 2 {
+            while door.console.asks.pending().front().unwrap().waiting.len() < 2 {
                 thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(question(&door), initial);
@@ -626,7 +631,7 @@ fn a_robot_without_the_key_talks_once_the_person_lets_it_in() {
     .unwrap();
     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
     drop(socket);
-    assert_eq!(door.approvals.get(WS), Some(Decision::Remember));
+    assert_eq!(door.console.approvals.get(WS), Some(Decision::Remember));
 
     // A later start lets it in without asking. The page still needs the key.
     let (door, later) = lan(&cache, offers(api), false);
@@ -634,7 +639,7 @@ fn a_robot_without_the_key_talks_once_the_person_lets_it_in() {
     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
     assert_eq!(status(realtime(&later, "", None, None)), 409);
     assert_eq!(status(realtime(&later, "", None, SITE)), 403);
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -653,7 +658,7 @@ fn robot_questions_warn_before_consent_and_ignore_split_cursor_reports() {
     assert!(ws.contains("Others on the network may hear") && ws.contains("Prefer WSS"));
     assert!(!wss.contains("unencrypted"));
     let mut input = approval::Input::default();
-    let mut read = |keys: &[u8]| input.read(keys, false, |_| false).decision();
+    let mut read = |keys: &[u8]| input.read(keys, |_| false).decision();
     for report in [
         b"\x1b[20;10R".as_slice(),
         b"\x9b20;10R",
@@ -669,7 +674,7 @@ fn robot_questions_warn_before_consent_and_ignore_split_cursor_reports() {
     assert_eq!(read(b"yR"), Some(Decision::UntilExit));
     assert_eq!(read(b"r"), Some(Decision::Remember));
     assert_eq!(
-        input.read(b"LR1\r\x03", true, |_| panic!("Ctrl+C takes precedence")),
+        input.read(b"LR1\r\x03", |_| panic!("Ctrl+C takes precedence")),
         Key::Plain(b'\x03')
     );
 }
@@ -688,16 +693,14 @@ fn thirty_two_connections_are_answered_and_the_next_is_closed_until_one_ends() {
     let address = listener.local_addr().unwrap();
     let cache = cache();
     let key = "k".repeat(32);
-    let api = offers(model_server()).unwrap();
-    let links = plain_links(format!("http://{address}/#{key}"), key.clone(), &api, false);
-    let service = Service::Modular(api);
+    let links = plain_links(format!("http://{address}/#{key}"));
     let door = Door::listen(
         listener,
         &cache,
         key,
         false,
         None,
-        service,
+        echo(),
         accept,
         false,
         links,
@@ -761,7 +764,7 @@ fn stopping_boubou_discards_pending_approvals_without_waiting_for_a_key() {
     door.wait(&stopped, || panic!("Kept waiting")).unwrap();
     // Stopping is not a denial, and admits no one new.
     api_refusal(&exchange(robot, ""), 503, "shutting_down");
-    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WS), None);
     let refused = TcpStream::connect(address(&link)).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
     fs::remove_dir_all(cache).unwrap();
@@ -778,6 +781,6 @@ fn stopping_while_the_runner_is_replaced_discards_pending_approvals() {
     let reply = door.close_on_stop(&AtomicBool::new(true), || exchange(robot, ""));
     api_refusal(&reply, 503, "shutting_down");
     assert!(began.elapsed() < ASKING, "The question stayed open");
-    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.console.approvals.get(WS), None);
     fs::remove_dir_all(cache).unwrap();
 }

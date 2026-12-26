@@ -1,14 +1,14 @@
-//! `boubou` on macOS and Linux: serves a model to apps, prepares and checks models, and keeps
-//! cloned voices.
+//! `boubou` on macOS and Linux: serves models to apps, prepares and checks them, and keeps cloned
+//! voices.
 
 use crate::{
-    listener::{self, Listen},
-    progress, serve,
+    models::{self, Model},
+    progress,
 };
 use anyhow::{Context, Result, ensure};
 use boubou_runtime::{
-    Cancelled,
-    profiles::{self, Model},
+    Cancelled, profiles,
+    progress::Part,
     voices::{self as library, quality},
 };
 use boubou_server::host as modular;
@@ -16,15 +16,13 @@ use clap::{
     CommandFactory, FromArgMatches, Parser, Subcommand,
     builder::{PossibleValuesParser, TypedValueParser},
 };
-use crossterm::terminal;
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 #[derive(Parser)]
@@ -44,119 +42,20 @@ struct Cli {
     command: Option<Action>,
 }
 
-/// The operations that `serve --apis` names, in any order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ServeApis {
-    realtime: bool,
-    speech: bool,
-    transcription: bool,
-}
-
-impl std::str::FromStr for ServeApis {
-    type Err = String;
-
-    fn from_str(list: &str) -> Result<Self, String> {
-        let mut apis = Self::default();
-        for name in list.split(',') {
-            let named = match name {
-                "realtime" => &mut apis.realtime,
-                "speech" => &mut apis.speech,
-                "transcription" => &mut apis.transcription,
-                _ => {
-                    return Err(
-                        "list realtime, speech and transcription, as in realtime,speech".into(),
-                    );
-                }
-            };
-            if std::mem::replace(named, true) {
-                return Err(format!("{name} is listed twice"));
-            }
-        }
-        Ok(apis)
-    }
-}
-
-impl std::fmt::Display for ServeApis {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let names = [
-            (self.realtime, "realtime"),
-            (self.speech, "speech"),
-            (self.transcription, "transcription"),
-        ];
-        let named: Vec<_> = names
-            .iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, name)| *name)
-            .collect();
-        f.write_str(&named.join(","))
-    }
-}
-
-/// The model IDs this build serves. A test build has no package beside it, so it takes the
-/// catalog's.
-fn model_ids() -> Vec<&'static str> {
-    if cfg!(test) {
-        return profiles::catalog().profiles.clone();
-    }
-    Model::all().map(Model::id).collect()
-}
-
-fn model_parser() -> impl TypedValueParser<Value = Model> {
-    let ids = model_ids();
-    PossibleValuesParser::new(ids.clone()).map(move |id| {
-        let known = ids.iter().copied().find(|known| *known == id);
-        Model(known.expect("validated model ID"))
+pub(crate) fn model_parser() -> impl TypedValueParser<Value = Model> {
+    PossibleValuesParser::new(models::supported().map(Model::id)).map(|id| {
+        models::supported()
+            .find(|model| model.id() == id)
+            .expect("validated model ID")
     })
 }
 
 #[derive(Subcommand)]
 enum Action {
-    /// List conversation presets. Apps discover standalone models at /v1/models.
+    /// List the models that pull and doctor take. Apps discover every model at /v1/models.
     List,
-    /// Run the local server for apps, or talk with a model through a browser page, on this
-    /// computer or a phone on the same Wi-Fi.
-    Serve {
-        /// The model to talk with. Without one, Boubou runs as a service for apps on this
-        /// computer, as with --headless, and loads no model at start.
-        #[arg(value_parser = model_parser())]
-        model: Option<Model>,
-        /// Limit the service to speech, transcription or both, separated by commas.
-        /// Apps name the model in each request. For a conversation preset, include
-        /// realtime and any file operations you want to offer beside it.
-        #[arg(long, value_name = "LIST")]
-        apis: Option<ServeApis>,
-        /// Use cached assets only. Never download.
-        #[arg(long)]
-        offline: bool,
-        #[command(flatten)]
-        listen: Listen,
-        /// Use a built-in voice for apps and phones. With a cloned voice, only model listing
-        /// and file transcription are available. Qwen3-TTS has aiden, ryan, ono_anna,
-        /// sohee, vivian, serena, uncle_fu, dylan and eric; Kokoro has af_heart, ef_dora,
-        /// jf_alpha and 51 more, each speaking the language its first letter names; KittenTTS
-        /// has bella, jasper, luna, bruno, rosie, hugo, kiki and leo; Supertonic has m1 to m5
-        /// and f1 to f5; Pocket TTS has alba, marius, lola and 24 more, each speaking the
-        /// config's language; Phonon has zoey, miles, old-mortlake and 34 more.
-        #[arg(long)]
-        voice: Option<String>,
-        /// Also let every app with the key read text aloud in this cloned voice, until you press
-        /// W or Boubou stops. Apps see a random ID instead of its name. Needs a Qwen3-TTS model
-        /// on Apple Silicon.
-        #[arg(long, value_name = "NAME")]
-        share_voice: Option<String>,
-        /// The language to talk in, as a code such as fr, for a model whose voices speak
-        /// several: Supertonic, in 24 European languages, and Qwen3-TTS, in zh, en, ja, ko, de,
-        /// fr, ru, pt, es and it.
-        #[arg(long)]
-        language: Option<String>,
-        /// Prepare the optional local action model (about 600 MB). Sessions must still opt in.
-        #[arg(long)]
-        decision_model: bool,
-        /// Speech-to-speech options that replace a modular model's own, such as
-        /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        pipeline: Vec<String>,
-    },
+    /// Run the local server for apps.
+    Serve(models::Serve),
     /// Clone a voice on a page in your browser, from a recording or a clip. It stays on this
     /// Mac. boubou voices lists the commands that use it.
     Clone,
@@ -196,14 +95,15 @@ enum Action {
               conflicts_with_all = ["folder", "export", "import", "check"])]
         prepare: Option<String>,
     },
-    /// Download and verify the selected model and its inference backend.
+    /// Download and verify the selected model and what runs it.
     Pull {
         #[arg(value_parser = model_parser())]
         model: Model,
+        /// Use cached assets only. Never download.
         #[arg(long)]
         offline: bool,
     },
-    /// Show the selected profile and verify cached assets without networking.
+    /// Show the selected model and verify its cached files without networking.
     Doctor {
         #[arg(value_parser = model_parser())]
         model: Model,
@@ -256,26 +156,8 @@ fn shared_flag(
     Ok(flag)
 }
 
-/// What `boubou serve` prints once it is ready, and how it waits: see [`listener`].
-struct Listener;
-
-impl modular::Front for Listener {
-    fn announce(&self, door: &serve::Door) -> Result<()> {
-        listener::announce(door)
-    }
-
-    fn wait(
-        &self,
-        door: &serve::Door,
-        stopped: &AtomicBool,
-        idle: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<()> {
-        listener::wait(door, stopped, idle)
-    }
-}
-
 /// A service manager's stop request is how a service is meant to end.
-fn stopped_cleanly(result: Result<()>) -> Result<()> {
+pub(crate) fn stopped_cleanly(result: Result<()>) -> Result<()> {
     result.or_else(|error| {
         if error.is::<Cancelled>() {
             Ok(())
@@ -287,22 +169,12 @@ fn stopped_cleanly(result: Result<()>) -> Result<()> {
 
 fn run() -> Result<()> {
     let cli = Cli::from_arg_matches(&command_line().get_matches()).unwrap_or_else(|e| e.exit());
-    validate_serve_apis(
-        &cli,
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-    )?;
-    let shared = shared_voice(
-        &cli,
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-    )?;
     let Some(command) = cli.command else {
         command_line().print_help()?;
         println!();
         return Ok(());
     };
     let (cache_dir, voices_dir) = (cli.cache_dir, cli.voices_dir);
-    // Opening the library can move old recordings out of the cache.
     if let Action::Voices {
         inspect: Some(name),
         json,
@@ -314,56 +186,28 @@ fn run() -> Result<()> {
     let cache = cache_dir
         .or_else(|| dirs::cache_dir().map(|p| p.join("boubou")))
         .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
-    let needs_library = match &command {
-        Action::Serve {
-            apis: Some(apis), ..
-        } if !apis.realtime => false,
-        Action::Serve { model: None, .. } => false,
-        Action::Serve {
-            model: Some(model),
-            voice,
-            ..
-        } => model.library_voice(voice.as_deref()),
-        _ => true,
-    };
-    if needs_library {
-        library::open(&cache, voices_dir)?;
-    }
-    if let Action::Serve {
-        model: Some(model),
-        voice,
-        decision_model: true,
-        ..
-    } = &command
-    {
-        ensure!(
-            !model.library_voice(voice.as_deref()),
-            "--decision-model requires Realtime with a built-in voice."
-        );
+    if matches!(command, Action::Clone | Action::Voices { .. }) {
+        library::open(voices_dir)?;
     }
     match command {
         Action::List => {
-            for model in Model::all() {
+            for model in models::supported() {
                 println!("{}", model.id());
             }
             Ok(())
         }
-        Action::Doctor { model } => modular::doctor(model.id(), &cache),
+        Action::Serve(serve) => serve.run(&cache),
+        Action::Pull { model, offline } => models::pull(model, &cache, offline),
+        Action::Doctor { model } => models::doctor(model, &cache),
         Action::Clone => {
             ensure!(
                 cfg!(target_os = "macos") && modular::packaged(),
                 "Cloning a voice needs Qwen3-TTS, on a Mac with Apple silicon."
             );
-            let clone = Model(modular::CLONE);
+            let clone = profiles::Model(modular::CLONE);
             let voices = modular::Voices::local(clone.id(), None, &cache);
-            let _checklist = checklist(
-                "boubou clone".to_owned(),
-                clone,
-                &voices,
-                &cache,
-                true,
-                false,
-            );
+            let command = "boubou clone".to_owned();
+            let _checklist = checklist(command, clone, &voices, &cache, true, None);
             crate::clone::clone(&cache, &library::folder(&cache), &voices)
         }
         Action::Voices {
@@ -392,243 +236,22 @@ fn run() -> Result<()> {
             &names,
             json,
         ),
-        Action::Pull { model, offline } => {
-            let voices = modular::Voices::local(model.id(), None, &cache);
-            let _checklist = checklist(
-                format!("boubou pull {}", model.id()),
-                model,
-                &voices,
-                &cache,
-                false,
-                false,
-            );
-            modular::prepare(model.id(), &voices, &cache, offline)?;
-            let ready = format!("{0} is ready. Run: boubou serve {0} --offline", model.id());
-            if !progress::finish(&ready) {
-                eprintln!("{ready}");
-            }
-            Ok(())
-        }
-        Action::Serve {
-            model,
-            apis,
-            offline,
-            listen,
-            voice,
-            share_voice: _,
-            language,
-            decision_model,
-            pipeline,
-        } => {
-            let stopped = interrupted()?;
-            let files = apis.map(|apis| serve::Beside {
-                speech: apis.speech,
-                transcription: apis.transcription,
-            });
-            let options = listen.options(offline, files);
-            let Some(model) = model else {
-                return stopped_cleanly(boubou_server::local::serve(
-                    &cache, offline, &options, &stopped,
-                ));
-            };
-            if apis.is_some_and(|apis| !apis.realtime) {
-                options.check(&cache, true)?;
-                return stopped_cleanly(modular::serve_transcription(
-                    &cache, offline, &options, &stopped, &Listener,
-                ));
-            }
-            let headless = listen.headless();
-            ensure!(
-                headless || io::stdin().is_terminal(),
-                "boubou serve needs a terminal. To run it as a service, add --headless."
-            );
-            let command = if model.library_voice(voice.as_deref()) {
-                format!("Starting {} with a private voice", model.id())
-            } else if shared.is_some() {
-                format!("Starting {} with a shared private voice", model.id())
-            } else {
-                format!(
-                    "boubou serve {}{}{}{}",
-                    model.id(),
-                    apis.map_or_else(String::new, |apis| format!(" --apis {apis}")),
-                    voice_options(&voice, &language),
-                    listen.command_flags(offline)
-                )
-            };
-            let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
-            let voices =
-                modular::Voices::serve(model, voice, language.as_deref(), &pipeline, &cache);
-            let voices = match &shared {
-                Some(shared) => voices.share(model.id(), shared)?,
-                None => voices,
-            };
-            ensure!(
-                apis.is_none() || voices.public.is_some(),
-                "--apis with realtime requires a built-in voice."
-            );
-            options.check(&cache, headless)?;
-            let _checklist = checklist(command, model, &voices, &cache, true, decision_model);
-            let result = modular::serve(
-                model.id(),
-                &cache,
-                offline,
-                &options,
-                decision_model,
-                &voices,
-                language.is_some(),
-                &pipeline,
-                &stopped,
-                &Listener,
-            );
-            if headless {
-                stopped_cleanly(result)
-            } else {
-                result
-            }
-        }
     }
 }
 
-fn validate_serve_apis(cli: &Cli, apple_silicon: bool, linux_x86_64: bool) -> Result<()> {
-    let Some(Action::Serve {
-        model,
-        apis,
-        voice,
-        language,
-        share_voice,
-        decision_model,
-        pipeline,
-        ..
-    }) = &cli.command
-    else {
-        return Ok(());
-    };
-    let Some(model) = model else {
-        ensure!(
-            apis.is_none_or(|apis| !apis.realtime)
-                && voice.is_none()
-                && language.is_none()
-                && share_voice.is_none()
-                && !decision_model
-                && pipeline.is_empty(),
-            "boubou serve without a model accepts only listener options, --offline and file \
-             operations in --apis."
-        );
-        ensure!(
-            apis.is_none() || apple_silicon || linux_x86_64,
-            "File APIs require Apple Silicon or x86-64 Linux."
-        );
-        return Ok(());
-    };
-    ensure!(
-        !pipeline
-            .iter()
-            .any(|arg| arg == "--apis" || arg.starts_with("--apis=")),
-        "Put --apis before pipeline options."
-    );
-    let Some(apis) = apis else {
-        return Ok(());
-    };
-    if apis.realtime {
-        // The same service as without --apis, so the same models, voices and options.
-        ensure!(
-            !model.library_voice(voice.as_deref()),
-            "--apis {apis} requires a built-in voice."
-        );
-        return Ok(());
-    }
-    ensure!(
-        !apis.speech,
-        "Run `boubou serve --apis {apis}` without a model. Send the model with each request."
-    );
-    let profile = if apple_silicon {
-        modular::WHISPER_PROFILE
-    } else {
-        modular::POCKET_SPEECH_PROFILE
-    };
-    ensure!(
-        apple_silicon || linux_x86_64,
-        "--apis {apis} requires Apple Silicon or x86-64 Linux."
-    );
-    ensure!(
-        model.id() == profile,
-        "--apis {apis} requires model {profile}."
-    );
-    ensure!(
-        voice.is_none() && language.is_none() && !decision_model && pipeline.is_empty(),
-        "--apis {apis} cannot use --voice, --language, --decision-model, or pipeline options."
-    );
-    Ok(())
-}
-
-/// Checks everything that `--share-voice` needs before any download, and reads the voice it names.
-fn shared_voice(cli: &Cli, apple_silicon: bool) -> Result<Option<library::Pinned>> {
-    // A serve without a model has already refused --share-voice and pipeline options.
-    let Some(Action::Serve {
-        model: Some(model),
-        apis,
-        listen,
-        voice,
-        share_voice,
-        pipeline,
-        ..
-    }) = &cli.command
-    else {
-        return Ok(None);
-    };
-    const PIPELINE: &str = "--share-voice cannot be combined with pipeline options.";
-    let Some(name) = share_voice else {
-        // After a pipeline option it would reach the runner, which prints what it does not know.
-        ensure!(
-            !pipeline
-                .iter()
-                .any(|arg| arg == "--share-voice" || arg.starts_with("--share-voice=")),
-            PIPELINE
-        );
-        return Ok(None);
-    };
-    ensure!(
-        apple_silicon && modular::base(model.id()).is_some(),
-        "--share-voice needs a Qwen3-TTS model on a Mac with Apple silicon."
-    );
-    ensure!(
-        !listen.headless(),
-        "A service cannot share a private voice, because it would share it again after every restart. Run boubou serve in a terminal with --share-voice."
-    );
-    ensure!(
-        apis.is_none_or(|apis| apis.speech),
-        "--share-voice needs speech in --apis."
-    );
-    ensure!(
-        !model.library_voice(voice.as_deref()),
-        "--share-voice needs a built-in default voice. Remove --voice or name a built-in one."
-    );
-    ensure!(pipeline.is_empty(), PIPELINE);
-    library::read(cli.voices_dir.clone(), name).map(Some)
-}
-
-/// How a command names the voice and the language it was given.
-fn voice_options(voice: &Option<String>, language: &Option<String>) -> String {
-    let voice = voice.iter().map(|voice| format!(" --voice {voice}"));
-    let language = language.iter().map(|code| format!(" --language {code}"));
-    voice.chain(language).collect()
-}
-
-/// The startup checklist for `serve`, `pull` and `clone` on a terminal. Its first step names this
-/// computer and compares its memory with the model's estimate, before anything is downloaded.
-fn checklist(
+/// The startup checklist for a packaged profile on a terminal. Its first step names this computer
+/// and compares its memory with the model's estimate, before anything is downloaded.
+pub(crate) fn checklist(
     command: String,
-    model: Model,
+    model: profiles::Model,
     voices: &modular::Voices,
     cache: &Path,
     start: bool,
-    decision_model: bool,
+    extra: Option<Part>,
 ) -> Option<progress::Checklist> {
     const GIB: f64 = (1u64 << 30) as f64;
     let mut parts = modular::parts(model.id(), voices, cache).unwrap_or_default();
-    if decision_model {
-        parts.push(modular::decision_part(cache));
-    }
+    parts.extend(extra);
     #[cfg(target_os = "macos")]
     let os = modular::macos_version().map_or_else(
         |_| "macOS".to_owned(),
@@ -655,56 +278,9 @@ fn checklist(
     progress::Checklist::begin(command, check, parts, start)
 }
 
-/// Waits up to `timeout` and returns whether the terminal has input, failing once it closes.
-pub fn terminal_input(timeout: Duration) -> Result<bool> {
-    let mut input = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let millis = timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
-    if unsafe { libc::poll(&mut input, 1, millis) } <= 0 {
-        // Timed out, or a signal interrupted the wait; callers check their cancellation flags.
-        return Ok(false);
-    }
-    let mut pending: libc::c_int = 0;
-    ensure!(
-        input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
-            && unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut pending) } == 0
-            && pending > 0,
-        "The terminal closed."
-    );
-    Ok(true)
-}
-
-/// The terminal in raw mode, so that one key answers a question, until this is dropped.
-pub struct Terminal;
-
-impl Terminal {
-    pub fn enter() -> Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-        let _ = writeln!(io::stderr());
-    }
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::fs;
-
-    fn validate_serve_apis(cli: &Cli, apple_silicon: bool) -> Result<()> {
-        super::validate_serve_apis(cli, apple_silicon, false)
-    }
-
-    /// A model every catalog has.
-    const KOKORO: &str = "kokoro:82m";
 
     #[test]
     fn the_stop_source_is_installed_once_and_every_caller_shares_its_flag() {
@@ -730,598 +306,48 @@ pub(crate) mod tests {
         assert!(stopped.is::<Cancelled>());
     }
 
-    /// Set in the process that a terminal test starts for itself.
-    pub(crate) const TERMINAL_CHILD: &str = "BOUBOU_TEST_HANGUP";
-
-    /// Close a real terminal under a separate process, without a controlling-terminal SIGHUP
-    /// to hide a stuck reader. The child must leave through the hang-up error, not a signal.
-    pub(crate) fn hang_up(test: &str, ready: &str, run: impl FnOnce() -> Result<()>) {
-        hang_up_with_input(test, b"", &[(ready, b"")], run);
-    }
-
-    pub(crate) fn hang_up_with_input(
-        test: &str,
-        input: &[u8],
-        replies: &[(&str, &[u8])],
-        run: impl FnOnce() -> Result<()>,
-    ) {
-        use std::{
-            io::{BufRead, BufReader, Read},
-            os::{
-                fd::{AsRawFd, FromRawFd, OwnedFd},
-                unix::net::UnixStream,
-            },
-            process::{Command, Stdio},
-        };
-        if std::env::var(TERMINAL_CHILD).as_deref() == Ok(test) {
-            let error = run().unwrap_err();
-            assert!(
-                error.to_string().contains("The terminal closed"),
-                "{error:#}"
-            );
-            return;
-        }
-        let (mut master, mut slave) = (-1, -1);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
-        let (master, slave) =
-            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        for fd in [&master, &slave] {
-            assert_eq!(
-                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
-                0
-            );
-        }
-        let mut master = fs::File::from(master);
-        master.write_all(input).unwrap();
-        let (capture, log) = UnixStream::pair().unwrap();
-        capture
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        let mut lines = BufReader::new(capture);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env(TERMINAL_CHILD, test)
-            .stdin(slave)
-            .stdout(Stdio::null())
-            .stderr(OwnedFd::from(log))
-            .spawn()
-            .unwrap();
-        let mut output = String::new();
-        let result = (|| -> io::Result<()> {
-            for &(ready, keys) in replies {
-                while !output.contains(ready) {
-                    if lines.read_line(&mut output)? == 0 {
-                        return Err(io::Error::other("child exited before reading keys"));
-                    }
-                }
-                master.write_all(keys)?;
-            }
-            drop(master);
-            lines.read_to_string(&mut output)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait().unwrap();
-        assert!(
-            result.is_ok() && status.success(),
-            "{test}: {result:?}, {status}\n{output}"
-        );
-    }
-
     #[test]
-    fn waiting_for_a_key_ends_when_the_terminal_closes() {
-        hang_up(
-            "unix::tests::waiting_for_a_key_ends_when_the_terminal_closes",
-            "waiting for a key",
-            || {
-                eprintln!("waiting for a key");
-                while !terminal_input(Duration::from_millis(20))? {}
-                anyhow::bail!("A key arrived from a terminal that sent none.")
-            },
-        );
-    }
-
-    #[test]
-    fn retired_commands_and_options_are_gone() {
-        for line in [
-            &["boubou", "run", KOKORO][..],
-            &["boubou", "ask", KOKORO, "photo.png", "What is here?"],
-            &["boubou", "devices"],
-        ] {
-            let error = Cli::try_parse_from(line).err().unwrap();
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::InvalidSubcommand,
-                "{line:?}"
-            );
-        }
-        for option in ["--wyoming-port", "--manual", "--input", "--game-folder"] {
-            let line = ["boubou", "serve", KOKORO, option, "1"];
-            let cli = Cli::try_parse_from(line).unwrap();
-            // Unknown options after the model are the pipeline's, never Boubou's.
-            let Some(Action::Serve { pipeline, .. }) = cli.command else {
-                unreachable!()
-            };
-            assert_eq!(pipeline, [option, "1"]);
-        }
-        assert!(Cli::try_parse_from(["boubou", "doctor"]).is_err());
-    }
-
-    #[test]
-    fn model_name_matches_the_catalog_and_only_serve_may_omit_it() {
-        for command in ["serve", "pull", "doctor"] {
-            for &id in &profiles::catalog().profiles {
-                let cli = Cli::try_parse_from(["boubou", command, id]).unwrap();
-                let selected = match cli.command.unwrap() {
-                    Action::Serve {
-                        model: Some(model), ..
-                    }
-                    | Action::Pull { model, .. }
-                    | Action::Doctor { model } => model,
-                    _ => unreachable!(),
+    fn pull_and_doctor_take_every_listed_model_and_need_one() {
+        for command in ["pull", "doctor"] {
+            for listed in models::supported() {
+                let cli = Cli::try_parse_from(["boubou", command, listed.id()]).unwrap();
+                let (Some(Action::Pull { model, .. }) | Some(Action::Doctor { model })) =
+                    cli.command
+                else {
+                    unreachable!()
                 };
-                assert_eq!(selected.id(), id);
+                assert_eq!(model.id(), listed.id());
             }
-            assert_eq!(
-                Cli::try_parse_from(["boubou", command]).is_ok(),
-                command == "serve"
-            );
-            assert!(Cli::try_parse_from(["boubou", command, "LFM3-Audio-2B"]).is_err());
+            assert!(Cli::try_parse_from(["boubou", command]).is_err());
             assert!(Cli::try_parse_from(["boubou", command, "other"]).is_err());
         }
     }
 
     #[test]
-    fn decision_model_is_an_explicit_host_option() {
-        let parse = |extra: &[&str]| {
-            let args = ["boubou", "serve", KOKORO]
-                .into_iter()
-                .chain(extra.iter().copied());
-            match Cli::try_parse_from(args).unwrap().command.unwrap() {
-                Action::Serve {
-                    decision_model,
-                    pipeline,
-                    ..
-                } => (decision_model, pipeline),
-                _ => unreachable!(),
-            }
+    fn the_example_service_file_starts_a_headless_offline_serve() {
+        // Each file is for one platform, whose own command line has to accept it.
+        let line: Vec<_> = if cfg!(target_os = "macos") {
+            let plist = include_str!("service/com.runboubou.boubou.plist");
+            let (_, arguments) = plist.split_once("<key>ProgramArguments</key>").unwrap();
+            let (arguments, _) = arguments.split_once("</array>").unwrap();
+            arguments
+                .split("<string>")
+                .skip(1)
+                .map(|item| item.split_once("</string>").unwrap().0)
+                .collect()
+        } else {
+            include_str!("service/boubou.service")
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStart="))
+                .unwrap()
+                .split_whitespace()
+                .collect()
         };
-        assert_eq!(parse(&["--offline"]), (false, vec![]));
-        let (enabled, pipeline) = parse(&["--decision-model", "--offline", "--stt", "whisper"]);
-        assert!(enabled);
-        assert_eq!(pipeline, ["--stt", "whisper"]);
-    }
-
-    #[test]
-    fn serve_without_a_model_accepts_listener_options_and_file_filters() {
-        let parse = |args: &[&str]| Cli::try_parse_from(["boubou", "serve"].iter().chain(args));
-        for args in [
-            &[] as &[&str],
-            &["--offline", "--port", "3000", "--require-key"],
-            &["--headless", "--lan"],
-            &["--apis", "speech"],
-            &["--apis", "transcription"],
-            &["--apis", "speech,transcription"],
-            &["--apis=transcription,speech", "--offline"],
-        ] {
-            let cli = parse(args).unwrap();
-            assert!(
-                matches!(cli.command, Some(Action::Serve { model: None, .. })),
-                "{args:?}"
-            );
-            for (mac, linux) in [(true, false), (false, true), (false, false)] {
-                assert!(
-                    super::validate_serve_apis(&cli, mac, linux).is_ok()
-                        == (mac || linux || !args.iter().any(|arg| arg.starts_with("--apis"))),
-                    "{args:?}"
-                );
-            }
-            assert!(super::shared_voice(&cli, true).unwrap().is_none());
-        }
-        // --lan still needs --headless, as with a model.
-        assert!(parse(&["--lan"]).is_err());
-        let refused = "boubou serve without a model accepts only listener options, --offline and file \
-                       operations in --apis.";
-        let mut pipeline = parse(&[KOKORO, "--stt", "whisper"]).unwrap();
-        let Some(Action::Serve { model, .. }) = &mut pipeline.command else {
-            unreachable!()
+        assert!(line[0].ends_with("/boubou"), "{line:?}");
+        let cli = Cli::try_parse_from(&line).unwrap();
+        let Some(Action::Serve(serve)) = cli.command else {
+            panic!("{line:?}")
         };
-        *model = None;
-        for cli in [
-            parse(&["--apis", "speech", "--voice", "alba"]).unwrap(),
-            parse(&["--apis", "realtime"]).unwrap(),
-            parse(&["--voice", "alba"]).unwrap(),
-            parse(&["--language", "en"]).unwrap(),
-            parse(&["--share-voice", "granny"]).unwrap(),
-            parse(&["--decision-model"]).unwrap(),
-            pipeline,
-        ] {
-            let error = super::validate_serve_apis(&cli, true, false).unwrap_err();
-            assert_eq!(error.to_string(), refused);
-        }
-    }
-
-    #[test]
-    fn the_example_service_files_start_a_headless_offline_serve() {
-        let systemd = include_str!("service/boubou.service")
-            .lines()
-            .find_map(|line| line.strip_prefix("ExecStart="))
-            .unwrap()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let plist = include_str!("service/com.runboubou.boubou.plist");
-        let (_, arguments) = plist.split_once("<key>ProgramArguments</key>").unwrap();
-        let (arguments, _) = arguments.split_once("</array>").unwrap();
-        let launchd = arguments
-            .split("<string>")
-            .skip(1)
-            .map(|item| item.split_once("</string>").unwrap().0.to_owned())
-            .collect::<Vec<_>>();
-        for line in [systemd, launchd] {
-            assert!(line[0].ends_with("/boubou"), "{line:?}");
-            let cli = Cli::try_parse_from(&line).unwrap();
-            let Some(Action::Serve {
-                offline,
-                listen,
-                pipeline,
-                ..
-            }) = cli.command
-            else {
-                panic!("{line:?}")
-            };
-            assert!(
-                offline && listen.headless() && pipeline.is_empty(),
-                "{line:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn transcription_api_cli_validation() {
-        let parse = |extra: &[&str]| {
-            Cli::try_parse_from(
-                ["boubou", "serve", KOKORO]
-                    .into_iter()
-                    .chain(extra.iter().copied()),
-            )
-        };
-        let mut cli = parse(&[]).unwrap();
-        assert!(validate_serve_apis(&cli, false).is_ok());
-        assert!(
-            validate_serve_apis(
-                &parse(&["--stt", "whisper", "--language", "auto"]).unwrap(),
-                false
-            )
-            .is_ok()
-        );
-        for args in [
-            vec!["--apis", "invalid"],
-            vec!["--apis", "transcription", "--apis", "transcription"],
-            vec!["--apis"],
-        ] {
-            assert!(parse(&args).is_err(), "{args:?}");
-        }
-        cli = parse(&["--apis=transcription"]).unwrap();
-        assert!(
-            validate_serve_apis(&cli, false)
-                .unwrap_err()
-                .to_string()
-                .contains("Apple Silicon")
-        );
-        assert!(
-            validate_serve_apis(&cli, true)
-                .unwrap_err()
-                .to_string()
-                .contains(modular::WHISPER_PROFILE)
-        );
-        let cli = Cli::try_parse_from([
-            "boubou",
-            "serve",
-            modular::WHISPER_PROFILE,
-            "--apis",
-            "transcription",
-        ])
-        .unwrap();
-        assert!(validate_serve_apis(&cli, true).is_ok());
-        for args in [
-            vec!["--voice", "aiden"],
-            vec!["--language", "en"],
-            vec!["--decision-model"],
-            vec!["--stt", "whisper"],
-        ] {
-            let mut cli = parse(&[&["--apis", "transcription"][..], &args].concat()).unwrap();
-            let Some(Action::Serve { model, .. }) = &mut cli.command else {
-                unreachable!()
-            };
-            *model = Some(Model(modular::WHISPER_PROFILE));
-            assert!(
-                validate_serve_apis(&cli, true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("cannot use"),
-                "{args:?}"
-            );
-        }
-        for args in [
-            vec!["--stt", "whisper", "--apis", "transcription"],
-            vec!["--stt", "whisper", "--apis=transcription"],
-        ] {
-            assert!(
-                validate_serve_apis(&parse(&args).unwrap(), true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("before pipeline"),
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn file_filters_reject_ambiguous_lists_and_a_speech_preset() {
-        let parse = |args: &[&str]| Cli::try_parse_from(["boubou", "serve"].iter().chain(args));
-        for list in [
-            "",
-            "speech,speech",
-            "speech,,transcription",
-            "speech, transcription",
-            "Speech",
-        ] {
-            assert!(parse(&["--apis", list]).is_err(), "{list}");
-        }
-        assert!(parse(&["--apis", "speech", "--apis", "transcription"]).is_err());
-        let pocket = modular::POCKET_SPEECH_PROFILE;
-        for list in ["speech", "speech,transcription", "transcription,speech"] {
-            let cli = parse(&[pocket, "--apis", list]).unwrap();
-            for (mac, linux) in [(true, false), (false, true)] {
-                let error = super::validate_serve_apis(&cli, mac, linux).unwrap_err();
-                assert!(error.to_string().contains("without a model"));
-            }
-        }
-    }
-
-    #[test]
-    fn the_linux_transcription_preset_is_still_checked_before_startup() {
-        let parse = |extra: &[&str]| {
-            let args = [
-                "boubou",
-                "serve",
-                modular::POCKET_SPEECH_PROFILE,
-                "--apis",
-                "transcription",
-            ];
-            Cli::try_parse_from(args.iter().chain(extra)).unwrap()
-        };
-        let cli = parse(&[]);
-        assert!(super::validate_serve_apis(&cli, false, true).is_ok());
-        assert!(super::validate_serve_apis(&cli, false, false).is_err());
-        assert!(super::validate_serve_apis(&cli, true, false).is_err());
-        for option in [
-            &["--voice", "alba"][..],
-            &["--language", "en"],
-            &["--decision-model"],
-            &["--stt", "whisper"],
-        ] {
-            assert!(super::validate_serve_apis(&parse(option), false, true).is_err());
-        }
-    }
-
-    #[test]
-    fn apis_with_realtime_take_any_order_and_the_options_of_the_full_service() {
-        let parse = |model: &str, args: &[&str]| {
-            let line = ["boubou", "serve", model];
-            Cli::try_parse_from(line.iter().chain(args))
-        };
-        for (lists, name, speech, transcription) in [
-            (&["realtime"][..], "realtime", false, false),
-            (
-                &["realtime,speech", "speech,realtime"],
-                "realtime,speech",
-                true,
-                false,
-            ),
-            (
-                &["realtime,transcription", "transcription,realtime"],
-                "realtime,transcription",
-                false,
-                true,
-            ),
-            (
-                &[
-                    "realtime,speech,transcription",
-                    "realtime,transcription,speech",
-                    "speech,realtime,transcription",
-                    "speech,transcription,realtime",
-                    "transcription,realtime,speech",
-                    "transcription,speech,realtime",
-                ],
-                "realtime,speech,transcription",
-                true,
-                true,
-            ),
-        ] {
-            for list in lists {
-                let cli = parse(KOKORO, &["--apis", list]).unwrap();
-                let Some(Action::Serve {
-                    apis: Some(apis), ..
-                }) = &cli.command
-                else {
-                    unreachable!()
-                };
-                let expected = ServeApis {
-                    realtime: true,
-                    speech,
-                    transcription,
-                };
-                assert_eq!((*apis, apis.to_string().as_str()), (expected, name));
-                assert!(super::validate_serve_apis(&cli, false, false).is_ok());
-                for options in [
-                    &["--voice", "af_heart"][..],
-                    &["--language", "fr"],
-                    &["--decision-model"],
-                    &["--stt", "mlx-audio-whisper"],
-                ] {
-                    let args = [&["--apis", list], options].concat();
-                    let cli = parse(KOKORO, &args).unwrap();
-                    assert!(super::validate_serve_apis(&cli, true, false).is_ok());
-                }
-            }
-        }
-        let args = ["--apis", "speech,realtime", "--voice", "grandma"];
-        let cli = parse("qwen3-tts:0.6b-customvoice", &args).unwrap();
-        let error = super::validate_serve_apis(&cli, true, false).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "--apis realtime,speech requires a built-in voice."
-        );
-        for list in [
-            "realtime,realtime",
-            "realtime,",
-            ",realtime",
-            "realtime,phone",
-        ] {
-            assert!(parse(KOKORO, &["--apis", list]).is_err(), "{list}");
-        }
-    }
-
-    #[test]
-    fn sharing_a_voice_is_checked_before_anything_is_downloaded() {
-        let root = std::env::temp_dir().join(format!("boubou-share-voice-{}", std::process::id()));
-        let folder = root.join("voices");
-        library::keep(&folder, "granny", "en");
-        library::keep(&folder, "auntie", "yue");
-        let qwen = "qwen3-tts:0.6b-customvoice";
-        let check = |id: &'static str, mac: bool, args: &[&str]| {
-            let folder = folder.to_str().unwrap();
-            let line = ["boubou", "--voices-dir", folder, "serve", id];
-            let cli = Cli::try_parse_from(line.iter().chain(args)).unwrap();
-            super::shared_voice(&cli, mac)
-                .map(|voice| voice.map(|voice| voice.language.1))
-                .map_err(|error| format!("{error:#}"))
-        };
-        assert_eq!(check(qwen, true, &[]), Ok(None));
-        for args in [
-            &["--share-voice", "granny"][..],
-            &["--share-voice", "granny", "--voice", "ryan"],
-            &[
-                "--share-voice",
-                "granny",
-                "--apis",
-                "realtime,speech",
-                "--local",
-            ],
-        ] {
-            assert_eq!(check(qwen, true, args), Ok(Some("English")), "{args:?}");
-        }
-        assert_eq!(
-            check(qwen, true, &["--share-voice", "auntie"]),
-            Ok(Some("Cantonese"))
-        );
-
-        // Each line breaks its own rule and every later one, so this also checks the order.
-        let model = "--share-voice needs a Qwen3-TTS model on a Mac with Apple silicon.";
-        let headless = "A service cannot share a private voice, because it would share it again after every restart. Run boubou serve in a terminal with --share-voice.";
-        let speech = "--share-voice needs speech in --apis.";
-        let default =
-            "--share-voice needs a built-in default voice. Remove --voice or name a built-in one.";
-        let pipeline = "--share-voice cannot be combined with pipeline options.";
-        let missing = "Cannot find the voice recording. Check the name and folder: No such file or directory (os error 2)";
-        let all = [
-            "--share-voice=nobody",
-            "--headless",
-            "--apis=realtime",
-            "--voice=granny",
-            "--stt=whisper",
-        ];
-        let from = |first: usize| {
-            let mut args = all.to_vec();
-            args.drain(1..first);
-            args
-        };
-        for (id, mac, args, reason) in [
-            (qwen, false, from(1), model),
-            (KOKORO, true, from(1), model),
-            (qwen, true, from(1), headless),
-            (qwen, true, from(2), speech),
-            (qwen, true, from(3), default),
-            (qwen, true, from(4), pipeline),
-            (qwen, true, from(5), missing),
-            // The runner would show what follows its own options.
-            (
-                qwen,
-                true,
-                vec!["--stt", "a", "--share-voice", "granny"],
-                pipeline,
-            ),
-            (
-                qwen,
-                true,
-                vec!["--stt=a", "--share-voice=granny"],
-                pipeline,
-            ),
-        ] {
-            let error = check(id, mac, &args).unwrap_err();
-            assert_eq!(error, reason, "{args:?}");
-        }
-        for name in ["Granny", "ryan", "../granny"] {
-            let error = check(qwen, true, &["--share-voice", name]).unwrap_err();
-            assert!(!error.contains(name), "{error}");
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn pipeline_options_follow_the_model_and_boubou_options() {
-        let serve = |line: &str| match Cli::try_parse_from(line.split(' ')).unwrap().command {
-            Some(Action::Serve {
-                offline,
-                pipeline,
-                voice,
-                language,
-                ..
-            }) => (offline, pipeline.join(" "), voice, language),
-            _ => unreachable!(),
-        };
-        let id = KOKORO;
-        assert_eq!(
-            serve(&format!("boubou serve {id} --offline")),
-            (true, String::new(), None, None)
-        );
-        assert_eq!(
-            serve(&format!(
-                "boubou serve {id} --offline --stt whisper --language auto"
-            )),
-            (true, "--stt whisper --language auto".into(), None, None)
-        );
-        let line = format!("boubou serve {id} --voice ono_anna --stt whisper");
-        assert_eq!(
-            serve(&line),
-            (false, "--stt whisper".into(), Some("ono_anna".into()), None)
-        );
-        // Boubou's own --language comes before the pipeline's options; a later one is theirs.
-        let line = format!("boubou serve {id} --voice ryan --language de");
-        assert_eq!(serve(&line).3.as_deref(), Some("de"));
-        assert_eq!(serve(&line).1, "");
-        // The first pipeline option ends Boubou's own: a later --port goes to the pipeline.
-        assert_eq!(
-            serve(&format!(
-                "boubou serve {id} --port 3000 --tts kokoro --port 1"
-            ))
-            .1,
-            "--tts kokoro --port 1"
-        );
+        assert!(serve.offline && serve.listen.headless, "{line:?}");
     }
 }

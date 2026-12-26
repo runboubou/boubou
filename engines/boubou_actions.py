@@ -396,7 +396,7 @@ def snapshot(request, isolated, context_mark, event_mark, link):
               if getattr(response, key, None) is not None}
     tools, choice = effective(cfg.session, fields)
     if choice == "auto":
-        # Native MLX expects the SDK's function objects, not serialized dictionaries.
+        # The pinned handler of an ordinary reply expects the SDK's function objects, not dictionaries.
         tools = list(fields.get("tools", cfg.session.tools))
     decider = None
     current = None
@@ -704,21 +704,6 @@ def parse(text, tools, choice):
     return item
 
 
-def close_brackets(text):
-    """Add the closing brackets that an MLX decision left out before it ended by itself. The model servers
-    of the other runners do not let a decision end there. parse() still refuses everything else."""
-    # A number or an open bracket at the end does not show that its value is whole.
-    if not re.search(r'["\]}a-z]\s*\Z', text):
-        return text
-    missing = ""
-    for mark in re.findall(r'"(?:[^"\\]|\\.)*"?|[][{}]', text, re.S):
-        if mark in ("{", "["):
-            missing = ("}" if mark == "{" else "]") + missing
-        elif mark in ("}", "]"):
-            missing = missing[1:]
-    return text + missing
-
-
 # The start of a spoken decision, with whole JSON characters only.
 _SPOKEN_START = re.compile(r'\s*\{\s*"\?(?:"\s*:\s*"((?:[^"\\]|\\(?:u[0-9a-fA-F]{4}|[^u]))*))?')
 
@@ -747,16 +732,6 @@ def _requested_limit(config, response):
 def requested_tokens(config, response):
     requested = _requested_limit(config, response)
     return requested if type(requested) is int and requested > 0 else None
-
-
-def mlx_budget(config, response, default):
-    """The tokens to keep free for a Mac reply in words, and the most it can use. The second is None
-    when that is the rest of the context."""
-    if (requested := requested_tokens(config, response)) is not None:
-        return requested, requested
-    # The owner's own runner options can remove the default limit with -1.
-    endless = _requested_limit(config, response) == "inf" or default <= 0
-    return max(1, default), None if endless else default
 
 
 def context_budget(config, default):
@@ -896,7 +871,7 @@ def _prompt(model, chat, choice):
     for i, item in enumerate(items):
         if i and item.get("role") == "system":
             # speech-to-speech keeps this message in its place, which the template also refuses.
-            # Send the text that it gives an MLX model.
+            # Send it in the user form that speech-to-speech gives a local model.
             text = " ".join(part["text"] for part in item["content"])
             items[i] = {"type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": f"[System message]\n{text}\n[/System message]"}]}
@@ -916,13 +891,6 @@ def _decision_input(items):
         if item.get("type") == "function_call_output":
             text = _context({"output": item["output"]})
             item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
-        elif item.get("role") == "tool":
-            item = {"role": "user", "content": _context({"output": item["content"]})}
-        elif item.get("role") == "assistant" and item.get("tool_calls"):
-            # MLX combines spoken text and function calls in one message.
-            if not item.get("content"):
-                continue
-            item = {"role": "assistant", "content": item["content"]}
         messages.append(item)
     return messages
 
@@ -1066,326 +1034,6 @@ def preview(model, chat, config, response, isolated, selected=None):
     else:
         request.update(input=items, **model._build_optional_kwargs(list(fields.get("tools", session.tools)), choice))
     return request, limit(config, response)
-
-
-def mlx_keys(tokenizer, tools, choice):
-    """Constrain just the private key and empty argument lists. Validate full values after EOS."""
-    import mlx.core as mx
-
-    root = {}
-    paths = []
-    for tool in tools:
-        schema = tool.get("parameters") or {}
-        empty = schema.get("properties") == {} and schema.get("additionalProperties") is False
-        start = tool["name"] + '":{'
-        if empty:
-            start += "}}"
-        elif required := schema.get("required"):
-            key = required[0]
-            start += json.dumps(key, ensure_ascii=False) + ":"
-            prop = schema.get("properties", {}).get(key)
-            if isinstance(prop, dict) and prop.get("type") == "string":
-                start += '"'
-        paths.append((start, empty))
-    if choice == "assisted":
-        paths.append(('?":"', False))
-    for text, empty in paths:
-        branch = root
-        for token in tokenizer.encode(text, add_special_tokens=False):
-            branch = branch.setdefault(token, {})
-        if empty:
-            branch.update({eos: {} for eos in tokenizer.eos_token_ids})
-
-    current = None
-
-    def constrain(tokens, logits):
-        nonlocal current
-        if current is None:
-            current = root
-        elif current:
-            current = current[tokens[-1].item()]
-        if not current:
-            return logits
-        indices = mx.array(list(current))
-        allowed = mx.full(logits.shape, -float("inf"), dtype=logits.dtype)
-        allowed[:, indices] = logits[:, indices]
-        return allowed
-
-    return constrain
-
-
-# The last chunk can end just before the ">".
-_BLOCK = re.compile(r"<(?:code|tool_call)(?:>|\Z)")
-# An ordinary reply can mention other tags, such as </code> or C++'s vector<function<int()>>.
-_CALL_TAG = re.compile(r"</?tool_call\b|<(?:function|parameter)=|</(?:function|parameter)>", re.I)
-_TEXT_CALL = re.compile(r"<tool_call>\s*<function=")
-_TEXT_VALUE = rf"((?:(?!{_CALL_TAG.pattern}).)*)"
-_TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
-_TEXT_BLOCK = re.compile(_TEXT_CALL.pattern + r"([^>\n]+)>((?:" + _TEXT_PARAMETER +
-                         r")*)\s*</function>\s*</tool_call>", re.S)
-# Qwen's template writes earlier arguments with Python's spelling.
-_PYTHON_CONSTANTS = {"True": "true", "False": "false", "None": "null"}
-
-
-class UnusableCall(Exception):
-    """Not a ValueError. The pinned parser skips those and goes on to speak the rest of the reply."""
-
-
-def _text_argument(schema, name, text):
-    """JSON for one untyped value: a number, constant, list or object where the schema takes it, else the text."""
-    # Check this value alone. _check_tool() applies the whole schema to the finished call.
-    schema = {key: rule for key, rule in schema.items()
-              if key.startswith("$") or key in ("definitions", "properties")}
-    literal = text.strip()
-    literal = _PYTHON_CONSTANTS.get(literal, literal)
-    for source in (json.dumps(text) if literal.startswith('"') else literal, json.dumps(text)):
-        try:
-            _validate_parameters(schema, {name: json.loads(
-                source, object_pairs_hook=_unique_fields, parse_int=_decimal, parse_float=_decimal,
-                parse_constant=_decimal)})
-            return source
-        except Exception:
-            continue
-    raise UnusableCall("Invalid function arguments")
-
-
-class _TextCall:
-    """A <tool_call> block in Qwen's own form, <function=name> with <parameter=name> values."""
-
-    def __init__(self, block):
-        self.block = block
-
-    def to_realtime_function_tool_call(self, tools):
-        from openai.types.responses import ResponseFunctionToolCall
-        from speech_to_speech.utils.utils import _generate_id
-
-        if not tools:
-            raise ValueError("No function was offered")  # Dropped, as in the JSON form.
-        call = _TEXT_BLOCK.fullmatch(self.block)
-        tool = next((tool for tool in tools if call and tool.name == call[1]), None)
-        if tool is None:
-            raise UnusableCall("Invalid function call")
-        schema = tool.parameters if isinstance(tool.parameters, dict) else {}
-        arguments = {}
-        for name, text in re.findall(_TEXT_PARAMETER, call[2], re.S):
-            if name in arguments or name not in schema.get("properties", {}):
-                raise UnusableCall("Invalid function arguments")
-            arguments[name] = _text_argument(schema, name, text.removeprefix("\n").removesuffix("\n"))
-        return ResponseFunctionToolCall(
-            type="function_call", id=_generate_id("fc"), call_id=_generate_id("call"), name=tool.name,
-            arguments="{" + ", ".join(f"{json.dumps(name)}: {text}" for name, text in arguments.items()) + "}",
-            status="in_progress")
-
-
-def read_text_calls(lm):
-    """The pinned parser takes only JSON inside <tool_call>. Qwen also writes its own text form there."""
-    from speech_to_speech.LLM.tool_call import function_call as pin
-
-    def find_end(block):
-        if not _TEXT_CALL.match(block):
-            return pin.find_json_tool_call_end(block)
-        # A quote in this form is plain text and does not hide the closing tag.
-        before, end, _ = block.partition(lm.JSON_TOOL_CALL_END)
-        return len(before) + len(end) if end else None
-
-    def read(block):
-        calls = [] if _TEXT_CALL.match(block) else pin.parse_json_tool_call_block(block)
-        return calls or [_TextCall(block)]
-
-    lm.find_json_tool_call_end, lm.parse_json_tool_call_block = find_end, read
-
-
-def _split_mlx_blocks(text, lm):
-    """The text around the call blocks, the number of whole blocks, and whether one is still open."""
-    outside, whole = [], 0
-    while marker := _BLOCK.search(text):
-        outside.append(text[:marker.start()])
-        block = text[marker.start():]
-        if marker[0] == lm.ENTER_CODE:
-            before, end, _ = block.partition(lm.END_CODE)
-            end = len(before) + len(end) if end else None
-        else:
-            end = lm.find_json_tool_call_end(block)
-        if end is None:
-            return outside, whole, True
-        whole, text = whole + 1, block[end:]
-    return [*outside, text], whole, False
-
-
-def _check_mlx_blocks(text, calls, lm):
-    """The pinned parser can skip calls, overwrite keys and discard undeclared arguments."""
-    import ast
-
-    def decode(source):
-        return json.loads(source, object_pairs_hook=_unique_fields, parse_float=_decimal)
-
-    try:
-        while marker := _BLOCK.search(text):
-            if marker[0] == lm.ENTER_CODE:
-                source, end, text = text[marker.end():].partition(lm.END_CODE)
-                call = next(calls)
-                source = source.strip()
-                # Qwen sometimes writes "function name(...)" where the SDK reads "name(...)".
-                if source.startswith(f"function {call.name}("):
-                    source = source.removeprefix("function ")
-                node = ast.parse(source, mode="eval").body
-                if not end or not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-                    raise ValueError
-                # Keep the pin's positional binding and parameter aliases. Neither
-                # may change the number of arguments supplied by the model.
-                if node.func.id != call.name or len(node.args) + len(node.keywords) != len(decode(call.arguments)):
-                    raise ValueError
-                for child in ast.walk(node):
-                    if isinstance(child, ast.Dict):
-                        _unique_fields((ast.literal_eval(key), None) for key in child.keys)
-                continue
-            block = text[marker.start():]
-            end = lm.find_json_tool_call_end(block)
-            if end is None:
-                raise ValueError
-            if _TEXT_CALL.match(block):
-                next(calls)  # Reading this form gave one call, or refused the reply.
-                text = block[end:]
-                continue
-            data = decode(block[len(lm.JSON_TOOL_CALL_ENTER):end - len(lm.JSON_TOOL_CALL_END)])
-            text = block[end:]
-            for item in data if isinstance(data, list) else [data]:
-                call = next(calls)
-                if "arguments" in item and "parameters" in item:
-                    raise ValueError
-                args = item.get("arguments", item.get("parameters", {}))
-                if isinstance(args, str):
-                    args = decode(args)
-                if item["name"] != call.name or args != decode(call.arguments):
-                    raise ValueError
-        if next(calls, None) is not None:
-            raise ValueError
-    except (AttributeError, KeyError, StopIteration, SyntaxError, TypeError, ValueError):
-        raise ValueError("Invalid native tool block") from None
-
-
-def mlx_messages(serialize):
-    """The messages of an MLX prompt, with the blank user message of _prompt()."""
-    messages = serialize()
-    if not any(message["role"] == "user" for message in messages) or messages[-1]["role"] == "assistant":
-        messages.append({"role": "user", "content": ""})
-    return messages
-
-
-MLX_PREFIX = '{"'
-
-
-def mlx_prompt(model, messages, tools, choice):
-    """The text of a forced or assisted MLX request, up to where the model continues."""
-    if choice == "assisted":
-        messages = _decision_input(messages)
-    suffix, _ = plan(tools, choice)
-    if messages[0].get("role") == "system":
-        messages[0] = dict(messages[0], content=messages[0]["content"] + suffix)
-    else:
-        messages.insert(0, {"role": "system", "content": suffix})
-    return model.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                               enable_thinking=False) + MLX_PREFIX
-
-
-def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None,
-        link=False):
-    """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
-    from speech_to_speech.LLM import language_model as lm
-    from speech_to_speech.pipeline.messages import LLMResponseChunk
-
-    # The pinned handler makes an ordinary reply's messages itself, from this private copy of the history.
-    serialize = chat.to_transformers_chat
-    chat.to_transformers_chat = lambda: mlx_messages(serialize)
-    if choice not in ("assisted", "required"):
-        if not tools:
-            ctx.block_regex = lm.build_block_regex()
-            ctx.enter_code, ctx.end_code = lm.ENTER_CODE, lm.END_CODE
-        pending, said = [], False
-
-        def check_blocks():
-            """Whether the reply has a call block. Refuse it before its next words are spoken."""
-            # The pin strips whole blocks. Tags outside them would be spoken.
-            outside, whole, unfinished = _split_mlx_blocks(ctx.raw_generated_text, lm)
-            if any(_CALL_TAG.search(text) or tools and _MARKUP.search(text) for text in outside):
-                raise ValueError("Unexpected tool markup")
-            # The pin skips a call that it cannot use, and goes on to speak the rest.
-            if tools and whole and not (pending or ctx.tools):
-                raise ValueError("Unusable function call")
-            return whole or unfinished
-
-        for chunk in generate(chat, language, gen, ctx, config, response):
-            if chunk.tools or pending:
-                pending.append(chunk)
-            else:
-                check_blocks()
-                said = said or bool(chunk.text.strip())
-                yield chunk
-        if cancelled() or ctx.cancelled:
-            return
-        block = check_blocks()
-        said = said or bool(ctx.printable_text.strip())
-        # Without tools, a call copied from the history is dropped if the reply also has words.
-        # A reply cut off inside a call ends as incomplete, not completed.
-        if block and not pending and (tools or not said) and not getattr(ctx, "_boubou_cut_off", False):
-            raise ValueError("Unusable function call")
-        if pending:
-            if getattr(ctx, "_boubou_cut_off", False):
-                # The reply ends as incomplete, with all its words but without its calls.
-                yield from (chunk for chunk in pending if not chunk.tools)
-                return
-            if not getattr(ctx, "_boubou_finished", False):
-                raise ValueError("Incomplete tool stream")
-            _check_mlx_blocks(ctx.raw_generated_text, (t for chunk in pending for t in chunk.tools), lm)
-            offered = {"tools": [value(t) for t in tools]}
-            ids = set()
-            for chunk in pending:
-                for tool in chunk.tools:
-                    if not tool.call_id or tool.call_id in ids:
-                        raise ValueError("Ambiguous function call identity")
-                    ids.add(tool.call_id)
-                    _check_tool(offered, tool)
-                    tool.status = "completed"
-            if not cancelled():
-                yield from pending
-        return
-
-    prompt = mlx_prompt(model, chat.to_transformers_chat(), tools, choice)
-    ctx.input_tokens = len(model.tokenizer.encode(prompt))
-    cap = model.gen_kwargs["max_new_tokens"]
-    if check_context is not None:
-        check_context(config, ctx.input_tokens, cap)
-    pieces, finished = [], False
-    with model._generation_lock, lm.MLXLockContext(handler_name="MLX-LLM"):
-        iterator = lm.mlx_stream_generate(model.model, model.tokenizer, prompt, max_tokens=cap,
-                                          logits_processors=[mlx_keys(model.tokenizer, tools, choice)])
-        try:
-            for token in iterator:
-                if model._check_stop(gen, ctx) or cancelled():
-                    return
-                pieces.append(token.text)
-                finished = token.finish_reason == "stop"
-        finally:
-            # The output tokens are counted from this text. The prompt already has the prefix.
-            ctx.raw_generated_text = "".join(pieces)
-            model._finish_mlx_generation(iterator)
-    text = MLX_PREFIX + ctx.raw_generated_text
-    if len(pieces) >= cap:
-        result = cut_answer(text, choice, config, response, link)
-        ctx._boubou_cut_off = True
-    elif finished:
-        result = parse(close_brackets(text), tools, choice)
-    else:
-        raise ValueError("Incomplete tool decision")
-    if cancelled() or model._check_stop(gen, ctx):
-        return
-    if isinstance(result, str):
-        ctx.generated_text = result
-        ctx.printable_text = result
-    else:
-        ctx.tools.append(result)
-        yield LLMResponseChunk(tools=[result], language_code=language, runtime_config=config, response=response,
-                               turn_id=ctx.turn_id, turn_revision=ctx.turn_revision, cancel_generation=gen)
 
 
 # Letters written without spaces between words: Chinese characters and Japanese kana.

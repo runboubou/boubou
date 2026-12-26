@@ -1,5 +1,4 @@
-"""Run the pinned HF conversation on a Mac, with the models any pipeline options name, and the page
-that clones a voice."""
+"""Clone voices on a Mac: the page that records them, and the private worker that reads a shared one."""
 
 import importlib.util
 import json
@@ -7,33 +6,21 @@ import os
 import re
 import signal
 import sys
-import types
 from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# voice.py is the conversation both hosts share.
-_spec = importlib.util.spec_from_file_location("voice", HERE / "voice.py")
+_spec = importlib.util.spec_from_file_location("boubou_speech_api", HERE / "boubou_speech_api.py")
 voice = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(voice)
-
-# Boubou opens the Hub only for pipeline options, which may name any model. The Hub client keeps
-# those in the person's own cache, found before voice.run() moves XDG_CACHE_HOME into temporary storage.
-HOME = os.environ.get("HF_HOME") or os.path.join(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "huggingface")
-HUB = {"HF_HOME": HOME, "HF_HUB_CACHE": os.environ.get("HF_HUB_CACHE") or os.path.join(HOME, "hub"),
-       "HF_HUB_OFFLINE": "0"} if os.environ.get("HF_HUB_OFFLINE") == "0" else {}
-pinned = voice.arguments
-one_voice = voice.read_aloud
 
 # Voices cloned on this Mac: <name>.wav, a recording, and <name>.json, what it says and its language.
 # Boubou names the folder once it has verified the weights that read them: the Qwen3-TTS Base weights
 # of the profile BOUBOU_CLONER for a language Qwen3-TTS speaks, VoxCPM2's of BOUBOU_VOXCPM for twenty
-# more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears. BOUBOU_VOICE names a cloned
-# voice that speaks first. The clone page may choose another folder. Boubou clears all of these for
-# `serve`, which never opens the voice library. For a voice that `serve --share-voice` names, it sets
-# only what reads that voice, and voice.shared holds it.
-CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) for name in (
-    "BOUBOU_VOICES", "BOUBOU_CLONER", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE", "BOUBOU_VOICE"))
+# more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears. The clone page may choose
+# another folder. The private worker gets no folder, only BOUBOU_CLONER and one shared voice.
+CLONES, CLONER, VOXCPM, OMNIVOICE = (os.environ.get(name) for name in (
+    "BOUBOU_VOICES", "BOUBOU_CLONER", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE"))
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 # Qwen3-TTS CustomVoice's own speakers keep their names.
 SPEAKERS = {name.lower(): name for name in (
@@ -51,11 +38,6 @@ WHISPER = LANGUAGES | OTHERS | {
     "tg", "sd", "gu", "am", "yi", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "bo",
     "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue"
 }
-# Weights by kind, "base", "custom_voice", "voxcpm" or "omnivoice": a path until a reading first needs
-# them.
-weights = {}
-# Without the voice's name, as a log may keep it.
-LOST = "Cannot read the chosen voice from your voice library. Check it with `boubou voices`, then try again."
 
 
 def cloned(name):
@@ -72,11 +54,6 @@ def cloned(name):
 class VoxCPMReader:
     """VoxCPM2 behind the calls that read a voice with Qwen3-TTS Base weights, for a voice cloned in a
     language Qwen3-TTS does not speak: it continues from the recording and its words."""
-
-    # The Qwen3-TTS handler tells the kinds of weights apart by their config, and clones with Base.
-    config = types.SimpleNamespace(tts_model_type="base")
-    # `generate` drops the handler's limit, and `token_count` is not in Qwen3-TTS's tokens.
-    ignores_max_tokens = True
 
     def __init__(self, model):
         self.model, self.sample_rate = model, model.sample_rate
@@ -101,16 +78,8 @@ READERS = {"voxcpm": (VOXCPM, "VoxCPM2", VoxCPMReader), "omnivoice": (OMNIVOICE,
 
 
 def kind(clone):
-    """Which weights read `clone`, a voice from `cloned`, or Qwen3-TTS's own speakers for None."""
-    if not clone:
-        return "custom_voice"
+    """Which weights read `clone`, a voice from `cloned`."""
     return "base" if clone[2] in LANGUAGES else "voxcpm" if clone[2] in OTHERS else "omnivoice"
-
-
-def own_voice():
-    """The voice BOUBOU_VOICE names, or None if the library or the weights Boubou verified lack it."""
-    clone = cloned(OWN)
-    return clone if clone and kind(clone) in weights else None
 
 
 def snapshots(manifest, profile):
@@ -123,204 +92,28 @@ def snapshots(manifest, profile):
     return found
 
 
-def local_kokoro_voices(model):
-    """Find each Kokoro voice upstream names among the verified files in `model`, not on the Hub.
-
-    Upstream names the voice --voice chooses, and the voice it switches to for a reply in another
-    language. MLX Audio would look for either in a Hub repository that Boubou does not download.
-    """
-    import mlx.core as mx
-    from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
-
-    load = KokoroPipeline.load_single_voice
-
-    def local(self, voice):
-        path = model / "voices" / f"{voice}.safetensors"
-        pack = load(self, str(path) if path.is_file() else voice)
-        # Upstream preloads voices on one thread and speaks on another, where MLX cannot finish a lazy load.
-        mx.eval(pack)
-        return pack
-
-    KokoroPipeline.load_single_voice = local
-
-
-def read_japanese():
-    """Let misaki 0.9.4 read Japanese for Kokoro without pyopenjtalk.
-
-    misaki.ja imports pyopenjtalk for a reading Kokoro never asks for: Kokoro's reads with fugashi
-    and unidic-lite. pyopenjtalk publishes no wheel, and the fork that does needs a 77 MB dictionary.
-    """
-    sys.modules.setdefault("pyopenjtalk", types.ModuleType("pyopenjtalk"))
-
-
-def keep_marks():
-    """Keep the vowel signs of Hindi, and every other combining mark, in the replies a voice speaks.
-
-    Upstream drops what its pattern calls unspeakable, one character at a time, keeping `\\w`. Python's
-    `\\w` has no combining marks, so "फ्रांस की राजधानी" reached Kokoro as "फरस क रजधन".
-    """
-    import unicodedata
-
-    from speech_to_speech.LLM import utils
-
-    unspeakable = utils.SPEECHABLE_PATTERN
-    if not isinstance(unspeakable, re.Pattern):
-        return
-
-    class Speakable:
-        def sub(self, replacement, text):
-            return unspeakable.sub(
-                lambda match: match[0] if unicodedata.category(match[0]).startswith("M") else replacement, text)
-
-    utils.SPEECHABLE_PATTERN = Speakable()
-
-
-def arguments(model_id, cache, manifest, work):
-    keep_marks()
-    options = pinned(model_id, cache, manifest, work)
-    if "--kokoro_model_name" in options:
-        local_kokoro_voices(Path(options[options.index("--kokoro_model_name") + 1]))
-        read_japanese()
-    os.environ.update(HUB)
-    if CLONER or VOXCPM or OMNIVOICE:
-        at = options.index("--qwen3_tts_model_name") + 1
-        weights["custom_voice"] = options[at]
-        for profile, model, name in ((CLONER, "Qwen3-TTS", "base"),
-                                     *((profile, repo, name) for name, (profile, repo, _) in READERS.items())):
-            if profile:
-                (path,) = (path for repo, path in snapshots(manifest, profile).items() if repo.startswith(model))
-                weights[name] = str(Path(cache).resolve() / path)
-    if OWN:
-        if not (own := own_voice()):
-            sys.exit(LOST)
-        # A cloned voice Qwen3-TTS reads that speaks first starts with the Base weights, as upstream
-        # clones. Any other starts with the entry's own, and its sentences go to VoxCPM2 or OmniVoice.
-        if kind(own) == "base":
-            options[at] = weights["base"]
-            options += ["--qwen3_tts_ref_audio", own[0], "--qwen3_tts_ref_text", own[1]]
-    return options
-
-
 def forget_shared(shared, base):
-    """Leave nothing of the shared voice behind in the Base weights `base`, a path until they are loaded."""
+    """Leave nothing of the shared voice behind in the Base weights `base`."""
     cleared = False
     try:
-        if not isinstance(base, str):
-            # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
-            # heard until the next recording, and its decoder what an unfinished reading said.
-            base._icl_cache.clear()
-            tokenizer = base.speech_tokenizer
-            encoder = tokenizer.encoder_model
-            encoder.encoder_cache = encoder.encoder_transformer.make_cache()
-            tokenizer.decoder.reset_streaming_state()
+        # MLX Audio keeps the codes of each recording and its words. Its encoder keeps what it
+        # heard until the next recording, and its decoder what an unfinished reading said.
+        base._icl_cache.clear()
+        tokenizer = base.speech_tokenizer
+        encoder = tokenizer.encoder_model
+        encoder.encoder_cache = encoder.encoder_transformer.make_cache()
+        tokenizer.decoder.reset_streaming_state()
         import mlx.core as mx
 
         mx.clear_cache()
         cleared = True
     except Exception:
-        # The voice stays kept. A Realtime runner tries again at the next end of a reading or reply.
+        # The voice stays kept, so the worker never reports that it is idle.
         pass
     shared.close(cleared)
 
 
-def configure_server(*, whisper_model=None):
-    """Apply the reading's chosen speaker or restore the startup voice for a conversation."""
-    from mlx_audio.tts.utils import load_model
-    from speech_to_speech.api.openai_realtime import server
-    from speech_to_speech.pipeline.events import ResponseFailedEvent
-    from speech_to_speech.pipeline.messages import EndOfResponse
-
-    one_voice(whisper_model=whisper_model)
-    create_app = server.create_app
-
-    def with_voices(pool, **options):
-        app = create_app(pool=pool, **options)
-        # Qwen3-TTS, the one voice with speakers to choose from.
-        reader = next((handler for handler in pool[0].handlers if hasattr(handler, "_initial_speaker")), None)
-        if reader is None:
-            return app
-        speaker = OWN or reader._initial_speaker
-        own, process = (speaker, reader.language), reader.process
-        start = reader.model, reader.ref_audio, reader.ref_text
-        # A named speaker reads a text in the text's language, as the Whisper entries speak, unless
-        # --language named one other than English: Qwen3-TTS's own guess garbles German, for one.
-        reading = "auto" if str(reader.language).lower() in ("english", "auto") else reader.language
-        weights[reader._model_type()] = reader.model
-
-        shared = voice.shared
-
-        def use(clone):
-            if CLONER or VOXCPM or OMNIVOICE:
-                which = kind(clone)
-                if isinstance(weights[which], str):
-                    model = load_model(weights[which])
-                    weights[which] = READERS[which][2](model) if which in READERS else model
-                reader.model = weights[which]
-            reader.ref_audio, reader.ref_text = clone[:2] if clone else (None, reader.ref_text)
-            if clone:
-                # The recording is kept as Qwen3-TTS hears it. Read it afresh, as it may be recorded again.
-                reader._mlx_ref_audio_cache[clone[0]] = clone[0]
-
-        def lost(sentence):
-            # No other voice may speak for it.
-            return iter([ResponseFailedEvent(message=LOST, response_key=sentence.response_key,
-                                             cancel_generation=sentence.cancel_generation)])
-
-        def forget():
-            """Leave nothing of the shared voice behind, however its reading ended."""
-            reader.model, reader.ref_audio, reader.ref_text = start
-            reader.speaker, reader.language = own
-            reader._mlx_ref_audio_cache.pop(str(shared.copy), None)
-            forget_shared(shared, weights.get("base", ""))
-
-        def named(sentence):
-            if isinstance(sentence, EndOfResponse):
-                # Before the end reaches the client, and before the gateway hears that the voice is idle.
-                if shared and shared.kept:
-                    forget()
-                return process(sentence)
-            # A streamed response outlives its endpoint. The speaker on each sentence
-            # is already the engine name from the public inventory.
-            asked = getattr(sentence, "speaker", None)
-            if shared and asked == shared.id:
-                try:
-                    use(shared.open())
-                    reader.speaker, reader.language = own[0], shared.language
-                except Exception:
-                    return lost(sentence)
-                return process(sentence)
-            # Upstream keeps a speaker until a conversation ends, and a reading is none.
-            if asked:
-                reader.speaker, reader.language = asked, reading
-                clone = None
-            else:
-                reader.speaker, reader.language = own
-                if not OWN:
-                    # Pipeline options may name another model or recording. Those speak, not the stock voice.
-                    reader.model, reader.ref_audio, reader.ref_text = start
-                    return process(sentence)
-                clone = own_voice()
-                if not clone:
-                    # Removed since the start.
-                    return lost(sentence)
-            use(clone)
-            return process(sentence)
-
-        reader.process = named
-        return app
-
-    server.create_app = with_voices
-
-
-# run() builds the pipeline from voice.py's module-level names.
-voice.arguments, voice.read_aloud = arguments, configure_server
-run = voice.run
-
-
-def load_clone_whisper(cache, found, work, *, load_model=None):
-    if load_model is None:
-        from mlx_audio.stt.generate import load_model
-
+def load_clone_whisper(cache, found, work, load_model):
     # MLX's Whisper conversion omits its processor, which the original snapshot holds.
     whisper = Path(work, "whisper")
     whisper.mkdir()
@@ -339,64 +132,6 @@ def clean_on_term():
         yield
     finally:
         signal.signal(signal.SIGTERM, previous)
-
-
-def _serve_transcription(cache, *paths):
-    """Serve only the caller's already-verified Whisper files on the inherited socket."""
-    import stat
-    from tempfile import TemporaryDirectory
-
-    listener, key = voice.private_channel()
-    with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-transcription-") as work:
-        root = Path(cache).resolve(strict=True)
-        groups = {
-            "models--mlx-community--whisper-large-v3-turbo": 2,
-            "models--openai--whisper-large-v3": 8,
-        }
-        seen, names, revisions = set(), set(), {}
-        sources = []
-        if len(paths) != 10:
-            raise ValueError("Expected ten Whisper files")
-        for raw in paths:
-            parts = raw.split("/")
-            if (len(parts) != 5 or any(part in ("", ".", "..") for part in parts)
-                    or parts[0] != "hub" or parts[1] not in groups or parts[2] != "snapshots"
-                    or not re.fullmatch(r"[0-9a-f]{40}", parts[3])
-                    or raw in seen or parts[4] in names
-                    or parts[1] in revisions and revisions[parts[1]] != parts[3]):
-                raise ValueError("Invalid Whisper file path")
-            seen.add(raw)
-            names.add(parts[4])
-            revisions[parts[1]] = parts[3]
-            groups[parts[1]] -= 1
-            source = root
-            for index, part in enumerate(parts):
-                source /= part
-                mode = source.lstat().st_mode
-                if not (stat.S_ISREG(mode) if index == len(parts) - 1 else stat.S_ISDIR(mode)):
-                    raise ValueError("Whisper path is not a regular cache file")
-            sources.append(source)
-        if any(groups.values()):
-            raise ValueError("Incomplete Whisper file groups")
-
-        os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
-        whisper = Path(work, "whisper")
-        whisper.mkdir()
-        for source in sources:
-            (whisper / source.name).symlink_to(source)
-
-        def recognize(samples, left, **hint):
-            # One call takes the whole recording, so it cannot stop once the client has left.
-            heard = model.generate(samples, verbose=False, **hint)
-            return heard.text, getattr(heard, "language", None)
-
-        with voice.exit_on_term(work):
-            from mlx_audio.stt.generate import load_model
-            import uvicorn
-
-            model = load_model(str(whisper))
-            app = voice._private_transcription_app(key, recognize, voice.language_codes())
-        uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
 def shared_voice_app(key, model, shared):
@@ -529,8 +264,6 @@ def clone(profile, cache, manifest, *extra):
     from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, Response
-    from mlx_audio.stt.generate import load_model as ears
-    from mlx_audio.tts.utils import load_model as mouth
     from scipy.signal import resample_poly
 
     address = argparse.ArgumentParser()
@@ -543,8 +276,12 @@ def clone(profile, cache, manifest, *extra):
     unheard = {}
     found = snapshots(manifest, profile)
     with TemporaryDirectory(prefix="boubou-clone-") as work:
+        # MLX Audio imports the Hub client, which reads its settings at import time.
         os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
-        hear = load_clone_whisper(cache, found, work, load_model=ears)
+        from mlx_audio.stt.generate import load_model as ears
+        from mlx_audio.tts.utils import load_model as mouth
+
+        hear = load_clone_whisper(cache, found, work, ears)
         # The Base weights of the size Boubou chose for this computer, BOUBOU_CLONER's.
         (base,) = (path for name, path in snapshots(manifest, CLONER).items() if name.startswith("Qwen3-TTS"))
         speak = mouth(str(cache / base))
@@ -797,12 +534,4 @@ def clone(profile, cache, manifest, *extra):
 
 
 if __name__ == "__main__":
-    # Boubou owns the microphone and speakers; the pipeline serves the Realtime API on loopback.
-    if sys.argv[1] == "clone":
-        clone(*sys.argv[2:])
-    elif sys.argv[1] == "serve-transcription":
-        _serve_transcription(*sys.argv[2:])
-    elif sys.argv[1] == "serve-clone":
-        _serve_clone(*sys.argv[2:])
-    else:
-        run("serve", *sys.argv[1:])
+    {"clone": clone, "serve-clone": _serve_clone}[sys.argv[1]](*sys.argv[2:])

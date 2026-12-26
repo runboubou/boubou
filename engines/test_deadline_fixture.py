@@ -76,7 +76,8 @@ class FixtureTest(unittest.TestCase):
         voice = qwen / "voice.py"
         source = MODULE.with_name("voice.py")
         shutil.copyfile(source, voice)
-        shutil.copyfile(MODULE.with_name("boubou_actions.py"), qwen / "boubou_actions.py")
+        for name in ("boubou_actions.py","boubou_speech_api.py"):
+            shutil.copyfile(MODULE.with_name(name),qwen / name)
         digest = hashlib.sha256(voice.read_bytes()).hexdigest()
         a, b = array("f", [0.25, -0.5]), array("f", [0.5, -0.25])
         fingerprints = {"A": fixture.fingerprint(a), "B": fixture.fingerprint(b)}
@@ -175,14 +176,14 @@ print(os.getpid())
             fixture.install(self.root, voice, digest, fingerprints)
         self.assertFalse((qwen / "deadline_fixture.py").exists())
 
-    def test_both_host_imports_install_the_wrapper(self):
+    def test_linux_import_installs_the_wrapper(self):
         candidate = self.root / "candidate"
         candidate.mkdir(mode=0o700)
         qwen = candidate / "native" / "qwen"
         qwen.mkdir(parents=True)
         evidence = self.root / "evidence"
         evidence.mkdir(mode=0o700)
-        for name in ("voice.py", "boubou_actions.py", "mac.py", "cuda.py"):
+        for name in ("voice.py", "boubou_actions.py", "boubou_speech_api.py", "cuda.py"):
             shutil.copyfile(MODULE.with_name(name), qwen / name)
         voice = qwen / "voice.py"
         fixture.install(self.root, voice, hashlib.sha256(voice.read_bytes()).hexdigest(),
@@ -192,12 +193,10 @@ print(os.getpid())
         cli = ("import os,subprocess,sys; "
                "p=subprocess.run([sys.executable,'-I','-B','-c',sys.argv[1],sys.argv[2]],"
                "preexec_fn=os.setpgrp); sys.exit(p.returncode)")
-        for host in ("mac.py", "cuda.py"):
-            with self.subTest(host=host):
-                result = subprocess.run([sys.executable, "-I", "-B", "-c", cli, child, str(qwen / host)],
-                                        start_new_session=True, capture_output=True, text=True, timeout=3)
-                self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len([e for e in self.events_in(evidence) if e["event"] == "boot"]), 2)
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", cli, child, str(qwen / "cuda.py")],
+                                start_new_session=True, capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([e for e in self.events_in(evidence) if e["event"] == "boot"]), 1)
 
     @staticmethod
     def events_in(directory):

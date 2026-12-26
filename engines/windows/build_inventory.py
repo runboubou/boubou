@@ -164,7 +164,7 @@ class Runner:
         for item in report["helpers"]:
             name = Path(item["path"]).name
             shared = {"boubou_voice.py": "voice.py", "boubou_actions.py": "boubou_actions.py",
-                      "boubou_decision.py": "boubou_decision.py", "boubou_pocket_api.py": "pocket_speech.py"}
+                      "boubou_speech_api.py": "boubou_speech_api.py", "boubou_decision.py": "boubou_decision.py", "boubou_pocket_api.py": "pocket_speech.py"}
             source = shared.get(name, f"windows/{name}")
             self.record("py/" + item["path"], "BouBou", item["size"], item["sha256"],
                         source=f"engines/{source}")

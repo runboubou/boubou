@@ -1,0 +1,41 @@
+//! A prepared chat. No session state or transport credentials cross this boundary.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const READY: &[u8] = concat!("llama/2 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes();
+pub const MAX_PROMPT: usize = 2 << 20;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Prompt {
+    pub messages: Vec<Value>,
+    /// Function definitions and choices have the same shape as session.update.
+    pub tools: Vec<Value>,
+    pub tool_choice: Value,
+    /// Exact shared budget for the rendered prompt and its completion.
+    pub context_tokens: u32,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+}
+
+impl Prompt {
+    pub(crate) fn fits(&self, input_tokens: usize) -> bool {
+        input_tokens <= self.context_tokens.saturating_sub(self.max_tokens) as usize
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Finish {
+    Stop,
+    Length,
+    Calls(Vec<Value>),
+    Cancelled,
+    Invalid,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Output {
+    Count(usize),
+    Text(String),
+    Done(Finish),
+}

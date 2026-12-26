@@ -1,9 +1,5 @@
 use super::*;
-use crate::{audio::Device, live::Speaker, talk::Panel};
-use std::sync::{
-    atomic::AtomicBool,
-    mpsc::{Receiver, Sender, channel},
-};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[test]
 fn the_live_link_reports_runner_loss_once_even_while_an_ask_waits() {
@@ -92,23 +88,27 @@ struct Quiet {
     fail_clear: bool,
 }
 
-impl Device for Quiet {
-    fn clear(&mut self) -> Result<usize> {
+impl Host for Quiet {
+    fn talking(&self) -> bool {
+        false
+    }
+    fn send_event(&mut self, _event: Value) -> Result<()> {
+        unreachable!()
+    }
+    fn read(&mut self) -> Result<Option<Value>> {
+        unreachable!()
+    }
+    fn restart(&mut self, _linked: bool) -> Result<()> {
+        unreachable!()
+    }
+    fn silence(&mut self) -> Result<Vec<Value>> {
         anyhow::ensure!(!self.fail_clear, "test audio clear failed");
-        Ok(0)
+        Ok(vec![])
     }
 }
 
 fn live_tick(live: &mut LiveGame, fail_clear: bool) -> Result<bool> {
-    live.tick(
-        None,
-        false,
-        false,
-        &mut Speaker::default(),
-        &mut Quiet { fail_clear },
-        &mut Panel::default(),
-        &AtomicBool::new(false),
-    )
+    live.tick_with(&mut Quiet { fail_clear }, false)
 }
 
 fn watching(folders: Vec<PathBuf>) -> LiveGame {
@@ -189,16 +189,8 @@ fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
             json!({"v":1,"e":"k3h9x0qa","s":4,"t":"status","ack":2}),
         ],
     );
-    live.tick(
-        None,
-        false,
-        true,
-        &mut Speaker::default(),
-        &mut Quiet { fail_clear: false },
-        &mut Panel::default(),
-        &AtomicBool::new(false),
-    )
-    .unwrap();
+    live.tick_with(&mut Quiet { fail_clear: false }, true)
+        .unwrap();
     let epoch = live.link.epoch.as_ref().unwrap();
     let expected =
         json!([{"v":1,"e":"k3h9x0qa","s":3,"t":"status","b":boot,"mode":"listening","ack":4}]);
@@ -738,7 +730,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
             .unwrap();
         Message::parse_for(&value.to_string(), 1).unwrap().body
     };
-    for (loss, paused, numbered, answer) in [
+    let cases = [
         (true, false, true, true),
         (false, false, true, true),
         (true, true, true, true),
@@ -748,11 +740,15 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
         (false, true, false, true),
         (true, false, false, false),
         (false, false, false, false),
-    ] {
+    ];
+    for ((loss, paused, numbered, answer), published) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
         let root = TestMailbox::new();
         let folder = root.folder("Lua/Someone");
         let path = folder.join("to_game.json");
-        let (worker, staged) = retiring_writer(1);
+        let (worker, staged) = retiring_writer(if published { 2 } else { 1 });
         let mut live = watching(vec![folder.clone()]);
         live.writer = worker;
         greet(&folder);
@@ -780,7 +776,13 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
             epoch.queue(body("answer", 3));
         }
         publish(&live.writer, &mut live.link, contents);
-        staged.recv_timeout(WATCHDOG).unwrap();
+        if published {
+            live.writer.wait_delivered(Instant::now() + WATCHDOG);
+            assert!(!live.writer.pending());
+            assert!(fs::read_to_string(&path).unwrap().contains("\"act\""));
+        } else {
+            staged.recv_timeout(WATCHDOG).unwrap();
+        }
 
         let expect_answer = numbered || (loss && answer && !paused);
         let check_file = || {

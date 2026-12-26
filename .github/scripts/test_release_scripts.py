@@ -137,6 +137,11 @@ class Publish(unittest.TestCase):
 
 
 class ReleaseJob(unittest.TestCase):
+    def test_release_can_read_the_voice_check_on_the_tagged_commit(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        verify = re.search(r"\n  verify:\n((?:    .*\n)+)", workflow)[1]
+        self.assertIn("statuses: read", verify)
+
     def test_a_release_with_a_published_runner_checks_but_withholds_the_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
 

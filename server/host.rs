@@ -1,9 +1,8 @@
-//! Bind the selected operations and supervise service recovery.
-pub(crate) mod chat;
+//! Supervise the fixed Linux service and its replacement runner.
 use crate::progress::{self, Step};
 use anyhow::{Result, ensure};
 pub use boubou_runtime::models::install::*;
-pub use chat::{Server, Session};
+use boubou_runtime::workers::unix::Server;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -67,21 +66,17 @@ pub fn serve_transcription(
     front: &impl Front,
 ) -> Result<()> {
     use crate::http::{Beside, Door, Profile, Service};
-    let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
+    let (mut server, launch) = start_transcription(cache, offline, stopped)?;
     let service = |server: &Server| {
         let profile = Profile {
-            id: match backend {
-                TranscriptionBackend::Whisper => WHISPER_PROFILE,
-                TranscriptionBackend::Parakeet => POCKET_SPEECH_PROFILE,
-            },
+            id: POCKET_SPEECH_PROFILE,
             tools: false,
             decision_model: false,
             beside: Beside::ALL,
         };
-        Ok(Service::Transcription(
-            chat::api(server, None, profile, true)?,
-            backend,
-        ))
+        Ok(Service::Transcription(crate::http::Fixed::new(
+            server, None, profile,
+        )?))
     };
     let door = Door::open(options, cache, service(&server)?)?;
     front.announce(&door)?;
@@ -144,35 +139,6 @@ pub fn serve(
     stopped: &std::sync::atomic::AtomicBool,
     front: &dyn Front,
 ) -> Result<()> {
-    serve_with(
-        id,
-        cache,
-        offline,
-        options,
-        decision_model,
-        voices,
-        explicit_language,
-        pipeline,
-        stopped,
-        front,
-        || Ok((prepare(id, voices, cache, offline)?, release_dir()?)),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn serve_with(
-    id: &'static str,
-    cache: &Path,
-    offline: bool,
-    options: &crate::http::Options,
-    decision_model: bool,
-    voices: &Voices,
-    explicit_language: bool,
-    pipeline: &[String],
-    stopped: &std::sync::atomic::AtomicBool,
-    front: &dyn Front,
-    prepare: impl FnOnce() -> Result<(PathBuf, PathBuf)>,
-) -> Result<()> {
     if decision_model {
         ensure!(
             uses_packaged_llm(pipeline) && voices.public.is_some(),
@@ -180,7 +146,8 @@ fn serve_with(
         );
     }
     let public_id = if pipeline.is_empty() { id } else { "custom" };
-    let (installed, dir) = prepare()?;
+    let installed = prepare(id, voices, cache, offline)?;
+    let dir = release_dir()?;
     // Pipeline options may name any model, so only they let the runner reach the Hub.
     let hub = !(offline || pipeline.is_empty());
     let headless = options.headless;
@@ -191,11 +158,8 @@ fn serve_with(
     } else {
         None
     };
-    // Declared before the server, so it is deleted only after the last runner has stopped.
-    let temporary = voices.share.as_ref().map(|_| crate::http::Temporary::new());
-    let temporary = temporary.transpose()?;
     // Prepared once. A replacement starts from the same files.
-    let command = || {
+    let launch = || {
         let mut command = conversation(
             &installed,
             &dir,
@@ -211,17 +175,9 @@ fn serve_with(
         if let Some(dir) = &decision {
             command.env("BOUBOU_DECISION_MODEL", dir);
         }
-        if let Some(temporary) = &temporary {
-            command.env("TMPDIR", &temporary.0);
-        }
-        anyhow::Ok(command)
-    };
-    // A model that the Hub client fetches first can take long to arrive.
-    let patience = Duration::from_secs(if hub { 3600 } else { 300 });
-
-    let launch = || {
-        let (server, _) = Server::start(command()?, patience, false, stopped)?;
-        Ok(server)
+        // A custom pipeline may fetch its model first.
+        let patience = Duration::from_secs(if hub { 3600 } else { 300 });
+        Server::launch(command, patience, stopped)
     };
     let mut server = launch().map_err(|error| {
         if headless {
@@ -237,8 +193,7 @@ fn serve_with(
             decision_model: decision.is_some(),
             beside: options.files.unwrap_or(crate::http::Beside::ALL),
         };
-        let mut api = chat::api(server, voices.public.clone(), profile, true)?;
-        api.share = voices.share.clone();
+        let api = crate::http::Fixed::new(server, voices.public.clone(), profile)?;
         anyhow::Ok(crate::http::Service::Modular(api))
     };
     let door = crate::http::Door::open(options, cache, service(&server)?)?;
@@ -247,13 +202,7 @@ fn serve_with(
         &door,
         &mut server,
         stopped,
-        |server| {
-            let stopped = server.stop();
-            if let Some(temporary) = &temporary {
-                temporary.clear()?;
-            }
-            stopped
-        },
+        Server::stop,
         launch,
         service,
         |server| front.wait(&door, stopped, &mut || server.check()),

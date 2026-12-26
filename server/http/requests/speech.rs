@@ -1,37 +1,12 @@
 use super::*;
 use boubou_runtime::models::catalog::{self, Unsupported};
-use serde::de::{Deserializer, MapAccess, Visitor};
-
-// A map built by serde_json alone silently keeps the last occurrence. Dispatch
-// must see duplicate controls before an untrusted field can select a worker.
-struct Fields;
-impl<'de> Visitor<'de> for Fields {
-    type Value = Result<Value, String>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a speech request")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut object = serde_json::Map::new();
-        let mut duplicate = None;
-        while let Some((key, value)) = map.next_entry::<String, Value>()? {
-            if object.contains_key(&key) {
-                duplicate.get_or_insert(key);
-            } else {
-                object.insert(key, value);
-            }
-        }
-        Ok(duplicate.map_or(Ok(Value::Object(object)), Err))
-    }
-}
 
 impl Request<'_, '_> {
     pub(super) fn bad(&self, client: &mut impl Write, field: &str, reason: &str) -> Result<()> {
-        self.speech_error(client, field, "invalid_request", reason)
+        self.option_error(client, field, "invalid_request", reason)
     }
 
-    fn speech_error(
+    pub(super) fn option_error(
         &self,
         client: &mut impl Write,
         field: &str,
@@ -47,15 +22,12 @@ impl Request<'_, '_> {
         )
     }
 
-    fn unsupported(&self, client: &mut impl Write, cause: Unsupported) -> Result<()> {
+    pub(super) fn unsupported(&self, client: &mut impl Write, cause: Unsupported) -> Result<()> {
         match cause {
-            Unsupported::Model => self.speech_error(client, "model", MODEL_ERROR.0, MODEL_ERROR.1),
-            Unsupported::Backend => self.speech_error(
-                client,
-                "backend",
-                "unsupported_backend",
-                "Choose a backend offered for this model.",
-            ),
+            Unsupported::Model => self.option_error(client, "model", MODEL_ERROR.0, MODEL_ERROR.1),
+            Unsupported::Backend => {
+                self.option_error(client, "backend", "unsupported_backend", BACKEND_ERROR)
+            }
             Unsupported::Voice => {
                 self.bad(client, "voice", "Choose a voice offered by this backend.")
             }
@@ -84,6 +56,7 @@ impl Request<'_, '_> {
             .unwrap_or(boubou_runtime::models::POCKET_SPEECH_PROFILE);
         let list = match catalog::speech(id, backend.as_deref()) {
             Ok(binding) => input::voices(binding.voice),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             Err(Unsupported::Model)
                 if self.files.is_none()
                     && backend.is_none()
@@ -96,13 +69,7 @@ impl Request<'_, '_> {
         self.send(client, "200 OK", list)
     }
 
-    pub(super) fn speech(
-        &self,
-        mut client: impl Stream,
-        kind: &str,
-        query: &str,
-        body: &[u8],
-    ) -> Result<()> {
+    pub(super) fn speech(&self, mut client: impl Stream, kind: &str, body: &[u8]) -> Result<()> {
         if !input::json_content(kind) {
             return self.bad(
                 &mut client,
@@ -110,13 +77,9 @@ impl Request<'_, '_> {
                 "Use application/json for speech.",
             );
         }
-        if let Some((key, _)) = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k != "key") {
-            return self.bad(&mut client, &key, "Send speech options in the JSON body.");
-        }
-        let mut decoder = serde_json::Deserializer::from_slice(body);
-        let mut data = match decoder.deserialize_map(Fields) {
-            Ok(Ok(data)) if decoder.end().is_ok() => data,
-            Ok(Err(key)) => return self.bad(&mut client, &key, "Send each field only once."),
+        let mut data = match fields(body) {
+            Ok((data, None)) => data,
+            Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
             _ => return self.bad(&mut client, "body", "Expected a JSON object."),
         };
         let Some(model) = data["model"].as_str().filter(|s| !s.trim().is_empty()) else {
@@ -177,7 +140,7 @@ impl Request<'_, '_> {
                 "stream" => value.is_boolean(),
                 "response_format" => matches!(value.as_str(), Some("wav" | "pcm")),
                 "stream_format" => value == "audio",
-                "speed" => value.as_f64() == Some(1.),
+                "speed" => value.as_f64() == Some(catalog::Speech::SPEED.into()),
                 "instructions" => value.as_str().is_some_and(|s| s.trim().is_empty()),
                 _ => false,
             };

@@ -4,16 +4,17 @@ use super::*;
 fn a_service_with_a_certified_name_also_reports_the_address_and_its_certificate() {
     let links = Links {
         here: "http://127.0.0.1:2682/#key".into(),
-        key: "key".into(),
-        require_key: false,
+        guide: Guide {
+            key: "key".into(),
+            require_key: false,
+            bare: None,
+            voice: None,
+            reads_aloud: true,
+        },
         network: Some("https://name:2682/#key".into()),
         fallback: Some("https://192.168.1.20:2682/#key".into()),
-        bare: None,
         api_here: "http://127.0.0.1:2682/v1".into(),
         api_elsewhere: "https://name:2682/v1".into(),
-        voice: None,
-        private_voice: false,
-        reads_aloud: true,
     };
     let cache = Path::new("/cache");
     let ready = links.ready("kokoro:82m", Some(Ipv4Addr::new(192, 168, 1, 20)), cache);
@@ -25,16 +26,17 @@ fn a_service_with_a_certified_name_also_reports_the_address_and_its_certificate(
 fn the_guide_sets_the_phone_apart_from_what_a_robot_types() {
     let links = Links {
         here: "http://127.0.0.1:2682/#key".into(),
-        key: "key".into(),
-        require_key: false,
+        guide: Guide {
+            key: "key".into(),
+            require_key: false,
+            bare: Some((Ipv4Addr::new(192, 168, 1, 20), 2682)),
+            voice: Some("serena".into()),
+            reads_aloud: true,
+        },
         network: Some("https://name:2682/#key".into()),
         fallback: Some("https://192.168.1.20:2682/#key".into()),
-        bare: Some((Ipv4Addr::new(192, 168, 1, 20), 2682)),
         api_here: "http://127.0.0.1:2682/v1".into(),
         api_elsewhere: "https://name:2682/v1".into(),
-        voice: Some("serena".into()),
-        private_voice: false,
-        reads_aloud: true,
     };
     // In a log: the same sections, without escape codes or a code to scan.
     let plain = links.guide(&Ink::default(), 80, &[]).join("\n");
@@ -69,15 +71,21 @@ fn the_guide_sets_the_phone_apart_from_what_a_robot_types() {
 
     // A model without an API for robots offers them nothing.
     let page = Links {
-        bare: None,
-        voice: None,
+        guide: Guide {
+            bare: None,
+            voice: None,
+            ..links.guide
+        },
         ..links
     };
     let offered = page.guide(&ink, 80, &[]).concat();
     // Without speech, no app is told to set up a voice that would read nothing aloud.
     let talk_only = Links {
-        voice: Some("serena".into()),
-        reads_aloud: false,
+        guide: Guide {
+            voice: Some("serena".into()),
+            reads_aloud: false,
+            ..page.guide
+        },
         ..page
     };
     let only = talk_only.guide(&ink, 80, &[]).concat();

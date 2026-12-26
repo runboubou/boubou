@@ -1,3 +1,5 @@
-//! Run a game connection beside a native menu or another host.
-pub(crate) mod host;
+//! Game mailboxes, foreground input and playback beside the Mac menu.
+mod audio;
+mod host;
+mod input;
 pub use host::{Action, Status, run};

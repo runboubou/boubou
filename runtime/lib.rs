@@ -45,3 +45,8 @@ pub fn check_cancel(stopped: &AtomicBool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod generation;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod realtime;

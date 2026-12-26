@@ -110,6 +110,57 @@ fn ready_and_ordinary_messages_use_the_agreed_version() {
 }
 
 #[test]
+fn a_v2_app_can_name_stages_and_a_welcome_has_them_or_fixed_models() {
+    let mut hello = vectors("valid.json")[1].clone();
+    hello["stt"] = json!("whisper-base");
+    let named = |hello: &Value| {
+        let Body::Hello(hello) = Message::parse_for(&hello.to_string(), 2)?.body else {
+            unreachable!("a hello")
+        };
+        Ok::<_, Fault>(hello.stt)
+    };
+    assert_eq!(named(&hello), Ok(None), "v1 has no stages");
+    hello["v"] = json!(2);
+    assert_eq!(named(&hello), Ok(Some("whisper-base".into())));
+    hello["stt"] = json!(null);
+    assert_eq!(named(&hello).unwrap_err().field, Some("stt"));
+
+    let with = |base: &Value, fields: Value| {
+        let mut message = base.clone();
+        let fields = fields.as_object().unwrap().clone();
+        message.as_object_mut().unwrap().extend(fields);
+        Message::parse_for(&message.to_string(), 2).is_ok()
+    };
+    let mut ready = vectors("v2.json")["ready"].clone();
+    for fixed in ["tier", "model"] {
+        ready.as_object_mut().unwrap().remove(fixed);
+    }
+    assert!(!with(&ready, json!({})));
+    let llm = json!({"llm": "m", "llm_backend": "b"});
+    assert!(with(&ready, llm.clone()));
+    ready
+        .as_object_mut()
+        .unwrap()
+        .extend(llm.as_object().unwrap().clone());
+    assert!(!with(&ready, json!({"tier": "T3", "model": "m"})));
+    assert!(!with(&ready, json!({"stt": "m"})));
+
+    let refused = &vectors("v2.json")["pending"];
+    for (mut error, valid) in [
+        (
+            json!({"code": "unsupported_backend", "field": "llm_backend"}),
+            true,
+        ),
+        (json!({"code": "unsupported_backend"}), false),
+        (json!({"code": "unsupported_model", "field": "llm"}), true),
+        (json!({"code": "update_mod", "field": "llm"}), false),
+    ] {
+        error["fix"] = json!("Update the mod.");
+        assert_eq!(with(refused, json!({"error": error})), valid, "{error}");
+    }
+}
+
+#[test]
 fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
     let mut base = vectors("valid.json")[1].clone();
     // A greeting crosses versions, so a mismatch cannot mask an unsupported reader.

@@ -1,4 +1,4 @@
-"""Exercise the installed offline speech pipeline without opening audio devices."""
+"""Exercise the installed offline Linux pipeline without opening audio devices."""
 
 import base64
 import io
@@ -19,7 +19,7 @@ from websockets.sync.client import connect
 
 def serve(model, cache, manifest, port):
     # An archive keeps the entry scripts beside the model manifest.
-    entry = Path(manifest).resolve().parent / ("cuda.py" if sys.platform == "linux" else "mac.py")
+    entry = Path(manifest).resolve().parent / "cuda.py"
     run = runpy.run_path(str(entry))["run"]
     run("serve", model, cache, manifest, "--host", "127.0.0.1", "--port", port)
 
@@ -58,7 +58,7 @@ def exercise(model, cache, manifest, reserved):
         with ws:
             ws.send(json.dumps({"type": "conversation.item.create", "item": {
                 "type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": "请用中文打个招呼。" if model.endswith("-whisper") or model == "chattts:whisper" else "Please say hello in English."}]}}))
+                "content": [{"type": "input_text", "text": "Please say hello in English."}]}}))
             ws.send(json.dumps({"type": "response.create"}))
             start = time.monotonic()
             deadline = start + 180

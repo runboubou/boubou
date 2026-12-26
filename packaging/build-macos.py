@@ -21,6 +21,7 @@ from build_runner import TARGETS, ship_app, sources_digest  # noqa: E402
 # CLI candidates carry the app, not the runner or model weights.
 MAX_PACKED = 32 * 1024 * 1024
 NATIVE_TARGETS = {"darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu"}
+MAC_WORKERS = {f"boubou-{name}": f"{name}_sha256" for name in ("pocket", "llama", "whisper")}
 LICENSES = [
     (
         "llama.cpp-MIT.txt",
@@ -66,6 +67,24 @@ def fetch_license(path, url, expected):
         raise SystemExit(f"Upstream license checksum mismatch: {path.name}")
 
 
+def build_macos(program):
+    """Build the app and its workers for macOS 15 without host-specific CPU tuning."""
+    target = NATIVE_TARGETS["darwin-arm64"]
+    names = (program, *MAC_WORKERS)
+    subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--offline", "--target", target,
+         "--target-dir", str(ROOT / "target"), *(flag for name in names for flag in ("--bin", name))],
+        cwd=ROOT, check=True,
+        env={**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.0", "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
+             "GGML_NATIVE": "OFF"},
+    )
+    release = ROOT / "target" / target / "release"
+    for name in names:
+        subprocess.run(["lipo", release / name, "-verify_arch", "arm64"], check=True)
+        subprocess.run(["codesign", "--verify", "--strict", release / name], check=True)
+    return release / program
+
+
 def reachable_packages(target, package="boubou"):
     """Cargo packages compiled into the binary for this target, other than Boubou itself."""
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
@@ -73,7 +92,7 @@ def reachable_packages(target, package="boubou"):
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     programs = {package}
     if target == NATIVE_TARGETS["darwin-arm64"]:
-        programs.add("boubou-pocket")
+        programs.update(MAC_WORKERS)
     roots = [p["id"] for p in metadata["packages"] if p["name"] in programs and not p["source"]]
     if len(roots) != len(programs):
         raise SystemExit(f"Missing local program for {target}")
@@ -87,9 +106,11 @@ def reachable_packages(target, package="boubou"):
 
 
 def pinned_notices():
+    """One upstream file can cover several crates or need a distinct name beside other licenses."""
     for row in NOTICES.read_text().splitlines():
-        name, expected, url = row.split()
-        yield name, expected, url
+        names, expected, url, *filename = row.split()
+        for name in names.split(","):
+            yield name, expected, url, filename[0] if filename else Path(url).name
 
 
 def write_licenses(folder, packages):
@@ -99,6 +120,7 @@ def write_licenses(folder, packages):
         fetch_license(folder / "licenses" / filename, url, expected)
     dependencies = []
     notices = list(pinned_notices())
+    fetched = {}
     for package in packages:
         directory = Path(package["manifest_path"]).parent
         license_files = {
@@ -112,10 +134,14 @@ def write_licenses(folder, packages):
         for path in sorted(license_files):
             shutil.copy2(path, target / path.name)
         # Some crates, including Earshot, omit upstream license files from the archive.
-        for name, expected, url in notices:
+        for name, expected, url, filename in notices:
             if name == target.name:
-                text = target / Path(url).name
-                fetch_license(text, url, expected)
+                text = target / filename
+                if expected in fetched:
+                    shutil.copyfile(fetched[expected], text)
+                else:
+                    fetch_license(text, url, expected)
+                    fetched[expected] = text
         dependencies.append({
             "name": package["name"],
             "version": package["version"],
@@ -178,16 +204,16 @@ def stage_platform(folder, key, executable, qwen):
     (folder / "THIRD_PARTY_NOTICES.txt").write_text(
         "Third-party license texts are under licenses/. Dependency versions and declared licenses are in BUILD.json. BouBou downloads and verifies model weights on first use. Public distribution review remains pending.\n"
     )
-    profiles = {}
+    native = {}
     if key == "darwin-arm64":
-        worker = folder / "boubou-pocket"
-        shutil.copy2(executable.with_name(worker.name), worker)
-        worker.chmod(0o755)
-        profiles["pocket_sha256"] = sha256(worker)
-        # The packaged binary lists the profiles its Qwen manifests add.
-        profiles["profiles"] = output(str(folder / "boubou"), "list").splitlines()
+        for name, field in MAC_WORKERS.items():
+            worker = folder / name
+            shutil.copy2(executable.with_name(name), worker)
+            worker.chmod(0o755)
+            native[field] = sha256(worker)
+        native["models"] = output(str(folder / "boubou"), "list").splitlines()
     return {
-        **profiles,
+        **native,
         "target": target,
         "binary_sha256": sha256(folder / "boubou"),
         "license_sources": [{"name": n, "url": u, "sha256": s} for n, u, s in LICENSES],
@@ -222,15 +248,7 @@ def main():
         )
     platforms = {}
     if on_mac:
-        subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--offline", "--bin", "boubou", "--bin", "boubou-pocket", "--target-dir", str(ROOT / "target")],
-            cwd=ROOT,
-            check=True,
-        )
-        binary = ROOT / "target/release/boubou"
-        for program in (binary, binary.with_name("boubou-pocket")):
-            subprocess.run(["lipo", str(program), "-verify_arch", "arm64"], check=True)
-            subprocess.run(["codesign", "--verify", "--strict", str(program)], check=True)
+        binary = build_macos("boubou")
         platforms["darwin-arm64"] = (binary, args.qwen)
     else:
         binary = args.linux / "boubou"

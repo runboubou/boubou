@@ -1,6 +1,5 @@
 """Run the pinned HF conversation using only assets prepared by Boubou."""
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -8,7 +7,7 @@ import re
 import sys
 import unicodedata
 from bisect import bisect_left
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,9 +19,9 @@ from typing import Any, Literal, NamedTuple
 PROMPT = ("You are Boubou, a helpful and friendly AI voice assistant. You are polite, respectful, "
           "and aim to provide concise responses of less than 20 words.")
 # Voices chosen by listening, so a model without preset speakers keeps one voice across
-# sentences and restarts. Upstream would sample or design a new voice instead.
+# sentences and restarts. Upstream would sample or design a new voice instead. OmniVoice's prompt was
+# designed as "male, young adult, moderate pitch, american accent".
 VOICES = Path(__file__).resolve().parent / "voices"
-# The desktop interpreter lives in MacOS, with its Python home in Resources.
 RUNNER = Path(sys.prefix)
 
 
@@ -35,6 +34,20 @@ def local_module(name):
 
 
 actions = local_module("boubou_actions")
+speech = local_module("boubou_speech_api")
+
+# The Linux and Windows workers share this module with the separate Pocket reader.
+private_channel = speech.private_channel
+exit_on_term = speech.exit_on_term
+runner_access = speech.runner_access
+register_idle = speech.register_idle
+register_speech = speech.register_speech
+IDLE_PATIENCE = speech.IDLE_PATIENCE
+INFERENCE_IDLE = speech.INFERENCE_IDLE
+Unsettled = speech.Unsettled
+Stalled = speech.Stalled
+_only = speech._only
+_blank = speech._blank
 
 
 # An exception with app_error is safe to show to the app. It gives the code and param of the error.
@@ -146,63 +159,16 @@ def spell_digits(text, spell=digit_words):
     return NUMBER.sub(lambda match: spell(match[0]) if read_by_digit(match[0]) else match[0], text)
 
 
-def spell_numbers(text):
-    from num2words import num2words
-
-    def words(match):
-        number = match[0].replace(",", "")
-        return num2words(float(number) if "." in number else int(number)).replace("-", " ")
-    return re.sub(r"\d+(?:,\d{3})*(?:\.\d+)?", words, spell_digits(text)).replace("%", " percent")
-
-
-def chattts(work):
-    import ChatTTS
-
-    speaker = (VOICES / "chattts.txt").read_text(encoding="utf-8").strip()
-
-    class Chat(ChatTTS.Chat):
-        # ChatTTS drops digits unless a text normalizer is registered, and the upstream handler registers none.
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.normalizer.register("en", spell_numbers)
-
-        # The upstream handler samples a new speaker at every start. Keep the chosen one,
-        # sampled with seed 314 from the pinned weights.
-        def sample_random_speaker(self):
-            return speaker
-
-        # ChatTTS splits a text into a batch, and the handler streams only its first sentence.
-        def infer(self, text, stream=False, *args, **kwargs):
-            kwargs.setdefault("split_text", not stream)
-            return super().infer(text, stream, *args, **kwargs)
-
-    ChatTTS.Chat = Chat
-    # The upstream handler loads ChatTTS from asset/ in the working directory, linked here by arguments().
-    os.chdir(work)
-    return ["--tts", "chatTTS", "--chat_tts_device", "cpu"]
-
-
-# Speech options per profile family, given the speech model that profile owns.
+# Speech options per profile family, given the speech model that profile owns. cuda.py adds Kokoro and OmniVoice.
 TTS = {
-    "qwen3-tts": lambda path: ["--tts", "qwen3", "--qwen3_tts_model_name", path, "--qwen3_tts_speaker", "Aiden",
-                               "--qwen3_tts_language", "english"],
-    # A voice file path keeps MLX Audio from resolving the voice on the Hub.
-    "kokoro": lambda path: ["--tts", "kokoro", "--kokoro_model_name", path, "--kokoro_lang_code", "a",
-                            "--kokoro_voice", str(Path(path, "voices/af_heart.safetensors"))],
     # 0.1 and 0.2 checkpoints name voices only by ID. On 0.8 this ID is Bruno, the upstream default.
     "kitten-tts": lambda path: ["--tts", "kitten", "--kitten_model_name", path, "--kitten_voice", "expr-voice-3-m"],
     "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en",
                             "--phonon_tts_max_trailing_silence_ms", "120"],
     "pocket-tts": pocket,
     "supertonic": supertonic,
-    "chattts": chattts,
     "mms-tts": lambda path: ["--tts", "facebookMMS", "--facebook_mms_model_name", path,
                               "--facebook_mms_device", "cpu", "--tts_language", "en"],
-    # Without a prompt OmniVoice picks a new voice for every sentence. This prompt was designed as
-    # "male, young adult, moderate pitch, american accent".
-    "omnivoice": lambda path: ["--tts", "omnivoice", "--omnivoice_model_name", path,
-                               "--omnivoice_device", "mps", "--omnivoice_language", "en",
-                               "--omnivoice_voice_clone_prompt", str(VOICES / "omnivoice.prompt")],
 }
 
 
@@ -219,10 +185,6 @@ SAME_LANGUAGE = ("Reply in the language of the message above, unless the user or
 # Kokoro reads. Left out are words that are also technical names, such as "do" and "can".
 ASKING = ("what|how|why|is|are|does|explain|translate|say|define|pronounce|please|me|my|you|(?-i:I)|"
           "qu[eé]|significa|dice|dit|traduce|traduci|traduis|traduisez|traduza")
-
-
-def multilingual_profile(model_id):
-    return model_id.endswith("-whisper") or model_id == "chattts:whisper"
 
 
 def option(args, name):
@@ -245,7 +207,7 @@ def takes_pictures(options, extra):
     return vision is not None and vision.lower() not in ("no", "false", "f", "n", "0")
 
 
-def reply_rule(model_id, options, extra=()):
+def reply_rule(options, extra=()):
     follow = "Reply in the language of the user's latest message."
     language = os.environ.get("BOUBOU_REPLY_LANGUAGE")
     # Pipeline options come after the profile and --voice/--language. Only the active
@@ -261,16 +223,12 @@ def reply_rule(model_id, options, extra=()):
         if selected in ("auto", "na"):
             return follow
         if tts == "kokoro":
-            if multilingual_profile(model_id):
-                return follow
             selected = KOKORO_LANGUAGES.get(selected, selected)
         if tts == "pocket":
             selected = selected.split("_")[0]
         from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
         language = WHISPER_LANGUAGE_TO_LLM_LANGUAGE.get(selected, selected).capitalize()
     if not language:
-        if multilingual_profile(model_id):
-            return follow
         # Each stock Pocket config speaks one language, named first: french_24l is French.
         if tts == "pocket" and (config := option(options, "--pocket-tts-language")):
             language = config.split("_")[0].capitalize()
@@ -285,93 +243,6 @@ def only_language(tts, rule):
 
     name = re.fullmatch(r"Always reply in (.+)\.", rule)
     return normalize_language(name[1]) if name and tts not in ("kokoro", "supertonic") else None
-
-
-def arguments(model_id, cache, manifest, work):
-    cache = Path(cache).resolve()
-    files = json.loads(Path(manifest).read_text())
-    presets = json.loads(Path(__file__).with_name("runtimes.json").read_text())
-    preset = next((entry for entry in presets if entry["id"] == model_id), None)
-    tts_id = preset["tts"] if preset else model_id
-    multilingual = multilingual_profile(model_id)
-    tiny = preset is not None and preset["stt"] == "whisper-tiny"
-    recognizer = ("models--openai--whisper-tiny" if tiny else
-                  "models--mlx-community--whisper-large-v3-turbo" if multilingual else
-                  "models--mlx-community--parakeet-tdt-0.6b-v3")
-    llm = "models--mlx-community--" + (preset["llm"] if preset else "Qwen3.5-4B-4bit")
-    snapshots, owned = {}, []
-    for entry in files:
-        if entry.get("profile", model_id) != model_id or model_id not in entry.get("profiles", [model_id]):
-            continue
-        parts = Path(entry["path"]).parts
-        if (len(parts) == 5
-                and parts[0] == "hub" and parts[2] == "snapshots" and parts[4] == "config.json"):
-            # MLX Audio infers Parakeet and Kokoro architectures from the final path component.
-            alias = work / parts[1].removeprefix("models--mlx-community--")
-            alias.symlink_to(cache.joinpath(*parts[:4]), target_is_directory=True)
-            snapshots[parts[1]] = str(alias)
-            if ("profile" in entry or "profiles" in entry) and parts[1] not in (recognizer, llm):
-                owned.append(str(alias))
-        elif ("profile" in entry or "profiles" in entry) and parts[-2] == "embeddings":
-            # Pocket TTS loads its weights by Hub path; its preset voice state is the owned file.
-            owned.append(str(cache.joinpath(*parts)))
-        elif parts[4:] == ("asset", "gpt", "config.json"):
-            # Keep ChatTTS's working directory temporary, so nothing is written into the verified snapshot.
-            (work / "asset").symlink_to(cache.joinpath(*parts[:5]), target_is_directory=True)
-            owned.append(str(work))
-    (tts,) = owned
-    os.environ.update({
-        "HF_HOME": str(cache / "hf"),
-        "HF_HUB_CACHE": str(cache / "hub"),
-        "HF_HUB_OFFLINE": "1",
-        "HF_HUB_DISABLE_TELEMETRY": "1",
-        "NLTK_DATA": str(RUNNER / "nltk_data"),
-    })
-    if tiny:
-        stt = ["--stt", "whisper", "--stt_model_name", snapshots[recognizer],
-               "--stt_device", "mps", "--stt_torch_dtype", "float16",
-               "--language", "en", "--stt_gen_task", "transcribe"]
-    elif multilingual:
-        # MLX's Whisper conversion omits its processor. Combine the two pinned snapshots
-        # in temporary storage, keeping the verified cache and installed runtime unchanged.
-        whisper = work / "whisper"
-        whisper.mkdir()
-        for entry in files:
-            parts = Path(entry["path"]).parts
-            if (len(parts) == 5 and parts[1] in (recognizer, "models--openai--whisper-large-v3")
-                    and parts[-1] != "README.md"):
-                (whisper / parts[-1]).symlink_to(cache / entry["path"])
-        stt = ["--stt", "mlx-audio-whisper", "--mlx_audio_whisper_model_name", str(whisper), "--language", "auto"]
-    else:
-        stt = ["--stt", "parakeet-tdt", "--parakeet_tdt_model_name", snapshots[recognizer]]
-    speech = TTS[tts_id.split(":")[0]](tts)
-    if multilingual and tts_id.startswith("qwen3-tts:"):
-        speech[speech.index("--qwen3_tts_language") + 1] = "auto"
-        speech[speech.index("--qwen3_tts_speaker") + 1] = "Vivian"
-    return [
-        "--mac-optimal-settings",
-        "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
-        *stt,
-        "--llm_backend", "mlx-lm", "--model_name", snapshots[llm], "--stream_batch_sentences", "1",
-        *speech,
-    ]
-
-
-def leave_out_recognition():
-    """Load no speech recognizer, for a host that sends typed turns only and has no files of one."""
-    from dataclasses import replace
-    from speech_to_speech.backend_registry import STT_BACKENDS
-    from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
-
-    class NoRecognizer(BaseSTTHandler):
-        def process(self, item):
-            yield from ()
-
-    def create(context, _config):
-        return NoRecognizer(context.stop_event, queue_in=context.queue_in, queue_out=context.queue_out)
-
-    for name, spec in STT_BACKENDS.items():
-        STT_BACKENDS[name] = replace(spec, create_handler=create)
 
 
 def link_espeak_data(work):
@@ -582,7 +453,7 @@ PAUSE_LENGTH = 2
 def with_pauses(text):
     """Put a \\0 before the word after a pause for each letter that the voice could say in that time.
 
-    Two letters fit best for counts from one to thirty, on a Mac with Qwen3-TTS and on Linux with four voices.
+    Two letters fit best for counts from one to thirty with the voices tried.
     More are better for a finished reply and worse while the voice still speaks. The other marks get the same as
     a guess. A Chinese or Japanese character takes about as long as four letters, so one is the guess there.
     """
@@ -822,7 +693,7 @@ def speak_by_sentence():
     """Split replies with Boubou's rules, so that a voice gets each sentence as soon as it is complete."""
     from speech_to_speech.LLM import base_openai_compatible_language_model, utils
 
-    # Later imports take the splitter from utils. Avoid loading MLX or Transformers just to set it.
+    # Later imports take the splitter from utils. Avoid loading Transformers just to set it.
     local = sys.modules.get("speech_to_speech.LLM.language_model")
     for llm in filter(None, (base_openai_compatible_language_model, local, utils)):
         if not callable(getattr(llm, "sent_tokenize_preserving_markdown_code", None)):
@@ -1142,42 +1013,20 @@ def finish_pocket_streams(voice, stop, on_failure):
 
 
 def _public_token_limits(service):
-    """Keep token budgets across retries and token exhaustion across audio resumption."""
+    """Keep token exhaustion across audio resumption."""
     response = service.response
-    suspend, suspend_idle = response._suspended_reply, response.suspend_idle_reply
-    reissue, resume = response.reissue_suspended, response.resume_suspended
-    finish = response.finish_response
-    reissued = ContextVar("reissued_budget", default=None)
+    suspend, resume, finish = response._suspended_reply, response.resume_suspended, response.finish_response
 
     def suspended_reply(conn_id, turn_id):
         reply = suspend(conn_id, turn_id)
         if reply is None:
             return None
         state = service._state(conn_id)
-        if reply.reissue:
-            reply._boubou_budget = getattr(state, "_boubou_budgets", {}).get(state.current_response_key)
-        elif (reply.response_key is not None and state.response_incomplete
-              and state.response_incomplete_reason == "max_output_tokens"):
+        if (not reply.reissue and reply.response_key is not None and state.response_incomplete
+                and state.response_incomplete_reason == "max_output_tokens"):
             # The ordered done event is not replayed if only audio is still draining.
             reply._boubou_token_exhausted = True
         return reply
-
-    def suspend_idle_reply(conn_id, event):
-        state = service._state(conn_id)
-        earlier = state.suspended
-        suspend_idle(conn_id, event)
-        if state.suspended is not earlier and state.suspended.reissue:
-            # An automatic reply that was still queued.
-            state.suspended._boubou_budget = next(
-                (budget for key, budget in reversed(getattr(state, "_boubou_budgets", {}).items())
-                 if key in state.pending_response_keys), None)
-
-    def reissue_reply(conn_id):
-        token = reissued.set(getattr(service._state(conn_id).suspended, "_boubou_budget", None))
-        try:
-            return reissue(conn_id)
-        finally:
-            reissued.reset(token)
 
     def resume_reply(conn_id):
         state = service._state(conn_id)
@@ -1201,24 +1050,9 @@ def _public_token_limits(service):
             return events
         return finish(conn_id, status, reason, response_key=response_key, **kwargs)
 
-    def keep_budget(request, budget):
-        """Return the request's budget, session limit and context budget, or the earlier ones if it repeats an
-        interrupted reply."""
-        budget = reissued.get() or budget
-        for state in service._conns.values():
-            if state.runtime_config is request.runtime_config:
-                live = {state.current_response_key, *state.pending_response_keys}
-                # A forced or assisted attempt can be interrupted and retried as ordinary.
-                state._boubou_budgets = {**{key: kept for key, kept in getattr(state, "_boubou_budgets", {}).items()
-                                            if key in live}, request.response_key: budget}
-        return budget
-
     response._suspended_reply = suspended_reply
-    response.suspend_idle_reply = suspend_idle_reply
-    response.reissue_suspended = reissue_reply
     response.resume_suspended = resume_reply
     response.finish_response = finish_reply
-    return keep_budget
 
 
 ACTIVE_REPLY = "conversation_already_has_active_response"
@@ -1256,8 +1090,6 @@ def name_active_reply(service):
     service.handle_response_create = handle
 
 
-# MLX leaves 5 ms on each side of a line, so two are 300 ms apart.
-SENTENCE_PAUSE_MS = 290
 # The longest exact line that a Link host can send.
 LINE_CHARACTERS = 4096
 
@@ -1333,126 +1165,6 @@ def shows_language(text):
     return not (asks and (letters[-1] or not any(letters)))
 
 
-def kokoro_language(voice, text, language, japanese=False):
-    """Choose the language for one sentence of Kokoro from its script, or keep the recognized `language`.
-
-    A typed message has none. The voice then keeps the language it spoke last.
-    `japanese` says that the same reply already had kana.
-    """
-    code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
-    han, kana, hindi, words = (len(re.findall(script, text)) for script in (
-        f"[{HAN}]", f"[{KANA}]", f"[{DEVANAGARI}]", "[A-Za-z\u00c0-\u024f]+"))
-    # One foreign word does not change the voice. A word has about two Han characters, so a Chinese or
-    # Japanese voice also keeps a sentence with as many foreign words as its own.
-    if han * (2 if code in "jz" else 1) + kana > words:
-        # Without kana, only a short sentence after recognized Japanese or in a reply with kana is Japanese.
-        return "ja" if kana or code == "j" and (language == "ja" or japanese) and han <= 10 else "zh"
-    if hindi > words:
-        return "hi"
-    if words and code in "hjz":
-        # A typed message can be in the language of the startup voice.
-        start = KOKORO_LANGUAGES.get(voice._initial_lang_code, "en")
-        return "en" if language or start in ("hi", "ja", "zh") else start
-    # Whisper also hears Korean. Upstream would keep the last voice, but the reply rule asks for English.
-    return "en" if language == "ko" else language
-
-
-class _Cancelled(RuntimeError):
-    """The reply was stopped. What the model has read is still right."""
-
-
-class KeptPrompt:
-    """What the MLX model has read of the active conversation, so that a reply reads only what is new.
-
-    Qwen3.5 mixes attention with recurrent layers. Attention can be cut back to any token, but a recurrent
-    state cannot. So keep a few of those, each from the start of a message, and cut attention back to one."""
-
-    def __init__(self):
-        self.chat = self.layers = None
-        self.tokens, self.saved, self.apart = [], [], False
-
-    def clear(self):
-        """Any thread can do this between two replies. Only the model's own thread can read the cache."""
-        if self.layers is not None:
-            import mlx.core as mx
-            self.__init__()
-            mx.clear_cache()
-
-    def _go_back(self, model, tokens):
-        """Return to the last saved place that this prompt shares. Give its number of tokens."""
-        from mlx_lm.models.cache import make_prompt_cache
-
-        same = len(os.path.commonprefix([self.tokens, tokens[:-1]]))
-        self.saved = [saved for saved in self.saved if saved[0] <= same]
-        done, states = self.saved[-1] if self.saved else (0, [])
-        self.tokens = tokens[:done]
-        if not self.saved:
-            self.layers = make_prompt_cache(model)
-        for layer, state in zip(self.layers, states):
-            if layer.is_trimmable():
-                layer.trim(layer.offset - done)
-            else:
-                layer.state = list(state)
-        return done
-
-    def read(self, generate, chat, once, model, tokenizer, prompt, **options):
-        """Generate like stream_generate. Without a chat the request is private. `once` marks a reply with its own
-        settings."""
-        import mlx.core as mx
-        from mlx_lm.generate import generate_step, generation_stream, wired_limit
-        from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
-
-        # As in stream_generate, the template can have written this token already.
-        written = tokenizer.bos_token is not None and prompt.startswith(tokenizer.bos_token)
-        tokens = tokenizer.encode(prompt, add_special_tokens=not written)
-        if chat is not None:
-            if chat is not self.chat:
-                self.clear()
-            # Other instructions or tools share nothing. After one such reply the conversation usually goes on
-            # as before, so leave its cache alone. An app that sends its own every time gets it with the second.
-            first = self.saved[0][0] if self.saved else 0
-            self.apart = once and not self.apart and tokens[:first] != self.tokens[:first]
-        try:
-            # Other cache types cannot go back safely. A sliding window, for example, forgets old tokens.
-            if chat is None or self.apart or not all(
-                    type(layer) in (ArraysCache, KVCache) for layer in self.layers or make_prompt_cache(model)):
-                # This needs a second cache. Never hold two of a long conversation: the next reply reads it again.
-                if len(tokens) > MLX_CONTEXT_TOKENS // 2:
-                    self.clear()
-                yield from generate(model, tokenizer, prompt, **options)
-                return
-            self.chat = chat
-            message = tokenizer.convert_tokens_to_ids("<|im_start|>")
-            starts = [at for at, token in enumerate(tokens) if token == message]
-            # Qwen3.5 opens every reply to the last user message with an empty thought, like the new reply. The next
-            # user message removes those. The history before that last message stays as it is.
-            history = next((start for start, reply in zip(starts, starts[1:])
-                            if tokens[reply:reply + len(tokens) - starts[-1]] == tokens[starts[-1]:]), 0)
-            done = self._go_back(model, tokens)
-            with wired_limit(model, [generation_stream]):
-                # After the instructions, after the history, and before the last message. That can be the status
-                # of a running call, which moves to the end of every prompt.
-                for start in sorted({*starts[1:2], history, *starts[-2:-1]}):
-                    if start <= done:
-                        continue
-                    for _ in generate_step(mx.array(tokens[done:start]), model, prompt_cache=self.layers,
-                                           **{**options, "max_tokens": 0}):
-                        pass
-                    # The layers replace these arrays and never write into them.
-                    states = [None if layer.is_trimmable() else list(layer.state) for layer in self.layers]
-                    mx.eval(states)
-                    self.saved.append((start, states))
-                    if len(self.saved) > 3:  # Keep the first, the last, and the newest within the history.
-                        del self.saved[2 if self.saved[2][0] > history else 1]
-                    self.tokens, done = tokens[:start], start
-            yield from generate(model, tokenizer, tokens[done:], prompt_cache=self.layers, **options)
-        except _Cancelled:
-            raise
-        except Exception:
-            self.clear()
-            raise
-
-
 def order_replies(unit, link_line=None, voices=None):
     """Admit one reply at a time. Its model and voice can still stream together.
 
@@ -1463,12 +1175,11 @@ def order_replies(unit, link_line=None, voices=None):
     from copy import copy
     from types import SimpleNamespace
 
-    import numpy as np
     from openai.types.realtime import ConversationItemDeleteEvent
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import PipelineEvent, ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
-        AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TokenUsage, TTSInput,
+        AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TTSInput,
     )
     from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
     from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
@@ -1487,13 +1198,6 @@ def order_replies(unit, link_line=None, voices=None):
     if model.queue_out is not processor.queue_in or processor.queue_out is not voice.queue_in:
         raise RuntimeError("The runner's speech pipeline changed.")
     changed, stop_speech = threading.Condition(), threading.Event()
-    # Clear while an MLX voice has a sentence but no sound yet.
-    voice_started = threading.Event()
-    voice_started.set()
-    kokoro = isinstance(voice, KokoroTTSHandler)
-    trims = kokoro and voice.backend == "mlx"
-    # The reply of the last sentence that made a sound.
-    heard = None
     # The reply that reads the last exact line.
     reading = None
     enqueue, cancel = prompts.put, scope.cancel
@@ -1506,22 +1210,13 @@ def order_replies(unit, link_line=None, voices=None):
     working = 0
     policy = prepared = live_chat = None
     link_turn = public_turn = None
-    finish_reason = None
-    mlx_context = None  # What the MLX handler counted and wrote for this reply.
     automatic = False
-    mlx_overflow = None
-    fill_context = False
-    chosen_budget = None
-    kept, conversation, once = KeptPrompt(), None, False
-    mlx = getattr(model, "backend", None) == "mlx"
-    # Only MLX uses the budgets.
-    keep_budget = None
+    overflow = chosen_budget = conversation = None
     if link_line is None and getattr(unit, "service", None) is not None:
-        keep_budget = _public_token_limits(unit.service)
-    local = (mlx or
-             (getattr(model, "stream", False) and
-              (getattr(model, "checks_call_stream", False) or
-               hasattr(getattr(model, "client", None), "private_model_error"))))
+        _public_token_limits(unit.service)
+    local = (getattr(model, "stream", False) and
+             (getattr(model, "checks_call_stream", False) or
+              hasattr(getattr(model, "client", None), "private_model_error")))
 
     def put(item, *args, **kwargs):
         # The model can already have dequeued a request when the router flushes
@@ -1545,9 +1240,8 @@ def order_replies(unit, link_line=None, voices=None):
                 item._boubou_prompt_flags = flags_for_prompt(item.runtime_config.session, item.response)
                 item._boubou_context_budget = actions.context_budget(item.runtime_config, None)
                 handoff = _prepared_create.get()
-                assisted = (handoff is not None and handoff[0].runtime_config is item.runtime_config
-                            and handoff[0].current_response_key == item.response_key)
-                if assisted:
+                if (handoff is not None and handoff[0].runtime_config is item.runtime_config
+                        and handoff[0].current_response_key == item.response_key):
                     _prepared_create.set(None)
                     actions.latest(item.runtime_config, CONTEXT_MARK, EVENT_MARK, item.turn_id, item.turn_revision)
                     item._boubou_prepared = handoff[1], item.runtime_config.chat.copy(deep=True)
@@ -1557,20 +1251,12 @@ def order_replies(unit, link_line=None, voices=None):
                     if link_line is not None and local and not is_out_of_band(item.response):
                         item._boubou_link_turn = actions.link_turn(item.runtime_config, CONTEXT_MARK, EVENT_MARK)
                     service = getattr(unit, "service", None)
-                    if (link_line is None and _dropping_model(unit) is model
+                    if (link_line is None and _counting_model(unit) is model
                             and item.audio is None and item.prefetch_transaction is None
                             and any(state.runtime_config is item.runtime_config
                                     and item.response_key in state.pending_response_keys
                                     for state in getattr(service, "_conns", {}).values())):
                         item._boubou_automatic_session = item.runtime_config.session.model_copy(deep=True)
-                if mlx:
-                    budget = (actions.mlx_budget(item.runtime_config, item.response, model.reply_ceiling),
-                              item.runtime_config.session.max_output_tokens, item._boubou_context_budget)
-                    item._boubou_budget, session_limit, item._boubou_context_budget = (
-                        keep_budget(item, budget) if keep_budget is not None else budget)
-                    if not assisted:
-                        # A function reply takes its own limit from the session's.
-                        item._boubou_action = *item._boubou_action[:-1], session_limit
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -1676,21 +1362,17 @@ def order_replies(unit, link_line=None, voices=None):
 
     def stop_blocked_writes(queue):
         from queue import Full
-        from speech_to_speech.LLM import language_model
 
-        # A streaming MLX generator holds the lock that the voice needs to
-        # drain its queue. Use the runner's own synchronization before waiting.
         send = queue.put
 
         def write(item, block=True, timeout=None):
             if not block or timeout is not None:
                 return send(item, block, timeout)
-            with language_model.suspend_mlx_lock(getattr(model, "_mlx_generation_stream", None)):
-                while not stopped.is_set():
-                    try:
-                        return send(item, timeout=0.05)
-                    except Full:
-                        pass
+            while not stopped.is_set():
+                try:
+                    return send(item, timeout=0.05)
+                except Full:
+                    pass
         queue.put = write
 
     def compact_when_idle(snapshot):
@@ -1712,46 +1394,22 @@ def order_replies(unit, link_line=None, voices=None):
 
     def context_limits(config, response):
         """What a session can choose from: the default budget, the largest one and the room that a reply takes."""
-        if not mlx:
-            context = (model if hasattr(model, "link_context") else model.client).context_tokens()
-            return context, context, actions.limit(config, response)
-        text = getattr(model.model, "language_model", model.model)
-        capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
-        if type(capacity) is not int or capacity <= 0:
-            raise RuntimeError("The loaded text model did not report its context size.")
-        room, _ = actions.mlx_budget(config, response, model.reply_ceiling)
-        return min(MLX_CONTEXT_TOKENS, capacity), capacity, room
-
-    def mlx_capacity(config):
-        """The most tokens that the prompt and reply can use together."""
-        if chosen_budget is not None:
-            return chosen_budget
-        return MLX_CONTEXT_TOKENS if link_line is None else context_limits(config, None)[0]
+        context = (model if hasattr(model, "link_context") else model.client).context_tokens()
+        return context, context, actions.limit(config, response)
 
     def overflowed(message):
-        nonlocal mlx_overflow
-        # MLX converts generator errors to a generic terminal. Preserve the measured reason.
-        mlx_overflow = message
+        nonlocal overflow
+        # A handler can turn an error of its generator into a generic terminal. Preserve the measured reason.
+        overflow = message
         return _ContextOverflow(message)
-
-    def check_mlx_context(config, tokens, reserve):
-        if message := _context_overflow((tokens, mlx_capacity(config)), max(1, reserve)):
-            raise overflowed(message)
 
     # Link holds an inventory outside the model. Check only the final request,
     # after the app has narrowed it and any optional scorer has chosen its route.
-    linked_responses = link_line is not None and local and not mlx
+    linked_responses = link_line is not None and local
 
     def count_request(active_chat, turn, options):
         """The body, its measured context and the reply room, or None once the reply is cancelled."""
         bounded = linked_responses or chosen_budget is not None
-        if mlx:
-            # Build the prompt that actions.mlx() or the pinned handler generates from this chat.
-            body, reserve = actions.mlx_messages(active_chat.to_transformers_chat), model.gen_kwargs["max_new_tokens"]
-            if policy[1] in ("assisted", "required"):
-                body = actions.mlx_prompt(model, body, *policy)
-            tokens, _ = _count_context(model, body)
-            return None if cancelled() else (body, (tokens, mlx_capacity(turn.runtime_config)), max(1, reserve))
         body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
                                         is_out_of_band(turn.response), selected=policy)
         if cancelled():
@@ -1794,8 +1452,7 @@ def order_replies(unit, link_line=None, voices=None):
             """The length of the history that the model gets without this many of the oldest turns."""
             chat = active_chat.copy()
             actions.forget(chat, *pick(older[:number]))
-            return len(json.dumps(chat.to_transformers_chat() if mlx else chat.to_responses_api_chat(),
-                                  ensure_ascii=False, default=str))
+            return len(json.dumps(chat.to_responses_api_chat(), ensure_ascii=False, default=str))
 
         while message := _context_overflow(*counted[1:]):
             while not older and later:
@@ -1838,7 +1495,7 @@ def order_replies(unit, link_line=None, voices=None):
         return active_chat, counted
 
     def generate_if_current(*args, **kwargs):
-        nonlocal finish_reason, mlx_context, public_turn
+        nonlocal public_turn
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
@@ -1846,14 +1503,9 @@ def order_replies(unit, link_line=None, voices=None):
             public_turn = actions.public_turns(args[0], getattr(conversation, "_boubou_turns", {}))
         body = None
         # The model server does not know the session's budget. Count what the prompt leaves of it.
-        if ((automatic or linked_responses or link_turn is not None or chosen_budget is not None and not mlx)
+        if ((automatic or linked_responses or link_turn is not None or chosen_budget is not None)
                 and "serialize_fn" not in kwargs and "request_fn" not in kwargs):
-            if mlx:
-                active_chat, *_, config, response = args
-                live, options = config.chat, None
-                turn = SimpleNamespace(runtime_config=config, response=response)
-            else:
-                active_chat, live, turn, options = args
+            active_chat, live, turn, options = args
             if (counted := count_request(active_chat, turn, options)) is None:
                 return
             if message := _context_overflow(*counted[1:]):
@@ -1867,7 +1519,7 @@ def order_replies(unit, link_line=None, voices=None):
             body = None if linked_responses and hasattr(model, "link_context") else counted[0]
         if cancelled():
             return
-        if prepared is not None and not mlx:
+        if prepared is not None:
             active_chat, _, turn, options = args
             turn = turn.model_copy(update={
                 "runtime_config": turn.runtime_config.model_copy(update={"chat": live_chat}),
@@ -1875,20 +1527,6 @@ def order_replies(unit, link_line=None, voices=None):
             args = active_chat, live_chat, turn, options
         if policy is not None:
             tools, choice = policy
-            if mlx:
-                mlx_context = args[3]
-                if fill_context:
-                    turn = SimpleNamespace(runtime_config=args[-2], response=args[-1])
-                    if (counted := count_request(args[0], turn, None)) is None:
-                        return
-                    _, (tokens, capacity), reserve = counted
-                    # MLX does not stop at the end of the context.
-                    model.gen_kwargs["max_new_tokens"] = max(reserve, capacity - tokens)
-                result = yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
-                                                check_context=check_mlx_context, link=link_line is not None, **kwargs)
-                if getattr(args[3], "_boubou_cut_off", False):
-                    finish_reason = "length"
-                return result
             if (local or automatic) and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
                                                      prepared_body=prepared.body if prepared else body,
@@ -1926,8 +1564,8 @@ def order_replies(unit, link_line=None, voices=None):
         return not (record.levelno == logging.ERROR and threading.current_thread() is model_thread and cancelled())
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow, mlx_context
-        nonlocal link_turn, public_turn, fill_context, reading, chosen_budget, conversation, once
+        nonlocal model_thread, policy, prepared, live_chat, automatic, overflow
+        nonlocal link_turn, public_turn, reading, chosen_budget, conversation
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -1960,14 +1598,10 @@ def order_replies(unit, link_line=None, voices=None):
                     and not response_wants_audio(request.response))
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
-        original_gen_kwargs = None
         token = _prompt_flags.set(request._boubou_prompt_flags)
         try:
             runtime = request.runtime_config
             conversation = None if is_out_of_band(request.response) else runtime.chat
-            once = (any(getattr(request.response, field, None) is not None
-                        for field in ("tools", "tool_choice", "instructions", "output_modalities"))
-                    or "boubou_correction" in (getattr(request.response, "metadata", None) or {}))
             handoff = getattr(request, "_boubou_prepared", None)
             session = getattr(request, "_boubou_automatic_session", None)
             automatic = session is not None
@@ -1985,20 +1619,11 @@ def order_replies(unit, link_line=None, voices=None):
                 prepared, admitted_chat = handoff
                 live_chat = runtime.chat
                 policy = prepared.policy
-                # The MLX handler writes its reply to this chat, so it keeps the live one.
                 request.runtime_config = runtime.model_copy(update={
-                    "session": prepared.session, "chat": live_chat if mlx else admitted_chat})
+                    "session": prepared.session, "chat": admitted_chat})
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
-            if mlx:
-                reserve, limit = request._boubou_budget
-                if policy[1] in ("required", "assisted"):
-                    reserve, limit = actions.mlx_budget(request.runtime_config, request.response, actions.REPLY_TOKENS)
-                fill_context = limit is None
-                # Only this worker can generate or compact until the reply releases its key.
-                original_gen_kwargs = model.gen_kwargs
-                model.gen_kwargs = dict(original_gen_kwargs, max_new_tokens=reserve)
             for output in process(request):
                 if isinstance(output, EndOfResponse):
                     end = output
@@ -2008,16 +1633,10 @@ def order_replies(unit, link_line=None, voices=None):
                         # The Responses handler can copy raw stream errors into this event.
                         if message := getattr(provider, "private_model_error", None):
                             end.error = message
-                        if mlx_overflow:
-                            end.error = mlx_overflow
+                        if overflow:
+                            end.error = overflow
                             end._boubou_app_error = _ContextOverflow.app_error
                         start_cleanup(key)
-                        if written := getattr(mlx_context, "raw_generated_text", ""):
-                            # The pinned MLX handler reports the counts only of a reply that succeeds.
-                            yield TokenUsage(input_tokens=mlx_context.input_tokens,
-                                             output_tokens=len(model.tokenizer.encode(written)),
-                                             turn_id=request.turn_id, turn_revision=request.turn_revision,
-                                             cancel_generation=generation, response_key=key)
                 else:
                     if isinstance(output, LLMResponseChunk):
                         # The output processor stores the detected reply language on the live session.
@@ -2025,8 +1644,6 @@ def order_replies(unit, link_line=None, voices=None):
                         if language := request._boubou_prompt_flags.reply_language:
                             output.selected_language = language  # The voice reads the reply in it.
                     yield output
-            if end is not None and not end.error and finish_reason == "length" and not cancelled():
-                end.status, end.reason = "incomplete", "max_output_tokens"
         except Exception as exc:
             app_error = getattr(exc, "app_error", None)
             if app_error is None:
@@ -2042,15 +1659,11 @@ def order_replies(unit, link_line=None, voices=None):
                     and model._turn_is_latest(request.turn_id, request.turn_revision)):
                 conversation._boubou_turns = public_turn[3]
             _prompt_flags.reset(token)
-            if original_gen_kwargs is not None:
-                model.gen_kwargs = original_gen_kwargs
-            finish_reason = None
             if isolated:
                 provider.max_retries = retries
             policy = prepared = live_chat = link_turn = public_turn = chosen_budget = conversation = None
-            automatic = fill_context = False
-            mlx_overflow = mlx_context = None
-            model_thread = None
+            automatic = False
+            overflow = model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():
             if end is None:
@@ -2104,7 +1717,6 @@ def order_replies(unit, link_line=None, voices=None):
         return item
 
     def synthesize(item):
-        nonlocal heard
         if voices and isinstance(item, TTSInput):
             item = engine_voice(item)
         key = item.response_key
@@ -2133,25 +1745,10 @@ def order_replies(unit, link_line=None, voices=None):
             # Some voices sample the generation only after the speculative gate.
             voice.cancel_scope = SimpleNamespace(generation=generation, is_stale=interrupted)
             stop_speech.clear()
-        if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
-            voice_started.clear()
-        # Kokoro on MLX trims the silence around each line. Put a pause between two of one reply.
-        pause = trims and key is not None and key == heard
-        line = None
         spoken = False
         try:
             for output in speak(item):
-                voice_started.set()
                 spoken = True
-                if isinstance(output, np.ndarray) and output.size:
-                    # The blocks of one line are views of the same array. A filled-up last block is a copy.
-                    if trims and output.base is not None:
-                        pause = pause or line is not None and output.base is not line
-                        line = output.base
-                    if pause:
-                        silence = np.zeros(SPEECH_RATE // 1000 * SENTENCE_PAUSE_MS, output.dtype)
-                        output = np.concatenate((silence, output))
-                    pause, heard = False, key
                 yield output
             # Some voices only log an error, or stop at a length. Without this, an exact line would complete
             # with words missing.
@@ -2162,23 +1759,17 @@ def order_replies(unit, link_line=None, voices=None):
             start_cleanup(key)
             yield failure(item)
         finally:
-            voice_started.set()
             voice.cancel_scope = scope
 
-    if kokoro:
+    if isinstance(voice, KokoroTTSHandler):
         read_sentence, warned = getattr(voice, f"_process_{voice.backend}"), object()
-        japanese = None  # The last reply with kana.
 
         def read_script(text, language=None, *, tts_input, **options):
-            nonlocal warned, japanese
+            nonlocal warned
             key, code = tts_input.response_key, voice.lang_code
             # An HTTP reading has no session whose end restores the startup voice, and cannot say what it left out.
             if not (key or "").startswith("speech-"):
-                if voice.backend == "mlx":
-                    if re.search(f"[{KANA}]", text):
-                        japanese = key
-                    language = kokoro_language(voice, text, language, key is not None and key == japanese)
-                elif language in ("hi", "ja", "zh"):
+                if language in ("hi", "ja", "zh"):
                     language = None  # The Linux runner has no voices for these.
                 code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
                 readable = kokoro_text(code, text)
@@ -2199,65 +1790,6 @@ def order_replies(unit, link_line=None, voices=None):
         setattr(voice, f"_process_{voice.backend}", read_script)
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)
-    if mlx:
-        consume = model._stream_tokens
-
-        def stream(tokens, generation, language, context, config=None, *args, **kwargs):
-            nonlocal finish_reason
-            # The prompt and MLX lock are ready. Check before the lazy iterator
-            # runs its first inference.
-            if not model._check_stop(generation, context):
-                check_mlx_context(config, context.input_tokens, model.gen_kwargs["max_new_tokens"])
-                reason = None
-
-                def tracked():
-                    nonlocal reason
-                    for token in tokens:
-                        reason = getattr(token, "finish_reason", None)
-                        context._boubou_finished = reason == "stop"
-                        yield token
-                        # The voice needs the MLX lock that this reply holds. Let it speak each sentence
-                        # as soon as it is written. The lock comes back when that sentence is made.
-                        if not voice_started.is_set():
-                            with language_model.suspend_mlx_lock(model._mlx_generation_stream):
-                                while not voice_started.wait(0.05) and not cancelled():
-                                    pass
-
-                yield from consume(tracked(), generation, language, context, config, *args, **kwargs)
-                if not context.interrupted:
-                    # The runner's own limit can cut a reply that sets none.
-                    finish_reason = reason
-                    context._boubou_cut_off = reason == "length"
-
-        model._stream_tokens = stream
-        # A reply that is still stopping can have its own limit in gen_kwargs.
-        model.reply_ceiling = model.gen_kwargs["max_new_tokens"]
-
-        from speech_to_speech.LLM import language_model
-        read = language_model.mlx_stream_generate
-
-        def stop_if_cancelled(done, total):
-            if cancelled():
-                raise _Cancelled("The response was cancelled.")
-
-        def read_in_steps(*args, **kwargs):
-            if threading.current_thread() is not model_thread:
-                return read(*args, **kwargs)  # Another unit's reply. Each unit wraps this function.
-            # A step of mlx-lm's default 2,048 tokens can take 5 seconds on an M2 Pro. A cancelled
-            # prompt that is read to its end can outlast the cleanup timer, which stops the runner.
-            # A forced or selected function has a prompt of its own.
-            return kept.read(read, None if "logits_processors" in kwargs else conversation, once, *args,
-                             prompt_progress_callback=stop_if_cancelled, prefill_step_size=512, **kwargs)
-
-        end_session = model.on_session_end
-
-        def forget_session():
-            kept.clear()
-            end_session()
-
-        model.on_session_end = forget_session
-        language_model.mlx_stream_generate = read_in_steps
-        actions.read_text_calls(language_model)
     provider = None
     if hasattr(model, "_request"):
         # Responses finishes preparing input inside _generate. The SDK can
@@ -2289,14 +1821,13 @@ def order_replies(unit, link_line=None, voices=None):
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
     service = getattr(unit, "service", None)
-    if service is not None and (local if link_line is not None else _checked_model(unit) is model):
+    if service is not None and (local if link_line is not None else _counting_model(unit) is model):
         service.context_limits = context_limits
-        if link_line is not None or _dropping_model(unit) is model:
-            # Only drop_old_turns() drops history. The pinned handlers would also summarize or drop turns above this
-            # number of user messages.
-            service._chat_size = sys.maxsize
+        # Only drop_old_turns() drops history. The pinned handlers would also summarize or drop turns above this
+        # number of user messages.
+        service._chat_size = sys.maxsize
     if service is not None and link_line is not None and local:
-        # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
+        # The model request above has no read timeout, and a cancel ends it.
         service.host_deadlines = True
     # An HTTP voice reads no exact lines.
     if service is not None and link_line is not None and not isinstance(voice, OpenAICompatibleTTSHandler):
@@ -2304,7 +1835,7 @@ def order_replies(unit, link_line=None, voices=None):
     if service is not None and link_line is None:
         name_refused_language(service)
         name_active_reply(service)
-    if service is not None and (link_line is not None or _checked_model(unit) is model):
+    if service is not None and (link_line is not None or _counting_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
         def delete_items(conn_id, items, calls):
@@ -2378,11 +1909,6 @@ def _reply_limit(value):
     return not isinstance(value, bool) and (number is None or number >= 1)
 
 
-def _only(*values):
-    """Accept these JSON values alone. A boolean is not a number."""
-    return lambda value: not isinstance(value, bool) and value in values
-
-
 def _reads_as(kind):
     """Accept exactly what the runner's parser reads as this type, such as 1 or "yes" for a boolean."""
     def accepts(value):
@@ -2402,10 +1928,6 @@ def _json_integer(low):
 
 def _object(value):
     return isinstance(value, dict)
-
-
-def _blank(value):
-    return isinstance(value, str) and not value.strip()
 
 
 # Settings checked before the runner parses an event: the full path, the test, what it accepts and the
@@ -2553,7 +2075,7 @@ def keep_startup_voice(dispatch, pictures=False, voices=None):
             param, code, message = refused
         elif public and (refused := refused_setting(raw)):
             param, code, message, error_type = refused
-        elif public and requested(raw)[1].get("truncation") == "disabled" and _dropping_model(unit) is None:
+        elif public and requested(raw)[1].get("truncation") == "disabled" and _counting_model(unit) is None:
             param, code = "session.truncation", "unsupported_parameter"
             message = 'session.truncation must be "auto" or omitted. This runner does not remove old turns to make room.'
         elif public and not pictures and (param := picture_field(raw)):
@@ -2577,21 +2099,11 @@ def keep_startup_voice(dispatch, pictures=False, voices=None):
 
 # Seconds the Linux runner waits for its model server to count the request an event leads to.
 COUNT_SECONDS = 5
-# Prompt and reply together on every Mac. A session can choose another budget.
-MLX_CONTEXT_TOKENS = 8192
 # How many running calls whose turn was removed the model still hears of before older turns must go too.
 LOST_CALLS = 16
 
 
 def _count_context(model, request):
-    if isinstance(request, str):
-        # A forced MLX request, counted the way actions.mlx() does.
-        return len(model.tokenizer.encode(request)), MLX_CONTEXT_TOKENS
-    if isinstance(request, list):
-        # The pinned MLX handler counts its own messages the same way.
-        tokens = model.tokenizer.apply_chat_template(
-            request, tokenize=True, add_generation_prompt=True, enable_thinking=False)
-        return len(tokens if isinstance(tokens, list) else tokens["input_ids"]), MLX_CONTEXT_TOKENS
     client = model.client
     return client.count_tokens(**request), client.context_tokens()
 
@@ -2625,26 +2137,14 @@ def _language_model(unit):
 
 
 def _counting_model(unit):
-    # The Responses model that order_replies routes through actions.responses().
+    # The Responses model that order_replies routes through actions.responses(). fit_context() counts its requests,
+    # and its automatic replies drop old turns to fit.
     model = _language_model(unit)
     client = getattr(model, "client", None)
     if (callable(getattr(type(client), "count_tokens", None)) and getattr(model, "stream", False)
             and hasattr(model, "_tool_call")):
         return model
     return None
-
-
-def _checked_model(unit):
-    # The model whose requests fit_context() counts.
-    model = _language_model(unit)
-    return model if getattr(model, "backend", None) == "mlx" else _counting_model(unit)
-
-
-def _dropping_model(unit):
-    # The model whose automatic replies drop old turns to fit. A vision model on a Mac counts a picture as a few
-    # tokens, so it keeps the pinned limit on user messages instead.
-    model = _checked_model(unit)
-    return None if hasattr(model, "processor") and getattr(model, "backend", None) == "mlx" else model
 
 
 def _manual_input(config):
@@ -2826,7 +2326,7 @@ def _order_preparations(dispatch):
 
 def fit_context(dispatch):
     """Refuse an event whose next model request would not fit the model's context, before the runner
-    applies it. The Linux pin's model client and MLX can count. Other models pass through."""
+    applies it. The Linux pin's model client can count. Other models pass through."""
     import asyncio
     import logging
     import threading
@@ -2905,52 +2405,6 @@ def fit_context(dispatch):
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
-    def mlx_request(model, state, kind, raw):
-        """The next request that the pinned MLX handler would generate if it applied this event, and its
-        reply room."""
-        from speech_to_speech.utils.utils import response_wants_audio
-
-        candidate = next_request(model, state, kind, raw, candidate=True)
-        if candidate is None:
-            return None
-        chat, config, response, instructions = candidate
-        spoken = response_wants_audio(response if kind == "response.create" else config.session)
-        return mlx_preview(model, chat, config, response, instructions, spoken)
-
-    def mlx_preview(model, chat, config, response, instructions, spoken, selected=None):
-        """The counterpart of actions.preview() for the pinned MLX handler."""
-        from speech_to_speech.LLM.utils import current_date_for_prompt
-        from speech_to_speech.utils.utils import is_out_of_band
-
-        session, tools, choice, private = config.session, [], "none", None
-        if selected is not None:
-            functions, choice = selected
-        elif not is_out_of_band(response):
-            fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
-                      if getattr(response, key, None) is not None}
-            try:
-                functions, choice = actions.effective(session, fields)
-            except ValueError:
-                return None  # Tool negotiation refuses it.
-            if choice == "auto" and getattr(session, "decision_model", None) == "enabled":
-                choice = "none"  # Like preview(), count the plain speech that is always one outcome.
-            elif choice == "auto":
-                tools = fields.get("tools", session.tools)
-        if choice in ("required", "assisted"):
-            private, choice = choice, "none"
-        token = _prompt_flags.set(flags_for_prompt(session, response))
-        try:
-            model._apply_instructions(
-                chat, instructions, tools, choice, None, spoken,
-                current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
-            messages = actions.mlx_messages(chat.to_transformers_chat)
-        finally:
-            _prompt_flags.reset(token)
-        if private is not None:
-            return actions.mlx_prompt(model, messages, functions, private), actions.limit(config, response)
-        reserve, _ = actions.mlx_budget(config, response, model.reply_ceiling)
-        return messages, reserve
-
     async def count(model, request, config):
         try:
             tokens, context = await asyncio.wait_for(
@@ -3010,8 +2464,6 @@ def fit_context(dispatch):
 
         def checked_request(config, response, selected=None):
             active, spoken = chat.copy(), response_wants_audio(response)
-            if getattr(model, "backend", None) == "mlx":
-                return mlx_preview(model, active, config, response, instructions, spoken, selected)
             token = _prompt_flags.set(flags_for_prompt(config.session, response))
             try:
                 model._apply_config(active, instructions, spoken)
@@ -3026,10 +2478,9 @@ def fit_context(dispatch):
             return status == "current"
 
         if pending_create.summary is not None:
-            # Only a vision model on a Mac still summarizes. The summary holds the model, then puts a user and an
-            # assistant message in place of old turns. Wait for it, so the decision and the count use the history
-            # it leaves. Any other difference is a real change. A deleted item looks like a summarized one, but it
-            # advances the chat's counter.
+            # A summary holds the model, then puts a user and an assistant message in place of old turns. Wait for
+            # it, so the decision and the count use the history it leaves. Any other difference is a real change. A
+            # deleted item looks like a summarized one, but it advances the chat's counter.
             while cfg.chat._compact_in_flight and ownership() == "current":
                 await asyncio.sleep(0.05)
             history = cfg.chat.copy(deep=True)
@@ -3089,8 +2540,7 @@ def fit_context(dispatch):
         from speech_to_speech.utils.utils import is_out_of_band
 
         kind = raw.get("type")
-        model = _checked_model(unit) if kind in fields else None
-        mlx = getattr(model, "backend", None) == "mlx"
+        model = _counting_model(unit) if kind in fields else None
         if (model is not None and kind == "response.create" and getattr(unit, "session", None) is not None
                 and callable(getattr(model, "prepare_action", None))):
             state = unit.service._state(session_id)
@@ -3153,7 +2603,7 @@ def fit_context(dispatch):
         if model is not None:
             try:
                 current = unit.service._state(session_id)
-                preview = mlx_request(model, current, kind, raw) if mlx else next_request(model, current, kind, raw)
+                preview = next_request(model, current, kind, raw)
             except Exception as error:
                 log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
         if preview is not None:
@@ -3282,45 +2732,6 @@ def link_speech(key):
     return line
 
 
-def private_channel():
-    """Consume the launcher's pipe before loading models or starting llama.cpp."""
-    import socket
-
-    try:
-        with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
-            key = pipe.read(65)
-        listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
-        listener.set_inheritable(False)
-        if (re.fullmatch(b"[0-9a-f]{64}", key) and listener.family == socket.AF_INET
-                and listener.type == socket.SOCK_STREAM and listener.getsockname()[0] == "127.0.0.1"
-                and listener.getsockname()[1]):
-            return listener, key
-        listener.close()
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        pass
-    raise RuntimeError("Cannot open the private voice channel. Start the model with Boubou.")
-
-
-@contextmanager
-def exit_on_term(work=None):
-    """End the process at once on SIGTERM, after removing its temporary folder `work`.
-
-    An import can swallow a SystemExit from a signal handler and go on, as NumPy's does."""
-    import shutil
-    import signal
-
-    def stop(number, frame):
-        if work:
-            shutil.rmtree(work, ignore_errors=True)
-        os._exit(128 + number)
-
-    previous = signal.signal(signal.SIGTERM, stop)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
 def use_listener(listener):
     """The pinned Realtime server calls uvicorn.Server.run() once the models are ready."""
     from types import SimpleNamespace
@@ -3331,27 +2742,6 @@ def use_listener(listener):
             super().run(sockets=[listener])
 
     server.uvicorn = SimpleNamespace(Server=Server, Config=server.uvicorn.Config)
-
-
-def runner_access(key):
-    """Check the raw header list before FastAPI reads a body or claims a session."""
-    from hmac import compare_digest
-
-    def protect(app):
-        async def dispatch(scope, receive, send):
-            if scope["type"] in ("http", "websocket"):
-                name = b"boubou-runner-key"
-                given = [value for field, value in scope["headers"] if field.lower() == name]
-                if len(given) != 1 or not compare_digest(given[0], key):
-                    if scope["type"] == "websocket":
-                        return await send({"type": "websocket.close", "code": 1008})
-                    await send({"type": "http.response.start", "status": 403,
-                                "headers": [(b"content-length", b"0")]})
-                    return await send({"type": "http.response.body", "body": b""})
-                scope["headers"] = [(k, v) for k, v in scope["headers"] if k.lower() != name]
-            return await app(scope, receive, send)
-        return dispatch
-    return protect
 
 
 def print_literally():
@@ -3408,7 +2798,7 @@ def reply_languages(unit, language):
         service = unit.service
         codes = set(service.tts_language_capabilities.languages or service.tts_supported_languages or ())
         if any(getattr(handler, "backend", None) == "kokoro" for handler in unit.handlers):
-            codes -= {"hi", "ja", "zh"}  # Only the Mac's Kokoro has voices for these.
+            codes -= {"hi", "ja", "zh"}  # The Linux runner has no voices for these.
     else:
         codes = {language}
     return sorted(codes & WHISPER_LANGUAGE_TO_LLM_LANGUAGE.keys())
@@ -3422,7 +2812,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None, pictures=False
     def load_decider(gate):
         if not decision_dir:
             raise RuntimeError("No decision package selected")
-        device = {"darwin": "mps", "linux": "cuda", "win32": "cpu"}[sys.platform]
+        device = {"linux": "cuda", "win32": "cpu"}[sys.platform]
         return local_module("boubou_decision").Decider(decision_dir, device, gate=gate)
 
     websocket_router._dispatch_client_event = actions.negotiate(
@@ -4073,109 +3463,11 @@ def end_input_on_request():
         notifier.process_pipeline_event = end_commit(notifier.process_pipeline_event)
 
 
-# Seconds a reading may go without new audio before the runner gives up. The gateway cannot see
-# this progress before a reply starts.
-INFERENCE_IDLE = 300
-
-
-class Stalled(RuntimeError):
-    """The voice made no progress for INFERENCE_IDLE seconds."""
-
-
-# Seconds an admitted request waits for an earlier conversation or reading to release the voice.
-IDLE_PATIENCE = 10
-
-
-class Unsettled(RuntimeError):
-    """The voice was still in use after IDLE_PATIENCE seconds."""
-
-
 class Abandoned(Exception):
     """The client left before recognition completed."""
 
 
-class VoiceUnavailable(RuntimeError):
-    """The shared voice was withdrawn, or one of its files changed or cannot be read."""
-
-
-class Shared:
-    """The private voice that the person shares for this run, as both files were when Boubou started.
-
-    Only the voice's thread opens and closes it. After one failure, or once the person withdraws it, it stays
-    `gone`. While it is `kept`, something of it can be in memory or on the disk. No error names a file."""
-
-    def __init__(self, pinned, work):
-        self.id, self.code, self.language = pinned["id"], pinned["code"], pinned["language"]
-        self.files = pinned["files"]
-        # The voice looks its recording up by the resolved path. macOS keeps temporary files behind a link.
-        self.copy = Path(work).resolve() / "shared.wav"
-        self.clone, self.kept, self.gone = None, False, False
-
-    def open(self):
-        """Return a copy of the recording, its words and its language, if both files are still the same.
-
-        The copy holds the bytes that were checked, so it is the same voice until `close`."""
-        # Before looking at `gone`. Whoever sets `gone` and then sees nothing kept knows that nothing follows.
-        self.kept = True
-        try:
-            if self.gone:
-                raise VoiceUnavailable
-            for file in self.files:
-                now = os.lstat(file["path"])
-                if file["version"] != [now.st_ino, now.st_size, *divmod(now.st_mtime_ns, 10**9),
-                                       *divmod(now.st_ctime_ns, 10**9)]:
-                    raise VoiceUnavailable
-            if not self.clone:
-                recording, words = (Path(file["path"]).read_bytes() for file in self.files)
-                if [hashlib.sha256(read).hexdigest() for read in (recording, words)] != [
-                        file["sha256"] for file in self.files]:
-                    raise VoiceUnavailable
-                with open(os.open(self.copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
-                    copy.write(recording)
-                self.clone = str(self.copy), json.loads(words)["text"], self.code
-            return self.clone
-        except Exception:
-            self.gone = True
-            raise VoiceUnavailable from None
-
-    def close(self, cleared):
-        """Forget the words and delete the copy. `cleared` says whether the models forgot the voice too."""
-        self.clone = None
-        try:
-            self.copy.unlink(missing_ok=True)
-        except OSError:
-            cleared = False
-        if cleared:
-            self.kept = False
-        else:
-            # Never read again what cannot be cleared.
-            self.gone = True
-
-
-# The voice that `boubou serve --share-voice` names. run() sets it.
-shared = None
-
-
-def register_idle(app, wait_for_idle):
-    """Confirm to the gateway that the last owner's work is over. `wait_for_idle` waits up to
-    IDLE_PATIENCE seconds and says whether it is. Only the gateway can ask: it never relays this path.
-    """
-    import asyncio
-
-    from fastapi import Response
-
-    @app.get("/private/idle")
-    async def idle():
-        return Response(status_code=204 if await asyncio.to_thread(wait_for_idle) else 503)
-
-
-def language_codes():
-    """The languages a file may name, for a recognizer that can be told one. Boubou passes them exactly
-    when it lists them in capabilities."""
-    return os.environ.pop("BOUBOU_LANGUAGE_CODES", "").split()
-
-
-def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes, codes=()):
+def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes):
     import asyncio
     import math
     import threading
@@ -4230,15 +3522,13 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
             if wanted not in ("json", "text", "verbose_json"):
                 return invalid("response_format", "Set response_format to json, text or verbose_json.",
                                "invalid_format")
-            language = fields.get("language", "").strip().lower()
+            language = fields.get("language", "").strip()
             if several and language:
                 return invalid(several, f"Send language or {several}, not both.")
             if several:
                 return invalid(several, f"Remove {several}. It is not supported.", "unsupported_parameter")
-            if language and language not in codes:
-                message = ("Set language to one of transcription.language_codes in GET /v1/capabilities, or omit it."
-                           if codes else "Remove language. It is not supported.")
-                return invalid("language", message, "unsupported_parameter")
+            if language:
+                return invalid("language", "Remove language. It is not supported.", "unsupported_parameter")
             if fields.get("prompt", "").strip():
                 return invalid("prompt", "Remove prompt. It is not supported.", "unsupported_parameter")
             try:
@@ -4266,7 +3556,7 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
             watcher = asyncio.create_task(watch())
             try:
                 # Native recognition of one part cannot be stopped; its worker keeps its turn until then.
-                return await asyncio.to_thread(transcribe, file.file, wanted, left, language)
+                return await asyncio.to_thread(transcribe, file.file, wanted, left)
             except Abandoned:
                 return departed()
             except asyncio.CancelledError:
@@ -4332,12 +3622,11 @@ def _silent(samples):
     return max(samples.max(), -samples.min()) < 1 / 32768
 
 
-def _private_transcription_app(key, recognize, codes=()):
+def _private_transcription_app(key, recognize):
     """Build an authenticated transcription-only ASGI app around a synchronous recognizer.
 
     `recognize` takes the samples and an event that is set once the client has left. One that works
-    in parts checks the event before each and raises Abandoned. One with `codes` also takes one of them
-    as `language`."""
+    in parts checks the event before each and raises Abandoned."""
     import threading
 
     import numpy as np
@@ -4357,7 +3646,7 @@ def _private_transcription_app(key, recognize, codes=()):
     decode = _transcription_decoder(invalid, soundfile, soxr, np)
     turn = threading.Lock()
 
-    def transcribe(recording, response_format, left, hint=""):
+    def transcribe(recording, response_format, left):
         samples = decode(recording, left)
         if not isinstance(samples, np.ndarray):
             return samples
@@ -4365,8 +3654,7 @@ def _private_transcription_app(key, recognize, codes=()):
             if left.is_set():
                 raise Abandoned
             try:
-                told = {"language": hint} if hint else {}
-                text, language = ("", None) if _silent(samples) else recognize(samples, left, **told)
+                text, language = ("", None) if _silent(samples) else recognize(samples, left)
                 if not isinstance(text, str) or not (language is None or isinstance(language, str)):
                     raise TypeError("Invalid recognizer result")
             except Abandoned:
@@ -4379,8 +3667,7 @@ def _private_transcription_app(key, recognize, codes=()):
             return PlainTextResponse(text)
         if response_format == "json":
             return {"text": text}
-        # A hint is not a detection.
-        return {"task": "transcribe", "language": "" if hint else (language or "").removesuffix("-auto"),
+        return {"task": "transcribe", "language": (language or "").removesuffix("-auto"),
                 "duration": round(len(samples) / 16000, 3), "text": text}
 
     def wait_for_idle():
@@ -4391,217 +3678,9 @@ def _private_transcription_app(key, recognize, codes=()):
         return idle
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024,
-                            codes=codes)
+    register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024)
     register_idle(app, wait_for_idle)
     return runner_access(key)(app)
-
-
-def _hint(value):
-    return _blank(value) or value == "auto"
-
-
-# Reading controls that no voice applies: the field, the test and what it accepts. An absent or null field passes.
-SPEECH_RULES = (
-    ("language", _hint, '"auto", blank or omitted'),
-    ("lang_code", _hint, '"auto", blank or omitted'),
-    ("emotion", _blank, "blank or omitted"),
-    ("style", _blank, "blank or omitted"),
-    ("sample_rate", _only(24000), "24000 or omitted"),
-    ("volume", _only(1), "1 or omitted"),
-    ("pitch", _only(0), "0 or omitted"),
-    ("temperature", _only(), "omitted"),
-    ("top_p", _only(), "omitted"),
-    ("seed", _only(), "omitted"),
-)
-
-
-def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, readable=lambda text: True,
-                    shared=None, backend=None):
-    import asyncio
-    import math
-    import struct
-    from contextlib import aclosing
-
-    from fastapi import Request
-    from fastapi.responses import StreamingResponse
-    from starlette.requests import ClientDisconnect
-
-    default = next(iter(voices))
-    # A reading takes at most this many Unicode code points.
-    MAX_INPUT_CHARS = 4096
-
-    def unsettled():
-        return invalid(None, f"The voice was still finishing earlier work after a {IDLE_PATIENCE}-second wait. "
-                       "Try again later.", "runner_unavailable", 503)
-
-    def unavailable():
-        return invalid("voice", "This voice is no longer available. Choose another from /v1/audio/voices.",
-                       "voice_unavailable", 409)
-
-    def wav_header(size):
-        # A live WAV has no final length yet. Readers play it through the end of the HTTP body.
-        riff, data = (0xffffffff, 0xffffffff) if size is None else (36 + size, size)
-        return struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", riff, b"WAVEfmt ", 16, 1, 1,
-                           24000, 48000, 2, 16, b"data", data)
-
-    class Speech(StreamingResponse):
-        def __init__(self, chunks, wanted, stream):
-            super().__init__(chunks, media_type=f"audio/{wanted}")
-            self.streaming = stream
-
-        # Starlette cancels this task on disconnect, even before the first sound.
-        # Wait for audio before committing a 200, and close the generator on a failed send.
-        async def stream_response(self, send):
-            async with aclosing(self.body_iterator) as chunks:
-                error, first = None, b""
-                try:
-                    if self.streaming:
-                        first = await anext(chunks, b"")
-                    else:
-                        first = b"".join([part async for part in chunks])
-                except Unsettled:
-                    error = unsettled()
-                except VoiceUnavailable:
-                    error = unavailable()
-                except Stalled:
-                    error = invalid(None, f"The voice made no progress for {INFERENCE_IDLE} seconds. "
-                                    "Ask the owner to check the voice model.", "runner_timeout", 504)
-                except Exception:
-                    pass
-                if not first:
-                    error = error or invalid(None, "The reading failed. Check the voice model before trying "
-                                             "again.", "inference_failed", 500)
-                    await send({"type": "http.response.start", "status": error.status_code,
-                                "headers": error.raw_headers})
-                    return await send({"type": "http.response.body", "body": error.body})
-                if self.media_type == "audio/wav":
-                    first = wav_header(None if self.streaming else len(first)) + first
-                if not self.streaming:
-                    self.headers["content-length"] = str(len(first))
-
-                async def body():
-                    yield first
-                    try:
-                        async for part in chunks:
-                            yield part
-                    except Exception:
-                        # Let the server close the connection without a final chunk.
-                        raise RuntimeError("The reading failed.") from None
-
-                self.body_iterator = body()
-                await super().stream_response(send)
-
-    @app.post("/v1/audio/speech")
-    async def speech(request: Request):
-        media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if not re.fullmatch(r"application/(?:[^/,\s]+\+)?json", media):
-            return invalid(None, "Send speech with Content-Type: application/json.", "unsupported_media_type", 415)
-        # A dict would silently discard repeated controls. Only the outer
-        # object selects a voice, whatever fields SDK metadata may contain.
-        # json.loads would also detect UTF-16 and UTF-32.
-        def finite(value):
-            # A loop, because the parser accepts lists nested deeper than a recursive check can go.
-            left = [value]
-            while left:
-                value = left.pop()
-                if isinstance(value, float) and not math.isfinite(value):
-                    return False
-                if isinstance(value, tuple):
-                    left.extend(item for _, item in value)
-                elif isinstance(value, list):
-                    left.extend(value)
-            return True
-
-        try:
-            body = (await request.body()).decode("utf-8")
-            pairs = json.loads(body, object_pairs_hook=tuple)
-        except ClientDisconnect:
-            return departed()
-        except (ValueError, RecursionError):
-            pairs = None
-        if not isinstance(pairs, tuple):
-            return invalid(None, "Send a JSON object encoded as UTF-8.")
-        fields = {}
-        for key, value in pairs:
-            if key in fields:
-                return invalid(key, f"Send {key} only once.")
-            # NaN, Infinity and numbers like 1e999 that overflow to infinity.
-            if not finite(value):
-                return invalid(key, f"Send only finite numbers in {key}.")
-            fields[key] = value
-        text = fields.get("input")
-        if text is None and "input" not in fields:
-            return invalid("input", "Put the text to read in input.", "invalid_input")
-        if not isinstance(text, str):
-            return invalid("input", "Put the text to read in input as a string.")
-        if not text.strip():
-            return invalid("input", "Put the text to read in input.", "invalid_input")
-        if len(text) > MAX_INPUT_CHARS:
-            return invalid("input", f"Send at most {MAX_INPUT_CHARS} characters in input.",
-                           "input_too_long", 413)
-        if any("\ud800" <= c <= "\udfff" for c in text):
-            return invalid("input", "Send input as valid Unicode text.", "invalid_input")
-        if not readable(text):
-            return invalid("input", "This voice cannot read the writing system of this text.", "invalid_input")
-        wanted = fields.get("response_format", "wav")
-        if not isinstance(wanted, str):
-            return invalid("response_format", "Set response_format to wav or pcm.")
-        if wanted not in ("wav", "pcm"):
-            return invalid("response_format", "Set response_format to wav or pcm.", "invalid_format")
-        stream = fields.get("stream", False)
-        if not isinstance(stream, bool):
-            return invalid("stream", "Set stream to true or false.")
-        if not isinstance(fields.get("model", ""), str):
-            return invalid("model", "Set model to boubou or omit it.")
-        # These controls would change the reading, so refuse them instead of ignoring them.
-        speed, instructions = fields.get("speed", 1), fields.get("instructions", "")
-        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
-            return invalid("speed", "Set speed to 1 or omit it.")
-        if speed != 1:
-            return invalid("speed", "Only speed 1 is supported.", "unsupported_parameter")
-        if not isinstance(instructions, str):
-            return invalid("instructions", "Omit instructions.")
-        if instructions.strip():
-            return invalid("instructions", "Speech instructions are not supported.", "unsupported_parameter")
-        stream_format = fields.get("stream_format", "audio")
-        if not isinstance(stream_format, str):
-            return invalid("stream_format", "Omit stream_format or set it to audio.")
-        if stream_format != "audio":
-            return invalid("stream_format", "Use stream: true for audio streaming.", "unsupported_parameter")
-        for field, accepts, expected in SPEECH_RULES:
-            value = fields.get(field)
-            if value is not None and not accepts(value):
-                return invalid(field, f"{field} must be {expected}.", "unsupported_parameter")
-
-        name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
-        if not isinstance(name, str):
-            return invalid("voice", "Set voice to a listed ID string.")
-        if not isinstance(strict, bool):
-            return invalid("strict_voice", "Set strict_voice to true or false.")
-        selected = name.lower() if name.isascii() else ""
-        # The gateway sends this header for clients with the key. To others the ID is unknown.
-        sharing = request.headers.get("boubou-shared-voice")
-        if shared and selected == shared.id and sharing in ("live", "withdrawn"):
-            if shared.gone or sharing == "withdrawn":
-                return unavailable()
-            speaker = shared.id
-        elif selected not in voices:
-            if strict:
-                return invalid("voice", "Choose a listed voice.", "voice_not_found")
-            # Keep the startup language as well as its speaker on fallback.
-            selected, speaker = default, None
-        elif selected == "default":
-            # This ID denotes the configured voice, even for an external model.
-            speaker = None
-        else:
-            speaker = voices[selected]
-        await asyncio.to_thread(wait_for_idle)
-        response = Speech(pcm(text, speaker), wanted, stream)
-        response.headers["Boubou-Voice"] = selected
-        if backend:
-            response.headers["Boubou-Backend"] = backend
-        return response
 
 
 def split_at_pauses(samples, longest=30 * 16000, search=5 * 16000, pause=4800):
@@ -4622,22 +3701,14 @@ def split_at_pauses(samples, longest=30 * 16000, search=5 * 16000, pause=4800):
 
 def read_parakeet(model, samples):
     """Return Parakeet's text for the samples and its words, each with the samples where it starts and ends."""
-    if hasattr(model, "decode_chunk"):
-        import mlx.core as mx
+    import torch
 
-        result = model.decode_chunk(mx.array(samples, dtype=mx.float32), verbose=False)
-        text = result.text.strip()
-        tokens = [(token.text, round(token.start * 16000), round(token.end * 16000))
-                  for sentence in result.sentences for token in sentence.tokens]
-    else:
-        import torch
-
-        # Its transcribe() fails on a CPU when asked for times. On CUDA this returns a third value.
-        ids, frames = model.transcribe_audio(torch.from_numpy(samples.astype("float32")), return_timestamps=True)[:2]
-        text = model.sp.DecodeIds(ids).strip()
-        # One step of the decoder is 80 ms.
-        tokens = [(model.sp.IdToPiece(token).replace("\u2581", " "), start * 1280, end * 1280)
-                  for token, (start, end) in zip(ids, frames)]
+    # Its transcribe() fails on a CPU when asked for times. On CUDA this returns a third value.
+    ids, frames = model.transcribe_audio(torch.from_numpy(samples.astype("float32")), return_timestamps=True)[:2]
+    text = model.sp.DecodeIds(ids).strip()
+    # One step of the decoder is 80 ms.
+    tokens = [(model.sp.IdToPiece(token).replace("\u2581", " "), start * 1280, end * 1280)
+              for token, (start, end) in zip(ids, frames)]
     words = []
     for piece, start, end in tokens:
         if piece.startswith(" ") or not words:
@@ -4711,7 +3782,7 @@ def add_skipped_speech(samples, text, words, find_speech, read):
     return " ".join(pieces)
 
 
-def read_aloud(*, whisper_model=None):
+def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
 
@@ -4724,12 +3795,13 @@ def read_aloud(*, whisper_model=None):
     import queue
     import threading
     import time
+    from copy import copy
     from itertools import count
 
     import numpy as np
     import soundfile
     import soxr
-    from fastapi.responses import JSONResponse, PlainTextResponse, Response
+    from fastapi.responses import JSONResponse, PlainTextResponse
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -4737,6 +3809,7 @@ def read_aloud(*, whisper_model=None):
         AUDIO_RESPONSE_DONE, EndOfResponse, Transcription, TranscriptionFailure, TTSInput, VADAudio,
     )
     from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+    from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
     from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
 
     create_app = server.create_app
@@ -4746,7 +3819,6 @@ def read_aloud(*, whisper_model=None):
     # gateway or public catalog and exercises only the startup speaker.
     catalog = os.environ.pop("BOUBOU_PUBLIC_VOICES", None)
     voices = {v["id"]: v["name"] for v in json.loads(catalog)["voices"]} if catalog else {"default": None}
-    offered = language_codes()
     # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
     MAX_FILE_BYTES = 25 * 1024 * 1024
 
@@ -4784,23 +3856,15 @@ def read_aloud(*, whisper_model=None):
                        "inference_failed", 500)
 
     def with_speech(pool, **options):
-        from copy import copy
-        from speech_to_speech.STT.mlx_audio_whisper_handler import MLXAudioWhisperSTTHandler
-
         unit = pool[0]
         # The voice is the handler that fills the queue of audio for the client.
         voice = next(handler for handler in unit.handlers
                      if getattr(handler, "queue_out", None) is unit.output_queue)
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
-        reader, codes = ears, ()
-        tiny = parakeet = False
-        backend = {"linux": "nano_parakeet", "darwin": "mlx"}.get(sys.platform)
-        if backend:
-            from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
-
-            parakeet = (isinstance(ears, ParakeetTDTSTTHandler)
-                        and ears.backend == backend
-                        and Path(ears.model_name).name == "parakeet-tdt-0.6b-v3")
+        reader = ears
+        parakeet = (isinstance(ears, ParakeetTDTSTTHandler)
+                    and ears.backend == "nano_parakeet"
+                    and Path(ears.model_name).name == "parakeet-tdt-0.6b-v3")
         if parakeet:
             reader = copy(ears)
             reader.enable_live_transcription = False
@@ -4812,49 +3876,12 @@ def read_aloud(*, whisper_model=None):
                 text, words = read_parakeet(reader.model, samples)
                 return text
 
-            reader._process_mlx = reader._process_nano_parakeet = read_words
-        if isinstance(ears, MLXAudioWhisperSTTHandler):
-            def detected(result, forced, **options):
-                # Replaces the handler's own choice, which turns a missing detection or a language
-                # outside its list into the last one or English.
-                language = getattr(result, "language", None)
-                return language if forced is None and isinstance(language, str) else ""
-
-            # A copy also keeps the languages of files out of conversations, and the reverse.
-            reader = copy(ears)
-            reader._resolve_language = detected
-            codes = offered
-        if whisper_model is not None:
-            from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
-
-            tiny = isinstance(ears, WhisperSTTHandler) and ears.model.name_or_path == whisper_model
-            if tiny:
-                reader = copy(ears)
-                # The English transcription prefix uses four of the decoder's 448 positions.
-                reader.gen_kwargs = dict(ears.gen_kwargs, max_new_tokens=ears.model.config.max_target_positions - 4,
-                                         force_unique_generate_call=True)
-                reader.processor = copy(ears.processor)
-                batch_decode = ears.processor.batch_decode
-
-                def completed(ids, *args, **kwargs):
-                    eos = ears.model.generation_config.eos_token_id
-                    if not len(ids) or not len(ids[0]) or int(ids[0][-1]) != eos:
-                        raise RuntimeError("Recognition did not finish.")
-                    return batch_decode(ids, *args, **kwargs)
-
-                reader.processor.batch_decode = completed
-                live_process = ears.process
-
-                def live(*args, **kwargs):
-                    with turn:
-                        yield from live_process(*args, **kwargs)
-
-                ears.process = live
+            reader._process_nano_parakeet = read_words
 
         readings = count()
 
         class Sentence(TTSInput):
-            speaker: str | None
+            """A sentence of an HTTP reading, not of a conversation."""
 
         # The pinned handler catches Qwen generation errors, even after yielding audio.
         # The serial voice worker must see the selected generator finish, not
@@ -4887,16 +3914,13 @@ def read_aloud(*, whisper_model=None):
                 def counted():
                     nonlocal left
                     for part in parts:
-                        if voice.backend == "mlx":
-                            left -= getattr(part, "token_count", 0)
-                        else:
-                            # CUDA reports no count, only audio, of 12.5 tokens a second.
-                            audio, rate, _ = part
-                            left -= len(audio) * 12.5 / rate
+                        # CUDA reports no count, only audio, of 12.5 tokens a second.
+                        audio, rate, _ = part
+                        left -= len(audio) * 12.5 / rate
                         yield part
 
                 yield from stream(counted(), *args, **kwargs)
-                voice._boubou_cut = left < 0.5 and not getattr(voice.model, "ignores_max_tokens", False)
+                voice._boubou_cut = left < 0.5
                 # Below the voice's own limit, the handler allows more tokens than the text should need.
                 # Only an exact line fails there.
                 if voice._boubou_cut and max_tokens >= voice.max_new_tokens:
@@ -4989,18 +4013,17 @@ def read_aloud(*, whisper_model=None):
 
         voice.queue_out = mouth = Mouth()
 
-        async def pcm(text, speaker):
+        async def pcm(text, _speaker):  # A conversation's voice reads every text.
             # A client can leave while the text is split, before we give the voice any work.
             sentences = await asyncio.to_thread(actions.speech_pieces, text, complete=True)
             scope = unit.cancel_scope
             key, spoken = f"speech-{next(readings)}", queue.Queue(maxsize=32)
             take_turn(unit)
             generation, done = scope.generation, False
-            mouth.reading = key, spoken, speaker
+            mouth.reading = key, spoken
             try:
                 for sentence in sentences:
-                    voice.queue_in.put(Sentence(text=sentence, speaker=speaker, cancel_generation=generation,
-                                                response_key=key))
+                    voice.queue_in.put(Sentence(text=sentence, cancel_generation=generation, response_key=key))
                 mouth.unfinished = key
                 voice.queue_in.put(EndOfResponse(cancel_generation=generation, response_key=key))
                 deadline = time.monotonic() + INFERENCE_IDLE
@@ -5009,9 +4032,6 @@ def read_aloud(*, whisper_model=None):
                         chunk = await asyncio.to_thread(spoken.get, timeout=0.1)
                     except queue.Empty:
                         chunk = None
-                    # Not even audio that was ready before the voice changed or was withdrawn.
-                    if shared and speaker == shared.id and shared.gone:
-                        raise VoiceUnavailable
                     if chunk is None:
                         if scope.is_stale(generation):
                             raise RuntimeError("The voice did not finish.")
@@ -5040,35 +4060,15 @@ def read_aloud(*, whisper_model=None):
             return code is None or (left := kokoro_text(code, text)) == text or re.search(r"\w", left)
 
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
-                        wait_for_idle=lambda: wait_for_idle(unit), readable=readable, shared=shared)
+                        wait_for_idle=lambda: wait_for_idle(unit), readable=readable)
         # On a stop, the workers end before they release the last conversation or reading, but the server
         # waits for this answer. Boubou would kill the runner first.
         register_idle(app, lambda: wait_for_idle(unit, options["stop_event"],
                                                  speaking=lambda: mouth.unfinished is not None))
 
-        def cleared():
-            patience = time.monotonic() + IDLE_PATIENCE
-            while shared.kept and time.monotonic() < patience and not options["stop_event"].is_set():
-                time.sleep(0.05)
-            return not shared.kept
-
-        if shared:
-            @app.post("/private/forget")
-            async def forget():
-                """Withdraw the shared voice and confirm that nothing of it is left. Like /private/idle, only the
-                gateway can ask."""
-                shared.gone = True
-                key, _, speaker = mouth.reading or (None, None, None)
-                if speaker == shared.id:
-                    # A client that takes no audio would hold up the voice, and so the clearing.
-                    mouth.failed = key
-                    unit.cancel_scope.cancel()
-                    unit.cancel_scope.reset()
-                return Response(status_code=204 if await asyncio.to_thread(cleared) else 503)
-
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 
-        def transcribe(recording, response_format, left, hint=""):
+        def transcribe(recording, response_format, left):
             samples = decode(recording, left)
             if not isinstance(samples, np.ndarray):
                 return samples
@@ -5091,49 +4091,28 @@ def read_aloud(*, whisper_model=None):
             except Unsettled:
                 return unsettled()
             texts, languages = [], []
-            told = reader
-            if hint:
-                # A copy keeps the hint out of the next file. `detected` reports no language for it.
-                told = copy(reader)
-                told.start_language = hint
 
             def hear(part, codes):
                 nonlocal failed_log
                 failed_log = False
                 with console.capture():
-                    heard = list(told.process(VADAudio(audio=part, mode="final")))
-                if parakeet and backend == "mlx":
-                    import mlx.core as mx
-
-                    # MLX keeps freed buffers by size, so every new length would add to them.
-                    mx.clear_cache()
+                    heard = list(reader.process(VADAudio(audio=part, mode="final")))
                 if left.is_set():
                     raise Abandoned
                 failed = any(isinstance(said, TranscriptionFailure) for said in heard)
                 heard = [said for said in heard if isinstance(said, Transcription)]
                 text = heard[-1].text.strip() if heard else ""
-                if failed or ((tiny or parakeet) and not heard) or (failed_log and not text):
+                if failed or (parakeet and not heard) or (failed_log and not text):
                     raise RuntimeError("Recognition failed.")
-                # whisper-tiny is told the language and detects none.
-                if not tiny and heard and (text or not parakeet):
+                if heard and (text or not parakeet):
                     codes.append((heard[-1].language_code or "").removesuffix("-auto"))
                 return text
 
             log.addHandler(listener)
             try:
-                if tiny:
-                    reader.last_language = reader.start_language if reader.start_language != "auto" else None
-                elif parakeet:
+                if parakeet:
                     reader.last_language = None
-                # Preserve the single pass through 30s; shorter long-file windows give
-                # fast speech more decoder headroom, with 5s to search for a pause.
-                if tiny and len(samples) > 30 * 16000:
-                    parts = split_at_pauses(samples, longest=25 * 16000, search=5 * 16000)
-                elif parakeet:
-                    parts = split_at_pauses(samples)
-                else:
-                    parts = (samples,)
-                for part in parts:
+                for part in split_at_pauses(samples) if parakeet else (samples,):
                     if left.is_set():
                         raise Abandoned
                     if _silent(part):
@@ -5164,23 +4143,19 @@ def read_aloud(*, whisper_model=None):
             return {"task": "transcribe", "language": language,
                     "duration": round(len(samples) / 16000, 3), "text": text}
 
-        register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=MAX_FILE_BYTES,
-                                codes=codes)
+        register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=MAX_FILE_BYTES)
         return app
 
     server.create_app = with_speech
 
 
-def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryDirectory):
-    global shared
+def run(command, model, cache, manifest, *extra, prepare, folder=TemporaryDirectory):
+    """Serve the conversation of one profile. `prepare` gives the pipeline's options and what holds its models."""
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
-    pinned = os.environ.pop("BOUBOU_SHARED_VOICE", None)
-    typed_only = os.environ.pop("BOUBOU_TYPED_ONLY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
     with listener, folder(prefix="boubou-qwen-") as work:
         work = Path(work)
-        shared = Shared(json.loads(pinned), work) if pinned else None
         hub = work / "torch/hub"
         hub.mkdir(parents=True)
         silero = "snakers4_silero-vad_master"
@@ -5192,21 +4167,18 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
             PYTHONPYCACHEPREFIX=str(work / "bytecode"),
         )
         sys.pycache_prefix = os.environ["PYTHONPYCACHEPREFIX"]
-        # Loopback connections must bypass macOS system proxies.
+        # Loopback connections must bypass proxies.
         for key in ("NO_PROXY", "no_proxy"):
             os.environ[key] = ",".join(
                 filter(None, (os.environ.get(key), "127.0.0.1,localhost,::1"))
             )
-        if prepare is None:
-            options, provider = arguments(model, cache, manifest, work), nullcontext()
-        else:
-            options, provider = prepare(model, cache, manifest, work)
+        options, provider = prepare(model, cache, manifest, work)
         if option(extra, "--init-chat-prompt") is None:
             options += ["--init_chat_prompt", PROMPT]
         tts = option(extra, "--tts") or option(options, "--tts")
         if tts in ("kokoro", "kitten"):
             link_espeak_data(work)
-        rule = reply_rule(model, options, extra)
+        rule = reply_rule(options, extra)
         set_reply_language(rule, kokoro=tts == "kokoro")
         # The SDK tries to download missing NLTK data at import. BouBou splits sentences
         # itself and ships its tagger, so this step must work offline.
@@ -5220,8 +4192,6 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         # That import points PyTorch's cache at the installed package. Correct it before the calls below:
         # they import modules that create the folder at once, and the runner would fail its integrity check.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
-        if typed_only:
-            leave_out_recognition()
         preserve_qwen_user_turns()
         note_stopped_requests()
         keep_heard_wide_text()
@@ -5234,12 +4204,6 @@ def run(command, model, cache, manifest, *extra, prepare=None, folder=TemporaryD
         set_spoken_rules()
         end_input_on_request()
         speak_at_24k()
-        whisper_model = option(options, "--stt-model-name") if option(options, "--stt") == "whisper" else None
-        read_aloud(whisper_model=whisper_model)
+        read_aloud()
         with provider:
             run_pipeline_command(command, [*options, *extra])
-
-
-if __name__ == "__main__":
-    # Boubou owns the microphone and speakers; the pipeline serves the Realtime API on loopback.
-    run("serve", *sys.argv[1:])

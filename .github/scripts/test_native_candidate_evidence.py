@@ -35,7 +35,7 @@ def pages():
             job(5, 'native_cli (ubuntu-24.04, linux-x64)', 'ubuntu-24.04', [step(e.RELOCATION)])]
     for i in range(2):
         steps = [step('Verify native shard ' + str(i)), step(e.PREPARE), step(e.PULL),
-                 step(e.INFERENCE)]
+                 step(e.INFERENCE), step(e.HARDWARE, 'success' if i else 'skipped')]
         if i == 0:
             steps.append(step(e.RESTART))
         jobs.append(job(6 + i, 'inference (truncated...)', 'macos-15', steps))
@@ -106,6 +106,8 @@ class EvidenceTests(unittest.TestCase):
     def test_jobs_and_shard_proof(self):
         result = check_jobs(pages())
         self.assertEqual(result['inference'][0]['profiles'], ['qwen:one', e.POCKET])
+        self.assertEqual(result['inference'][0]['conversations'], 'candidate archive')
+        self.assertEqual(result['inference'][1]['conversations'], 'team-mac/voices on checkout SHA')
         self.assertEqual(result['relocation']['linux-x64']['id'], 5)
         for raw in ('[]', 'not json', '["a", "a"]', '["a  b"]', '[""]'):
             with self.subTest(raw=raw), self.assertRaises(e.EvidenceError):
@@ -117,6 +119,8 @@ class EvidenceTests(unittest.TestCase):
         wrong_attempt = pages(); wrong_attempt[1]['jobs'][1]['run_attempt'] = 2; cases.append(wrong_attempt)
         split = pages(); split[1]['jobs'][1]['steps'].remove(step(e.PULL)); split[1]['jobs'][2]['steps'].append(step(e.PULL)); cases.append(split)
         no_restart = pages(); no_restart[1]['jobs'][1]['steps'].remove(step(e.RESTART)); cases.append(no_restart)
+        missing = pages(); missing[1]['jobs'][2]['steps'].remove(step(e.HARDWARE)); cases.append(missing)
+        failed = pages(); failed[1]['jobs'][2]['steps'][-1]['conclusion'] = 'failure'; cases.append(failed)
         bad_marker = pages(); bad_marker[1]['jobs'][2]['steps'][0]['name'] = 'Verify native shard 0'; cases.append(bad_marker)
         for case in cases:
             with self.subTest(case=case), self.assertRaises(e.EvidenceError):

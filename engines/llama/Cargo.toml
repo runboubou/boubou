@@ -1,0 +1,22 @@
+[package]
+name = "boubou-llama"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "boubou-llama"
+path = "main.rs"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+anyhow.workspace = true
+data-encoding = "2"
+libc.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal"] }
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "serde", "json", "multi_template"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }

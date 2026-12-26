@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn transcription_only_gateway_preserves_access_and_relays_uploads() {
     for has_voices in [false, true] {
@@ -7,15 +8,15 @@ fn transcription_only_gateway_preserves_access_and_relays_uploads() {
         runner.set_nonblocking(true).unwrap();
         let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
         let mut api = offers(runner.local_addr().unwrap()).unwrap();
-        api.reservation = Arc::downgrade(&reservation);
+        api.worker.0.reservation = Arc::downgrade(&reservation);
         api.voices = has_voices.then(|| VOICES.to_owned());
-        api.profile.id = "qwen3-tts:0.6b-customvoice-whisper";
+        api.profile.id = crate::host::POCKET_SPEECH_PROFILE;
         let cache = cache();
         let door = Door::bind(
             0,
             &cache,
             None,
-            Service::Transcription(api, TranscriptionBackend::Whisper),
+            Service::Transcription(api),
             None,
             true,
             true,
@@ -38,22 +39,23 @@ fn transcription_only_gateway_preserves_access_and_relays_uploads() {
             assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
         };
+        let mut capabilities = json(&get("/v1/capabilities"));
+        release_queue(&mut capabilities);
         assert_eq!(
-            json(&get("/v1/capabilities")),
+            capabilities,
             serde_json::json!({
                 "object": "boubou.capabilities", "api_version": 1, "state": "idle",
-                "profile": "modular", "profile_id": "qwen3-tts:0.6b-customvoice-whisper",
+                "profile": "modular", "profile_id": crate::host::POCKET_SPEECH_PROFILE,
                 "model": MODEL,
-                "components": {"stt": "whisper-large-v3-turbo", "llm": null, "tts": null},
+                "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": null, "tts": null},
                 "transcription": {
                     "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
                     "formats": ["json", "text", "verbose_json"], "stream": false,
-                    "language_hint": true,
-                    "language_codes": crate::host::LANGUAGES.map(|(code, _)| code).as_slice(),
+                    "language_hint": false,
                     "max_file_bytes": MAX_FILE_BYTES,
                     "max_body_bytes": upload::MAX_TRANSCRIPTION_BODY, "max_seconds": MAX_SECONDS
                 },
-                "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
+                "queue": {"max_waiters": 8, "max_wait_seconds": 30},
                 "speech": null, "realtime": null
             })
         );
@@ -177,7 +179,7 @@ fn file_filters_limit_discovery_and_requests_without_loading_a_model() {
         let runtime = Arc::new(Runtime::new(&cache, true));
         let service = Service::Local(runtime, options.files);
         let door = Door::open(&options, &cache, service).unwrap();
-        assert!(door.headless && !door.approvals_active);
+        assert!(door.headless);
         let link = &door.links.here;
         let ask = |line: &str| {
             request(
@@ -235,36 +237,4 @@ fn file_filters_limit_discovery_and_requests_without_loading_a_model() {
         drop(door);
         fs::remove_dir_all(cache).unwrap();
     }
-}
-
-#[test]
-fn transcription_only_open_uses_headless_lifecycle_without_flag() {
-    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
-    let cache = cache();
-    let options = Options {
-        port: 0,
-        local: false,
-        require_key: false,
-        self_signed: false,
-        headless: false,
-        lan: false,
-        ink: Ink::default(),
-        files: None,
-    };
-    let service = Service::Transcription(
-        offers(runner.local_addr().unwrap()).unwrap(),
-        TranscriptionBackend::Whisper,
-    );
-    let door = Door::open(&options, &cache, service).unwrap();
-    assert!(door.headless);
-    assert!(!door.approvals_active);
-    let stopped = AtomicBool::new(false);
-    let result = door.wait(&stopped, || {
-        stopped.store(true, Ordering::SeqCst);
-        Ok(())
-    });
-    result.unwrap();
-    assert!(cache.join("serve/key").is_file());
-    drop(door);
-    fs::remove_dir_all(cache).unwrap();
 }

@@ -1,4 +1,5 @@
-"""Build a relocatable, hash-locked Qwen runner for this computer: Apple Silicon or x86-64 Linux with CUDA."""
+"""Build a relocatable, hash-locked runner for this computer: the voice editor on Apple Silicon, or conversations
+on x86-64 Linux with CUDA."""
 
 import argparse
 import csv
@@ -21,26 +22,29 @@ HERE = Path(__file__).resolve().parent
 RELEASE = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/"
 # Boubou's own scripts, page and voice data ship beside the binary, not in the runner,
 # so changing them never rebuilds or re-downloads the runner. They find the runner from its interpreter.
-APP = ["voice.py", "boubou_actions.py", "boubou_decision.py", "runtimes.json", "clone.html", "voices"]
+APP = {
+    "darwin-arm64": ["boubou_speech_api.py", "mac.py", "clone.html"],
+    "linux-x64": ["voice.py", "boubou_speech_api.py", "boubou_actions.py", "boubou_decision.py", "voices",
+                  "cuda.py", "pocket_speech.py"],
+}
 TARGETS = {
     ("Darwin", "arm64"): {
         "python": RELEASE + "cpython-3.11.18%2B20261026-aarch64-apple-darwin-install_only_stripped.tar.gz",
         "python_sha256": "f3e1cd83a7f1d70e58b0d69102c18bd6867d2f973068dc5cbfd5822e445c66df",
         "lock": "requirements-macos.lock",
         # The build checks the runner with these scripts from this folder.
-        "entries": ["voice.py", "mac.py"],
+        "entries": ["mac.py"],
         # Pull requests reuse the runner of main while this digest holds, so it also covers how the runner
         # is built and checked.
-        "tools": ["build_runner.py", "smoke.py"],
-        "imports": "kittenml.kittentts_legacy.onnx_model, mlx.core, omnivoice, pocket_tts, sounddevice, speech_to_speech.cli",
-        "device": "mlx.core.default_device()",
-        # Kokoro reads Mandarin with jieba and pypinyin, and Japanese with fugashi and unidic-lite.
-        # An interrupted Chinese reply keeps the half sentence heard in its history.
-        "check": "entries[0]['read_japanese']()\nfrom misaki import ja, zh\n"
-                 "assert zh.ZHG2P()('你好')[0] and ja.JAG2P()('こんにちは')[0]\n"
-                 "runner['keep_heard_wide_text']()\n"
-                 "from speech_to_speech.api.openai_realtime.handlers import response\n"
-                 "assert response._heard_transcript([['你好，我是小猫。', 100, 100]], 50) == '你好，我'",
+        "tools": ["build_runner.py"],
+        # What mac.py imports, and the models it loads by name. MLX Audio only warns when it cannot load
+        # Whisper's processor or a tokenizer, so import those too.
+        "check": """import fastapi, mlx.core, python_multipart, scipy.signal, soundfile, uvicorn
+import mlx_audio.codec.models.higgs_audio.higgs_audio, mlx_audio.stt.generate, mlx_audio.stt.models.whisper
+import mlx_audio.tts.models.omnivoice, mlx_audio.tts.models.qwen3_tts, mlx_audio.tts.models.voxcpm2, mlx_audio.tts.utils
+from transformers import AutoTokenizer, WhisperProcessor
+print(mlx.core.default_device())
+""",
         "host": {"min_macos": "15.0"},
     },
     ("Linux", "x86_64"): {
@@ -48,12 +52,33 @@ TARGETS = {
         "python_sha256": "17c4978a36c496dc53c08899ef8dad1ad2734f6325f08d6033a1e66419e0af26",
         "lock": "requirements-linux.lock",
         "entries": ["voice.py", "cuda.py"],
+        "tools": ["bundle_data.py"],
         # PortAudio is not installed with sounddevice here; Boubou owns audio and never imports it.
-        "imports": "kittenml.kittentts_legacy.onnx_model, kokoro, nano_parakeet, omnivoice, pocket_tts, speech_to_speech.cli, torch",
+        # Phonemize an unlisted word as Kokoro does: spaCy's English model, then espeak-ng.
+        # KittenTTS phonemizes with the same espeak-ng data through its ONNX runtime.
+        "check": """import tempfile
+import kittenml.kittentts_legacy.onnx_model, kokoro, nano_parakeet, omnivoice, pocket_tts, speech_to_speech.cli, torch
+from pathlib import Path
+from misaki import en, espeak
+from omnivoice import VoiceClonePrompt
+from speech_to_speech.LLM.chat import Chat, make_user_message
+runner = entries[0]
+assert VoiceClonePrompt.load(str(runner["VOICES"] / "omnivoice.prompt")).ref_text
+runner["preserve_qwen_user_turns"]()
+chat = Chat(8)
+for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
+    chat.add_item(make_user_message(text))
+assert [message["role"] for message in chat.to_transformers_chat()] == ["user", "user"]
+assert len(chat.buffer) == 2
+runner["read_aloud"]()
+with tempfile.TemporaryDirectory() as work:
+    runner["link_espeak_data"](Path(work))
+    assert en.G2P(fallback=espeak.EspeakFallback(british=False))("Boubou")[0]
+print("CUDA", torch.version.cuda)
+""",
         # Upstream's lighter CUDA setup serves the language model with llama.cpp, which uses PyTorch's CUDA libraries.
         "llama": ("https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-ubuntu-cuda-13.4-x64.tar.gz",
                   "0cf758b28483593a5a15e0d2c9b686c40840d1f8be9b5bb2417f04a053113907"),
-        "device": "'CUDA', torch.version.cuda",
         # CUDA 13 needs driver 580.65.06 or later. Ubuntu 24.04's glibc 2.39 is the oldest tested.
         # `needed_driver` in runtime/models/install.rs has the driver for llama.cpp's exact CUDA version.
         "host": {"min_nvidia_driver": "580.65.06", "min_glibc": "2.39"},
@@ -62,7 +87,7 @@ TARGETS = {
 
 
 def app_files(target):
-    return APP + (["mac.py"] if target == "darwin-arm64" else ["cuda.py", "pocket_speech.py"])
+    return APP[target]
 
 
 def ship_app(destination, target):
@@ -88,7 +113,7 @@ def download(url, sha256, path):
 
 def sources_digest(target):
     """Hash what goes into this host's runner, so a published runner older than its sources is caught."""
-    names = [target["lock"], "bundle_data.py", *target.get("tools", ())]
+    names = [target["lock"], *target["tools"]]
     pins = [target["python"], target["python_sha256"], *target.get("llama", ())]
     content = hashlib.sha256("\n".join(pins).encode())
     for name in names:
@@ -168,30 +193,7 @@ def indexed_archive(root, archive):
 
 def check(root, target):
     """Import everything with a runner that was moved or installed, offline, and Boubou's scripts from this folder."""
-    # Phonemize an unlisted word as Kokoro does: spaCy's English model, then espeak-ng.
-    # KittenTTS phonemizes with the same espeak-ng data through its ONNX runtime.
-    script = f"""import runpy, sys, tempfile, {target["imports"]}
-from pathlib import Path
-from misaki import en, espeak
-from omnivoice import VoiceClonePrompt
-from speech_to_speech.LLM.chat import Chat, make_user_message
-runner = runpy.run_path(sys.argv[1])
-entries = [runpy.run_path(entry) for entry in sys.argv[2:]]
-assert VoiceClonePrompt.load(str(runner["VOICES"] / "omnivoice.prompt")).ref_text
-assert len((runner["VOICES"] / "chattts.txt").read_text().strip()) == 859
-runner["preserve_qwen_user_turns"]()
-chat = Chat(8)
-for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
-    chat.add_item(make_user_message(text))
-assert [message["role"] for message in chat.to_transformers_chat()] == ["user", "user"]
-assert len(chat.buffer) == 2
-runner["read_aloud"]()
-with tempfile.TemporaryDirectory() as work:
-    runner["link_espeak_data"](Path(work))
-    assert en.G2P(fallback=espeak.EspeakFallback(british=False))("Boubou")[0]
-{target.get("check", "")}
-print({target["device"]})
-"""
+    script = "import runpy, sys\nentries = [runpy.run_path(entry) for entry in sys.argv[1:]]\n" + target["check"]
     subprocess.run([root / "bin/python3", "-I", "-B", "-c", script, *(HERE / name for name in target["entries"])],
                    cwd=root.parent, check=True)
 
@@ -232,19 +234,20 @@ def main():
             tar.extractall(stage, filter="data")
         root = stage / "python"
         python = root / "bin/python3"
-        # ChatTTS, EnCodec, SoX, jieba and unidic-lite publish only pure-Python sdists. The verified
-        # interpreter's setuptools builds them.
+        # On Linux, ChatTTS, EnCodec and SoX publish only pure-Python sdists. The verified interpreter's
+        # setuptools builds them.
         subprocess.run([python, "-I", "-B", "-m", "pip", "install", "--isolated", "--only-binary=:all:",
-                        "--no-binary=chattts,encodec,sox,jieba,unidic-lite", "--no-build-isolation",
+                        "--no-binary=chattts,encodec,sox", "--no-build-isolation",
                         "--require-hashes", "--no-deps", "--no-compile", "-r", HERE / target["lock"]], check=True)
         subprocess.run([python, "-I", "-B", "-m", "pip", "check"], check=True)
         shutil.copy2(HERE / target["lock"], root)
+        provenance = {}
         if "llama" in target:
             llama = stage / "llama.tar.gz"
             download(*target["llama"], llama)
             with tarfile.open(llama) as tar:
                 tar.extractall(root, filter="data")
-        provenance = install(root)
+            provenance = install(root)
         provenance.update(python_url=target["python"], python_sha256=target["python_sha256"],
                           wheel_lock_sha256=digest(root / target["lock"]))
         (root / "BUILD.json").write_text(json.dumps(provenance, indent=2) + "\n")

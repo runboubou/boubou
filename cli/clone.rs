@@ -1,8 +1,11 @@
 //! The local voice editor.
 use crate::progress;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use boubou_runtime::{assets, models::install, voices as library};
-use boubou_server::host::{CLONE, OMNIVOICE, Server, VOXCPM, Voices, base, prepare, release_dir};
+use boubou_runtime::{
+    models::install::{CLONE, OMNIVOICE, VOXCPM, Voices, prepare, release_dir},
+    workers::unix::Server,
+};
 use std::{fs, path::Path, process::Command, time::Duration};
 /// Open the local editor until Ctrl+C.
 pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
@@ -23,17 +26,14 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
         .arg(cache.join("qwen"))
         .arg(release_dir()?.join("models.json"))
         .env("BOUBOU_VOICES", voices)
-        .env(
-            "BOUBOU_CLONER",
-            base(library::model()).context("No Base weights clone here.")?,
-        )
+        .env("BOUBOU_CLONER", library::model())
         // Fetched by `boubou voices --prepare` when a voice they read first speaks.
         .env("BOUBOU_VOXCPM", VOXCPM)
         .env("BOUBOU_OMNIVOICE", OMNIVOICE)
         .env("BOUBOU_BIN", std::env::current_exe()?)
         .env("BOUBOU_KEY", &key);
     install::reserve_conversation(&mut command, CLONE, setup, cache)?;
-    let (mut server, _) = Server::launch(command, Duration::from_secs(300), &stopped)?;
+    let (mut server, _) = Server::editor(command, Duration::from_secs(300), &stopped)?;
     let link = format!("http://127.0.0.1:{}/#{key}", server.address()?.port());
     let opened = Command::new("open").arg(&link).status();
     let note = if opened.is_ok_and(|status| status.success()) {

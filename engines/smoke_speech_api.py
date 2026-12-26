@@ -2,14 +2,11 @@
 """Exercise the installed Apple Silicon or Linux x86-64 public Pocket speech service."""
 
 import argparse
-import hashlib
 import http.client
 import io
 import json
-import os
 import platform
 import re
-import stat
 import struct
 import sys
 import wave
@@ -17,6 +14,7 @@ from pathlib import Path
 
 import pocket_speech as pocket
 import smoke_transcription_api as shared
+from smoke_transcription_api import inventory
 
 PROFILE = "pocket-tts:english_2026-10"
 MAX_AUDIO = 12 * 1024 * 1024
@@ -45,34 +43,6 @@ def selected_models(manifest):
         selected[path] = (size, digest)
     require(set(selected) == EXPECTED and len(selected) == 3, "manifest does not contain the three pinned Pocket assets")
     return selected
-
-
-def inventory(cache, expected):
-    root = cache / "qwen" / "hub"
-    require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(), "model cache is missing or unsafe")
-    files, _ = shared.walk(root)
-    files = {f"hub/{path}": info for path, info in files.items()}
-    require(set(files) == set(expected), "model inventory differs from the expected pinned files")
-    result = {}
-    for path, (size, digest) in expected.items():
-        info = files[path]
-        require(info[2] == size, "model size differs from manifest")
-        fd = os.open(cache / "qwen" / path, os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            before = os.fstat(fd)
-            require(stat.S_ISREG(before.st_mode) and (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == info, "model changed while checking inventory")
-            checksum = hashlib.sha256()
-            with os.fdopen(fd, "rb", closefd=False) as file:
-                for block in iter(lambda: file.read(1024 * 1024), b""):
-                    checksum.update(block)
-            after = os.fstat(fd)
-            require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == info, "model changed while checking inventory")
-        finally:
-            os.close(fd)
-        actual = checksum.hexdigest()
-        require(actual == digest, "model digest differs from manifest")
-        result[path] = (*info, actual)
-    return result
 
 
 def speech(port, key, *, stream, backend, timeout=shared.HTTP_TIMEOUT):
@@ -112,22 +82,7 @@ def speech(port, key, *, stream, backend, timeout=shared.HTTP_TIMEOUT):
 
 
 def exercise(port, key, *, stream, stt=None, installed=True, timeout=shared.HTTP_TIMEOUT):
-    shared.json_response(port, "GET", "/v1/capabilities", 401)
-    capability = shared.json_response(port, "GET", "/v1/capabilities", 200, key)
-    require(capability.get("selection") == "request" and capability.get("service") == "boubou"
-            and (capability.get("speech") or {}).get("model") == PROFILE
-            and capability.get("transcription", False) == ({"model": stt} if stt else None)
-            and capability.get("realtime", False) is None and capability.get("detection", False) is None
-            and capability.get("voice_registration") is False, "unexpected file capabilities")
-    entries = shared.json_response(port, "GET", "/v1/models", 200, key).get("data", [])
-    models = {entry.get("id"): entry for entry in entries}
-    expected = {PROFILE: "speech"}
-    if stt:
-        expected[stt] = "transcription"
-    require(len(entries) == len(expected) and models.keys() == expected.keys(), "unexpected file models")
-    for name, operation in expected.items():
-        require(models[name].get("capabilities") == [operation]
-                and models[name].get("loaded", {}).get(operation) is False, f"unexpected initial {operation} state")
+    models = shared.file_models(port, key, speech=PROFILE, stt=stt, installed=installed)
     offer = models[PROFILE].get("operations", {}).get("speech", {})
     backend = "xn" if candidate_platform() == "darwin-arm64" else "torch"
     bindings = offer.get("backends") or []
@@ -166,7 +121,10 @@ def check_speech(executable, cache, expected, *, env=None, cwd=None, check_runne
     print("cold speech launch", flush=True)
     with shared.service(executable, cache, False, profile=None, api="speech", env=env, cwd=cwd) as (port, key):
         exercise(port, key, stream=False, installed=False, timeout=cold_timeout)
+        if expected is None:
+            shared.verify_native(executable, cache, PROFILE)
         initial = inventory(cache, expected)
+        require(len(initial) == len(EXPECTED), "unexpected files alongside Pocket")
         print("cold inventory: 3 pinned Pocket model files verified", flush=True)
         print("cold public WAV and route checks passed", flush=True)
     require(inventory(cache, expected) == initial, "model inventory changed during cold shutdown")
@@ -192,14 +150,14 @@ def main():
     args = parser.parse_args()
     target = candidate_platform()
     require(args.boubou.is_absolute() and args.cache.is_absolute(), "executable and cache paths must be absolute")
-    qwen = args.boubou.resolve(strict=True).parent / "qwen"
-    expected = selected_models(shared.read_json(qwen / "models.json"))
-    if target == "darwin-arm64":
-        args.cache.mkdir(mode=0o700, exist_ok=True)
-    cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
-    check_speech(args.boubou, cache, expected, env={**os.environ, "PATH": ""} if target == "darwin-arm64" else None)
-    if target == "darwin-arm64":
-        require(not (cache / "qwen/runtimes").exists(), "standalone Pocket cached a Python runner")
+    if target == "linux-x64":
+        qwen = args.boubou.resolve(strict=True).parent / "qwen"
+        expected = selected_models(shared.read_json(qwen / "models.json"))
+        cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
+    else:
+        expected = None
+        cache = shared.cold_cache(args.cache)
+    check_speech(args.boubou, cache, expected)
 
 
 if __name__ == "__main__":

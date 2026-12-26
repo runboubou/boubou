@@ -22,6 +22,9 @@ boubou-server.workspace = true
 crossterm.workspace = true
 ctrlc.workspace = true
 dirs.workspace = true
+
+# The conversation's terminal.
+[target.'cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))'.dependencies]
 libc.workspace = true
 qrcode.workspace = true
 
@@ -31,6 +34,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-boubou-runtime = { workspace = true, features = ["test-support"] }
-flate2.workspace = true
+libc.workspace = true
 tar.workspace = true
+flate2.workspace = true
+boubou-runtime = { workspace = true, features = ["test-support"] }

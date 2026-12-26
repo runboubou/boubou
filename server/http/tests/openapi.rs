@@ -5,7 +5,10 @@ use super::*;
 use serde_json::Value;
 
 const SPEC: &str = include_str!("../openapi.json");
-const RUNNER: &str = include_str!("../../../engines/voice.py");
+const RUNNER: &str = concat!(
+    include_str!("../../../engines/boubou_speech_api.py"),
+    include_str!("../../../engines/voice.py")
+);
 
 fn spec() -> Value {
     serde_json::from_str(SPEC).expect("server/http/openapi.json is JSON")
@@ -16,9 +19,37 @@ type Operation = (&'static str, &'static str);
 const CAPABILITIES: Operation = ("get", "/capabilities");
 const MODELS: Operation = ("get", "/models");
 const VOICES: Operation = ("get", "/audio/voices");
+const REGISTER: Operation = ("post", "/audio/voices");
+const REVOKE: Operation = ("delete", "/audio/voices/{id}");
+const DETECTIONS: Operation = ("post", "/audio/detections");
 const SPEECH: Operation = ("post", "/audio/speech");
 const TRANSCRIPTIONS: Operation = ("post", "/audio/transcriptions");
 const REALTIME: Operation = ("get", "/realtime");
+
+const SELECTABLE: &[Operation] = &[
+    VOICES,
+    REGISTER,
+    DETECTIONS,
+    SPEECH,
+    TRANSCRIPTIONS,
+    REALTIME,
+];
+
+/// What `requests` sends besides refusals when each request selects its models.
+const LOCAL: &[(u16, &str, &[Operation])] = &[
+    (400, "unsupported_model", SELECTABLE),
+    (400, "unsupported_backend", SELECTABLE),
+    (400, "invalid_audio", &[REGISTER, DETECTIONS]),
+    (400, "invalid_voice", &[REGISTER]),
+    (400, "consent_required", &[REGISTER]),
+    (
+        503,
+        "insufficient_capacity",
+        &[SPEECH, TRANSCRIPTIONS, REALTIME],
+    ),
+    (503, "missing_files", &[SPEECH, TRANSCRIPTIONS, REALTIME]),
+    (504, "runner_timeout", &[REALTIME]),
+];
 
 /// The operations that can send a refusal. The gateway checks the head, method, upgrade,
 /// access and shutdown on every route; uploads, the queue and the seat come later.
@@ -27,6 +58,9 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         CAPABILITIES,
         MODELS,
         VOICES,
+        REGISTER,
+        REVOKE,
+        DETECTIONS,
         SPEECH,
         TRANSCRIPTIONS,
         REALTIME,
@@ -42,14 +76,15 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::InvalidKey
         | Refusal::AmbiguousCredentials
         | Refusal::ShuttingDown => ALL,
-        Refusal::NotFound | Refusal::DeviceDenied => &[REALTIME],
-        Refusal::TranscriptionOnly | Refusal::VoiceAccessDenied => &[VOICES, SPEECH, REALTIME],
+        Refusal::NotFound => &[REVOKE, DETECTIONS, REALTIME],
+        Refusal::DeviceDenied => &[REALTIME],
+        Refusal::TranscriptionOnly => &[VOICES, SPEECH, REALTIME],
+        Refusal::VoiceAccessDenied => &[VOICES, REGISTER, REVOKE, SPEECH, REALTIME],
         Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
-        Refusal::Framing
-        | Refusal::BodyTooLarge
-        | Refusal::UploadTimeout
-        | Refusal::QueueFull
-        | Refusal::QueueTimeout => &[SPEECH, TRANSCRIPTIONS],
+        Refusal::Framing | Refusal::BodyTooLarge | Refusal::UploadTimeout => {
+            &[REGISTER, DETECTIONS, SPEECH, TRANSCRIPTIONS]
+        }
+        Refusal::QueueFull | Refusal::QueueTimeout => &[SPEECH, TRANSCRIPTIONS],
         Refusal::RunnerTimeout => &[TRANSCRIPTIONS],
         Refusal::VoiceUnavailable => &[SPEECH],
         Refusal::Busy | Refusal::RunnerUnavailable => &[SPEECH, TRANSCRIPTIONS, REALTIME],
@@ -125,6 +160,15 @@ fn sent(refusal: Refusal) -> (u16, String) {
     (status, body["error"]["code"].as_str().unwrap().to_owned())
 }
 
+fn resolve<'a>(spec: &'a Value, value: &'a Value) -> &'a Value {
+    match value.get("$ref") {
+        Some(target) => spec
+            .pointer(target.as_str().unwrap().trim_start_matches('#'))
+            .unwrap(),
+        None => value,
+    }
+}
+
 /// Each documented method, path, status and code. A response lists its codes twice, for
 /// readers and for its schema, and the two must agree.
 fn documented(spec: &Value) -> Vec<(String, String, u16, String)> {
@@ -135,6 +179,7 @@ fn documented(spec: &Value) -> Vec<(String, String, u16, String)> {
                 continue;
             };
             for (status, response) in responses {
+                let response = resolve(spec, response);
                 let Some(listed) = response["x-boubou-codes"].as_array() else {
                     continue;
                 };
@@ -167,8 +212,8 @@ fn runner_errors() -> Vec<(Operation, u16, String)> {
     // Each part of the runner, in file order, answers these operations. The reading helpers
     // before `with_speech` serve both routes.
     let parts: [(&str, &[Operation]); 5] = [
-        ("def register_transcriptions(", &[TRANSCRIPTIONS]),
         ("def register_speech(", &[SPEECH]),
+        ("def register_transcriptions(", &[TRANSCRIPTIONS]),
         ("def read_aloud(", &[SPEECH, TRANSCRIPTIONS]),
         ("def with_speech(", &[SPEECH]),
         ("_transcription_decoder(invalid", &[TRANSCRIPTIONS]),
@@ -244,25 +289,37 @@ fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
     assert_eq!(spec["openapi"], "3.1.0");
     assert_eq!(spec["servers"][0]["url"], "http://127.0.0.1:2682/v1");
     let paths = spec["paths"].as_object().unwrap();
-    let mut routes = Vec::new();
+    let cache = cache();
+    let (door, link) = Door::here(&cache, local_service(&cache), true);
     for (path, item) in paths {
-        let (method, route) = Route::at(&format!("/v1{path}")).expect("a gateway route");
-        let mut operations: Vec<_> = item.as_object().unwrap().keys().cloned().collect();
+        let target = path.replace("{id}", "example");
+        let ask = |method: &str| request(&link, &format!("{method} /v1{target} HTTP/1.1\r\n\r\n"));
+        let reply = ask("PUT");
+        let allow = reply
+            .lines()
+            .find_map(|line| line.strip_prefix("Allow: "))
+            .unwrap();
+        let headers = &spec["components"]["headers"];
+        conforms(&spec, &headers["Allow"]["schema"], &allow.into(), path).unwrap();
+        let preflight = resolve(&spec, &item["options"]["responses"]["204"]);
+        let methods = &preflight["headers"]["Access-Control-Allow-Methods"]["schema"];
+        conforms(&spec, methods, &allow.into(), path).unwrap();
+        assert!(ask("OPTIONS").contains(&format!("\r\nAccess-Control-Allow-Methods: {allow}\r\n")));
+        let mut operations: Vec<_> = item
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|name| *name != "parameters")
+            .cloned()
+            .collect();
         operations.sort();
-        let mut expected = vec![method.to_ascii_lowercase(), "options".to_owned()];
+        let mut expected: Vec<_> = allow.split(", ").map(str::to_ascii_lowercase).collect();
+        expected.push("options".to_owned());
         expected.sort();
         assert_eq!(operations, expected, "{path}");
-        routes.push(match route {
-            Route::Capabilities => 0,
-            Route::Models => 1,
-            Route::Voices => 2,
-            Route::Speech => 3,
-            Route::Transcriptions => 4,
-            Route::Realtime => 5,
-        });
     }
-    routes.sort();
-    assert_eq!(routes, [0, 1, 2, 3, 4, 5], "Every route is described once");
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
@@ -300,6 +357,15 @@ fn every_refusal_and_error_code_is_described_and_none_is_invented() {
             "{operation:?} does not document the runner's {status} {code}"
         );
         sendable.push((operation, status, code));
+    }
+    for (status, code, operations) in LOCAL {
+        for &operation in *operations {
+            assert!(
+                documents(operation, *status, code),
+                "{operation:?} does not document {status} {code}"
+            );
+            sendable.push((operation, *status, (*code).to_owned()));
+        }
     }
     for (method, path, status, code) in &documented {
         assert!(
@@ -357,9 +423,8 @@ fn conforms(spec: &Value, schema: &Value, value: &Value, at: &str) -> Result<(),
     for part in schema["allOf"].as_array().into_iter().flatten() {
         conforms(spec, part, value, at)?;
     }
-    if let Some(target) = schema["$ref"].as_str() {
-        let resolved = spec.pointer(target.trim_start_matches('#')).unwrap();
-        return conforms(spec, resolved, value, at);
+    if schema.get("$ref").is_some() {
+        return conforms(spec, resolve(spec, schema), value, at);
     }
     if let Some(alternatives) = schema["oneOf"].as_array() {
         let matches = alternatives
@@ -451,6 +516,7 @@ fn body(response: &str) -> Value {
 }
 
 /// Clients test their decoders with these examples, so they have to be what the server sends.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn the_capabilities_examples_are_what_the_server_sends() {
     let spec = spec();
@@ -463,61 +529,82 @@ fn the_capabilities_examples_are_what_the_server_sends() {
     };
     let full = api("kokoro:82m");
     let mut lost = api("kokoro:82m");
-    lost.reservation = Weak::new();
+    lost.worker.0.reservation = Weak::new();
     let mut talks = api("kokoro:82m");
     talks.profile.beside = Beside {
         speech: false,
         transcription: false,
     };
-    let hears = api(crate::host::WHISPER_PROFILE);
-    let whisper = TranscriptionBackend::Whisper;
+    let hears = api(crate::host::POCKET_SPEECH_PROFILE);
     let mut sent = [
-        ("idle", full.capabilities("idle")),
-        ("busy", full.capabilities("busy")),
-        ("unavailable", lost.capabilities("idle")),
-        (
-            "transcription_only",
-            hears.transcription_capabilities("idle", whisper),
-        ),
-        ("realtime_only", talks.capabilities("idle")),
+        ("idle", full.capabilities("idle", false)),
+        ("busy", full.capabilities("busy", false)),
+        ("unavailable", lost.capabilities("idle", false)),
+        ("transcription_only", hears.capabilities("idle", true)),
+        ("realtime_only", talks.capabilities("idle", false)),
     ];
     let examples = json["examples"].as_object().unwrap();
     assert_eq!(examples.len(), sent.len());
     for (name, sent) in &mut sent {
         let example = &examples[*name]["value"];
         conforms(&spec, &json["schema"], example, name).unwrap_or_else(|error| panic!("{error}"));
-        if sent["queue"].is_object() {
-            sent["queue"]["max_wait_seconds"] = RELEASE_QUEUE_WAIT.into();
-        }
-        if !cfg!(target_os = "linux") && sent["components"]["llm"].is_string() {
-            // The full profile has other models on a Mac.
-            sent["components"] = example["components"].clone();
-        }
+        release_queue(sent);
         assert_eq!(sent, example, "{name}");
     }
 }
 
 #[test]
+fn local_discovery_and_models_match_their_schemas() {
+    let spec = spec();
+    let cache = cache();
+    for files in [None, Some(Beside::ALL)] {
+        let runtime = Arc::new(boubou_runtime::Runtime::new(&cache, true));
+        let service = Service::Local(runtime, files);
+        let (door, link) = Door::here(&cache, service, true);
+        for (path, name) in [
+            ("/capabilities", "LocalCapabilities"),
+            ("/models", "LocalModelList"),
+        ] {
+            let response = request(
+                &link,
+                &format!(
+                    "GET /v1{path} HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                    key(&link)
+                ),
+            );
+            let answer = body(&response);
+            // A client can tell it from what a profile answers.
+            let content = &spec["paths"][path]["get"]["responses"]["200"]["content"];
+            for schema in [
+                &spec["components"]["schemas"][name],
+                &content["application/json"]["schema"],
+            ] {
+                conforms(&spec, schema, &answer, name).unwrap_or_else(|error| panic!("{error}"));
+            }
+        }
+        drop(door);
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
 fn discovery_and_lists_match_their_schemas() {
     let spec = spec();
     let schema = |name: &str| spec["components"]["schemas"][name].clone();
     let check = |name: &str, value: &Value| {
-        // Tests wait out a shorter queue than a release build, which the description gives.
         let mut value = value.clone();
-        if value["queue"].is_object() {
-            assert_eq!(value["queue"]["max_wait_seconds"], QUEUE_WAIT.as_secs());
-            value["queue"]["max_wait_seconds"] = RELEASE_QUEUE_WAIT.into();
-        }
+        release_queue(&mut value);
         conforms(&spec, &schema(name), &value, name).unwrap_or_else(|error| panic!("{error}"));
     };
     let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
-    check("Capabilities", &api.capabilities("idle"));
-    check("Capabilities", &api.capabilities("busy"));
-    api.reservation = Weak::new();
-    check("Capabilities", &api.capabilities("idle"));
+    check("Capabilities", &api.capabilities("idle", false));
+    check("Capabilities", &api.capabilities("busy", false));
+    api.worker.0.reservation = Weak::new();
+    check("Capabilities", &api.capabilities("idle", false));
     api.voices = None;
     api.profile.id = "custom";
-    check("Capabilities", &api.capabilities("idle"));
+    check("Capabilities", &api.capabilities("idle", false));
     // The snapshot and the model list come from the door itself.
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let cache = cache();
@@ -533,15 +620,15 @@ fn discovery_and_lists_match_their_schemas() {
     let runner = TcpListener::bind("127.0.0.1:0").unwrap();
     let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
     let mut transcription = offers(runner.local_addr().unwrap()).unwrap();
-    transcription.reservation = Arc::downgrade(&reservation);
+    transcription.worker.0.reservation = Arc::downgrade(&reservation);
     transcription.voices = None;
-    transcription.profile.id = crate::host::WHISPER_PROFILE;
+    transcription.profile.id = crate::host::POCKET_SPEECH_PROFILE;
     let cache = super::cache();
     let door = Door::bind(
         0,
         &cache,
         None,
-        Service::Transcription(transcription, TranscriptionBackend::Whisper),
+        Service::Transcription(transcription),
         None,
         true,
         true,
@@ -555,7 +642,14 @@ fn discovery_and_lists_match_their_schemas() {
         &format!("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n"),
     );
     let capabilities = body(&response);
-    assert_eq!(capabilities["components"]["stt"], "whisper-large-v3-turbo");
+    assert_eq!(
+        capabilities["profile_id"],
+        crate::host::POCKET_SPEECH_PROFILE
+    );
+    assert_eq!(capabilities["components"]["stt"], "parakeet-tdt-0.6b-v3");
+    assert!(capabilities["speech"].is_null());
+    assert!(capabilities["realtime"].is_null());
+    assert_eq!(capabilities["transcription"]["ready"], true);
     assert!(capabilities["components"]["llm"].is_null());
     assert!(capabilities["components"]["tts"].is_null());
     check("Capabilities", &capabilities);
@@ -594,44 +688,6 @@ fn discovery_and_lists_match_their_schemas() {
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 
-    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
-    let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
-    let mut transcription = offers(runner.local_addr().unwrap()).unwrap();
-    transcription.reservation = Arc::downgrade(&reservation);
-    transcription.voices = None;
-    transcription.profile.id = crate::host::POCKET_SPEECH_PROFILE;
-    let cache = super::cache();
-    let door = Door::bind(
-        0,
-        &cache,
-        None,
-        Service::Transcription(transcription, TranscriptionBackend::Parakeet),
-        None,
-        true,
-        true,
-        Ink::default(),
-    )
-    .unwrap();
-    let link = &door.links.here;
-    let key = super::key(link);
-    let response = request(
-        link,
-        &format!("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n"),
-    );
-    let capabilities = body(&response);
-    assert_eq!(
-        capabilities["profile_id"],
-        crate::host::POCKET_SPEECH_PROFILE
-    );
-    assert_eq!(capabilities["components"]["stt"], "parakeet-tdt-0.6b-v3");
-    assert!(capabilities["components"]["llm"].is_null());
-    assert!(capabilities["components"]["tts"].is_null());
-    assert!(capabilities["speech"].is_null());
-    assert!(capabilities["realtime"].is_null());
-    assert_eq!(capabilities["transcription"]["ready"], true);
-    check("Capabilities", &capabilities);
-    drop(door);
-    fs::remove_dir_all(cache).unwrap();
     // The door lists the catalog it is given. The catalogs serve gives it come from here.
     let ryan = ("Ryan".to_owned(), "de");
     for (id, voice) in [
@@ -644,7 +700,7 @@ fn discovery_and_lists_match_their_schemas() {
         check("VoiceList", &listed);
     }
     // The response schemas are closed, so a field the gateway never sent is caught.
-    let mut extra = api.capabilities("idle");
+    let mut extra = api.capabilities("idle", false);
     extra["surprise"] = true.into();
     assert!(conforms(&spec, &schema("Capabilities"), &extra, "").is_err());
 }

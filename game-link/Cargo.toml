@@ -22,6 +22,9 @@ serde_json.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "0.18", features = ["realtime"] }
 sonora-common-audio = "0.3"

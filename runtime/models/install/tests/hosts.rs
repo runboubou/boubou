@@ -84,22 +84,21 @@ fn linux_cpu_speech_requires_glibc_but_only_full_requires_driver() -> Result<()>
     )
     .unwrap_err();
     assert!(error.to_string().contains("glibc 2.39"));
-    for preparation in [Preparation::Full, Preparation::WhisperOnly] {
-        let error = check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
-            anyhow::bail!("no NVIDIA driver")
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("no NVIDIA driver"));
-        assert!(
-            check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
-                Ok("NVRM version: 575.57.08".into())
-            })
-            .is_err()
-        );
+    let preparation = Preparation::Full;
+    let error = check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
+        anyhow::bail!("no NVIDIA driver")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("no NVIDIA driver"));
+    assert!(
         check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
-            Ok("NVRM version: 580.65.06".into())
-        })?;
-    }
+            Ok("NVRM version: 575.57.08".into())
+        })
+        .is_err()
+    );
+    check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
+        Ok("NVRM version: 580.65.06".into())
+    })?;
     Ok(())
 }
 
@@ -191,14 +190,20 @@ fn parakeet_selection_and_cpu_requirements() -> Result<()> {
     };
     assert!(check_selection_host(&mac, Preparation::ParakeetOnly).is_err());
     check_selection_host(&linux, Preparation::ParakeetOnly)?;
-    let command = transcription_command(
+    let command = private_command(
         Path::new("/installed"),
         &Path::new("/package").join(linux.entry()),
         Path::new("/cache"),
         &[PathBuf::from(PARAKEET_ASSET)],
-        TranscriptionBackend::Parakeet,
+        PrivateApi::Transcription,
     );
-    assert_eq!(language_codes(&command), Some(None));
+    let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+    for key in ["HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"] {
+        assert_eq!(envs[OsStr::new(key)], Some(OsStr::new("1")));
+    }
+    for key in ["BOUBOU_LINK_KEY", "BOUBOU_DECISION_MODEL"] {
+        assert_eq!(envs[OsStr::new(key)], None);
+    }
     let args: Vec<_> = command
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -212,13 +217,16 @@ fn parakeet_selection_and_cpu_requirements() -> Result<()> {
         "/cache/qwen".into(),
         PARAKEET_ASSET.into()
     ]));
-    let stopped = std::sync::atomic::AtomicBool::new(true);
-    assert!(
-        start_transcription(Path::new("/unused"), true, &stopped)
-            .err()
-            .unwrap()
-            .is::<crate::Cancelled>()
-    );
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            start_transcription(Path::new("/unused"), true, &stopped)
+                .err()
+                .unwrap()
+                .is::<crate::Cancelled>()
+        );
+    }
     Ok(())
 }
 

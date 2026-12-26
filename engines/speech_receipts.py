@@ -1,5 +1,5 @@
 """Check that speech keeps its pitch, length and treble from each voice to the client, and Kokoro's pauses.
-The tests of the macOS and Linux runners both run this in its own process, because it changes the whole runner.
+Run this in a fresh process because it changes the Linux runner.
 The voices are real handlers without their models."""
 
 import base64
@@ -69,8 +69,6 @@ def voices(speech):
             model=SimpleNamespace(sampling_rate=RATE, generate=lambda **options: [speech]))),
         ("kokoro", "KokoroTTSHandler", RATE, dict(
             kokoro, backend="kokoro", pipeline=lambda *args, **options: [("", "", speech)])),
-        ("kokoro", "KokoroTTSHandler", RATE, dict(
-            kokoro, backend="mlx", _pipeline=lambda **options: [SimpleNamespace(audio=speech[None])])),
         ("kitten_tts", "KittenTTSHandler", RATE, dict(
             common, voice="a", _chunk_text=lambda text: [text], model=SimpleNamespace(
                 preprocessor=str, voice_aliases={}, available_voices=["a"],
@@ -165,7 +163,7 @@ def check_voices(speak_at_24k):
 
 
 def check_edges(voice_at_24k):
-    """Only Kokoro on PyTorch gets shorter silence around a piece. MLX trims it in the pin."""
+    """Kokoro gets shorter silence around a piece."""
     def silence(ms):
         return np.full(RATE * ms // 1000, 0.0005, np.float32)  # Not zero, unlike what fills up the last block.
 
@@ -179,8 +177,6 @@ def check_edges(voice_at_24k):
                 continue
             backend = settings.get("backend")
             expected = shortened if backend == "kokoro" else piece
-            if backend == "mlx" and (loud := np.flatnonzero(piece > 0.01)).size:
-                expected = piece[loud[0] - 120:loud[-1] + 121]
             voice = build(name, kind, {"chunks": None, **settings})
             # The replacement in SciPy is global, and the last voice wins.
             voice_at_24k(voice)
@@ -197,9 +193,7 @@ def check_pause(runner):
     for name, kind, _, settings in voices(piece):
         if name != "kokoro":
             continue
-        settings.update(
-            pipeline=lambda text, **options: (("", "", piece) for _ in text.split("\n")),
-            _pipeline=lambda text, **options: (SimpleNamespace(audio=piece[None]) for _ in text.split("\n")))
+        settings["pipeline"] = lambda text, **options: (("", "", piece) for _ in text.split("\n"))
         voice = build(name, kind, settings)
         runner["_voice_at_24k"](voice)
         prompts, replies = Queue(), Queue()

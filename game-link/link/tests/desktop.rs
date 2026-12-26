@@ -9,12 +9,12 @@ fn desktop_request() -> (LiveGame, Runner, Instant) {
     live.link.read(&message("hello"), now);
     live.link.file(now);
     live.link.read(&message("empty"), now);
-    live.activate_text();
+    live.activate_desktop("k3h9x0qa", "", |_| false);
     let mut runner = Runner::default();
     runner.exchange(&mut live.link, now);
     assert!(runner.decision_model.is_none());
-    let mail: Value = serde_json::from_str(&live.link.file(now)).unwrap();
-    assert_eq!(mail[0]["decision_model"], "unavailable");
+    let mail = welcomed(&mut live, now);
+    assert_eq!(mail["decision_model"], "unavailable");
     live.linked = Some("k3h9x0qa".into());
     assert_eq!(live.assistance(), None, "no acknowledgement yet");
     live.link.read(&message("offer"), now);
@@ -127,75 +127,4 @@ fn a_slow_optional_load_cannot_expire_the_chat_queued_behind_it() {
     runner.deliver(&mut live.link, late);
     let answer = live.link.file(late);
     assert!(answer.contains("Hello."), "{answer}");
-}
-
-#[test]
-fn desktop_promotes_only_live_text_sessions_after_the_runner_receipt() {
-    for version in [1, 2] {
-        let root = TestMailbox::new();
-        let mut live = LiveGame::new(vec![root.folder("example")], Ready::waiting()).unwrap();
-        let now = Instant::now();
-        let mut hello = vectors("valid.json")[0].clone();
-        hello["v"] = json!(version);
-        hello["tools"] = json!([]);
-        live.link.read(&format!("{hello}\n"), now);
-        let pending: Value = serde_json::from_str(&live.link.file(now)).unwrap();
-        assert_eq!(pending[0]["error"]["code"], "not_ready");
-        assert!(!live.eligible());
-        let status = |s, ack, paused| {
-            let mut status = app_status(s, ack, paused, &[]);
-            status["v"] = json!(version);
-            format!("{status}\n")
-        };
-        live.link.read(&status(2, 1, true), now);
-        assert!(!live.eligible());
-        live.link.read(&status(3, 1, false), now);
-        assert!(live.eligible());
-        live.activate_text();
-        assert!(live.configuring());
-        assert_eq!(live.link.file(now).trim(), "[]");
-        let mut turn = vectors("valid.json")[8].clone();
-        turn["s"] = json!(4);
-        turn["v"] = json!(version);
-        turn["offered"] = json!([]);
-        assert_eq!(live.link.read(&format!("{turn}\n"), now), [4]);
-        live.link.runner_event(
-            &json!({"type":"session.updated","session":{"id":"fresh"}}),
-            now,
-        );
-        live.link.read(&status(5, 1, true), now);
-        assert_eq!(live.link.file(now).trim(), "[]");
-        assert!(live.configuring());
-        live.link.read(&status(6, 1, false), now);
-        let ready: Value = serde_json::from_str(&live.link.file(now)).unwrap();
-        assert_eq!(ready[0]["e"], pending[0]["e"]);
-        assert_eq!(ready[0]["b"], pending[0]["b"]);
-        assert_eq!(ready[0]["s"], 2);
-        assert_eq!(ready[0]["text"], true);
-        assert_eq!(ready[0]["voice"], false);
-        assert_eq!(ready[0].get("decision_model").is_some(), version == 2);
-        assert!(live.link.epoch.as_ref().unwrap().next.is_empty());
-        live.linked = Some("k3h9x0qa".into());
-        assert!(live.connected_app().is_none());
-        live.link.read(&status(7, 2, false), now);
-        assert!(live.link.epoch.as_mut().unwrap().take_ready_status(now));
-        assert_eq!(live.connected_app(), Some("example"));
-        assert_eq!(live.assistance(), None);
-        assert!(!live.configure_assistance(true));
-        // A later tool list change also gets a session.updated. It must not repeat the welcome.
-        live.link.epoch.as_mut().unwrap().write(
-            Write::Session,
-            json!({"tools":[]}),
-            &mut live.link.out,
-            now,
-        );
-        live.link.runner_event(
-            &json!({"type":"session.updated","session":{"id":"fresh"}}),
-            now,
-        );
-        assert_eq!(live.link.file(now).trim(), "[]");
-        live.link.tick(now + SILENT + HEARTBEAT);
-        assert!(live.reserved().is_none());
-        assert!(live.connected_app().is_none());
-    }
 }

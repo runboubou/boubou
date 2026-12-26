@@ -1,10 +1,14 @@
 //! One gateway for the desktop and headless service.
-#[cfg(unix)]
-use boubou_runtime::{Cancelled, assets, check_cancel, progress, voices as library};
 #[cfg(all(unix, test))]
-use boubou_runtime::{profiles, test_support};
+use boubou_runtime::test_support;
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
+use boubou_runtime::{Cancelled, progress};
 #[cfg(unix)]
+use boubou_runtime::{assets, check_cancel, voices as library};
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
 pub mod host;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use boubou_runtime::models::install as host;
 #[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
@@ -42,6 +46,7 @@ fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<
 /// The port the gateway listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 2682;
 
+/// Compares without stopping at the first difference.
 fn same(given: &str, key: &str) -> bool {
     given.len() == key.len()
         && given

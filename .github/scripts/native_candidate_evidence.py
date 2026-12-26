@@ -16,6 +16,7 @@ POCKET = 'pocket-tts:english_2026-10'
 PREPARE = 'Prepare verified native candidate outside the checkout'
 PULL = 'Pull and verify model files'
 INFERENCE = 'Check offline speech inference through the loopback service'
+HARDWARE = "Require real conversations on the same commit on the team's Mac"
 RESTART = 'Check native Pocket speech and offline restart with the same warm cache'
 RELOCATION = 'Check the archive before and after relocation'
 
@@ -189,10 +190,16 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards):
                    any(isinstance(s, dict) and s.get('name') == marker for s in j['steps'])]
         require(len(matches) == 1, 'missing or duplicate shard marker')
         required = {marker: 'success', PREPARE: 'success', PULL: 'success', INFERENCE: 'success'}
+        # Preserve which runner qualified the conversation. A refusal for
+        # insufficient memory alone is never a successful inference check.
+        hardware = any(isinstance(s, dict) and s.get('name') == HARDWARE and s.get('conclusion') == 'success'
+                       for s in matches[0]['steps'])
+        required[HARDWARE] = 'success' if hardware else 'skipped'
         if POCKET in profiles:
             required[RESTART] = 'success'
         record = verified(matches[0], ['macos-15'], required)
         record['profiles'] = profiles
+        record['conversations'] = 'team-mac/voices on checkout SHA' if hardware else 'candidate archive'
         records['inference'].append(record)
     require(len({j['id'] for j in records['inference']}) == len(selected), 'multiple shards in one job')
     return records

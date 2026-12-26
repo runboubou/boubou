@@ -1,11 +1,9 @@
 """Replay server/http/realtime-examples.json over a WebSocket of the runner, with stand-ins for its models.
-The tests of the macOS and Linux runners both run this in its own process, because it changes the whole runner.
-The argument is the voice.py of the Mac runner, or the cuda.py of the Linux one."""
+Run this in a fresh process with the Linux runner entry point."""
 
 import asyncio
 import base64
 import json
-import runpy
 import sys
 import tempfile
 from contextlib import ExitStack
@@ -13,7 +11,6 @@ from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
 from time import sleep
-from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -45,50 +42,6 @@ def linux_model(cuda, stack):
             base_url=cuda.MODEL_URL, model_name="qwen", stream_batch_sentences=1, **shared))
 
     return connect, lambda reply: (folder / "examples.json").write_text(json.dumps(reply))
-
-
-def mac_model(voice, stack):
-    """The pinned handler of the Mac runner, with a scripted MLX model."""
-    from speech_to_speech.LLM import language_model
-
-    reply = {}
-
-    def template(messages, tokenize, **options):
-        prompt = "".join(f"<{message['role']}>{message['content']}" for message in messages) + "<assistant>"
-        return {"input_ids": list(prompt)} if tokenize else prompt
-
-    def tokens(*args, **options):
-        text = reply.get("text")
-        if call := reply.get("call"):  # As Qwen writes it.
-            fields = "".join(f"<parameter={name}>\n{value}\n</parameter>\n"
-                             for name, value in call["arguments"].items())
-            text = f"<tool_call>\n<function={call['name']}>\n{fields}</function>\n</tool_call>"
-        yield SimpleNamespace(text=text, finish_reason=None if reply.get("unfinished") else "stop")
-        for _ in range(500 if reply.get("unfinished") else 0):
-            sleep(0.01)
-            yield SimpleNamespace(text="", finish_reason=None)
-
-    class Model(language_model.LanguageModelHandler):
-        def _load_model(self, *args):
-            self.model = SimpleNamespace(args=SimpleNamespace(max_position_embeddings=262_144))
-            self.tokenizer = SimpleNamespace(apply_chat_template=template, encode=list)
-            self.gen_kwargs = {"max_new_tokens": 1024}
-
-        def warmup(self):
-            pass
-
-    def connect(stop, prompts, replies, **shared):
-        return Model(stop, prompts, replies, setup_kwargs=dict(device="cpu", backend="mlx", **shared))
-
-    def say(new):
-        reply.clear()
-        reply.update(new)
-
-    # No model here can read a prompt. test_prompt_cache.py has one that can.
-    voice.KeptPrompt.read = lambda kept, generate, chat, once, *args, **options: generate(*args, **options)
-    stack.enter_context(patch.object(language_model, "mlx_stream_generate", tokens, create=True))
-    stack.enter_context(patch("torch.mps.empty_cache"))
-    return connect, say
 
 
 def start(voice, connect_model, heard):
@@ -278,13 +231,11 @@ async def replay_all(app, say, heard):
 
 
 def main(path):
-    linux = Path(path).name == "cuda.py"
-    if linux:  # Its tests run without torch. SciPy looks for the class.
-        sys.modules["torch"] = MagicMock(Tensor=type("Tensor", (), {}))
-        import cuda
-        voice = cuda.voice
-    else:
-        voice = SimpleNamespace(**runpy.run_path(path))
+    # Test the Linux runner without torch. SciPy looks for the class.
+    sys.modules["torch"] = MagicMock(Tensor=type("Tensor", (), {}))
+    sys.path.insert(0,str(Path(path).resolve().parent))
+    import cuda
+    voice = cuda.voice
     # As run() in voice.py changes the runner, except for its models and prompts.
     voice.keep_heard_wide_text()
     voice.disable_tool_prefetch()
@@ -294,7 +245,7 @@ def main(path):
     voice.end_input_on_request()
     voice._send_at_24k()
     with ExitStack() as stack:
-        connect_model, say = linux_model(cuda, stack) if linux else mac_model(voice, stack)
+        connect_model, say = linux_model(cuda, stack)
         heard = Queue()
         app, end = start(voice, connect_model, heard)
         stack.callback(end)

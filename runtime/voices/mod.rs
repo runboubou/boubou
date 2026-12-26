@@ -14,36 +14,25 @@ use std::{
     sync::OnceLock,
 };
 
-mod grant;
 mod inspect;
 pub mod quality;
 pub mod selection;
-pub use grant::Share;
 pub use inspect::{Pinned, inspect, read};
 
-/// The Qwen3-TTS entry the commands for a voice start, and whose size of Base weights reads
-/// cloned voices on this computer: see `model_for`.
+/// Keep the voice editor's 21 GiB threshold for the larger reader.
 pub fn model() -> &'static str {
     static MODEL: OnceLock<&'static str> = OnceLock::new();
     MODEL.get_or_init(|| model_for(profiles::memory()))
 }
 
-/// The entry for a computer with `memory` bytes: the 1.7B one, whose clones misread fewer words
-/// and cope better with a recording that does not match its words, where its conversation and
-/// Base weights fit with room to spare; else the 0.6B one, which clones as alike.
 fn model_for(memory: Option<u64>) -> &'static str {
-    const LARGE: &str = "qwen3-tts:1.7b-customvoice";
-    const SMALL: &str = "qwen3-tts:0.6b-customvoice";
-    // The 1.7B Base weights take about 3 GiB beside the conversation's estimate, and 2 GiB more
-    // keeps the rest of the computer usable, as the checklist asks.
-    let needs = crate::profiles::Model(LARGE)
-        .memory_gib()
-        .map(|gib| (gib + 3 + 2) << 30);
-    match (memory, needs) {
-        (Some(memory), Some(needs)) if memory >= needs => LARGE,
-        _ => SMALL,
+    if memory.is_some_and(|bytes| bytes >= 21 << 30) {
+        "qwen3-tts:1.7b-base"
+    } else {
+        crate::models::CLONER
     }
 }
+
 /// The file in Boubou's data folder that keeps the folder a person chose.
 const SETTING: &str = "voices-folder";
 /// The longest file an imported zip may hold: 30 seconds of 48 kHz stereo 32-bit audio is 12 MB.
@@ -86,45 +75,13 @@ fn saved_path(text: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// Chooses the folder for this run: `chosen`, or the one kept in Boubou's data folder. Voices that
-/// Boubou 0.1.0-beta.16 and earlier kept in `cache` move there first.
-pub fn open(cache: &Path, chosen: Option<PathBuf>) -> Result<PathBuf> {
+/// Use the selected library without importing recordings from the cache.
+pub fn open(chosen: Option<PathBuf>) -> Result<PathBuf> {
     let folder = match chosen {
         Some(chosen) => std::path::absolute(chosen)?,
-        None => settle(cache, &data()?),
+        None => kept(&data()?),
     };
     Ok(FOLDER.get_or_init(|| folder).clone())
-}
-
-/// The folder kept in `data`, holding the voices that `cache` held, as far as it can.
-fn settle(cache: &Path, data: &Path) -> PathBuf {
-    let folder = kept(data);
-    let old = cache.join("voices");
-    match gather(&old, &folder) {
-        Ok(moved) => {
-            if !moved.moved.is_empty() {
-                eprintln!(
-                    "Moved your voices from the cache to {}: {}.",
-                    folder.display(),
-                    moved.moved.join(", ")
-                );
-            }
-            for name in &moved.kept {
-                eprintln!(
-                    "Kept the voice {name} in {}: {} already has a voice with that name.",
-                    old.display(),
-                    folder.display()
-                );
-            }
-            let _ = fs::remove_dir(&old);
-        }
-        Err(error) => eprintln!(
-            "Could not move your voices from {} to {}: {error:#}",
-            old.display(),
-            folder.display()
-        ),
-    }
-    folder
 }
 
 /// Makes `folder` ready to keep voices in. A chosen folder whose drive is not connected is not
@@ -855,44 +812,6 @@ mod tests {
     }
 
     #[test]
-    fn voices_move_out_of_the_cache_without_replacing_any() {
-        let dir = TestDir::new("settle");
-        let (cache, data) = (dir.0.join("cache"), dir.0.join("data"));
-        let old = cache.join("voices");
-        keep(&old, "me", "en");
-        keep(&old, "mom", "zh");
-        fs::write(old.join("notes.txt"), "mine").unwrap();
-        fs::write(old.join(".me.wav.part"), "half").unwrap();
-        // The new folder already has a voice named mom, which stays as it is.
-        fs::create_dir_all(data.join("voices")).unwrap();
-        fs::write(data.join("voices/mom.json"), "theirs").unwrap();
-
-        let folder = settle(&cache, &data);
-        assert_eq!(folder, data.join("voices"));
-        assert_eq!(
-            files(&folder),
-            ["me.json", "me.wav", "mom.json"].map(String::from)
-        );
-        assert_eq!(
-            fs::read_to_string(folder.join("mom.json")).unwrap(),
-            "theirs"
-        );
-        assert_eq!(
-            files(&old),
-            [".me.wav.part", "mom.json", "mom.wav", "notes.txt"].map(String::from)
-        );
-        assert_eq!(scan(&folder).voices[0].name, "me");
-
-        // Once the cache has nothing left, its folder goes, and nothing moves again.
-        for file in [".me.wav.part", "mom.json", "mom.wav", "notes.txt"] {
-            fs::remove_file(old.join(file)).unwrap();
-        }
-        assert_eq!(settle(&cache, &data), folder);
-        assert!(!old.exists());
-        assert_eq!(settle(&cache, &data), folder);
-    }
-
-    #[test]
     fn the_chosen_folder_is_kept_and_takes_the_voices_along() {
         let dir = TestDir::new("choose");
         let data = dir.0.join("data");
@@ -936,11 +855,11 @@ mod tests {
     #[test]
     fn computers_with_room_clone_with_the_larger_model() {
         let gib = |gib: u64| Some(gib << 30);
-        assert_eq!(model_for(gib(128)), "qwen3-tts:1.7b-customvoice");
-        assert_eq!(model_for(gib(24)), "qwen3-tts:1.7b-customvoice");
-        assert_eq!(model_for(gib(16)), "qwen3-tts:0.6b-customvoice");
-        assert_eq!(model_for(gib(8)), "qwen3-tts:0.6b-customvoice");
-        assert_eq!(model_for(None), "qwen3-tts:0.6b-customvoice");
+        assert_eq!(model_for(gib(128)), "qwen3-tts:1.7b-base");
+        assert_eq!(model_for(gib(24)), "qwen3-tts:1.7b-base");
+        assert_eq!(model_for(gib(16)), "qwen3-tts:0.6b-base");
+        assert_eq!(model_for(gib(8)), "qwen3-tts:0.6b-base");
+        assert_eq!(model_for(None), "qwen3-tts:0.6b-base");
     }
 
     #[test]

@@ -100,7 +100,7 @@ def copy_verified(source, destination, size, digest):
 def stage(archive, runner, seed, workspace, *, platform, version, source, manifest_digests, mode):
     """Verify a candidate and stage its runner and selected seed files in a fresh workspace."""
     require(mode in ("transcription", "full"), "invalid service mode")
-    require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
+    require(platform == "linux-x64", "the runner deadline fixture requires Linux x86-64")
     require(len(manifest_digests) == 2 and all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in manifest_digests), "both manifest digests are required")
     require(workspace.is_absolute() and workspace.is_dir() and not workspace.is_symlink()
             and not any(workspace.iterdir()), "workspace must be a fresh real directory")
@@ -110,11 +110,9 @@ def stage(archive, runner, seed, workspace, *, platform, version, source, manife
     candidate = native.verify(archive, candidate_dir, platform, version, source, manifest_digests)
     runtime = shared.read_json(candidate / "qwen/runtime.json")
     manifest = shared.read_json(candidate / "qwen/models.json")
-    profile = shared.PROFILE if platform == "darwin-arm64" and mode == "transcription" else shared.LINUX_PROFILE
+    profile = shared.LINUX_PROFILE
     if mode == "full":
         models = full_models(manifest, profile)
-    elif platform == "darwin-arm64":
-        models = shared.selected_models(manifest, receipts=True)
     else:
         models = shared.linux_selected_models(manifest)
     cache = workspace / "cache"
@@ -254,8 +252,8 @@ def capability(port, key, profile, platform, mode):
         conn.close()
     require(isinstance(value, dict) and value.get("profile_id") == profile
             and (value.get("queue") or {}).get("max_wait_seconds") == 30, "unexpected discovery profile or queue")
-    stt = "whisper-large-v3-turbo" if platform == "darwin-arm64" and mode == "transcription" else "parakeet-tdt-0.6b-v3"
-    llm = ("Qwen3.5-4B-4bit" if platform == "darwin-arm64" else "Qwen3.5-4B-Q4_K_M") if mode == "full" else None
+    stt = "parakeet-tdt-0.6b-v3"
+    llm = "Qwen3.5-4B-Q4_K_M" if mode == "full" else None
     require(value.get("components") == {"stt": stt, "llm": llm, "tts": profile if mode == "full" else None},
             "unexpected discovery components")
     state = value.get("state")

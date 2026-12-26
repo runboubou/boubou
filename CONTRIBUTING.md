@@ -15,7 +15,7 @@ license.
 You need Rust 1.91 or later and one of these computers. CI builds and tests on
 all three:
 
-- **Mac** with Apple silicon and the Xcode Command Line Tools
+- **Mac** with Apple silicon, macOS 15 or later, the Xcode Command Line Tools and CMake
 - **Linux** on x86-64 with the ALSA headers, `libasound2-dev` on Ubuntu
 - **Windows** on x64 with the Visual Studio C++ build tools
 
@@ -31,14 +31,18 @@ cargo test --locked --all-targets --all-features
 Tests cover protocol, download and lifecycle behavior with fakes. A pull
 request loads no real model. Those run later:
 
-- **After a merge**, the team's own Mac speaks and listens with two voices on
+- **After a merge**, the team's own Mac tests both Whisper models with Pocket TTS on
   the newest commit of `main`, at most every half hour. It also stops replies
   while they play. The commit gets the status `team-mac/voices`. A change to
   Windows speech also runs
   [qwen-windows.yml](.github/workflows/qwen-windows.yml) with real models.
-- **Before a release**, every listed voice runs.
-- **By hand**, [qwen-macos.yml](.github/workflows/qwen-macos.yml) checks all
-  voices. After changing how Windows plays or stops replies,
+- **Before a release**, the hosted Mac verifies the archive and tries both
+  recognizers in Realtime. If a conversation exceeds its memory, the same
+  commit must have passed both conversations on the team's Mac. The
+  candidate evidence records which machine verified the conversations.
+  Other failures still stop the check.
+- **By hand**, [qwen-macos.yml](.github/workflows/qwen-macos.yml) also checks
+  standalone speech and transcription. After changing how Windows plays or stops replies,
   start [windows-sound.yml](.github/workflows/windows-sound.yml) on your branch
   with `gh workflow run windows-sound.yml --ref <branch>`. It listens to a
   virtual output.
@@ -65,7 +69,7 @@ Maintainers bump the version in `Cargo.toml`, merge, then push a matching
 `v<version>` tag on `main`. The Release workflow does the rest. Within a minute
 it rejects a tag that does not match the version or is not on `main`. Then it
 builds the [command-line archives](packaging/native-archives.md), checks them
-with every listed voice and creates the GitHub release. If a job fails, re-run
+with the model checks for each platform and creates the GitHub release. If a job fails, re-run
 only that job. Re-running everything builds different archives, which the
 release refuses.
 

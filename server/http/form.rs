@@ -70,6 +70,8 @@ pub(super) fn parse<'a>(content_type: &str, body: &'a [u8]) -> Option<Form<'a>> 
 impl Form<'_> {
     /// The original body with only the value of `model` changed. Without that field, a `model`
     /// part comes first.
+    // Only a worker's HTTP API needs it.
+    #[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), allow(dead_code))]
     pub(super) fn replace_model(&self, model: &str) -> Vec<u8> {
         let mut body = Vec::with_capacity(self.body.len() + model.len() + 64);
         match self.fields.get("model") {

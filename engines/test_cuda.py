@@ -16,7 +16,7 @@ import unittest
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -593,13 +593,6 @@ class EarlyStop(unittest.TestCase):
         (self.root / "libraries/torch.py").write_text("def set_num_threads(count): pass\n")
         self.check("soundfile", "cuda.py", "serve-transcription", [PrivateTranscription.path])
 
-    def test_whisper_on_a_mac(self):
-        self.check("mlx_audio", "mac.py", "serve-transcription", [
-            f"hub/{repo}/snapshots/{'a' * 40}/{count}-{index}"
-            for repo, count in (("models--mlx-community--whisper-large-v3-turbo", 2),
-                                ("models--openai--whisper-large-v3", 8))
-            for index in range(count)])
-
     def test_pocket(self):
         pocket = cuda.voice.local_module("pocket_speech")
         paths = [pocket.relative_path(uri).as_posix() for uri in (pocket.WEIGHTS, pocket.ALBA, pocket.TOKENIZER)]
@@ -788,6 +781,9 @@ class KokoroText(unittest.TestCase):
                          "The value of π is 3.14.", "Δx is 2 Ω and α is 5°.", "Turn 5 μΩ by Δθ, not π.", "12."):
                 self.assertEqual(self.say(text)[1], [text])
 
+    def test_a_phone_number_is_read_by_digit(self):
+        self.assertEqual(self.say("Call 555-0142.")[1], ["Call five five five, zero one four two."])
+
     def test_an_exact_line_fails(self):
         from speech_to_speech.api.openai_realtime.service import RealtimeService
         from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -906,195 +902,67 @@ class QwenNumbers(unittest.TestCase):
                 self.assertEqual(self.spoken(text, configured, recognized, http), text)
 
 
-class SharedVoice(unittest.TestCase):
-    """`serve --share-voice` in the full service of mac.py, with the pinned Qwen3-TTS handler, up to the
-    call into the models."""
+class CloneRecognizer(unittest.TestCase):
+    def test_the_clone_page_loads_its_recognizer_from_both_verified_snapshots(self):
+        import mac
 
-    LIVE = {"Boubou-Shared-Voice": "live"}
+        with tempfile.TemporaryDirectory() as folder:
+            cache, work = Path(folder, "cache"), Path(folder, "work")
+            work.mkdir()
+            converted, original = "whisper-large-v3-turbo", "whisper-large-v3"
+            for name, own in ((converted, "weights.safetensors"), (original, "tokenizer.json")):
+                (cache / name).mkdir(parents=True)
+                for file in (own, "config.json"):
+                    (cache / name / file).write_text(name)
+            load = Mock()
+            model = mac.load_clone_whisper(cache, {name: Path(name) for name in (converted, original)}, work, load)
+            self.assertIs(model, load.return_value)
+            load.assert_called_once_with(str(work / "whisper"))
+            # The original adds only what the conversion lacks.
+            self.assertEqual({path.name: path.read_text() for path in (work / "whisper").iterdir()}, {
+                "weights.safetensors": converted, "config.json": converted, "tokenizer.json": original})
+
+
+class SharedFiles(unittest.TestCase):
+    """The two files of a voice that its owner shares. test_private_speech.py reads one in its worker."""
 
     def setUp(self):
-        # The handler imports PyTorch, which CI does not install. MLX runs on Macs only.
-        if not find_spec("torch"):
-            sys.modules["torch"] = SimpleNamespace(Tensor=type("Tensor", (), {}))
-            self.addCleanup(sys.modules.pop, "torch")
-        self.cleared = Mock()
-        for name in ("mlx", "mlx.core", "mlx_audio", "mlx_audio.tts", "mlx_audio.tts.utils"):
-            sys.modules[name] = ModuleType(name)
-            self.addCleanup(sys.modules.pop, name)
-        sys.modules["mlx"].core = sys.modules["mlx.core"]
-        sys.modules["mlx.core"].clear_cache = self.cleared
-        sys.modules["mlx_audio.tts.utils"].load_model = self.load
-
-    def keep(self):
-        """Clone a voice and share it."""
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        root = Path(folder.name).resolve()
-        self.library, self.work, self.temporary = root / "library", root / "real", root / "temporary"
-        for path in (self.library, self.work, self.temporary):
-            path.mkdir()
-        # As on macOS, where the temporary folder is behind a link.
-        (root / "work").symlink_to(self.work)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.library, self.work = root / "library", root / "work"
+        self.library.mkdir()
+        self.work.mkdir()
         self.wav, self.words = self.library / "granny.wav", self.library / "granny.json"
         self.wav.write_bytes(b"RIFF a private recording")
         self.words.write_text(json.dumps({"text": "Private words.", "language": "de"}))
-        return {"id": "shared-1a2b3c4d", "code": "de", "language": "german",
-                "files": [self.pin(self.wav), self.pin(self.words)]}, root / "work"
+        self.shared = cuda.voice.speech.Shared({"id": "shared-1a2b3c4d", "code": "de", "language": "german",
+                                         "files": [self.pin(self.wav), self.pin(self.words)]}, self.work)
 
-    def pin(self, path):
+    @staticmethod
+    def pin(path):
         """The same as `Pinned::files` in Rust."""
         now = path.lstat()
         return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "version": [now.st_ino, now.st_size, *divmod(now.st_mtime_ns, 10**9),
                             *divmod(now.st_ctime_ns, 10**9)]}
 
-    def load(self, path):
-        self.assertEqual(path, "base weights")
-        self.encoder = SimpleNamespace(encoder_cache=["empty"],
-                                       encoder_transformer=SimpleNamespace(make_cache=lambda: ["empty"]))
-        self.decoder = SimpleNamespace(state=None)
-        self.decoder.reset_streaming_state = lambda: setattr(self.decoder, "state", None)
-        self.base = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"), _icl_cache={},
-                                    speech_tokenizer=SimpleNamespace(encoder_model=self.encoder, decoder=self.decoder),
-                                    generate=self.clone, sample_rate=24000)
-        return self.base
-
-    def speak(self, text, *how):
-        self.asked.append((text, *how))
-        for _ in range(self.parts):
-            yield SimpleNamespace(audio=self.sound, sample_rate=24000, token_count=12 / self.parts)
-            self.during(text)
-
-    def clone(self, text, ref_audio, ref_text, lang_code, **options):
-        self.base._icl_cache[ref_audio] = ref_text
-        self.encoder.encoder_cache, self.decoder.state = ["recording"], "speech"
-        self.assertEqual(Path(ref_audio).stat().st_mode & 0o777, 0o600)
-        return self.speak(text, "clone", Path(ref_audio).read_bytes(), ref_text, lang_code)
-
-    def start(self):
-        import mac
-        import numpy as np
-        from queue import Queue
-        from speech_to_speech.api.openai_realtime import server
-        from speech_to_speech.pipeline.cancel_scope import CancelScope
-        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
-        from speech_to_speech.TTS import qwen3_tts_handler
-        from starlette.testclient import TestClient
-
-        self.shared = mac.voice.Shared(*self.keep())
-        self.parts = 1
-        self.asked, self.during, self.sound = [], lambda text: None, np.full(24000, 0.5, dtype=np.float32)
-
-        class Qwen(qwen3_tts_handler.Qwen3TTSHandler):
-            def setup(self, model, scope):
-                self.model, self.cancel_scope = model, scope
-                self.speaker = self._initial_speaker = "Aiden"
-                self.language, self.backend, self.model_name = "english", "mlx", "CustomVoice"
-                self.ref_text = self.ref_audio = self.instruct = None
-                self._initial_ref_audio = self._initial_ref_spk = self._initial_ref_rvq = None
-                self.gen_kwargs, self.streaming_chunk_size, self.max_new_tokens = {}, 4, 1536
-                self.xvec_only = self.parity_mode = False
-                self.blocksize, self._mlx_ref_audio_cache, self._mlx_temp_ref_audio_files = 512, {}, set()
-
-        self.stock = SimpleNamespace(
-            config=SimpleNamespace(tts_model_type="custom_voice"),
-            generate_custom_voice=lambda text, speaker, language, **_: self.speak(text, speaker, language))
-        stop, scope, prompts = threading.Event(), CancelScope(), Queue()
-        self.voice = Qwen(stop, Queue(), Queue(), (self.stock, scope))
-        model = SimpleNamespace(stop_event=stop, queue_in=prompts, queue_out=Queue(), process=None, _generate=None)
-        unit = SimpleNamespace(
-            handlers=[BaseSTTHandler(stop, Queue(), Queue()), model,
-                      SimpleNamespace(queue_in=model.queue_out, queue_out=self.voice.queue_in), self.voice],
-            text_prompt_queue=prompts, output_queue=self.voice.queue_out, session=None, cancel_scope=scope)
-        voices = {"voices": [{"id": name.lower(), "name": name} for name in ("Aiden", "Vivian")]}
-        for change in (patch.multiple(mac, CLONER="qwen3-tts:0.6b-base", weights={"base": "base weights"}),
-                       patch.object(mac.voice, "shared", self.shared),
-                       patch.object(tempfile, "tempdir", str(self.temporary))):
-            change.start()
-            self.addCleanup(change.stop)
-        create_app = server.create_app
-
-        def ordered(pool, **options):
-            mac.voice.order_replies(unit)
-            return create_app(pool=pool, **options)
-
-        with patch.object(server, "create_app", ordered), \
-                patch.dict(os.environ, BOUBOU_PUBLIC_VOICES=json.dumps(voices)):
-            mac.configure_server()
-            self.app = server.create_app(pool=[unit], stop_event=stop)
-        worker = threading.Thread(target=self.voice.run)
-        worker.start()
-        self.addCleanup(worker.join, 5)
-        self.addCleanup(stop.set)
-        self.answering = threading.Event()
-
-        async def noticed(scope, receive, send):
-            async def sent(message):
-                await send(message)
-                self.answering.set()
-            await self.app(scope, receive, sent)
-
-        self.client = TestClient(noticed)
-
-    def read(self, text="Hello there.", headers=LIVE, **fields):
-        return self.client.post("/v1/audio/speech", headers=headers,
-                                json={"input": text, "voice": "shared-1a2b3c4d", **fields})
-
-    def refused(self, reply):
-        self.assertEqual(reply.status_code, 409, reply.text)
-        self.assertEqual(reply.json(), {"error": {
-            "type": "conflict_error", "code": "voice_unavailable", "param": "voice",
-            "message": "This voice is no longer available. Choose another from /v1/audio/voices."}})
-
-    def cleared_up(self):
-        """Nothing of the recording or its words is left in the runner's memory or on the disk."""
-        deadline = time.monotonic() + 5
-        while self.shared.kept and time.monotonic() < deadline:
-            time.sleep(0.01)
+    def assert_unavailable(self):
+        for _ in range(2):  # It stays refused.
+            with self.assertRaises(cuda.voice.speech.VoiceUnavailable) as refused:
+                self.shared.open()
+            self.assertEqual(str(refused.exception), "")
+        self.shared.close(True)
         self.assertFalse(self.shared.kept)
-        self.assertIsNone(self.shared.clone)
-        self.assertEqual([*self.work.iterdir(), *self.temporary.iterdir()], [])
-        self.assertIs(self.voice.model, self.stock)
-        self.assertEqual((self.voice.speaker, self.voice.language), ("Aiden", "english"))
-        self.assertEqual((self.voice.ref_audio, self.voice.ref_text, self.voice._mlx_ref_audio_cache),
-                         (None, None, {}))
-        if hasattr(self, "base"):
-            self.assertEqual((self.base._icl_cache, self.encoder.encoder_cache, self.decoder.state),
-                             ({}, ["empty"], None))
+        self.assertEqual(list(self.work.iterdir()), [])
 
-    def test_it_reads_in_its_language_and_leaves_nothing_behind(self):
-        self.start()
-        self.assertEqual(self.read(voice="vivian").status_code, 200)
-        for stream in (False, True):
-            self.cleared.reset_mock()
-            reply = self.read("The first sentence. The second sentence.", stream=stream, strict_voice=True)
-            self.assertEqual((reply.status_code, reply.headers["Boubou-Voice"]), (200, "shared-1a2b3c4d"))
-            self.assertGreater(len(reply.content), 44)
-            # The client has the whole reading, so everything is already gone.
-            self.assertFalse(self.shared.kept)
-            self.cleared.assert_called_once_with()
-            self.cleared_up()
-        self.assertEqual(self.read(voice="vivian").status_code, 200)
-        self.assertEqual(self.read(voice="aiden").status_code, 200)
-        clone = ("clone", b"RIFF a private recording", "Private words.", "german")
-        self.assertEqual(self.asked, [
-            ("Hello there.", "Vivian", "auto"), *[("The first sentence.", *clone), ("The second sentence.", *clone)] * 2,
-            ("Hello there.", "Vivian", "auto"), ("Hello there.", "Aiden", "auto")])
+    def test_an_unchanged_voice_opens_as_a_private_copy_that_closing_deletes(self):
+        recording, words, language = self.shared.open()
+        self.assertEqual((words, language), ("Private words.", "de"))
+        self.assertEqual(Path(recording).read_bytes(), self.wav.read_bytes())
+        self.assertEqual(Path(recording).stat().st_mode & 0o777, 0o600)
+        self.shared.close(True)
+        self.assertEqual((self.shared.clone, self.shared.kept, list(self.work.iterdir())), (None, False, []))
 
-    def test_without_the_gateways_word_its_id_is_unknown(self):
-        self.start()
-        for headers in ({}, {"Boubou-Shared-Voice": "yes"}):
-            for voice in ("shared-1a2b3c4d", "never-listed", "granny"):
-                reply = self.read(headers=headers, voice=voice)
-                self.assertEqual((reply.status_code, reply.headers["Boubou-Voice"]), (200, "aiden"))
-                reply = self.read(headers=headers, voice=voice, strict_voice=True)
-                self.assertEqual((reply.status_code, reply.json()["error"]["code"]), (400, "voice_not_found"))
-        # Its real name stays unknown to the clients that may use it.
-        self.assertEqual(self.read(voice="granny", strict_voice=True).json()["error"]["code"], "voice_not_found")
-        self.assertEqual({how for _, how, _ in self.asked}, {"Aiden"})
-        self.assertFalse(hasattr(self, "base"))
-
-    def test_changed_files_end_it_before_any_audio(self):
+    def test_changed_files_are_refused(self):
         def again(path):
             """The same bytes in another file."""
             copy = path.with_name("copy")
@@ -1105,254 +973,23 @@ class SharedVoice(unittest.TestCase):
             self.wav.rename(self.library / "real.wav")
             self.wav.symlink_to(self.library / "real.wav")
 
-        changes = {
+        for name, change in {
             "recorded again": lambda: self.wav.write_bytes(b"RIFF another recording!!"),
             "the same recording in another file": lambda: again(self.wav),
             "the same words in another file": lambda: again(self.words),
             "changed words": lambda: self.words.write_text('{"text": "Other words.", "language": "en"}'),
-            "renamed": lambda: self.wav.rename(self.library / "grandma.wav"),
             "missing": lambda: self.words.unlink(),
             "behind a link": link,
-        }
-        for name, change in changes.items():
-            for fields in ({}, {"stream": True}, {"strict_voice": True}):
-                with self.subTest(name, **fields):
-                    self.start()
-                    change()
-                    self.refused(self.read(**fields))
-                    self.cleared_up()
-                    self.assertEqual(self.asked, [])
-                    # It stays refused, and other voices still read.
-                    self.refused(self.read(**fields))
-                    self.assertEqual(self.read(voice="aiden").status_code, 200)
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                change()
+                self.assert_unavailable()
 
-    def test_only_the_checked_bytes_are_read(self):
+    def test_only_the_checked_bytes_are_opened(self):
         """The identity can match while the content does not, as when the files change after the check."""
-        self.start()
         self.shared.files[1]["sha256"] = "0" * 64
-        self.refused(self.read())
-        self.cleared_up()
-        self.assertEqual(self.asked, [])
-
-    def test_a_change_between_two_sentences_stops_the_reading(self):
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                self.start()
-
-                def during(text):
-                    if stream:
-                        self.assertTrue(self.answering.wait(5))
-                    self.wav.write_bytes(b"RIFF another recording!!")
-
-                self.during = during
-                if stream:
-                    # The connection breaks off, so no client takes the first sentence for the whole text.
-                    with self.assertRaisesRegex(RuntimeError, "^The reading failed.$"):
-                        self.read("The first sentence. The second sentence.", stream=True)
-                else:
-                    self.refused(self.read("The first sentence. The second sentence."))
-                self.cleared_up()
-                self.assertEqual([text for text, *_ in self.asked], ["The first sentence."])
-                self.refused(self.read())
-
-    def test_a_failed_reading_leaves_nothing_behind(self):
-        def fail(text):
-            raise ValueError("Private words. granny")
-
-        self.start()
-        self.during = fail
-        with self.assertLogs() as logs:
-            reply = self.read()
-        self.assertEqual((reply.status_code, reply.json()["error"]["code"]), (500, "inference_failed"))
-        self.assertNotRegex("".join(logs.output) + reply.text, "rivate|granny|library|shared.wav")
-        self.cleared_up()
-        # The voice itself is still the same.
-        self.during = lambda text: None
-        self.assertEqual(self.read().status_code, 200)
-
-    def test_a_departed_client_leaves_nothing_behind(self):
-        import asyncio
-
-        self.start()
-        speaking, left = threading.Event(), threading.Event()
-
-        def during(text):
-            speaking.set()
-            left.wait(5)
-
-        self.during = during
-        body = json.dumps({"input": "The first sentence. The second sentence.", "voice": "shared-1a2b3c4d", "stream": True}).encode()
-
-        async def leave():
-            messages = [{"type": "http.request", "body": body, "more_body": False}]
-
-            async def receive():
-                if messages:
-                    return messages.pop()
-                await asyncio.to_thread(speaking.wait, 5)
-                return {"type": "http.disconnect"}
-
-            async def send(message):
-                pass
-
-            await self.app({"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
-                            "headers": [(b"content-type", b"application/json"), (b"boubou-shared-voice", b"live")]},
-                           receive, send)
-
-        asyncio.run(asyncio.wait_for(leave(), 10))
-        left.set()
-        self.cleared_up()
-        self.assertEqual([text for text, *_ in self.asked], ["The first sentence."])
-        self.during = lambda text: None
-        self.assertEqual(self.read(voice="aiden").status_code, 200)
-        self.assertEqual(self.asked[-1], ("Hello there.", "Aiden", "auto"))
-
-    def test_what_cannot_be_cleared_is_never_read_again(self):
-        import mac
-
-        self.start()
-        self.cleared.side_effect = RuntimeError
-        self.refused(self.read())
-        self.refused(self.read())
-        self.assertEqual(len(self.asked), 1)
-        # Only Boubou, which then replaces the runner, can still clear it for certain.
-        with patch.object(mac.voice, "IDLE_PATIENCE", 0.2):
-            self.assertEqual(self.forget(), 503)
-        self.cleared.side_effect = None
-        self.assertEqual(self.read(voice="aiden").status_code, 200)
-        self.cleared_up()
-        self.assertEqual(self.forget(), 204)
-
-    def forget(self):
-        """Withdraw the voice as the gateway does, and return the runner's answer."""
-        from starlette.testclient import TestClient
-
-        return TestClient(self.app).post("/private/forget").status_code
-
-    def withdraw_during(self, text):
-        """While the voice speaks, withdraw the shared one and keep what the runner answers."""
-        if not self.shared.gone:
-            self.withdrawing = threading.Thread(target=lambda: self.answers.append(self.forget()))
-            self.withdrawing.start()
-            deadline = time.monotonic() + 5
-            while not self.shared.gone and time.monotonic() < deadline:
-                time.sleep(0.01)
-
-    def withdrawn(self):
-        self.withdrawing.join(5)
-        self.assertEqual(self.answers, [204])
-        # The runner has answered, so everything is already gone.
-        self.assertFalse(self.shared.kept)
-        self.cleared_up()
-
-    def test_withdrawing_it_stops_its_reading_in_a_sentence_or_after_one(self):
-        for parts in (1, 100):
-            for stream in (False, True):
-                with self.subTest(parts=parts, stream=stream):
-                    self.start()
-                    self.answers, heard = [], []
-                    self.parts = parts
-
-                    def during(text):
-                        heard.append(text)
-                        if stream:
-                            self.assertTrue(self.answering.wait(5))
-                        self.withdraw_during(text)
-                        time.sleep(0.01)
-
-                    self.during = during
-                    text = "The first sentence. The second sentence."
-                    if stream:
-                        with self.assertRaisesRegex(RuntimeError, "^The reading failed.$"):
-                            self.read(text, stream=True)
-                    else:
-                        self.refused(self.read(text))
-                    self.withdrawn()
-                    self.assertEqual([text for text, *_ in self.asked], ["The first sentence."])
-                    self.assertLess(len(heard), 50)
-                    # No request gets it again, and other voices still read.
-                    self.refused(self.read(strict_voice=True))
-                    self.parts = 1
-                    self.assertEqual(self.read(voice="aiden").status_code, 200)
-
-    def test_withdrawing_it_waits_for_no_client(self):
-        import asyncio
-
-        self.start()
-        body = json.dumps({"input": "The first sentence. The second sentence.", "voice": "shared-1a2b3c4d",
-                           "stream": True}).encode()
-
-        async def stuck():
-            messages, blocked = [{"type": "http.request", "body": body, "more_body": False}], asyncio.Event()
-
-            async def receive():
-                return messages.pop() if messages else await asyncio.Event().wait()
-
-            async def send(message):
-                if message.get("body"):
-                    blocked.set()
-                    await asyncio.Event().wait()
-
-            reading = asyncio.create_task(self.app(
-                {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
-                 "headers": [(b"content-type", b"application/json"), (b"boubou-shared-voice", b"live")]},
-                receive, send))
-            await asyncio.wait_for(blocked.wait(), 5)
-            # The voice fills its queue and waits.
-            await asyncio.sleep(0.3)
-            self.assertTrue(self.shared.kept)
-            started = time.monotonic()
-            answer = await asyncio.to_thread(self.forget)
-            self.assertLess(time.monotonic() - started, 2)
-            reading.cancel()
-            return answer
-
-        self.assertEqual(asyncio.run(stuck()), 204)
-        self.cleared_up()
-
-    def test_withdrawing_it_disturbs_no_other_reading(self):
-        self.start()
-        self.answers = []
-        whole = self.read("The first sentence. The second sentence.", voice="vivian").content
-        self.during = self.withdraw_during
-        reply = self.read("The first sentence. The second sentence.", voice="vivian")
-        self.assertEqual((reply.status_code, reply.content), (200, whole))
-        self.withdrawing.join(5)
-        self.assertEqual(self.answers, [204])
-
-    def test_withdrawing_it_while_its_files_are_opened_waits_until_they_are_cleared(self):
-        import mac
-
-        self.start()
-        lstat, early = os.lstat, []
-
-        def opening(path):
-            if not self.shared.gone and not early:
-                self.answers = []
-                self.withdraw_during("")
-                self.withdrawing.join(0.3)
-                early.extend(self.answers or ["none"])
-            return lstat(path)
-
-        with patch.object(mac.voice.os, "lstat", opening):
-            self.refused(self.read())
-        self.withdrawn()
-        self.assertEqual(early, ["none"])
-        self.assertEqual(self.asked, [])
-
-    def test_a_later_runner_refuses_a_withdrawn_voice(self):
-        self.start()
-        self.refused(self.read(headers={"Boubou-Shared-Voice": "withdrawn"}))
-        self.assertFalse(self.shared.kept)
-        self.assertEqual(self.asked, [])
-
-    def test_a_stop_ends_the_wait_for_clearing(self):
-        self.start()
-        self.shared.kept = True
-        self.voice.stop_event.set()
-        started = time.monotonic()
-        self.assertEqual(self.forget(), 503)
-        self.assertLess(time.monotonic() - started, 2)
+        self.assert_unavailable()
 
 
 class Options(unittest.TestCase):
@@ -1372,13 +1009,10 @@ class ModelMetadata(unittest.TestCase):
     def test_every_advertised_profile_and_voice_has_assets(self):
         catalog = lock_models.CATALOG
         sources = lock_models.SOURCES
-        owners = {source["profile"] for source in [*sources["mac"], *sources["shared"]] if "profile" in source}
+        owners = {source["profile"] for group in ("linux", "speech", "omnivoice")
+                  for source in sources[group] if "profile" in source}
         owners |= {f"pocket-tts:{config}" for config in lock_models.POCKET_CONFIGS}
-        self.assertLessEqual(set(lock_models.WHISPER_PROFILES), owners)
-        owners |= set(lock_models.WHISPER_PROFILES.values())
         self.assertEqual(sorted(catalog["profiles"]), sorted(owners))
-        runtimes = json.loads((Path(lock_models.__file__).parent / "runtimes.json").read_text())
-        self.assertLessEqual({preset["tts"] for preset in runtimes}, owners)
 
         for name in ("profiles", "kokoro", "supertonic", "pocket"):
             self.assertEqual(len(catalog[name]), len(set(catalog[name])), name)
@@ -1394,18 +1028,16 @@ class ModelMetadata(unittest.TestCase):
                                  if source.get("profile") == profile))
 
         self.assertLessEqual({f"voice_styles/{voice}.json" for voice in catalog["supertonic"]},
-                             files("shared", "supertonic:3"))
+                             files("speech", "supertonic:3"))
         self.assertLessEqual({f"voices/{voice['id']}.safetensors" for voice in catalog["phonon"]},
-                             files("shared", "phonon:31m-en"))
-        self.assertLessEqual({f"voices/{voice}.safetensors" for voice in catalog["kokoro"]},
-                             files("mac", "kokoro:82m"))
+                             files("speech", "phonon:31m-en"))
         # Without Whisper, Linux hears no Hindi, Japanese or Mandarin.
         self.assertEqual({f"voices/{voice}.pt" for voice in catalog["kokoro"] if voice[0] not in "hjz"},
                          {name for name in files("linux", "kokoro:82m") if name.startswith("voices/")})
 
     def test_every_source_is_pinned_and_spelled_correctly(self):
         groups = {name: group for name, group in lock_models.SOURCES.items()
-                  if name not in ("revisions", "whisper_profiles")}
+                  if name != "revisions"}
         for name, group in groups.items():
             repos = [source["repo"] for source in group]
             self.assertEqual(len(repos), len(set(repos)), name)
@@ -1422,36 +1054,31 @@ class ModelMetadata(unittest.TestCase):
         for repo, revision in lock_models.REVISIONS.items():
             self.assertRegex(revision, r"\A[0-9a-f]{40}\Z", repo)
 
-    def test_mac_whisper_components_preserve_records_and_clone_owners(self):
-        control = {"path": "other/voice", "url": "voice-url", "size": 1, "sha256": "voice-hash",
-                   "profile": "kokoro:82m"}
-        originals = []
+    def test_mac_uses_only_the_editor_recognizer_and_private_readers(self):
+        records = []
 
         def snapshot(repo, revision, directory, profile, only=None):
-            if repo not in ("mlx-community/whisper-large-v3-turbo", "openai/whisper-large-v3"):
-                return iter([])
-            records = [{"path": f"{directory}/{name}", "url": f"https://example.invalid/{repo}/{name}",
-                        "size": 1, "sha256": "digest"} for name in sorted(only)]
-            originals.extend(records)
-            return iter(records)
+            for name in sorted(only or {"model.safetensors"}):
+                record = {"path": f"{directory}/{name}", "url": f"https://example.invalid/{repo}/{name}",
+                          "size": 1, "sha256": "digest"}
+                records.append(record)
+                yield {**record, "profile": profile}
 
         with patch.object(lock_models, "snapshot", side_effect=snapshot):
-            files = lock_models.with_cloning(lock_models.with_whisper_profiles([control]))
-
-        profiles = list(lock_models.WHISPER_PROFILES.values())
-        expected = [{**{k: v for k, v in control.items() if k != "profile"},
-                     "profiles": ["kokoro:82m", lock_models.WHISPER_PROFILES["kokoro:82m"]]}]
-        expected.extend({**record, "profiles": [*profiles, lock_models.CLONE]} for record in originals)
-        self.assertEqual([{k: v for k, v in file.items() if k != "components"} for file in files], expected)
-        self.assertEqual(len(originals), 12)
-        self.assertEqual({file["path"].split("/")[1] for file in originals},
+            files = lock_models.mac()
+        self.assertEqual([{k: v for k, v in file.items() if k != "profiles"} for file in files], records)
+        by_reader = {}
+        for file in files:
+            owner, = file["profiles"]
+            by_reader.setdefault(owner, []).append(file["path"])
+        self.assertEqual(set(by_reader), {"qwen3-tts:0.6b-base", "qwen3-tts:1.7b-base", "voxcpm2:2b",
+                                          "omnivoice:clone", "qwen3-tts:clone"})
+        whisper = by_reader["qwen3-tts:clone"]
+        self.assertEqual(len(whisper), 12)
+        self.assertEqual({path.split("/")[1] for path in whisper},
                          {"models--mlx-community--whisper-large-v3-turbo", "models--openai--whisper-large-v3"})
-        self.assertNotIn("components", files[0])
-        for file in files[1:]:
-            if file["path"].endswith("/README.md"):
-                self.assertNotIn("components", file)
-            else:
-                self.assertEqual(file["components"], ["stt"])
+        self.assertTrue(all(path.startswith("hub/models--k2-fsa--OmniVoice/")
+                            for path in by_reader["omnivoice:clone"]))
 
     def test_cuda_and_pocket_components_preserve_records_and_owners(self):
         pocket = lock_models.POCKET
@@ -1495,7 +1122,7 @@ class ModelMetadata(unittest.TestCase):
 
         extra = entry("other/unclassified", "other:voice")
         with (patch.object(lock_models, "snapshot", side_effect=snapshot),
-              patch.object(lock_models, "shared", return_value=[*pocket_files, extra])):
+              patch.object(lock_models, "speech", return_value=[*pocket_files, extra])):
             files = lock_models.cuda()
 
         everyone = sorted({item["profile"] for item in expected_pocket + [extra]
@@ -3188,29 +2815,13 @@ class Context(Fixture):
             (event,) = self.send("conversation.item.create", item=item)
             self.assertEqual((event.type, event.error.type), ("error", "unknown_or_invalid_event"))
 
-    def test_a_host_with_typed_turns_only_loads_no_recognizer(self):
-        from queue import Queue
-        from threading import Event
-        from types import SimpleNamespace
-        from speech_to_speech.backend_registry import STT_BACKENDS
-        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
-
-        context = SimpleNamespace(stop_event=Event(), queue_in=Queue(), queue_out=Queue())
-        with patch.dict(STT_BACKENDS):
-            cuda.voice.leave_out_recognition()
-            for name in ("parakeet-tdt", "whisper", "mlx-audio-whisper"):
-                handler = STT_BACKENDS[name].create_handler(context, {"model_name": "absent"})
-                self.assertIsInstance(handler, BaseSTTHandler)
-                self.assertEqual((handler.queue_in, handler.queue_out), (context.queue_in, context.queue_out))
-                self.assertEqual(list(handler.process(object())), [])
-
     def test_only_a_language_model_that_the_owner_chose_gets_pictures(self):
         import asyncio
         from contextlib import nullcontext
         from unittest.mock import AsyncMock, Mock
 
         linux = ["--llm_backend", "responses-api", "--model_name", "qwen", "--responses_api_base_url", cuda.MODEL_URL]
-        mac = ["--llm_backend", "mlx-lm", "--model_name", "packaged"]
+        local = ["--llm_backend", "transformers", "--model_name", "packaged"]
         other = ("--responses_api_base_url", "http://127.0.0.1:1")
         changes = ("preserve_qwen_user_turns", "note_stopped_requests", "keep_heard_wide_text", "disable_tool_prefetch",
                    "drop_failure_text", "speak_by_sentence", "use_listener", "set_spoken_rules", "end_input_on_request",
@@ -3221,11 +2832,11 @@ class Context(Fixture):
                 (linux, ("--llm_is_vlm",), False), (linux, ("--llm-backend", "chat-completions", *other), True),
                 (linux, ("--llm-backend", "transformers"), False),
                 (linux, ("--llm-backend", "transformers", "--llm_is_vlm"), True),
-                (mac, (), False), (mac, ("--model_name", "other"), False), (mac, other, False),
-                (mac, ("--llm_is_vlm",), True), (mac, ("--llm-is-vlm", "--tts", "kokoro"), True),
-                (mac, ("--llm_is_vlm", "true"), True), (mac, ("--llm_is_vlm", "false"), False),
-                (mac, ("--llm-is-vlm=False",), False), (mac, ("--llm-backend", "responses-api"), True),
-                (mac, ("--llm-backend", "responses-api", *other), True)):
+                (local, (), False), (local, ("--model_name", "other"), False), (local, other, False),
+                (local, ("--llm_is_vlm",), True), (local, ("--llm-is-vlm", "--tts", "kokoro"), True),
+                (local, ("--llm_is_vlm", "true"), True), (local, ("--llm_is_vlm", "false"), False),
+                (local, ("--llm-is-vlm=False",), False), (local, ("--llm-backend", "responses-api"), True),
+                (local, ("--llm-backend", "responses-api", *other), True)):
             with self.subTest(options=options, extra=extra), patch.dict(os.environ), \
                     patch.object(sys, "pycache_prefix", sys.pycache_prefix), \
                     patch.dict(sys.modules, {"speech_to_speech.s2s_pipeline": Mock()}), \
@@ -5813,7 +5424,7 @@ class Context(Fixture):
                     "type": "realtime", "tools": [], "decision_model": "enabled"})
                 cfg = self.state.runtime_config
                 chat = cfg.chat
-                chat.size = 30  # As for a vision model on a Mac. This one sets no limit.
+                chat.size = 30  # As for a vision model. This one sets no limit.
                 self.addCleanup(self.finish_summary, chat)
                 last = f"u{chat.size}"
                 for n in range(chat.size + 1):
@@ -6152,7 +5763,7 @@ class Context(Fixture):
                 cuda.voice.wait_for_speech(b"a" * 64, link_key)
             self.assertIs(stops.call_args.kwargs["link"], bool(link_key))
             self.assertEqual(guard.call_count, 0 if link_key else 1)
-        # The macOS MLX model has no client. Windows has one that cannot count.
+        # A local Transformers model has no client. Windows has one that cannot count.
         prompts, dispatch = object(), AsyncMock()
         raw = {"type": "conversation.item.create", "item": self.user("f" * 100000)}
         for model in (SimpleNamespace(queue_in=prompts),

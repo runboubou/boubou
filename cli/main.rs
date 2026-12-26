@@ -17,6 +17,13 @@ fn main() -> std::process::ExitCode {
 mod clone;
 #[cfg(unix)]
 mod listener;
+// Apple silicon serves each request's own model. Elsewhere a profile can hold a conversation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "native.rs"]
+mod models;
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
+#[path = "profiles.rs"]
+mod models;
 #[cfg(unix)]
 mod progress;
 #[cfg(unix)]
@@ -24,10 +31,7 @@ mod tui;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-use {
-    boubou_server::http as serve,
-    unix::{Terminal, terminal_input},
-};
+use boubou_server::http as serve;
 
 #[cfg(unix)]
 fn main() {

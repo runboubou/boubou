@@ -13,14 +13,14 @@ impl Conversation {
     /// Use the same selected components and effective voices as Realtime discovery.
     #[cfg(unix)]
     pub fn app(profile: &'static str) -> Self {
-        use crate::models::{catalog::components, definitions::preset, install::Voices};
+        use crate::models::{catalog::components, install::Voices};
         let (_, model, tts) = components(profile);
         Self {
             profile,
             model,
-            tier: preset(profile).map_or(Tier::T1, |p| p.tier),
+            tier: Tier::T1,
             engine: tts.split(':').next().unwrap_or(tts),
-            voices: Voices::preset(profile).for_apps(profile, false, &[]),
+            voices: Voices::default().for_apps(profile, false, &[]),
         }
     }
 
@@ -123,10 +123,7 @@ impl AppVoices {
 #[cfg(all(test, unix))]
 #[test]
 fn offers_match_the_runtime_components_and_the_bundled_voice() {
-    use crate::models::{
-        POCKET_SPEECH_PROFILE,
-        definitions::{presets, speech_voice},
-    };
+    use crate::models::{POCKET_SPEECH_PROFILE, definitions::speech_voice};
     let windows = Conversation::windows();
     assert_eq!(windows.profile, POCKET_SPEECH_PROFILE);
     assert_eq!(windows.voices.startup, speech_voice());
@@ -141,15 +138,6 @@ fn offers_match_the_runtime_components_and_the_bundled_voice() {
         crate::profiles::for_app(&[default_profile().to_owned()], None),
         Ok(default_profile())
     );
-    if cfg!(target_os = "linux") {
-        return;
-    }
-    for preset in presets() {
-        let offer = Conversation::app(preset.id);
-        assert_eq!(offer.model, preset.llm);
-        assert_eq!(offer.tier, preset.tier);
-        if let Some(voice) = preset.voice {
-            assert!(offer.voices.startup.eq_ignore_ascii_case(voice));
-        }
-    }
+    let offer = Conversation::app(POCKET_SPEECH_PROFILE);
+    assert_eq!(offer.voices.startup, speech_voice());
 }

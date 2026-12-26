@@ -45,15 +45,12 @@ impl Colors {
 
 /// A colour token from the website demo, with the 16-colour code it falls back to.
 #[derive(Clone, Copy)]
-pub struct Tone(u8, u8, u8, u8);
+pub struct Tone(pub u8, pub u8, pub u8, pub u8);
 
 /// Boubou's own voice and the "On this Mac" light.
 pub const ACCENT: Tone = Tone(0xf2, 0xc2, 0x1b, 33);
 pub const TRACK: Tone = Tone(0x4a, 0x4a, 0x52, 90);
 pub const WARN: Tone = Tone(0xe8, 0xa3, 0x3d, 33);
-/// A QR code's dark and light modules: the same on every theme, as cameras expect.
-pub const CODE_DARK: Tone = Tone(0x11, 0x11, 0x13, 30);
-pub const CODE_LIGHT: Tone = Tone(0xff, 0xff, 0xff, 97);
 
 #[derive(Clone, Copy)]
 pub struct Paint(pub Colors);

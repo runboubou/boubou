@@ -1,4 +1,5 @@
-//! Correlate game key observations with monotonic Windows key edges.
+//! Correlate game key observations with monotonic host key edges.
+#[cfg(any(windows, test))]
 use crate::trace::Refusal;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,7 @@ const LIMIT: usize = 32;
 /// The longest time from the start of a press to the end of the observation.
 const COVERED: Duration = Duration::from_millis(500);
 /// The trace names a report that missed a press by no more than this.
+#[cfg(any(windows, test))]
 const NEAR: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug)]
@@ -274,6 +276,7 @@ impl Matcher {
     }
 
     /// Why `claim` just refused this press, for the trace.
+    #[cfg(any(windows, test))]
     pub(crate) fn refusal(
         &self,
         lo: Option<Instant>,
@@ -308,6 +311,7 @@ impl Matcher {
 }
 
 /// The milliseconds from one time to another, negative if that came first.
+#[cfg(any(windows, test))]
 fn millis(from: Instant, to: Instant) -> f64 {
     let ms = |time: Duration| time.as_secs_f64() * 1_000.0;
     match to.checked_duration_since(from) {

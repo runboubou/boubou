@@ -1,8 +1,10 @@
 //! Decide who may use a validated API route before looking at the model or any saved approval.
 
-use super::{KEY_PROTOCOL, Refusal, Robot, Route, Transport, protocols, same};
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use super::{IpAddr, Robot};
+use super::{KEY_PROTOCOL, Refusal, Route, Transport, protocols, same};
 use std::borrow::Cow;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Access {
@@ -10,6 +12,7 @@ pub(super) enum Access {
     Key,
     /// A native app on this computer, which may omit the key.
     Keyless,
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     DeviceApproval(Robot),
 }
 
@@ -21,7 +24,7 @@ impl Route {
         transport: &Transport,
         key: &str,
         require_key: bool,
-        robots: bool,
+        _robots: bool,
     ) -> Result<Access, Refusal> {
         // Count even empty or malformed credentials. A valid key cannot excuse a second one.
         let mut authorizations = headers
@@ -49,8 +52,9 @@ impl Route {
             && key_value.is_none()
             && !headers.iter().any(|h| requires_key(h.name));
         // Only someone at the terminal can approve a robot.
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         if direct
-            && robots
+            && _robots
             && matches!(self, Self::Realtime)
             && matches!(authorization, None | Some(b"Bearer DUMMY"))
             && let IpAddr::V4(peer) = transport.peer
@@ -177,6 +181,7 @@ mod tests {
                 "{host}"
             );
         }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         assert_eq!(
             check(lan.ip(), lan, "device:2682"),
             Ok(Access::DeviceApproval(Robot::realtime(
@@ -261,6 +266,7 @@ mod tests {
             Route::Realtime.access(&headers, "", &transport, "secret", false, robots)
         };
         for auth in [None, Some(&b"Bearer DUMMY"[..])] {
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             assert!(matches!(
                 check(lan, auth, true, true),
                 Ok(Access::DeviceApproval(_))

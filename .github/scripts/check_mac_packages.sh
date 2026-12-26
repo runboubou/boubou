@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Build this commit's Mac archive and check it. A pull request loads no model. After the merge, the team's Mac
-# also loads two voices and stops their replies.
+# also stops spoken replies with each native recognizer.
 #
 #   check_mac_packages.sh build WORK    build and unpack the archive; needs the network
 #   check_mac_packages.sh check WORK    everything that needs no model, offline
-#   check_mac_packages.sh voices WORK   pull two voices, then speak, listen and stop replies with them offline
+#   check_mac_packages.sh voices WORK   pull the models, then speak, listen and stop replies offline
 #
-# Building the runner and listing the model files takes three minutes, and few pull requests change what
-# goes into them. A run on main keeps both for later runs, under a name made from their sources:
+# A run on main caches the voice editor and model manifest under a key made from their sources.
 #
 #   check_mac_packages.sh keep WORK     copy them from WORK/qwen to WORK/kept
 #   check_mac_packages.sh key           print that name
@@ -16,8 +15,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 key() {
-  (cd engines && shasum -a 256 build_runner.py bundle_data.py smoke.py requirements-macos.lock \
-    lock_models.py model-sources.json catalog.json runtimes.json) | shasum -a 256 | cut -c 1-64
+  (cd engines && shasum -a 256 build_runner.py requirements-macos.lock \
+    lock_models.py model-sources.json catalog.json) | shasum -a 256 | cut -c 1-64
 }
 [ "$1" != key ] || { key; exit; }
 
@@ -28,8 +27,9 @@ dist="target/dist/$(git rev-parse HEAD | cut -c 1-7)"
 archive="$dist/boubou-$version-darwin-arm64.tar.gz"
 cli="$work/cli/boubou"
 bundle="$work/cli/qwen"
-profiles=(qwen3-tts:0.6b-customvoice pocket-tts:english_2026-10)
-export BOUBOU_HOME="$work/cache"
+llm=Qwen3.5-4B-Q4_K_M
+tts=pocket-tts:english_2026-10
+export BOUBOU_HOME="$work/native-cache"
 
 # Run commands side by side, each with its name before its output. Fails if one failed.
 together() {
@@ -58,7 +58,7 @@ runner() {
 }
 binary() {
   cargo fetch --locked
-  cargo build --locked --release --bin boubou --bin boubou-pocket
+  python3 -B -c 'import runpy; runpy.run_path("packaging/build-macos.py")["build_macos"]("boubou")'
 }
 
 # Most tests here say nothing when they fail.
@@ -74,40 +74,52 @@ build() {
   together runner binary
   python3 -B packaging/build-macos.py --qwen "$work/qwen"
   smoke "$archive" --prepare-for-inference "$work/cli" "$work/qwen/runner.tar.gz"
-
-  # The runner as `pull` installs it. A copy that is here already must be the same, file for file.
-  if ! installed; then
-    rm -rf "$(runtime)"
-    mkdir -p "$(runtime)/installed"
-    tar -xzf "$work/qwen/runner.tar.gz" -C "$(runtime)/installed"
-    installed || { echo "::error::The runner does not match its manifest"; exit 1; }
-  fi
+  # Only the voice editor needs this interpreter. Keep it outside the service cache.
+  mkdir "$work/editor"
+  tar -xzf "$work/qwen/runner.tar.gz" -C "$work/editor"
+  (cd engines && python3 -B -c 'import json, sys; from pathlib import Path; from build_runner import tree_digest
+sys.exit(tree_digest(Path(sys.argv[1])) != json.load(open(sys.argv[2]))["tree_sha256"])' \
+    "$work/editor" "$bundle/runtime.json")
 }
 
 voices() {
+  local models=("$tts" whisper-base whisper-large-v3-turbo)
+  pull_models "${models[@]}"
+  inference "${models[@]}"
+  bash .github/scripts/check_native_pocket.sh "$root/$dist" "$(locks)" "$BOUBOU_HOME"
+}
+
+pull_models() {
   explain
-  # Here `pull` installs the runner itself, from the archive.
-  rm -rf "$(runtime)"
-  mkdir -p "$(runtime)"
-  cp -c "$work/qwen/runner.tar.gz" "$(runtime)/"
-  # Later pulls must reuse, never rewrite, files the first profile downloaded.
-  pull "${profiles[0]}"
+  # The external WebSocket test client reads this pure Python wheel directly.
+  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 40 -o "$work/websockets.whl" \
+    https://files.pythonhosted.org/packages/eb/27/9db924cb0dbf22eade78d98fbae77790f9bf6bc729e6ab29aef9d68e4156/websockets-17.4-py3-none-any.whl
+  # Each subsequent pull must leave already verified files intact.
+  pull "$llm"
   model_files > "$work/before"
-  for id in "${profiles[@]:1}"; do
+  for id in "$@"; do
     pull "$id"
   done
   model_files > "$work/after"
   test -z "$(LC_ALL=C comm -23 "$work/before" "$work/after")"
+}
 
-  local status=0
-  for id in "${profiles[@]}"; do
-    "$cli" pull "$id" --offline || { status=1; continue; }
-    python "$root/engines/smoke.py" "$id" "$BOUBOU_HOME/qwen" "$bundle/models.json" || status=1
-    python "$root/engines/smoke_stopped_reply.py" "$cli" "$id" || status=1
-    "$cli" doctor "$id" || status=1
+inference() {
+  explain
+  echo "c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9  $work/websockets.whl" | shasum -a 256 -c -
+  for id in "$llm" "$@"; do
+    "$cli" pull "$id" --offline
+    "$cli" doctor "$id"
   done
-  bash .github/scripts/check_native_pocket.sh "$root/$dist" "$(locks)" "$BOUBOU_HOME" || status=1
-  return "$status"
+  for id in "$@"; do
+    [ "$id" != "$tts" ] || continue
+    PYTHONPATH="$work/websockets.whl" python3 -B -S engines/smoke_stopped_reply.py "$cli" "$id" "$llm" "$tts" || {
+      # Only the hosted job can require a separate hardware receipt.
+      if [ "$?" -ne 75 ] || [ -z "${CAPACITY_REPORT:-}" ]; then return 1; fi
+      echo "team=true" >> "$CAPACITY_REPORT"
+    }
+  done
+  test ! -e "$BOUBOU_HOME/qwen/runtimes"
 }
 # Downloads resume from the partial file, so a dropped connection only costs a retry.
 pull() {
@@ -122,18 +134,7 @@ model_files() {
 }
 
 locks() { (cd "$work/qwen" && shasum -a 256 runtime.json models.json | cut -c 1-64 | paste -sd ' ' -); }
-runtime() { echo "$BOUBOU_HOME/qwen/runtimes/$(jq -er .sha256 "$bundle/runtime.json")"; }
-installed() {
-  (cd engines && python3 -B -c 'import json, sys; from pathlib import Path; from build_runner import tree_digest
-sys.exit(tree_digest(Path(sys.argv[1])) != json.load(open(sys.argv[2]))["tree_sha256"])' \
-    "$(runtime)/installed" "$bundle/runtime.json")
-}
-python() { (cd "$work" && "$(runtime)/installed/bin/python3" -I -B "$@"); }
-imports() { python3 -B engines/build_runner.py --check "$(runtime)/installed"; }
-actions() { python "$root/engines/test_actions.py"; }
-routes() { python "$root/engines/test_input_routes.py" "$bundle/voice.py"; }
-prompts() { python "$root/engines/test_prompt_cache.py" "$bundle/voice.py"; }
-speech() { python "$root/engines/test_speech.py" "$bundle/mac.py"; }
+imports() { python3 -B engines/build_runner.py --check "$work/editor"; }
 smoke() {
   local locks
   read -r -a locks <<< "$(locks)"
@@ -147,7 +148,7 @@ check() {
   trap 'mv "$work/target" "$root/"' EXIT
   sw_vers -productVersion
   sysctl hw.model hw.memsize
-  together imports actions routes prompts speech native
+  together imports native
 }
 
-"$1"
+"$1" "${@:3}"

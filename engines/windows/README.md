@@ -804,8 +804,8 @@ joins the workers, then leaves `application()`, which closes the model
 client before reaping the server. If cleanup stalls for ten seconds,
 the runner exits with the same status, 71 or 1. Never replay a turn after failure.
 
-The builder copies [voice.py](../voice.py) unchanged as `boubou_voice.py`.
-Its hooks apply to the whole process. The context suppresses Python logs
+The builder copies [voice.py](../voice.py) as `boubou_voice.py` alongside
+[the speech API](../boubou_speech_api.py). The voice hooks apply to the whole process. The context suppresses Python logs
 and conversation output to keep replies private. Send `boubou.input_audio_boundary`
 at the end of held input. The microphone and recognition run at 16 kHz mono,
 and speech stays at 24 kHz. Request 24 kHz playback in `session.update`.

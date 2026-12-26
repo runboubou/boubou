@@ -4,12 +4,9 @@ use super::*;
 fn nobody_is_admitted_to_a_stuck_runner_before_it_is_replaced() {
     let socket =
         Arc::new(socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap());
-    let stuck = Arc::new(AtomicBool::new(false));
-    let api = Api {
-        reservation: Arc::downgrade(&socket),
-        stuck: Some(Arc::clone(&stuck)),
-        ..runner_that_confirms(Arc::default()).unwrap()
-    };
+    let mut api = runner_that_confirms(Arc::default()).unwrap();
+    api.worker.0.reservation = Arc::downgrade(&socket);
+    let stuck = api.worker.0.stuck.clone();
     let cache = cache();
     let door = loopback(&cache, Some(api), true);
     fs::remove_dir_all(cache).unwrap();
@@ -59,7 +56,7 @@ fn the_runner_is_busy_until_it_confirms_that_the_last_owner_is_gone() {
     let settles = || {
         let desk = door.desk.upgrade().unwrap();
         let until = Instant::now() + Duration::from_secs(5);
-        while !desk.settling.load(Ordering::SeqCst) {
+        while !desk.queue.settling.load(Ordering::SeqCst) {
             assert!(Instant::now() < until, "The visit never ended");
             thread::sleep(Duration::from_millis(2));
         }
@@ -126,10 +123,14 @@ fn the_runner_is_busy_until_it_confirms_that_the_last_owner_is_gone() {
     becomes("idle");
     // A text that has not sat down yet still goes first.
     let desk = door.desk.upgrade().unwrap();
-    desk.line.lock().unwrap().push_back(thread::current().id());
+    desk.queue
+        .line
+        .lock()
+        .unwrap()
+        .push_back(thread::current().id());
     assert!(desk.seat(true).is_none());
     drop(desk.seat(false).unwrap());
-    desk.line.lock().unwrap().clear();
+    desk.queue.line.lock().unwrap().clear();
     drop(desk);
     becomes("idle");
     // Stopping does not wait for a runner that never confirms.
@@ -190,7 +191,7 @@ fn a_text_is_read_aloud_by_the_model_server_while_its_program_holds_the_seat() {
     for wrong in [post("wrong", ""), list("wrong")] {
         api_error(&request(link, &page(wrong)), 401, "invalid_api_key");
     }
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
     let own = request(
         link,
         &format!(
@@ -367,7 +368,7 @@ fn a_web_app_from_another_site_asks_first_then_reads_what_it_is_answered() {
         !allowed.contains("x-a:b") && !allowed.contains("x-ab") && !allowed.contains("x-unknown")
     );
     assert!(answer.contains("Access-Control-Allow-Private-Network: true\r\n"));
-    assert!(door.asks.is_empty(), "The person was asked");
+    assert!(door.console.asks.is_empty(), "The person was asked");
 
     // With the key, the page reads the model it may name, and the sound read for its text.
     let models = format!("GET /v1/models HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\n\r\n");
@@ -436,7 +437,7 @@ fn a_web_app_from_another_site_asks_first_then_reads_what_it_is_answered() {
     speech();
     assert!(request(&keyed.here, &upload).ends_with(r#"{"text":"Hi."}"#));
     transcription();
-    assert!(strict.asks.is_empty());
+    assert!(strict.console.asks.is_empty());
 
     // During the HTTPS transition a query key still admits a reading.
     let legacy = post(site)
@@ -446,7 +447,7 @@ fn a_web_app_from_another_site_asks_first_then_reads_what_it_is_answered() {
     speech();
     assert_eq!(exchange(lan_tls(&cache, &lan_link), &upload), written);
     transcription();
-    assert!(network.asks.is_empty());
+    assert!(network.console.asks.is_empty());
     fs::remove_dir_all(cache).unwrap();
 
     // A program is answered as before, and so is a page whose key is wrong, readably.
@@ -460,5 +461,5 @@ fn a_web_app_from_another_site_asks_first_then_reads_what_it_is_answered() {
     assert!(own.starts_with("HTTP/1.1 200 OK\r\n") && !own.contains(ANY_SITE));
     let wrong = models.replace(key, "wrong");
     api_error(&request(link, &wrong), 401, "invalid_api_key");
-    assert!(door.asks.is_empty());
+    assert!(door.console.asks.is_empty());
 }

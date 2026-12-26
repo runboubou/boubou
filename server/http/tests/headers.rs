@@ -2,12 +2,14 @@ use super::*;
 
 #[test]
 fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
-    let mut api = offers(model_server()).unwrap();
-    api.profile.beside.speech = false;
     let cache = cache();
-    let door = loopback(&cache, Some(api), false);
+    let runtime = Arc::new(boubou_runtime::Runtime::new(&cache, true));
+    let files = Beside {
+        speech: false,
+        transcription: true,
+    };
+    let (_door, link) = Door::here(&cache, Service::Local(runtime, Some(files)), true);
     fs::remove_dir_all(cache).unwrap();
-    let link = door.links.here.clone();
     let key = key(&link);
     // A head of exactly `len` bytes, padded in its last field, then `body`. A body goes with
     // a speech POST, which a service without speech refuses only after reading the head.
@@ -71,6 +73,7 @@ fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
     api_refusal(&request(&link, &endless), 400, "invalid_request");
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn realtime_limits_the_reply_header_independently_of_frames_and_read_boundaries() {
     let header = |len: usize| {

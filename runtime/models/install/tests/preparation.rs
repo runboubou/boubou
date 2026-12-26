@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn speech_start_checks_cancellation_before_preparation() {
+    let stopped = std::sync::atomic::AtomicBool::new(true);
+    let error = crate::Runtime::new(Path::new("/unused"), true)
+        .run(
+            Model::Speech(&crate::models::catalog::POCKET),
+            None,
+            &stopped,
+        )
+        .err()
+        .expect("cancelled startup must fail");
+    assert!(error.is::<crate::Cancelled>());
+}
+
+#[test]
 fn a_file_missing_offline_names_one_step() -> Result<()> {
     let dir = env::temp_dir().join(format!("boubou-offline-{}", std::process::id()));
     let root = dir.join("qwen");
@@ -266,13 +280,13 @@ fn asset_ownership_accepts_legacy_and_grouped_profiles() {
                 r#"{{"path":"hub/config.json","url":"https://example.invalid/config.json","size":1,"sha256":"digest"{ownership}}}"#
             )).unwrap()
     };
-    assert!(file("").applies_to("chattts:whisper"));
-    assert!(file(r#", "profile":"chattts:en""#).applies_to("chattts:en"));
-    assert!(!file(r#", "profile":"chattts:en""#).applies_to("chattts:whisper"));
-    let grouped = file(r#", "profiles":["chattts:whisper","qwen3-tts:0.6b-customvoice-whisper"]"#);
-    assert!(grouped.applies_to("chattts:whisper"));
-    assert!(grouped.applies_to("qwen3-tts:0.6b-customvoice-whisper"));
-    assert!(!grouped.applies_to("chattts:en"));
+    assert!(file("").applies_to("kokoro:82m"));
+    assert!(file(r#", "profile":"mms-tts:eng""#).applies_to("mms-tts:eng"));
+    assert!(!file(r#", "profile":"mms-tts:eng""#).applies_to("kokoro:82m"));
+    let grouped = file(r#", "profiles":["kokoro:82m","phonon:31m-en"]"#);
+    assert!(grouped.applies_to("kokoro:82m"));
+    assert!(grouped.applies_to("phonon:31m-en"));
+    assert!(!grouped.applies_to("mms-tts:eng"));
 }
 
 #[test]
@@ -317,58 +331,6 @@ fn a_pocket_preset_downloads_only_its_own_voice_state() -> Result<()> {
             ),
             ["phonon:31m-en"]
         );
-        Ok(())
-    })();
-    fs::remove_dir_all(root)?;
-    result
-}
-
-#[test]
-fn resource_estimates_select_only_the_requested_pipeline_without_downloading() -> Result<()> {
-    let root = env::temp_dir().join(format!("boubou-modular-estimate-{}", std::process::id()));
-    fs::create_dir(&root)?;
-    let result = (|| -> Result<()> {
-        let cache = root.join("cache");
-        let digest = "a".repeat(64);
-        let manifest = |url| serde_json::json!({"url": url, "size": 100, "sha256": digest, "tree_sha256": digest, "min_macos": "15.0"});
-        fs::write(
-            root.join("runtime.json"),
-            manifest(serde_json::Value::Null).to_string(),
-        )?;
-        fs::write(root.join("models.json"), serde_json::json!([
-                {"path":"shared", "url":"https://example.invalid/shared", "size":200, "sha256":digest},
-                {"path":"whisper", "url":"https://example.invalid/whisper", "size":300, "sha256":digest, "profiles":["chinese"]},
-                {"path":"parakeet", "url":"https://example.invalid/parakeet", "size":400, "sha256":digest, "profile":"english"}
-            ]).to_string())?;
-        let chinese = estimate("chinese", &cache, &root)?;
-        assert_eq!(chinese.min_macos, (15, 0, 0));
-        assert_eq!(chinese.download, 500);
-        assert_eq!(chinese.disk, 1300);
-        assert!(
-            !cache.exists(),
-            "Estimation must not create or download assets"
-        );
-        assert!(estimate("missing", &cache, &root).is_err());
-        fs::create_dir_all(cache.join("qwen"))?;
-        fs::write(cache.join("qwen/shared"), vec![0; 200])?;
-        assert_eq!(estimate("chinese", &cache, &root)?.download, 300);
-        assert_eq!(estimate("english", &cache, &root)?.download, 400);
-        fs::write(
-            root.join("runtime.json"),
-            manifest(serde_json::json!("https://example.invalid/runner.tar.gz")).to_string(),
-        )?;
-        let remote = estimate("chinese", &cache, &root)?;
-        assert_eq!(remote.download, 400);
-        assert_eq!(remote.disk, 1200);
-        // The Linux runner has no macOS version, and its archive is less compressed.
-        let linux = serde_json::json!({"url": "https://example.invalid/runner.tar.gz", "size": 100, "sha256": digest, "tree_sha256": digest, "min_nvidia_driver": "580.65.06", "min_glibc": "2.39"});
-        fs::write(root.join("runtime.json"), linux.to_string())?;
-        let linux = estimate("english", &cache, &root)?;
-        assert_eq!(linux.min_macos, (0, 0, 0));
-        assert_eq!(linux.download, 500);
-        assert_eq!(linux.disk, 700);
-        fs::remove_file(root.join("runtime.json"))?;
-        assert!(estimate("chinese", &cache, &root).is_err());
         Ok(())
     })();
     fs::remove_dir_all(root)?;

@@ -3,15 +3,17 @@
 
 use super::*;
 use crate::link::Game as LiveGame;
+use boubou_runtime::offered::AppVoices;
 
 mod asks;
 mod decisions;
-#[cfg(target_os = "macos")]
 mod desktop;
 mod diagnostics;
 mod limits;
 mod mailbox;
 mod messages;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
 mod playback;
 mod rejections;
 mod replies;
@@ -659,6 +661,15 @@ fn app_status(s: u64, ack: u64, paused: bool, offered: &[&str]) -> Value {
         "v": 1, "e": "k3h9x0qa", "s": s, "t": "status", "ack": ack,
         "gen": 0, "paused": paused, "state": {"health": 92}, "offered": offered,
     })
+}
+
+/// The guarded welcome of a desktop game, as if the writer had just delivered it.
+fn welcomed(live: &mut LiveGame, now: Instant) -> Value {
+    let epoch = live.link.epoch.as_mut().unwrap();
+    let (mail, _) = epoch.stage_promotion(now).expect("a ready welcome");
+    epoch.resolve_promotion(writer::Receipt::Delivered);
+    let mail: Vec<Value> = serde_json::from_str(&mail).unwrap();
+    (mail.into_iter().find(|m| m["t"] == "welcome")).expect("a welcome")
 }
 
 /// The link has chosen the final subtitle, just before sending it to the voice.
