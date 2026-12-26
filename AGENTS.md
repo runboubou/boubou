@@ -20,4 +20,6 @@
 - Omit internal plans and links to private resources. Follow [SECURITY.md](SECURITY.md) to report vulnerabilities privately.
 - Link the relevant Spec in each implementation pull request. Explain material behavior, interface, asset and privacy changes in the pull request description.
 - Test changed behavior and important failures with ordinary Rust tests. CI does not establish real microphone/model acceptance.
+- Keep Rust tests that need private access in the owning module under `#[cfg(test)]`, inline or in `tests.rs`. Split large suites by behavior into private child modules. Keep shared fixtures in their nearest common parent.
+- Put external tests of public APIs and binaries in the owning package's `tests/` directory. Do not widen production visibility for tests.
 - Run the checks in [.github/workflows/quality.yml](.github/workflows/quality.yml). Review the final diff and current checks before merging; self-review is sufficient unless GitHub requires approval.
