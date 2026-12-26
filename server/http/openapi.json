@@ -257,44 +257,8 @@
                       }
                     }
                   },
-                  "speech_only": {
-                    "summary": "`serve --apis speech`.",
-                    "value": {
-                      "object": "boubou.capabilities",
-                      "api_version": 1,
-                      "profile": "modular",
-                      "profile_id": "pocket-tts:english_2026-10",
-                      "model": "boubou",
-                      "state": "idle",
-                      "components": {
-                        "stt": null,
-                        "llm": null,
-                        "tts": "pocket-tts:english_2026-10"
-                      },
-                      "speech": {
-                        "ready": true,
-                        "formats": [
-                          "wav",
-                          "pcm"
-                        ],
-                        "sample_rate_hz": 24000,
-                        "stream": true,
-                        "strict_voice": true,
-                        "voice_selection": false,
-                        "default_voice": "default",
-                        "max_input_chars": 4096,
-                        "max_body_bytes": 65536
-                      },
-                      "transcription": null,
-                      "realtime": null,
-                      "queue": {
-                        "max_waiters": 8,
-                        "max_wait_seconds": 30
-                      }
-                    }
-                  },
                   "transcription_only": {
-                    "summary": "`serve --apis transcription` on a Mac.",
+                    "summary": "`serve qwen3-tts:0.6b-customvoice-whisper --apis transcription` on a Mac.",
                     "value": {
                       "object": "boubou.capabilities",
                       "api_version": 1,
@@ -343,71 +307,8 @@
                       }
                     }
                   },
-                  "speech_and_transcription": {
-                    "summary": "`serve --apis speech,transcription` on a Mac. Both work without a language model.",
-                    "value": {
-                      "object": "boubou.capabilities",
-                      "api_version": 1,
-                      "profile": "modular",
-                      "profile_id": "pocket-tts:english_2026-10",
-                      "model": "boubou",
-                      "state": "idle",
-                      "components": {
-                        "stt": "whisper-large-v3-turbo",
-                        "llm": null,
-                        "tts": "pocket-tts:english_2026-10"
-                      },
-                      "speech": {
-                        "ready": true,
-                        "formats": [
-                          "wav",
-                          "pcm"
-                        ],
-                        "sample_rate_hz": 24000,
-                        "stream": true,
-                        "strict_voice": true,
-                        "voice_selection": false,
-                        "default_voice": "default",
-                        "max_input_chars": 4096,
-                        "max_body_bytes": 65536
-                      },
-                      "transcription": {
-                        "ready": true,
-                        "input_formats": [
-                          "wav",
-                          "flac",
-                          "ogg",
-                          "mp3"
-                        ],
-                        "formats": [
-                          "json",
-                          "text",
-                          "verbose_json"
-                        ],
-                        "stream": false,
-                        "language_hint": true,
-                        "language_codes": [
-                          "en", "ja", "zh", "ko", "es", "fr", "de", "pt", "it", "ru", "nl", "hi", "ar", "my", "da",
-                          "fi", "el", "he", "id", "km", "lo", "ms", "no", "pl", "sw", "sv", "tl", "th", "tr", "vi",
-                          "ca", "uk", "cs", "ro", "hu", "ta", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk",
-                          "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk", "br", "eu", "is", "hy", "ne",
-                          "mn", "bs", "kk", "sq", "gl", "mr", "pa", "si", "sn", "yo", "so", "af", "oc", "ka", "be",
-                          "tg", "sd", "gu", "am", "yi", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "bo",
-                          "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue"
-                        ],
-                        "max_file_bytes": 26214400,
-                        "max_body_bytes": 27262976,
-                        "max_seconds": 600
-                      },
-                      "realtime": null,
-                      "queue": {
-                        "max_waiters": 8,
-                        "max_wait_seconds": 30
-                      }
-                    }
-                  },
                   "realtime_only": {
-                    "summary": "`serve --apis realtime`, as on Linux. A list with `realtime` loads the same models as the full service.",
+                    "summary": "`serve kokoro:82m --apis realtime` on Linux. A list with `realtime` loads the same models as the full service.",
                     "value": {
                       "object": "boubou.capabilities",
                       "api_version": 1,
@@ -676,7 +577,7 @@
               "Access-Control-Expose-Headers": {
                 "required": true,
                 "schema": {
-                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                  "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
                 }
               },
               "Access-Control-Allow-Methods": {
@@ -976,7 +877,7 @@
               "Access-Control-Expose-Headers": {
                 "required": true,
                 "schema": {
-                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                  "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
                 }
               },
               "Access-Control-Allow-Methods": {
@@ -1280,7 +1181,7 @@
               "Access-Control-Expose-Headers": {
                 "required": true,
                 "schema": {
-                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                  "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
                 }
               },
               "Access-Control-Allow-Methods": {
@@ -1900,7 +1801,7 @@
               "Access-Control-Expose-Headers": {
                 "required": true,
                 "schema": {
-                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                  "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
                 }
               },
               "Access-Control-Allow-Methods": {
@@ -2520,7 +2421,7 @@
               "Access-Control-Expose-Headers": {
                 "required": true,
                 "schema": {
-                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                  "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
                 }
               },
               "Access-Control-Allow-Methods": {
@@ -3028,7 +2929,7 @@
               "Access-Control-Expose-Headers": {
                 "required": true,
                 "schema": {
-                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                  "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
                 }
               },
               "Access-Control-Allow-Methods": {
@@ -3281,12 +3182,11 @@
         ],
         "properties": {
           "stt": {
-            "type": ["string", "null"],
-            "description": "Null when the speech recognizer is unloaded in speech-only mode."
+            "type": "string"
           },
           "llm": {
             "type": ["string", "null"],
-            "description": "Null when the language model is unloaded in transcription-only, speech-only, or combined speech and transcription mode."
+            "description": "Null for a transcription-only profile."
           },
           "tts": {
             "type": ["string", "null"],
@@ -3843,7 +3743,7 @@
       "AccessControlExposeHeaders": {
         "description": "On `/v1` routes, present with `Access-Control-Allow-Origin`. The 404 for a path without `/v1` has no such header.",
         "schema": {
-          "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+          "const": "Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
         }
       },
       "Allow": {

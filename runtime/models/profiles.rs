@@ -384,23 +384,8 @@ pub(crate) fn preset_voice(id: &str) -> Option<Voice> {
         .1
 }
 
-/// Physical memory, in bytes, for model eligibility.
 #[cfg(target_os = "macos")]
-pub fn memory() -> Option<u64> {
-    let mut bytes = 0u64;
-    let mut len = size_of_val(&bytes);
-    // SAFETY: hw.memsize writes one u64 into a buffer of exactly that size.
-    let status = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&mut bytes as *mut u64).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (status == 0).then_some(bytes)
-}
+pub use crate::platform::memory;
 
 #[cfg(target_os = "linux")]
 pub fn memory() -> Option<u64> {

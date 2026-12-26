@@ -3,7 +3,6 @@
 
 import argparse
 import http.client
-import platform
 import sys
 from pathlib import Path
 
@@ -24,29 +23,15 @@ def selected_models(manifest, *, platform_name="darwin-arm64"):
     return {**pocket, **stt}
 
 
-def exercise(port, key, wav, *, stream, check_inventory, stt="whisper-large-v3-turbo"):
-    shared.json_response(port, "GET", "/v1/capabilities", 401)
-    capability = shared.json_response(port, "GET", "/v1/capabilities", 200, key)
-    require(capability.get("profile_id") == speech.PROFILE
-            and capability.get("components") == {"stt": stt, "llm": None, "tts": speech.PROFILE}
-            and capability.get("realtime", False) is None
-            and (capability.get("speech") or {}).get("ready") is True
-            and (capability.get("transcription") or {}).get("ready") is True,
-            "unexpected combined capabilities")
-    models = shared.json_response(port, "GET", "/v1/models", 200, key)
-    require(any(isinstance(item, dict) and item.get("id") == "boubou" for item in models.get("data", [])), "public model is not listed")
-    voices = shared.json_response(port, "GET", "/v1/audio/voices", 200, key)
-    require(voices.get("voices") == [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}], "unexpected voice catalog")
-    headers = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
-    shared.json_response(port, "GET", "/v1/realtime", 401, headers=headers)
-    error = shared.json_response(port, "GET", "/v1/realtime", 400, key, headers=headers)
-    require((error.get("error") or {}).get("code") == "unsupported_profile", "Realtime returned the wrong error")
-    status, _ = shared.http(port, "GET", "/")
-    require(status == 404, "phone page is unexpectedly available")
-    speech.speech(port, key, stream=stream)
-    check_inventory()
-    shared.transcribe(port, key, wav)
-    check_inventory()
+def transcribe(port, key, wav, stt, *, timeout=shared.HTTP_TIMEOUT):
+    body = (b'--fixture\r\nContent-Disposition: form-data; name="model"\r\n\r\n' + stt.encode() +
+            b'\r\n--fixture\r\nContent-Disposition: form-data; name="file"; filename="test.wav"\r\n'
+            b'Content-Type: audio/wav\r\n\r\n' + wav + b'\r\n--fixture--\r\n')
+    result = shared.json_response(port, "POST", "/v1/audio/transcriptions", 200, key, body,
+                                  {"Content-Type": "multipart/form-data; boundary=fixture"}, timeout=timeout)
+    text = result.get("text")
+    require(isinstance(text, str) and all(word in text.lower() for word in ("hello", "dinner", "ready")),
+            "synthetic transcription did not contain expected words")
 
 
 def main():
@@ -56,10 +41,7 @@ def main():
     parser.add_argument("--wav", required=True, type=Path)
     parser.add_argument("--platform", choices=("darwin-arm64", "linux-x64"), default="darwin-arm64")
     args = parser.parse_args()
-    if args.platform == "linux-x64":
-        require(sys.platform == "linux" and platform.machine() == "x86_64", "Linux x86-64 is required")
-    else:
-        require(sys.platform == "darwin" and platform.machine() == "arm64", "Apple Silicon macOS is required")
+    require(args.platform == speech.candidate_platform(), "candidate does not match this host")
     require(args.boubou.is_absolute() and args.wav.is_absolute(), "executable and WAV paths must be absolute")
     require(shared.regular(args.wav), "WAV must be a regular file")
     with args.wav.open("rb") as file:
@@ -71,19 +53,25 @@ def main():
     linux = args.platform == "linux-x64"
     stt = "parakeet-tdt-0.6b-v3" if linux else "whisper-large-v3-turbo"
     print("cold combined launch", flush=True)
-    with shared.service(args.boubou, cache, False, profile=speech.PROFILE, api="speech,transcription") as (port, key):
+    with shared.service(args.boubou, cache, False, profile=None, api="speech,transcription") as (port, key):
+        speech.exercise(port, key, stream=False, stt=stt, installed=False, timeout=shared.START_TIMEOUT)
+        pocket = speech.inventory(cache, {path: expected[path] for path in speech.EXPECTED})
+        transcribe(port, key, wav, stt, timeout=shared.START_TIMEOUT)
         initial = speech.inventory(cache, expected)
-        print("cold inventory: " + ("3 Pocket and 1 Parakeet" if linux else "3 Pocket and 10 Whisper") + " model files verified", flush=True)
-        def check_inventory():
-            require(speech.inventory(cache, expected) == initial, "model inventory changed")
-        exercise(port, key, wav, stream=False, check_inventory=check_inventory, stt=stt)
+        require(pocket.items() <= initial.items(), "transcription changed Pocket files")
         print("cold public WAV speech, transcription and route checks passed", flush=True)
+
+    def check_inventory():
+        require(speech.inventory(cache, expected) == initial, "model inventory changed")
     check_inventory()
     print("cold public listener released", flush=True)
     print("warm offline combined launch", flush=True)
-    with shared.service(args.boubou, cache, True, profile=speech.PROFILE, api="transcription,speech") as (port, key):
+    with shared.service(args.boubou, cache, True, profile=None, api="transcription,speech") as (port, key):
         check_inventory()
-        exercise(port, key, wav, stream=True, check_inventory=check_inventory, stt=stt)
+        speech.exercise(port, key, stream=True, stt=stt)
+        check_inventory()
+        transcribe(port, key, wav, stt)
+        check_inventory()
         print("warm public streaming PCM, transcription and route checks passed", flush=True)
     check_inventory()
     print("warm public listener released; model inventory unchanged", flush=True)

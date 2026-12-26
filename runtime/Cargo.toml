@@ -33,6 +33,9 @@ tungstenite.workspace = true
 libc.workspace = true
 zip.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.6"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", default-features = false, features = [
     "Security_Authorization_AppCapabilityAccess",

@@ -1,5 +1,10 @@
 //! Helpers shared by unit tests.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use crate::tts::native::fixture::{
+    loaded as loaded_reader, responding as responding_to_speech,
+};
+
 use std::{
     io::Write,
     path::Path,
@@ -43,12 +48,23 @@ pub fn passed_alone() -> bool {
     if std::env::var_os(ALONE).is_some() {
         return false;
     }
-    // The test harness names each thread after its test.
+    // A different PID isolates descriptors, but worker claims are per user.
+    // Keep this test's reservations separate from other tests and live apps.
+    let thread = std::thread::current();
+    let home = std::env::temp_dir().join(format!(
+        "boubou-home-{}-{:?}",
+        std::process::id(),
+        thread.id()
+    ));
+    std::fs::create_dir(&home).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", std::thread::current().name().unwrap()])
+        .args(["--exact", thread.name().unwrap()])
         .env(ALONE, "1")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &home)
         .output()
         .unwrap();
+    std::fs::remove_dir_all(home).unwrap();
     let log = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && log.contains("1 passed"), "{log}");
     true

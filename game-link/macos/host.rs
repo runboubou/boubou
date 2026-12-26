@@ -140,7 +140,8 @@ impl Setup for Installation<'_> {
         files.retain(|file| !file.recognizes());
         // The desktop owner serializes optional writes separately. A retiring
         // transfer cannot hold the next app's base installation lock.
-        let _lock = assets::preparation_lock(&self.root)?;
+        let _lock = assets::lock_while(&self.root, &|| check_cancel(stop))?;
+        check_cancel(stop)?;
         fs::write(self.root.join(CHOSEN), profile)?;
         self.install(&files, stop, u32::MAX, show)
     }
@@ -225,29 +226,15 @@ impl Installation<'_> {
         if total != 0 {
             show(Status::Download(0, total));
         }
-        let cache = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
         let mut done = 0;
         for (path, spec) in missing {
             check_cancel(stop)?;
             let folder = path.parent().context("Missing model folder.")?;
-            fs::create_dir_all(folder)?;
             let partial = folder.join(format!("{}.part", spec.name));
-            if !partial.exists()
-                && let Some(cache) = &cache
-            {
-                let relative = path.strip_prefix(root)?;
-                let old = cache.join(relative);
-                // Clone only pinned, verified files. Never share a writable inode with the CLI.
-                if integrity::safe_destination(cache, relative).is_ok()
-                    && assets::verified(&old, spec).unwrap_or(false)
-                {
-                    fs::copy(old, &partial)?;
-                }
-            }
-            check_cancel(stop)?;
+            let relative = path.strip_prefix(root)?;
             let mut tries = 0;
             let mut kept = None;
-            while let Err(error) = assets::fetch_observed(spec, folder, false, &|bytes| {
+            while let Err(error) = modular::fetch_desktop(spec, relative, folder, &|bytes| {
                 check_cancel(stop)?;
                 if let Some(bytes) = bytes {
                     show(Status::Download(done + bytes, total));
@@ -371,10 +358,6 @@ pub fn run(
     show: impl Fn(Status) + Sync,
 ) -> Result<()> {
     let _owner = MailboxWriter::claim()?.context("Quit the other copy of BouBou and try again.")?;
-    let data = dirs::data_dir()
-        .context("Cannot locate Application Support.")?
-        .join("boubou");
-    integrity::safe_destination(&data, Path::new("desktop/qwen/install.lock"))?;
     let install = Installation {
         runtime,
         contents: env::current_exe()?
@@ -382,7 +365,7 @@ pub fn run(
             .and_then(Path::parent)
             .context("Open BouBou from Applications.")?
             .to_owned(),
-        root: data.join("desktop/qwen"),
+        root: modular::desktop_root()?,
     };
     let mailboxes = link::Mailboxes::new(Vec::new());
     answer(&install, mailboxes, actions, retry, automatic, show)

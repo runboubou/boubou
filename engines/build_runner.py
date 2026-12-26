@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 RELEASE = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/"
 # Boubou's own scripts, page and voice data ship beside the binary, not in the runner,
 # so changing them never rebuilds or re-downloads the runner. They find the runner from its interpreter.
-APP = ["voice.py", "boubou_actions.py", "boubou_decision.py", "pocket_speech.py", "mac.py", "cuda.py", "runtimes.json", "clone.html", "voices"]
+APP = ["voice.py", "boubou_actions.py", "boubou_decision.py", "runtimes.json", "clone.html", "voices"]
 TARGETS = {
     ("Darwin", "arm64"): {
         "python": RELEASE + "cpython-3.11.18%2B20261026-aarch64-apple-darwin-install_only_stripped.tar.gz",
@@ -61,9 +61,13 @@ TARGETS = {
 }
 
 
-def ship_app(destination):
+def app_files(target):
+    return APP + (["mac.py"] if target == "darwin-arm64" else ["cuda.py", "pocket_speech.py"])
+
+
+def ship_app(destination, target):
     """Place Boubou's own files beside a runner manifest, where `boubou` runs them."""
-    for name in APP:
+    for name in app_files(target):
         if (HERE / name).is_dir():
             shutil.copytree(HERE / name, destination / name, dirs_exist_ok=True)
         else:
@@ -203,6 +207,7 @@ def main():
         parser.error("build on an Apple Silicon Mac or x86-64 Linux")
     if args.url is not None and not args.url.startswith("https://"):
         parser.error("supply an HTTPS archive URL")
+    host = 'darwin-arm64' if platform.system() == 'Darwin' else 'linux-x64'
     output = args.output.resolve()
     if args.check:
         check(output, target)
@@ -216,7 +221,7 @@ def main():
         if (manifest["sources_sha256"], manifest["sha256"]) != (sources_digest(target), digest(archive)):
             parser.error("use a fresh output directory")
         metadata.write_text(json.dumps({**manifest, "url": args.url}, indent=2) + "\n")
-        ship_app(output)
+        ship_app(output, host)
         print(f"Kept {archive} (sha256 {manifest['sha256']})")
         return
     with tempfile.TemporaryDirectory(dir=output) as tmp:
@@ -264,7 +269,7 @@ def main():
                   "entries": entries, **target["host"]}
         bundle.rename(archive)
         metadata.write_text(json.dumps(result, indent=2) + "\n")
-        ship_app(output)
+        ship_app(output, host)
         print(f"Built {archive} ({result['size']} bytes, sha256 {result['sha256']})")
 
 

@@ -27,7 +27,20 @@ LICENSES = [
         "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/LICENSE",
         "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     ),
+    (
+        "pocket-tts-MIT.txt",
+        "https://raw.githubusercontent.com/kyutai-labs/pocket-tts/796abfa0037a4172e9334566b3cfbf6df8eec240/LICENSE",
+        "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    ),
 ]
+# The standalone readers share the same public Pocket model, tokenizer and voice sources.
+for name, entry in json.loads((ROOT / "engines/windows/licenses.json").read_text()).items():
+    if name.startswith("Pocket TTS "):
+        for filename, source in entry["texts"].items():
+            notice = f"{name}-{filename}" if filename == "README.md" else filename
+            row = (notice, source["url"], source["sha256"])
+            if row not in LICENSES:
+                LICENSES.append(row)
 
 
 def output(*argv):
@@ -58,9 +71,12 @@ def reachable_packages(target, package="boubou"):
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
                                  "--filter-platform", target))
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    roots = [p["id"] for p in metadata["packages"] if p["name"] == package and not p["source"]]
-    if len(roots) != 1:
-        raise SystemExit(f"Expected one local package named {package}")
+    programs = {package}
+    if target == NATIVE_TARGETS["darwin-arm64"]:
+        programs.add("boubou-pocket")
+    roots = [p["id"] for p in metadata["packages"] if p["name"] in programs and not p["source"]]
+    if len(roots) != len(programs):
+        raise SystemExit(f"Missing local program for {target}")
     seen, pending = set(), roots
     while pending:
         node = pending.pop()
@@ -86,7 +102,8 @@ def write_licenses(folder, packages):
     for package in packages:
         directory = Path(package["manifest_path"]).parent
         license_files = {
-            p for pattern in ["LICENSE*", "COPYING*", "NOTICE*"] for p in directory.glob(pattern) if p.is_file()
+            p for p in directory.iterdir()
+            if p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")) and p.is_file()
         }
         if package.get("license_file") and (directory / package["license_file"]).is_file():
             license_files.add(directory / package["license_file"])
@@ -99,12 +116,11 @@ def write_licenses(folder, packages):
             if name == target.name:
                 text = target / Path(url).name
                 fetch_license(text, url, expected)
-                license_files.add(text)
         dependencies.append({
             "name": package["name"],
             "version": package["version"],
             "license": package.get("license"),
-            "included_license_files": sorted(p.name for p in license_files),
+            "included_license_files": sorted(p.name for p in target.iterdir()),
         })
     sysroot = Path(output("rustc", "--print", "sysroot"))
     for file in ["COPYRIGHT.html", "COPYRIGHT-library.html"]:
@@ -157,13 +173,17 @@ def stage_platform(folder, key, executable, qwen):
         (folder / "qwen").mkdir()
         for file in ["runtime.json", "models.json"]:
             shutil.copyfile(qwen / file, folder / "qwen" / file)
-        ship_app(folder / "qwen")
+        ship_app(folder / "qwen", key)
     dependencies = write_licenses(folder, reachable_packages(target))
     (folder / "THIRD_PARTY_NOTICES.txt").write_text(
         "Third-party license texts are under licenses/. Dependency versions and declared licenses are in BUILD.json. BouBou downloads and verifies model weights on first use. Public distribution review remains pending.\n"
     )
     profiles = {}
     if key == "darwin-arm64":
+        worker = folder / "boubou-pocket"
+        shutil.copy2(executable.with_name(worker.name), worker)
+        worker.chmod(0o755)
+        profiles["pocket_sha256"] = sha256(worker)
         # The packaged binary lists the profiles its Qwen manifests add.
         profiles["profiles"] = output(str(folder / "boubou"), "list").splitlines()
     return {
@@ -203,13 +223,14 @@ def main():
     platforms = {}
     if on_mac:
         subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--offline", "--bin", "boubou", "--target-dir", str(ROOT / "target")],
+            ["cargo", "build", "--release", "--locked", "--offline", "--bin", "boubou", "--bin", "boubou-pocket", "--target-dir", str(ROOT / "target")],
             cwd=ROOT,
             check=True,
         )
         binary = ROOT / "target/release/boubou"
-        subprocess.run(["lipo", str(binary), "-verify_arch", "arm64"], check=True)
-        subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+        for program in (binary, binary.with_name("boubou-pocket")):
+            subprocess.run(["lipo", str(program), "-verify_arch", "arm64"], check=True)
+            subprocess.run(["codesign", "--verify", "--strict", str(program)], check=True)
         platforms["darwin-arm64"] = (binary, args.qwen)
     else:
         binary = args.linux / "boubou"

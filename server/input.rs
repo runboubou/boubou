@@ -2,7 +2,7 @@
 //! `invalid_request_error` code and message.
 use crate::MAX_INPUT_CHARS;
 use boubou_runtime::{
-    models::{CLONER, DETECTOR, POCKET_SPEECH_PROFILE, definitions::speech_voice},
+    models::{DETECTOR, POCKET_SPEECH_PROFILE},
     vad,
 };
 use serde_json::{Value, json};
@@ -14,37 +14,14 @@ pub(crate) const MODEL_ERROR: Invalid = (
     "Choose a supported model for this operation from /v1/models.",
 );
 
-/// Checks a speech request and leaves its model as sent. Only the cloner may name a voice other
-/// than the default, and the caller checks that voice.
-pub(crate) fn speech(kind: &str, body: &[u8], private_voice: bool) -> Result<Value, Invalid> {
-    if !kind
-        .split(';')
+pub(crate) fn json_content(kind: &str) -> bool {
+    kind.split(';')
         .next()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err(("invalid_content_type", "Use application/json for speech."));
-    }
-    let mut data: Value =
-        serde_json::from_slice(body).map_err(|_| ("invalid_json", "Expected a JSON object."))?;
-    let cloner = private_voice && data["model"] == CLONER;
-    if !cloner && data["model"] != POCKET_SPEECH_PROFILE {
-        return Err(MODEL_ERROR);
-    }
-    if data["input"]
-        .as_str()
-        .is_none_or(|s| s.trim().is_empty() || s.chars().count() > MAX_INPUT_CHARS)
-    {
-        return Err(("invalid_input", "Provide between 1 and 4096 characters."));
-    }
-    if !cloner && !data["voice"].is_null() {
-        let voice = speech_voice();
-        if data["voice"] != voice && data["voice"] != "default" {
-            return Err(("unsupported_voice", "Choose a voice offered by this model."));
-        }
-        // The selected Windows runner calls its configured voice by name.
-        data["voice"] = if cfg!(windows) { voice } else { "default" }.into();
-    }
-    Ok(data)
+}
+
+pub(crate) fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= MAX_INPUT_CHARS
 }
 
 pub(crate) fn detection(model: &str, file: &[u8]) -> Result<Value, Invalid> {
@@ -81,8 +58,7 @@ pub(crate) fn model(id: &str, operation: &str, installed: bool, loaded: bool) ->
 }
 
 /// The voices of the standalone speech model.
-pub(crate) fn voices() -> Value {
-    let id = speech_voice();
+pub(crate) fn voices(id: &str) -> Value {
     let mut name = id.to_owned();
     if let Some(first) = name.get_mut(..1) {
         first.make_ascii_uppercase();

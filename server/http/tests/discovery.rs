@@ -85,18 +85,8 @@ fn discovery_offers_a_language_hint_only_with_the_large_whisper() {
             true,
         ),
         (
-            "both",
-            api(pocket).combined_capabilities(&api(whisper), "idle", heard),
-            true,
-        ),
-        (
             "Linux transcription",
             api(pocket).transcription_capabilities("idle", parakeet),
-            false,
-        ),
-        (
-            "Linux both",
-            api(pocket).combined_capabilities(&api(pocket), "idle", parakeet),
             false,
         ),
     ] {

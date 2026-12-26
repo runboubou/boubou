@@ -22,7 +22,7 @@ const MAX_HTTP_HEAD: usize = 8192;
 const MAX_HEADERS: usize = 64;
 /// Connections answered at once. Beyond this, a new connection is closed unread.
 const MAX_REQUESTS: usize = 32;
-const MAX_INPUT_CHARS: usize = 4096;
+use boubou_runtime::models::MAX_INPUT_CHARS;
 /// A plain or TLS connection.
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}

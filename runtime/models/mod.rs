@@ -2,6 +2,7 @@
 pub const DETECTOR: &str = "earshot:1.2";
 pub const CLONER: &str = "qwen3-tts:0.6b-base";
 pub const POCKET_SPEECH_PROFILE: &str = "pocket-tts:english_2026-10";
+pub const MAX_INPUT_CHARS: usize = 4096;
 pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 
 #[cfg(unix)]

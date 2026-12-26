@@ -64,8 +64,9 @@ def package(app, output, identity, profile):
     for path in binaries:
         if path.parent != runtime / "Contents/MacOS":
             sign(path)
-    helper = app / "Contents/Helpers/boubou-audio"
-    sign(helper)
+    helpers = [app / "Contents/Helpers/boubou-audio", app / "Contents/MacOS/boubou-pocket"]
+    for helper in helpers:
+        sign(helper)
     for path in (runtime, app):
         sign(path)
         if profile:
@@ -73,7 +74,7 @@ def package(app, output, identity, profile):
             run("spctl", "--assess", "--type", "execute", path)
         run("codesign", "--verify", "--deep", "--strict", path)
     files = {}
-    for path in sorted([*binaries, helper, app / "Contents/MacOS/BouBou"]):
+    for path in sorted([*binaries, *helpers, app / "Contents/MacOS/BouBou"]):
         run("codesign", "--verify", "--strict", path)
         files[str(path.relative_to(app))] = digest(path)
 

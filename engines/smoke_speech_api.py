@@ -75,19 +75,27 @@ def inventory(cache, expected):
     return result
 
 
-def speech(port, key, *, stream):
-    body = json.dumps({"model": "boubou", "input": "Hello. Dinner is ready.", "voice": "default",
-                       "response_format": "pcm" if stream else "wav", "stream": stream}).encode()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=shared.HTTP_TIMEOUT)
+def speech(port, key, *, stream, backend, timeout=shared.HTTP_TIMEOUT):
+    request = {"model": PROFILE, "input": "Hello. Dinner is ready.",
+               "response_format": "pcm" if stream else "wav", "stream": stream}
+    if stream:
+        request.update(voice="alba", backend=backend)
+    body = json.dumps(request).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request("POST", "/v1/audio/speech", body=body,
                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         response = conn.getresponse()
         require(response.status == 200, "speech request failed")
         require(response.getheader("Content-Type", "").split(";", 1)[0].lower() == ("audio/pcm" if stream else "audio/wav"), "unexpected speech content type")
-        require(response.getheader("Boubou-Voice") == "default", "unexpected selected voice")
+        require(response.getheader("Boubou-Backend") == backend, "unexpected speech backend")
+        require(response.getheader("Boubou-Voice") == "alba", "unexpected selected voice")
         data = response.read(MAX_AUDIO + 1)
         require(len(data) <= MAX_AUDIO, "speech response exceeds limit")
+        if stream:
+            require(response.chunked, "streamed speech requires a complete chunked transfer")
+        else:
+            require(response.getheader("Content-Length") == str(len(data)), "incomplete speech transfer")
     finally:
         conn.close()
     if not stream:
@@ -103,29 +111,49 @@ def speech(port, key, *, stream):
     require(bool(frames) and len(frames) % 2 == 0 and any(abs(sample[0]) > 32 for sample in struct.iter_unpack("<h", frames)), "speech audio is empty or silent")
 
 
-def exercise(port, key, *, stream):
+def exercise(port, key, *, stream, stt=None, installed=True, timeout=shared.HTTP_TIMEOUT):
     shared.json_response(port, "GET", "/v1/capabilities", 401)
     capability = shared.json_response(port, "GET", "/v1/capabilities", 200, key)
-    components = capability.get("components") or {}
-    require(capability.get("profile_id") == PROFILE and components == {"stt": None, "llm": None, "tts": PROFILE}
-            and capability.get("transcription", False) is None and capability.get("realtime", False) is None
-            and (capability.get("speech") or {}).get("ready") is True
-            and capability["speech"].get("default_voice") == "default"
-            and capability["speech"].get("voice_selection") is False, "unexpected speech capabilities")
-    models = shared.json_response(port, "GET", "/v1/models", 200, key)
-    require(any(isinstance(item, dict) and item.get("id") == "boubou" for item in models.get("data", [])), "public model is not listed")
-    voices = shared.json_response(port, "GET", "/v1/audio/voices", 200, key)
-    require(voices.get("voices") == [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}], "unexpected voice catalog")
-    for method, path, headers in (
-        ("POST", "/v1/audio/transcriptions", {"Content-Length": "0"}),
-        ("GET", "/v1/realtime", {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}),
-    ):
-        error = shared.json_response(port, method, path, 400, key, headers=headers)
-        require((error.get("error") or {}).get("code") == "unsupported_profile", "disabled route returned the wrong error")
-    body = json.dumps({"input": "Hello.", "voice": "not-a-voice", "strict_voice": True}).encode()
-    error = shared.json_response(port, "POST", "/v1/audio/speech", 400, key, body, {"Content-Type": "application/json"})
-    require((error.get("error") or {}).get("code") == "voice_not_found", "strict voice was not rejected")
-    speech(port, key, stream=stream)
+    require(capability.get("selection") == "request" and capability.get("service") == "boubou"
+            and (capability.get("speech") or {}).get("model") == PROFILE
+            and capability.get("transcription", False) == ({"model": stt} if stt else None)
+            and capability.get("realtime", False) is None and capability.get("detection", False) is None
+            and capability.get("voice_registration") is False, "unexpected file capabilities")
+    entries = shared.json_response(port, "GET", "/v1/models", 200, key).get("data", [])
+    models = {entry.get("id"): entry for entry in entries}
+    expected = {PROFILE: "speech"}
+    if stt:
+        expected[stt] = "transcription"
+    require(len(entries) == len(expected) and models.keys() == expected.keys(), "unexpected file models")
+    for name, operation in expected.items():
+        require(models[name].get("capabilities") == [operation]
+                and models[name].get("loaded", {}).get(operation) is False, f"unexpected initial {operation} state")
+    offer = models[PROFILE].get("operations", {}).get("speech", {})
+    backend = "xn" if candidate_platform() == "darwin-arm64" else "torch"
+    bindings = offer.get("backends") or []
+    require(offer.get("default_backend") == backend and bindings and bindings[0].get("id") == backend
+            and bindings[0].get("default_voice") == "alba" and bindings[0].get("voices") == ["alba"]
+            and bindings[0].get("installed") is installed and bindings[0].get("loaded") is False,
+            "unexpected Pocket binding or initial state")
+    query = f"model={PROFILE}" + (f"&backend={backend}" if stream else "")
+    voices = shared.json_response(port, "GET", f"/v1/audio/voices?{query}", 200, key)
+    require(voices.get("voices") == [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}],
+            "unexpected voice catalog")
+    headers = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+               "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+    shared.json_response(port, "GET", "/v1/realtime", 401, headers=headers)
+    error = shared.json_response(port, "GET", "/v1/realtime", 400, key, headers=headers)
+    require((error.get("error") or {}).get("code") == "unsupported_profile", "Realtime was not disabled")
+    if not stt:
+        error = shared.json_response(port, "POST", "/v1/audio/transcriptions", 400, key)
+        require((error.get("error") or {}).get("code") == "unsupported_profile", "transcription was not disabled")
+    require(shared.http(port, "GET", "/")[0] == 404, "phone page is unexpectedly available")
+    for field, code in (("voice", "invalid_request"), ("backend", "unsupported_backend")):
+        body = json.dumps({"model": PROFILE, "input": "Hello.", field: "missing"}).encode()
+        reply = shared.json_response(port, "POST", "/v1/audio/speech", 400, key, body, {"Content-Type": "application/json"})
+        error = reply.get("error") or {}
+        require(error.get("code") == code and error.get("param") == field, f"invalid {field} was not rejected")
+    speech(port, key, stream=stream, backend=backend, timeout=timeout)
 
 
 def candidate_platform():
@@ -136,18 +164,17 @@ def candidate_platform():
 
 def check_speech(executable, cache, expected, *, env=None, cwd=None, check_runner=None, cold_timeout=shared.START_TIMEOUT):
     print("cold speech launch", flush=True)
-    with shared.service(executable, cache, False, profile=PROFILE, api="speech", env=env, cwd=cwd, start_timeout=cold_timeout) as (port, key):
+    with shared.service(executable, cache, False, profile=None, api="speech", env=env, cwd=cwd) as (port, key):
+        exercise(port, key, stream=False, installed=False, timeout=cold_timeout)
         initial = inventory(cache, expected)
         print("cold inventory: 3 pinned Pocket model files verified", flush=True)
-        exercise(port, key, stream=False)
-        require(inventory(cache, expected) == initial, "model inventory changed after cold requests")
         print("cold public WAV and route checks passed", flush=True)
     require(inventory(cache, expected) == initial, "model inventory changed during cold shutdown")
     if check_runner is not None:
         check_runner()
     print("cold public listener released", flush=True)
     print("warm offline speech launch", flush=True)
-    with shared.service(executable, cache, True, profile=PROFILE, api="speech", env=env, cwd=cwd) as (port, key):
+    with shared.service(executable, cache, True, profile=None, api="speech", env=env, cwd=cwd) as (port, key):
         require(inventory(cache, expected) == initial, "model inventory changed after warm restart")
         exercise(port, key, stream=True)
         require(inventory(cache, expected) == initial, "model inventory changed after warm requests")
@@ -164,11 +191,15 @@ def main():
     parser.add_argument("--cache", required=True, type=Path)
     args = parser.parse_args()
     target = candidate_platform()
-    require(args.boubou.is_absolute(), "executable must be an absolute path")
+    require(args.boubou.is_absolute() and args.cache.is_absolute(), "executable and cache paths must be absolute")
     qwen = args.boubou.resolve(strict=True).parent / "qwen"
     expected = selected_models(shared.read_json(qwen / "models.json"))
+    if target == "darwin-arm64":
+        args.cache.mkdir(mode=0o700, exist_ok=True)
     cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
-    check_speech(args.boubou, cache, expected)
+    check_speech(args.boubou, cache, expected, env={**os.environ, "PATH": ""} if target == "darwin-arm64" else None)
+    if target == "darwin-arm64":
+        require(not (cache / "qwen/runtimes").exists(), "standalone Pocket cached a Python runner")
 
 
 if __name__ == "__main__":

@@ -46,8 +46,8 @@ pub struct Listen {
 
 impl Listen {
     /// The gateway's options. `offline` contacts no names service, as `--offline` promises no
-    /// network. `beside` is what `--apis` offers beside Realtime.
-    pub fn options(&self, offline: bool, beside: Beside) -> serve::Options {
+    /// network. `files` limits the file operations when `--apis` is present.
+    pub fn options(&self, offline: bool, files: Option<Beside>) -> serve::Options {
         serve::Options {
             port: self.port,
             local: self.local,
@@ -55,7 +55,7 @@ impl Listen {
             self_signed: self.self_signed || offline,
             headless: self.headless,
             lan: self.lan,
-            beside,
+            files,
             ink: ink(),
         }
     }

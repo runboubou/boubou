@@ -67,74 +67,60 @@ class CombinedSmoke(unittest.TestCase):
         with self.assertRaises(combined.SmokeError):
             combined.selected_models(pocket + [parakeet], platform_name="linux-arm64")
 
-    def test_linux_exercise_requires_parakeet_and_both_ready(self):
-        capability = {"profile_id": speech.PROFILE,
-                      "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": None, "tts": speech.PROFILE},
-                      "realtime": None, "speech": {"ready": True}, "transcription": {"ready": True}}
-        voices = {"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]}
-        def response(port, method, path, expected, key=None, **kwargs):
-            if expected == 401:
-                return {"error": {"code": "invalid_api_key"}}
-            if path == "/v1/capabilities":
-                return capability
-            if path == "/v1/models":
-                return {"data": [{"id": "boubou"}]}
-            if path == "/v1/audio/voices":
-                return voices
-            return {"error": {"code": "unsupported_profile"}}
-        with patch.object(shared, "json_response", side_effect=response), \
-             patch.object(shared, "http", return_value=(404, b"")), \
-             patch.object(speech, "speech") as synthesize, \
-             patch.object(shared, "transcribe") as transcribe:
-            checks = []
-            combined.exercise(1234, "secret", b"wav", stream=False,
-                              check_inventory=lambda: checks.append(True), stt="parakeet-tdt-0.6b-v3")
-            synthesize.assert_called_once_with(1234, "secret", stream=False)
-            transcribe.assert_called_once_with(1234, "secret", b"wav")
-            self.assertEqual(len(checks), 2)
-            for field in ("speech", "transcription"):
-                saved = capability[field]
-                capability[field] = {"ready": False}
-                with self.assertRaises(combined.SmokeError):
-                    combined.exercise(1234, "secret", b"wav", stream=True,
-                                      check_inventory=lambda: None, stt="parakeet-tdt-0.6b-v3")
-                capability[field] = saved
-            capability["components"]["stt"] = "whisper-large-v3-turbo"
-            with self.assertRaises(combined.SmokeError):
-                combined.exercise(1234, "secret", b"wav", stream=True,
-                                  check_inventory=lambda: None, stt="parakeet-tdt-0.6b-v3")
+    def test_both_file_models_are_discoverable_before_either_loads(self):
+        for host, backend, stt in [("linux-x64", "torch", "parakeet-tdt-0.6b-v3"),
+                                   ("darwin-arm64", "xn", "whisper-large-v3-turbo")]:
+            capability = {"service": "boubou", "selection": "request", "voice_registration": False,
+                          "realtime": None, "detection": None, "speech": {"model": speech.PROFILE},
+                          "transcription": {"model": stt}}
+            binding = {"id": backend, "loaded": False, "installed": False, "default_voice": "alba", "voices": ["alba"]}
+            model = {"id": speech.PROFILE, "capabilities": ["speech"], "loaded": {"speech": False},
+                     "operations": {"speech": {"default_backend": backend, "backends": [binding]}}}
+            models = [model, {"id": stt, "capabilities": ["transcription"], "loaded": {"transcription": False}}]
 
-    def test_exercise_requires_both_explicit_ready_capabilities(self):
-        capability = {"profile_id": speech.PROFILE,
-                      "components": {"stt": "whisper-large-v3-turbo", "llm": None, "tts": speech.PROFILE},
-                      "realtime": None, "speech": {"ready": True}, "transcription": {"ready": True}}
-        voices = {"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]}
-        def response(port, method, path, expected, key=None, **kwargs):
-            if expected == 401:
-                return {"error": {"code": "invalid_api_key"}}
-            if path == "/v1/capabilities":
-                return capability
-            if path == "/v1/models":
-                return {"data": [{"id": "boubou"}]}
-            if path == "/v1/audio/voices":
-                return voices
-            return {"error": {"code": "unsupported_profile"}}
-        with patch.object(shared, "json_response", side_effect=response), \
-             patch.object(shared, "http", return_value=(404, b"")), \
-             patch.object(speech, "speech") as synthesize, \
-             patch.object(shared, "transcribe") as transcribe:
-            checks = []
-            combined.exercise(1234, "secret", b"wav", stream=True, check_inventory=lambda: checks.append(True))
-            synthesize.assert_called_once_with(1234, "secret", stream=True)
-            transcribe.assert_called_once_with(1234, "secret", b"wav")
-            self.assertEqual(len(checks), 2)
-            for key, value in [("speech", {}), ("transcription", {}), ("realtime", "enabled")]:
-                with self.subTest(field=key):
-                    saved = capability[key]
-                    capability[key] = value
-                    with self.assertRaises(combined.SmokeError):
-                        combined.exercise(1234, "secret", b"wav", stream=False, check_inventory=lambda: None)
-                    capability[key] = saved
+            def respond(port, method, path, status, *args, **kwargs):
+                if status == 401:
+                    return {}
+                if path == "/v1/capabilities":
+                    return capability
+                if path == "/v1/models":
+                    return {"data": models}
+                if path == f"/v1/audio/voices?model={speech.PROFILE}":
+                    return {"voices": [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]}
+                if path == "/v1/audio/speech":
+                    if b'"voice"' in args[1]:
+                        return {"error": {"code": "invalid_request", "param": "voice"}}
+                    return {"error": {"code": "unsupported_backend", "param": "backend"}}
+                return {"error": {"code": "unsupported_profile"}}
+
+            def exercise():
+                speech.exercise(1234, "key", stream=False, installed=False, stt=stt)
+
+            with self.subTest(host=host), patch.object(speech, "candidate_platform", return_value=host), \
+                 patch.object(shared, "json_response", side_effect=respond), \
+                 patch.object(shared, "http", return_value=(404, b"")), patch.object(speech, "speech") as synthesize:
+                exercise()
+                for field, value in [("speech", {}), ("transcription", {"model": "other"}), ("realtime", {})]:
+                    with patch.dict(capability, {field: value}), self.assertRaises(combined.SmokeError):
+                        exercise()
+                with patch.dict(binding, loaded=True), self.assertRaises(combined.SmokeError):
+                    exercise()
+                with patch.dict(models[1]["loaded"], transcription=True), self.assertRaises(combined.SmokeError):
+                    exercise()
+                models.pop()
+                with self.assertRaises(combined.SmokeError):
+                    exercise()
+                synthesize.assert_called_once()
+
+    def test_the_recording_names_its_recognizer_and_requires_the_expected_words(self):
+        with patch.object(shared, "json_response", return_value={"text": "Hello. Dinner is ready."}) as send:
+            combined.transcribe(1234, "key", b"wav", "whisper-large-v3-turbo")
+            payload = send.call_args.args[5]
+            self.assertIn(b'name="model"\r\n\r\nwhisper-large-v3-turbo\r\n', payload)
+            self.assertIn(b'\r\n\r\nwav\r\n', payload)
+            send.return_value = {"text": "Hello."}
+            with self.assertRaises(combined.SmokeError):
+                combined.transcribe(1234, "key", b"wav", "parakeet-tdt-0.6b-v3")
 
 
 if __name__ == "__main__":

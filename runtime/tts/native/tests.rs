@@ -1,0 +1,66 @@
+use super::fixture;
+use super::*;
+use crate::{
+    models::catalog::{Model, POCKET},
+    workers::pool::Pool,
+};
+
+#[test]
+fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
+    if fixture::responding()? || crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let pool = Pool::new(PEAK);
+    let model = Model::Speech(&POCKET);
+    let launches = std::cell::Cell::new(0);
+    let begin = |text| {
+        let lease = pool.acquire_ready(
+            model,
+            PEAK,
+            || {
+                launches.set(launches.get() + 1);
+                fixture::start()
+            },
+            |s| ready(s, &|| Ok(())),
+        )?;
+        Reading::begin(lease, text)
+    };
+    for text in [
+        "clean",
+        "clean",
+        "dirty",
+        "exit",
+        "wrong job",
+        "failed",
+        "oversize",
+        "blocked",
+        "drop",
+    ] {
+        let mut reading = begin(text)?;
+        assert_eq!(reading.next_pcm(&|| Ok(()))?, Some([1, 2].as_slice()));
+        assert!(matches!(
+            begin("busy").err().unwrap().downcast_ref(),
+            Some(crate::workers::pool::Unavailable::Busy)
+        ));
+        if text == "clean" {
+            assert!(reading.next_pcm(&|| Ok(()))?.is_none());
+            assert!(pool.loaded(model));
+            assert_eq!(launches.get(), 1);
+            continue;
+        }
+        if text == "drop" {
+            drop(reading);
+        } else if text == "blocked" {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let result = reading.next_pcm(&|| {
+                ensure!(Instant::now() < deadline, crate::Cancelled);
+                Ok(())
+            });
+            assert!(result.unwrap_err().is::<crate::Cancelled>());
+        } else {
+            assert!(reading.next_pcm(&|| Ok(())).is_err(), "{text}");
+        }
+        assert!(!pool.loaded(model), "{text}");
+    }
+    Ok(())
+}

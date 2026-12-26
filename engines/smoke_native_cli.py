@@ -16,7 +16,7 @@ import tempfile
 import tomllib
 import unicodedata
 
-from build_runner import APP, HERE, TARGETS, tree_digest
+from build_runner import HERE, TARGETS, app_files, tree_digest
 import smoke_speech_api as pocket
 from smoke_transcription_api import SmokeError, require, service
 
@@ -57,11 +57,12 @@ def unpack(archive, destination, name):
             relative = "/".join(parts[1:])
             file = root.joinpath(*parts[1:])
             file.parent.mkdir(parents=True, exist_ok=True)
-            if relative == "boubou":
-                require(member.mode == 0o755, "boubou mode is not 0755")
+            executable = relative in ("boubou", "boubou-pocket")
+            if executable:
+                require(member.mode == 0o755, f"{relative} mode is not 0755")
             with tar.extractfile(member) as stream, file.open("xb") as output:
                 shutil.copyfileobj(stream, output)
-            if relative == "boubou":
+            if executable:
                 file.chmod(0o755)
             files.add(relative)
     parents = {parent.as_posix() for file in files for parent in Path(file).parents} - {"."}
@@ -83,8 +84,10 @@ def unpack(archive, destination, name):
 def verify(archive, destination, platform, version, source, manifest_digests=None):
     root, checksums = unpack(archive, destination, BUILD["native_name"](version, platform))
     required = {"boubou", "BUILD.json", "LICENSE", "THIRD_PARTY_NOTICES.txt", "qwen/runtime.json", "qwen/models.json"}
+    if platform == "darwin-arm64":
+        required.add("boubou-pocket")
     locked = {"LICENSE": ROOT / "LICENSE"}
-    for name in APP:
+    for name in app_files(platform):
         path = HERE / name
         for file in (p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]:
             locked[f"qwen/{file.relative_to(HERE).as_posix()}"] = file
@@ -116,9 +119,11 @@ def verify(archive, destination, platform, version, source, manifest_digests=Non
         "target": BUILD["NATIVE_TARGETS"][platform], "cargo_lock_sha256": sha256(ROOT / "Cargo.lock"),
         "binary_sha256": checksums["boubou"], "public_distribution_review": "pending",
     }
+    if platform == "darwin-arm64":
+        expected["pocket_sha256"] = checksums["boubou-pocket"]
     require(isinstance(build, dict) and all(build.get(key) == value for key, value in expected.items()),
             "native BUILD receipt mismatch")
-    mac_fields = {"rustc", "clang", "sdk", "signing", "notarization", "another_mac_acceptance", "profiles"}
+    mac_fields = {"rustc", "clang", "sdk", "signing", "notarization", "another_mac_acceptance", "profiles", "pocket_sha256"}
     if platform == "darwin-arm64":
         require(all(build.get(key) for key in mac_fields) and build["profiles"] == catalog(platform),
                 "macOS BUILD provenance or catalog mismatch")
@@ -169,11 +174,13 @@ def check_cli(executable, cwd, env, version, profiles):
 
 
 def check_offline(executable, cwd, env, cache):
-    runtime = json.loads((executable.parent / "qwen/runtime.json").read_bytes())
-    require((cache / "qwen/runtimes" / runtime["sha256"] / "installed/bin/python3").is_file(),
-            "expected an already installed runner in the warm cache")
-    for stream in (False, True):
-        with service(executable, cache, True, profile=pocket.PROFILE, api="speech", env=env, cwd=cwd) as (port, key):
+    worker = executable.with_name("boubou-pocket")
+    require(not worker.is_symlink() and worker.is_file() and os.access(worker, os.X_OK),
+            "missing native Pocket worker")
+    link = cwd / "boubou"
+    link.symlink_to(executable)
+    for command, stream in ((executable, False), (link, True)):
+        with service(command, cache, True, profile=None, api="speech", env=env, cwd=cwd) as (port, key):
             pocket.exercise(port, key, stream=stream)
         print(f"Offline {'restart PCM' if stream else 'WAV'} passed; listener released", flush=True)
 
@@ -216,9 +223,10 @@ def prepare(archive, destination, runner, platform, version, source, manifest_di
     require(not destination.is_relative_to(ROOT.resolve()), "destination must be outside the checkout")
     with tempfile.TemporaryDirectory(prefix=".boubou-native-", dir=parent) as temporary:
         root = verify(archive, Path(temporary), platform, version, source, manifest_digests)
-        runtime = json.loads((root / "qwen/runtime.json").read_bytes())
-        require(runner.is_file() and runner.stat().st_size == runtime["size"]
-                and sha256(runner) == runtime["sha256"], "runner size or SHA-256 mismatch")
+        if runner is not None:
+            runtime = json.loads((root / "qwen/runtime.json").read_bytes())
+            require(runner.is_file() and runner.stat().st_size == runtime["size"]
+                    and sha256(runner) == runtime["sha256"], "runner size or SHA-256 mismatch")
         root.rename(destination)
 
 
@@ -227,8 +235,9 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--manifest-sha256", nargs=2, metavar=("RUNTIME", "MODELS"))
     operations = parser.add_mutually_exclusive_group()
-    operations.add_argument("--offline-cache", type=Path, help="already warmed Mac runner and Pocket model cache")
-    operations.add_argument("--prepare-for-inference", nargs=2, type=Path, metavar=("DEST", "RUNNER"))
+    operations.add_argument("--offline-cache", type=Path, help="already warmed Pocket model cache on Apple Silicon")
+    operations.add_argument("--prepare-for-inference", nargs="+", type=Path, metavar="PATH",
+                            help="unpack to DEST and verify the optional Python RUNNER archive")
     operations.add_argument("--cold-linux-pocket", action="store_true")
     parser.add_argument("--archive-sha256")
     parser.add_argument("--binary-sha256")
@@ -248,7 +257,10 @@ def main():
     source = BUILD["output"]("git", "rev-parse", "HEAD")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if args.prepare_for_inference:
-        prepare(args.archive, *args.prepare_for_inference, platform, version, source, args.manifest_sha256)
+        destination, *runner = args.prepare_for_inference
+        if len(runner) > 1:
+            parser.error("--prepare-for-inference expects DEST [RUNNER]")
+        prepare(args.archive, destination, runner[0] if runner else None, platform, version, source, args.manifest_sha256)
         return
     with tempfile.TemporaryDirectory(prefix="boubou-native-") as temporary:
         work = Path(temporary).resolve()

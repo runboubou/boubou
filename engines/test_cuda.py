@@ -603,9 +603,7 @@ class EarlyStop(unittest.TestCase):
     def test_pocket(self):
         pocket = cuda.voice.local_module("pocket_speech")
         paths = [pocket.relative_path(uri).as_posix() for uri in (pocket.WEIGHTS, pocket.ALBA, pocket.TOKENIZER)]
-        for script in ("pocket_speech.py", "mac.py"):
-            with self.subTest(script=script):
-                self.check("pocket_tts", script, "serve-speech", paths)
+        self.check("pocket_tts", "pocket_speech.py", "serve-speech", paths)
 
     def test_the_previous_handler_returns(self):
         previous = signal.getsignal(signal.SIGTERM)

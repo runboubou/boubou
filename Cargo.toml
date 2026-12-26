@@ -1,5 +1,5 @@
 [workspace]
-members = ["runtime", "server", "cli", "game-link", "desktop"]
+members = ["runtime", "server", "cli", "game-link", "desktop", "engines/pocket"]
 resolver = "3"
 
 [workspace.package]

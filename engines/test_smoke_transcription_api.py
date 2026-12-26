@@ -115,7 +115,7 @@ class CandidatePlatform(unittest.TestCase):
         mac = {"sha256": digest, "size": len(data), "min_macos": "15.0"}
         linux = {"sha256": digest, "size": len(data), "min_glibc": "2.39"}
         with TemporaryDirectory() as directory:
-            cache = Path(directory)
+            cache = Path(directory).resolve()
             self.assertEqual(smoke.cold_cache(cache, mac), cache)
             self.assertEqual(smoke.cold_cache(cache, linux, platform="linux-x64"), cache)
             for runtime, platform in [(linux, "darwin-arm64"), (mac, "linux-x64"),

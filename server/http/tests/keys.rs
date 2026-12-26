@@ -181,7 +181,7 @@ fn a_key_file_without_read_access_is_not_called_damaged() {
         headless: true,
         lan: false,
         ink: Ink::default(),
-        beside: Beside::ALL,
+        files: None,
     };
     for (path, usual) in [(folder.join("lock"), 0o600), (folder.clone(), 0o700)] {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();

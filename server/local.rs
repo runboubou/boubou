@@ -1,5 +1,5 @@
 //! Both the menu and the CLI listen through the same gateway.
-use crate::http::{Beside, DEFAULT_PORT, Door, Options, Service};
+use crate::http::{DEFAULT_PORT, Door, Options, Service};
 use anyhow::Result;
 use boubou_runtime::Runtime;
 use std::{
@@ -37,7 +37,11 @@ fn claim(
 ) -> Result<Option<Door>> {
     while !stopped.load(Ordering::SeqCst) {
         if vacant(port) {
-            match Door::open(&loopback(port), cache, Service::Local(runtime.clone())) {
+            match Door::open(
+                &loopback(port),
+                cache,
+                Service::Local(runtime.clone(), None),
+            ) {
                 Err(error) if taken(&error) => {}
                 door => return door.map(Some),
             }
@@ -68,7 +72,7 @@ fn loopback(port: u16) -> Options {
         lan: false,
         require_key: false,
         self_signed: true,
-        beside: Beside::ALL,
+        files: None,
         ink: Default::default(),
     }
 }
@@ -93,16 +97,22 @@ fn running(port: u16) -> bool {
         return false;
     }
     use std::io::Read;
-    serde_json::from_reader::<_, serde_json::Value>(reply.take(65536))
-        .is_ok_and(|v| v["service"] == "boubou" && v["selection"] == "request")
+    serde_json::from_reader::<_, serde_json::Value>(reply.take(65536)).is_ok_and(|v| {
+        v["service"] == "boubou" && v["selection"] == "request" && v["realtime"].is_object()
+    })
 }
 
 pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBool) -> Result<()> {
     let runtime = Arc::new(Runtime::new(cache, offline));
-    let door = match Door::open(options, cache, Service::Local(runtime.clone())) {
+    let door = match Door::open(
+        options,
+        cache,
+        Service::Local(runtime.clone(), options.files),
+    ) {
         Ok(door) => door,
         Err(error)
-            if options.port == DEFAULT_PORT
+            if options.files.is_none()
+                && options.port == DEFAULT_PORT
                 && !options.require_key
                 && !options.lan
                 && !offline
@@ -143,7 +153,8 @@ mod tests {
     fn the_desktop_serves_once_the_other_boubou_closes() {
         let cache = std::env::temp_dir().join(format!("boubou-handover-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
-        let other = Door::open(&loopback(0), &cache, Service::Local(runtime.clone())).unwrap();
+        let other =
+            Door::open(&loopback(0), &cache, Service::Local(runtime.clone(), None)).unwrap();
         let port = port(&other);
         let mut other = Some(other);
         let door = claim(&cache, &runtime, port, &AtomicBool::new(false), || {
@@ -173,13 +184,15 @@ mod tests {
     }
 
     #[test]
-    fn desktop_service_is_discoverable_before_any_model_loads() {
+    fn the_default_probe_distinguishes_a_file_only_listener_before_model_load() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
-        let door = Door::open(&loopback(0), &cache, Service::Local(runtime)).unwrap();
-        assert!(running(port(&door)));
+        for files in [None, Some(crate::http::Beside::ALL)] {
+            let service = Service::Local(runtime.clone(), files);
+            let door = Door::open(&loopback(0), &cache, service).unwrap();
+            assert_eq!(running(port(&door)), files.is_none());
+        }
         assert!(!cache.join("qwen").exists());
-        drop(door);
         std::fs::remove_dir_all(cache).unwrap();
     }
 }

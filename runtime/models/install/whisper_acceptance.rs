@@ -102,7 +102,7 @@ fn check_routes(server: &Server, wav: &[u8]) {
         .timeout(Duration::from_secs(180))
         .build()
         .expect("cannot build local client");
-    let base = format!("http://{}", server.address);
+    let base = format!("http://{}", server.address().unwrap());
     let key = &server.endpoint().expect("missing private channel").key;
     for (method, path, authorized, wanted) in [
         (Method::POST, "/v1/audio/transcriptions", false, 403),
@@ -246,7 +246,7 @@ fn cold_and_warm_private_transcription() {
         expected,
         "inventory changed after cold request"
     );
-    let address = server.address;
+    let address = server.address().unwrap();
     drop(server);
     assert!(
         TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_err(),
@@ -268,7 +268,7 @@ fn cold_and_warm_private_transcription() {
         expected,
         "inventory changed after warm request"
     );
-    let address = server.address;
+    let address = server.address().unwrap();
     drop(server);
     assert!(
         TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_err(),

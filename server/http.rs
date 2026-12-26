@@ -73,7 +73,7 @@ const APP_ELSEWHERE: &str = "Web app, proxy or another device";
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
 const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
-                        Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
+                        Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate\r\n";
 /// The largest incoming WebSocket message on /v1/realtime. Far above a 20 ms
 /// frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
@@ -328,31 +328,22 @@ pub use boubou_runtime::models::install::TranscriptionBackend;
 
 /// The runners behind the public API and the operations each offers.
 pub(crate) enum Service {
-    Local(Arc<boubou_runtime::Runtime>),
+    Local(Arc<boubou_runtime::Runtime>, Option<Beside>),
     Modular(Api),
     Transcription(Api, TranscriptionBackend),
-    Speech(Api),
-    SpeechTranscription {
-        speech: Api,
-        transcription: Api,
-        backend: TranscriptionBackend,
-    },
 }
 
 impl Service {
     fn api(&self) -> Option<&Api> {
         match self {
-            Self::Local(_) => None,
-            Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => Some(api),
-            Self::SpeechTranscription { speech, .. } => Some(speech),
+            Self::Local(..) => None,
+            Self::Modular(api) | Self::Transcription(api, _) => Some(api),
         }
     }
 
-    /// Select once after authentication. The combined service sends only transcription
-    /// requests to the second runner. Discovery describes the entire service.
     fn fixed_api(&self, route: &Route) -> Result<&Api, Refusal> {
         match self {
-            Self::Local(_) => unreachable!("Local requests select their own model"),
+            Self::Local(..) => unreachable!("Local requests select their own model"),
             Self::Modular(api) => {
                 if !api.profile.beside.offers(route) {
                     return Err(Refusal::NotSelected);
@@ -368,28 +359,7 @@ impl Service {
                 Route::Voices | Route::Speech | Route::Realtime => Err(Refusal::TranscriptionOnly),
                 _ => Ok(api),
             },
-            Self::Speech(api) => match route {
-                Route::Transcriptions | Route::Realtime => Err(Refusal::SpeechOnly),
-                _ => Ok(api),
-            },
-            Self::SpeechTranscription {
-                speech,
-                transcription,
-                ..
-            } => match route {
-                Route::Realtime => Err(Refusal::SpeechTranscriptionOnly),
-                Route::Transcriptions => Ok(transcription),
-                _ => Ok(speech),
-            },
         }
-    }
-
-    fn runners(&self) -> impl Iterator<Item = &Api> {
-        let second = match self {
-            Self::SpeechTranscription { transcription, .. } => Some(transcription),
-            _ => None,
-        };
-        self.api().into_iter().chain(second)
     }
 
     fn private_voice(&self) -> bool {
@@ -397,15 +367,11 @@ impl Service {
     }
 
     fn id(&self) -> &'static str {
-        match self {
-            Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => api.profile.id,
-            Self::SpeechTranscription { speech, .. } => speech.profile.id,
-            Self::Local(_) => "local",
-        }
+        self.api().map_or("local", |api| api.profile.id)
     }
 }
 
-/// The file operations that a service with Realtime offers beside it.
+/// The file operations selected with `--apis`.
 #[derive(Clone, Copy)]
 pub struct Beside {
     pub speech: bool,
@@ -523,16 +489,6 @@ impl Api {
         result
     }
 
-    fn speech_capabilities(&self, state: &str) -> serde_json::Value {
-        let mut result = self.capabilities(state);
-        result["components"] = serde_json::json!({
-            "stt": null, "llm": null, "tts": crate::host::POCKET_SPEECH_PROFILE
-        });
-        result["transcription"] = serde_json::Value::Null;
-        result["realtime"] = serde_json::Value::Null;
-        result
-    }
-
     fn transcription_capabilities(
         &self,
         state: &str,
@@ -549,22 +505,6 @@ impl Api {
         allow_language_hint(&mut result);
         result["speech"] = serde_json::Value::Null;
         result["realtime"] = serde_json::Value::Null;
-        result
-    }
-
-    fn combined_capabilities(
-        &self,
-        transcription: &Api,
-        state: &str,
-        backend: TranscriptionBackend,
-    ) -> serde_json::Value {
-        let mut result = self.speech_capabilities(state);
-        let transcription = transcription.transcription_capabilities(state, backend);
-        result["components"]["stt"] = transcription["components"]["stt"].clone();
-        result["transcription"] = transcription["transcription"].clone();
-        if result["speech"]["ready"] != true || result["transcription"]["ready"] != true {
-            result["state"] = "unavailable".into();
-        }
         result
     }
 
@@ -794,7 +734,7 @@ impl Drop for Seat {
     fn drop(&mut self) {
         let desk = &self.0;
         let service = desk.service();
-        let confirms = service.runners().any(|api| api.confirms_idle);
+        let confirms = service.api().is_some_and(|api| api.confirms_idle);
         desk.settling.store(confirms, Ordering::SeqCst);
         desk.visiting.store(false, Ordering::SeqCst);
         if !confirms {
@@ -805,7 +745,7 @@ impl Drop for Seat {
         let waiting = thread::Builder::new()
             .name("runner handoff".into())
             .spawn(move || {
-                for api in service.runners().filter(|api| api.confirms_idle) {
+                if let Some(api) = service.api().filter(|api| api.confirms_idle) {
                     api.settle(&settling.closing, &settling.ink);
                 }
                 settling.vacate();
@@ -832,8 +772,8 @@ pub struct Options {
     pub headless: bool,
     /// With `headless`, also listen on this computer's private network address.
     pub lan: bool,
-    /// The file operations offered beside Realtime.
-    pub beside: Beside,
+    /// Without an explicit filter the local service offers all its operations.
+    pub files: Option<Beside>,
     /// Styles for what the gateway reports on stderr.
     pub ink: Ink,
 }
@@ -1164,14 +1104,7 @@ impl Door {
     pub(crate) fn open(options: &Options, cache: &Path, service: Service) -> Result<Self> {
         // A service listens on loopback only unless asked, so it needs no certificate or names
         // lookup.
-        let headless = options.headless
-            || matches!(
-                service,
-                Service::Local(_)
-                    | Service::Transcription(_, _)
-                    | Service::Speech(_)
-                    | Service::SpeechTranscription { .. }
-            );
+        let headless = options.headless || !matches!(service, Service::Modular(_));
         let network = options.network(headless)?;
         let profile = service.id();
         let mut door = Self::bind(
@@ -1406,7 +1339,7 @@ impl Door {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let until = Instant::now() + CONFIRMING;
-        for api in service.runners().filter(|api| api.confirms_idle) {
+        if let Some(api) = service.api().filter(|api| api.confirms_idle) {
             while !api.idle(stopped, until).unwrap_or(false) {
                 check()?;
                 ensure!(
@@ -2043,8 +1976,6 @@ enum Refusal {
     InvalidKey,
     AmbiguousCredentials,
     TranscriptionOnly,
-    SpeechOnly,
-    SpeechTranscriptionOnly,
     NotSelected,
     Busy,
     VoiceUnavailable,
@@ -2124,16 +2055,6 @@ impl Refusal {
                 "400 Bad Request",
                 "unsupported_profile",
                 "This service only supports file transcription. Restart boubou serve without --apis transcription to use speech or Realtime.",
-            ),
-            Self::SpeechOnly => (
-                "400 Bad Request",
-                "unsupported_profile",
-                "This service only supports speech. Restart boubou serve without --apis speech to use transcription or Realtime.",
-            ),
-            Self::SpeechTranscriptionOnly => (
-                "400 Bad Request",
-                "unsupported_profile",
-                "This service only supports speech and file transcription. Restart boubou serve without --apis to use Realtime.",
             ),
             Self::NotSelected => (
                 "400 Bad Request",
@@ -2298,7 +2219,7 @@ fn answer(
             }
             Ok(())
         };
-        let extra = matches!(&*service, Service::Local(_));
+        let extra = matches!(&*service, Service::Local(_, None));
         let selected = match (extra, path, method) {
             (true, "/v1/audio/voices", "OPTIONS") => return preflight(&mut stream, "GET, POST"),
             (true, "/v1/audio/voices", "POST") => Some(("POST", Route::Speech)),
@@ -2332,12 +2253,18 @@ fn answer(
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
         };
-        if let Service::Local(runtime) = &*service {
+        if let Service::Local(runtime, files) = &*service {
+            if files
+                .is_some_and(|allowed| !allowed.offers(&route) || matches!(route, Route::Realtime))
+            {
+                return refuse(Refusal::NotSelected, &mut stream);
+            }
             if desk.closing() {
                 return refuse(Refusal::ShuttingDown, &mut stream);
             }
             let response = requests::Request {
                 runtime,
+                files: *files,
                 desk,
                 socket,
                 parsed: &parsed,
@@ -2366,17 +2293,11 @@ fn answer(
                     "idle"
                 };
                 let capabilities = match &*service {
-                    Service::Local(_) => unreachable!(),
+                    Service::Local(..) => unreachable!(),
                     Service::Modular(api) => api.capabilities(state),
                     Service::Transcription(api, backend) => {
                         api.transcription_capabilities(state, *backend)
                     }
-                    Service::Speech(api) => api.speech_capabilities(state),
-                    Service::SpeechTranscription {
-                        speech,
-                        transcription,
-                        backend,
-                    } => speech.combined_capabilities(transcription, state, *backend),
                 };
                 return json(&capabilities.to_string());
             }

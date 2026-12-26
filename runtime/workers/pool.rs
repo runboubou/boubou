@@ -146,8 +146,14 @@ impl Pool {
         self.entries
             .lock()
             .unwrap()
-            .get(&model)
-            .is_some_and(|e| e.loaded)
+            .get_mut(&model)
+            .is_some_and(|e| {
+                #[cfg(unix)]
+                if e.idle.as_mut().is_some_and(|(worker, _)| worker.finished()) {
+                    return false;
+                }
+                e.loaded
+            })
     }
 
     /// Keep the reservation while the process and its descendants are shutting down.
@@ -245,6 +251,16 @@ impl Pool {
         bytes: u64,
         launch: impl FnOnce() -> Result<Server>,
     ) -> Result<Lease<'_>> {
+        self.acquire_ready(model, bytes, launch, |_| Ok(()))
+    }
+
+    pub(crate) fn acquire_ready(
+        &self,
+        model: Model,
+        bytes: u64,
+        launch: impl FnOnce() -> Result<Server>,
+        ready: impl FnOnce(&Server) -> Result<()>,
+    ) -> Result<Lease<'_>> {
         self.reap();
         let mut worker = loop {
             let mut entries = self.entries.lock().unwrap();
@@ -289,6 +305,10 @@ impl Pool {
                 self.stop(model, stale)?;
             }
             let started = launch().inspect_err(|_| self.forget(model))?;
+            if let Err(error) = ready(&started) {
+                self.retire(model, started);
+                return Err(error);
+            }
             let mut entries = self.entries.lock().unwrap();
             let entry = entries.get_mut(&model).unwrap();
             entry.loaded = true;
@@ -371,11 +391,16 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    const SPEECH: Model = Model::Speech(&crate::models::catalog::POCKET);
+    #[cfg(windows)]
+    const SPEECH: Model = Model::Speech;
+
     #[test]
     fn delayed_exit_blocks_replacement_and_holds_capacity_only_until_confirmed() {
         for expire in [false, true] {
             let pool = Pool::new(8);
-            let model = Model::Speech;
+            let model = SPEECH;
             pool.entries.lock().unwrap().insert(
                 model,
                 Entry {
@@ -427,10 +452,10 @@ mod tests {
                 .err()
                 .unwrap()
         };
-        let failed = pool.acquire(Model::Speech, 5, || {
-            assert!(!pool.loaded(Model::Speech));
+        let failed = pool.acquire(SPEECH, 5, || {
+            assert!(!pool.loaded(SPEECH));
             assert!(matches!(
-                refused(Model::Speech, 5).downcast_ref(),
+                refused(SPEECH, 5).downcast_ref(),
                 Some(Unavailable::Busy)
             ));
             assert!(matches!(

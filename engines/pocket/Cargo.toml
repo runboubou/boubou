@@ -1,0 +1,27 @@
+[package]
+name = "boubou-pocket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Isolated Pocket TTS inference for Apple silicon."
+
+[[bin]]
+name = "boubou-pocket"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+data-encoding = "2"
+fancy-regex = "0.17"
+safetensors = "0.7"
+serde_json.workspace = true
+sha2.workspace = true
+# Same engine and tensor implementation as Kyutai's Rust CLI. hf enables the
+# local tokenizer only. Leave the Hub client, server and voice encoder off.
+ptts = { git = "https://github.com/gabrieldemarmiesse/xn-ptts", rev = "7efa26973f81bba42cf2ace8da2c1eb9b605d54d", features = ["hf"] }
+xn = "=0.2.12"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+xn = { version = "=0.2.12", features = ["accelerate"] }

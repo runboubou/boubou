@@ -189,6 +189,30 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         .find(|entry| entry["id"] == "pocket-tts:english_2026-10")
         .unwrap();
     assert_eq!(pocket["installed"]["speech"], false);
+    let backend = if cfg!(target_os = "macos") {
+        "xn"
+    } else {
+        "torch"
+    };
+    let speech = &pocket["operations"]["speech"];
+    assert_eq!(speech["default_backend"], backend);
+    let binding = &speech["backends"][0];
+    assert_eq!(binding["id"], backend);
+    assert_eq!(binding["installed"], false);
+    assert_eq!(binding["loaded"], false);
+    assert_eq!(binding["default_voice"], "alba");
+    let voices = format!(
+        "GET /v1/audio/voices?model={}&backend={backend}",
+        pocket["id"].as_str().unwrap()
+    );
+    let (status, offered) = server.send(&voices, &auth, b"");
+    assert_eq!(status, 200);
+    assert_eq!(offered["voices"][0]["id"], binding["default_voice"]);
+    refused(
+        server.send(&format!("{voices}&backend={backend}"), &auth, b""),
+        400,
+        "invalid_request",
+    );
     assert_eq!(pocket["loaded"]["realtime"], false);
     assert_eq!(pocket["realtime_voices"][0], "alba");
     let cloner = ids.contains(&"qwen3-tts:0.6b-base");
@@ -262,6 +286,52 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(cache, ["serve"]);
+}
+
+#[test]
+fn speech_refuses_invalid_fields_before_preparation() {
+    let server = Server::start("invalid-speech");
+    for (fields, param, code) in [
+        (r#""backend":"missing""#, "backend", "unsupported_backend"),
+        (r#""backend":null"#, "backend", "invalid_request"),
+        (
+            r#""backend":"other","backend":"xn","stream":true"#,
+            "backend",
+            "invalid_request",
+        ),
+        (r#""voice":"default""#, "voice", "invalid_request"),
+        (r#""voice":"other""#, "voice", "invalid_request"),
+        (
+            r#""response_format":"mp3""#,
+            "response_format",
+            "invalid_request",
+        ),
+        (r#""stream":1"#, "stream", "invalid_request"),
+        (r#""speed":2"#, "speed", "invalid_request"),
+        (r#""tts_backend":"xn""#, "tts_backend", "invalid_request"),
+    ] {
+        let body = format!(r#"{{"model":"pocket-tts:english_2026-10","input":"Read.",{fields}}}"#);
+        let reply = server.post(
+            "/v1/audio/speech",
+            &server.bearer(),
+            "application/json",
+            body.as_bytes(),
+        );
+        assert_eq!(reply.1["error"]["param"], param, "{fields}");
+        refused(reply, 400, code);
+    }
+    let valid = br#"{"model":"pocket-tts:english_2026-10","input":"Read."}"#;
+    refused(
+        server.post(
+            "/v1/audio/speech?backend=xn",
+            &server.bearer(),
+            "application/json",
+            valid,
+        ),
+        400,
+        "invalid_request",
+    );
+    assert!(!server.cache().join("qwen").exists());
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

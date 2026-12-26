@@ -1,28 +1,26 @@
 use super::*;
+use boubou_runtime::{Runtime, models::catalog::Model};
 use serde_json::Value;
 
 /// The Windows voice API answers the same list in `engines/windows/test_speech_api.py`.
 #[test]
 fn the_gateway_answers_the_shared_requests() {
     let requests: Vec<Value> = serde_json::from_str(include_str!("../vectors.json")).unwrap();
-    let api = || offers("127.0.0.1:1".parse().unwrap()).unwrap();
-    let services = [
-        ("speech", Service::Speech(api())),
-        (
-            "transcription",
-            Service::Transcription(api(), TranscriptionBackend::Parakeet),
-        ),
-        (
-            "speech,transcription",
-            Service::SpeechTranscription {
-                speech: api(),
-                transcription: api(),
-                backend: TranscriptionBackend::Parakeet,
-            },
-        ),
-    ];
-    for (apis, service) in services {
+    for apis in ["speech", "transcription", "speech,transcription"] {
         let cache = cache();
+        let service = if apis == "transcription" {
+            let api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+            Service::Transcription(api, TranscriptionBackend::Parakeet)
+        } else {
+            let runtime = Arc::new(Runtime::new(&cache, true));
+            Service::Local(
+                runtime,
+                Some(Beside {
+                    speech: true,
+                    transcription: apis.contains("transcription"),
+                }),
+            )
+        };
         let _door = Door::bind(0, &cache, None, service, None, true, true, Ink::default()).unwrap();
         let links = &_door.links;
         fs::remove_dir_all(cache).unwrap();
@@ -58,7 +56,21 @@ fn the_gateway_answers_the_shared_requests() {
             }
             let body: Value = serde_json::from_str(body).unwrap();
             if let Some(expected) = sent.get("body") {
-                assert_eq!(&body, expected, "{case}");
+                if apis == "transcription" {
+                    assert_eq!(&body, expected, "{case}");
+                } else {
+                    // The local service lists the individual models, without a profile alias.
+                    let models = body["data"].as_array().unwrap();
+                    let mut ids = vec![boubou_runtime::models::POCKET_SPEECH_PROFILE];
+                    if apis.contains("transcription") {
+                        ids.push(Model::Transcription.id());
+                    }
+                    assert_eq!(models.len(), ids.len());
+                    for (model, id) in models.iter().zip(ids) {
+                        assert_eq!(model["id"], id);
+                        assert!(model.get("realtime_voices").is_none());
+                    }
+                }
             } else {
                 assert_eq!(body["error"]["code"], sent["error"]["code"], "{case}");
                 assert_eq!(body["error"]["type"], sent["error"]["type"], "{case}");

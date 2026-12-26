@@ -1,192 +1,76 @@
 use super::*;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn linux_combined_inventory_and_host_guards() -> Result<()> {
-    let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
-    let mut records = pocket_speech_manifest_fixture();
-    records.retain(|record| record["components"] != json!(["stt"]));
-    records.push(
-        json!({"path": PARAKEET_ASSET, "url": "https://example.invalid/model",
-            "size": 1, "sha256": "a".repeat(64), "profiles": owners, "components": ["stt"]}),
-    );
-    let parse = |values: &[serde_json::Value]| -> Result<Vec<ModelFile>> {
-        Ok(serde_json::from_value(json!(values))?)
-    };
-    let files = parse(&records)?;
-    let selected = selected_model_files(&files, &owners, Preparation::LinuxSpeechTranscription)?;
-    assert_eq!(selected.len(), 4);
-    assert_eq!(selected[3].path, Path::new(PARAKEET_ASSET));
-    assert!(selected[..3].iter().all(|f| f.path != selected[3].path));
-    let mut with_readme = records.clone();
-    let mut readme = records.last().unwrap().clone();
-    readme["path"] = json!(Path::new(PARAKEET_ASSET).with_file_name("README.md"));
-    with_readme.push(readme);
-    let parakeet = |records: &[serde_json::Value]| -> Result<usize> {
-        Ok(selected_model_files(&parse(records)?, &owners, Preparation::ParakeetOnly)?.len())
-    };
-    assert_eq!(parakeet(&with_readme)?, 1);
-    with_readme.remove(records.len() - 1);
-    assert_eq!(
-        parakeet(&with_readme).unwrap_err().to_string(),
-        "Missing Parakeet asset"
-    );
-    with_readme.last_mut().unwrap()["components"] = json!(["stt", "tts"]);
-    assert_eq!(
-        parakeet(&with_readme).unwrap_err().to_string(),
-        "Invalid Parakeet component tags"
-    );
-    for index in [0, records.len() - 1] {
-        let mut missing = records.clone();
-        missing.remove(index);
-        assert!(
-            selected_model_files(
-                &parse(&missing)?,
-                &owners,
-                Preparation::LinuxSpeechTranscription
-            )
-            .is_err()
-        );
-        let mut duplicate = records.clone();
-        duplicate.push(duplicate[index].clone());
-        assert!(
-            selected_model_files(
-                &parse(&duplicate)?,
-                &owners,
-                Preparation::LinuxSpeechTranscription
-            )
-            .is_err()
-        );
-        let mut forged = records.clone();
-        forged[index]["path"] = json!("hub/forged");
-        assert!(
-            selected_model_files(
-                &parse(&forged)?,
-                &owners,
-                Preparation::LinuxSpeechTranscription
-            )
-            .is_err()
-        );
-        let mut wrong = records.clone();
-        wrong[index]["components"] = json!(["llm"]);
-        assert!(
-            selected_model_files(
-                &parse(&wrong)?,
-                &owners,
-                Preparation::LinuxSpeechTranscription
-            )
-            .is_err()
-        );
+fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
     }
-    let mut extra = records.clone();
-    extra.push(json!({"path":"hub/extra", "url":"", "size":1, "sha256":"x", "profiles":owners, "components":["stt"]}));
-    assert!(
-        selected_model_files(
-            &parse(&extra)?,
-            &owners,
-            Preparation::LinuxSpeechTranscription
-        )
-        .is_err()
-    );
-    assert!(
-        selected_model_files(
-            &files,
-            &["other".into()],
-            Preparation::LinuxSpeechTranscription
-        )
-        .is_err()
-    );
-    check_linux_requirements(
-        "2.39",
-        "580.65.06",
-        Preparation::LinuxSpeechTranscription,
-        (2, 39, 0),
-        || panic!("driver must not be checked"),
-    )?;
-    assert!(
-        check_linux_requirements(
-            "2.39",
-            "580.65.06",
-            Preparation::LinuxSpeechTranscription,
-            (2, 38, 0),
-            || panic!("glibc first")
-        )
-        .is_err()
-    );
-    let mac = Host::Mac {
-        min_macos: "15".into(),
+    let cache = env::temp_dir().join(format!("boubou-speech-lock-{}", std::process::id()));
+    let inventory = Inventory::new(&cache);
+    let prepare = || {
+        inventory
+            .speech_files(
+                &crate::models::catalog::POCKET,
+                true,
+                std::time::Duration::ZERO,
+                &|| Ok(()),
+            )
+            .unwrap_err()
     };
-    let linux = Host::Cuda {
-        min_nvidia_driver: "580.65.06".into(),
-        min_glibc: "2.39".into(),
-    };
-    assert!(check_selection_host(&mac, Preparation::LinuxSpeechTranscription).is_err());
-    check_selection_host(&linux, Preparation::LinuxSpeechTranscription)?;
-    assert!(check_selection_host(&linux, Preparation::SpeechTranscription).is_err());
+    let held = assets::preparation_lock(&cache.join("qwen"))?;
+    assert!(matches!(
+        prepare().downcast_ref(),
+        Some(crate::workers::pool::Unavailable::Busy)
+    ));
+    drop(held);
+    assert!(matches!(
+        prepare().downcast_ref(),
+        Some(crate::tts::SpeechError::MissingFiles)
+    ));
+    fs::remove_dir_all(cache)?;
     Ok(())
 }
 
 #[test]
-fn linux_combined_verifies_both_partitions_offline() -> Result<()> {
-    let dir = env::temp_dir().join(format!("boubou-linux-combined-{}", std::process::id()));
+fn linux_verifies_only_the_requested_component_offline() -> Result<()> {
+    let dir = env::temp_dir().join(format!("boubou-linux-files-{}", std::process::id()));
     fs::create_dir(&dir)?;
     let result = (|| -> Result<()> {
         let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
         let mut records = pocket_speech_manifest_fixture();
         records.retain(|record| record["components"] != json!(["stt"]));
-        records.push(json!({"path": PARAKEET_ASSET, "url": "https://example.invalid/model",
-                "size": 1, "sha256": assets::sha256(&b"a"[..], None)?, "profiles": owners, "components": ["stt"]}));
+        records.push(
+            json!({"path": PARAKEET_ASSET, "url": "https://example.invalid/model",
+            "size": 1, "profiles": owners, "components": ["stt"]}),
+        );
         let digest = assets::sha256(&b"a"[..], None)?;
         for record in &mut records {
             record["sha256"] = json!(digest);
         }
         let files: Vec<ModelFile> = serde_json::from_value(json!(records))?;
-        let selected =
-            selected_model_files(&files, &owners, Preparation::LinuxSpeechTranscription)?;
-        for file in &selected {
+        let verify = |mode| {
+            let selected = selected_model_files(&files, &owners, mode)?;
+            verified_model_paths(&owners, &dir, &files, &selected, true, mode)
+        };
+        let path = dir.join(PARAKEET_ASSET);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"a")?;
+        assert_eq!(
+            verify(Preparation::ParakeetOnly)?,
+            [PathBuf::from(PARAKEET_ASSET)]
+        );
+        assert!(verify(Preparation::PocketSpeech).is_err());
+        for file in selected_model_files(&files, &owners, Preparation::PocketSpeech)? {
             let path = dir.join(&file.path);
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, b"a")?;
         }
-        assert_eq!(
-            verified_model_paths(
-                &owners,
-                &dir,
-                &files,
-                &selected,
-                true,
-                Preparation::LinuxSpeechTranscription
-            )?
-            .len(),
-            4
-        );
-        for index in [0, 3] {
-            let path = dir.join(&selected[index].path);
-            fs::write(&path, b"b")?;
-            assert!(
-                verified_model_paths(
-                    &owners,
-                    &dir,
-                    &files,
-                    &selected,
-                    true,
-                    Preparation::LinuxSpeechTranscription
-                )
-                .is_err()
-            );
-            fs::remove_file(&path)?;
-            assert!(
-                verified_model_paths(
-                    &owners,
-                    &dir,
-                    &files,
-                    &selected,
-                    true,
-                    Preparation::LinuxSpeechTranscription
-                )
-                .is_err()
-            );
-            fs::write(&path, b"a")?;
-        }
+        fs::write(&path, b"b")?;
+        assert!(verify(Preparation::ParakeetOnly).is_err());
+        assert_eq!(verify(Preparation::PocketSpeech)?.len(), 3);
+        fs::remove_file(path)?;
+        assert!(verify(Preparation::ParakeetOnly).is_err());
         Ok(())
     })();
     fs::remove_dir_all(dir)?;
@@ -384,134 +268,6 @@ fn whisper_manifest_fixture() -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn speech_transcription_selection_and_offline_verification() -> Result<()> {
-    let dir = env::temp_dir().join(format!("boubou-combined-verified-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let root = dir.join("qwen");
-    let result = (|| -> Result<()> {
-        let mut records = pocket_speech_manifest_fixture();
-        records.extend(whisper_manifest_fixture());
-        let digest = assets::sha256(&b"a"[..], None)?;
-        for record in &mut records {
-            record["sha256"] = json!(digest);
-        }
-        let parse = |values: &[serde_json::Value]| -> Result<Vec<ModelFile>> {
-            Ok(serde_json::from_value(json!(values))?)
-        };
-        let files = parse(&records)?;
-        let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
-        let whisper_owners = vec![WHISPER_PROFILE.to_owned()];
-        let pocket = selected_model_files(&files, &owners, Preparation::PocketSpeech)?;
-        let whisper = selected_model_files(&files, &whisper_owners, Preparation::WhisperOnly)?;
-        let combined = selected_model_files(&files, &owners, Preparation::SpeechTranscription)?;
-        assert_eq!(pocket.len(), 3);
-        assert_eq!(whisper.len(), 10);
-        assert_eq!(combined.len(), 13);
-        assert!(
-            combined[..3]
-                .iter()
-                .zip(&pocket)
-                .all(|(a, b)| std::ptr::eq(*a, *b))
-        );
-        assert!(
-            combined[3..]
-                .iter()
-                .zip(&whisper)
-                .all(|(a, b)| std::ptr::eq(*a, *b))
-        );
-        assert!(
-            pocket
-                .iter()
-                .all(|a| whisper.iter().all(|b| a.path != b.path))
-        );
-        for bad in [
-            vec![],
-            vec![WHISPER_PROFILE.to_owned()],
-            vec![owners[0].clone(), "other".into()],
-        ] {
-            assert!(selected_model_files(&files, &bad, Preparation::SpeechTranscription).is_err());
-        }
-        for index in [0, pocket_speech_manifest_fixture().len()] {
-            let mut missing = records.clone();
-            missing.remove(index);
-            assert!(
-                selected_model_files(&parse(&missing)?, &owners, Preparation::SpeechTranscription)
-                    .is_err()
-            );
-            let mut wrong_tag = records.clone();
-            wrong_tag[index]["components"] = json!(["llm"]);
-            assert!(
-                selected_model_files(
-                    &parse(&wrong_tag)?,
-                    &owners,
-                    Preparation::SpeechTranscription
-                )
-                .is_err()
-            );
-            let mut duplicate = records.clone();
-            duplicate.push(duplicate[index].clone());
-            assert!(
-                selected_model_files(
-                    &parse(&duplicate)?,
-                    &owners,
-                    Preparation::SpeechTranscription
-                )
-                .is_err()
-            );
-        }
-        for (owner, component) in [(POCKET_SPEECH_PROFILE, "tts"), (WHISPER_PROFILE, "stt")] {
-            let mut extra = records.clone();
-            extra.push(json!({
-                "path": format!("hub/extra/{component}"), "url": "", "size": 0, "sha256": "",
-                "profiles": [owner], "components": [component]
-            }));
-            assert!(
-                selected_model_files(&parse(&extra)?, &owners, Preparation::SpeechTranscription)
-                    .is_err()
-            );
-        }
-        for file in &combined {
-            let path = root.join(&file.path);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, b"a")?;
-        }
-        prefetch_models(&combined, &root, true)?;
-        let verify = || {
-            verified_model_paths(
-                &owners,
-                &root,
-                &files,
-                &combined,
-                true,
-                Preparation::SpeechTranscription,
-            )
-        };
-        let paths = verify()?;
-        assert_eq!(
-            paths,
-            combined.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
-        );
-        for file in files
-            .iter()
-            .filter(|file| !combined.iter().any(|f| std::ptr::eq(*f, *file)))
-        {
-            assert!(!root.join(&file.path).exists());
-        }
-        for index in [0, 3] {
-            fs::write(root.join(&paths[index]), b"b")?;
-            assert!(verify().is_err());
-            fs::write(root.join(&paths[index]), b"a")?;
-            fs::remove_file(root.join(&paths[index]))?;
-            assert!(verify().is_err());
-            fs::write(root.join(&paths[index]), b"a")?;
-        }
-        Ok(())
-    })();
-    fs::remove_dir_all(dir)?;
-    result
-}
-
-#[test]
 fn whisper_inventory_selection_is_pin_bounded_and_fail_closed() -> Result<()> {
     let owner = "qwen3-tts:0.6b-customvoice-whisper".to_owned();
     let owners = vec![owner.clone()];
@@ -638,13 +394,11 @@ fn whisper_selection_requires_a_mac_runner_manifest() -> Result<()> {
         min_glibc: "1".into(),
     };
     check_selection_host(&mac, Preparation::WhisperOnly)?;
-    check_selection_host(&mac, Preparation::PocketSpeech)?;
-    check_selection_host(&mac, Preparation::SpeechTranscription)?;
+    assert!(check_selection_host(&mac, Preparation::PocketSpeech).is_err());
     check_selection_host(&mac, Preparation::Full)?;
     check_selection_host(&cuda, Preparation::Full)?;
     assert!(check_selection_host(&cuda, Preparation::WhisperOnly).is_err());
     check_selection_host(&cuda, Preparation::PocketSpeech)?;
-    assert!(check_selection_host(&cuda, Preparation::SpeechTranscription).is_err());
     Ok(())
 }
 
