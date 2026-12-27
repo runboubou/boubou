@@ -175,7 +175,10 @@ impl Session {
         Ok(models)
     }
 
-    fn new(models: Selection, mode: Mode, jobs: Jobs) -> Self {
+    fn new(mut models: Selection, mode: Mode, jobs: Jobs) -> Self {
+        if mode == Mode::Public && models.stt.is_some() {
+            models.vad.get_or_insert(&crate::models::catalog::EARSHOT);
+        }
         let mut state = State {
             id: id("session"),
             mode,

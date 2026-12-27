@@ -32,7 +32,10 @@ impl Model {
     pub(super) fn load(path: &Path, maximum: u32, billions: u32, cuda: bool) -> Result<Self> {
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
-        let options = LlamaModelParams::default();
+        // CUDA can reclaim the GGUF mapping after upload. CPU repacks
+        // weights, and Metal can unwire mapped pages after a long pause
+        // without reducing RSS. Use ordinary, chargeable RAM on both.
+        let options = LlamaModelParams::default().with_use_mmap(cuda);
         let accelerated = cfg!(all(target_os = "macos", target_arch = "aarch64")) || cuda;
         let options = if accelerated {
             let name = if cuda { "CUDA" } else { "MTL" };
@@ -45,11 +48,16 @@ impl Model {
                 .with_devices(&[gpu.index])?
                 .with_n_gpu_layers(u32::MAX)
         } else {
-            // CPU kernels repack weights. Keeping the original GGUF mapped
-            // as well can put a 27B process over its memory reservation.
-            options.with_n_gpu_layers(0).with_use_mmap(false)
+            options.with_n_gpu_layers(0)
         };
         let weights = LlamaModel::load_from_file(&backend, path, &options)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ensure!(
+            list_llama_ggml_backend_devices()
+                .iter()
+                .any(|gpu| gpu.backend == "MTL" && gpu.memory_free < gpu.memory_total),
+            "Metal did not allocate the weights"
+        );
         ensure!(
             weights.meta_val_str("general.architecture")? == "qwen35"
                 && weights.meta_val_str("general.size_label")? == format!("{billions}B")

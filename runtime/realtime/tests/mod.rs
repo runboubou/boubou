@@ -67,6 +67,14 @@ impl Driver {
         for (key, value) in selection.fields().as_object().unwrap() {
             assert_eq!(session[key], *value);
         }
+        if selection.vad.is_none() {
+            if mode == Mode::Public && selection.stt.is_some() {
+                assert_eq!(session["vad"], crate::models::DETECTOR);
+                assert_eq!(session["vad_backend"], "earshot");
+            } else {
+                assert!(session.get("vad").is_none());
+            }
+        }
         driver
     }
 

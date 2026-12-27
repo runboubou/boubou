@@ -164,7 +164,7 @@ fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
             .any(|note| note.ends_with("Display name"))
     );
 
-    hello["voices"] = json!({});
+    hello.as_object_mut().unwrap().remove("voices");
     let game = Game::with_hello(vec![], hello);
     let selected = game.link.epoch.unwrap().choice.unwrap().tts.unwrap();
     assert_eq!(

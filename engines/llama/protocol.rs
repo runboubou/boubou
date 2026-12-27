@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub fn ready(cuda: bool) -> &'static [u8] {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        concat!("llama/4 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes()
+        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes()
     } else if cuda {
         concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " cuda\n").as_bytes()
     } else {

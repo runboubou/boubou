@@ -1,4 +1,4 @@
-use super::*;
+use super::{shared_folder::welcomed, *};
 
 #[test]
 fn desktop_lease_tracks_same_folder_epochs_and_waits_for_retirement() {
@@ -350,7 +350,9 @@ fn owned(loading: bool) -> (Mailbox, Mailbox, Game, Scripted) {
         ..Scripted::default()
     };
     a.app(&[hello("k3h9x0qa")]);
-    let welcome = until(&mut game, &mut host, &a, |m| m["t"] == "welcome");
+    let welcome = until(&mut game, &mut host, &a, |m| {
+        m["t"] == "welcome" && (loading || m["text"] == true)
+    });
     a.app(&[status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap())]);
     game.tick_with(&mut host, false).unwrap();
     assert_eq!(game.reserved(), Some("k3h9x0qa"));
@@ -407,9 +409,7 @@ fn another_game_links_once_the_epoch_of_the_first_ends() {
         game.tick_with(&mut host, false).unwrap();
         assert_eq!(game.link.session(), Some("k3h9x0qa"));
         away(&mut game, SILENT.as_millis() as u64);
-        until(&mut game, &mut host, &b, |m| {
-            m["t"] == "welcome" && m["e"] == "m4j0y1rb"
-        });
+        until(&mut game, &mut host, &b, welcomed("m4j0y1rb"));
         assert_eq!(game.link.session(), Some("m4j0y1rb"));
         assert_eq!(host.restarts, [true, false, true]);
     }

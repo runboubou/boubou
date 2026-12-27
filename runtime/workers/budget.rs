@@ -112,12 +112,6 @@ pub(super) fn grow(
 
 // Leave the decimal peak readable while the child appends its identity.
 const PEAK_WIDTH: usize = 21;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(super) fn metal_weights(record: &File, bytes: u64) -> Result<()> {
-    record.write_all_at(&bytes.to_le_bytes(), PEAK_WIDTH as u64 + 16)?;
-    Ok(())
-}
-
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) const IDENTITY: u64 = PEAK_WIDTH as u64;
 #[cfg(any(windows, target_os = "linux"))]

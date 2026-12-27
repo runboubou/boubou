@@ -237,6 +237,21 @@ fn game_link_refuses_what_it_cannot_run_before_anything_starts() {
             Some("voices"),
         ),
         (
+            json!({"tts": TTS, "voices": {(TTS): "alba"}}),
+            "invalid_request",
+            Some("voices"),
+        ),
+        (
+            json!({"tts": TTS, "voice": "alba"}),
+            "invalid_request",
+            Some("voice"),
+        ),
+        (
+            json!({"llm": LLM, "voices": {"pocket-tts": "alba"}}),
+            "invalid_request",
+            Some("voices"),
+        ),
+        (
             json!({"tts": TTS, "app_reply": true, "context_budget": {}}),
             "invalid_request",
             Some("context_budget"),

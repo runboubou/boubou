@@ -75,7 +75,7 @@ def fetch_license(path, url, expected):
 NAIST_JDIC = "0f7f51a14668b2d482d4a42bf1edeb19b949c3ba460bb98d8b4db2b1679ba7f0"
 
 
-def build_workers(command, env):
+def build_and_hash_dictionary(command, env):
     messages = subprocess.check_output([*command, "--message-format=json-render-diagnostics"], cwd=ROOT, env=env)
     folders = [Path(value) for event in map(json.loads, messages.splitlines())
                if event["reason"] == "build-script-executed"
@@ -83,7 +83,22 @@ def build_workers(command, env):
     if len(folders) != 1:
         raise SystemExit("Expected one Japanese dictionary in the native build")
     listing = "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(folders[0].iterdir()))
-    if hashlib.sha256(listing.encode()).hexdigest() != NAIST_JDIC:
+    return hashlib.sha256(listing.encode()).hexdigest()
+
+
+def build_workers(command, env):
+    if build_and_hash_dictionary(command, env) == NAIST_JDIC:
+        return
+    # A restored OUT_DIR can prevent jpreprocess from renaming its download.
+    # Retry only that package with an empty output directory. A locally
+    # generated dictionary has different metadata and must never ship.
+    target = command[command.index("--target") + 1]
+    folder = command[command.index("--target-dir") + 1]
+    print("Japanese dictionary checksum mismatch. Rebuilding jpreprocess-naist-jdic.", file=sys.stderr)
+    subprocess.run(["cargo", "clean", "--locked", "--offline", "--target", target, "--target-dir", folder,
+                    "-p", "jpreprocess-naist-jdic", *(["--release"] if "--release" in command else [])],
+                   cwd=ROOT, env=env, check=True)
+    if build_and_hash_dictionary(command, env) != NAIST_JDIC:
         raise SystemExit("Japanese dictionary checksum mismatch")
 
 

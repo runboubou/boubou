@@ -93,6 +93,7 @@ Successful native audio requests return `Boubou-Backend`. Speech also returns
 `Boubou-Voice` for a built-in voice. To specify a language, use a
 `language` code offered by that voice in `GET /v1/audio/voices`.
 When omitted for Qwen3-TTS, the model uses the text and selected speaker.
+Supertonic uses English when the language is omitted.
 Each reading accepts up to 4,096 characters and produces
 at most 600 seconds of audio. The default is a buffered WAV.
 For raw mono 24 kHz signed little-endian PCM16, set
@@ -143,7 +144,8 @@ backend fields are optional. Without `turn`, silence alone ends the turn.
 Smart Turn evaluates the last eight seconds at most once per silence.
 If the speaker has more to say, the session waits for more speech or
 a manual action. Setting `turn_detection` to null bypasses both detectors.
-A manual commit bypasses the completion check.
+A manual commit bypasses the completion check. Whisper still uses Earshot
+to find speech within each submitted recording, just as it does for files.
 
 Send each line below as one text message. Wait for `session.updated` before
 the first turn. An invalid update leaves the previous settings in effect.
@@ -235,6 +237,10 @@ On macOS and Windows, use [mailbox v2](../game-link/link/protocol.rs). Append on
 message per line to `to_boubou.txt`. Put the same stage and optional backend
 fields in `hello`. A ready `welcome` in `to_game.json`
 confirms the selection for that epoch. Start a new epoch to change it.
+Omit `voices` or send an empty object to use the model's default voice.
+Otherwise, name a voice under the part of the selected `tts` before the
+colon, for example `"voices":{"pocket-tts":"alba"}`. A nonempty map
+without a matching entry is refused.
 Set `context_budget` and a positive integer `max_output_tokens` in
 `hello` to request the same limits. With a budget, check the confirmed
 `welcome.context_budget`. A game waiting for memory keeps its selection.

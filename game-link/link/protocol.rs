@@ -77,6 +77,7 @@ pub struct Hello {
     pub name: String,
     pub instructions: String,
     pub tools: Vec<Tool>,
+    #[serde(default)]
     pub voices: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
@@ -939,7 +940,7 @@ impl Message {
             }) {
                 invalid.get_or_insert("selection");
             }
-            for key in ["model", "profiles", "profile", "tier", "backend"]
+            for key in ["model", "profiles", "profile", "tier", "backend", "voice"]
                 .into_iter()
                 .chain(STAGES)
             {

@@ -98,14 +98,6 @@ fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Resul
         receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if matches!(model, Model::Generation(_)) {
-        let mut allocation = [0; 8];
-        receive_until(socket, &mut allocation, deadline, check)?;
-        let mapped = u64::from_le_bytes(allocation).min(bytes);
-        ensure!(mapped != 0, "Missing Metal weights");
-        budget::metal_weights(server.reservation(), mapped)?;
-    }
     #[cfg(windows)]
     if let Some(guard) = &server.guard {
         guard.loaded();

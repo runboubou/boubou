@@ -186,30 +186,23 @@ impl Pocket {
                     samples.len() * 2 == FRAME_BYTES && samples.iter().all(|s| s.is_finite()),
                     "Invalid PCM"
                 );
-                let send = |s: &[f32]| {
-                    let pcm: Vec<u8> = s
-                        .iter()
-                        .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
-                        .collect();
-                    job.send(&pcm)
-                };
                 // Keep 50 ms for soft consonants. An all-silence failure must
                 // not start the audio stream. Preserve later pauses in full.
                 if let Some(quiet) = &mut leading {
                     if let Some(at) = samples.iter().position(|s| s.abs() > 0.002) {
                         let keep = 1200usize.saturating_sub(at).min(quiet.len());
                         if keep > 0 {
-                            send(&quiet[quiet.len() - keep..])?;
+                            send(job, &quiet[quiet.len() - keep..])?;
                         }
                         let start = at.saturating_sub(1200);
                         leading = None;
-                        return send(&samples[start..]);
+                        return send(job, &samples[start..]);
                     }
                     quiet.clear();
                     quiet.extend_from_slice(samples);
                     return Ok(());
                 }
-                send(samples)
+                send(job, samples)
             })?;
         }
         ensure!(leading.is_none(), "No speech");
@@ -261,6 +254,45 @@ impl Pocket {
     }
 }
 
+fn send(job: &worker::Job, block: &[f32]) -> Result<()> {
+    let pcm: Vec<_> = block
+        .iter()
+        .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+        .collect();
+    job.send(&pcm)
+}
+
+// Phonon can generate over half a second of silence after the last word.
+// Stream the first 120 ms of quiet immediately. If speech resumes, restore
+// the rest of the pause before the new sound. Hold at most one second.
+fn phonon_audio(
+    stream: impl Iterator<Item = ptts::Result<Vec<f32>>>,
+    mut emit: impl FnMut(&[f32]) -> Result<bool>,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    let mut quiet = None;
+    for samples in stream {
+        let samples = samples?;
+        ensure!(samples.iter().all(|s| s.is_finite()), "Invalid PCM");
+        // 10 ms windows at 24 kHz, with a -60 dBFS RMS floor.
+        for window in samples.chunks(240) {
+            if window.iter().map(|&v| v * v).sum::<f32>() > 1e-6 * window.len() as f32 {
+                quiet = Some(0usize);
+            } else if let Some(n) = &mut quiet {
+                *n += window.len();
+            }
+        }
+        pending.extend_from_slice(&samples);
+        let held = quiet.unwrap_or(0).saturating_sub(2880).min(24000);
+        let ready = pending.len() - held;
+        if !emit(&pending[..ready])? {
+            break;
+        }
+        pending.drain(..ready);
+    }
+    Ok(())
+}
+
 // Phonon stores speaker embeddings. ptts can load them directly and joins
 // its decoder on stream drop, before the host receives an idle receipt.
 fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -284,20 +316,16 @@ fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
         "Unexpected Phonon sample rate"
     );
     worker::serve(protocol::PHONON, MAX_TEXT_BYTES, |input, job| {
-        for samples in synth.stream(std::str::from_utf8(input)?)? {
-            for block in samples?.chunks(FRAME_BYTES / 2) {
-                if job.cancelled() {
-                    return Ok(());
-                }
-                ensure!(block.iter().all(|s| s.is_finite()), "Invalid PCM");
-                let bytes: Vec<_> = block
-                    .iter()
-                    .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
-                    .collect();
-                job.send(&bytes)?;
+        let stream = synth.stream(std::str::from_utf8(input)?)?;
+        phonon_audio(stream, |samples| {
+            if job.cancelled() {
+                return Ok(false);
             }
-        }
-        Ok(())
+            for block in samples.chunks(FRAME_BYTES / 2) {
+                send(job, block)?;
+            }
+            Ok(true)
+        })
     })
 }
 
@@ -325,6 +353,26 @@ mod tests {
         Dtype,
         tensor::{TensorView, serialize},
     };
+
+    #[test]
+    fn phonon_streams_the_first_frame_and_keeps_the_whole_middle_pause() -> Result<()> {
+        let mut samples = vec![0.0001; 24000 * 3];
+        samples[..1920].fill(0.1);
+        samples[33600..33840].fill(-0.0011);
+        for (end, keep) in [(48000, 33840 + 2880), (72000, 72000 - 24000)] {
+            let mut spoken = Vec::new();
+            let frames = samples[..end].chunks(1920).map(|frame| Ok(frame.to_vec()));
+            phonon_audio(frames, |frame| {
+                if spoken.is_empty() {
+                    assert_eq!(frame, &samples[..1920]);
+                }
+                spoken.extend_from_slice(frame);
+                Ok(true)
+            })?;
+            assert_eq!(spoken, &samples[..keep]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_valid_tokenizer_for_a_different_vocabulary_is_not_a_match() -> Result<()> {

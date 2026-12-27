@@ -1,4 +1,4 @@
-use super::*;
+use super::{shared_folder::welcomed, *};
 
 #[test]
 fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut() {
@@ -112,8 +112,11 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     let input = "conversation.item.create";
 
     mailbox.app(&[hello("k3h9x0qa")]);
-    until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
-    mailbox.app(&[status("k3h9x0qa", 2, 1), turn(3, 1)]);
+    let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
+    mailbox.app(&[
+        status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap()),
+        turn(3, 1),
+    ]);
     until(&mut game, &mut host, &mailbox, |m| m["final"] == true);
     assert!(!sent(&host).contains(&truncate.to_owned()));
 
@@ -154,7 +157,7 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     let before = host.sent.len();
     host.heard = vec![cut("said")];
     mailbox.app(&[hello("m4j0y1rb")]);
-    until(&mut game, &mut host, &mailbox, |m| m["e"] == "m4j0y1rb");
+    let welcome = until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
     assert_eq!(host.restarts, [true, false, true]);
     assert!(host.heard.is_empty());
     assert!(host.sent[before..].iter().all(|e| e["type"] != truncate));
@@ -163,7 +166,7 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     host.withheld = true;
     let mut first = turn(3, 1);
     first["e"] = json!("m4j0y1rb");
-    mailbox.app(&[status("m4j0y1rb", 2, 1), first]);
+    mailbox.app(&[status("m4j0y1rb", 2, welcome["s"].as_u64().unwrap()), first]);
     let before = host.sent.len();
     let deadline = Instant::now() + Duration::from_secs(5);
     let refused = loop {
@@ -179,7 +182,7 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     game.tick_with(&mut host, false).unwrap();
     assert!(game.link.session().is_none() && host.heard.is_empty());
     mailbox.app(&[hello("p7w2c5td")]);
-    until(&mut game, &mut host, &mailbox, |m| m["e"] == "p7w2c5td");
+    until(&mut game, &mut host, &mailbox, welcomed("p7w2c5td"));
     assert_eq!(host.restarts, [true, false, true, false, true]);
     assert!(host.sent[before..].iter().all(|e| e["type"] != truncate));
 }

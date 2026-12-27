@@ -40,16 +40,18 @@ pub(super) fn choose(hello: &Hello) -> Result<Selection, protocol::Refusal> {
                 "Update the game's mod: its choice of models is incomplete.",
             ),
         })?;
-    if let Some(tts) = selection.tts {
-        let engine = tts.model.split(':').next().unwrap_or(tts.model);
-        let voice = hello.voices.get(engine).map(String::as_str);
-        selection.tts = Some(tts.with_voice(voice).map_err(|_| {
+    if !hello.voices.is_empty() {
+        let invalid = || {
             refuse(
                 Code::InvalidRequest,
                 "voices",
                 "Use a voice offered by the selected speech model.",
             )
-        })?);
+        };
+        let tts = selection.tts.ok_or_else(invalid)?;
+        let engine = tts.model.split(':').next().unwrap_or(tts.model);
+        let voice = hello.voices.get(engine).ok_or_else(invalid)?;
+        selection.tts = Some(tts.with_voice(Some(voice)).map_err(|_| invalid())?);
     }
     if selection.llm.is_none()
         && let Some(field) = hello.settings.keys().find(|k| *k != "language")

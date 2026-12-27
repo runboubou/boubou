@@ -20,13 +20,15 @@ impl Detector {
     }
 }
 
+pub(crate) const EARSHOT: Detector = Detector {
+    model: DETECTOR,
+    backend: DETECTOR_BACKEND,
+    turn_completion: false,
+    weights: None,
+};
+
 const DETECTORS: &[Detector] = &[
-    Detector {
-        model: DETECTOR,
-        backend: DETECTOR_BACKEND,
-        turn_completion: false,
-        weights: None,
-    },
+    EARSHOT,
     Detector {
         model: "silero-vad:5",
         backend: "onnxruntime",

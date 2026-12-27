@@ -238,18 +238,13 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
     }
     let stt = std::str::from_utf8(crate::workers::native::whisper::READY)?;
     let llm = std::str::from_utf8(Model::Generation(&LLM).ready())?;
-    let mapped = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        r"\001\000\000\000\000\000\000\000"
-    } else {
-        ""
-    };
     test_support::write_program(
         &dir.join("boubou-whisper"),
         &format!("#!/bin/sh\nprintf '%s' '{stt}' >&4\nexit 37\n"),
     );
     test_support::write_program(
         &dir.join("boubou-llama"),
-        &format!("#!/bin/sh\n/bin/sleep 0.2\nprintf '%s{mapped}' '{llm}' >&4\nread -r line <&4\n"),
+        &format!("#!/bin/sh\n/bin/sleep 0.2\nprintf '%s' '{llm}' >&4\nread -r line <&4\n"),
     );
     let err = runtime
         .open(models, crate::realtime::Mode::Public, &|| Ok(()))
