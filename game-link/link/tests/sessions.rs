@@ -707,6 +707,40 @@ fn rereading_an_older_hello_repeats_nothing() {
 }
 
 #[test]
+fn a_superseded_greeting_cannot_return_after_the_newer_one_is_compacted() {
+    let start = Instant::now();
+    let first = decision_hello();
+    let mut fresh = first.clone();
+    fresh["e"] = json!("p8d2w6mf");
+    let status = json!({"v":2,"e":fresh["e"],"s":2,"t":"status","ack":1,"gen":0,
+        "paused":false,"state":{},"offered":[]});
+    let snapshot = format!("{first}\n{fresh}\n{status}\n");
+    let mut restart = Link::new("q5n1c8vy".into());
+    assert_eq!(restart.read(&snapshot, start), [1]);
+    assert!(restart.read(&snapshot, start).is_empty());
+    assert_eq!(restart.epoch.unwrap().e, "p8d2w6mf");
+
+    for expire in [false, true] {
+        let mut link = Link::new("q5n1c8vy".into());
+        let mut now = start;
+        assert_eq!(link.read(&format!("{first}\n"), now), [1]);
+        if expire {
+            now += SILENT + HEARTBEAT;
+            link.tick(now);
+        }
+        let mut skipped = first.clone();
+        skipped["e"] = json!("m4j0y1rb");
+        assert_eq!(link.read(&format!("{skipped}\n{fresh}\n"), now), [1]);
+        link.activate(|_| false, now);
+        assert_eq!(link.session(), Some("p8d2w6mf"));
+        for stale in [&first, &skipped] {
+            assert!(link.read(&format!("{stale}\n"), now).is_empty());
+            assert_eq!(link.session(), Some("p8d2w6mf"));
+        }
+    }
+}
+
+#[test]
 fn delayed_snapshots_cannot_reopen_a_settled_action() {
     for restart in [false, true] {
         let mut game = Game::with_hello(vec![FOLLOW_CALL], decision_hello());

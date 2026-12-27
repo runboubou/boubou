@@ -42,7 +42,7 @@ impl Version {
         })
     }
 
-    fn at(path: &Path) -> Result<Self> {
+    pub(super) fn at(path: &Path) -> Result<Self> {
         Self::of(path.symlink_metadata()?)
     }
 

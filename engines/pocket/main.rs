@@ -77,7 +77,6 @@ struct Generator {
 struct Pocket {
     generator: Generator,
     language: String,
-    pad_short: bool,
 }
 
 fn tokenizer(bytes: &[u8], config: &TTSConfig) -> Result<ptts::tok::Tok> {
@@ -178,7 +177,6 @@ impl Pocket {
                 phonon: false,
             },
             language,
-            pad_short: layout == "jan",
         })
     }
 
@@ -186,7 +184,7 @@ impl Pocket {
         let tokenizer = self.generator.tokenizer()?;
         let mut rng = NormalRng::new(0.3, 42)?;
         let mut leading = Some(Vec::new());
-        for chunk in text::prompts(tokenizer, input, &self.language, self.pad_short)? {
+        for chunk in text::prompts(tokenizer, input, &self.language)? {
             self.generator.generate(&chunk, &mut rng, |samples| {
                 ensure!(!job.cancelled(), "Cancelled");
                 // Keep 50 ms for soft consonants. An all-silence failure must

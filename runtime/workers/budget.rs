@@ -88,6 +88,13 @@ pub(super) fn reserve_all(
     Ok(admit(commands, peak, 0, active)?.1)
 }
 
+#[cfg(unix)]
+pub(super) fn attach(command: &mut Command, record: &File) -> Result<()> {
+    let fd = super::unix::inherit(command, record.as_raw_fd(), None)?;
+    platform::identify(command, fd, PEAK_WIDTH as i64);
+    Ok(())
+}
+
 /// A leased worker is the only writer of its reservation. Check and
 /// publish growth under the same lock as a competing cold launch.
 pub(super) fn grow(
@@ -181,8 +188,11 @@ fn admit(
     reclaim: u64,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
-    claim(&folder()?, commands, peak, reclaim, active, || {
-        Some((platform::memory()?, platform::available()?))
+    claim(&folder()?, commands, peak, reclaim, active, |reserve| {
+        Some((
+            platform::memory()?,
+            platform::available()?.saturating_sub(reserve),
+        ))
     })
 }
 
@@ -281,13 +291,24 @@ fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
     Ok(admission)
 }
 
+// Leave room for Windows and a foreground application while another
+// worker is resident. A warm job or a shrinking cache needs no new margin.
+#[cfg(any(windows, test))]
+fn windows_reserve(growth: u64, occupied: u64) -> u64 {
+    match (growth, occupied) {
+        (0, _) => 0,
+        (_, 0) => 2 << 30,
+        _ => 4 << 30,
+    }
+}
+
 fn claim(
     folder: &Path,
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
     reclaim: u64,
     active: &dyn Fn() -> Result<()>,
-    memory: impl FnOnce() -> Option<(u64, u64)>,
+    memory: impl FnOnce(u64) -> Option<(u64, u64)>,
 ) -> Result<(File, Vec<File>)> {
     #[cfg(all(windows, feature = "cuda"))]
     let device = peak.vram.map(|_| platform::device()).transpose()?;
@@ -369,14 +390,18 @@ fn claim(
     } else {
         reclaim
     };
+    #[cfg(windows)]
+    let reserve = windows_reserve(peak.ram, ram.used);
+    #[cfg(not(windows))]
+    let reserve = 0;
     ram.check(
         peak.ram,
         host_reclaim,
-        memory().ok_or(Unavailable::Capacity)?,
+        memory(reserve).ok_or(Unavailable::Capacity)?,
     )?;
     #[cfg(windows)]
     commit.check(
-        peak.ram,
+        peak.ram.saturating_add(reserve),
         reclaim,
         platform::commit().ok_or(Unavailable::Capacity)?,
     )?;
@@ -393,10 +418,7 @@ fn claim(
         record.set_len(0)?;
         write_peak(&record, worker.vram.unwrap_or(worker.ram))?;
         #[cfg(unix)]
-        {
-            let fd = super::unix::inherit(_command, record.as_raw_fd(), None)?;
-            platform::identify(_command, fd, PEAK_WIDTH as i64);
-        }
+        attach(_command, &record)?;
         #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
         if let Some(card) = device
             && worker.vram.is_some()

@@ -454,6 +454,30 @@ fn select_folder(
     )
 }
 
+// A new recording or corrected sidecar can arrive while the move waits
+// for either directory lock. Check names and versions, including orphans.
+fn sources(folder: &Path) -> Result<BTreeMap<String, inspect::Version>> {
+    let mut files = BTreeMap::new();
+    if !absent(folder) {
+        owned_folder(folder)?;
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            if let Some((name, ext)) = parts(&path)
+                && named(&name)
+                && matches!(ext.as_str(), "wav" | "json")
+                && let Ok(version) = inspect::Version::at(&path)
+            {
+                files.insert(
+                    entry.file_name().into_string().ok().context(CHANGED)?,
+                    version,
+                );
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
     let previous = inspect::saved_folder(data).context(SETTING_ERROR)?;
     create_folder(to)?;
@@ -463,12 +487,16 @@ fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
     let default = data.join("voices");
     let own = owned_folder(&default).is_ok() && same(&to, &default);
     let destination = (!own).then_some(path);
+    let before = sources(from)?;
     let mut copies = Vec::new();
     let mut pending = Vec::new();
     let copied = gather(from, &to, &mut copies, &mut pending);
     if copies.is_empty() {
         let found = copied?;
-        select_folder(data, &previous, destination, None, || Ok(()))?;
+        select_folder(data, &previous, destination, None, || {
+            ensure!(sources(from)? == before, CHANGED);
+            Ok(())
+        })?;
         return Ok((to, found));
     }
     let delete: Vec<_> = copies
@@ -488,6 +516,10 @@ fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
         Ok(())
     };
     let moved = copied.and_then(|found| {
+        let mut remaining = before.clone();
+        for (source, _, _) in &copies {
+            ensure!(remaining.remove(source).is_some(), CHANGED);
+        }
         let renames: Vec<_> = copies
             .iter()
             .filter_map(|(source, target, _)| {
@@ -497,6 +529,8 @@ fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
         edit_files(from, &delete, false, None, |dir| {
             let check = || {
                 verify(dir, &to)?;
+                let expected = if dir == from { &before } else { &remaining };
+                ensure!(&sources(from)? == expected, CHANGED);
                 ensure!(pending.iter().all(|file| absent(file)), CHANGED);
                 Ok(())
             };
@@ -1284,6 +1318,40 @@ mod tests {
         assert!(save_new().is_err());
         assert_eq!(fs::read_link(&second)?, Path::new("missing"));
         assert_eq!(files(folder), ["me.json", "me.wav", "next.json"]);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_recording_rechecks_late_corrections_before_switching_folders() -> Result<()> {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let data = TestDir::new("late-correction");
+        let from = data.0.join("voices");
+        let to = data.0.join("next");
+        keep(&from, "new", "en");
+        tidy(&from)?;
+        let words = fs::read(from.join("new.json"))?;
+        fs::remove_file(from.join("new.json"))?;
+        thread::scope(|scope| -> Result<()> {
+            let lock = fs::File::open(&data.0)?;
+            lock.lock()?;
+            let moving = scope.spawn(|| choose_in(&data.0, &from, &to));
+            let until = Instant::now() + Duration::from_secs(5);
+            while from.join("new.wav").exists() {
+                assert!(!moving.is_finished() && Instant::now() < until);
+                thread::sleep(Duration::from_millis(1));
+            }
+            fs::write(from.join("old.json"), &words)?;
+            drop(lock);
+            assert!(moving.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert_eq!(files(&from), ["new.wav", "old.json"]);
+        assert!(files(&to).is_empty() && absent(&data.0.join(SETTING)));
+        choose_in(&data.0, &from, &to)?;
+        assert_eq!(fs::read(to.join("new.json"))?, words);
         Ok(())
     }
 

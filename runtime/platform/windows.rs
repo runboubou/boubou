@@ -12,7 +12,10 @@ use windows_sys::Win32::{
     System::{
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-        Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
+        Threading::{
+            APP_MEMORY_INFORMATION, GetCurrentProcess, GetProcessInformation, GetProcessTimes,
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, ProcessAppMemoryInfo,
+        },
     },
 };
 
@@ -35,7 +38,21 @@ pub(crate) fn available() -> Option<u64> {
 
 pub(crate) fn commit() -> Option<(u64, u64)> {
     let status = status()?;
-    Some((status.ullTotalPageFile, status.ullAvailPageFile))
+    // A job can cap the whole host tree below the system commit limit.
+    let mut app = APP_MEMORY_INFORMATION::default();
+    // SAFETY: The current process is live. The buffer matches the selected class.
+    let ok = unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessAppMemoryInfo,
+            (&raw mut app).cast(),
+            size_of_val(&app) as u32,
+        )
+    };
+    (ok != 0).then_some((
+        status.ullTotalPageFile,
+        status.ullAvailPageFile.min(app.AvailableCommit),
+    ))
 }
 
 fn creation(process: HANDLE) -> Option<u64> {

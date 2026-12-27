@@ -77,15 +77,20 @@ jobs:
           save-if: false
       - name: Build the tests
         run: cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link --lib --no-run
-      # One after the other, because one of them takes the output away.
+      # Use a fresh WASAPI client process for each test. Remove the device last.
       - name: Play, stop and lose the output
         timeout-minutes: 5
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link --lib -- --ignored --nocapture --test-threads=1 a_real_output |
-            Tee-Object "$env:RUNNER_TEMP\sound.log"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # A renamed test must not pass by not running.
-          if (-not (Select-String -Quiet ' 3 passed' "$env:RUNNER_TEMP\sound.log")) {
-            Write-Output '::error::Some sound tests did not run'
-            exit 1
+          $cases = @(
+            'host::turn::tests::a_real_output_is_silent_after_a_press'
+            'host::playback::loopback::a_real_output_is_silent_after_a_stop_and_plays_the_next_reply'
+            'host::playback::loopback::a_real_output_that_goes_away_is_reported_and_opens_again'
+          )
+          foreach ($case in $cases) {
+            cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link --lib -- --ignored --nocapture --exact $case |
+              Tee-Object "$env:RUNNER_TEMP\sound.log"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if (-not (Select-String -Quiet ' 1 passed' "$env:RUNNER_TEMP\sound.log")) {
+              throw "$case did not run"
+            }
           }

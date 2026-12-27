@@ -93,9 +93,8 @@ pub(crate) struct Link {
     inherited: Option<String>,
     /// Used epochs of this mailbox cannot reopen from delayed snapshots.
     retired: VecDeque<String>,
-    /// The `game` whose status stopped, until the next epoch opens.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    quiet: Option<String>,
+    /// A missed welcome may be retried until a different greeting wins.
+    unanswered: Option<String>,
     /// The program of the game ended, so its status will not come back.
     ended: bool,
     /// The last unreadable line noted while no epoch is open, so it is noted once.
@@ -421,7 +420,7 @@ impl Link {
             started: false,
             inherited: None,
             retired: VecDeque::new(),
-            quiet: None,
+            unanswered: None,
             ended: false,
             unreadable: String::new(),
             epoch: None,
@@ -463,7 +462,7 @@ impl Link {
             for (e, s) in lines.iter().filter_map(|line| envelope(line)) {
                 if hello.as_ref().is_some_and(|h| h.e == e) {
                     handled = handled.max(s);
-                } else if s > 1 && protocol::token(&e) {
+                } else if (s > 1 || hello.is_some()) && protocol::token(&e) {
                     self.retire(e);
                 }
             }
@@ -529,10 +528,13 @@ impl Link {
             };
             if matches!(message.body, Body::Hello(_)) {
                 // Only the last live greeting can replace the current session.
-                if epoch.is_some_and(|current| current.e == message.e)
-                    || self.retired(&message.e)
-                    || greetings(&lines[index + 1..]).any(|hello| !self.retired(&hello.e))
-                {
+                if epoch.is_some_and(|current| current.e == message.e) || self.retired(&message.e) {
+                    continue;
+                }
+                if let Some(last) = greetings(&lines[index + 1..]).find(|h| !self.retired(&h.e)) {
+                    if last.e != message.e {
+                        self.retire(message.e);
+                    }
                     continue;
                 }
                 // With incomplete history, require the same handshake as at
@@ -572,7 +574,11 @@ impl Link {
 
     fn open(&mut self, message: Message, now: Instant, handled: u64) {
         self.close("a new epoch started");
-        self.quiet = None;
+        if let Some(old) = self.unanswered.take()
+            && old != message.e
+        {
+            self.retire(old);
+        }
         self.ended = false;
         // A report covers only the turns of one load.
         self.out.turns.clear();
@@ -692,9 +698,10 @@ impl Link {
             self.out.note(format!("Epoch {} closed: {why}", epoch.e));
             if self.inherited.as_ref() != Some(&epoch.e) {
                 self.out.shown.push(Shown::Note(format!("Unlinked: {why}")));
-                // A game that missed the welcome may repeat its greeting.
                 if epoch.handled > 1 {
                     self.retire(epoch.e);
+                } else {
+                    self.unanswered = Some(epoch.e);
                 }
             }
         }
@@ -807,7 +814,6 @@ impl Link {
         };
         let patience = if self.ended { STALE } else { SILENT };
         if now.duration_since(epoch.heard) > patience {
-            self.quiet = Some(epoch.hello.game.clone());
             return self.close("the game stopped sending its status");
         }
         if epoch.talking {
@@ -3662,6 +3668,7 @@ impl Game {
             changed = self.linked.is_some();
             link.close("the game moved to another folder");
             link.started = false;
+            link.unanswered = None;
             link.retired.clear();
             self.writer.select(&folder);
             *mailbox = Some((folder, None));

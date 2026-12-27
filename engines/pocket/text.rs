@@ -135,12 +135,7 @@ fn sentence(mut text: String) -> String {
     text
 }
 
-pub(super) fn prompts(
-    tokenizer: &dyn Tokenizer,
-    input: &str,
-    lang: &str,
-    pad_short: bool,
-) -> Result<Vec<Chunk>> {
+pub(super) fn prompts(tokenizer: &dyn Tokenizer, input: &str, lang: &str) -> Result<Vec<Chunk>> {
     // Kyutai keeps titles with names and avoids a sentence end at a decimal point.
     static CONTINUES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:Mr|Mrs|Ms|Dr|Prof|Rev|vs|e\.g|i\.e)\.$|\d[.,]\d+[^\w.!?…]*$").unwrap()
@@ -189,14 +184,7 @@ pub(super) fn prompts(
             }
         }
         // Recheck the actual prompt after each cut. Punctuation or a moved title can add tokens.
-        let mut prompt = sentence(text);
-        if pad_short && prompt.split_whitespace().count() < 5 {
-            let padded = format!("        {prompt}");
-            if tokenizer.encode(&padded)?.len() <= MAX_TOKENS_PER_CHUNK {
-                prompt = padded;
-            }
-        }
-        let mut chunk = Chunk::new(prompt, tokenizer, crate::FRAME_RATE)?;
+        let mut chunk = Chunk::new(sentence(text), tokenizer, crate::FRAME_RATE)?;
         if chunk.tokens.len() > MAX_TOKENS_PER_CHUNK {
             let parts = fit_or_error(
                 vec![chunk],
@@ -292,22 +280,18 @@ mod tests {
     }
 
     #[test]
-    fn optional_short_prompt_padding_never_splits_a_fitting_word() {
+    fn a_single_word_can_fill_the_chunk() {
         let word = "a".repeat(MAX_TOKENS_PER_CHUNK - 1);
-        let chunks = prompts(&tokenizer(), &word, "en", true).unwrap();
+        let chunks = prompts(&tokenizer(), &word, "en").unwrap();
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].text, format!("{word}."));
-        assert!(
-            prompts(&tokenizer(), "Yes.", "en", true).unwrap()[0]
-                .text
-                .starts_with("        ")
-        );
+        assert_eq!(chunks[0].tokens.len(), MAX_TOKENS_PER_CHUNK);
     }
 
     #[test]
     fn prepares_english_readings_and_sets_the_tail_after_eos() {
         let tokenizer = tokenizer();
         for (input, spoken, tail) in [
+            ("yes", "Yes.", 5),
             (
                 "Call 555‑0142.",
                 "Call five five five, zero one four two.",
@@ -323,7 +307,7 @@ mod tests {
             ),
             ("“it’s ready！”\nBye", "\"It's ready!\" Bye.", 5),
         ] {
-            let parts = prompts(&tokenizer, input, "en", false).unwrap();
+            let parts = prompts(&tokenizer, input, "en").unwrap();
             assert_eq!(parts.len(), 1);
             assert_eq!(tokenizer.decode(&parts[0].tokens).unwrap(), spoken);
             assert_eq!(parts[0].frames_after_eos, tail);
@@ -357,7 +341,7 @@ mod tests {
             ),
         ] {
             let mut spoken = Vec::new();
-            for part in prompts(&tokenizer, input, "en", false).unwrap() {
+            for part in prompts(&tokenizer, input, "en").unwrap() {
                 assert!(part.tokens.len() <= 50);
                 let text = tokenizer.decode(&part.tokens).unwrap();
                 assert!(text.ends_with('.'), "{text}");
@@ -372,7 +356,7 @@ mod tests {
         let tokenizer = tokenizer();
         for input in ["é".repeat(50), "garden ".repeat(100) + "gate"] {
             let mut spoken = String::new();
-            for part in prompts(&tokenizer, &input, "en", false).unwrap() {
+            for part in prompts(&tokenizer, &input, "en").unwrap() {
                 assert!(part.tokens.len() <= 50);
                 spoken.push_str(&tokenizer.decode(&part.tokens).unwrap());
             }

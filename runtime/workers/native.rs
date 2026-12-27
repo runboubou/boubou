@@ -189,29 +189,26 @@ impl Operations {
                 .collect();
             budget::reserve_all(&mut claims, check)
         })?;
-        let session = Self {
-            pool: Arc::new(Pool::new(peak)),
-            standalone: Some(Arc::downgrade(&self.pool)),
-            files: self.files.clone(),
-        };
+        let mut pool = Pool::new(peak);
         // Start the independent model loads together. Failure drops the
         // entire private pool and every unconsumed reservation.
         let mut workers = Vec::new();
         for ((model, command), record) in commands.into_iter().zip(records) {
             check()?;
+            if matches!(model, Model::Speech(_)) {
+                pool.voice = Some((model, record.try_clone()?));
+            }
             workers.push((model, command.start(record).context(model)?));
         }
         for (model, worker) in workers {
-            session
-                .pool
-                .acquire_ready(
-                    model,
-                    model.host_peak(0),
-                    || Ok(worker),
-                    |s| ready(s, model, check),
-                )
-                .context(model)?
-                .release();
+            pool.acquire_ready(
+                model,
+                model.host_peak(0),
+                || Ok(worker),
+                |s| ready(s, model, check),
+            )
+            .context(model)?
+            .release();
         }
         self.with_capacity(|| {
             budget::check(choices.models().map(|m| Peak::new(m, 0)).sum(), check)
@@ -219,9 +216,13 @@ impl Operations {
         check()?;
         // An earlier worker can exit while a later stage is still loading.
         for model in choices.models() {
-            session.pool.loaded(model).then_some(()).context(model)?;
+            pool.loaded(model).then_some(()).context(model)?;
         }
-        Ok(session)
+        Ok(Self {
+            pool: Arc::new(pool),
+            standalone: Some(Arc::downgrade(&self.pool)),
+            files: self.files.clone(),
+        })
     }
 
     fn acquire(
@@ -237,15 +238,27 @@ impl Operations {
             // is charged to the worker across all sessions and processes.
             model.host_peak(0),
             || {
-                let peak = Peak::new(model, peak);
-                self.with_capacity(|| budget::check(peak, check))?;
+                let slot = self.pool.speech_slot(model);
+                let needed = Peak::new(model, if slot.is_some() { 0 } else { peak });
+                self.with_capacity(|| budget::check(needed, check))?;
                 let mut launch = self.executable(model, check)?;
                 self.attach_files(model, &mut launch, self.files.offline, check)?;
-                let mut records = self.with_capacity(|| {
-                    budget::reserve_all(&mut [(&mut launch.command, peak)], check)
-                })?;
+                let record = if let Some(record) = slot {
+                    // The previous process has exited. Keep its claim locked
+                    // while verifying the new speaker and starting the reader.
+                    self.with_capacity(|| budget::grow(record, model, peak, check))?;
+                    #[cfg(unix)]
+                    budget::attach(&mut launch.command, record)?;
+                    record.try_clone()?
+                } else {
+                    self.with_capacity(|| {
+                        budget::reserve_all(&mut [(&mut launch.command, needed)], check)
+                    })?
+                    .pop()
+                    .unwrap()
+                };
                 check()?;
-                launch.start(records.pop().unwrap())
+                launch.start(record)
             },
             |s| ready(s, model, check),
         )

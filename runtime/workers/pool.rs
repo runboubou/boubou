@@ -5,6 +5,7 @@ use crate::models::catalog::Model;
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
+    fs::File,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -14,6 +15,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(300);
 pub struct Pool {
     capacity: u64,
     entries: Mutex<HashMap<Model, Entry>>,
+    // A session owns the speech slot even between voice-specific workers.
+    pub(super) voice: Option<(Model, File)>,
 }
 
 type ExitCheck = Box<dyn FnMut() -> bool + Send>;
@@ -61,7 +64,13 @@ impl Pool {
         Self {
             capacity,
             entries: Mutex::default(),
+            voice: None,
         }
+    }
+
+    pub(super) fn speech_slot(&self, model: Model) -> Option<&File> {
+        let (binding, record) = self.voice.as_ref()?;
+        same_binding(*binding, model).then_some(record)
     }
 
     pub fn loaded(&self, model: Model) -> bool {
@@ -188,7 +197,7 @@ impl Pool {
             // A session budgets one worker per stage. Do not evict another
             // stage to overlap a replacement with a still-retiring voice.
             if !entries.contains_key(&model)
-                && self.capacity.saturating_sub(used) < bytes
+                && (self.speech_slot(model).is_some() || self.capacity.saturating_sub(used) < bytes)
                 && entries
                     .iter()
                     .any(|(&id, e)| same_binding(id, model) && e.idle.is_none())
@@ -336,7 +345,9 @@ mod tests {
         if test_support::responding_to_speech()? {
             return Ok(());
         }
-        let pool = Pool::new(2);
+        // Context headroom cannot fund a second user of the same speech slot.
+        let mut pool = Pool::new(10);
+        pool.voice = Some((SPEECH, File::open(std::env::current_exe()?)?));
         let other = Model::supported()
             .find(|m| matches!(m, Model::Recognition(_)))
             .unwrap();

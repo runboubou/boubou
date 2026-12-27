@@ -261,6 +261,65 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
 
 #[test]
 #[cfg(unix)]
+fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<()> {
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    const FIRST: Speech = Speech {
+        files: &[tiny(&POCKET.files[0]), tiny(&POCKET.files[1])],
+        state: Some(tiny(POCKET.state.as_ref().unwrap())),
+        peak: 1,
+        ..POCKET
+    };
+    const SECOND: Speech = Speech {
+        voice: "other",
+        ..FIRST
+    };
+    let first = Model::Speech(&FIRST);
+    let second = Model::Speech(&SECOND);
+    for asset in first.assets() {
+        let file = dir.join("qwen").join(asset.path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, b"a")?;
+    }
+    let helper = dir.join("boubou-pocket");
+    let ready = std::str::from_utf8(first.ready())?;
+    let program = format!("#!/bin/sh\nprintf '%s' '{ready}' >&4\nread -r line <&4\n");
+    test_support::write_program(&helper, &program);
+    let runtime = Runtime::new(&dir, true);
+    let models = Selection {
+        budget: TokenBudget::default(),
+        stt: None,
+        llm: None,
+        tts: Some(&FIRST),
+        vad: None,
+        turn: None,
+    };
+    let session = runtime.session_workers(models, true, &|| Ok(()))?;
+    let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let record = fs::File::open(folder.join("0"))?;
+    fs::remove_file(&helper)?;
+    assert!(session.lease(second, &|| Ok(())).is_err());
+    assert!(!session.pool.loaded(first));
+    assert_eq!(
+        fs2::FileExt::try_lock_exclusive(&record)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    test_support::write_program(&helper, &program);
+    for model in [second, first] {
+        session.lease(model, &|| Ok(()))?.release();
+        assert!(session.pool.loaded(model));
+        assert!(!folder.join("1").exists());
+    }
+    drop(session);
+    fs2::FileExt::try_lock_exclusive(&record)?;
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<()> {
     use crate::workers::pool::Unavailable;
     let Some(dir) = isolated_host()? else {
