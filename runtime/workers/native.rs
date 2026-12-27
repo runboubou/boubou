@@ -168,7 +168,8 @@ impl Operations {
         check()?;
         ensure!(choices.check_capacity().is_ok(), Unavailable::Capacity);
         let cost = |model: Model| Peak::new(model, model.peak_for(choices.context_tokens()));
-        self.with_capacity(|| budget::check(choices.models().map(cost).sum(), check))?;
+        let needed: Peak = choices.models().map(cost).sum();
+        budget::check(needed, self.pool.reclaimable()?, check)?;
         // Pin every executable and its libraries before preparing any assets.
         let mut commands = choices
             .models()
@@ -204,14 +205,19 @@ impl Operations {
             pool.acquire_ready(
                 model,
                 model.host_peak(0),
-                || Ok(worker),
+                || Ok(()),
+                |_| Ok(worker),
                 |s| ready(s, model, check),
             )
             .context(model)?
             .release();
         }
         self.with_capacity(|| {
-            budget::check(choices.models().map(|m| Peak::new(m, 0)).sum(), check)
+            budget::check(
+                choices.models().map(|m| Peak::new(m, 0)).sum(),
+                Peak::default(),
+                check,
+            )
         })?;
         check()?;
         // An earlier worker can exit while a later stage is still loading.
@@ -232,20 +238,26 @@ impl Operations {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Lease<'_>> {
         check()?;
+        let slot = self.pool.speech_slot(model);
+        let needed = Peak::new(model, if slot.is_some() { 0 } else { peak });
         self.pool.acquire_ready(
             model,
             // The pool owns one slot per binding. Dynamic context growth
             // is charged to the worker across all sessions and processes.
             model.host_peak(0),
             || {
-                let slot = self.pool.speech_slot(model);
-                let needed = Peak::new(model, if slot.is_some() { 0 } else { peak });
-                self.with_capacity(|| budget::check(needed, check))?;
                 let mut launch = self.executable(model, check)?;
+                if !self.files.offline && self.standalone.is_none() {
+                    budget::check(needed, self.pool.reclaimable()?, check)?;
+                }
                 self.attach_files(model, &mut launch, self.files.offline, check)?;
+                check()?;
+                Ok(launch)
+            },
+            |mut launch| {
                 let record = if let Some(record) = slot {
                     // The previous process has exited. Keep its claim locked
-                    // while verifying the new speaker and starting the reader.
+                    // while starting the new reader.
                     self.with_capacity(|| budget::grow(record, model, peak, check))?;
                     #[cfg(unix)]
                     budget::attach(&mut launch.command, record)?;
@@ -267,7 +279,7 @@ impl Operations {
     pub(crate) fn lease(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
         let lease = self.acquire(model, model.peak(), check)?;
         if let Err(error) = self
-            .with_capacity(|| budget::check(Peak::new(model, 0), check))
+            .with_capacity(|| budget::check(Peak::new(model, 0), Peak::default(), check))
             .and_then(|_| check())
         {
             lease.release_unused();

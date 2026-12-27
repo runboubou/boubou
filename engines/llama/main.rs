@@ -2,8 +2,6 @@
 #[path = "../frames.rs"]
 mod frames;
 mod generation;
-#[path = "../json.rs"]
-mod json;
 mod protocol;
 #[path = "../worker.rs"]
 mod worker;

@@ -124,6 +124,12 @@ fn the_cli_checks_each_model_and_has_no_conversation_profiles() {
         error.contains("boubou pull pocket-tts:english_2026-10 --backend xn --voice alba"),
         "{error}"
     );
+    let voice = "The Thing Under the Stairs";
+    let error = boubou.fails(&["doctor", "phonon:31m-en", "--voice", voice], 1);
+    assert!(
+        error.contains(&format!("boubou pull phonon:31m-en --voice \"{voice}\"")),
+        "{error}"
+    );
     for args in [
         &["serve", "pocket-tts:english_2026-10"][..],
         &["serve", "kokoro:82m", "--headless"],

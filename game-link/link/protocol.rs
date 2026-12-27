@@ -1233,10 +1233,14 @@ impl Message {
                     "gen",
                     "a turn raises gen, so it is at least 1",
                 )?;
-                field(!turn.input.is_empty(), "input", "input is not empty")?;
+                field(
+                    !turn.input.trim().is_empty(),
+                    "input",
+                    "input contains non-whitespace text",
+                )?;
                 if let Some(choice) = &turn.tool_choice {
                     field(
-                        turn.reply.is_none() && !turn.input.trim().is_empty(),
+                        turn.reply.is_none(),
                         "tool_choice",
                         "a tool choice requires a v2 input with words and no app reply",
                     )?;
@@ -1250,7 +1254,7 @@ impl Message {
                 }
                 if let Some(line) = &turn.reply {
                     field(
-                        turn.offered.is_empty() && !turn.input.trim().is_empty(),
+                        turn.offered.is_empty(),
                         "reply",
                         "a typed app reply requires a v2 input with words and no offers",
                     )?;

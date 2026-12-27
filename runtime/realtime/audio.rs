@@ -56,19 +56,35 @@ pub(super) struct Buffer {
     active: bool,
     quiet: usize,
     elapsed: u64,
-    overflow: bool,
+    refusal: Option<&'static str>,
 }
 
 impl Buffer {
+    // An idle detector needs at least a voiced frame and a quiet one
+    // to commit a turn. Preserve that decision across a later reset.
+    pub fn may_end(&self, selection: Selection) -> bool {
+        self.active || self.tail.len() >= 2 * frame_size(selection)
+    }
+
+    pub fn invalidate(&mut self, automatic: bool) -> u64 {
+        let at = self.elapsed / 16;
+        *self = Self {
+            refusal: Some("invalid_request"),
+            active: automatic,
+            ..Self::default()
+        };
+        at
+    }
+
     pub fn append(
         &mut self,
         pcm: Vec<i16>,
         config: &Settings,
         selection: Selection,
     ) -> Option<Boundary> {
-        // Once an unscored buffer overflows, none of its suffix can start
+        // Once an unscored buffer is refused, none of its suffix can start
         // a new turn. Clear, commit or a format reset starts fresh.
-        if self.overflow && !self.active {
+        if self.refusal.is_some() && !self.active {
             return None;
         }
         let limit = MAX_TURN_SAMPLES as u64 * u64::from(config.input_rate) / 16000;
@@ -92,7 +108,7 @@ impl Buffer {
         }
         let at = self.elapsed / 16;
         *self = Self {
-            overflow: true,
+            refusal: Some("audio_too_long"),
             ..Self::default()
         };
         Some(Boundary::Overflow(at))
@@ -154,11 +170,11 @@ impl Buffer {
                 continue;
             }
             let pause = self.quiet >= vad.silence_duration_ms * 16;
-            if self.overflow || self.samples.len() > MAX_TURN_SAMPLES {
-                let first = !self.overflow;
+            if self.refusal.is_some() || self.samples.len() > MAX_TURN_SAMPLES {
+                let first = self.refusal.is_none();
                 self.samples.clear();
                 self.active = !pause;
-                self.overflow = !pause;
+                self.refusal = (!pause).then_some(self.refusal.unwrap_or("audio_too_long"));
                 if first {
                     return Some(Boundary::Overflow(self.elapsed / 16));
                 }
@@ -204,7 +220,9 @@ impl Buffer {
         let mut input = std::mem::take(self);
         input.samples.extend(input.tail);
         input.samples.extend(input.convert.finish());
-        if input.overflow || input.samples.len() > MAX_TURN_SAMPLES {
+        if let Some(code) = input.refusal {
+            Err(code)
+        } else if input.samples.len() > MAX_TURN_SAMPLES {
             Err("audio_too_long")
         } else if input.samples.len() < MIN_TURN_SAMPLES {
             Err("input_audio_buffer_commit_empty")

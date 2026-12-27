@@ -179,8 +179,8 @@ struct Epoch {
     r#gen: u64,
     /// Keep a cancelled request here until the runner acknowledges it.
     response: Option<Response>,
-    /// One final line awaiting its mailbox sequence or the end of its own playback.
-    delivery: Option<PendingLine>,
+    /// A runner loss can end another turn before a paused game receives the first line.
+    deliveries: VecDeque<PendingLine>,
     requests: u64,
     receipts: Vec<Receipt>,
     next: VecDeque<Next>,
@@ -671,7 +671,7 @@ impl Link {
             awaiting_state: None,
             r#gen: 0,
             response: None,
-            delivery: None,
+            deliveries: VecDeque::new(),
             requests: 0,
             receipts: Vec::new(),
             next: VecDeque::new(),
@@ -986,7 +986,7 @@ impl Link {
             } else if matches!(kind, Write::Item | Write::AcceptedSpeech)
                 && matches!(
                     event["error"]["code"].as_str(),
-                    Some("input_too_long" | "insufficient_capacity")
+                    Some("input_too_long" | "insufficient_capacity" | "inference_failed")
                 )
             {
                 epoch.reject_input(id, &event["error"], out, now);
@@ -1506,16 +1506,16 @@ impl Epoch {
     }
 
     fn reject_turn(&mut self, origin: Origin, error: &Value) {
-        let fault = if error["code"] == "insufficient_capacity" {
-            NO_MEMORY.into()
-        } else {
-            Fault {
+        let fault = match error["code"].as_str() {
+            Some("insufficient_capacity") => NO_MEMORY.into(),
+            Some("input_too_long") => Fault {
                 maximum: self.context_tokens,
                 ..Fault::at(
                     "context_budget.total_tokens",
                     "a turn and the room kept for its reply fit the context budget; send less or lower max_output_tokens",
                 )
-            }
+            },
+            _ => return,
         };
         self.reject(origin, fault);
     }
@@ -1597,7 +1597,8 @@ impl Epoch {
                 }
                 if let Body::Say(say) = &body
                     && say.done
-                    && let Some(delivery) = &mut self.delivery
+                    && let Some(delivery) = self.deliveries.front_mut()
+                    && delivery.turn == say.turn
                 {
                     delivery.say = s;
                     self.deliver(None);
@@ -2507,8 +2508,7 @@ impl Epoch {
 
     fn end(&mut self, turn: String, r#gen: u64, text: String, status: Option<DeliveryStatus>) {
         if self.welcome.decision_turns.is_some() {
-            debug_assert!(self.delivery.is_none());
-            self.delivery = Some(PendingLine {
+            self.deliveries.push_back(PendingLine {
                 turn: turn.clone(),
                 r#gen,
                 say: 0,
@@ -2535,14 +2535,14 @@ impl Epoch {
     }
 
     fn deliver(&mut self, outcome: Option<DeliveryStatus>) {
-        let Some(line) = &mut self.delivery else {
+        let Some(line) = self.deliveries.front_mut() else {
             return;
         };
         line.status = line.status.or(outcome);
         if let Some(status) = line.status
             && line.say != 0
         {
-            let line = self.delivery.take().unwrap();
+            let line = self.deliveries.pop_front().unwrap();
             self.queue(Body::Delivery(Delivery {
                 b: self.welcome.b.clone(),
                 turn: line.turn,
@@ -2577,7 +2577,7 @@ impl Epoch {
     /// result and item receipt before creating another. A waiting ask goes last.
     fn start_next(&mut self, out: &mut Out, now: Instant) {
         if self.response.is_some()
-            || self.delivery.is_some()
+            || !self.deliveries.is_empty()
             || self.action.is_some()
             || !self.receipts.is_empty()
         {
@@ -2863,7 +2863,7 @@ impl Epoch {
             // A rejected create has no response.done. Generation errors after creation
             // do have one. Never include a runner's message (possibly app input) in a report.
             let request = event["error"]["event_id"].as_str();
-            if let Some(response) = self
+            if let Some(mut response) = self
                 .response
                 .take_if(|r| r.id.is_none() && Some(r.request.as_str()) == request)
             {
@@ -2882,6 +2882,13 @@ impl Epoch {
                 };
                 if status != "failed" {
                     self.unfit(&response.target, &event["error"]);
+                }
+                // Only a rejected create leaves the inputs in the open turn.
+                // A response.done can include speech the player already heard.
+                if self.welcome.llm.is_some()
+                    && let Target::Reply(reply) = &mut response.target
+                {
+                    self.rollback(std::mem::take(&mut reply.items), None, out, now);
                 }
                 self.done(response, status, out, now);
             } else {
@@ -3070,12 +3077,7 @@ impl Epoch {
                 };
                 self.write(kind, function_output(&call, output), out, now);
             }
-            if let Target::Reply(mut reply) = target {
-                if matches!(status, "input_too_long" | "insufficient_capacity")
-                    && self.welcome.llm.is_some()
-                {
-                    self.rollback(std::mem::take(&mut reply.items), None, out, now);
-                }
+            if let Target::Reply(reply) = target {
                 if cut {
                     if let Some(record) = out.turn(&reply.turn) {
                         record.done = Some(now - record.began);
@@ -3736,8 +3738,8 @@ impl Game {
         // before starting any subsequent output. A new input above wins the race.
         if let Some(epoch) = &mut link.epoch
             && epoch
-                .delivery
-                .as_ref()
+                .deliveries
+                .front()
                 .is_some_and(|line| line.status.is_none())
             && epoch.response.is_none()
             && host.talking()

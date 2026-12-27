@@ -504,6 +504,161 @@ fn a_superseded_typed_turn_can_leave_history_even_before_generation_starts() {
 }
 
 #[test]
+fn a_lost_decoder_still_reports_what_the_player_said() {
+    let (mut game, _) = Native::start(all_stages());
+    let item = game.speak("First?");
+    game.created(&item);
+    game.step();
+    assert_eq!(game.count("response.create"), 1);
+    game.live.runner_lost(game.now);
+    let mail = game.mail();
+    let say = mail.iter().find(|m| m["t"] == "say").unwrap();
+    assert_eq!(say["final"], true);
+    assert_eq!(say["heard"], "First?");
+}
+
+#[test]
+fn failed_input_count_ends_only_that_turn_and_preserves_the_transcript() {
+    for (held, requesting) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut game, _) = Native::start(reviewed());
+        let id = if held {
+            let item = game.speak("First?");
+            game.review(None);
+            item
+        } else {
+            game.app(
+                json!({"t":"turn","id":"g1","gen":1,"input":"First?","state":{},"offered":[]}),
+            );
+            game.live.link.tick(game.now);
+            let writes = std::mem::take(&mut game.live.link.out.runner);
+            game.created(&writes[0]["event_id"]);
+            writes[1]["event_id"].clone()
+        };
+        let id = if requesting {
+            game.created(&id);
+            game.step();
+            let request = game.sent.last().unwrap();
+            assert_eq!(request["type"], "response.create");
+            request["event_id"].clone()
+        } else {
+            id
+        };
+        game.event(
+            json!({"type":"error","error":{"type":"server_error","event_id":id,
+            "code":"inference_failed","param":"llm"}}),
+        );
+        game.step();
+        let mail = game.mail();
+        let say = mail
+            .iter()
+            .find(|m| m["t"] == "say" && m["final"] == true)
+            .unwrap();
+        if held {
+            assert_eq!(say["heard"], "First?");
+        }
+        assert!(
+            mail.iter()
+                .any(|m| m["t"] == "delivery" && m["say"] == say["s"] && m["status"] == "failed")
+        );
+        assert_eq!(
+            game.count("conversation.item.delete"),
+            1 + usize::from(requesting)
+        );
+        assert_eq!(game.count("response.create"), usize::from(requesting));
+        game.app(json!({"t":"turn","id":"g2","gen":2,"input":"Next?","state":{},"offered":[]}));
+        game.step();
+        game.step();
+        assert_eq!(game.count("response.create"), 1 + usize::from(requesting));
+    }
+}
+
+#[test]
+fn a_failed_response_keeps_the_inputs_of_the_turn_that_started() {
+    for created in [true, false] {
+        let (mut game, _) = Native::start(all_stages());
+        game.app(json!({"t":"turn","id":"g1","gen":1,"input":"Hi.","state":{},"offered":[]}));
+        game.step();
+        game.step();
+        let metadata = game.sent.last().unwrap()["response"]["metadata"].clone();
+        if created {
+            game.event(
+                json!({"type":"response.created","response":{"id":"reply","metadata":metadata}}),
+            );
+            game.event(json!({"type":"response.output_audio.delta","response_id":"reply","delta":"AAAAAA=="}));
+        }
+        game.event(
+            json!({"type":"response.done","response":{"id":"reply","metadata":metadata,
+            "status":"failed","status_details":{"error":{"code":"insufficient_capacity"}}}}),
+        );
+        game.step();
+        assert_eq!(game.count("conversation.item.delete"), 0);
+        assert!(
+            game.mail()
+                .iter()
+                .any(|m| m["t"] == "say" && m["final"] == true)
+        );
+    }
+}
+
+#[test]
+fn runner_loss_finishes_the_turn_that_just_interrupted_another() {
+    for paused in [false, true] {
+        let (mut game, welcome) = Native::start(reviewed());
+        let turn = |n| json!({"t":"turn","id":format!("g{n}"),"gen":n,"input":"Hello","state":{},"offered":[]});
+        let status = |paused| json!({"t":"status","ack":welcome["s"],"gen":2,"paused":paused,"state":{},"offered":[]});
+        game.app(turn(1));
+        game.step();
+        game.step();
+        assert_eq!(game.count("response.create"), 1);
+        game.app(turn(2));
+        game.app(json!({"t":"event","id":"g3","gen":2,"kind":"arrival","facts":{}}));
+        if paused {
+            game.app(status(true));
+        }
+        game.live.runner_lost(game.now);
+        if paused {
+            assert!(
+                game.mail()
+                    .iter()
+                    .all(|m| m["t"] != "say" && m["t"] != "delivery")
+            );
+            game.app(status(false));
+        }
+        let mail = game.mail();
+        for m in &mail {
+            Message::parse(&m.to_string()).unwrap();
+        }
+        assert_eq!(mail.iter().filter(|m| m["t"] == "delivery").count(), 3);
+        for (id, outcome) in [("g1", "interrupted"), ("g2", "failed"), ("g3", "failed")] {
+            let say = mail
+                .iter()
+                .find(|m| m["t"] == "say" && m["turn"] == id)
+                .unwrap();
+            assert!(mail.iter().any(|m| m["t"] == "delivery"
+                && m["turn"] == id
+                && m["say"] == say["s"]
+                && m["status"] == outcome));
+        }
+    }
+}
+
+#[test]
+fn losing_a_runner_while_awaiting_review_preserves_the_players_words() {
+    let (mut game, _) = Native::start(reviewed());
+    game.speak("First?");
+    game.live.runner_lost(game.now);
+    let mail = game.mail();
+    assert!(
+        mail.iter()
+            .any(|m| m["t"] == "say" && m["final"] == true && m["heard"] == "First?")
+    );
+    assert!(
+        mail.iter()
+            .any(|m| m["t"] == "delivery" && m["status"] == "failed")
+    );
+}
+
+#[test]
 fn superseding_a_hold_during_the_reply_count_removes_its_state_and_words() {
     for started in [false, true] {
         let (mut game, _) = Native::start(all_stages());

@@ -177,8 +177,10 @@ the first turn. An invalid update leaves the previous settings in effect.
   each encoded message to 64 KiB and each turn to 30 seconds. If pending
   audio exceeds the same duration while detection is busy, the service
   reports `audio_too_long`. Send `input_audio_buffer.clear` before resuming.
-  To give Whisper a language hint, set
-  `session.audio.input.transcription.language`.
+  A malformed chunk invalidates the current capture. Automatic detection
+  resumes after a pause. In manual mode, clear the buffer or wait for the
+  failed commit before sending fresh audio. Each committed turn keeps its
+  Whisper language hint from `session.audio.input.transcription.language`.
   By default Earshot interrupts on speech and ends the turn after 480 ms
   of silence. With an LLM, the final transcript starts a reply. Set
   `interrupt_response` and `create_response` independently in
@@ -315,7 +317,8 @@ to prepare that voice. Neither command runs inference.
    [recognition and generation](../runtime/models/catalog/native.rs)
    catalog. Use the model's typed asset fields. Pin each file to an
    immutable revision, size and SHA-256. Pocket's tokenizer, voice state
-   and weights can come from different revisions. Discovery reads file
+   and weights can come from different revisions. Snapshots in one cache
+   reuse a file with the same size and digest. Discovery reads file
    metadata only. `installed` can still be true after same-size corruption.
    For a stock reader, `installed` and `loaded` each cover any voice on
    that binding. Check `installed` for the requested voice in

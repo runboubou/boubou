@@ -90,6 +90,7 @@ fn each_dropped_message_gets_one_rejection_that_never_quotes_it() {
         ),
         // One value breaks a rule.
         (with(&turn, "input", json!("")), Some("input")),
+        (with(&turn, "input", json!(" \t ")), Some("input")),
         (with(&turn, "state", json!({PRIVATE:[]})), Some("state")),
         (with(&event, "kind", json!(PRIVATE)), Some("kind")),
         (with(&event, "facts", json!({PRIVATE:null})), Some("facts")),

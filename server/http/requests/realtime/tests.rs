@@ -50,7 +50,7 @@ fn conversation(
             let socket = far.try_clone().unwrap();
             let mut page = page(far, Vec::new());
             let accept = |input| asked.send(input).map_err(anyhow::Error::new);
-            let code = exchange(&mut page, VecDeque::new(), closing, accept, next);
+            let code = exchange(&mut page, VecDeque::new(), true, closing, accept, next);
             if let Some(code) = code {
                 let _ = leave(&mut page, &socket, code);
             }
@@ -80,16 +80,68 @@ fn closed(client: &mut Client) -> CloseCode {
 #[test]
 fn duplicate_item_fields_report_an_ordered_refusal_to_the_session() {
     let line = r#"{"type":"conversation.item.create","event_id":"a","item":{"type":"message","role":"user","content":[{"text":"one","text":"two"}]}}"#;
-    let Input::RejectedItem(event, field) = parse(line).unwrap() else {
+    let Input::Rejected(event, field) = parse(line, true).unwrap() else {
         panic!("expected an item refusal");
     };
     assert_eq!(field, "item.content.0.text");
     assert_eq!(event["event_id"], "a");
     assert_eq!(event["item"]["role"], "user");
+    assert!(event["item"].get("content").is_none());
 }
 
 #[test]
-fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session() {
+fn an_unavailable_audio_input_keeps_only_the_event_identity() {
+    let sent = r#"{"type":"input_audio_buffer.append","event_id":"part","audio":"AAA="}"#;
+    assert_eq!(
+        parse(sent, false).unwrap(),
+        Input::Rejected(
+            json!({"type":"input_audio_buffer.append","event_id":"part"}),
+            "stt".into()
+        )
+    );
+}
+
+#[test]
+fn malformed_audio_is_an_ordered_refusal_without_samples() {
+    for (sent, param) in [
+        (r#"{"type":"input_audio_buffer.append"}"#, "audio"),
+        (
+            r#"{"type":"input_audio_buffer.append","audio":"A"}"#,
+            "audio",
+        ),
+        (
+            r#"{"type":"input_audio_buffer.append","audio":"AQD+"}"#,
+            "audio",
+        ),
+        (
+            r#"{"type":"input_audio_buffer.append","audio":"AQE=","audio":"AQE="}"#,
+            "audio",
+        ),
+        (
+            r#"{"type":"input_audio_buffer.commit","event_id":"id","event_id":"two"}"#,
+            "event_id",
+        ),
+        (
+            r#"{"type":"input_audio_buffer.commit","type":"response.cancel"}"#,
+            "type",
+        ),
+    ] {
+        let Input::Rejected(event, field) = parse(sent, true).unwrap() else {
+            panic!("{sent}")
+        };
+        assert_eq!(field, param);
+        assert!(event.get("audio").is_none());
+        assert!(
+            event["type"]
+                .as_str()
+                .unwrap()
+                .starts_with("input_audio_buffer.")
+        );
+    }
+}
+
+#[test]
+fn audio_is_base64_only_on_the_wire_and_invalid_options_are_refused() {
     let mut events = vec![
         Event {
             event: json!({"type": "response.output_audio.delta"}),
@@ -120,10 +172,6 @@ fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session
                     "type",
                 ),
                 (
-                    r#"{"type":"input_audio_buffer.commit","type":"response.cancel"}"#,
-                    "type",
-                ),
-                (
                     r#"{"type":"session.update","event_id":"mine","session":{"temperature":1,"temperature":0}}"#,
                     "session.temperature",
                 ),
@@ -140,16 +188,6 @@ fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session
                     "response.tools.0.name",
                 ),
                 (r#"{"type":1,"event_id":"mine"}"#, "type"),
-                (r#"{"type":"input_audio_buffer.append"}"#, "audio"),
-                (
-                    r#"{"type":"input_audio_buffer.append","audio":"A"}"#,
-                    "audio",
-                ),
-                // One and a half samples.
-                (
-                    r#"{"type":"input_audio_buffer.append","audio":"AQD+"}"#,
-                    "audio",
-                ),
             ] {
                 say(client, sent);
                 let reply = hear(client);

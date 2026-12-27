@@ -1,5 +1,5 @@
 //! Qwen3.5 text generation. The verified GGUF supplies the template and vocabulary.
-use crate::protocol::{Finish, Prompt};
+use crate::protocol::{Decoded as Finish, Prompt};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
     context::{LlamaContext, params::LlamaContextParams},
@@ -347,15 +347,9 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
             .strip_prefix("<function=")
             .context("Missing function")?;
         let (name, mut body) = body.split_once('>').context("Incomplete function")?;
-        let tool = offered(prompt)
+        offered(prompt)
             .find(|t| t["name"] == name)
             .context("Unknown function")?;
-        // Qwen omits quotes. Resolve the property inside the whole schema
-        // so a local reference and a constrained union keep their meaning.
-        let schema = tool
-            .get("parameters")
-            .map(jsonschema::validator_map_for)
-            .transpose()?;
         let mut args = Map::new();
         while let Some(parameter) = body.trim_start().strip_prefix("<parameter=") {
             let (key, parameter) = parameter.split_once('>').context("Missing parameter")?;
@@ -365,22 +359,8 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
             ensure!(!markup(value), "Nested tool markup");
             let value = value.strip_prefix('\n').unwrap_or(value);
             let value = value.strip_suffix('\n').unwrap_or(value);
-            let path = jsonschema::paths::Location::new()
-                .join("properties")
-                .join(key);
-            let spec = schema.as_ref().and_then(|s| s.get(&format!("#{path}")));
-            let literal = Value::from(value);
-            let arg = match value {
-                _ if spec.is_some_and(|s| s.is_valid(&literal)) => literal,
-                "True" | "False" if spec.is_some() => Value::Bool(value == "True"),
-                _ => match crate::json::parse_json(value.as_bytes()) {
-                    Ok((arg, None)) => arg,
-                    Ok((_, Some(_))) => anyhow::bail!("Ambiguous parameter"),
-                    Err(_) => literal,
-                },
-            };
             ensure!(
-                args.insert(key.to_owned(), arg).is_none(),
+                args.insert(key.to_owned(), value.into()).is_none(),
                 "Duplicate parameter"
             );
             body = suffix;
@@ -393,10 +373,7 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
             .strip_prefix("</tool_call>")
             .context("Incomplete tool call")?
             .trim_start();
-        calls.push(json!({
-            "type": "function",
-            "function": {"name": name, "arguments": serde_json::to_string(&args)?}
-        }));
+        calls.push((name.to_owned(), Value::Object(args)));
     }
     Ok(if calls.is_empty() {
         Finish::Stop

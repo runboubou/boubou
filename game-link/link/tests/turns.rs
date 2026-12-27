@@ -284,7 +284,8 @@ fn a_runner_error_fails_one_turn_not_the_link() {
     let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
     let error = json!({"type": "error", "error": {"message": "busy", "event_id": request}});
     (game.runner.events, game.runner.active) = Default::default();
-    game.link.runner_event(&error, game.now);
+    game.runner.events.push_back(error);
+    game.runner.deliver(&mut game.link, game.now);
     assert!(
         game.link
             .out

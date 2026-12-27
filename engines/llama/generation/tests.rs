@@ -27,7 +27,7 @@ fn only_complete_offered_calls_leave_the_decoder() -> Result<()> {
         panic!("expected function calls");
     };
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["function"]["arguments"], r#"{"id":"12"}"#);
+    assert_eq!(calls[0], ("lookup".into(), json!({"id":"12"})));
     for bad in [
         format!("{call}\n<tool_call>"),
         format!("{call}\n</tool_call>"),
@@ -37,27 +37,6 @@ fn only_complete_offered_calls_leave_the_decoder() -> Result<()> {
     ] {
         assert!(matches!(finish(&prompt, &bad, private)?, Finish::Invalid));
     }
-    for (kind, value, expected) in [
-        ("string", "True", json!("True")),
-        ("boolean", "True", json!(true)),
-        ("boolean", "False", json!(false)),
-        ("boolean", "maybe", json!("maybe")),
-    ] {
-        prompt.tools[0]["parameters"]["properties"]["id"]["type"] = kind.into();
-        let Finish::Calls(calls) = finish(&prompt, &call.replace("12", value), private)? else {
-            panic!("missing call");
-        };
-        assert_eq!(
-            calls[0]["function"]["arguments"],
-            json!({"id":expected}).to_string()
-        );
-    }
-    prompt.tools[0]["parameters"]["properties"]["id"]["type"] = "object".into();
-    let nested = call.replace("12", r#"{"key":1,"key":2}"#);
-    assert!(matches!(
-        finish(&prompt, &nested, private)?,
-        Finish::Invalid
-    ));
     prompt.tool_choice = json!("none");
     assert!(matches!(finish(&prompt, call, private)?, Finish::Invalid));
     Ok(())
@@ -169,40 +148,5 @@ fn comparisons_stream_while_private_markup_stays_buffered() -> Result<()> {
     }
     assert_eq!(text, "三 < 5. More <3. ");
     assert_eq!(pending, b"<tool_call>\n<function=lookup>");
-    Ok(())
-}
-
-#[test]
-fn unquoted_identifiers_use_the_declared_string_or_numeric_branch() -> Result<()> {
-    for (schema, expected) in [
-        (json!({"type":["string","null"]}), json!("123")),
-        (
-            json!({"anyOf":[{"type":"string"},{"type":"boolean"}]}),
-            json!("123"),
-        ),
-        (json!({"type":["integer","string"]}), json!("123")),
-        (json!({"$ref":"#/$defs/id"}), json!("123")),
-        (
-            json!({"anyOf":[{"type":"string","enum":["current"]},{"type":"integer"}]}),
-            json!(123),
-        ),
-        (
-            json!({"oneOf":[{"type":"string","pattern":"^[a-z]+$"},{"type":"number"}]}),
-            json!(123),
-        ),
-    ] {
-        let mut prompt = request();
-        prompt.tools[0]["parameters"]["$defs"] = json!({"id":{"type":"string"}});
-        prompt.tools[0]["parameters"]["properties"]["id"] = schema;
-        let call =
-            "<tool_call><function=lookup><parameter=id>123</parameter></function></tool_call>";
-        let Finish::Calls(items) = parse_calls(&prompt, call)? else {
-            panic!("expected function call")
-        };
-        assert_eq!(
-            items[0]["function"]["arguments"],
-            json!({"id":expected}).to_string()
-        );
-    }
     Ok(())
 }

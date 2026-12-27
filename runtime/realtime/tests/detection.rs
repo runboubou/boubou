@@ -4,6 +4,8 @@ use crate::models::catalog::{
     onnx::{STATE_BYTES, WINDOW},
 };
 
+mod ordering;
+
 const STT: (&str, &str) = ("stt", "whisper-base");
 const VAD: (&str, &str) = ("vad", "silero-vad:5");
 const TURN: (&str, &str) = ("turn", "smart-turn:3.2");
@@ -363,51 +365,6 @@ fn text_between_detector_batches_is_ordered_before_the_second_capture() {
             );
             d.idle();
         }
-    }
-}
-
-#[test]
-fn later_audio_cannot_hide_withdrawn_tools_from_an_automatic_reply() {
-    for (speech, committed) in [(false, false), (true, false), (true, true)] {
-        let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
-        let d = Driver::new(Mode::Public, models);
-        d.update(
-        json!({"tools":[{"type":"function","name":"move"}],"tool_choice":"required",
-        "audio":{"input":{"format":{"rate":16000},"turn_detection":{"silence_duration_ms":32,"interrupt_response":false}}}}),
-    );
-        d.session.append(vec![1; WINDOW * 2]).unwrap();
-        let (utterance, _) = check(&d, VAD.1);
-        d.finish(
-            &utterance,
-            ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]),
-        );
-        let (stt, Work::Recognize(..)) = d.job() else {
-            panic!()
-        };
-        d.session.append(vec![0; WINDOW * 2]).unwrap();
-        let (pending, _) = check(&d, VAD.1);
-        let scores =
-            || ResultPart::Scores(vec![0; STATE_BYTES], vec![if speech { 1. } else { 0. }, 0.]);
-        if committed {
-            find(
-                &d.finish(&pending, scores()),
-                "input_audio_buffer.committed",
-            );
-        }
-        d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}));
-        d.finish(&stt, ResultPart::Transcript("next".into()));
-        if !committed {
-            d.finish(&pending, scores());
-        }
-        find(&d.count(13), "session.updated");
-        let (_, p) = d.generate();
-        assert!(p.tools.is_empty());
-        assert_eq!(p.tool_choice, "none");
-        assert_eq!(contents(&p), ["next"]);
-        if speech {
-            assert!(matches!(d.job().1, Work::Recognize(..)));
-        }
-        d.idle();
     }
 }
 

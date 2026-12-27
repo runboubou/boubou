@@ -17,7 +17,8 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
         let lease = pool.acquire_ready(
             model,
             model.peak(),
-            || {
+            || Ok(()),
+            |_| {
                 launches.set(launches.get() + 1);
                 fixture::start()
             },
@@ -86,9 +87,13 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
     let model = Model::Speech(&POCKET);
     let pool = Pool::new(model.peak());
     let lease = || {
-        pool.acquire_ready(model, model.peak(), fixture::start, |s| {
-            ready(s, &|| Ok(()))
-        })
+        pool.acquire_ready(
+            model,
+            model.peak(),
+            || Ok(()),
+            |_| fixture::start(),
+            |s| ready(s, &|| Ok(())),
+        )
     };
     for warm in [false, true] {
         if warm {

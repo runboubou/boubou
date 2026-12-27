@@ -532,7 +532,7 @@ fn a_rejected_item_cannot_be_cleared_by_an_earlier_accepted_write() {
     let d = Driver::new(Mode::Public, all());
     d.send(user("earlier"));
     d.session
-        .reject_item(user("ambiguous"), "item.content.0.text".into())
+        .reject_input(user("ambiguous"), "item.content.0.text".into())
         .unwrap();
     d.send(json!({"type":"response.create"}));
     let events = d.count(22);
@@ -543,6 +543,17 @@ fn a_rejected_item_cannot_be_cleared_by_an_earlier_accepted_write() {
     d.insert("replacement");
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["earlier", "replacement"]);
+}
+
+#[test]
+fn an_incomplete_item_cannot_authorize_an_earlier_instruction() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("earlier input");
+    let mut invalid = user("next instruction");
+    invalid["item"].as_object_mut().unwrap().remove("type");
+    find(&d.send(invalid), "error");
+    find(&d.send(json!({"type":"response.create"})), "error");
+    d.idle();
 }
 
 #[test]

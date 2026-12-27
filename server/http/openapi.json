@@ -328,7 +328,7 @@
       "delete": {
         "operationId": "revokeVoice",
         "summary": "Revoke a private voice",
-        "description": "Withdraws the grant and removes its temporary reference files. An unknown or revoked ID or a mismatched voice key gets 403 `voice_access_denied`.",
+        "description": "Withdraws the grant and stops further delivery. Audio already sent cannot be recalled. An unknown or revoked ID or a mismatched voice key gets 403 `voice_access_denied`.",
         "tags": [
           "Speech"
         ],

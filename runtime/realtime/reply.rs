@@ -254,18 +254,10 @@ impl State {
             }
             ResultPart::Finished(finish) => {
                 r.generation = None;
-                let valid = match &finish {
-                    Finish::Stop => {
-                        !r.text.trim().is_empty()
-                            && matches!(r.settings.choice.as_str(), Some("auto" | "none"))
-                    }
-                    Finish::Calls(calls) => {
-                        crate::generation::valid_calls(&r.settings.tools, &r.settings.choice, calls)
-                    }
-                    Finish::Length => true,
-                    Finish::Cancelled | Finish::Invalid => false,
-                };
-                if !valid {
+                let finish = finish.resolve(&r.settings.tools, &r.settings.choice);
+                if matches!(finish, Finish::Cancelled | Finish::Invalid)
+                    || matches!(finish, Finish::Stop) && r.text.trim().is_empty()
+                {
                     self.finish(r, "failed", vec![]);
                     return Ok(());
                 }

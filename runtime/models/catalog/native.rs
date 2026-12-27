@@ -359,7 +359,6 @@ impl Model {
     }
 
     // Cache ownership survives a missing device or driver.
-    #[cfg(any(windows, test, feature = "test-support"))]
     pub(crate) fn catalogued() -> impl Iterator<Item = Self> {
         Self::bindings(GENERATORS).chain(super::VOICES.iter().map(Self::Speech))
     }

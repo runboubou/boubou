@@ -155,15 +155,18 @@ impl Operations {
     }
 
     pub(crate) fn with_capacity<T>(&self, mut start: impl FnMut() -> Result<T>) -> Result<T> {
-        match start() {
-            Err(error)
-                if matches!(error.downcast_ref(), Some(Unavailable::Capacity))
-                    && self
-                        .evict_idle_files(error.is::<crate::workers::budget::DeviceMemory>()) =>
+        // A device refusal can mask a second, independent host limit.
+        // Reclaim at most once per budget, in admission order.
+        let mut result = start();
+        for device in [true, false] {
+            if let Err(error) = &result
+                && matches!(error.downcast_ref(), Some(Unavailable::Capacity))
+                && error.is::<crate::workers::budget::DeviceMemory>() == device
+                && self.evict_idle_files(device)
             {
-                start()
+                result = start();
             }
-            result => result,
         }
+        result
     }
 }

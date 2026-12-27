@@ -4,11 +4,11 @@ use serde_json::Value;
 
 pub fn ready(cuda: bool) -> &'static [u8] {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes()
+        concat!("llama/4 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes()
     } else if cuda {
-        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " cuda\n").as_bytes()
+        concat!("llama/4 ", env!("CARGO_PKG_VERSION"), " cuda\n").as_bytes()
     } else {
-        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " cpu\n").as_bytes()
+        concat!("llama/4 ", env!("CARGO_PKG_VERSION"), " cpu\n").as_bytes()
     }
 }
 pub const MAX_PROMPT: usize = 2 << 20;
@@ -33,18 +33,22 @@ impl Prompt {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub enum Finish {
+pub enum Finish<Call = Value> {
     Stop,
     Length,
-    Calls(Vec<Value>),
+    Calls(Vec<Call>),
     Cancelled,
     Invalid,
 }
+
+// The model gives each parameter as unquoted text. Only Runtime applies
+// the application's schema and constructs the final function calls.
+pub type Decoded = Finish<(String, Value)>;
 
 #[derive(Serialize, Deserialize)]
 pub enum Output {
     Count(usize),
     ContextLimit,
     Text(String),
-    Done(Finish),
+    Done(Decoded),
 }

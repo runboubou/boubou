@@ -6,8 +6,8 @@ fn tool() -> Value {
     }})
 }
 
-fn call(args: &str) -> Value {
-    json!({"function":{"name":"light","arguments":args}})
+fn call(id: u32) -> (String, Value) {
+    ("light".into(), json!({"id":id.to_string()}))
 }
 
 fn result(call: &Value, value: &str) -> Value {
@@ -49,7 +49,7 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"tools":[tool()],"tool_choice":"required","truncation":"disabled"}));
     d.insert("choose");
-    let calls = || vec![call(r#"{"id":1}"#), call(r#"{"id":2}"#)];
+    let calls = || vec![call(1), call(2)];
     let (old, _) = d.begin(json!({}));
     done(&d.cancel(), "cancelled");
     assert!(
@@ -60,7 +60,7 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
     let (invalid, _) = d.begin(json!({}));
     let rejected = d.finish(
         &invalid,
-        ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#), call("{}")])),
+        ResultPart::Finished(Finish::Calls(vec![call(1), ("light".into(), json!({}))])),
     );
     assert!(done(&rejected, "failed").as_array().unwrap().is_empty());
     assert_eq!(rejected.len(), 1);
@@ -72,7 +72,7 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
     assert_eq!(items.as_array().unwrap().len(), 2);
     let other = Driver::new(Mode::Public, all());
     d.session
-        .reject_item(result(&items[0], "ambiguous"), "item.output".into())
+        .reject_input(result(&items[0], "ambiguous"), "item.output".into())
         .unwrap();
     assert_eq!(find(&d.take(), "error")["error"]["param"], "item.output");
     assert_eq!(
@@ -111,10 +111,7 @@ fn isolated_results_are_matched_once_without_entering_the_next_prompt() {
     let (job, _) =
         d.begin(json!({"conversation":"none","tools":[tool()],"tool_choice":"required"}));
     let calls = done(
-        &d.finish(
-            &job,
-            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)])),
-        ),
+        &d.finish(&job, ResultPart::Finished(Finish::Calls(vec![call(1)]))),
         "completed",
     );
     let output = result(&calls[0], "applied");
@@ -147,7 +144,7 @@ fn explicit_input_cannot_overfill_history_or_strand_an_earlier_proposal() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"tools":[tool()],"output_modalities":["text"]}));
     let reply = || d.begin(json!({"input":[user("choose")["item"]]})).0;
-    let calls = || ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)]));
+    let calls = || ResultPart::Finished(Finish::Calls(vec![call(1)]));
     let first = done(&d.finish(&reply(), calls()), "completed");
     let job = reply();
     let used = d.session.0.borrow().history.items[0].bytes;
@@ -158,11 +155,7 @@ fn explicit_input_cannot_overfill_history_or_strand_an_earlier_proposal() {
         &d.finish(&job, ResultPart::Finished(Finish::Stop)),
         "completed",
     );
-    let batch = vec![
-        call(r#"{"id":2}"#),
-        call(r#"{"id":3}"#),
-        call(r#"{"id":4}"#),
-    ];
+    let batch = vec![call(2), call(3), call(4)];
     let refused = d.finish(&reply(), ResultPart::Finished(Finish::Calls(batch)));
     assert_eq!(refused.len(), 1);
     assert_eq!(done(&refused, "failed"), json!([]));
@@ -195,9 +188,7 @@ fn one_complete_batch_is_not_mistaken_for_a_stalled_reader() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"tools":[tool()],"tool_choice":"required"}));
     let (g, _) = d.begin(json!({}));
-    let calls = (0..86)
-        .map(|id| call(&json!({"id":id}).to_string()))
-        .collect();
+    let calls = (0..86).map(call).collect();
     d.updates
         .send((g, ResultPart::Finished(Finish::Calls(calls))))
         .unwrap();
@@ -233,10 +224,7 @@ fn trim_old_turns_together_without_dropping_an_outstanding_call() {
     let (g, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["new"]);
     let call = done(
-        &d.finish(
-            &g,
-            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":3}"#)])),
-        ),
+        &d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(3)]))),
         "completed",
     );
     d.send(user("cannot fit"));
@@ -317,10 +305,7 @@ fn a_completed_game_effect_settles_even_if_its_continuation_does_not_fit() {
     d.insert("turn it on");
     let (g, _) = d.begin(json!({}));
     let output = done(
-        &d.finish(
-            &g,
-            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":5}"#)])),
-        ),
+        &d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(5)]))),
         "completed",
     );
     let result = result(&output[0], "applied");
@@ -342,10 +327,7 @@ fn a_settled_result_can_outgrow_the_context_without_preventing_recovery() {
     d.insert("choose");
     let (job, _) = d.begin(json!({}));
     let calls = done(
-        &d.finish(
-            &job,
-            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)])),
-        ),
+        &d.finish(&job, ResultPart::Finished(Finish::Calls(vec![call(1)]))),
         "completed",
     );
     let output = result(&calls[0], "applied");
@@ -377,10 +359,7 @@ fn a_delayed_result_is_budgeted_in_the_originating_turn() {
     d.insert("choose");
     let (g, _) = d.begin(json!({}));
     let calls = done(
-        &d.finish(
-            &g,
-            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)])),
-        ),
+        &d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(1)]))),
         "completed",
     );
     d.insert("follow up");
@@ -445,10 +424,7 @@ fn both_transports_pass_exact_app_offers_to_the_model() {
         let (job, prompt) = d.begin(json!({"tool_choice":"auto"}));
         assert_eq!(json!(prompt.tools), offers);
         assert_eq!(prompt.tool_choice, "auto");
-        let events = d.finish(
-            &job,
-            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":3}"#)])),
-        );
+        let events = d.finish(&job, ResultPart::Finished(Finish::Calls(vec![call(3)])));
         let proposal = done(&events, "completed")[0].clone();
         assert_eq!(proposal["name"], "light");
         find(
@@ -495,10 +471,7 @@ fn an_unspoken_prefix_does_not_hide_a_call_or_create_an_empty_audio_item() {
     let (g, _) = d.begin(json!({}));
     assert!(d.finish(&g, ResultPart::Text("\n ".into())).is_empty());
     assert!(d.finish(&g, ResultPart::Text("…".into())).is_empty());
-    let events = d.finish(
-        &g,
-        ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":12}"#)])),
-    );
+    let events = d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(12)])));
     assert_eq!(
         find(&events, "response.output_item.added")["output_index"],
         0
@@ -517,10 +490,7 @@ fn spoken_text_and_calls_in_one_response_form_one_assistant_message() {
     let (g, _) = d.begin(json!({}));
     d.finish(&g, ResultPart::Text("…".into()));
     d.finish(&g, ResultPart::Text("First.".into()));
-    d.finish(
-        &g,
-        ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":12}"#)])),
-    );
+    d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(12)])));
     let (voice, Work::Speak(_, _, _)) = d.job() else {
         panic!()
     };
@@ -550,7 +520,10 @@ fn invalid_batch_stops_speech_and_keeps_only_confirmed_words() {
     d.finish(&voice, ResultPart::Pcm(vec![90; 24000]));
     d.finish(&voice, ResultPart::Spoken);
     let (unfinished, _) = d.job();
-    let events = d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call("{}")])));
+    let events = d.finish(
+        &g,
+        ResultPart::Finished(Finish::Calls(vec![("light".into(), json!({}))])),
+    );
     assert!(unfinished.load(Ordering::Acquire));
     assert_eq!(done(&events, "failed").as_array().unwrap().len(), 1);
     assert!(

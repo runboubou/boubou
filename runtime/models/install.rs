@@ -1,13 +1,18 @@
 //! Verified model assets. Preparation never chooses a backend.
-use super::{catalog::Model, integrity};
+use super::{
+    catalog::{Asset, Model},
+    integrity,
+};
 use crate::{assets, profiles::Download, workers::Server};
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::{BTreeSet, HashMap},
     env,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 
 pub fn desktop_root() -> Result<PathBuf> {
@@ -32,6 +37,41 @@ impl Inventory {
         }
     }
 
+    // Different snapshots can pin the same bytes. Look only in known locations,
+    // starting with the requested snapshot. Never scan user directories.
+    fn copies<'a>(
+        &'a self,
+        root: &'a Path,
+        asset: &'a Asset,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        static PATHS: LazyLock<HashMap<&str, BTreeSet<&str>>> = LazyLock::new(|| {
+            let mut paths = HashMap::new();
+            for file in Model::catalogued().flat_map(Model::assets) {
+                paths
+                    .entry(file.sha256)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(file.path);
+            }
+            paths
+        });
+        let others = PATHS.get(asset.sha256).into_iter().flatten().copied();
+        std::iter::once(asset.path)
+            .chain(others.filter(|&path| path != asset.path))
+            .filter_map(move |relative| {
+                integrity::safe_destination(root, Path::new(relative)).ok()?;
+                let path = root.join(relative);
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || meta.len() != asset.size {
+                    return None;
+                }
+                // Unusable alternate copies must not prevent a fresh download.
+                if root != self.root || relative != asset.path {
+                    assets::open(&path).ok()?;
+                }
+                Some(path)
+            })
+    }
+
     pub(crate) fn progress(&self, selection: super::catalog::Selection) -> Result<(u64, u64)> {
         let root = &self.root;
         selection
@@ -39,11 +79,12 @@ impl Inventory {
             .flat_map(Model::assets)
             .try_fold((0, 0), |(done, total), asset| {
                 integrity::safe_destination(root, Path::new(asset.path))?;
-                let bytes = |path: PathBuf| path.symlink_metadata().map_or(0, |m| m.len());
-                let present = if bytes(root.join(asset.path)) == asset.size {
+                let present = if self.copies(root, asset).next().is_some() {
                     asset.size
                 } else {
-                    bytes(root.join(format!("{}.part", asset.path))).min(asset.size)
+                    root.join(format!("{}.part", asset.path))
+                        .symlink_metadata()
+                        .map_or(0, |m| m.len().min(asset.size))
                 };
                 Ok((done + present, total + asset.size))
             })
@@ -65,15 +106,7 @@ impl Inventory {
         if executable(model).is_err() {
             return false;
         }
-        let present = |asset: &super::catalog::Asset| {
-            let path = Path::new(asset.path);
-            integrity::safe_destination(&self.root, path).is_ok()
-                && self
-                    .root
-                    .join(path)
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() == asset.size)
-        };
+        let present = |asset: &Asset| self.copies(&self.root, asset).next().is_some();
         match model {
             Model::Speech(b) if any_voice => b.available(present),
             _ => {
@@ -167,7 +200,7 @@ impl Inventory {
         prepare: Option<bool>,
         lock_wait: std::time::Duration,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<(&'static crate::models::catalog::Asset, fs::File)>> {
+    ) -> Result<Vec<(&'static Asset, fs::File)>> {
         let root = &self.root;
         let desktop = desktop_root().ok();
         let local = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
@@ -202,7 +235,15 @@ impl Inventory {
                 sha256: asset.sha256,
             };
             let path = root.join(relative);
-            let file = if let Some(file) = assets::verified(&path, &spec, check)? {
+            let open = |cache: &Path| -> Result<Option<fs::File>> {
+                for path in self.copies(cache, asset) {
+                    if let Some(file) = assets::verified(&path, &spec, check)? {
+                        return Ok(Some(file));
+                    }
+                }
+                Ok(None)
+            };
+            let file = if let Some(file) = open(root)? {
                 file
             } else {
                 let offline = prepare.context(crate::workers::InferenceError::MissingFiles)?;
@@ -219,7 +260,8 @@ impl Inventory {
                 // Always lock the CLI cache first. Hold Desktop's removal
                 // lock from verification through copying in either direction.
                 let _lock = assets::preparation(first, spec.sha256, &wait)?;
-                let shared = shared.filter(|peer| from_desktop || peer.join(relative).is_file());
+                let shared =
+                    shared.filter(|peer| from_desktop || self.copies(peer, asset).next().is_some());
                 let _desktop = if let Some(peer) = shared {
                     let desktop = if from_desktop { root } else { peer };
                     Some(assets::preparation(desktop, spec.sha256, &wait)?)
@@ -228,11 +270,16 @@ impl Inventory {
                 };
                 check()?;
                 integrity::safe_destination(root, relative)?;
+                // Another waiter may have published a different snapshot.
+                if let Some(file) = open(root)? {
+                    files.push((asset, file));
+                    continue;
+                }
                 assets::fetch_observed(
                     &spec,
                     path.parent().unwrap(),
                     offline,
-                    shared.map(|root| (root, relative)),
+                    shared.map(open).transpose()?.flatten(),
                     &|_| check(),
                 )
                 .map_err(|e| {

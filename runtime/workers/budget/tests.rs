@@ -21,10 +21,13 @@ impl Scratch {
             .zip(amounts.iter().map(|n| Peak::new(SPEECH, *n)))
             .collect();
         let peak = claims.iter().map(|(_, p)| *p).sum();
-        Ok(claim(&self.0, &mut claims, peak, None, &|| Ok(()), |_| {
-            Some((10, free))
-        })?
-        .1)
+        // The fixture specifies the worker budget after foreground headroom.
+        Ok(
+            claim(&self.0, &mut claims, peak, None, &|| Ok(()), |reserve| {
+                Some((10 + reserve, free + reserve))
+            })?
+            .1,
+        )
     }
 
     fn refused(&self, bytes: u64, free: u64) {
@@ -110,9 +113,19 @@ fn never_truncate_a_linked_file_when_reusing_a_record() -> Result<()> {
 fn windows_leaves_room_for_the_foreground_without_recharging_a_warm_session() {
     assert_eq!(windows_reserve(1, 0, None), 2 << 30);
     assert_eq!(windows_reserve(1, 1, None), 4 << 30);
-    assert_eq!(windows_reserve(1, 1, Some(0)), 2 << 30);
-    assert_eq!(windows_reserve(0, 1, Some(1)), 0);
+    let old = Peak::new(SPEECH, 1);
+    assert_eq!(windows_reserve(2, 1, Some(Credit::Resize(old))), 2 << 30);
+    assert_eq!(windows_reserve(1, 1, Some(Credit::Resize(old))), 0);
+    assert_eq!(windows_reserve(4, 1, Some(Credit::Idle(old))), 2 << 30);
+    assert_eq!(windows_reserve(4, 2, Some(Credit::Idle(old))), 4 << 30);
     assert_eq!(windows_reserve(0, 1, None), 0);
+    let idle = Peak::new(SPEECH, 8 << 30);
+    let mut ram = Reserved::default();
+    ram.add(idle.ram, idle.ram);
+    let reserve = windows_reserve(idle.ram, ram.used, Some(Credit::Idle(idle)));
+    let replace = |available| ram.check(idle.ram, idle.ram, reserve, (16 << 30, available));
+    assert!(replace(1 << 30).is_err());
+    assert!(replace(2 << 30).is_ok());
 }
 
 #[test]
@@ -130,6 +143,25 @@ fn check_every_record_and_current_headroom_even_when_starting_alone() -> Result<
     budget.refused(3, 10);
     budget.refused(1, 8);
     drop(budget.hold(&[2], 10)?);
+    Ok(())
+}
+
+#[test]
+fn replacing_an_idle_worker_can_release_more_than_the_new_job_needs() -> Result<()> {
+    let budget = Scratch::new("replace");
+    let _held = budget.hold(&[8], 10)?;
+    let idle = Peak::new(SPEECH, 8);
+    let replacement = Peak::new(SPEECH, 4);
+    claim(
+        &budget.0,
+        &mut [],
+        replacement,
+        Some(Credit::Idle(idle)),
+        &|| Ok(()),
+        |reserve| Some((10 + reserve, 4 + reserve)),
+    )?;
+    // The estimate must leave the original claim intact.
+    budget.refused(4, 10);
     Ok(())
 }
 

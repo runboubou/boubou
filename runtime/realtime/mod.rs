@@ -95,7 +95,7 @@ fn id(prefix: &str) -> String {
 
 enum Input {
     Event(Value),
-    RejectedItem(Value, String),
+    Rejected(Value, String),
     Audio(Vec<i16>),
     // Keep the capture's position while a detector is working. Later
     // requests remain visible to interruption, even during audio replay.
@@ -104,14 +104,27 @@ enum Input {
     Transcribe {
         item: String,
         pcm: Vec<i16>,
+        language: Option<String>,
         reply: ReplyMode,
     },
     Auto,
 }
 
 impl Input {
+    fn capture_boundary(&self, settings: &Settings) -> bool {
+        match self {
+            Self::Rejected(..) => !self.edit(),
+            Self::Event(e) => match e["type"].as_str() {
+                Some("input_audio_buffer.commit" | "input_audio_buffer.clear") => true,
+                Some("session.update") => settings.resets_input(&e["session"]),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn edit(&self) -> bool {
-        matches!(self, Input::RejectedItem(..))
+        matches!(self, Input::Rejected(e, _) if e["type"] == "conversation.item.create")
             || matches!(self, Input::Event(e) if matches!(e["type"].as_str(), Some(
                 "session.update" | "conversation.item.create" | "conversation.item.delete" |
                 "conversation.item.retrieve" | "conversation.item.truncate"
@@ -143,7 +156,7 @@ struct Recognition {
 enum Change {
     Settings,
     Insert(Item),
-    Reply,
+    Reply { automatic: bool },
 }
 
 struct Preparation {
@@ -238,10 +251,10 @@ impl Session {
         self.0.borrow_mut().input(Input::Event(event))
     }
 
-    /// Order an undecodable item with accepted writes. A pipelined reply
+    /// Order an undecodable input with accepted writes. A pipelined reply
     /// must not answer a previous user message or skip a pending result.
-    pub fn reject_item(&self, event: Value, field: String) -> Result<()> {
-        self.0.borrow_mut().input(Input::RejectedItem(event, field))
+    pub fn reject_input(&self, event: Value, field: String) -> Result<()> {
+        self.0.borrow_mut().input(Input::Rejected(event, field))
     }
 
     pub fn append(&self, pcm: Vec<i16>) -> Result<()> {
@@ -287,13 +300,14 @@ impl Session {
                 }
                 return Ok(Some(event));
             }
+            let at = state.next_command();
             if state
                 .waiting
-                .front()
+                .get(at)
                 .is_some_and(|next| !state.blocked(next))
-                && let Some(next) = state.waiting.pop_front()
+                && let Some(next) = state.waiting.remove(at)
             {
-                state.dispatch(next)?;
+                state.dispatch(next, at)?;
                 continue;
             }
             match state.jobs.results.try_recv() {
@@ -348,6 +362,7 @@ impl State {
         if self.preparing.is_some()
             || self.recognition.is_some()
             || matches!(input, Input::Listening)
+            || (matches!(input, Input::Audio(_)) && self.checking.is_some())
         {
             return true;
         }
@@ -355,7 +370,8 @@ impl State {
         // explicit interruption are independent of generation and playback.
         self.reply.is_some()
             && match input {
-                Input::Auto | Input::RejectedItem(..) => true,
+                Input::Auto => true,
+                Input::Rejected(..) => input.edit(),
                 Input::Event(e) => {
                     !updates_only(e, "audio")
                         && matches!(
@@ -383,20 +399,15 @@ impl State {
     // A rate or mode change and an explicit clear or commit must settle
     // before any later samples are interpreted.
     fn can_capture(&self, position: usize) -> bool {
-        !self
-            .preparing
-            .as_ref()
-            .is_some_and(|p| self.settings.resets_input(&p.event["session"]))
-            && self.waiting.iter().take(position).all(|i| match i {
-                Input::Event(e) => {
-                    !self.settings.resets_input(&e["session"])
-                        && !matches!(
-                            e["type"].as_str(),
-                            Some("input_audio_buffer.clear" | "input_audio_buffer.commit")
-                        )
-                }
-                _ => true,
-            })
+        self.models.stt.is_some()
+            && !self
+                .preparing
+                .as_ref()
+                .is_some_and(|p| self.settings.resets_input(&p.event["session"]))
+            && self
+                .waiting
+                .range(..position)
+                .all(|i| !i.capture_boundary(&self.settings))
     }
 
     fn input(&mut self, input: Input) -> Result<()> {
@@ -404,6 +415,24 @@ impl State {
         let mut position = self.waiting.len();
         if let Input::Event(v) = &input {
             match v["type"].as_str() {
+                // An automatic reply has no accepted prompt yet. If the app
+                // changes its offers, count again with the accepted revision.
+                // Explicit requests keep the choices at their queue position.
+                Some("session.update")
+                    if (v["session"]
+                        .get("tools")
+                        .is_some_and(|t| t.as_array() != Some(&self.settings.tools))
+                        || v["session"]
+                            .get("tool_choice")
+                            .is_some_and(|c| c != &self.settings.choice))
+                        && self
+                            .preparing
+                            .take_if(|p| matches!(p.change, Change::Reply { automatic: true }))
+                            .is_some() =>
+                {
+                    self.waiting.push_front(Input::Auto);
+                    position += 1;
+                }
                 Some("response.cancel") => {
                     if let Some(asked) = v.get("response_id")
                         && self.reply.as_ref().is_none_or(|r| asked != r.id.as_str())
@@ -490,13 +519,29 @@ impl State {
                         && self.settings.resets_input(&event["session"])
                         && self.waiting.len() == 1
                         && matches!(self.waiting.front(), Some(Input::Listening))
+                        && !self.audio.may_end(self.models)
                         && !self.blocked(&input) =>
                 {
-                    return self.dispatch(input);
+                    return self.dispatch(input, 0);
                 }
                 Input::Event(ref event) if event["type"] == "input_audio_buffer.clear" => {
                     self.waiting.retain(|i| !matches!(i, Input::Audio(_)));
-                    return self.dispatch(input);
+                    return self.dispatch(input, 0);
+                }
+                Input::Rejected(..) if !input.edit() => {
+                    // A complete earlier utterance can still satisfy a request
+                    // waiting on the detector. Otherwise refuse it in place.
+                    if self.checking.is_some() && self.audio.may_end(self.models) {
+                        self.input(Input::Refused("input_audio_transcription_failed"))?;
+                        position += 1;
+                    } else {
+                        self.checking = None;
+                        for pending in &mut self.waiting {
+                            if matches!(pending, Input::Listening | Input::Audio(_)) {
+                                *pending = Input::Refused("input_audio_transcription_failed");
+                            }
+                        }
+                    }
                 }
                 Input::Event(ref event) if event["type"] == "input_audio_buffer.commit" => {
                     // Freeze capture here even if a previous recognition is
@@ -536,7 +581,7 @@ impl State {
             self.waiting.insert(position, input);
             Ok(())
         } else {
-            self.dispatch(input)
+            self.dispatch(input, 0)
         }
     }
 
@@ -569,7 +614,7 @@ impl State {
         }
         if let Some(prep) = self
             .preparing
-            .take_if(|p| matches!(p.change, Change::Reply))
+            .take_if(|p| matches!(p.change, Change::Reply { .. }))
             && self.mode == Mode::Game
         {
             self.error(&prep.event, "response_cancelled", "response");
@@ -643,37 +688,38 @@ impl State {
     // Only an accepted user message or a result for the exact pending call
     // can clear its refusal. Both wire errors and validation use this path.
     fn begin_item(&mut self, item: &Value) -> Option<u64> {
-        match item["type"].as_str() {
-            Some("function_call_output") => {
-                let turn = self.history.pending(&item["call_id"])?;
-                if self.mode == Mode::Public {
-                    self.failed_outputs
-                        .insert(item["call_id"].as_str()?.to_owned());
-                }
-                item["output"].is_string().then_some(turn)
+        if item["type"] == "function_call_output" {
+            let turn = self.history.pending(&item["call_id"])?;
+            if self.mode == Mode::Public {
+                self.failed_outputs
+                    .insert(item["call_id"].as_str()?.to_owned());
             }
-            Some("message") => {
-                if self.mode == Mode::Public && item["role"] == "user" {
-                    self.failed_input = Some("invalid_conversation_item");
-                }
-                message(item).map(|_| self.history.turn)
-            }
-            _ => None,
+            return item["output"].is_string().then_some(turn);
         }
+        if self.mode == Mode::Public
+            && !matches!(item["role"].as_str(), Some("assistant" | "system"))
+        {
+            self.failed_input = Some("invalid_conversation_item");
+        }
+        message(item).map(|_| self.history.turn)
     }
 
-    fn dispatch(&mut self, input: Input) -> Result<()> {
+    fn dispatch(&mut self, input: Input, at: usize) -> Result<()> {
+        let automatic = matches!(input, Input::Auto);
         let event = match input {
             Input::Listening => unreachable!("pending capture blocks dispatch"),
             Input::Refused(code) => {
                 self.failed_input = Some(code);
                 return Ok(());
             }
-            Input::Audio(pcm) => return self.append(pcm, 0),
-            Input::Transcribe { item, pcm, reply } => {
-                let ticket = self
-                    .jobs
-                    .submit(Work::Recognize(pcm, self.settings.language.clone()))?;
+            Input::Audio(pcm) => return self.append(pcm, at),
+            Input::Transcribe {
+                item,
+                pcm,
+                language,
+                reply,
+            } => {
+                let ticket = self.jobs.submit(Work::Recognize(pcm, language))?;
                 self.recognition = Some(Recognition {
                     ticket,
                     item,
@@ -682,8 +728,18 @@ impl State {
                 return Ok(());
             }
             Input::Auto => json!({"type":"response.create"}),
-            Input::RejectedItem(event, field) => {
-                self.begin_item(&event["item"]);
+            Input::Rejected(event, field) => {
+                if event["type"] == "conversation.item.create" {
+                    self.begin_item(&event["item"]);
+                } else if self.models.stt.is_some() {
+                    self.waiting
+                        .insert(at, Input::Refused("input_audio_transcription_failed"));
+                    if event["type"] == "input_audio_buffer.append" {
+                        self.invalidate_audio();
+                    } else {
+                        self.clear_audio();
+                    }
+                }
                 self.error(&event, "invalid_request", &field);
                 return Ok(());
             }
@@ -759,29 +815,39 @@ impl State {
                     self.error(&event, "item_not_found", "item_id");
                 }
             }
+            "input_audio_buffer.clear" | "input_audio_buffer.commit"
+                if self.models.stt.is_none() =>
+            {
+                self.error(&event, "invalid_request", "stt");
+            }
             "input_audio_buffer.clear" => {
                 self.clear_audio();
                 self.emit(json!({"type":"input_audio_buffer.cleared"}));
-            }
-            "input_audio_buffer.commit" if self.models.stt.is_none() => {
-                self.error(&event, "invalid_request", "stt");
             }
             "input_audio_buffer.commit" => {
                 if self.mode == Mode::Game && self.hold.is_none() {
                     return Ok(());
                 }
-                self.stop_listening();
                 match self.audio.commit() {
-                    Ok(pcm) => self.commit(pcm, None)?,
+                    Ok(pcm) => {
+                        let next = self.capture(pcm, false);
+                        if at == 0 {
+                            self.dispatch(next, 0)?;
+                        } else {
+                            self.waiting.insert(at, next);
+                        }
+                    }
                     Err(code) => {
                         self.speech = None;
                         self.hold = None;
                         if self.mode == Mode::Public {
-                            self.failed_input = Some("input_audio_transcription_failed");
+                            self.waiting
+                                .insert(at, Input::Refused("input_audio_transcription_failed"));
                         }
                         self.error(&event, code, "audio");
                     }
                 }
+                self.stop_listening();
             }
             "response.create" => {
                 if let Some(code) = self
@@ -800,7 +866,7 @@ impl State {
                 } else if self.models.llm.is_none() {
                     self.error(&event, "invalid_request", "llm");
                 } else {
-                    self.prepare(event, Change::Reply, 0)?;
+                    self.prepare(event, Change::Reply { automatic }, 0)?;
                 }
             }
             "boubou.link.accept" if self.mode == Mode::Game => {
@@ -843,6 +909,23 @@ impl State {
             return Ok(());
         }
         let boundary = self.audio.append(pcm, &self.settings, self.models);
+        // During replay the client may have already cleared, refused or
+        // committed these samples. Only that command can end this capture.
+        if boundary.is_none() {
+            match self
+                .waiting
+                .range(position..)
+                .find(|i| i.capture_boundary(&self.settings))
+            {
+                Some(Input::Rejected(..)) => {
+                    self.waiting
+                        .insert(position, Input::Refused("input_audio_transcription_failed"));
+                    return Ok(());
+                }
+                Some(Input::Event(e)) if e["type"] != "session.update" => return Ok(()),
+                _ => (),
+            }
+        }
         if self.checking.is_none() && (self.settings.detect.is_some() || boundary.is_some()) {
             self.waiting.insert(position, Input::Listening);
         }
@@ -877,14 +960,12 @@ impl State {
                     self.emit(json!({"type":"input_audio_buffer.speech_stopped","item_id":self.speech,"audio_end_ms":at}));
                     self.commit(
                         samples,
-                        Some(self.settings.detect.as_ref().unwrap().create_response),
+                        self.settings.detect.as_ref().unwrap().create_response,
                     )?;
                 }
                 Boundary::Overflow(at) => {
                     self.input(Input::Refused("audio_too_long"))?;
-                    if let Some(item) = self.speech.take() {
-                        self.emit(json!({"type":"input_audio_buffer.speech_stopped","item_id":item,"audio_end_ms":at}));
-                    }
+                    self.stop_speech(at);
                     self.error(&Value::Null, "audio_too_long", "audio");
                 }
             }
@@ -895,7 +976,24 @@ impl State {
         Ok(())
     }
 
-    fn commit(&mut self, pcm: Vec<i16>, create: Option<bool>) -> Result<()> {
+    fn stop_speech(&mut self, at: u64) {
+        if let Some(item) = self.speech.take() {
+            self.emit(json!({"type":"input_audio_buffer.speech_stopped","item_id":item,"audio_end_ms":at}));
+        }
+    }
+
+    fn invalidate_audio(&mut self) {
+        self.stop_listening();
+        let at = self.audio.invalidate(self.settings.detect.is_some());
+        self.stop_speech(at);
+    }
+
+    fn commit(&mut self, pcm: Vec<i16>, create: bool) -> Result<()> {
+        let next = self.capture(pcm, create);
+        self.input(next)
+    }
+
+    fn capture(&mut self, pcm: Vec<i16>, create: bool) -> Input {
         let item = self.speech.take().unwrap_or_else(|| self.history.item_id());
         let mut receipt = json!({"type":"input_audio_buffer.committed","item_id":item});
         if let Some(hold) = self.hold.take() {
@@ -905,27 +1003,20 @@ impl State {
         if self.mode == Mode::Public {
             self.emit(json!({"type":"conversation.item.created","item":audio_item(&item,"")}));
         }
-        let next = Input::Transcribe {
+        Input::Transcribe {
             item,
             pcm,
-            reply: if create == Some(true) {
+            language: self.settings.language.clone(),
+            reply: if create {
                 ReplyMode::Automatic
             } else {
                 ReplyMode::Manual
             },
-        };
-        if create.is_some() {
-            // Capture is immediate. The final transcript must not overtake
-            // a queued request or an earlier utterance awaiting its reply.
-            self.input(next)
-        } else {
-            // Manual commit already reached the head of the command queue.
-            self.dispatch(next)
         }
     }
 
     fn prepare(&mut self, event: Value, change: Change, skip: usize) -> Result<()> {
-        let scope = if matches!(change, Change::Reply) {
+        let scope = if matches!(change, Change::Reply { .. }) {
             "response"
         } else {
             "session"
@@ -1016,7 +1107,7 @@ impl State {
         let fits = match (tokens.filter(|&n| prompt.fits(n)), &change) {
             (None, _) => false,
             (Some(_), Change::Insert(item)) => self.history.fits(skip, item.bytes),
-            (Some(n), Change::Reply) if settings.budget.output.is_none() => {
+            (Some(n), Change::Reply { .. }) if settings.budget.output.is_none() => {
                 // The resolved limit may need more digits than the one-token reservation.
                 prompt.max_tokens = settings.budget.total - n as u32;
                 prompt.request(false)?.is_some()
@@ -1030,14 +1121,14 @@ impl State {
                 && settings.trim
                 && (self.mode == Mode::Game || !matches!(change, Change::Settings))
                 && let Some(next) = self.history.trim_to(skip)
-                && (next < self.history.items.len() || !matches!(change, Change::Reply))
+                && (next < self.history.items.len() || !matches!(change, Change::Reply { .. }))
             {
                 return self.prepare(event, change, next);
             }
             // An unanswered spoken turn is still committed. Let a later
             // input trim it, without deleting anything on this refusal.
             if inherited
-                && matches!(change, Change::Reply)
+                && matches!(change, Change::Reply { .. })
                 && self.mode == Mode::Public
                 && self.history.items.last().is_some_and(|i| {
                     i.turn == self.history.turn && i.value["content"][0]["type"] == "input_audio"
@@ -1051,7 +1142,7 @@ impl State {
                 match change {
                     Change::Settings => "session.context_budget",
                     Change::Insert(_) => "item",
-                    Change::Reply => "response",
+                    Change::Reply { .. } => "response",
                 },
             );
             return Ok(());
@@ -1073,7 +1164,7 @@ impl State {
         match change {
             Change::Settings => self.apply(settings, &event["session"]),
             Change::Insert(value) => self.insert(value),
-            Change::Reply => self.generate(settings, prompt, &event["response"])?,
+            Change::Reply { .. } => self.generate(settings, prompt, &event["response"])?,
         }
         Ok(())
     }
@@ -1147,24 +1238,33 @@ impl State {
         }
     }
 
-    // A later capture can finish detection while this transcript is pending.
-    // Apply session changes (including withdrawn tools) before replying, but
-    // keep the next utterance and its conversation edits in arrival order.
-    fn queue_reply(&mut self) {
-        let edits = self.waiting.iter().take_while(|i| i.edit()).count();
-        let mut at = edits;
-        for i in edits..self.waiting.len() {
-            match &self.waiting[i] {
-                Input::Listening | Input::Transcribe { .. } | Input::Refused(_) => continue,
-                Input::Event(e) if e["type"] == "session.update" => {
-                    let update = self.waiting.remove(i).unwrap();
-                    self.waiting.insert(at, update);
-                    at += 1;
+    // A reply uses the latest session controls without answering any later
+    // turns. Process any buffered waveform before changing how to read it.
+    fn next_command(&self) -> usize {
+        if matches!(self.waiting.front(), Some(Input::Auto)) {
+            let mut capture = None;
+            for (at, input) in self.waiting.iter().enumerate() {
+                match input {
+                    Input::Event(e) if e["type"] == "session.update" => {
+                        if self.waiting.get(1).is_some_and(Input::edit) {
+                            return 1;
+                        }
+                        return if e["session"]["audio"].get("input").is_some() {
+                            capture.unwrap_or(at)
+                        } else {
+                            at
+                        };
+                    }
+                    i if matches!(i, Input::Audio(_) | Input::Listening)
+                        || i.capture_boundary(&self.settings) =>
+                    {
+                        capture.get_or_insert(at);
+                    }
+                    _ => (),
                 }
-                _ => break,
             }
         }
-        self.waiting.insert(at, Input::Auto);
+        0
     }
 
     fn receive(&mut self, (id, part): Update) -> Result<()> {
@@ -1174,7 +1274,7 @@ impl State {
                 return self.listen(boundary);
             }
             self.input(Input::Refused("input_audio_transcription_failed"))?;
-            self.clear_audio();
+            self.invalidate_audio();
             let code = if matches!(part, ResultPart::Capacity) {
                 "insufficient_capacity"
             } else {
@@ -1214,7 +1314,8 @@ impl State {
                     }
                     self.failed_input = None;
                     if active.reply == ReplyMode::Automatic {
-                        self.queue_reply();
+                        let edits = self.waiting.iter().take_while(|i| i.edit()).count();
+                        self.waiting.insert(edits, Input::Auto);
                     }
                 }
             } else {

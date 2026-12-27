@@ -657,8 +657,13 @@ impl Epoch {
     /// Ends the current turn or request, and tells the app to wait for the person.
     fn lose_runner(&mut self, out: &mut Out, now: Instant) {
         out.note("The session stopped".into());
-        self.take_speech();
         self.fail_ask(out, now);
+        if let Some(speech) = self.take_speech()
+            && speech.released.is_some()
+            && self.transcript(&speech.turn).is_some()
+        {
+            self.end_empty(speech.turn, speech.r#gen, DeliveryStatus::Failed);
+        }
         // Nobody could follow up on a proposal.
         self.waiting.retain(|body| !matches!(body, Body::Act(_)));
         self.sent.retain(|msg| !matches!(msg.body, Body::Act(_)));
@@ -675,32 +680,25 @@ impl Epoch {
                 after_action: true,
                 ..action.reply
             });
-        self.understood = None;
-        let queued = std::mem::take(&mut self.next)
-            .into_iter()
-            .find(|next| match next {
-                Next::Event(_, Event { r#gen, .. })
-                | Next::Reply(ReplyTo { r#gen, .. })
-                | Next::Reading { r#gen, .. } => *r#gen >= self.r#gen,
-            });
+        if let Some(reply) = answering.or(acting) {
+            self.unanswered(reply, true);
+        }
         let failed = Some(DeliveryStatus::Failed);
-        // A line that still waits for a paused app is the end of the current turn.
-        if self.delivery.is_none() {
-            match (answering.or(acting), queued) {
-                (Some(reply), _) | (None, Some(Next::Reply(reply))) => self.unanswered(reply, true),
-                (None, Some(Next::Event(_, event))) => {
+        for next in std::mem::take(&mut self.next) {
+            match next {
+                Next::Reply(reply) if reply.r#gen >= self.r#gen && !reply.spoke => {
+                    self.unanswered(reply, true)
+                }
+                Next::Event(_, event) if event.r#gen >= self.r#gen => {
                     let line = event.reply.unwrap_or_default();
                     self.end(event.id, event.r#gen, line, failed);
                 }
-                (
-                    None,
-                    Some(Next::Reading {
-                        subtitle_for: Some(turn),
-                        r#gen,
-                        text,
-                        ..
-                    }),
-                ) => self.end(turn, r#gen, text, failed),
+                Next::Reading {
+                    subtitle_for: Some(turn),
+                    r#gen,
+                    text,
+                    ..
+                } if r#gen >= self.r#gen => self.end(turn, r#gen, text, failed),
                 _ => {}
             }
         }
@@ -708,6 +706,7 @@ impl Epoch {
         self.next.clear();
         // The end of the turn goes before the welcome.
         let _ = self.file(now);
+        self.understood = None;
         self.runner_session = None;
         self.context_tokens = None;
         self.awaiting_state = None;

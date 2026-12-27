@@ -23,7 +23,7 @@ const MAX_EARLY: usize = 64;
 enum Input {
     Audio(Vec<i16>),
     Event(Value),
-    RejectedItem(Value, String),
+    Rejected(Value, String),
 }
 
 impl Request<'_, '_> {
@@ -123,11 +123,12 @@ impl Request<'_, '_> {
         let code = exchange(
             &mut page,
             early,
+            selection.stt.is_some(),
             &self.desk.closing,
             |input| match input {
                 Input::Audio(samples) => session.append(samples),
                 Input::Event(event) => session.send(event),
-                Input::RejectedItem(event, field) => session.reject_item(event, field),
+                Input::Rejected(event, field) => session.reject_input(event, field),
             },
             |ready| session.poll(ready),
         );
@@ -204,6 +205,7 @@ fn preparing<S: Read + Write>(
 fn exchange<S: Read + Write>(
     page: &mut WebSocket<S>,
     mut early: VecDeque<Message>,
+    accepts_audio: bool,
     closing: &AtomicBool,
     mut accept: impl FnMut(Input) -> Result<()>,
     mut next: impl FnMut(bool) -> Result<Option<Event>>,
@@ -215,7 +217,7 @@ fn exchange<S: Read + Write>(
             .pop_front()
             .map_or_else(|| incoming(page), |msg| Ok(Some(msg)));
         let input = match message {
-            Ok(Some(Message::Text(text))) => Some(parse(&text)),
+            Ok(Some(Message::Text(text))) => Some(parse(&text, accepts_audio)),
             Ok(Some(_)) => Some(Err(invalid(&Value::Null, "type", "Send events as text."))),
             Ok(None) => None,
             Err(code) => return code,
@@ -291,30 +293,51 @@ fn wire(Event { mut event, pcm }: Event) -> Message {
 }
 
 /// The session checks what an event means. This checks only what the wire adds.
-fn parse(text: &str) -> Result<Input, Value> {
+fn parse(text: &str, accepts_audio: bool) -> Result<Input, Value> {
     let (event, duplicate) = parse_json(text.as_bytes()).unwrap_or_default();
-    let refuse = |field: &str, message: &str| {
-        if event["type"] == "conversation.item.create" {
-            // The next request may already be on the wire. Order this
-            // refusal with the other conversation writes.
-            Ok(Input::RejectedItem(event.clone(), field.into()))
+    let refuse = |field: &str| {
+        if matches!(
+            event["type"].as_str(),
+            Some(
+                "conversation.item.create"
+                    | "input_audio_buffer.append"
+                    | "input_audio_buffer.commit"
+            )
+        ) {
+            // Retain only the identity of a refused input, never its payload.
+            let mut rejected = json!({"type":event["type"],"event_id":event["event_id"]});
+            if event["type"] == "conversation.item.create" {
+                let item = &event["item"];
+                rejected["item"] =
+                    json!({"type":item["type"],"role":item["role"],"call_id":item["call_id"]});
+            }
+            Ok(Input::Rejected(rejected, field.into()))
         } else {
+            let message = if duplicate.is_some() {
+                "Send each field only once."
+            } else {
+                "Send an event with object options."
+            };
             Err(invalid(&event, field, message))
         }
     };
     for key in ["session", "response"] {
         if event.get(key).is_some_and(|value| !value.is_object()) {
-            return refuse("type", "Send an event with object options.");
+            return refuse("type");
         }
     }
-    if let Some(key) = duplicate {
-        return refuse(&key, "Send each field only once.");
+    if let Some(key) = &duplicate {
+        return refuse(key);
     }
     let Some(kind) = event["type"].as_str() else {
         return Err(invalid(&event, "type", "Send a JSON object with a type."));
     };
     if kind != "input_audio_buffer.append" {
         return Ok(Input::Event(event));
+    }
+    // Decoded PCM carries no client event ID.
+    if !accepts_audio {
+        return refuse("stt");
     }
     let audio = event["audio"].as_str();
     match audio.and_then(|audio| STANDARD.decode(audio).ok()) {
@@ -327,11 +350,7 @@ fn parse(text: &str) -> Result<Input, Value> {
                 .map(i16::from_le_bytes)
                 .collect(),
         )),
-        _ => Err(invalid(
-            &event,
-            "audio",
-            "Send whole 16-bit little-endian PCM samples in base64.",
-        )),
+        _ => refuse("audio"),
     }
 }
 

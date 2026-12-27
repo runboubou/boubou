@@ -1,7 +1,7 @@
 //! Blocking model calls stay outside the ordered session. Each selected
 //! component serializes its own jobs, so cancellation can race a fresh turn.
 use super::*;
-use crate::{generation::Finish, local::Operations, models::catalog::Model};
+use crate::{generation::Decoded, local::Operations, models::catalog::Model};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -27,7 +27,7 @@ pub(super) enum ResultPart {
     Transcript(String),
     Count(Option<usize>),
     Text(String),
-    Finished(Finish),
+    Finished(Decoded),
     Pcm(Vec<i16>),
     Spoken,
     Capacity,

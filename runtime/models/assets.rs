@@ -149,24 +149,27 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Hand the worker the same open file that passed the digest check.
-pub(super) fn verified(
-    path: &Path,
-    spec: &Download<'_>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Option<File>> {
+pub(super) fn open(path: &Path) -> Result<File> {
     #[cfg(unix)]
-    let opened = {
+    {
         use std::os::unix::fs::OpenOptionsExt;
         File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .map_err(anyhow::Error::from)
-    };
+    }
     #[cfg(windows)]
-    let opened = super::windows::open(path);
-    let mut file = match opened {
+    super::windows::open(path)
+}
+
+/// Hand the worker the same open file that passed the digest check.
+pub(super) fn verified(
+    path: &Path,
+    spec: &Download<'_>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<File>> {
+    let mut file = match open(path) {
         Ok(file) => file,
         Err(e)
             if e.downcast_ref::<std::io::Error>()
@@ -195,7 +198,7 @@ pub(super) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
     offline: bool,
-    cached: Option<(&Path, &Path)>,
+    cached: Option<File>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<File> {
     let destination = dir.join(spec.name);
@@ -205,10 +208,7 @@ pub(super) fn fetch_observed(
     }
     let partial = dir.join(format!("{}.part", spec.name));
     // The desktop owns a removable copy. Never share a writable inode.
-    if let Some((root, relative)) = cached
-        && super::integrity::safe_destination(root, relative).is_ok()
-        && let Some(mut source) = verified(&root.join(relative), spec, &check)?
-    {
+    if let Some(mut source) = cached {
         observe(None)?;
         fs::create_dir_all(dir)?;
         let mut out = resume(&partial, 0)?;
@@ -673,7 +673,7 @@ mod tests {
                     &spec,
                     target,
                     true,
-                    Some((source, Path::new("weights"))),
+                    verified(&source.join("weights"), &spec, &|| Ok(()))?,
                     &|_| Ok(()),
                 )
             };

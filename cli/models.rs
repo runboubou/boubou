@@ -129,7 +129,11 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
         pull.push_str(&format!(" --backend {backend}"));
     }
     if let Some(voice) = selection.voice {
-        pull.push_str(&format!(" --voice {voice}"));
+        if voice.contains(char::is_whitespace) {
+            pull.push_str(&format!(" --voice \"{voice}\""));
+        } else {
+            pull.push_str(&format!(" --voice {voice}"));
+        }
     }
     let runtime = Runtime::new(cache, true);
     // Preparing a missing file would create the cache only to hold its lock.

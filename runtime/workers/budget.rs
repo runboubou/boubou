@@ -75,8 +75,14 @@ impl std::iter::Sum for Peak {
     }
 }
 
-pub(super) fn check(peak: Peak, active: &dyn Fn() -> Result<()>) -> Result<()> {
-    admit(&mut [], peak, None, active).map(drop)
+#[derive(Clone, Copy)]
+enum Credit {
+    Idle(Peak),
+    Resize(Peak),
+}
+
+pub(super) fn check(peak: Peak, idle: Peak, active: &dyn Fn() -> Result<()>) -> Result<()> {
+    admit(&mut [], peak, Some(Credit::Idle(idle)), active).map(drop)
 }
 
 /// Attach all reservations under one lock, before starting any worker.
@@ -105,12 +111,8 @@ pub(super) fn grow(
 ) -> Result<u64> {
     let previous = read_peak(record)?;
     // Only this worker receives the credit until it confirms a smaller cache.
-    let mut extra = Peak::new(model, peak);
-    let old = Peak::new(model, previous);
-    extra.ram = extra.ram.saturating_sub(old.ram);
-    extra.vram = extra.vram.map(|bytes| bytes.saturating_sub(previous));
-    let reclaim = previous.saturating_sub(peak);
-    let _guard = admit(&mut [], extra, Some(reclaim), active)?;
+    let current = Credit::Resize(Peak::new(model, previous));
+    let _guard = admit(&mut [], Peak::new(model, peak), Some(current), active)?;
     if peak > previous {
         write_peak(record, peak)?;
     }
@@ -144,7 +146,7 @@ fn adapter(record: &File) -> Result<Option<u64>> {
     }
 }
 
-fn read_peak(record: &File) -> Result<u64> {
+pub(super) fn read_peak(record: &File) -> Result<u64> {
     let mut text = [0; PEAK_WIDTH];
     #[cfg(unix)]
     record.read_exact_at(&mut text, 0)?;
@@ -185,14 +187,11 @@ pub(super) fn shrink(record: &File, bytes: u64, active: &dyn Fn() -> Result<()>)
 fn admit(
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    resize: Option<u64>,
+    credit: Option<Credit>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
-    claim(&folder()?, commands, peak, resize, active, |reserve| {
-        Some((
-            platform::memory()?,
-            platform::available()?.saturating_sub(reserve),
-        ))
+    claim(&folder()?, commands, peak, credit, active, |_| {
+        Some((platform::memory()?, platform::available()?))
     })
 }
 
@@ -261,10 +260,19 @@ impl Reserved {
         self.growth = self.growth.saturating_add(peak.saturating_sub(resident));
     }
 
-    fn check(&self, bytes: u64, reclaim: u64, (total, available): (u64, u64)) -> Result<()> {
+    fn check(
+        &self,
+        bytes: u64,
+        reclaim: u64,
+        reserve: u64,
+        (total, available): (u64, u64),
+    ) -> Result<()> {
+        // Preserve the foreground allowance even when free RAM is lower
+        // than the allowance before idle workers have exited.
+        let required = bytes.saturating_add(reserve);
         ensure!(
-            self.used.saturating_add(bytes) <= total
-                && self.growth.saturating_add(bytes) <= available.saturating_add(reclaim),
+            self.used.saturating_sub(reclaim).saturating_add(required) <= total
+                && self.growth.saturating_add(required) <= available.saturating_add(reclaim),
             Unavailable::Capacity
         );
         Ok(())
@@ -294,10 +302,15 @@ fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
 // Keep headroom for Windows. Allow extra launch space for a new group of
 // workers alongside a live one. Expanding an existing cache starts no process.
 #[cfg(any(windows, test))]
-fn windows_reserve(growth: u64, occupied: u64, resize: Option<u64>) -> u64 {
+fn windows_reserve(bytes: u64, occupied: u64, credit: Option<Credit>) -> u64 {
+    let (growth, remaining) = match credit {
+        None => (bytes, occupied),
+        Some(Credit::Idle(idle)) => (bytes, occupied.saturating_sub(idle.ram)),
+        Some(Credit::Resize(old)) => (bytes.saturating_sub(old.ram), 0),
+    };
     if growth == 0 {
         0
-    } else if occupied > 0 && resize.is_none() {
+    } else if remaining > 0 {
         4 << 30
     } else {
         2 << 30
@@ -308,11 +321,14 @@ fn claim(
     folder: &Path,
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    resize: Option<u64>,
+    credit: Option<Credit>,
     active: &dyn Fn() -> Result<()>,
     memory: impl FnOnce(u64) -> Option<(u64, u64)>,
 ) -> Result<(File, Vec<File>)> {
-    let reclaim = resize.unwrap_or(0);
+    let reclaim = match credit {
+        Some(Credit::Idle(peak) | Credit::Resize(peak)) => peak,
+        None => Peak::default(),
+    };
     #[cfg(all(windows, feature = "cuda"))]
     let device = peak.vram.map(|_| platform::device()).transpose()?;
     #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -384,28 +400,29 @@ fn claim(
     }
     #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
     if let Some(card) = device {
-        vram.check(peak.vram.unwrap(), reclaim, card.memory()?)
-            .context(DeviceMemory)?;
+        vram.check(
+            peak.vram.unwrap(),
+            reclaim.vram.unwrap_or(0),
+            0,
+            card.memory()?,
+        )
+        .context(DeviceMemory)?;
     }
-    // A smaller CUDA cache on Linux returns only device memory.
-    let host_reclaim = if cfg!(target_os = "linux") && peak.vram.is_some() {
-        0
-    } else {
-        reclaim
-    };
     #[cfg(windows)]
-    let reserve = windows_reserve(peak.ram, ram.used, resize);
+    let reserve = windows_reserve(peak.ram, ram.used, credit);
     #[cfg(not(windows))]
     let reserve = 0;
     ram.check(
         peak.ram,
-        host_reclaim,
+        reclaim.ram,
+        reserve,
         memory(reserve).ok_or(Unavailable::Capacity)?,
     )?;
     #[cfg(windows)]
     commit.check(
-        peak.ram.saturating_add(reserve),
-        reclaim,
+        peak.ram,
+        reclaim.ram,
+        reserve,
         platform::commit().ok_or(Unavailable::Capacity)?,
     )?;
     let mut records = Vec::with_capacity(commands.len());

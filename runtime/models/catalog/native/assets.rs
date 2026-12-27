@@ -262,6 +262,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
 #[test]
 #[cfg(unix)]
 fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<()> {
+    use std::io::Write;
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
@@ -298,7 +299,15 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
     let session = runtime.session_workers(models, true, &|| Ok(()))?;
     let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
     let record = fs::File::open(folder.join("0"))?;
+    let state = dir.join("qwen").join(FIRST.state.as_ref().unwrap().path);
+    fs::remove_file(&state)?;
+    assert!(session.lease(second, &|| Ok(())).is_err());
+    assert!(session.pool.loaded(first));
+    fs::write(&state, b"a")?;
     fs::remove_file(&helper)?;
+    assert!(session.lease(second, &|| Ok(())).is_err());
+    assert!(session.pool.loaded(first));
+    test_support::write_program(&helper, "#!/bin/sh\nexit 37\n");
     assert!(session.lease(second, &|| Ok(())).is_err());
     assert!(!session.pool.loaded(first));
     assert_eq!(
@@ -307,6 +316,7 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
             .kind(),
         std::io::ErrorKind::WouldBlock
     );
+    fs::remove_file(&helper)?;
     test_support::write_program(&helper, &program);
     for model in [second, first] {
         session.lease(model, &|| Ok(()))?.release();
@@ -315,6 +325,21 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
     }
     drop(session);
     fs2::FileExt::try_lock_exclusive(&record)?;
+    drop(record);
+
+    // Another host can make even a replacement impossible. Checking online
+    // capacity must not evict the current reader before preparation.
+    let online = Runtime::new(&dir, false);
+    online.ops.lease(first, &|| Ok(()))?.release();
+    let mut held = fs::File::create_new(folder.join("1"))?;
+    fs2::FileExt::lock_exclusive(&held)?;
+    write!(held, "{:021}", u64::MAX)?;
+    let rejected = online.ops.lease(second, &|| Ok(())).err().unwrap();
+    assert!(matches!(
+        rejected.downcast_ref(),
+        Some(crate::workers::pool::Unavailable::Capacity)
+    ));
+    assert!(online.ops.pool.loaded(first));
     Ok(())
 }
 
@@ -411,10 +436,18 @@ fn desktop_removal_waits_for_other_owners_and_the_install_lock() -> Result<()> {
     assert!(download.exists());
     drop(held);
     import()?;
+    // An unreadable peer cannot block recovery from our own complete partial.
+    use std::os::unix::fs::PermissionsExt;
+    let installed = inventory.root.join(STT.files[0].path);
+    let mut partial = installed.as_os_str().to_owned();
+    partial.push(".part");
+    fs::rename(&installed, &partial)?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o000))?;
+    import()?;
     service().remove_desktop_files()?;
     assert!(!download.exists());
     assert!(!source.exists());
-    assert_eq!(fs::read(cache.join("qwen").join(STT.files[0].path))?, b"a");
+    assert_eq!(fs::read(installed)?, b"a");
     assert!(voices.is_dir() && root.join("install.lock").is_file());
     Ok(())
 }
