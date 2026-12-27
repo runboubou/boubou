@@ -6,7 +6,7 @@ use serde::Serialize;
 
 const SAMPLE_RATE: u32 = 16_000;
 const SAMPLES_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
-const FRAME_SAMPLES: usize = 256;
+const FRAME_SAMPLES: usize = crate::models::catalog::EARSHOT.window_samples;
 const THRESHOLD: f32 = 0.5;
 pub const MAX_SECONDS: u64 = 600;
 const MAX_WAV_BYTES: usize = 25 * 1024 * 1024;
@@ -52,7 +52,7 @@ impl crate::Runtime {
             return Ok(Detection::Speech(vec![]));
         }
         let start = if binding.turn_completion {
-            samples.saturating_sub(onnx::TAIL)
+            samples.saturating_sub(binding.window_samples)
         } else {
             0
         };
@@ -70,7 +70,7 @@ impl crate::Runtime {
         } else {
             Ok(Detection::Speech(segments(
                 samples,
-                onnx::WINDOW,
+                binding.window_samples,
                 scores.into_iter().map(|p| p >= THRESHOLD),
             )))
         }
@@ -104,7 +104,7 @@ impl crate::local::Operations {
         let count = if binding.turn_completion {
             1
         } else {
-            ((input.len() - prefix) / 2).div_ceil(onnx::WINDOW)
+            ((input.len() - prefix) / 2).div_ceil(binding.window_samples)
         };
         let mut job = Job::begin(self.lease(Model::Detector(binding), check)?, input, check)?;
         input.resize(prefix + 4 * count, 0);

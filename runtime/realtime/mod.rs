@@ -744,7 +744,7 @@ impl State {
         if self.mode == Mode::Game && self.hold.is_none() {
             return Ok(());
         }
-        let boundary = self.audio.append(pcm, &self.settings);
+        let boundary = self.audio.append(pcm, &self.settings, self.models);
         if boundary.is_some() {
             self.stop_listening();
         } else if self.settings.detect.is_some() && self.checking.is_none() {

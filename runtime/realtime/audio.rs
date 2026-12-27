@@ -2,7 +2,7 @@
 use super::{Selection, Settings, settings::Detection};
 use crate::{
     audio::{MAX_TURN_SAMPLES, MIN_TURN_SAMPLES, Resampler},
-    models::catalog::{Detector, onnx},
+    models::catalog::{Detector, EARSHOT},
 };
 use std::collections::VecDeque;
 
@@ -10,11 +10,7 @@ use std::collections::VecDeque;
 pub(super) const MAX_QUEUED: usize = MAX_TURN_SAMPLES * 3 / 2;
 
 pub(super) fn frame_size(selection: Selection) -> usize {
-    if selection.vad.is_some_and(|b| !b.embedded()) {
-        onnx::WINDOW
-    } else {
-        256
-    }
+    selection.vad.unwrap_or(&EARSHOT).window_samples
 }
 
 #[derive(Default)]
@@ -64,7 +60,12 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
-    pub fn append(&mut self, pcm: Vec<i16>, config: &Settings) -> Option<Boundary> {
+    pub fn append(
+        &mut self,
+        pcm: Vec<i16>,
+        config: &Settings,
+        selection: Selection,
+    ) -> Option<Boundary> {
         // Once an unscored buffer overflows, none of its suffix can start
         // a new turn. Clear, commit or a format reset starts fresh.
         if self.overflow && !self.active {
@@ -74,7 +75,7 @@ impl Buffer {
         if config.detect.is_some() {
             if pcm.len() as u64 <= limit {
                 let samples = self.convert.push(pcm, config.input_rate == 24000);
-                if self.tail.len() + samples.len() <= MAX_TURN_SAMPLES + onnx::WINDOW {
+                if self.tail.len() + samples.len() <= MAX_TURN_SAMPLES + frame_size(selection) {
                     self.tail.extend(samples);
                     return None;
                 }
@@ -163,7 +164,8 @@ impl Buffer {
                 }
             } else if pause && !self.deferred {
                 if let Some(binding) = selection.turn {
-                    let tail = &self.samples[self.samples.len().saturating_sub(onnx::TAIL)..];
+                    let tail =
+                        &self.samples[self.samples.len().saturating_sub(binding.window_samples)..];
                     let input = tail.iter().copied().flat_map(i16::to_le_bytes).collect();
                     return Some(Boundary::Check(binding, input));
                 }

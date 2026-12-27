@@ -11,6 +11,8 @@ pub struct Detector {
     pub model: &'static str,
     pub backend: &'static str,
     pub turn_completion: bool,
+    /// One activity frame or the final context used to score a turn, at 16 kHz.
+    pub(crate) window_samples: usize,
     weights: Option<Asset>,
 }
 
@@ -24,6 +26,7 @@ pub(crate) const EARSHOT: Detector = Detector {
     model: DETECTOR,
     backend: DETECTOR_BACKEND,
     turn_completion: false,
+    window_samples: 256,
     weights: None,
 };
 
@@ -33,6 +36,7 @@ const DETECTORS: &[Detector] = &[
         model: "silero-vad:5",
         backend: "onnxruntime",
         turn_completion: false,
+        window_samples: onnx::WINDOW,
         weights: Some(Asset {
             path: "hub/models--onnx-community--silero-vad/snapshots/e71cae966052b992a7eca6b17738916ce0eca4ec/onnx/model.onnx",
             size: 2243022,
@@ -43,6 +47,7 @@ const DETECTORS: &[Detector] = &[
         model: "smart-turn:3.2",
         backend: "onnxruntime",
         turn_completion: true,
+        window_samples: onnx::TAIL,
         weights: Some(Asset {
             path: "hub/models--pipecat-ai--smart-turn-v3/snapshots/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
             size: 8679182,

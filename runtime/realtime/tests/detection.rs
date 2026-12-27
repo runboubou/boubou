@@ -231,21 +231,27 @@ fn a_stalled_detector_rejects_excess_audio_without_closing_or_accepting_the_tail
 }
 
 #[test]
-fn silero_reserves_whole_frames_before_accepting_silence_and_padding() {
-    let d = stream();
+fn an_endpoint_reserves_a_voiced_frame_in_the_selected_window() {
     let detection = |quiet: usize, pad: usize| json!({"audio":{"input":{"turn_detection":{"silence_duration_ms":quiet,"prefix_padding_ms":pad}}}});
-    d.update(detection(29952, 16));
-    for quiet in [29953, 29968, usize::MAX] {
-        let events = d.send(json!({"type":"session.update","session":detection(quiet,0)}));
-        assert_eq!(
-            find(&events, "error")["error"]["param"],
-            "session.audio.input.turn_detection.silence_duration_ms"
-        );
+    for (models, longest) in [
+        (vec![STT, VAD], 29952),
+        (vec![STT, VAD, TURN], 7968),
+        (vec![STT, TURN], 7984),
+    ] {
+        let d = Driver::new(Mode::Public, Selection::resolve(models).unwrap());
+        d.update(detection(longest, 16));
+        for quiet in [longest + 1, usize::MAX] {
+            let events = d.send(json!({"type":"session.update","session":detection(quiet,0)}));
+            assert_eq!(
+                find(&events, "error")["error"]["param"],
+                "session.audio.input.turn_detection.silence_duration_ms"
+            );
+        }
+        let session = d.update(json!({"audio":{"input":{"turn_detection":{"threshold":0.5}}}}));
+        let current = &session["audio"]["input"]["turn_detection"];
+        assert_eq!(current["silence_duration_ms"], longest);
+        assert_eq!(current["prefix_padding_ms"], 16);
     }
-    let session = d.update(json!({"audio":{"input":{"turn_detection":{"threshold":0.5}}}}));
-    let current = &session["audio"]["input"]["turn_detection"];
-    assert_eq!(current["silence_duration_ms"], 29952);
-    assert_eq!(current["prefix_padding_ms"], 16);
 }
 
 #[test]

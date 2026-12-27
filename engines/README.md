@@ -152,6 +152,8 @@ the built-in Earshot detector. Add `turn=smart-turn:3.2&turn_backend=onnxruntime
 to check for a completed turn when speech gives way to silence. Both
 backend fields are optional. Without `turn`, silence alone ends the turn.
 Smart Turn evaluates the last eight seconds at most once per silence.
+To include a frame the detector marked as speech, Smart Turn limits
+`silence_duration_ms` to 7,984 with Earshot or 7,968 with Silero.
 If the speaker has more to say, the session waits for more speech or
 a manual action. Setting `turn_detection` to null bypasses both detectors.
 A manual commit bypasses the completion check. Whisper still uses Earshot
@@ -180,7 +182,9 @@ the first turn. An invalid update leaves the previous settings in effect.
   `session.audio.input.turn_detection` with `"type":"server_vad"`.
   A partial update keeps the other controls and any active utterance.
   A null control restores its default. Leave room in the turn for the
-  requested prefix, speech and closing silence.
+  requested prefix, speech and closing silence. For speakers who pause
+  mid-sentence, a longer silence such as 1,280 ms can reduce early replies
+  at the cost of a longer wait.
 - **Commit manually.** Set `session.audio.input.turn_detection` to `null`.
   Append at least 32 ms of audio and send `input_audio_buffer.commit`.
   Send `response.create` for a reply. It waits for recognition. A failed
