@@ -1,5 +1,5 @@
 //! One inference process, one private channel. Files are inherited read-only.
-use crate::frames::{CANCEL, END, FAILED, IDLE, PROGRESS, header, parse};
+use crate::frames::{CANCEL, END, FAILED, IDLE, INVALID_INPUT, PROGRESS, header, parse};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -63,6 +63,18 @@ pub fn asset(args: &mut impl Iterator<Item = String>, retain: bool) -> Result<(P
     Ok((path, bytes))
 }
 
+/// The model rejected the input before producing output. No text is returned.
+#[derive(Debug)]
+pub struct InvalidInput;
+
+impl std::fmt::Display for InvalidInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unsupported model input")
+    }
+}
+
+impl std::error::Error for InvalidInput {}
+
 pub struct Job {
     channel: File,
     id: u32,
@@ -91,6 +103,11 @@ impl Job {
         {
             return true;
         }
+        self.abort_requested()
+    }
+
+    /// A poller waiting for a graph must not report progress for that graph.
+    pub fn abort_requested(&self) -> bool {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -121,6 +138,34 @@ impl Job {
             open == 0 || pending != 0
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn polling_a_stalled_graph_cannot_extend_the_host_deadline() -> Result<()> {
+    use std::{io::ErrorKind, os::unix::net::UnixStream, time::Duration};
+    let (channel, mut host) = UnixStream::pair()?;
+    host.set_nonblocking(true)?;
+    let job = Job {
+        channel: File::from(std::os::fd::OwnedFd::from(channel)),
+        id: 1,
+        start: Instant::now() - Duration::from_secs(31),
+        progress: AtomicU64::new(0),
+    };
+    for _ in 0..3 {
+        assert!(!job.abort_requested());
+    }
+    let mut frame = [0; 8];
+    assert_eq!(
+        host.read(&mut frame).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(!job.cancelled());
+    host.read_exact(&mut frame)?;
+    assert_eq!(parse(frame), (1, PROGRESS));
+    host.write_all(&header(1, CANCEL))?;
+    assert!(job.abort_requested());
+    Ok(())
 }
 
 pub fn serve(
@@ -167,11 +212,15 @@ pub fn serve(
         channel = Arc::into_inner(job)
             .context("Outstanding worker callback")?
             .channel;
-        if let Err(error) = result {
-            channel.write_all(&header(id, FAILED))?;
-            return Err(error);
-        }
-        channel.write_all(&header(id, END))?;
+        let status = match result {
+            Ok(()) => END,
+            Err(error) if error.is::<InvalidInput>() => INVALID_INPUT,
+            Err(error) => {
+                channel.write_all(&header(id, FAILED))?;
+                return Err(error);
+            }
+        };
+        channel.write_all(&header(id, status))?;
         drop(input);
         channel.write_all(&header(id, IDLE))?;
     }

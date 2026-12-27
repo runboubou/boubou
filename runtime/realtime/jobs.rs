@@ -233,9 +233,9 @@ impl Jobs {
     }
 
     pub(super) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
-        self.ops
-            .as_ref()
-            .is_some_and(|ops| ops.files.offline && !ops.files.state(Model::Speech(voice)).0)
+        self.ops.as_ref().is_some_and(|ops| {
+            ops.files.offline && !ops.files.installed(Model::Speech(voice), false)
+        })
     }
 
     pub(super) fn submit(&self, work: Work) -> Result<Ticket> {

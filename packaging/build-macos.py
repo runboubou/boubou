@@ -36,7 +36,7 @@ LICENSES = [
 
 
 def output(*argv):
-    return subprocess.check_output(argv, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(argv, cwd=ROOT, encoding="utf-8").strip()
 
 
 def sha256(path):

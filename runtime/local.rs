@@ -106,6 +106,12 @@ impl Runtime {
         }
     }
 
+    /// Check the exact selection, including any voice-specific files.
+    pub fn installed(&self, model: Model) -> bool {
+        self.ops.files.installed(model, false)
+    }
+
+    /// Discovery reports a binding as installed or loaded for any of its voices.
     pub fn state(&self, model: Model) -> (bool, bool) {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return (true, true);
@@ -119,7 +125,7 @@ impl Runtime {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .any(|ops| ops.pool.loaded(model));
-        (self.ops.files.state(model).0, loaded)
+        (self.ops.files.installed(model, true), loaded)
     }
 
     pub(crate) fn session_workers(

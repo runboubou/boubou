@@ -343,21 +343,27 @@ pub fn reference(model: &str, backend: Option<&str>) -> Result<&'static Referenc
     resolve(REFERENCES, model, backend, |b| (b.model, b.backend))
 }
 
-pub(super) fn supported() -> impl Iterator<Item = Model> {
-    RECOGNIZERS
-        .iter()
-        .map(Model::Recognition)
-        .chain(
-            generators()
-                .unwrap_or_default()
-                .iter()
-                .map(Model::Generation),
-        )
-        .chain(super::DETECTORS.iter().map(Model::Detector))
-        .chain(REFERENCES.iter().map(Model::Reference))
-}
-
 impl Model {
+    fn bindings(llms: &'static [LanguageModel]) -> impl Iterator<Item = Self> {
+        super::SPEECH
+            .iter()
+            .map(Self::Speech)
+            .chain(RECOGNIZERS.iter().map(Self::Recognition))
+            .chain(llms.iter().map(Self::Generation))
+            .chain(super::DETECTORS.iter().map(Self::Detector))
+            .chain(REFERENCES.iter().map(Self::Reference))
+    }
+
+    pub fn supported() -> impl Iterator<Item = Self> {
+        Self::bindings(generators().unwrap_or_default())
+    }
+
+    // Cache ownership survives a missing device or driver.
+    #[cfg(any(windows, test, feature = "test-support"))]
+    pub(crate) fn catalogued() -> impl Iterator<Item = Self> {
+        Self::bindings(GENERATORS).chain(super::VOICES.iter().map(Self::Speech))
+    }
+
     pub(crate) fn uses_vram(self) -> bool {
         matches!(self, Self::Generation(b) if b.cuda)
     }

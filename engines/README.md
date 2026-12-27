@@ -278,6 +278,9 @@ to prepare that voice. Neither command runs inference.
    immutable revision, size and SHA-256. Pocket's tokenizer, voice state
    and weights can come from different revisions. Discovery reads file
    metadata only. `installed` can still be true after same-size corruption.
+   For a stock reader, `installed` and `loaded` each cover any voice on
+   that binding. Check `installed` for the requested voice in
+   `GET /v1/audio/voices?model=…` before using it offline.
 2. **Verify and load.** [Preparation](../runtime/models/install.rs)
    verifies the selected assets and opens read-only descriptors.
    [Workers](worker.rs) check the bytes they consume. Format checks belong

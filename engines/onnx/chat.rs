@@ -9,6 +9,7 @@
 //! and the reference's reuse of the first sentence's audio as a prompt for
 //! later sentences cannot run. Every sentence uses the same speaker vector.
 use crate::graph::{Io, graph};
+use crate::worker::InvalidInput;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ort::{
     session::{Session, SessionOutputs},
@@ -186,8 +187,8 @@ impl Synthesizer {
     }
 
     /// Reads English text ("en", "eng" or a regional tag such as "en-US") as
-    /// mono samples at SAMPLE_RATE. Text without words yields no samples.
-    /// Cancellation is checked at every decode step and also yields no
+    /// mono samples at SAMPLE_RATE. Reject text without words.
+    /// Cancellation is checked at every decode step and yields no
     /// samples. A sentence that does not finish within MAX_NEW codes fails.
     pub fn synthesize(
         &mut self,
@@ -225,10 +226,7 @@ impl Synthesizer {
     /// when cancelled.
     fn hiddens(&mut self, ids: &[i64], cancelled: &impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
         let len = ids.len();
-        ensure!(
-            len + MAX_NEW <= MAX_POSITIONS,
-            "ChatTTS cannot read a sentence of {len} tokens"
-        );
+        ensure!(len + MAX_NEW <= MAX_POSITIONS, InvalidInput);
         let positions: Vec<i64> = (0..len as i64).collect();
         let causal: Vec<f32> = (0..len)
             .flat_map(|i| (0..len).map(move |j| if j <= i { ATTEND } else { MASKED }))
@@ -360,6 +358,7 @@ fn sentences(text: &str) -> Result<Vec<String>> {
             sentences.push(part);
         }
     }
+    ensure!(!sentences.is_empty(), InvalidInput);
     Ok(sentences)
 }
 
@@ -378,7 +377,7 @@ fn clean(text: &str) -> Result<String> {
             '?' | '\'' | '"' | '‘' | '’' | '“' | '”' | '[' | ']' | '{' | '}' | '…' => {
                 None
             }
-            c => Some(Err(anyhow!("ChatTTS English cannot read {c:?}"))),
+            _ => Some(Err(InvalidInput.into())),
         })
         .collect()
 }
@@ -507,7 +506,6 @@ mod tests {
         );
         // Newlines take precedence; parts without letters are skipped.
         assert_eq!(sentences("One. Two\n\n ?\n“Three”")?, ["One. Two", "Three"]);
-        assert!(sentences("...")?.is_empty());
         Ok(())
     }
 
@@ -519,8 +517,11 @@ mod tests {
             "你好",
             "salt & pepper",
             "[uv_break]",
+            "...",
+            "**Hello**",
+            "🙂",
         ] {
-            assert!(sentences(text).is_err(), "{text}");
+            assert!(sentences(text).unwrap_err().is::<InvalidInput>(), "{text}");
         }
     }
 
@@ -622,6 +623,10 @@ mod tests {
         ]
         .into_iter();
         let mut tts = Synthesizer::load(|| Ok(std::fs::read(dir.join(names.next().unwrap()))?))?;
+        let error = tts
+            .synthesize(&"a ".repeat(2048), "en", || false)
+            .unwrap_err();
+        assert!(error.is::<InvalidInput>());
         let audio = tts.synthesize("Hello, world.", "en-US", || false)?;
         let rate = SAMPLE_RATE as usize;
         assert!(audio.len() > rate / 2 && audio.len() < 10 * rate);

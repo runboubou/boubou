@@ -85,7 +85,8 @@ fn main() -> std::process::ExitCode {
                 hint.is_none(),
                 "Parakeet detects the language automatically"
             );
-            Ok((recognizer.recognize(pcm, || job.cancelled())?, None))
+            let text = recognizer.recognize(pcm, || job.abort_requested(), || job.cancelled())?;
+            Ok((text, None))
         })
     })
 }

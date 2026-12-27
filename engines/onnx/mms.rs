@@ -3,6 +3,7 @@
 //! and the digits 0 to 6, each followed by id 0. MMS training text had no other
 //! punctuation, so numbers and symbols are spoken as words and punctuation
 //! becomes silence between separate runs. Text it cannot read is rejected.
+use crate::worker::InvalidInput;
 use anyhow::{Result, bail, ensure};
 use ort::{
     session::Session,
@@ -54,8 +55,8 @@ impl Synthesizer {
     }
 
     /// Reads English text ("en", "eng" or a regional tag such as "en-US") as
-    /// mono samples at SAMPLE_RATE. Text without words yields no samples.
-    /// Cancellation is checked between runs and also yields no samples.
+    /// mono samples at SAMPLE_RATE. Reject text without words.
+    /// Cancellation is checked between runs and yields no samples.
     pub fn synthesize(
         &mut self,
         text: &str,
@@ -136,7 +137,7 @@ fn chunks(text: &str, vocab: &HashMap<char, i64>) -> Result<Vec<(String, usize)>
                 if c.is_whitespace() || PUNCTUATION.is_match(c.encode_utf8(&mut [0; 4])) {
                     phrase.push(' ');
                 } else {
-                    bail!("MMS English cannot read {c:?}");
+                    bail!(InvalidInput);
                 }
                 continue;
             }
@@ -144,6 +145,7 @@ fn chunks(text: &str, vocab: &HashMap<char, i64>) -> Result<Vec<(String, usize)>
         close(&mut chunks, &mut phrase, pause)?;
     }
     close(&mut chunks, &mut phrase, 0)?;
+    ensure!(!chunks.is_empty(), InvalidInput);
     Ok(chunks)
 }
 
@@ -152,10 +154,7 @@ fn chunks(text: &str, vocab: &HashMap<char, i64>) -> Result<Vec<(String, usize)>
 fn close(chunks: &mut Vec<(String, usize)>, phrase: &mut String, pause: usize) -> Result<()> {
     let start = chunks.len();
     for word in phrase.split_whitespace() {
-        ensure!(
-            word.len() <= MAX_CHARS,
-            "MMS English cannot read a word over {MAX_CHARS} letters"
-        );
+        ensure!(word.len() <= MAX_CHARS, InvalidInput);
         let open = chunks.len() > start;
         let last = chunks.last_mut();
         match last.filter(|(chunk, _)| open && chunk.len() + 1 + word.len() <= MAX_CHARS) {
@@ -227,8 +226,9 @@ mod tests {
     #[test]
     fn unreadable_text_is_rejected() {
         let long = "a".repeat(MAX_CHARS + 1);
-        for text in ["你好", "smile 🙂", "x < y", long.as_str()] {
-            assert!(chunks(text, &vocab()).is_err(), "{text}");
+        for text in ["你好", "smile 🙂", "x < y", "...!?", long.as_str()] {
+            let error = chunks(text, &vocab()).unwrap_err();
+            assert!(error.is::<InvalidInput>(), "{text}");
         }
     }
 

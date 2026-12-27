@@ -9,7 +9,7 @@ use std::{env, fs, process};
 
 #[test]
 fn each_native_binding_pins_distinct_files_for_its_worker() {
-    for model in Model::supported().chain(crate::models::catalog::voices().map(Model::Speech)) {
+    for model in Model::catalogued() {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             assert!(model.assets().is_empty());
             continue;
@@ -80,6 +80,27 @@ const fn tiny(asset: &Asset) -> Asset {
         size: 1,
         sha256: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Result<()> {
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    let runtime = Runtime::new(&dir, true);
+    let default = Model::Speech(&POCKET);
+    let other = Model::Speech(POCKET.with_voice(Some("anna")).unwrap());
+    test_support::write_program(&dir.join("boubou-pocket"), "#!/bin/sh\nexit 1\n");
+    for asset in other.assets() {
+        let path = dir.join("qwen").join(asset.path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::File::create(path)?.set_len(asset.size)?;
+    }
+    assert_eq!(runtime.state(default), (true, false));
+    assert!(runtime.installed(other));
+    assert!(!runtime.installed(default));
+    Ok(())
 }
 
 #[test]

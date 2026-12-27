@@ -1402,6 +1402,7 @@
         "required": [
           "id",
           "name",
+          "installed",
           "languages"
         ],
         "properties": {
@@ -1411,6 +1412,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "installed": {
+            "type": "boolean",
+            "description": "The worker and files for this voice are present. Preparation checks their integrity."
           },
           "languages": {
             "type": "array",
@@ -1762,10 +1767,12 @@
             "minLength": 1
           },
           "installed": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "The worker and model files are present. For built-in speech, at least one voice is installed."
           },
           "loaded": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "A worker has loaded this binding, or the implementation is embedded."
           },
           "default_voice": {
             "type": "string"
@@ -1793,7 +1800,7 @@
             }
           },
           "language_codes": {
-            "description": "Accepted transcription hints or languages for the default built-in voice. An empty list means no hint is accepted.",
+            "description": "Accepted transcription hints or the union of built-in voice languages. An empty list means no hint is accepted.",
             "type": "array",
             "items": {
               "type": "string"

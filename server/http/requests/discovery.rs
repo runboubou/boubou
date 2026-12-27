@@ -142,13 +142,13 @@ pub(super) fn models(desk: &Desk) -> Value {
     json!({"object": "list", "data": data})
 }
 
-pub(super) fn voices(binding: &'static catalog::Speech) -> Value {
-    let voices = binding.voices().map(|id| {
+pub(super) fn voices(runtime: &Runtime, binding: &'static catalog::Speech) -> Value {
+    let voices = binding.variants().map(|voice| {
+        let id = voice.voice;
         let mut name = id.to_owned();
         if let Some(first) = name.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        let voice = binding.with_voice(Some(id)).expect("a listed voice");
         let languages = voice.languages().map(|code| {
             let title = LANGUAGES
                 .iter()
@@ -156,7 +156,8 @@ pub(super) fn voices(binding: &'static catalog::Speech) -> Value {
                 .map_or(code, |(_, title)| *title);
             json!({"code": code, "title": title})
         });
-        json!({"id": id, "name": name, "languages": languages.collect::<Vec<_>>()})
+        json!({"id": id, "name": name, "languages": languages.collect::<Vec<_>>(),
+               "installed": runtime.installed(Model::Speech(voice))})
     });
     json!({"voices": voices.collect::<Vec<_>>()})
 }

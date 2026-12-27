@@ -4,14 +4,14 @@
 use crate::graph::{Io, graph};
 use anyhow::{Context, Result, bail, ensure};
 use ort::{
-    session::Session,
+    session::{RunOptions, Session},
     value::{
         Tensor,
         TensorElementType::{Float32, Int32, Int64},
         TensorRef,
     },
 };
-use std::ops::Range;
+use std::{ops::Range, sync::mpsc, thread, time::Duration};
 
 /// SentencePiece pieces with `<blk>` last.
 const VOCAB: usize = 8193;
@@ -98,8 +98,13 @@ impl Recognizer {
 
     /// Windows of at most 30 s bound encoder memory. A full window ends in a
     /// pause between words and the next starts there, so each word is decoded
-    /// once and whole. Cancellation is checked between windows.
-    pub fn recognize(&mut self, pcm: &[i16], cancelled: impl Fn() -> bool) -> Result<String> {
+    /// once and whole. Check cancellation between graphs and decoder steps.
+    pub fn recognize(
+        &mut self,
+        pcm: &[i16],
+        cancelled: impl Fn() -> bool + Sync,
+        checkpoint: impl Fn() -> bool,
+    ) -> Result<String> {
         let mut text = String::new();
         let mut start = 0;
         loop {
@@ -107,7 +112,10 @@ impl Recognizer {
                 return Ok(String::new());
             }
             let end = pcm.len().min(start + WINDOW * FRAME);
-            let tokens = self.tokens(&pcm[start..end])?;
+            let tokens = self.tokens(&pcm[start..end], &cancelled)?;
+            if checkpoint() {
+                return Ok(String::new());
+            }
             let (keep, next) = if end == pcm.len() {
                 (tokens.len(), 0)
             } else {
@@ -121,7 +129,11 @@ impl Recognizer {
         }
     }
 
-    fn tokens(&mut self, pcm: &[i16]) -> Result<Vec<Token>> {
+    fn tokens(
+        &mut self,
+        pcm: &[i16],
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<Vec<Token>> {
         let mut audio: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
         audio.resize(audio.len().max(MIN_SAMPLES), 0.0);
         let mut out = self.preprocessor.run(ort::inputs![
@@ -135,10 +147,36 @@ impl Recognizer {
             .remove("features_lens")
             .context("Missing Parakeet features")?;
 
-        let out = self.encoder.run(ort::inputs![
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let inputs = ort::inputs![
             "audio_signal" => &features,
             "length" => &lengths,
-        ])?;
+        ];
+        // A 30-second encoder pass alone can exceed the host's reset grace.
+        // Terminate this run only, and join the poller before the next graph.
+        let options = RunOptions::new()?;
+        let (out, stopped) = thread::scope(|scope| {
+            let run = &options;
+            let (done, wait) = mpsc::channel::<()>();
+            let poller = scope.spawn(move || {
+                let tick = Duration::from_millis(10);
+                while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(tick) {
+                    if cancelled() {
+                        return run.terminate().map(|_| true);
+                    }
+                }
+                Ok(false)
+            });
+            let result = self.encoder.run_with_options(inputs, run);
+            drop(done);
+            (result, poller.join().unwrap())
+        });
+        let out = match (out, stopped?) {
+            (Err(e), true) if e.code() == ort::ErrorCode::GenericFailure => return Ok(Vec::new()),
+            (result, _) => result?,
+        };
         let (shape, encoded) = out["outputs"].try_extract_tensor::<f32>()?;
         let (_, length) = out["encoded_lengths"].try_extract_tensor::<i64>()?;
         let (frames, total) = match (&shape[..], length) {
@@ -158,7 +196,7 @@ impl Recognizer {
         };
         let mut state = (zeros()?, zeros()?);
         let decoder = &mut self.decoder;
-        greedy(frames, |frame, last| {
+        greedy(frames, cancelled, |frame, last| {
             let mut out = decoder.run(ort::inputs![
                 "encoder_outputs" => TensorRef::from_array_view(([1, hidden, 1], &encoded[frame * hidden..][..hidden]))?,
                 "targets" => TensorRef::from_array_view(([1usize, 1], &[last as i32][..]))?,
@@ -219,11 +257,12 @@ fn vocabulary(text: &str) -> Result<Vec<String>> {
 /// emitted MAX_SYMBOLS tokens, advances at least one frame.
 fn greedy(
     frames: usize,
+    cancelled: impl Fn() -> bool,
     mut joint: impl FnMut(usize, usize) -> Result<(usize, usize)>,
 ) -> Result<Vec<Token>> {
     let mut tokens: Vec<Token> = Vec::new();
     let (mut frame, mut emitted) = (0, 0);
-    while frame < frames {
+    while frame < frames && !cancelled() {
         let last = tokens.last().map_or(BLANK, |t| t.1);
         let (token, duration) = joint(frame, last)?;
         if token != BLANK {
@@ -277,7 +316,7 @@ mod tests {
     #[test]
     fn tdt_search_follows_durations_and_bounds_tokens_per_frame() -> Result<()> {
         let mut calls = Vec::new();
-        let tokens = greedy(6, |frame, last| {
+        let joint = |frame, last| {
             calls.push((frame, last));
             Ok(match frame {
                 0 => (5, 2),
@@ -285,7 +324,8 @@ mod tests {
                 3 => (9, 0),
                 _ => (BLANK, 3),
             })
-        })?;
+        };
+        let tokens = greedy(6, || false, joint)?;
         let mut expected = vec![(0, 5, 2)];
         expected.extend([(3, 9, 0); MAX_SYMBOLS]);
         assert_eq!(tokens, expected);
@@ -293,6 +333,17 @@ mod tests {
         assert_eq!(calls[..3], [(0, BLANK), (2, 5), (3, 5)]);
         assert_eq!(calls.len(), 3 + MAX_SYMBOLS);
         assert_eq!(calls.last(), Some(&(4, 9)));
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_stops_before_the_next_symbol_on_the_same_frame() -> Result<()> {
+        let stopped = std::cell::Cell::new(false);
+        let joint = |_, _| {
+            assert!(!stopped.replace(true));
+            Ok((5, 0))
+        };
+        greedy(1, || stopped.get(), joint)?;
         Ok(())
     }
 
@@ -328,9 +379,12 @@ mod tests {
         assert!(load(["nemo128.onnx", decoder, encoder, "vocab.txt"]).is_err());
         let mut recognizer = load(["nemo128.onnx", encoder, decoder, "vocab.txt"])?;
         for len in [1, 16_000, 75 * 16_000] {
-            assert_eq!(recognizer.recognize(&vec![0; len], || false)?, "");
+            assert_eq!(recognizer.recognize(&vec![0; len], || false, || false)?, "");
         }
-        assert_eq!(recognizer.recognize(&vec![0; 16_000], || true)?, "");
+        assert_eq!(
+            recognizer.recognize(&vec![0; 16_000], || true, || true)?,
+            ""
+        );
         Ok(())
     }
 }

@@ -135,7 +135,7 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
     let runtime = Runtime::new(cache, true);
     // Preparing a missing file would create the cache only to hold its lock.
     ensure!(
-        runtime.state(model).0,
+        runtime.installed(model),
         "{id} is missing or incomplete. Run `{pull}` while online."
     );
     let stopped = interrupted()?;

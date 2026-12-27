@@ -35,7 +35,8 @@ const OURS: [&str; 15] = [
     "cuda-cache/a/b/kernel",
 ];
 
-const MODELS: [&str; 2] = [
+const MODELS: [&str; 3] = [
+    "qwen/hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
     "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
     "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin.part",
 ];

@@ -76,7 +76,7 @@ impl Request<'_, '_> {
             Ok(binding) => binding,
             Err(cause) => return self.unsupported(client, cause),
         };
-        let voices = discovery::voices(binding);
+        let voices = discovery::voices(&self.desk.runtime, binding);
         self.complete(
             client,
             "application/json",

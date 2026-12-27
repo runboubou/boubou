@@ -3,6 +3,7 @@
 //! encoder, a flow-matching vector estimator and a vocoder, one voice style per
 //! instance, 8 denoising steps and speed 1. Constants come from that revision's
 //! onnx/tts.json, which is therefore not loaded.
+use crate::worker::InvalidInput;
 use anyhow::{Context, Result, bail, ensure};
 use ort::{
     session::Session,
@@ -127,9 +128,8 @@ impl Synthesizer {
     }
 
     /// Whole speech at SAMPLE_RATE, chunks joined by 0.3 s of silence. All
-    /// text is checked before inference. Text with nothing left to read after
-    /// normalization yields no samples, as does cancellation, which is checked
-    /// before every graph run.
+    /// text is checked before inference. Reject text that normalizes to nothing.
+    /// Cancellation yields no samples and is checked before every graph run.
     pub fn synthesize(
         &mut self,
         text: &str,
@@ -149,6 +149,7 @@ impl Synthesizer {
             .iter()
             .filter_map(|chunk| ids(&self.indexer, chunk, language).transpose())
             .collect::<Result<Vec<_>>>()?;
+        ensure!(!chunks.is_empty(), InvalidInput);
         let mut audio = Vec::new();
         for (i, ids) in chunks.iter().enumerate() {
             let Some(speech) = self.speak(ids, &cancelled)? else {
@@ -268,7 +269,7 @@ fn ids(indexer: &[i64], chunk: &str, language: &str) -> Result<Option<Vec<i64>>>
         .chars()
         .map(|c| indexer.get(c as usize).copied().filter(|&id| id >= 0))
         .collect::<Option<Vec<_>>>()
-        .context("Text has characters Supertonic cannot read")
+        .context(InvalidInput)
         .map(Some)
 }
 
@@ -460,7 +461,10 @@ mod tests {
         let mut synthesizer = load(files)?;
         assert!(synthesizer.synthesize("Hello.", "zh", || false).is_err());
         assert!(synthesizer.synthesize("Hello.", "en", || true)?.is_empty());
-        assert!(synthesizer.synthesize(" 😺 ", "en", || false)?.is_empty());
+        for input in [" 😺 ", "Hello 𐍈"] {
+            let error = synthesizer.synthesize(input, "en", || false).unwrap_err();
+            assert!(error.is::<InvalidInput>());
+        }
         let one = synthesizer.synthesize("Hello there.", "en", || false)?;
         let rate = SAMPLE_RATE as usize;
         assert!((rate / 4..10 * rate).contains(&one.len()));

@@ -1,6 +1,6 @@
 # Windows native workers
 
-Build from the repository root on x64 Windows with Visual Studio 2022 C++ tools,
+Build from the repository root on x64 Windows with MSVC 14.44 (v143) in Visual Studio 2022 or 2026,
 LLVM, CMake, Ninja, Rust and Python 3.11 or later. Python runs the build checks.
 The installed programs use the Rust executables and their verified DLLs.
 

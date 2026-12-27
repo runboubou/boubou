@@ -58,22 +58,29 @@ impl Inventory {
         Ok(())
     }
 
-    pub(crate) fn state(&self, model: Model) -> (bool, u64) {
-        if matches!(model,Model::Detector(b) if b.embedded()) {
-            return (true, 0);
+    pub(crate) fn installed(&self, model: Model, any_voice: bool) -> bool {
+        if matches!(model, Model::Detector(b) if b.embedded()) {
+            return true;
         }
-        let files = model.assets();
-        let installed = !files.is_empty()
-            && executable(model).is_ok()
-            && files.iter().all(|asset| {
-                integrity::safe_destination(&self.root, Path::new(asset.path)).is_ok()
-                    && self
-                        .root
-                        .join(asset.path)
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_file() && m.len() == asset.size)
-            });
-        (installed, model.peak())
+        if executable(model).is_err() {
+            return false;
+        }
+        let present = |asset: &super::catalog::Asset| {
+            let path = Path::new(asset.path);
+            integrity::safe_destination(&self.root, path).is_ok()
+                && self
+                    .root
+                    .join(path)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == asset.size)
+        };
+        match model {
+            Model::Speech(b) if any_voice => b.available(present),
+            _ => {
+                let files = model.assets();
+                !files.is_empty() && files.into_iter().all(present)
+            }
+        }
     }
 
     pub(crate) fn worker(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Command> {
@@ -284,8 +291,7 @@ fn executable(model: Model) -> Result<PathBuf> {
 #[cfg(any(windows, test, feature = "test-support"))]
 fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let root = cache.join("qwen");
-    let paths = Model::supported()
-        .chain(super::catalog::voices().map(Model::Speech))
+    let paths = Model::catalogued()
         .flat_map(Model::assets)
         .flat_map(|a| [a.path.to_owned(), format!("{}.part", a.path)])
         .collect::<std::collections::BTreeSet<_>>();

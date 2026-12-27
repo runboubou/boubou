@@ -1,5 +1,6 @@
 //! Run this test executable as the peer on a real private worker channel.
 use super::*;
+use crate::workers::native::frames::{CANCEL, INVALID_INPUT};
 #[cfg(unix)]
 use std::os::{fd::FromRawFd, unix::net::UnixStream};
 use std::{env, thread};
@@ -44,6 +45,16 @@ pub fn responding() -> Result<bool> {
             pipe.write_all(&header(job, IDLE))?;
             continue;
         }
+        if input.starts_with(b"reject") {
+            pipe.write_all(&header(job, INVALID_INPUT))?;
+            if input == b"reject cancelled" {
+                pipe.read_exact(&mut request)?;
+                ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
+            }
+            let reset = if input == b"reject dirty" { END } else { IDLE };
+            pipe.write_all(&header(job, reset))?;
+            continue;
+        }
         pipe.write_all(&header(job, 2))?;
         pipe.write_all(&[1, 2])?;
         match input.as_slice() {
@@ -51,6 +62,10 @@ pub fn responding() -> Result<bool> {
             b"blocked" => thread::park(),
             b"wrong job" => pipe.write_all(&header(job + 1, END))?,
             b"failed" => pipe.write_all(&header(job, FAILED))?,
+            b"late rejection" => {
+                pipe.write_all(&header(job, INVALID_INPUT))?;
+                pipe.write_all(&header(job, IDLE))?;
+            }
             b"oversize" => pipe.write_all(&header(job, FRAME_BYTES as u32 + 2))?,
             b"odd" => {
                 pipe.write_all(&header(job, 1))?;

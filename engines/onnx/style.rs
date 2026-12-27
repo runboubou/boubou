@@ -11,6 +11,7 @@
 //! - Kokoro maps symbols with its `tokenizer.json` vocabulary, frames ids as
 //!   `0 … 0`, picks the style row by the id count within its 512-id context
 //!   and returns a [1, n] waveform whole.
+use crate::worker::InvalidInput;
 use anyhow::{Context, Result, bail, ensure};
 use kokoro_micro::{Lang, g2p};
 use ndarray_npy::ReadNpyExt;
@@ -191,6 +192,7 @@ impl Synthesizer {
         for sentence in sentences(text) {
             self.plan(sentence, &mut pieces)?;
         }
+        ensure!(!pieces.is_empty(), InvalidInput);
         let mut audio = Vec::new();
         for (ids, row) in pieces {
             if cancelled() {
@@ -237,18 +239,15 @@ impl Synthesizer {
                 (ids.len(), &[0])
             };
             if row < rows && 1 + ids.len() + end.len() <= POSITIONS {
-                if !ids.is_empty() {
+                if !ids.is_empty() && (!kitten || phones.contains(char::is_alphanumeric)) {
                     pieces.push(([&[0][..], &ids[..], end].concat(), row));
                 } else {
-                    ensure!(
-                        !text.contains(char::is_alphanumeric),
-                        "No phonemes for text"
-                    );
+                    ensure!(!text.contains(char::is_alphanumeric), InvalidInput);
                 }
                 return Ok(());
             }
         }
-        let (first, rest) = halve(&text).context("A word exceeds the speech model's input")?;
+        let (first, rest) = halve(&text).context(InvalidInput)?;
         self.plan(first, pieces)?;
         self.plan(rest, pieces)
     }
@@ -299,17 +298,15 @@ fn encode(vocab: &HashMap<char, i64>, family: Family, ipa: &str) -> Result<Vec<i
             clean.push(c);
             continue;
         }
-        let mut unknown = None;
+        let mut supported = true;
         decompose_canonical(c, |p| {
             if vocab.contains_key(&p) {
                 clean.push(p);
             } else if !DIACRITIC.is_match(p.encode_utf8(&mut [0; 4])) {
-                unknown = Some(p);
+                supported = false;
             }
         });
-        if let Some(p) = unknown {
-            bail!("{family:?} has no symbol for {p:?} (U+{:04X})", p as u32);
-        }
+        ensure!(supported, InvalidInput);
     }
     let text = match family {
         Family::Kitten => WORD
@@ -405,10 +402,10 @@ mod tests {
             encode(&vocab, Family::Kokoro, "¿ (h\u{1ebd}) ?")?,
             [50, 47, 17, 6]
         );
-        for symbol in ["5", "hˌaʊ XYZ", "ɦ"] {
-            assert!(encode(&vocab, Family::Kokoro, symbol).is_err());
+        for symbol in ["5", "hˌaʊ XYZ", "ɦ", "क", "\u{200b}", "\0"] {
+            let error = encode(&vocab, Family::Kokoro, symbol).unwrap_err();
+            assert!(error.is::<InvalidInput>());
         }
-        assert!(encode(&vocab, Family::Kokoro, "क").is_err());
         Ok(())
     }
 
@@ -465,6 +462,8 @@ mod tests {
         };
         assert!(kitten("nobody").is_err());
         let mut tts = kitten("expr-voice-5-m")?;
+        let error = tts.synthesize("...!?", "en", || false).unwrap_err();
+        assert!(error.is::<InvalidInput>());
         let mut groups = Vec::new();
         tts.plan(&"7777 ".repeat(40), &mut groups)?;
         assert!(groups.len() > 1 && groups.iter().all(|(ids, _)| ids.len() <= POSITIONS));
@@ -479,6 +478,8 @@ mod tests {
         let files = ["onnx/model.onnx", "tokenizer.json", "voices/af_heart.bin"];
         assert!(Synthesizer::kitten(assets(&dir, files), "af_heart").is_err());
         let mut tts = Synthesizer::kokoro(assets(&dir, files), "af_heart")?;
+        let error = tts.synthesize("🙂", "en", || false).unwrap_err();
+        assert!(error.is::<InvalidInput>());
         let long = "This sentence keeps going, and going, ".repeat(40);
         assert!(!tts.synthesize(&long, "en", || false)?.is_empty());
         assert!(tts.synthesize("你好。", "zh", || false).is_err());

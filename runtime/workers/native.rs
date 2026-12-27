@@ -60,7 +60,7 @@ impl Launch {
 
 #[path = "../../engines/frames.rs"]
 pub(crate) mod frames;
-use frames::{CANCEL, END, FAILED, IDLE, PROGRESS, header, parse};
+use frames::{CANCEL, END, FAILED, IDLE, INVALID_INPUT, PROGRESS, header, parse};
 
 #[path = "../../engines/whisper/protocol.rs"]
 pub(crate) mod whisper;
@@ -76,7 +76,7 @@ pub enum InferenceError {
 impl std::fmt::Display for InferenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::InvalidInput => "Provide between 1 and 4096 characters.",
+            Self::InvalidInput => "Provide 1 to 4096 characters the selected model can read.",
             Self::MissingFiles => "Model files are missing or corrupt.",
             Self::Timeout => "The inference worker stopped making progress.",
             Self::Failed => "The selected model could not complete the request.",
@@ -333,6 +333,7 @@ pub(crate) struct Job<'a> {
     lease: Option<Lease<'a>>,
     id: u32,
     resize: Option<(u64, u64)>,
+    produced: bool,
 }
 
 impl<'a> Job<'a> {
@@ -388,6 +389,7 @@ impl<'a> Job<'a> {
             lease: Some(lease),
             id,
             resize,
+            produced: false,
         })
     }
 
@@ -402,7 +404,7 @@ impl<'a> Job<'a> {
     }
 
     /// A cancelled decode may have changed recurrent state. Reuse requires
-    /// a matching END and a separate reset receipt within the grace period.
+    /// a matching terminal status and reset receipt within the grace period.
     pub(crate) fn next(
         &mut self,
         frame: &mut [u8],
@@ -435,10 +437,21 @@ impl<'a> Job<'a> {
             let (id, size) = parse(message);
             ensure!(id == self.id, "Unexpected inference job");
             match size {
-                END => {
+                END | INVALID_INPUT => {
                     receive(socket, &mut message, &mut active)?;
-                    ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
                     ensure!(parse(message) == (id, IDLE), "Missing worker reset");
+                    if size == INVALID_INPUT {
+                        ensure!(
+                            !self.produced && self.resize.is_none(),
+                            InferenceError::Failed
+                        );
+                        lease.release_unused();
+                        return Err(cancelled.map_or_else(
+                            || InferenceError::InvalidInput.into(),
+                            |(error, _)| error,
+                        ));
+                    }
+                    ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
                     if let Some((old, new)) = self.resize {
                         // A cancelled count may have discarded the only
                         // evidence of which size the decoder kept.
@@ -461,6 +474,7 @@ impl<'a> Job<'a> {
                     let n = size as usize;
                     ensure!(n <= frame.len(), "Oversized inference frame");
                     receive(socket, &mut frame[..n], &mut active)?;
+                    self.produced = true;
                     if cancelled.is_none() {
                         self.lease = Some(lease);
                         return Ok(Some(n));

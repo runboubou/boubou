@@ -32,6 +32,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
         "exit",
         "wrong job",
         "failed",
+        "late rejection",
         "oversize",
         "odd",
         "blocked",
@@ -91,6 +92,21 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
         let refused = Reading::begin(lease()?, b"clean", &|| Err(crate::Cancelled.into()));
         assert!(refused.err().unwrap().is::<crate::Cancelled>());
         assert_eq!(pool.loaded(model), warm);
+
+        let mut rejected = Reading::begin(lease()?, b"reject", &|| Ok(()))?;
+        assert!(matches!(
+            rejected.next_pcm(&|| Ok(())).unwrap_err().downcast_ref(),
+            Some(InferenceError::InvalidInput)
+        ));
+        assert_eq!(pool.loaded(model), warm);
     }
+    let mut cancelled = Reading::begin(lease()?, b"reject cancelled", &|| Ok(()))?;
+    let result = cancelled.next_pcm(&|| Err(crate::Cancelled.into()));
+    assert!(result.unwrap_err().is::<crate::Cancelled>());
+    assert!(pool.loaded(model));
+
+    let mut dirty = Reading::begin(lease()?, b"reject dirty", &|| Ok(()))?;
+    assert!(dirty.next_pcm(&|| Ok(())).is_err());
+    assert!(!pool.loaded(model));
     Ok(())
 }

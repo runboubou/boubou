@@ -129,6 +129,25 @@ pub fn listen_local(port: u16) -> std::io::Result<std::net::TcpListener> {
     use windows_sys::Win32::Networking::WinSock::{
         SO_EXCLUSIVEADDRUSE, SOL_SOCKET, SOMAXCONN, WSAEACCES, WSAGetLastError, setsockopt,
     };
+    let bind = |socket: &Socket, ip| {
+        socket
+            .bind(&SocketAddr::from((ip, port)).into())
+            .map_err(|error| {
+                if error.raw_os_error() == Some(WSAEACCES) {
+                    Error::from(ErrorKind::AddrInUse)
+                } else {
+                    error
+                }
+            })
+    };
+    // Windows permits an exclusive loopback bind over a wildcard listener
+    // owned by the same user. Reserve the wildcard without listening on it
+    // until our loopback socket owns the port.
+    let wildcard;
+    if port != 0 {
+        wildcard = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        bind(&wildcard, Ipv4Addr::UNSPECIFIED)?;
+    }
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     let exclusive = 1i32;
     // SAFETY: the socket is live and the value is a Windows BOOL.
@@ -144,15 +163,7 @@ pub fn listen_local(port: u16) -> std::io::Result<std::net::TcpListener> {
     {
         return Err(Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
-    socket
-        .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into())
-        .map_err(|error| {
-            if error.raw_os_error() == Some(WSAEACCES) {
-                Error::from(ErrorKind::AddrInUse)
-            } else {
-                error
-            }
-        })?;
+    bind(&socket, Ipv4Addr::LOCALHOST)?;
     socket.listen(SOMAXCONN as i32)?;
     Ok(socket.into())
 }

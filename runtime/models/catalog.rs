@@ -78,7 +78,7 @@ impl Speech {
     /// Use the voice's native speed.
     pub const SPEED: u8 = 1;
 
-    fn variants(&self) -> impl Iterator<Item = &'static Speech> + '_ {
+    pub fn variants(&self) -> impl Iterator<Item = &'static Speech> + '_ {
         SPEECH
             .iter()
             .chain(VOICES)
@@ -127,6 +127,15 @@ impl Speech {
 
     fn files(&self) -> impl Iterator<Item = &Asset> {
         self.files.iter().chain(self.state.iter())
+    }
+
+    pub(super) fn available(&self, present: impl Fn(&Asset) -> bool) -> bool {
+        !self.files.is_empty()
+            && self.files.iter().all(&present)
+            && (self.state.as_ref().is_none_or(&present)
+                || self
+                    .variants()
+                    .any(|b| b.voice != self.voice && b.state.as_ref().is_none_or(&present)))
     }
 }
 
@@ -234,10 +243,6 @@ impl Model {
         }
     }
 
-    pub fn supported() -> impl Iterator<Item = Self> {
-        SPEECH.iter().map(Self::Speech).chain(native::supported())
-    }
-
     pub fn select(operation: &str, id: &str) -> Option<Self> {
         Self::supported().find(|m| m.operation() == operation && m.id() == id)
     }
@@ -331,9 +336,4 @@ fn selecting_a_stock_voice_changes_only_the_pinned_state() {
         "alba"
     );
     assert_eq!(default.with_voice(Some("Marius")), Err(Unsupported::Voice));
-}
-
-#[cfg(any(windows, test, feature = "test-support"))]
-pub(crate) fn voices() -> impl Iterator<Item = &'static Speech> {
-    VOICES.iter()
 }

@@ -43,6 +43,7 @@ fn file_filters_limit_discovery_and_requests_without_loading_a_model() {
             let voices = get("/v1/audio/voices?model=pocket-tts:english_2026-10");
             let first = &voices["voices"][0];
             assert_eq!(first["id"], "alba");
+            assert_eq!(first["installed"], false);
             assert_eq!(first["languages"][0]["code"], "en");
         } else {
             api_refusal(&ask("GET /v1/audio/voices"), 400, "invalid_request");
