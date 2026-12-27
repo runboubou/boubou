@@ -284,8 +284,11 @@ impl State {
                 last.1 = r.playback.samples;
             }
             match finish {
-                Finish::Calls(calls) => self.finish(r, "completed", calls),
                 Finish::Length => self.finish(r, "incomplete", vec![]),
+                _ if r.settings.audio && !r.text.is_empty() && r.playback.samples == 0 => {
+                    self.finish(r, "failed", vec![])
+                }
+                Finish::Calls(calls) => self.finish(r, "completed", calls),
                 Finish::Stop => self.finish(r, "completed", vec![]),
                 _ => unreachable!("rejected before synthesis"),
             }

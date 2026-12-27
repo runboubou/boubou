@@ -51,6 +51,19 @@ class LicensesTest(unittest.TestCase):
         self.assertEqual(index, OTHERS | {f"{name}-1.0.0": {"source": "registry", "license": "MIT"}
                                           for name in ("one", "two")})
 
+    def test_a_sibling_crate_supplies_only_an_exact_pinned_notice(self):
+        text = b"shared upstream text\r\n"
+        pins = [("sys-1.0.0", sha256(text).hexdigest(), "https://example.test/LICENSE", "LICENSE")]
+        crates = [self.crate("sys", {}), self.crate("wrapper", {"LICENSE": text})]
+        with patch.dict(licenses.NATIVE, pinned_notices=lambda: pins), \
+                patch.object(licenses.notices, "download", side_effect=OSError):
+            output = self.collect(crates, OTHERS)
+            self.assertEqual((output / "sys-1.0.0/NOTICE-0.txt").read_bytes(), text)
+            shutil.rmtree(output)
+            self.crate("wrapper", {"LICENSE": text.strip()})
+            with self.assertRaises(OSError):
+                self.collect(crates, OTHERS)
+
     def test_a_crate_without_a_text_must_be_on_the_list(self):
         crates = [self.crate("bare", {}), self.crate("nested", {"third_party/x/LICENSE": b"x"}),
                   self.crate("source", {"license.rs": b"mod", "src/notice.rs": b"fn"})]

@@ -99,6 +99,7 @@ enum Input {
     // Keep the capture's position while a detector is working. Later
     // requests remain visible to interruption, even during audio replay.
     Listening,
+    Refused(&'static str),
     Transcribe {
         item: String,
         pcm: Vec<i16>,
@@ -455,7 +456,9 @@ impl State {
                 return Ok(());
             }
             ensure!(self.waiting.len() < 64, "Too many pending requests");
-            if matches!(input, Input::Transcribe { .. }) {
+            // A capture failure must follow any earlier transcript or edit
+            // and precede the request waiting for this capture.
+            if matches!(input, Input::Transcribe { .. } | Input::Refused(_)) {
                 position = self
                     .waiting
                     .iter()
@@ -572,6 +575,10 @@ impl State {
     fn dispatch(&mut self, input: Input) -> Result<()> {
         let event = match input {
             Input::Listening => unreachable!("pending capture blocks dispatch"),
+            Input::Refused(code) => {
+                self.failed_input = Some(code);
+                return Ok(());
+            }
             Input::Audio(pcm) => return self.append(pcm, true),
             Input::Transcribe { item, pcm, create } => {
                 let ticket = self
@@ -759,11 +766,12 @@ impl State {
             return Ok(());
         }
         let boundary = self.audio.append(pcm, &self.settings, self.models);
-        if boundary.is_some() {
-            self.stop_listening();
-        } else if self.settings.detect.is_some() && self.checking.is_none() {
+        if self.checking.is_none() && (self.settings.detect.is_some() || boundary.is_some()) {
             let position = if replay { 0 } else { self.waiting.len() };
             self.waiting.insert(position, Input::Listening);
+        }
+        if boundary.is_some() {
+            self.checking = None;
         }
         self.listen(boundary)
     }
@@ -797,7 +805,7 @@ impl State {
                     )?;
                 }
                 Boundary::Overflow(at) => {
-                    self.failed_input = Some("audio_too_long");
+                    self.input(Input::Refused("audio_too_long"))?;
                     if let Some(item) = self.speech.take() {
                         self.emit(json!({"type":"input_audio_buffer.speech_stopped","item_id":item,"audio_end_ms":at}));
                     }
@@ -1065,13 +1073,13 @@ impl State {
                 let boundary = self.audio.scored(binding, state, scores);
                 return self.listen(boundary);
             }
+            self.input(Input::Refused("input_audio_transcription_failed"))?;
             self.clear_audio();
             let code = if matches!(part, ResultPart::Capacity) {
                 "insufficient_capacity"
             } else {
                 "inference_failed"
             };
-            self.failed_input = Some("input_audio_transcription_failed");
             self.error(
                 &Value::Null,
                 code,

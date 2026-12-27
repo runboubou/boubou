@@ -31,7 +31,7 @@ socket2.workspace = true
 
 opus-pure = "=0.2.7"
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis"] }
-jsonschema = { version = "0.67", default-features = false }
+jsonschema.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

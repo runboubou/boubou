@@ -278,3 +278,50 @@ fn failed_or_rejected_detection_reports_the_stage_and_never_switches() {
     let (_, input) = check(&d, VAD.1);
     assert_eq!(&input[..STATE_BYTES], &[0; STATE_BYTES]);
 }
+
+#[test]
+fn a_late_transcript_cannot_answer_for_a_newer_failed_capture() {
+    for failure in ["input_audio_transcription_failed", "audio_too_long"] {
+        let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
+        let d = Driver::new(Mode::Public, models);
+        d.update(json!({"tools":[{"type":"function","name":"move"}],"tool_choice":"required",
+            "audio":{"input":{"format":{"rate":16000},"turn_detection":{"create_response":false,"silence_duration_ms":32}}}}));
+        d.session.append(vec![1; WINDOW * 2]).unwrap();
+        let (first, _) = check(&d, VAD.1);
+        d.finish(
+            &first,
+            ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]),
+        );
+        let (stt, Work::Recognize(..)) = d.job() else {
+            panic!()
+        };
+
+        d.session.append(vec![2; WINDOW]).unwrap();
+        let (start, _) = check(&d, VAD.1);
+        d.finish(&start, ResultPart::Scores(vec![0; STATE_BYTES], vec![1.]));
+        d.session.append(vec![2; WINDOW]).unwrap();
+        let (end, _) = check(&d, VAD.1);
+        d.send(json!({"type":"response.create","event_id":"second"}));
+        let failed = if failure == "audio_too_long" {
+            d.session
+                .append(vec![2; crate::audio::MAX_TURN_SAMPLES + 1])
+                .unwrap();
+            d.take()
+        } else {
+            d.finish(&end, ResultPart::Failed)
+        };
+        find(&failed, "error");
+        let result = d.finish(&stt, ResultPart::Transcript("first".into()));
+        find(
+            &result,
+            "conversation.item.input_audio_transcription.completed",
+        );
+        let error = &find(&result, "error")["error"];
+        assert_eq!(error["code"], failure);
+        assert_eq!(error["event_id"], "second");
+        d.idle();
+        d.insert("fresh");
+        let (_, prompt) = d.begin(json!({}));
+        assert_eq!(contents(&prompt), ["first", "fresh"]);
+    }
+}

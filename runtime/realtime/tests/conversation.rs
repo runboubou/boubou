@@ -396,6 +396,19 @@ fn interrupted_audio_keeps_completed_words_without_requiring_spaces() {
 }
 
 #[test]
+fn a_spoken_reply_needs_audio_before_it_can_enter_history() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("Question");
+    let (job, _) = d.begin(json!({}));
+    d.finish(&job, ResultPart::Text("…".into()));
+    let events = d.finish(&job, ResultPart::Finished(Finish::Stop));
+    done(&events, "failed");
+    d.idle();
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(contents(&prompt), ["Question"]);
+}
+
+#[test]
 fn a_closing_symbol_alone_does_not_start_a_second_speech_job() {
     let d = Driver::new(Mode::Public, all());
     let (g, _) = d.begin(json!({}));

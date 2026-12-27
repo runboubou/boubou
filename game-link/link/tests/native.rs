@@ -222,6 +222,12 @@ fn game_link_refuses_what_it_cannot_run_before_anything_starts() {
         ),
         (json!({"stt": "unknown"}), "unsupported_model", Some("stt")),
         (
+            json!({"llm": LLM, "tools": [{"name":"move","description":"Move to a room.",
+                "parameters":{"type":"object","properties":{"room":{"type":"string","pattern":"["}}}}]}),
+            "invalid_request",
+            Some("tools"),
+        ),
+        (
             json!({"llm": LLM, "llm_backend": "mlx"}),
             "unsupported_backend",
             Some("llm_backend"),

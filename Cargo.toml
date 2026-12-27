@@ -22,6 +22,7 @@ form_urlencoded = "1"
 fs2 = "0.4"
 hound = "3.5"
 httparse = "1"
+jsonschema = { version = "0.67", default-features = false }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }

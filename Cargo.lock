@@ -461,6 +461,7 @@ dependencies = [
  "cpal",
  "dirs",
  "fs2",
+ "jsonschema",
  "libc",
  "serde",
  "serde_json",

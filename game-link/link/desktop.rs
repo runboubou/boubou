@@ -69,23 +69,28 @@ pub(super) fn choose(hello: &Hello) -> Result<Selection, protocol::Refusal> {
             "Name an stt for a language hint.",
         ));
     }
-    let selection = Session::validate(selection, Mode::Game, &native_settings(selection, hello))
-        .map_err(|invalid| {
-            let mut error = refuse(
-                Code::InvalidRequest,
-                match invalid.field {
-                    "audio.input.transcription.language" => "language",
-                    field => field,
-                },
-                "Check the game's conversation settings.",
-            );
-            if let Some((min, max)) = invalid.range {
-                error.code = Code::UnsupportedSetting;
-                error.minimum = Some(min.into());
-                error.maximum = Some(max.into());
-            }
-            error
-        })?;
+    // Validate every declaration before acquiring models. Only the offers
+    // for the current turn reach the live session.
+    let mut settings = native_settings(selection, hello);
+    if selection.llm.is_some() {
+        settings["tools"] = hello.tools.iter().map(Tool::function).collect();
+    }
+    let selection = Session::validate(selection, Mode::Game, &settings).map_err(|invalid| {
+        let mut error = refuse(
+            Code::InvalidRequest,
+            match invalid.field {
+                "audio.input.transcription.language" => "language",
+                field => field,
+            },
+            "Check the game's conversation settings.",
+        );
+        if let Some((min, max)) = invalid.range {
+            error.code = Code::UnsupportedSetting;
+            error.minimum = Some(min.into());
+            error.maximum = Some(max.into());
+        }
+        error
+    })?;
     selection
         .check_capacity()
         .map_err(|reason| protocol::Refusal::new(Code::BelowMinimum, reason))?;

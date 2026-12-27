@@ -64,6 +64,7 @@ def collect(packages, reviewed, rust, output, extra=()):
 
     gaps = set(OTHERS)
     pins = list(NATIVE["pinned_notices"]())
+    fetched = NATIVE["cargo_licenses"](packages)
     for display, url, digest in extra:
         entry = {"url": url, "sha256": digest, "path": f"NOTICE-{len(index)}.txt"}
         save("Native", entry["path"], notices.fetch(entry))
@@ -82,7 +83,7 @@ def collect(packages, reviewed, rust, output, extra=()):
                 # Some notices are inside upstream source files. Keep the verified bytes unchanged.
                 entry = index[name].setdefault("notices", {})
                 path = f"NOTICE-{len(entry)}.txt"
-                save(name, path, notices.fetch(pin))
+                save(name, path, fetched.get(sha256) or notices.fetch(pin))
                 entry[path] = pin | {"name": filename}
         if "notices" not in index[name] and notices.without_text(path.relative_to(folder).as_posix() for path in texts):
             gaps.add(name)

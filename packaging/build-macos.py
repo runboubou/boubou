@@ -156,6 +156,17 @@ def pinned_notices():
             yield name, expected, url, filename[0] if filename else Path(url).name
 
 
+def cargo_licenses(packages):
+    """A sibling crate can already carry the pinned text, as whisper-rs does for its sys crate."""
+    texts = {}
+    for package in packages:
+        path = Path(package["manifest_path"]).with_name("LICENSE")
+        if path.is_file():
+            data = path.read_bytes()
+            texts[hashlib.sha256(data).hexdigest()] = data
+    return texts
+
+
 def write_licenses(folder, packages):
     """Upstream and dependency license texts for one binary; returns BUILD.json's dependency list."""
     (folder / "licenses").mkdir()
@@ -163,7 +174,7 @@ def write_licenses(folder, packages):
         fetch_license(folder / "licenses" / filename, url, expected)
     dependencies = []
     notices = list(pinned_notices())
-    fetched = {}
+    fetched = cargo_licenses(packages)
     for package in packages:
         directory = Path(package["manifest_path"]).parent
         license_files = {
@@ -181,10 +192,10 @@ def write_licenses(folder, packages):
             if name == target.name:
                 text = target / filename
                 if expected in fetched:
-                    shutil.copyfile(fetched[expected], text)
+                    text.write_bytes(fetched[expected])
                 else:
                     fetch_license(text, url, expected)
-                    fetched[expected] = text
+                    fetched[expected] = text.read_bytes()
         if not any(p.is_file() and p.stat().st_size for p in target.iterdir()):
             raise ValueError(f"Missing offline notice for {target.name}")
         dependencies.append({

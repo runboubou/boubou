@@ -12,8 +12,8 @@ fn ambiguous_turn_authority_is_rejected() {
 }
 
 /// One keyword and value per row, with the verdict of jsonschema 4.26.0's
-/// `Draft202012Validator(META_SCHEMA).is_valid` without a format checker, which matches the
-/// rule: formats and regular expressions are left to the runner.
+/// `Draft202012Validator(META_SCHEMA).is_valid` without a format checker.
+/// Runtime checks whether it can compile a declaration when the game connects.
 #[test]
 fn schema_matches_the_meta_schema() {
     let rows: Vec<Value> =

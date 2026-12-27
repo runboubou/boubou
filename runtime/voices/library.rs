@@ -626,7 +626,8 @@ fn suggest(stem: &str) -> String {
     let mut name = String::new();
     for c in stem.to_ascii_lowercase().chars() {
         match c {
-            'a'..='z' | '0'..='9' | '_' => name.push(c),
+            'a'..='z' | '0'..='9' => name.push(c),
+            '_' if !name.is_empty() => name.push(c),
             _ if !name.is_empty() && !name.ends_with('-') => name.push('-'),
             _ => {}
         }
@@ -1938,10 +1939,14 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         let recording = fs::read(here.join("me.wav")).unwrap();
         let second = fs::read(here.join("mom.wav")).unwrap();
+        let words = fs::read(here.join("me.json")).unwrap();
         let mut other = recording.clone();
         *other.last_mut().unwrap() ^= 1;
         for (file, content) in [
             ("Voices/My Voice.wav", other.as_slice()),
+            ("_sample.wav", &recording),
+            ("_sample.json", &words),
+            ("___.wav", &recording),
             ("ryan.wav", &second),
             ("partial.wav", &recording[..recording.len() - 2]),
             ("changed.wav", &recording),
@@ -1963,6 +1968,8 @@ mod tests {
             added.added,
             [
                 ("My Voice".into(), "my-voice".into()),
+                ("___".into(), "my-voice-2".into()),
+                ("_sample".into(), "sample".into()),
                 ("ryan".into(), "ryan-2".into())
             ]
         );
@@ -1975,7 +1982,12 @@ mod tests {
             skipped,
             ["changed.json", "lone.json", "noise.wav", "partial.wav"]
         );
-        assert_eq!(scan(&there).unheard, ["mom-2", "my-voice", "ryan-2"]);
+        let imported = scan(&there);
+        assert_eq!(
+            imported.unheard,
+            ["mom-2", "my-voice", "my-voice-2", "ryan-2"]
+        );
+        assert!(imported.voices.iter().any(|v| v.name == "sample"));
         assert!(import(&there, &here.join("me.wav")).is_err());
     }
 }
