@@ -95,6 +95,7 @@ fn id(prefix: &str) -> String {
 
 enum Input {
     Event(Value),
+    RejectedItem(Value, String),
     Audio(Vec<i16>),
     // Keep the capture's position while a detector is working. Later
     // requests remain visible to interruption, even during audio replay.
@@ -110,10 +111,11 @@ enum Input {
 
 impl Input {
     fn edit(&self) -> bool {
-        matches!(self, Input::Event(e) if matches!(e["type"].as_str(), Some(
-            "session.update" | "conversation.item.create" | "conversation.item.delete" |
-            "conversation.item.retrieve" | "conversation.item.truncate"
-        )))
+        matches!(self, Input::RejectedItem(..))
+            || matches!(self, Input::Event(e) if matches!(e["type"].as_str(), Some(
+                "session.update" | "conversation.item.create" | "conversation.item.delete" |
+                "conversation.item.retrieve" | "conversation.item.truncate"
+            )))
     }
 }
 
@@ -236,6 +238,12 @@ impl Session {
         self.0.borrow_mut().input(Input::Event(event))
     }
 
+    /// Order an undecodable item with accepted writes. A pipelined reply
+    /// must not answer a previous user message or skip a pending result.
+    pub fn reject_item(&self, event: Value, field: String) -> Result<()> {
+        self.0.borrow_mut().input(Input::RejectedItem(event, field))
+    }
+
     pub fn append(&self, pcm: Vec<i16>) -> Result<()> {
         self.0.borrow_mut().input(Input::Audio(pcm))
     }
@@ -347,7 +355,7 @@ impl State {
         // explicit interruption are independent of generation and playback.
         self.reply.is_some()
             && match input {
-                Input::Auto => true,
+                Input::Auto | Input::RejectedItem(..) => true,
                 Input::Event(e) => {
                     !updates_only(e, "audio")
                         && matches!(
@@ -632,6 +640,28 @@ impl State {
         self.waiting.retain(|i|matches!(i,Input::Event(v) if v["type"]!="input_audio_buffer.commit" && v["type"]!="boubou.link.accept"));
     }
 
+    // Only an accepted user message or a result for the exact pending call
+    // can clear its refusal. Both wire errors and validation use this path.
+    fn begin_item(&mut self, item: &Value) -> Option<u64> {
+        match item["type"].as_str() {
+            Some("function_call_output") => {
+                let turn = self.history.pending(&item["call_id"])?;
+                if self.mode == Mode::Public {
+                    self.failed_outputs
+                        .insert(item["call_id"].as_str()?.to_owned());
+                }
+                item["output"].is_string().then_some(turn)
+            }
+            Some("message") => {
+                if self.mode == Mode::Public && item["role"] == "user" {
+                    self.failed_input = Some("invalid_conversation_item");
+                }
+                message(item).map(|_| self.history.turn)
+            }
+            _ => None,
+        }
+    }
+
     fn dispatch(&mut self, input: Input) -> Result<()> {
         let event = match input {
             Input::Listening => unreachable!("pending capture blocks dispatch"),
@@ -652,6 +682,11 @@ impl State {
                 return Ok(());
             }
             Input::Auto => json!({"type":"response.create"}),
+            Input::RejectedItem(event, field) => {
+                self.begin_item(&event["item"]);
+                self.error(&event, "invalid_request", &field);
+                return Ok(());
+            }
             Input::Event(v) => v,
         };
         let key = event["item_id"].as_str().unwrap_or_default();
@@ -677,34 +712,16 @@ impl State {
                 if item.is_object() && item.get("id").is_none() {
                     item["id"] = self.history.item_id().into();
                 }
-                let turn = match item["type"].as_str() {
-                    Some("function_call_output") => {
-                        if !duplicate
-                            && item["output"].is_string()
-                            && let Some(id) = item["call_id"].as_str()
-                            && self.isolated.remove(id).is_some()
-                        {
-                            self.emit(json!({"type":"conversation.item.created","item":item}));
-                            return Ok(());
-                        }
-                        let turn = self.history.pending(&item["call_id"]);
-                        if self.mode == Mode::Public
-                            && turn.is_some()
-                            && let Some(id) = item["call_id"].as_str()
-                        {
-                            // Only a result for this exact outstanding call can
-                            // clear its refusal, even in a pipelined batch.
-                            self.failed_outputs.insert(id.to_owned());
-                        }
-                        turn.filter(|_| item["output"].is_string())
-                    }
-                    Some("message") if message(&item).is_some() => Some(self.history.turn),
-                    _ => None,
-                };
-                if self.mode == Mode::Public && item["type"] == "message" && item["role"] == "user"
+                if !duplicate
+                    && item["type"] == "function_call_output"
+                    && item["output"].is_string()
+                    && let Some(id) = item["call_id"].as_str()
+                    && self.isolated.remove(id).is_some()
                 {
-                    self.failed_input = Some("invalid_conversation_item");
+                    self.emit(json!({"type":"conversation.item.created","item":item}));
+                    return Ok(());
                 }
+                let turn = self.begin_item(&item);
                 if let Some(turn) = turn.filter(|_| !duplicate && self.models.llm.is_some()) {
                     let item = Item::new(item, turn);
                     if item.value["type"] == "function_call_output" {
@@ -1130,6 +1147,26 @@ impl State {
         }
     }
 
+    // A later capture can finish detection while this transcript is pending.
+    // Apply session changes (including withdrawn tools) before replying, but
+    // keep the next utterance and its conversation edits in arrival order.
+    fn queue_reply(&mut self) {
+        let edits = self.waiting.iter().take_while(|i| i.edit()).count();
+        let mut at = edits;
+        for i in edits..self.waiting.len() {
+            match &self.waiting[i] {
+                Input::Listening | Input::Transcribe { .. } | Input::Refused(_) => continue,
+                Input::Event(e) if e["type"] == "session.update" => {
+                    let update = self.waiting.remove(i).unwrap();
+                    self.waiting.insert(at, update);
+                    at += 1;
+                }
+                _ => break,
+            }
+        }
+        self.waiting.insert(at, Input::Auto);
+    }
+
     fn receive(&mut self, (id, part): Update) -> Result<()> {
         if let Some((_, binding)) = self.checking.take_if(|(ticket, _)| ticket.owns(&id)) {
             if let ResultPart::Scores(state, scores) = part {
@@ -1177,17 +1214,7 @@ impl State {
                     }
                     self.failed_input = None;
                     if active.reply == ReplyMode::Automatic {
-                        // Apply already ordered edits and tool results before generating,
-                        // but keep this reply ahead of the next captured turn.
-                        let mut position = self.waiting.iter().take_while(|i| i.edit()).count();
-                        if matches!(self.waiting.get(position), Some(Input::Listening)) {
-                            self.waiting.remove(position);
-                            while self.waiting.get(position).is_some_and(Input::edit) {
-                                position += 1;
-                            }
-                            self.waiting.insert(position, Input::Listening);
-                        }
-                        self.waiting.insert(position, Input::Auto);
+                        self.queue_reply();
                     }
                 }
             } else {

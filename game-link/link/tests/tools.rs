@@ -291,6 +291,24 @@ fn only_offered_tools_reach_the_runner_regardless_of_catalogue_size() {
 }
 
 #[test]
+fn an_older_status_cannot_restore_withdrawn_speech_offers() {
+    let mut game = Game::with_hello(vec![text_reply("OK.")], decision_hello());
+    game.send(json!({"t":"status","ack":0,"gen":2,"paused":false,
+        "state":{"room":"new"},"offered":[]}));
+    game.step(900);
+    game.send(json!({"t":"status","ack":0,"gen":1,"paused":false,
+        "state":{"room":"old"},"offered":["follow"]}));
+    game.speak(Some("Hello."));
+    assert_eq!(game.runner.requests.len(), 1);
+    assert!(game.runner.inputs[0].contains("new"));
+    let status = game.link.epoch.as_ref().unwrap().game.as_ref().unwrap();
+    assert_eq!(
+        game.now.duration_since(status.at),
+        Duration::from_millis(900)
+    );
+}
+
+#[test]
 fn typed_and_held_turns_offer_only_the_selected_functions() {
     let replies = vec![
         Reply {

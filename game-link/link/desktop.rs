@@ -667,13 +667,15 @@ impl Epoch {
             _ => None,
         };
         // The app may have carried out the action, so this must not ask the player again.
-        let acting = std::mem::take(&mut self.calls)
-            .into_values()
-            .map(|(reply, _)| ReplyTo {
+        let acting = self
+            .action
+            .take()
+            .filter(|action| !action.reply.spoke && self.current(action))
+            .map(|action| ReplyTo {
                 after_action: true,
-                ..reply
-            })
-            .find(|reply| !reply.spoke && reply.r#gen >= self.r#gen);
+                ..action.reply
+            });
+        self.understood = None;
         let queued = std::mem::take(&mut self.next)
             .into_iter()
             .find(|next| match next {

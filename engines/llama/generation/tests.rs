@@ -173,19 +173,36 @@ fn comparisons_stream_while_private_markup_stays_buffered() -> Result<()> {
 }
 
 #[test]
-fn digit_identifiers_keep_their_spelling_in_nullable_schemas() -> Result<()> {
-    for schema in [
-        json!({"type":["string","null"]}),
-        json!({"anyOf":[{"type":"string"},{"type":"boolean"}]}),
+fn unquoted_identifiers_use_the_declared_string_or_numeric_branch() -> Result<()> {
+    for (schema, expected) in [
+        (json!({"type":["string","null"]}), json!("123")),
+        (
+            json!({"anyOf":[{"type":"string"},{"type":"boolean"}]}),
+            json!("123"),
+        ),
+        (json!({"type":["integer","string"]}), json!("123")),
+        (json!({"$ref":"#/$defs/id"}), json!("123")),
+        (
+            json!({"anyOf":[{"type":"string","enum":["current"]},{"type":"integer"}]}),
+            json!(123),
+        ),
+        (
+            json!({"oneOf":[{"type":"string","pattern":"^[a-z]+$"},{"type":"number"}]}),
+            json!(123),
+        ),
     ] {
         let mut prompt = request();
+        prompt.tools[0]["parameters"]["$defs"] = json!({"id":{"type":"string"}});
         prompt.tools[0]["parameters"]["properties"]["id"] = schema;
         let call =
             "<tool_call><function=lookup><parameter=id>123</parameter></function></tool_call>";
         let Finish::Calls(items) = parse_calls(&prompt, call)? else {
             panic!("expected function call")
         };
-        assert_eq!(items[0]["function"]["arguments"], r#"{"id":"123"}"#);
+        assert_eq!(
+            items[0]["function"]["arguments"],
+            json!({"id":expected}).to_string()
+        );
     }
     Ok(())
 }

@@ -23,6 +23,7 @@ const MAX_EARLY: usize = 64;
 enum Input {
     Audio(Vec<i16>),
     Event(Value),
+    RejectedItem(Value, String),
 }
 
 impl Request<'_, '_> {
@@ -126,6 +127,7 @@ impl Request<'_, '_> {
             |input| match input {
                 Input::Audio(samples) => session.append(samples),
                 Input::Event(event) => session.send(event),
+                Input::RejectedItem(event, field) => session.reject_item(event, field),
             },
             |ready| session.poll(ready),
         );
@@ -291,17 +293,22 @@ fn wire(Event { mut event, pcm }: Event) -> Message {
 /// The session checks what an event means. This checks only what the wire adds.
 fn parse(text: &str) -> Result<Input, Value> {
     let (event, duplicate) = parse_json(text.as_bytes()).unwrap_or_default();
+    let refuse = |field: &str, message: &str| {
+        if event["type"] == "conversation.item.create" {
+            // The next request may already be on the wire. Order this
+            // refusal with the other conversation writes.
+            Ok(Input::RejectedItem(event.clone(), field.into()))
+        } else {
+            Err(invalid(&event, field, message))
+        }
+    };
     for key in ["session", "response"] {
         if event.get(key).is_some_and(|value| !value.is_object()) {
-            return Err(invalid(
-                &event,
-                "type",
-                "Send an event with object options.",
-            ));
+            return refuse("type", "Send an event with object options.");
         }
     }
     if let Some(key) = duplicate {
-        return Err(invalid(&event, &key, "Send each field only once."));
+        return refuse(&key, "Send each field only once.");
     }
     let Some(kind) = event["type"].as_str() else {
         return Err(invalid(&event, "type", "Send a JSON object with a type."));

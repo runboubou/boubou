@@ -78,6 +78,17 @@ fn closed(client: &mut Client) -> CloseCode {
 }
 
 #[test]
+fn duplicate_item_fields_report_an_ordered_refusal_to_the_session() {
+    let line = r#"{"type":"conversation.item.create","event_id":"a","item":{"type":"message","role":"user","content":[{"text":"one","text":"two"}]}}"#;
+    let Input::RejectedItem(event, field) = parse(line).unwrap() else {
+        panic!("expected an item refusal");
+    };
+    assert_eq!(field, "item.content.0.text");
+    assert_eq!(event["event_id"], "a");
+    assert_eq!(event["item"]["role"], "user");
+}
+
+#[test]
 fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session() {
     let mut events = vec![
         Event {

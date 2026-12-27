@@ -350,6 +350,12 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
         let tool = offered(prompt)
             .find(|t| t["name"] == name)
             .context("Unknown function")?;
+        // Qwen omits quotes. Resolve the property inside the whole schema
+        // so a local reference and a constrained union keep their meaning.
+        let schema = tool
+            .get("parameters")
+            .map(jsonschema::validator_map_for)
+            .transpose()?;
         let mut args = Map::new();
         while let Some(parameter) = body.trim_start().strip_prefix("<parameter=") {
             let (key, parameter) = parameter.split_once('>').context("Missing parameter")?;
@@ -359,16 +365,18 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
             ensure!(!markup(value), "Nested tool markup");
             let value = value.strip_prefix('\n').unwrap_or(value);
             let value = value.strip_suffix('\n').unwrap_or(value);
-            // Qwen also emits Python literals for boolean parameters. Never
-            // coerce string identifiers or infer truth from arbitrary text.
-            let spec = &tool["parameters"]["properties"][key];
+            let path = jsonschema::paths::Location::new()
+                .join("properties")
+                .join(key);
+            let spec = schema.as_ref().and_then(|s| s.get(&format!("#{path}")));
+            let literal = Value::from(value);
             let arg = match value {
-                _ if allows(spec, "string") => Value::from(value),
-                "True" | "False" if allows(spec, "boolean") => Value::Bool(value == "True"),
+                _ if spec.is_some_and(|s| s.is_valid(&literal)) => literal,
+                "True" | "False" if spec.is_some() => Value::Bool(value == "True"),
                 _ => match crate::json::parse_json(value.as_bytes()) {
                     Ok((arg, None)) => arg,
                     Ok((_, Some(_))) => anyhow::bail!("Ambiguous parameter"),
-                    Err(_) => Value::from(value),
+                    Err(_) => literal,
                 },
             };
             ensure!(
@@ -395,20 +403,6 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
     } else {
         Finish::Calls(calls)
     })
-}
-
-// The XML dialect omits quotes even for string arguments. Prefer the
-// literal spelling whenever the schema explicitly offers a string.
-fn allows(schema: &Value, kind: &str) -> bool {
-    schema["type"] == kind
-        || schema["type"]
-            .as_array()
-            .is_some_and(|t| t.iter().any(|v| v == kind))
-        || ["anyOf", "oneOf"].iter().any(|key| {
-            schema[*key]
-                .as_array()
-                .is_some_and(|variants| variants.iter().any(|v| allows(v, kind)))
-        })
 }
 
 const TAGS: &[&str] = &[

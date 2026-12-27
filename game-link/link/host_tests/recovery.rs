@@ -320,9 +320,16 @@ fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
 #[test]
 fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
     for case in [
-        "reply", "decision", "action", "ask",
+        "reply",
+        "decision",
+        "action",
+        "superseded",
+        "ask",
         // The runner has not even confirmed the input.
-        "queued", "event", "line", "idle",
+        "queued",
+        "event",
+        "line",
+        "idle",
     ] {
         let mailbox = Mailbox::new();
         let mut host = Scripted {
@@ -381,7 +388,7 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
                 game.tick_with(&mut host, false).unwrap();
             }
         }
-        if case == "action" {
+        if matches!(case, "action" | "superseded") {
             let request = &host.sent.last().unwrap()["response"]["metadata"];
             let response = |status| json!({"id": "r", "status": status, "metadata": request});
             host.events.extend([
@@ -391,6 +398,9 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
                 json!({"type": "response.done", "response": response("completed")}),
             ]);
             until(&mut game, &mut host, &mailbox, |m| m["t"] == "act");
+            if case == "superseded" {
+                game.link.speech(Instant::now());
+            }
         }
 
         game.runner_lost(Instant::now());
@@ -418,7 +428,10 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
                 );
                 Some(answer)
             }
-            "idle" => None,
+            "idle" | "superseded" => {
+                assert!(find("say").is_none());
+                None
+            }
             _ => {
                 let say = find("say").unwrap();
                 assert_eq!((&say["turn"], &say["final"]), (&json!("g1"), &json!(true)));

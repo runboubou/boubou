@@ -214,7 +214,8 @@ the first turn. An invalid update leaves the previous settings in effect.
   `conversation.item.create` with the result string in `output`. A result
   settles the call once. Request a continuation with `response.create`.
   The model checks the resulting prompt at that point. A refused
-  continuation leaves the result settled.
+  continuation leaves the result settled. If a user item or a pending
+  result is rejected, correct it before requesting a reply from history.
 - **Choose the reply.** Set `temperature` and `top_p` on the session or
   one response. Qwen defaults to greedy decoding at temperature zero.
   Use a positive temperature to sample with `top_p` (default 1).
@@ -278,6 +279,10 @@ The native `hello` also accepts Whisper's `language` hint and the same
 Keep acknowledging messages in `status` while the game runs.
 The app sends typed input in `turn`, offers actions and decides whether to
 execute each `act`. Report the outcome with `result`.
+Request `rejections` in `hello` to receive field errors. If the result
+does not fit, send a shorter `reason` for the same call in a new message.
+Never repeat the effect. Send speech offers after the ready welcome.
+An older status generation cannot restore a withdrawn offer or talk key.
 
 For held speech, select `stt` and either an LLM or app replies. Request
 `talk_key` and `named_key` in `hello`. Wait for `welcome.voice` to be true,

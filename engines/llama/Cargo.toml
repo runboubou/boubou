@@ -13,6 +13,7 @@ path = "main.rs"
 [dependencies]
 anyhow.workspace = true
 data-encoding = "2"
+jsonschema.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

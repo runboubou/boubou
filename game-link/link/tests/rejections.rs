@@ -247,6 +247,33 @@ fn a_rejected_result_leaves_its_call_open_for_a_corrected_one() {
 }
 
 #[test]
+fn a_result_that_does_not_fit_can_be_shortened_without_repeating_the_action() {
+    let mut game = rejecting(vec![FOLLOW_CALL], true);
+    game.turn("g1", 1, "Follow me.");
+    game.step(0);
+    let result = |reason, line| json!({"t":"result","call":"c1","status":"done","reason":reason,"reply":line});
+    game.append(result("Too long here.", "Wrong line."));
+    game.append(result("Duplicate.", "Wrong line."));
+    game.link.read(&game.file, game.now);
+    let [write] = game.link.out.runner.as_slice() else {
+        panic!("one pending result")
+    };
+    let error =
+        json!({"type":"error","error":{"code":"input_too_long","event_id":write["event_id"]}});
+    game.link.out.runner.clear();
+    game.link.runner_event(&error, game.now);
+    game.step(0);
+    assert_eq!(game.rejected(), [json!({"message":4,"field":"reason"})]);
+    assert!(game.says().is_empty() && game.runner.readings.is_empty());
+    game.send(result("OK", "Coming."));
+    game.step(0);
+    game.send(result("Duplicate.", "Wrong line."));
+    assert_eq!(game.says(), ["Coming."]);
+    assert_eq!(game.runner.outputs, [("c1".into(), "done: OK".into())]);
+    assert_eq!(game.runner.responses, 1);
+}
+
+#[test]
 fn a_turn_that_does_not_fit_names_the_budget_before_it_ends() {
     for asked in [true, false] {
         for kind in ["typed", "event", "held", "ask"] {

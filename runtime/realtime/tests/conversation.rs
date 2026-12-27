@@ -528,6 +528,24 @@ fn a_late_offset_invalidates_dependent_generation_only() {
 }
 
 #[test]
+fn a_rejected_item_cannot_be_cleared_by_an_earlier_accepted_write() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(user("earlier"));
+    d.session
+        .reject_item(user("ambiguous"), "item.content.0.text".into())
+        .unwrap();
+    d.send(json!({"type":"response.create"}));
+    let events = d.count(22);
+    assert_eq!(events[0].event["type"], "conversation.item.created");
+    assert_eq!(events[1].event["error"]["param"], "item.content.0.text");
+    assert_eq!(events[2].event["error"]["param"], "input");
+    d.idle();
+    d.insert("replacement");
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["earlier", "replacement"]);
+}
+
+#[test]
 fn rejected_text_cannot_replay_the_previous_instruction() {
     let d = Driver::new(Mode::Public, all());
     d.insert("earlier input");

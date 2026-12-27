@@ -190,8 +190,8 @@ struct Epoch {
     asked: u64,
     /// What each prompt and its reply can use together, if the runner told.
     context_tokens: Option<u64>,
-    /// Outstanding actions and the speech count when they were sent.
-    calls: HashMap<String, (ReplyTo, u64)>,
+    /// Game Link forwards one action and waits for its result receipt.
+    action: Option<Action>,
     /// Every call the app got, so that a repeated result is no error.
     acted: HashSet<String>,
     /// The next fallback lines to use: no answer, refused.
@@ -199,7 +199,13 @@ struct Epoch {
     speeches: u64,
     speaking: Option<Speech>,
     /// Recognized words for subtitles, including follow-ups to an action.
-    understood: HashMap<String, String>,
+    understood: Option<(String, String)>,
+}
+
+struct Action {
+    id: String,
+    reply: ReplyTo,
+    speeches: u64,
 }
 
 /// Playback can finish before a pause or backpressure lets the subtitle out.
@@ -225,6 +231,7 @@ struct Speech {
 }
 
 struct GameStatus {
+    r#gen: u64,
     at: Instant,
     ack: u64,
     paused: bool,
@@ -241,11 +248,16 @@ struct Receipt {
     deadline: Instant,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Write {
     Session,
     Item,
     ToolResult,
+    Result {
+        message: u64,
+        status: Ending,
+        reply: Option<String>,
+    },
     AcceptedSpeech,
     Delete,
     DiscardedCall,
@@ -666,12 +678,12 @@ impl Link {
             ask: None,
             asked: 0,
             context_tokens: None,
-            calls: HashMap::new(),
+            action: None,
             acted: HashSet::new(),
             lines: [0; 2],
             speeches: 0,
             speaking: None,
-            understood: HashMap::new(),
+            understood: None,
         };
         epoch.queue(Body::Welcome(epoch.welcome.clone()));
         self.epoch = Some(epoch);
@@ -714,6 +726,9 @@ impl Link {
         if !matches!(&message.body, Body::Key(_)) {
             epoch.expire_ask(out, now);
         }
+        if matches!(&message.body, Body::Event(event) if event.r#gen < epoch.r#gen) {
+            return;
+        }
         if let Some(fault) = epoch.refuses(&message.body) {
             out.note(format!(
                 "Ignored the game's s {}: {}",
@@ -721,8 +736,6 @@ impl Link {
                 serde_json::to_value(&message.body).expect("bodies serialize")["t"]
             ));
             let origin = match &message.body {
-                // Nothing would come of it anyway.
-                Body::Event(event) if event.r#gen < epoch.r#gen => return,
                 Body::Status(_) => Origin::Status(message.s),
                 _ => Origin::Message(message.s),
             };
@@ -731,19 +744,35 @@ impl Link {
         match message.body {
             Body::Status(status) => {
                 let r#gen = status.r#gen.unwrap_or_default();
-                epoch.see(r#gen, false, out, now);
-                epoch.heard = now;
                 let ack = if status.ack < epoch.next_s {
                     status.ack
                 } else {
                     0
                 };
+                epoch.sent.retain(|message| message.s > ack);
                 let paused = status.paused == Some(true);
                 // Remember the named key across setup. Key events remain fenced until
                 // the app acknowledges the welcome granting held speech.
                 let talk_key = status
                     .talk_key
                     .filter(|_| epoch.hello.named_key == Some(true));
+                // Typed turns advance independently. Compare status with status.
+                // A late snapshot may revoke a hold but cannot renew one.
+                if let Some(game) = &mut epoch.game
+                    && r#gen < game.r#gen
+                {
+                    game.paused |= paused;
+                    if paused
+                        || game.talk_key != talk_key
+                        || epoch.key_welcome.is_some_and(|s| ack < s)
+                    {
+                        game.talk_key = None;
+                        epoch.reset_key();
+                    }
+                    return;
+                }
+                epoch.see(r#gen, false, out, now);
+                epoch.heard = now;
                 if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
                     if let Some(sample) = desktop::key::Sample::now()
                         && epoch.key_matcher.arm(sample)
@@ -762,6 +791,7 @@ impl Link {
                     epoch.reset_key();
                 }
                 let game = GameStatus {
+                    r#gen,
                     at: now,
                     ack,
                     paused,
@@ -775,7 +805,6 @@ impl Link {
                 {
                     epoch.review(message.s, review, r#gen, &game, out, now);
                 }
-                epoch.sent.retain(|message| message.s > game.ack);
                 epoch.game = Some(game);
             }
             Body::Key(key) => {
@@ -846,8 +875,8 @@ impl Link {
             && speech.released.is_none()
         {
             speech.released = Some(now);
-            let words = epoch.understood.entry(speech.turn.clone()).or_default();
-            out.record(&speech.turn, words.clone(), now);
+            let words = epoch.understood.as_ref().map(|(_, text)| text.clone());
+            out.record(&speech.turn, words.unwrap_or_default(), now);
         }
     }
 
@@ -961,6 +990,14 @@ impl Link {
                 )
             {
                 epoch.reject_input(id, &event["error"], out, now);
+            } else if let Write::Result { message, .. } = kind
+                && event["error"]["code"] == "input_too_long"
+                && epoch.welcome.rejections.is_some()
+            {
+                epoch.reject(
+                    Origin::Message(message),
+                    Fault::at("reason", "send a shorter result for this call"),
+                );
             } else if kind == Write::Delete && event["error"]["code"] == "item_not_found" {
                 // A sibling was also refused or the approval was still pending.
             } else if kind != Write::DiscardedCall
@@ -1879,6 +1916,7 @@ impl Epoch {
             }
             _ => {}
         }
+        self.understood = None;
     }
 
     fn tool(&self, name: &str) -> Option<&Tool> {
@@ -1886,7 +1924,7 @@ impl Epoch {
     }
 
     fn offered(&self, offers: &[Offer]) -> Vec<Offer> {
-        if self.configuring() {
+        if !self.talking || self.configuring() {
             return Vec::new();
         }
         offers
@@ -2334,21 +2372,29 @@ impl Epoch {
     }
 
     fn result(&mut self, s: u64, outcome: Outcome, out: &mut Out, now: Instant) {
-        let Some((call, speeches)) = self.calls.remove(&outcome.call) else {
+        let Some(action) = self.action.as_ref().filter(|a| a.id == outcome.call) else {
             if !self.acted.contains(&outcome.call) {
                 let rule = "a result names a call that BouBou sent";
                 self.reject(Origin::Message(s), Fault::at("call", rule));
             }
             return out.note(format!("A result for an unknown call {}", outcome.call));
         };
-        let current = call.r#gen >= self.r#gen && speeches == self.speeches;
+        if self
+            .receipts
+            .iter()
+            .any(|r| matches!(r.kind, Write::Result { .. }))
+        {
+            return;
+        }
         let output = if self.welcome.decision_turns.is_some() {
             let mut result = json!({"status": outcome.status});
             if let Some(reason) = outcome.reason {
                 result["reason"] = reason.into();
             }
             match outcome.status {
-                Ending::Refused => result["can_retry"] = json!(current && !call.correction),
+                Ending::Refused => {
+                    result["can_retry"] = json!(self.current(action) && !action.reply.correction)
+                }
                 Ending::Failed => result["can_retry"] = json!(false),
                 _ => {}
             }
@@ -2361,20 +2407,36 @@ impl Epoch {
                 None => status.to_owned(),
             }
         };
-        self.output(&outcome.call, &output, out, now);
-        if let Some(record) = out.turn(&call.turn) {
-            record.result = output;
+        let kind = Write::Result {
+            message: s,
+            status: outcome.status,
+            reply: outcome.reply,
+        };
+        self.write(kind, function_output(&outcome.call, &output), out, now);
+    }
+
+    fn current(&self, action: &Action) -> bool {
+        action.reply.r#gen >= self.r#gen && action.speeches == self.speeches
+    }
+
+    fn settled(&mut self, status: Ending, reply: Option<String>, item: &Value, out: &mut Out) {
+        let Some(action) = self.action.take() else {
+            return;
+        };
+        if let Some(record) = out.turn(&action.reply.turn) {
+            record.result = item["output"].as_str().unwrap_or_default().into();
         }
         // Still settle the action, but never retry it or speak for an interrupted turn.
-        if !current {
+        if !self.current(&action) {
             return;
         }
-        if let Some(text) = outcome.reply {
+        let call = action.reply;
+        if let Some(text) = reply {
             self.next
                 .push_back(Next::reading(Some(call.turn), call.r#gen, text));
             return;
         }
-        match outcome.status {
+        match status {
             Ending::Silent => {
                 if !call.spoke {
                     self.end_empty(call.turn, call.r#gen, DeliveryStatus::Silent);
@@ -2491,9 +2553,16 @@ impl Epoch {
         }
     }
 
+    fn transcript(&self, turn: &str) -> Option<&String> {
+        self.understood
+            .as_ref()
+            .filter(|(id, _)| id == turn)
+            .map(|(_, text)| text)
+    }
+
     /// A `say` of a speech turn carries what was heard.
     fn say(&mut self, turn: String, r#gen: u64, text: String, done: bool) {
-        let heard = self.understood.get(&turn).cloned();
+        let heard = self.transcript(&turn).cloned();
         self.queue(Body::Say(Say {
             turn,
             r#gen,
@@ -2509,18 +2578,13 @@ impl Epoch {
     fn start_next(&mut self, out: &mut Out, now: Instant) {
         if self.response.is_some()
             || self.delivery.is_some()
-            || !self.calls.is_empty()
+            || self.action.is_some()
             || !self.receipts.is_empty()
         {
             return;
         }
         if let Some(speech) = &self.speaking {
-            if speech.released.is_none()
-                || self
-                    .understood
-                    .get(&speech.turn)
-                    .is_none_or(String::is_empty)
-            {
+            if speech.released.is_none() || self.understood.is_none() {
                 return;
             }
             if self.welcome.app_reply.is_some() {
@@ -2693,12 +2757,7 @@ impl Epoch {
             }
         {
             let speech = self.take_speech().expect("expired speech");
-            if self.welcome.app_reply.is_some()
-                && self
-                    .understood
-                    .get(&speech.turn)
-                    .is_some_and(|words| !words.is_empty())
-            {
+            if self.understood.take().is_some() && self.welcome.app_reply.is_some() {
                 out.discard();
                 let note = if self.game.as_ref().is_some_and(|game| game.paused) {
                     "The game was paused. Resume and say that again."
@@ -2741,12 +2800,7 @@ impl Epoch {
             && (end == "completed" || end == "failed")
         {
             let speech = self.speaking.as_ref()?;
-            if speech.item.as_deref()? != item?
-                || self
-                    .understood
-                    .get(&speech.turn)
-                    .is_some_and(|text| !text.is_empty())
-            {
+            if speech.item.as_deref()? != item? || self.understood.is_some() {
                 return None;
             }
             let heard = event["transcript"].as_str().unwrap_or_default().trim();
@@ -2764,17 +2818,18 @@ impl Epoch {
                 record.input = heard.into();
             }
             out.shown.push(Shown::Input(heard.into()));
-            self.understood.insert(speech.turn.clone(), heard.into());
+            self.understood = Some((speech.turn.clone(), heard.into()));
             return None;
         }
         if kind == "conversation.item.created" {
             let id = event["item"]["id"].as_str()?;
-            self.receipts.retain(|r| {
-                !matches!(
-                    r.kind,
-                    Write::Item | Write::ToolResult | Write::DiscardedCall | Write::AcceptedSpeech
-                ) || r.id != id
-            });
+            let index = self
+                .receipts
+                .iter()
+                .position(|r| r.id == id && !matches!(r.kind, Write::Session | Write::Delete))?;
+            if let Write::Result { status, reply, .. } = self.receipts.remove(index).kind {
+                self.settled(status, reply, &event["item"], out);
+            }
             return None;
         }
         if kind == "conversation.item.deleted" {
@@ -3087,7 +3142,7 @@ impl Epoch {
                     // so the app can check the request against the proposed target.
                     if silent
                         && self.welcome.app_reply.is_none()
-                        && self.understood.contains_key(&reply.turn)
+                        && self.transcript(&reply.turn).is_some()
                     {
                         self.say(reply.turn.clone(), reply.r#gen, String::new(), false);
                     }
@@ -3099,7 +3154,11 @@ impl Epoch {
                         args,
                     };
                     self.acted.insert(act.call.clone());
-                    self.calls.insert(act.call.clone(), (reply, self.speeches));
+                    self.action = Some(Action {
+                        id: act.call.clone(),
+                        reply,
+                        speeches: self.speeches,
+                    });
                     self.queue(Body::Act(act));
                 }
                 _ => {

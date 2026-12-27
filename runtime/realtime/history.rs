@@ -36,8 +36,8 @@ impl Item {
 
     pub fn cost(value: &Value) -> usize {
         // Keep room for a compact result even if other inputs arrive first.
-        // Two generated IDs (u64), the result envelope and a boolean fit here.
-        const RECEIPT: usize = 128;
+        // Include the Game Link epoch, two u64 IDs and an escaped status with a short reason.
+        const RECEIPT: usize = 256;
         let bytes = value.to_string().len();
         match value["type"].as_str() {
             Some("function_call") => bytes + RECEIPT,

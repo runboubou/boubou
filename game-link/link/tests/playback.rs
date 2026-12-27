@@ -29,7 +29,7 @@ fn second_refusal_awaiting_receipt() -> Game {
     game.link.read(&game.file, game.now);
     game.link.tick(game.now);
     game.runner.take(&mut game.link);
-    assert_eq!(game.says(), ["I can't do that right now."]);
+    assert!(game.says().is_empty(), "wait for the result receipt");
     assert!(
         game.runner.readings.is_empty(),
         "wait for the result receipt"
@@ -41,6 +41,7 @@ fn second_refusal_awaiting_receipt() -> Game {
 fn a_second_refusal_ends_the_turn_with_a_refused_line() {
     let mut game = second_refusal_awaiting_receipt();
     game.step(0);
+    assert_eq!(game.says(), ["I can't do that right now."]);
     game.step(0);
     assert_eq!(game.runner.readings, ["I can't do that right now."]);
     assert_eq!(game.runner.played, [vec![1, -2]]);

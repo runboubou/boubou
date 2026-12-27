@@ -71,6 +71,14 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
     );
     assert_eq!(items.as_array().unwrap().len(), 2);
     let other = Driver::new(Mode::Public, all());
+    d.session
+        .reject_item(result(&items[0], "ambiguous"), "item.output".into())
+        .unwrap();
+    assert_eq!(find(&d.take(), "error")["error"]["param"], "item.output");
+    assert_eq!(
+        find(&d.send(json!({"type":"response.create"})), "error")["error"]["param"],
+        "input"
+    );
     let too_large = d.send(result(
         &items[0],
         &"x".repeat(crate::generation::MAX_PROMPT),
@@ -121,6 +129,17 @@ fn isolated_results_are_matched_once_without_entering_the_next_prompt() {
     find(&d.send(output), "error");
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["ordinary"]);
+}
+
+#[test]
+fn a_compact_game_result_fits_the_space_reserved_by_its_call() {
+    let item = json!({
+        "type":"function_call_output",
+        "id":format!("boubou_0123456789abcdef_{}", u64::MAX),
+        "call_id":format!("call_{}", u64::MAX),
+        "output":json!({"status":"refused","reason":"Not available","can_retry":false}).to_string()
+    });
+    assert_eq!(Item::cost(&item), 0);
 }
 
 #[test]

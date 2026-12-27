@@ -59,6 +59,16 @@ fn pending_offers_and_interrupted_replies_never_publish_calls() {
 }
 
 #[test]
+fn speech_cannot_use_status_offers_sent_before_activation() {
+    let mut examples = vectors("v2.json");
+    examples["empty"]["offered"] = json!(["follow"]);
+    let mut game = v2_pending(&examples, vec![text_reply("Hello.")]);
+    game.step(0);
+    game.speak(Some("Hello."));
+    assert_eq!(game.runner.requests[0]["tools"], json!([]));
+}
+
+#[test]
 fn a_new_epoch_never_inherits_tools() {
     let examples = vectors("v2.json");
     let mut game = v2_pending(&examples, vec![V2_CALL]);
@@ -148,6 +158,7 @@ fn guarded_promotion_stages_only_fresh_unpaused_state_and_retries_with_a_gap() {
     epoch.game = None;
     assert!(epoch.stage_promotion(now).is_none());
     epoch.game = Some(GameStatus {
+        r#gen: 0,
         at: now,
         ack: 0,
         paused: true,
@@ -209,6 +220,7 @@ fn guarded_promotion_keeps_newer_welcome_across_old_receipt() {
         let now = game.now;
         let epoch = game.link.epoch.as_mut().unwrap();
         epoch.game = Some(GameStatus {
+            r#gen: 0,
             at: now,
             ack: 0,
             paused: false,

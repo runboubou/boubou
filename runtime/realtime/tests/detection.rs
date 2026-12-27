@@ -367,8 +367,8 @@ fn text_between_detector_batches_is_ordered_before_the_second_capture() {
 }
 
 #[test]
-fn pending_detection_cannot_hide_withdrawn_tools_from_an_automatic_reply() {
-    for speech in [false, true] {
+fn later_audio_cannot_hide_withdrawn_tools_from_an_automatic_reply() {
+    for (speech, committed) in [(false, false), (true, false), (true, true)] {
         let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
         let d = Driver::new(Mode::Public, models);
         d.update(
@@ -386,12 +386,19 @@ fn pending_detection_cannot_hide_withdrawn_tools_from_an_automatic_reply() {
         };
         d.session.append(vec![0; WINDOW * 2]).unwrap();
         let (pending, _) = check(&d, VAD.1);
+        let scores =
+            || ResultPart::Scores(vec![0; STATE_BYTES], vec![if speech { 1. } else { 0. }, 0.]);
+        if committed {
+            find(
+                &d.finish(&pending, scores()),
+                "input_audio_buffer.committed",
+            );
+        }
         d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}));
         d.finish(&stt, ResultPart::Transcript("next".into()));
-        d.finish(
-            &pending,
-            ResultPart::Scores(vec![0; STATE_BYTES], vec![if speech { 1. } else { 0. }, 0.]),
-        );
+        if !committed {
+            d.finish(&pending, scores());
+        }
         find(&d.count(13), "session.updated");
         let (_, p) = d.generate();
         assert!(p.tools.is_empty());

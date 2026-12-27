@@ -743,6 +743,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
         }
         let contents = epoch.file(now);
         epoch.game = Some(GameStatus {
+            r#gen: 0,
             at: now,
             ack: 0,
             paused,
