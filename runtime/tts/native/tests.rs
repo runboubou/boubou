@@ -27,6 +27,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
     };
     for text in [
         "clean",
+        "cooperate",
         "clean",
         "dirty",
         "exit",
@@ -44,8 +45,12 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
             begin("busy").err().unwrap().downcast_ref(),
             Some(crate::workers::pool::Unavailable::Busy)
         ));
-        if text == "clean" {
-            assert!(reading.next_pcm(&|| Ok(()))?.is_none());
+        if matches!(text, "clean" | "cooperate") {
+            if text == "clean" {
+                assert!(reading.next_pcm(&|| Ok(()))?.is_none());
+            } else {
+                drop(reading);
+            }
             assert!(pool.loaded(model));
             assert_eq!(launches.get(), 1);
             continue;

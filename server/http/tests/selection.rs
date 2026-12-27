@@ -1,14 +1,24 @@
 use super::*;
 
 #[test]
-fn file_filters_limit_discovery_and_requests_without_loading_a_model() {
+fn filters_limit_discovery_and_requests_without_loading_a_model() {
     use boubou_runtime::Runtime;
-    for (speech, transcription) in [(true, false), (false, true), (true, true)] {
+    for (speech, transcription, detection, realtime) in [
+        (true, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+        (false, true, false, true),
+        (true, true, true, true),
+    ] {
         let cache = cache();
         let options = Options {
-            files: Some(FileApis {
+            apis: Some(Apis {
                 speech,
                 transcription,
+                detection,
+                realtime,
             }),
             ..Options::loopback(0)
         };
@@ -34,12 +44,48 @@ fn file_filters_limit_discovery_and_requests_without_loading_a_model() {
         let details = get("/v1/capabilities");
         assert_eq!(details["speech"].is_object(), speech);
         assert_eq!(details["transcription"].is_object(), transcription);
-        assert!(details["realtime"].is_null() && details["detection"].is_null());
+        assert_eq!(details["detection"].is_object(), detection);
+        assert_eq!(details["realtime"].is_object(), realtime);
+        if realtime {
+            assert_eq!(
+                details["realtime"]["selection"],
+                serde_json::json!(["stt", "llm", "tts", "vad", "turn"])
+            );
+        }
+        let models = get("/v1/models");
+        let listed = |id: &str| {
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == id)
+        };
+        assert_eq!(listed("pocket-tts:english_2026-10"), speech || realtime);
+        assert_eq!(listed("whisper-base"), transcription || realtime);
+        assert_eq!(listed("silero-vad:5"), detection || realtime);
+        assert_eq!(listed("Qwen3.5-4B-Q4_K_M"), realtime);
+        assert!(!listed("omnivoice:clone"));
         assert_eq!(details["voice_registration"], false);
         assert!(ask("GET /").starts_with("HTTP/1.1 404 "));
-        assert!(ask("POST /v1/audio/detections").starts_with("HTTP/1.1 404 "));
+        let detect = ask("POST /v1/audio/detections");
+        assert!(detect.starts_with(if detection {
+            "HTTP/1.1 400 "
+        } else {
+            "HTTP/1.1 404 "
+        }));
+        let upgrade = UPGRADE.replace("localhost", address(link));
+        let reply = request(
+            link,
+            &format!(
+                "GET /v1/realtime HTTP/1.1\r\n{upgrade}Authorization: Bearer {}\r\n\r\n",
+                key(link)
+            ),
+        );
+        assert!(reply.starts_with("HTTP/1.1 400 "));
+        assert_eq!(reply.contains("--apis"), !realtime);
+        assert_eq!(reply.contains("selection"), realtime);
         assert!(ask("POST /v1/audio/voices").starts_with("HTTP/1.1 405 "));
-        if speech {
+        if speech || realtime {
             let voices = get("/v1/audio/voices?model=pocket-tts:english_2026-10");
             let first = &voices["voices"][0];
             assert_eq!(first["id"], "alba");

@@ -112,7 +112,7 @@ impl Request<'_, '_> {
                 return self.send(
                     &mut client,
                     "200 OK",
-                    discovery::capabilities(self.desk.files),
+                    discovery::capabilities(self.desk.apis),
                 );
             }
             Route::Models => {
@@ -120,7 +120,7 @@ impl Request<'_, '_> {
             }
             Route::Voices => return self.voices(&mut client, query),
             Route::Realtime => return self.realtime(client, query),
-            Route::Transcriptions | Route::Speech => {}
+            Route::Transcriptions | Route::Detections | Route::Speech => {}
         }
         if let Some(id) = path.strip_prefix("/v1/audio/voices/") {
             let voice_key = self.field("Boubou-Voice-Key").unwrap_or("");

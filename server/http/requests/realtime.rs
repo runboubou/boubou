@@ -37,6 +37,9 @@ impl Request<'_, '_> {
                 let reason = match error.code {
                     "unsupported_model" => MODEL_ERROR,
                     "unsupported_backend" => BACKEND_ERROR,
+                    _ if error.field == "voice" => {
+                        "Specify one built-in voice offered by the selected tts backend."
+                    }
                     _ if matches!(error.field, "vad" | "turn") => {
                         "Name one detector per stage with a transcription model (stt)."
                     }
@@ -124,7 +127,7 @@ impl Request<'_, '_> {
                 Input::Audio(samples) => session.append(samples),
                 Input::Event(event) => session.send(event),
             },
-            || session.read(),
+            |ready| session.poll(ready),
         );
         drop(session);
         if let Some(code) = code {
@@ -201,7 +204,7 @@ fn exchange<S: Read + Write>(
     mut early: VecDeque<Message>,
     closing: &AtomicBool,
     mut accept: impl FnMut(Input) -> Result<()>,
-    mut next: impl FnMut() -> Result<Option<Event>>,
+    mut next: impl FnMut(bool) -> Result<Option<Event>>,
 ) -> Option<CloseCode> {
     let mut blocked = None;
     while !closing.load(Ordering::SeqCst) {
@@ -227,18 +230,19 @@ fn exchange<S: Read + Write>(
             }
             None => {}
         }
-        if sent(page.flush()).ok()? {
+        let ready = sent(page.flush()).ok()?;
+        if ready {
             blocked = None;
-            match next() {
-                Ok(Some(event)) => {
-                    sent(page.send(wire(event))).ok()?;
-                    idle = false;
-                }
-                Ok(None) => {}
-                Err(_) => return Some(CloseCode::Error),
-            }
         } else if blocked.get_or_insert_with(Instant::now).elapsed() > STALLED {
             return None;
+        }
+        match next(ready) {
+            Ok(Some(event)) => {
+                sent(page.send(wire(event))).ok()?;
+                idle = false;
+            }
+            Ok(None) => {}
+            Err(_) => return Some(CloseCode::Error),
         }
         if idle {
             thread::sleep(ADMITTING);

@@ -15,4 +15,4 @@ pub const SUPERTONIC_LANGUAGES: [&str; 32] = [
 ];
 pub const KITTEN: &[u8] = b"kitten/1 onnx cpu 24000\n";
 pub const KOKORO: &[u8] = b"kokoro/1 onnx cpu f32 24000\n";
-pub const CHAT: &[u8] = b"chattts/1 onnx cpu int8 24000\n";
+pub const CHAT: &[u8] = b"chattts/2 onnx cpu int8 24000\n";

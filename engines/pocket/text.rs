@@ -220,6 +220,31 @@ pub(super) fn prompts(
     Ok(chunks)
 }
 
+pub(super) fn phonon(tokenizer: &dyn Tokenizer, input: &str) -> Result<Vec<Chunk>> {
+    use ptts::{
+        plan,
+        preprocess::{Lang, Normalize},
+    };
+    let text = Normalize::for_lang(Lang::En).apply(input);
+    anyhow::ensure!(!text.trim().is_empty(), crate::worker::InvalidInput);
+    // Keep sentences separate. Lists of short commands can repeat without EOS.
+    let chunks = plan::chunks(tokenizer, &text, Normalize::OFF, 1, crate::FRAME_RATE)?;
+    // Phonon can stop mid-word around 45 seconds. Cut long sentences at
+    // clause or word boundaries, preserving individual words the model fits.
+    let mut chunks = plan::fit_with_word_limit(
+        chunks,
+        MAX_TOKENS_PER_CHUNK,
+        plan::MAX_FIT_TOKENS,
+        tokenizer,
+        crate::FRAME_RATE,
+    )?;
+    for chunk in &mut chunks {
+        // Slow voices reading lists need more than the three-token/s estimate.
+        chunk.frame_budget += chunk.frame_budget / 2;
+    }
+    Ok(chunks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +259,36 @@ mod tests {
             "model": {"type": "Unigram", "unk_id": 0, "vocab": vocab}
         });
         Tok::from_bytes(model.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn phonon_separates_commands_and_keeps_words_across_clause_breaks() -> Result<()> {
+        let tok = tokenizer();
+        assert!(
+            phonon(&tok, "👋")
+                .unwrap_err()
+                .is::<crate::worker::InvalidInput>()
+        );
+        assert_eq!(phonon(&tok, "Go. Stop. Wait.")?.len(), 3);
+        let text =
+            "The river is up (again), but the sheep have stayed on the hill beside the bridge.";
+        let chunks = phonon(&tok, text)?;
+        assert!(
+            chunks.len() > 1
+                && chunks
+                    .iter()
+                    .all(|c| c.tokens.len() <= MAX_TOKENS_PER_CHUNK)
+        );
+        let words: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.text.split_whitespace())
+            .collect();
+        assert_eq!(
+            words.join(" ").to_lowercase(),
+            "the river is up, again, but the sheep have stayed on the hill beside the bridge."
+        );
+        assert_eq!(phonon(&tok, &"é".repeat(55))?.len(), 1);
+        Ok(())
     }
 
     #[test]

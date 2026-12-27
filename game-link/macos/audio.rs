@@ -45,7 +45,8 @@ impl Audio {
     }
 
     pub(crate) fn playing(&self) -> bool {
-        self.pending() > 0
+        // Do not advance delivery until check() repairs the unheard suffix.
+        self.pending() != 0 || self.discarded != 0
     }
 
     pub(crate) fn full(&self) -> bool {
@@ -140,7 +141,9 @@ mod tests {
         assert!(audio.check().is_empty());
         audio.play(vec![0; 480], Some("b"));
         audio.finish();
+        assert!(audio.playing());
         let heard = audio.check();
+        assert!(!audio.playing());
         assert_eq!(heard.len(), 2);
         assert_eq!(heard[0]["audio_end_ms"], 500);
         assert_eq!(heard[1]["audio_end_ms"], 0);

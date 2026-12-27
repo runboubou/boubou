@@ -83,7 +83,12 @@ fn running(port: u16) -> bool {
     }
     use std::io::Read;
     serde_json::from_reader::<_, serde_json::Value>(reply.take(65536)).is_ok_and(|v| {
-        v["service"] == "boubou" && v["selection"] == "request" && v["realtime"].is_object()
+        v["service"] == "boubou"
+            && v["selection"] == "request"
+            && v["voice_registration"] == true
+            && ["speech", "transcription", "detection", "realtime"]
+                .into_iter()
+                .all(|operation| v[operation].is_object())
     })
 }
 
@@ -93,7 +98,7 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
         Ok(door) => door,
         #[cfg(unix)]
         Err(error)
-            if options.files.is_none()
+            if options.apis.is_none()
                 && options.port == DEFAULT_PORT
                 && !options.require_key
                 && !options.lan
@@ -172,16 +177,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_default_probe_distinguishes_a_file_only_listener_before_model_load() {
+    fn the_default_probe_distinguishes_a_restricted_listener_before_model_load() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
-        for files in [None, Some(crate::http::FileApis::ALL)] {
+        use crate::http::Apis;
+        for apis in [
+            None,
+            Some(Apis {
+                speech: true,
+                ..Apis::default()
+            }),
+            Some(Apis {
+                realtime: true,
+                ..Apis::default()
+            }),
+            Some(Apis::ALL),
+        ] {
             let options = Options {
-                files,
+                apis,
                 ..Options::loopback(0)
             };
             let door = Door::open(&options, &cache, runtime.clone()).unwrap();
-            assert_eq!(running(port(&door)), files.is_none());
+            assert_eq!(running(port(&door)), apis.is_none());
         }
         assert!(!cache.join("qwen").exists());
         std::fs::remove_dir_all(cache).unwrap();

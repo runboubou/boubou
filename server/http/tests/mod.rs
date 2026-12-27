@@ -45,7 +45,7 @@ fn at_lan(cache: &Path) -> Door {
         editor: None,
         runtime: local_service(cache),
         require_key: false,
-        files: None,
+        apis: None,
         closing: Arc::default(),
         connections: AtomicUsize::new(0),
         working: AtomicUsize::new(0),

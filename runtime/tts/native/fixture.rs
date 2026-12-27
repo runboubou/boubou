@@ -38,6 +38,9 @@ pub fn responding() -> Result<bool> {
         let mut request = [0; 8];
         pipe.read_exact(&mut request)?;
         let (job, size) = parse(request);
+        if size == CANCEL {
+            continue;
+        }
         let mut input = vec![0; size as usize];
         pipe.read_exact(&mut input)?;
         if input == b"no audio" {
@@ -59,6 +62,14 @@ pub fn responding() -> Result<bool> {
         pipe.write_all(&[1, 2])?;
         match input.as_slice() {
             b"exit" => return Ok(true),
+            b"cooperate" => {
+                pipe.read_exact(&mut request)?;
+                ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
+                pipe.write_all(&header(job, 2))?;
+                pipe.write_all(&[3, 4])?;
+                pipe.write_all(&header(job, END))?;
+                pipe.write_all(&header(job, IDLE))?;
+            }
             b"blocked" => thread::park(),
             b"wrong job" => pipe.write_all(&header(job + 1, END))?,
             b"failed" => pipe.write_all(&header(job, FAILED))?,

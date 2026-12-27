@@ -23,8 +23,8 @@ pub const MAX_AUDIO_SECONDS: usize = 600;
 
 use crate::workers::InferenceError;
 
-/// One reading owns one worker until reset. Dropping an unfinished reading
-/// retires that worker, even if it is blocked in a decoder or socket write.
+/// Dropping an unfinished reading cancels the job. Only a clean reset can
+/// return a stock reader to the pool.
 pub struct Reading<'a> {
     job: Job<'a>,
     frame: [u8; FRAME_BYTES],
@@ -32,7 +32,21 @@ pub struct Reading<'a> {
     pub(super) grant: Option<&'a crate::voices::registry::Registered>,
 }
 
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl<'a> Reading<'a> {
+    fn cancel(&mut self) {
+        if self.grant.is_some() {
+            self.job.retire();
+        } else {
+            self.job.cancel(&mut self.frame);
+        }
+    }
+
     pub(crate) fn begin(
         lease: Lease<'a>,
         input: &[u8],
@@ -59,7 +73,10 @@ impl<'a> Reading<'a> {
         let Some(n) = self.job.next(&mut self.frame, self.bytes > 0, check)? else {
             return Ok(None);
         };
-        check()?;
+        if let Err(error) = check() {
+            self.cancel();
+            return Err(error);
+        }
         self.bytes += n;
         if n % 2 != 0 || self.bytes > MAX_AUDIO_SECONDS * 24000 * 2 {
             self.job.retire();

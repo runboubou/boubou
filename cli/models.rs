@@ -2,7 +2,7 @@
 use crate::interrupted;
 use anyhow::{Context, Result, ensure};
 use boubou_runtime::{Runtime, check_cancel, models::catalog::Model};
-use boubou_server::http::{DEFAULT_PORT, FileApis, Options};
+use boubou_server::http::{Apis, DEFAULT_PORT, Options};
 use clap::builder::PossibleValuesParser;
 use std::path::Path;
 
@@ -43,9 +43,9 @@ pub fn supported() -> impl Iterator<Item = Model> {
 
 #[derive(clap::Args)]
 pub struct Serve {
-    /// Limit the service to speech, transcription or both, separated by commas.
-    #[arg(long, value_name = "LIST", value_parser = file_operations)]
-    apis: Option<FileApis>,
+    /// Offer only the listed operations (speech, transcription, detection, realtime), separated by commas.
+    #[arg(long, value_name = "LIST", value_parser = operations)]
+    apis: Option<Apis>,
     /// Use cached assets only. Never download.
     #[arg(long)]
     pub offline: bool,
@@ -69,18 +69,17 @@ pub struct Serve {
     lan: bool,
 }
 
-fn file_operations(list: &str) -> Result<FileApis, String> {
-    let mut files = FileApis {
-        speech: false,
-        transcription: false,
-    };
+fn operations(list: &str) -> Result<Apis, String> {
+    let mut apis = Apis::default();
     for name in list.split(',') {
         let named = match name {
-            "speech" => &mut files.speech,
-            "transcription" => &mut files.transcription,
+            "speech" => &mut apis.speech,
+            "transcription" => &mut apis.transcription,
+            "detection" => &mut apis.detection,
+            "realtime" => &mut apis.realtime,
             _ => {
                 return Err(
-                    "list speech, transcription or both, as in speech,transcription".into(),
+                    "list speech, transcription, detection or realtime, separated by commas".into(),
                 );
             }
         };
@@ -88,7 +87,7 @@ fn file_operations(list: &str) -> Result<FileApis, String> {
             return Err(format!("{name} is listed twice"));
         }
     }
-    Ok(files)
+    Ok(apis)
 }
 
 impl Serve {
@@ -96,7 +95,7 @@ impl Serve {
         let options = Options {
             port: self.port,
             require_key: self.require_key,
-            files: self.apis,
+            apis: self.apis,
             #[cfg(unix)]
             lan: self.lan,
             #[cfg(unix)]
@@ -147,17 +146,22 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
 }
 
 #[test]
-fn file_filters_name_each_operation_once() {
-    let parse = |list| file_operations(list).map(|files| (files.speech, files.transcription));
-    assert_eq!(parse("speech"), Ok((true, false)));
-    assert_eq!(parse("transcription"), Ok((false, true)));
-    for both in ["speech,transcription", "transcription,speech"] {
-        assert_eq!(parse(both), Ok((true, true)));
-    }
+fn filters_name_each_operation_once() {
+    let parse =
+        |list| operations(list).map(|a| (a.speech, a.transcription, a.detection, a.realtime));
+    assert_eq!(parse("speech"), Ok((true, false, false, false)));
+    assert_eq!(parse("transcription"), Ok((false, true, false, false)));
+    assert_eq!(parse("detection"), Ok((false, false, true, false)));
+    assert_eq!(parse("realtime"), Ok((false, false, false, true)));
+    assert_eq!(
+        parse("transcription,speech"),
+        Ok((true, true, false, false))
+    );
+    assert_eq!(parse("speech,realtime"), Ok((true, false, false, true)));
     for refused in [
         "",
-        "realtime",
-        "speech,realtime",
+        "generation",
+        "realtime,detection,realtime",
         "speech,speech",
         "speech,,transcription",
         "speech, transcription",

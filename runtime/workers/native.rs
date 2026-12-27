@@ -403,6 +403,12 @@ impl<'a> Job<'a> {
         self.lease = None;
     }
 
+    /// The consumer stopped at a frame boundary. Use the same bounded
+    /// cancellation and reset path as an interruption during a read.
+    pub(crate) fn cancel(&mut self, frame: &mut [u8]) {
+        let _ = self.next(frame, false, &|| Err(crate::Cancelled.into()));
+    }
+
     /// A cancelled decode may have changed recurrent state. Reuse requires
     /// a matching terminal status and reset receipt within the grace period.
     pub(crate) fn next(

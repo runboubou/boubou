@@ -56,6 +56,7 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
         d.finish(&old, ResultPart::Finished(Finish::Calls(calls())))
             .is_empty()
     );
+    d.insert("try again");
     let (invalid, _) = d.begin(json!({}));
     let rejected = d.finish(
         &invalid,
@@ -84,10 +85,38 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
         d.idle();
     }
     let (_, p) = d.begin(json!({"tool_choice":"none"}));
-    assert_eq!(contents(&p), ["choose", "", "second", "first"]);
-    assert_eq!(p.messages[1]["tool_calls"][0]["id"], items[0]["call_id"]);
-    assert_eq!(p.messages[2]["tool_call_id"], items[1]["call_id"]);
+    assert_eq!(contents(&p)[0], "choose");
+    assert!(contents(&p)[1].contains("cancelled"));
+    assert_eq!(contents(&p)[2..], ["try again", "", "second", "first"]);
+    assert_eq!(p.messages[3]["tool_calls"][0]["id"], items[0]["call_id"]);
+    assert_eq!(p.messages[4]["tool_call_id"], items[1]["call_id"]);
     assert_eq!(p.tool_choice, "none");
+}
+
+#[test]
+fn one_complete_batch_is_not_mistaken_for_a_stalled_reader() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"tools":[tool()],"tool_choice":"required"}));
+    let (g, _) = d.begin(json!({}));
+    let calls = (0..86)
+        .map(|id| call(&json!({"id":id}).to_string()))
+        .collect();
+    d.updates
+        .send((g, ResultPart::Finished(Finish::Calls(calls))))
+        .unwrap();
+    assert_eq!(
+        d.session.read().unwrap().unwrap().event["type"],
+        "response.output_item.added"
+    );
+    d.session.append(vec![0; 320]).unwrap();
+    let events = d.take();
+    assert_eq!(done(&events, "completed").as_array().unwrap().len(), 86);
+    for _ in 0..256 {
+        d.session
+            .send(json!({"type":"conversation.item.retrieve","item_id":"absent"}))
+            .unwrap();
+    }
+    assert!(d.session.append(vec![0; 320]).is_err());
 }
 
 #[test]

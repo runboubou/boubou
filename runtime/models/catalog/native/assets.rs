@@ -99,7 +99,12 @@ fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Resu
     };
     let runtime = Runtime::new(&dir, true);
     let default = Model::Speech(&POCKET);
-    let other = Model::Speech(POCKET.with_voice(Some("anna")).unwrap());
+    let selection = Selection::resolve([("voice", "marius"), ("tts", POCKET.model)])?;
+    let other = selection.models().next().unwrap();
+    assert_eq!(
+        other,
+        Model::Speech(POCKET.with_voice(Some("marius")).unwrap())
+    );
     test_support::write_program(&dir.join("boubou-pocket"), "#!/bin/sh\nexit 1\n");
     for asset in other.assets() {
         let path = dir.join("qwen").join(asset.path);

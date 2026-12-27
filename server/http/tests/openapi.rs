@@ -275,9 +275,20 @@ fn conforms(spec: &Value, schema: &Value, value: &Value) {
 fn discovery_models_and_voices_match_their_schemas() {
     let spec = spec();
     let cache = cache();
-    for files in [None, Some(FileApis::ALL)] {
+    for apis in [
+        None,
+        Some(Apis {
+            speech: true,
+            transcription: true,
+            ..Apis::default()
+        }),
+        Some(Apis {
+            realtime: true,
+            ..Apis::default()
+        }),
+    ] {
         let options = Options {
-            files,
+            apis,
             ..Options::loopback(0)
         };
         let door = Door::open(&options, &cache, local_service(&cache)).unwrap();

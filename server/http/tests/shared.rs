@@ -7,12 +7,13 @@ fn the_gateway_answers_the_shared_requests() {
     let requests: Vec<Value> = serde_json::from_str(include_str!("../vectors.json")).unwrap();
     for apis in ["speech", "transcription", "speech,transcription"] {
         let cache = cache();
-        let files = FileApis {
+        let files = Apis {
             speech: apis.contains("speech"),
             transcription: apis.contains("transcription"),
+            ..Apis::default()
         };
         let options = Options {
-            files: Some(files),
+            apis: Some(files),
             require_key: true,
             ..Options::loopback(0)
         };

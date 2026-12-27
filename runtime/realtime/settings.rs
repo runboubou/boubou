@@ -411,7 +411,8 @@ fn detection(
     let turn_ms = crate::audio::MAX_TURN_SAMPLES / 16;
     let frame_ms = audio::frame_size(selection) / 16;
     // Leave room for a voiced frame and the complete final silent frame.
-    if !(frame_ms..=turn_ms - frame_ms).contains(&d.silence_duration_ms) {
+    let max_quiet = (turn_ms / frame_ms - 1) * frame_ms;
+    if !(frame_ms..=max_quiet).contains(&d.silence_duration_ms) {
         return Err("audio.input.turn_detection.silence_duration_ms");
     }
     let quiet = d.silence_duration_ms.next_multiple_of(frame_ms);

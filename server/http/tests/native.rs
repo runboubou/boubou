@@ -158,6 +158,18 @@ fn a_conversation_selects_its_stages_before_the_upgrade() {
             "invalid_request",
         ),
         ("?tts_backend=xn".into(), "tts_backend", "invalid_request"),
+        ("?voice=marius".into(), "voice", "invalid_request"),
+        (format!("?tts={POCKET}&voice="), "voice", "invalid_request"),
+        (
+            format!("?tts={POCKET}&voice=alba&voice=marius"),
+            "voice",
+            "invalid_request",
+        ),
+        (
+            format!("?tts={POCKET}&voice=af_heart"),
+            "voice",
+            "invalid_request",
+        ),
         (format!("?llm={RECOGNIZER}"), "llm", "unsupported_model"),
         (format!("?vad={DETECTOR}"), "vad", "invalid_request"),
         ("?turn=smart-turn:3.2".into(), "turn", "invalid_request"),
@@ -198,7 +210,7 @@ fn a_conversation_selects_its_stages_before_the_upgrade() {
             "unsupported_model",
         ),
         (
-            format!("?tts={POCKET}&tts_backend=torch"),
+            format!("?tts={POCKET}&voice=marius&tts_backend=torch"),
             "tts_backend",
             "unsupported_backend",
         ),
@@ -217,7 +229,8 @@ fn startup_failure_reports_the_failed_stage_after_upgrade_without_a_session() ->
     let door = offline(&cache);
     let link = &door.links.here;
     let addr = address(link);
-    let mut request = format!("ws://{addr}/v1/realtime?tts={POCKET}").into_client_request()?;
+    let mut request =
+        format!("ws://{addr}/v1/realtime?tts={POCKET}&voice=marius").into_client_request()?;
     request
         .headers_mut()
         .insert("Authorization", format!("Bearer {}", key(link)).parse()?);

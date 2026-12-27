@@ -67,7 +67,7 @@ struct Desk {
     #[cfg(unix)]
     editor: Option<requests::editor::Editor>,
     runtime: Arc<Runtime>,
-    files: Option<FileApis>,
+    apis: Option<Apis>,
     closing: Arc<AtomicBool>,
     /// One connection per admitted request, including uploads in progress.
     connections: AtomicUsize,
@@ -82,24 +82,29 @@ impl Desk {
     }
 }
 
-/// The file operations selected with `--apis`.
-#[derive(Clone, Copy)]
-pub struct FileApis {
+/// The public operations selected with `--apis`. Private voices require an unrestricted service.
+#[derive(Clone, Copy, Default)]
+pub struct Apis {
     pub speech: bool,
     pub transcription: bool,
+    pub detection: bool,
+    pub realtime: bool,
 }
 
-impl FileApis {
-    #[cfg(test)]
+impl Apis {
     pub(crate) const ALL: Self = Self {
         speech: true,
         transcription: true,
+        detection: true,
+        realtime: true,
     };
 
     fn offers(self, route: &Route) -> bool {
         match route {
-            Route::Voices | Route::Speech => self.speech,
+            Route::Voices => self.speech || self.realtime,
+            Route::Speech => self.speech,
             Route::Transcriptions => self.transcription,
+            Route::Realtime => self.realtime,
             _ => true,
         }
     }
@@ -148,7 +153,7 @@ pub use crate::DEFAULT_PORT;
 pub struct Options {
     pub port: u16,
     pub require_key: bool,
-    pub files: Option<FileApis>,
+    pub apis: Option<Apis>,
     #[cfg(unix)]
     pub lan: bool,
     #[cfg(unix)]
@@ -160,7 +165,7 @@ impl Options {
         Self {
             port,
             require_key: cfg!(windows),
-            files: None,
+            apis: None,
             #[cfg(unix)]
             lan: false,
             #[cfg(unix)]
@@ -307,7 +312,7 @@ impl Door {
             #[cfg(unix)]
             editor: None,
             runtime,
-            files: options.files,
+            apis: options.apis,
             closing: Arc::default(),
             connections: AtomicUsize::new(0),
             working: AtomicUsize::new(0),
@@ -483,6 +488,7 @@ enum Route {
     Voices,
     Speech,
     Transcriptions,
+    Detections,
     Realtime,
 }
 
@@ -898,14 +904,16 @@ fn answer(
         if cfg!(windows) && !access::local_address(parsed.headers, &transport) {
             return refuse(Refusal::LocalOnly, &mut stream);
         }
-        let extra = desk.files.is_none();
-        let register = extra && path.starts_with("/v1/audio/voices") && requests::registration();
+        let register =
+            desk.apis.is_none() && path.starts_with("/v1/audio/voices") && requests::registration();
         let selected = match (path, method) {
             ("/v1/audio/voices", "POST") if register => Some(("POST", Route::Speech)),
             ("/v1/audio/voices", method) if register && method != "GET" => {
                 Some(("GET, POST", Route::Voices))
             }
-            ("/v1/audio/detections", _) if extra => Some(("POST", Route::Speech)),
+            ("/v1/audio/detections", _) if desk.apis.is_none_or(|a| a.detection) => {
+                Some(("POST", Route::Detections))
+            }
             (path, _) if register && path.starts_with("/v1/audio/voices/") => {
                 Some(("DELETE", Route::Speech))
             }
@@ -934,10 +942,7 @@ fn answer(
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
         };
-        if desk
-            .files
-            .is_some_and(|allowed| !allowed.offers(&route) || matches!(route, Route::Realtime))
-        {
+        if desk.apis.is_some_and(|allowed| !allowed.offers(&route)) {
             return refuse(Refusal::NotSelected, &mut stream);
         }
         if desk.closing() {

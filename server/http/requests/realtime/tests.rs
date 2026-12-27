@@ -33,7 +33,7 @@ fn startup_answers_pings_and_bounds_both_count_and_payload() -> Result<()> {
 /// Runs `visit` as the client of an exchange that sends what `next` returns. Returns the close
 /// code, and what the session was asked meanwhile.
 fn conversation(
-    next: impl FnMut() -> Result<Option<Event>> + Send,
+    next: impl FnMut(bool) -> Result<Option<Event>> + Send,
     visit: impl FnOnce(&mut Client, &Receiver<Input>, &AtomicBool),
 ) -> Option<CloseCode> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -90,7 +90,7 @@ fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session
         },
     ];
     let code = conversation(
-        move || Ok(events.pop()),
+        move |ready| Ok(if ready { events.pop() } else { None }),
         |client, inputs, closing| {
             assert_eq!(hear(client), json!({"type": "session.created"}));
             assert_eq!(
@@ -179,7 +179,7 @@ fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session
 #[test]
 fn a_conversation_ends_with_its_client_its_session_or_an_oversized_event() {
     let code = conversation(
-        || Ok(None),
+        |_| Ok(None),
         |client, _, _| {
             client.close(None).unwrap();
             assert!(matches!(client.read().unwrap(), Message::Close(_)));
@@ -188,13 +188,13 @@ fn a_conversation_ends_with_its_client_its_session_or_an_oversized_event() {
     assert_eq!(code, None);
 
     let code = conversation(
-        || Err(anyhow::anyhow!("The session failed")),
+        |_| Err(anyhow::anyhow!("The session failed")),
         |client, _, _| assert_eq!(closed(client), CloseCode::Error),
     );
     assert_eq!(code, Some(CloseCode::Error));
 
     let code = conversation(
-        || Ok(None),
+        |_| Ok(None),
         |client, inputs, _| {
             // One byte over the limit, whatever the event is.
             say(client, &" ".repeat(MAX_MESSAGE + 1));
@@ -208,7 +208,12 @@ fn a_conversation_ends_with_its_client_its_session_or_an_oversized_event() {
 #[test]
 fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
     let taken = AtomicUsize::new(0);
-    let speaking = || {
+    let blocked = AtomicUsize::new(0);
+    let speaking = |ready: bool| {
+        if !ready {
+            blocked.fetch_add(1, Ordering::SeqCst);
+            return Ok(None);
+        }
         taken.fetch_add(1, Ordering::SeqCst);
         Ok(Some(Event {
             event: json!({"type": "response.output_audio.delta"}),
@@ -233,6 +238,7 @@ fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
         assert_eq!(taken.load(Ordering::SeqCst), before);
+        assert!(blocked.load(Ordering::SeqCst) > 1);
     });
     assert_eq!(code, None);
 }

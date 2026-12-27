@@ -116,7 +116,7 @@ impl Request<'_, '_> {
         let voice =
             match catalog::speech(model, backend).and_then(|binding| binding.with_voice(named)) {
                 Ok(binding) => Voice::BuiltIn(binding),
-                Err(Unsupported::Model) if self.desk.files.is_none() => {
+                Err(Unsupported::Model) if self.desk.apis.is_none() => {
                     let binding = match catalog::reference(model, backend) {
                         Ok(binding) => binding,
                         Err(error) => return self.unsupported(&mut client, error),

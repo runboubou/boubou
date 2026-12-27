@@ -86,6 +86,7 @@ pub(super) struct Jobs {
     stt: Option<Stage>,
     llm: Option<Stage>,
     tts: Option<Stage>,
+    pub(super) detections: Receiver<Update>,
     pub(super) results: Receiver<Update>,
     // Drop the channels before joining. No worker can block on a full
     // result queue or retain its model reservations beyond session exit.
@@ -106,11 +107,18 @@ impl Drop for Threads {
 impl Jobs {
     pub(super) fn start(ops: Arc<Operations>, selection: Selection) -> Result<Self> {
         let (output, results) = mpsc::sync_channel(64);
+        // A full queue of synthesized audio must not delay barge-in. Only
+        // one detector request can be active at a time.
+        let (scores, detections) = mpsc::sync_channel(1);
         let mut threads = Threads::default();
         let mut start = |model| {
             let (sender, requests) = mpsc::sync_channel::<Slot>(1);
             let ops = ops.clone();
-            let output = output.clone();
+            let output = if matches!(model, Model::Detector(_)) {
+                scores.clone()
+            } else {
+                output.clone()
+            };
             let thread = std::thread::Builder::new().spawn(move || {
                 for slot in requests {
                     let (cancelled, work) = slot.lock().unwrap().take().unwrap();
@@ -227,6 +235,7 @@ impl Jobs {
                 .map(|b| start(Model::Generation(b)))
                 .transpose()?,
             tts: selection.tts.map(|b| start(Model::Speech(b))).transpose()?,
+            detections,
             results,
             _threads: threads,
         })
@@ -255,7 +264,9 @@ impl Jobs {
 }
 
 #[cfg(test)]
-pub(super) fn controlled() -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {
+pub(super) fn controlled(
+    detections: Receiver<Update>,
+) -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {
     let (sender, work) = mpsc::sync_channel(8);
     let (updates, results) = mpsc::channel();
     (
@@ -265,6 +276,7 @@ pub(super) fn controlled() -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {
             stt: Some(Stage::new(sender.clone())),
             llm: Some(Stage::new(sender.clone())),
             tts: Some(Stage::new(sender)),
+            detections,
             results,
             _threads: Threads::default(),
         },

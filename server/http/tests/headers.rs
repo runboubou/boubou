@@ -4,12 +4,11 @@ use super::*;
 fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
     let cache = cache();
     let runtime = Arc::new(boubou_runtime::Runtime::new(&cache, true));
-    let files = FileApis {
-        speech: false,
-        transcription: true,
-    };
     let options = Options {
-        files: Some(files),
+        apis: Some(Apis {
+            transcription: true,
+            ..Apis::default()
+        }),
         ..Options::loopback(0)
     };
     let door = Door::open(&options, &cache, runtime).unwrap();

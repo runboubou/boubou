@@ -4,7 +4,7 @@
     "title": "boubou serve",
     "version": "1",
     "summary": "Local OpenAI-style voice API of `boubou serve`.",
-    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Choose --apis speech, transcription or speech,transcription to restrict the service to those file operations. Discovery fetches and loads no weights."
+    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. Omit --apis to enable private voices. Discovery fetches and loads no weights."
   },
   "servers": [
     {
@@ -94,7 +94,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The model list.",
+            "description": "Models for the enabled operations. Realtime includes all its stages and built-in voices even when their standalone operations are disabled.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -810,6 +810,15 @@
             "in": "query",
             "required": false,
             "description": "Require this backend for tts. Supply the model as well.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "voice",
+            "in": "query",
+            "description": "Initial built-in voice ID from GET /audio/voices. Requires tts. Omission selects the backend's default voice. Check session.audio.output.voice in session.created. Use session.update to change the voice on the same backend.",
             "schema": {
               "type": "string",
               "minLength": 1
@@ -1670,7 +1679,7 @@
           "file": {
             "type": "string",
             "contentMediaType": "application/octet-stream",
-            "description": "Send at least one frame of WAV, FLAC, MP3 or Ogg Vorbis audio, at most 25 MiB, 600 seconds, 192 kHz and eight channels."
+            "description": "Send at least one frame of WAV, FLAC, MP3 or Ogg (Vorbis or Opus) audio, at most 25 MiB, 600 seconds, 192 kHz and eight channels."
           },
           "model": {
             "type": "string",

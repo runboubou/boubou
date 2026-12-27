@@ -114,16 +114,18 @@ impl Queue {
     }
 
     /// Drops everything that has not played. Returns what the runner has to know about it, once it
-    /// knows of the cancel: how much was heard. No events without an output device.
+    /// knows of the cancel: how much was heard. Text-only replies need no correction.
     pub(in crate::host) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Value>> {
+        self.skip_begun();
         let waiting = self.drop_waiting();
         self.scheduled = 0;
         let items = std::mem::take(&mut self.items);
         let unheard = self.unheard.take();
         (self.open, self.cut) = (false, false);
         sink.clear().map_err(playback)?;
-        // Also what the talk key has cleared just before this.
-        let dropped = sink.take_dropped();
+        // Include what the talk key just cleared. While opening, the device has
+        // taken no samples, but the speech waiting here was still due to play.
+        let dropped = sink.take_dropped().or_else(|| sink.opening().then_some(0));
         report(sink, Instant::now());
         let mut due = self.take_due();
         if let Some(unheard) = unheard.or(dropped.map(|dropped| waiting + dropped)) {
@@ -159,7 +161,7 @@ impl Queue {
         }
     }
 
-    /// A device has come. A reply that began without one goes on as text only.
+    /// A reply that began without a device stays text only, even on a new device.
     fn skip_begun(&mut self) {
         if !std::mem::take(&mut self.begun) {
             return;

@@ -56,6 +56,40 @@ fn check(d: &Driver, expected: &str) -> (Job, Vec<u8>) {
 }
 
 #[test]
+fn barge_in_preempts_queued_audio_while_the_reader_is_blocked() {
+    let d = Driver::new(
+        Mode::Public,
+        Selection::resolve([
+            STT,
+            VAD,
+            ("llm", "Qwen3.5-4B-Q4_K_M"),
+            ("tts", "pocket-tts:english_2026-10"),
+        ])
+        .unwrap(),
+    );
+    d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"interrupt_response":true}}}}));
+    let (job, _) = d.begin(json!({}));
+    let (voice, _) = d.read(&job, "Still speaking.");
+    for _ in 0..64 {
+        d.updates
+            .send((voice.clone(), ResultPart::Pcm(vec![20; 1920])))
+            .unwrap();
+    }
+    d.session.append(vec![1; WINDOW]).unwrap();
+    let (vad, _) = check(&d, VAD.1);
+    d.scores
+        .send((vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![0.9])))
+        .unwrap();
+    assert!(d.session.poll(false).unwrap().is_none());
+    assert!(voice.load(Ordering::Acquire));
+    let events = d.take();
+    find(&events, "input_audio_buffer.speech_started");
+    done(&events, "cancelled");
+    assert!(events.iter().all(|e| e.pcm.is_none()));
+    d.idle();
+}
+
+#[test]
 fn endpoint_waits_for_a_new_pause_after_an_unfinished_phrase() {
     let d = stream();
     d.session.append(vec![1; WINDOW - 1]).unwrap();
@@ -97,6 +131,27 @@ fn endpoint_waits_for_a_new_pause_after_an_unfinished_phrase() {
         panic!("expected one transcription")
     };
     assert_eq!(pcm.len(), 8 * WINDOW);
+    d.idle();
+}
+
+#[test]
+fn switching_off_cannot_pass_a_queued_detector_update() {
+    let d = stream();
+    d.session.append(vec![1; WINDOW]).unwrap();
+    let (job, _) = check(&d, VAD.1);
+    for detection in [json!({"type":"server_vad","threshold":0.75}), Value::Null] {
+        d.session.send(json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":detection}}}})).unwrap();
+    }
+    let events = d.finish(&job, ResultPart::Scores(vec![0; STATE_BYTES], vec![0.]));
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|e| e.event["type"] == "session.updated")
+        .map(|e| &e.event["session"]["audio"]["input"]["turn_detection"])
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0]["threshold"], 0.75);
+    assert!(updates[1].is_null());
+    d.session.append(vec![2; WINDOW]).unwrap();
     d.idle();
 }
 
@@ -173,6 +228,24 @@ fn a_stalled_detector_rejects_excess_audio_without_closing_or_accepting_the_tail
     let (_, input) = check(&d, VAD.1);
     assert_eq!(&input[..STATE_BYTES], &[0; STATE_BYTES]);
     assert_eq!(input.len(), STATE_BYTES + WINDOW * 2);
+}
+
+#[test]
+fn silero_reserves_whole_frames_before_accepting_silence_and_padding() {
+    let d = stream();
+    let detection = |quiet: usize, pad: usize| json!({"audio":{"input":{"turn_detection":{"silence_duration_ms":quiet,"prefix_padding_ms":pad}}}});
+    d.update(detection(29952, 16));
+    for quiet in [29953, 29968, usize::MAX] {
+        let events = d.send(json!({"type":"session.update","session":detection(quiet,0)}));
+        assert_eq!(
+            find(&events, "error")["error"]["param"],
+            "session.audio.input.turn_detection.silence_duration_ms"
+        );
+    }
+    let session = d.update(json!({"audio":{"input":{"turn_detection":{"threshold":0.5}}}}));
+    let current = &session["audio"]["input"]["turn_detection"];
+    assert_eq!(current["silence_duration_ms"], 29952);
+    assert_eq!(current["prefix_padding_ms"], 16);
 }
 
 #[test]

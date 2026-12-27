@@ -105,7 +105,7 @@ enum Input {
     Transcribe {
         item: String,
         pcm: Vec<i16>,
-        create: Option<bool>,
+        create: bool,
     },
     Auto,
 }
@@ -114,7 +114,6 @@ struct Recognition {
     ticket: Ticket,
     item: String,
     create: bool,
-    manual: bool,
 }
 
 enum Change {
@@ -150,6 +149,9 @@ struct State {
     reply: Option<Reply>,
     waiting: VecDeque<Input>,
     events: VecDeque<Event>,
+    // One already-bounded model result may announce many calls or deletions.
+    // Limit extra input-driven events independently of that batch.
+    batch: usize,
     queued_until: Instant,
     // Tickets above cancel before the worker channels close.
     jobs: Jobs,
@@ -198,6 +200,7 @@ impl Session {
             reply: None,
             waiting: VecDeque::new(),
             events: VecDeque::new(),
+            batch: 0,
             queued_until: Instant::now(),
         };
         state.emit(json!({"type":"session.created","session":state.describe()}));
@@ -215,9 +218,28 @@ impl Session {
     /// Poll without blocking. Keep backpressure on model output until
     /// the caller takes its next event. Cancellation stays independent.
     pub fn read(&self) -> Result<Option<Event>> {
+        self.poll(true)
+    }
+
+    /// Continue processing speech detection even when the client cannot
+    /// accept an event. Leave all output queued until the client is ready.
+    pub fn poll(&self, output_ready: bool) -> Result<Option<Event>> {
         let mut state = self.0.borrow_mut();
+        while let Ok(update) = state.jobs.detections.try_recv() {
+            state.check_reader()?;
+            state.receive(update)?;
+        }
+        if !output_ready {
+            return Ok(None);
+        }
         loop {
             if let Some(event) = state.events.pop_front() {
+                state.batch = state.batch.saturating_sub(1);
+                if event.event["type"] == "response.output_text.delta"
+                    && let Some(reply) = &mut state.reply
+                {
+                    reply.sent += event.event["delta"].as_str().unwrap().len();
+                }
                 return Ok(Some(event));
             }
             if state
@@ -230,7 +252,10 @@ impl Session {
                 continue;
             }
             match state.jobs.results.try_recv() {
-                Ok(result) => state.receive(result)?,
+                Ok(result) => {
+                    state.receive(result)?;
+                    state.batch = state.events.len();
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(_) => anyhow::bail!("Inference jobs stopped"),
             }
@@ -302,8 +327,16 @@ impl State {
             }
     }
 
+    fn check_reader(&self) -> Result<()> {
+        ensure!(
+            self.events.len().saturating_sub(self.batch) < 256,
+            "Client stopped reading"
+        );
+        Ok(())
+    }
+
     fn input(&mut self, input: Input) -> Result<()> {
-        ensure!(self.events.len() < 256, "Client stopped reading");
+        self.check_reader()?;
         let mut position = self.waiting.len();
         if let Input::Event(v) = &input {
             match v["type"].as_str() {
@@ -312,7 +345,25 @@ impl State {
                         && self.reply.as_ref().is_none_or(|r| asked != r.id.as_str())
                     {
                         self.error(v, "response_not_found", "response_id");
-                    } else if v.get("response_id").is_some() {
+                        return Ok(());
+                    }
+                    let stopped = match v.get("stopped") {
+                        None => self.mode == Mode::Public && self.speech.is_none(),
+                        Some(Value::Bool(stopped)) => *stopped,
+                        _ => {
+                            self.error(v, "invalid_value", "stopped");
+                            return Ok(());
+                        }
+                    };
+                    if stopped
+                        && let Some(reply) = &self.reply
+                        && reply.uses_history
+                        && reply.settings.audio
+                        && let Some(turn) = reply.turn
+                    {
+                        self.history.stop_request(turn);
+                    }
+                    if v.get("response_id").is_some() {
                         self.cancel_reply();
                     } else {
                         self.interrupt();
@@ -373,6 +424,7 @@ impl State {
                 Input::Event(ref event)
                     if audio_update(event)
                         && self.settings.resets_input(&event["session"])
+                        && self.waiting.len() == 1
                         && matches!(self.waiting.front(), Some(Input::Listening))
                         && !self.blocked(&input) =>
                 {
@@ -422,9 +474,7 @@ impl State {
         self.waiting.retain_mut(|input| match input {
             Input::Auto => false,
             Input::Transcribe { create, .. } => {
-                if create.is_some() {
-                    *create = Some(false);
-                }
+                *create = false;
                 true
             }
             Input::Event(v)
@@ -528,8 +578,7 @@ impl State {
                 self.recognition = Some(Recognition {
                     ticket,
                     item,
-                    create: create == Some(true),
-                    manual: create.is_none(),
+                    create,
                 });
                 return Ok(());
             }
@@ -698,7 +747,6 @@ impl State {
         let boundary = self.audio.append(pcm, &self.settings);
         if boundary.is_some() {
             self.stop_listening();
-            self.failed_input = Some("audio_too_long");
         } else if self.settings.detect.is_some() && self.checking.is_none() {
             let position = if replay { 0 } else { self.waiting.len() };
             self.waiting.insert(position, Input::Listening);
@@ -735,6 +783,7 @@ impl State {
                     )?;
                 }
                 Boundary::Overflow(at) => {
+                    self.failed_input = Some("audio_too_long");
                     if let Some(item) = self.speech.take() {
                         self.emit(json!({"type":"input_audio_buffer.speech_stopped","item_id":item,"audio_end_ms":at}));
                     }
@@ -758,7 +807,11 @@ impl State {
         if self.mode == Mode::Public {
             self.emit(json!({"type":"conversation.item.created","item":audio_item(&item,"")}));
         }
-        let next = Input::Transcribe { item, pcm, create };
+        let next = Input::Transcribe {
+            item,
+            pcm,
+            create: create == Some(true),
+        };
         if create.is_some() {
             // Capture is immediate. The final transcript must not overtake
             // a queued request or an earlier utterance awaiting its reply.
@@ -1045,7 +1098,14 @@ impl State {
                     }
                 }
             } else {
-                if active.manual {
+                // A passive false start must not invalidate a committed question.
+                // A requested reply must not silently answer the previous turn.
+                if !active.create
+                    || self
+                        .waiting
+                        .iter()
+                        .any(|i| matches!(i, Input::Event(v) if v["type"] == "response.create"))
+                {
                     self.failed_input = Some("input_audio_transcription_failed");
                 }
                 let error = if matches!(part, ResultPart::Capacity) {
@@ -1091,7 +1151,12 @@ impl State {
             .filter(|r| r.item == item && r.settings.audio)
         {
             reply.heard = Some(ms);
-        } else if let Some(changed) = self.history.truncate(item, ms, &mut self.queued_until) {
+        } else if let Some(changed) = self.history.truncate(
+            item,
+            ms,
+            &mut self.queued_until,
+            self.mode == Mode::Public && self.speech.is_none(),
+        ) {
             // Invalidate only work which saw a different conversation prefix.
             if changed && self.reply.as_ref().is_some_and(|r| r.uses_history) {
                 self.cancel_reply();

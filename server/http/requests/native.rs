@@ -45,6 +45,7 @@ pub(super) struct Output<'a, W> {
     pub(super) client: &'a RefCell<W>,
     pub(super) permission: &'a Permission,
     pub(super) cancelled: &'a AtomicBool,
+    pub(super) started: bool,
 }
 
 impl<W: Write> Output<'_, W> {
@@ -72,7 +73,9 @@ impl<W: Write> Output<'_, W> {
 
 impl<W: Write> Write for Output<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.send(|client| client.write(&bytes[..bytes.len().min(16 * 1024)]))
+        let n = self.send(|client| client.write(&bytes[..bytes.len().min(16 * 1024)]))?;
+        self.started |= n > 0;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -128,7 +131,7 @@ impl Request<'_, '_> {
             return Refusal::ShuttingDown.send(&mut client, self.cors, false);
         };
         let Ok(pcm) = boubou_runtime::audio::decode(form.file) else {
-            let reason = "Send WAV, FLAC, MP3 or Ogg Vorbis audio of up to 600 seconds.";
+            let reason = "Send WAV, FLAC, MP3 or Ogg (Vorbis or Opus) audio of up to 600 seconds.";
             return self.option_error(&mut client, "file", "invalid_audio", reason);
         };
         let hint = (!language.is_empty()).then_some(language.as_str());
@@ -181,6 +184,7 @@ impl Request<'_, '_> {
             client: &client,
             permission: &permission,
             cancelled: &self.desk.cancelled,
+            started: false,
         };
         // Discard trailing bytes so they cannot hide EOF on this one-request connection.
         let check = |stop| {
@@ -191,7 +195,6 @@ impl Request<'_, '_> {
             );
             Ok(())
         };
-        let mut started = false;
         let transfer = (|| -> Result<()> {
             let runtime = &self.desk.runtime;
             let begin = || check(&self.desk.closing);
@@ -223,8 +226,7 @@ impl Request<'_, '_> {
             };
             while let Some(frame) = reading.next_pcm(&|| check(&self.desk.cancelled))? {
                 if streaming {
-                    if !started {
-                        started = true;
+                    if !output.started {
                         head(&mut output)?;
                         output.write_all(b"Transfer-Encoding: chunked\r\n\r\n")?;
                         if wav {
@@ -239,7 +241,6 @@ impl Request<'_, '_> {
             if streaming {
                 chunk(&mut output, &[])?;
             } else {
-                started = true;
                 head(&mut output)?;
                 let size = buffered.len();
                 let length = size + if wav { 44 } else { 0 };
@@ -254,7 +255,7 @@ impl Request<'_, '_> {
         })();
         let Err(error) = transfer else { return Ok(()) };
         // Once committed, closing without the final chunk signals truncation.
-        if started {
+        if output.started {
             return Ok(());
         }
         self.socket.set_nonblocking(false)?;
@@ -400,13 +401,24 @@ fn blocked_output(permission: Permission, revoke: impl FnOnce() -> Result<()>) -
             client: &writer,
             permission: &permission,
             cancelled: &AtomicBool::new(false),
+            started: false,
         };
         let bytes = vec![1; 8 << 20];
         result.send(output.write_all(&bytes)).unwrap();
+        assert!(output.started);
         assert_eq!(
             output.write(b"late").unwrap_err().kind(),
             ErrorKind::PermissionDenied
         );
+        let mut fresh = Output {
+            started: false,
+            ..output
+        };
+        assert_eq!(
+            fresh.write(b"HTTP/1.1 200 OK").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(!fresh.started);
     });
     let mut prefix = [0; 64];
     visitor.read_exact(&mut prefix)?;

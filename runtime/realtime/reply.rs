@@ -16,7 +16,8 @@ pub(super) struct Reply {
     synthesis: Option<Ticket>,
     finish: Option<Finish>,
     text: String,
-    sent: usize,
+    // Text bytes handed to the speech worker or the text-only reader.
+    pub sent: usize,
     boundary: Sentence,
     playback: Playback,
     convert: Downsample,
@@ -333,6 +334,9 @@ impl State {
                 done["transcript"] = r.text.clone().into();
                 self.emit(done);
             } else {
+                if stopped {
+                    r.text.truncate(r.sent);
+                }
                 let mut done = r.part("output_text.done");
                 done["text"] = r.text.clone().into();
                 self.emit(done);
@@ -353,6 +357,7 @@ impl State {
                     trim_before: 0,
                     value: item.clone(),
                     playback: r.settings.audio.then_some(r.playback),
+                    stopped: false,
                 });
             }
             output.push(item);

@@ -1275,12 +1275,13 @@ readers! {
         "expr-voice-5-f" => None,
         "expr-voice-5-m" => None
     }
-    CHAT: ("chattts:en", "onnxruntime", Synth::Chat, &["en"], 3) [
+    CHAT: ("chattts:en", "onnxruntime", Synth::Chat, &["en", "zh"], 3) [
         livebabel_chattts_onnx!("chattts-int8/gpt_prefill.int8.onnx", 256337910, "8c9a749a8ad95d41b8cc673f2c233ca8a364257ce19c287376ec17a7be19a422"),
         livebabel_chattts_onnx!("chattts-int8/gpt_decode.int8.onnx", 195347993, "e709fc383edc234def45fe13699a568d829a5e1895487c5e2222be378bd873f4"),
         livebabel_chattts_onnx!("chattts-int8/decoder.int8.onnx", 26388551, "15c0afe0a0d3e3ecfb842c63add3ac1c9e914be96ea4795cf9199c909448309d"),
         livebabel_chattts_onnx!("chattts-int8/vocos.int8.onnx", 13734664, "2980a8b99f7cd0848c75e9d80818af3eee213d702ba7eb588a11739170aa60d0"),
-        chattts!("asset/tokenizer/tokenizer.json", 448604, "843838a64e121e23e774cc75874c6fe862198d9f7dd43747914633a8fd89c20e")
+        chattts!("asset/tokenizer/tokenizer.json", 448604, "843838a64e121e23e774cc75874c6fe862198d9f7dd43747914633a8fd89c20e"),
+        livebabel_chattts_onnx!("chattts-int8/homophones_map.json", 295652, "c219c0b1944f2f5b8bfcfef381bd53a8b836fa16b5237b994807755d1b9f9914")
     ] {
         "314" => None
     }

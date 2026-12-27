@@ -228,7 +228,7 @@ impl Operations {
         let mut buf = vec![0; MAX_PROMPT];
         while let Some(n) = job.next(&mut buf, false, check)? {
             match serde_json::from_slice(&buf[..n])? {
-                Output::Text(text) => emit(&text)?,
+                Output::Text(text) => emit(&text).inspect_err(|_| job.cancel(&mut buf))?,
                 Output::Done(reason) => {
                     ensure!(
                         job.next(&mut [], true, check)?.is_none(),

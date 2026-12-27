@@ -16,6 +16,7 @@ pub(super) struct Item {
     // A Game Link insertion is tentative until the app commits the turn.
     pub trim_before: u64,
     pub playback: Option<Playback>,
+    pub stopped: bool,
 }
 
 impl Item {
@@ -26,6 +27,7 @@ impl Item {
             value,
             trim_before: 0,
             playback: None,
+            stopped: false,
         }
     }
 }
@@ -91,12 +93,24 @@ impl History {
         (first.value["type"] == "function_call" && calls.next().is_none()).then_some(first.turn)
     }
 
+    pub fn stop_request(&mut self, turn: u64) {
+        if let Some(request) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|i| i.turn == turn && i.value["role"] == "user")
+        {
+            request.stopped = true;
+        }
+    }
+
     pub fn messages(&self, skip: usize, extra: Option<&Item>) -> Vec<Value> {
         let mut messages: Vec<Value> = Vec::new();
         // Count a late tool result in exactly the place it will be committed.
         let items = &self.items[skip..];
         let at = extra.map_or(items.len(), |v| items.partition_point(|i| i.turn <= v.turn));
         let mut assistant_turn = None;
+        let mut stopped = false;
         for item in items[..at].iter().chain(extra).chain(&items[at..]) {
             let v = &item.value;
             match v["type"].as_str() {
@@ -114,9 +128,17 @@ impl History {
                 Some("function_call_output") => messages
                     .push(json!({"role":"tool","tool_call_id":v["call_id"],"content":v["output"]})),
                 _ if !text(v).is_empty() => {
-                    messages.push(json!({"role":v["role"],"content":text(v)}))
+                    // Only a new question needs this note. A retry, a heard
+                    // prefix or a tool call already resolves the ambiguity.
+                    if stopped && v["role"] == "user" {
+                        messages.push(json!({"role":"user","content":"[The user cancelled this request before hearing a reply.]"}));
+                    }
+                    messages.push(json!({"role":v["role"],"content":text(v)}));
                 }
                 _ => continue,
+            }
+            if v["role"] != "system" {
+                stopped = item.stopped;
             }
             assistant_turn =
                 (messages.last().is_some_and(|m| m["role"] == "assistant")).then_some(item.turn);
@@ -151,19 +173,32 @@ impl History {
         }
     }
 
-    pub fn truncate(&mut self, id: &str, ms: u64, queued_until: &mut Instant) -> Option<bool> {
+    pub fn truncate(
+        &mut self,
+        id: &str,
+        ms: u64,
+        queued_until: &mut Instant,
+        stopped: bool,
+    ) -> Option<bool> {
         if ms == 0 && self.unplayed.as_deref() == Some(id) {
             return Some(false);
         }
+        let latest = self.items.last().is_some_and(|item| item.id == id);
         let item = self.items.iter_mut().find(|item| item.id == id)?;
         let playback = item.playback.as_mut()?;
-        if playback.until.take() == Some(*queued_until) {
+        let until = playback.until.take();
+        if until == Some(*queued_until) {
             *queued_until = Instant::now();
         }
         let heard = playback.heard(ms);
         let transcript = &mut item.value["content"][0]["transcript"];
         let changed = *transcript != heard;
         *transcript = heard.into();
+        // A fast worker can finish the reply before playback even starts.
+        if stopped && latest && ms == 0 && until.is_some() {
+            let turn = item.turn;
+            self.stop_request(turn);
+        }
         Some(changed)
     }
 }

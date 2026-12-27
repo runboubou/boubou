@@ -331,7 +331,11 @@ fn cancelling_one_response_keeps_the_next_non_interrupting_utterance() {
         "cancelled",
     );
     let (_, p) = d.generate();
-    assert_eq!(contents(&p), ["first", "next"]);
+    let messages = contents(&p);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0], "first");
+    assert!(messages[1].contains("cancelled"));
+    assert_eq!(messages[2], "next");
 }
 
 #[test]
@@ -398,11 +402,83 @@ fn utterance(d: &Driver, samples: usize) -> Vec<Event> {
 }
 
 #[test]
+fn a_client_cancelling_during_speech_can_distinguish_a_stop_from_a_continuation() {
+    for stopped in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.0,"interrupt_response":false,"create_response":false}}}}));
+        d.insert("first");
+        d.begin(json!({}));
+        d.session.append(vec![12; 512]).unwrap();
+        find(&d.take(), "input_audio_buffer.speech_started");
+        let invalid = d.send(json!({"type":"response.cancel","stopped":"true"}));
+        assert_eq!(find(&invalid, "error")["error"]["param"], "stopped");
+        let mut cancel = json!({"type":"response.cancel"});
+        if stopped {
+            cancel["stopped"] = true.into();
+        }
+        done(&d.send(cancel), "cancelled");
+        d.send(json!({"type":"input_audio_buffer.commit"}));
+        let id = recognition(&d, 512);
+        d.finish(&id, ResultPart::Transcript("second".into()));
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(messages.len(), if stopped { 3 } else { 2 });
+        assert_eq!(messages.first(), Some(&"first"));
+        assert_eq!(messages.last(), Some(&"second"));
+    }
+}
+
+#[test]
+fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.5,"interrupt_response":true,"create_response":true}}}}));
+    d.insert("still valid");
+    d.begin(json!({}));
+    done(&utterance(&d, 11200), "cancelled");
+    let (id, Work::Recognize(_, _)) = d.job() else {
+        panic!()
+    };
+    d.finish(&id, ResultPart::Transcript(String::new()));
+    d.idle();
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["still valid"]);
+}
+
+#[test]
+fn a_queued_reply_cannot_reuse_the_previous_question_when_vad_transcription_fails() {
+    for create in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.5,"create_response":create}}}}));
+        d.insert("previous");
+        find(&utterance(&d, 11200), "input_audio_buffer.committed");
+        let (id, Work::Recognize(_, _)) = d.job() else {
+            panic!()
+        };
+        d.send(json!({"type":"response.create"}));
+        let events = d.finish(&id, ResultPart::Transcript(String::new()));
+        find(
+            &events,
+            "conversation.item.input_audio_transcription.failed",
+        );
+        assert_eq!(
+            find(&events, "error")["error"]["code"],
+            "input_audio_transcription_failed"
+        );
+        d.idle();
+        d.insert("new question");
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(contents(&p), ["previous", "new question"]);
+    }
+}
+
+#[test]
 fn passive_speech_cannot_authorize_a_pending_reply_to_refused_text() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"turn_detection":{"type":"server_vad","threshold":0.5,"interrupt_response":false,"create_response":false}}}}));
     let overflow = utterance(&d, MAX_TURN_SAMPLES + 16000);
     assert_eq!(find(&overflow, "error")["error"]["code"], "audio_too_long");
+    let refused = d.send(json!({"type":"response.create"}));
+    assert_eq!(find(&refused, "error")["error"]["code"], "audio_too_long");
     d.idle();
     d.send(user("too long"));
     d.send(json!({"type":"response.create"}));

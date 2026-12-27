@@ -495,7 +495,9 @@ impl Selection {
     pub fn resolve<S: AsRef<str>>(
         fields: impl IntoIterator<Item = (S, S)>,
     ) -> Result<Self, SelectionError> {
-        const NAMES: [&str; 10] = [
+        const STAGES: usize = 5;
+        const VOICE: usize = 2 * STAGES;
+        const NAMES: [&str; VOICE + 1] = [
             "stt",
             "llm",
             "tts",
@@ -506,8 +508,8 @@ impl Selection {
             "tts_backend",
             "vad_backend",
             "turn_backend",
+            "voice",
         ];
-        const STAGES: usize = NAMES.len() / 2;
         let invalid = |field| SelectionError {
             code: "invalid_request",
             field,
@@ -557,10 +559,14 @@ impl Selection {
             .map(|(m, b)| generation(m, b))
             .transpose()
             .map_err(unsupported(1))?;
+        let voice = asked[VOICE].as_ref().map(AsRef::as_ref);
         let tts = fields(2)?
-            .map(|(m, b)| speech(m, b))
+            .map(|(m, b)| speech(m, b)?.with_voice(voice))
             .transpose()
             .map_err(unsupported(2))?;
+        if voice.is_some() && tts.is_none() {
+            return Err(invalid("voice"));
+        }
         let detector = |i, turn| {
             fields(i)?
                 .map(|(model, backend)| {

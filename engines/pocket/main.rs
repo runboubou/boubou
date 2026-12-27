@@ -21,6 +21,8 @@ use xn::{CPU, CpuDevice, Tensor, Unquantized, nn::VB};
 type Cpu = Unquantized<f32, CpuDevice>;
 type Voice = StreamingTransformerState<f32, CpuDevice>;
 const FRAME_RATE: f64 = 12.5;
+// Preserve the seed used by ptts::synth::SynthBuilder.
+const PHONON_SEED: u64 = 4_242_424_242_424_242;
 
 // Stock voices contain a filled K/V prefix in each attention layer, not
 // the speaker embeddings accepted by the generic ptts voice loader.
@@ -66,9 +68,14 @@ fn voice(bytes: &[u8], config: &TTSConfig) -> Result<Voice> {
     })
 }
 
-struct Pocket {
+struct Generator {
     model: TTSModel<Cpu>,
-    voice: Voice,
+    voice: FlowLMState<Cpu>,
+    phonon: bool,
+}
+
+struct Pocket {
+    generator: Generator,
     language: String,
     pad_short: bool,
 }
@@ -162,30 +169,26 @@ impl Pocket {
             "Unexpected codec"
         );
         Ok(Self {
-            model,
-            voice,
+            generator: Generator {
+                model,
+                voice: FlowLMState {
+                    transformer_state: voice,
+                    conditions: None,
+                },
+                phonon: false,
+            },
             language,
             pad_short: layout == "jan",
         })
     }
 
     fn speak(&self, input: &str, job: &worker::Job) -> Result<()> {
-        let tokenizer = self
-            .model
-            .flow_lm
-            .conditioner
-            .tokenizer
-            .as_deref()
-            .context("Missing tokenizer")?;
+        let tokenizer = self.generator.tokenizer()?;
         let mut rng = NormalRng::new(0.3, 42)?;
         let mut leading = Some(Vec::new());
         for chunk in text::prompts(tokenizer, input, &self.language, self.pad_short)? {
-            self.generate(&chunk, &mut rng, |samples| {
+            self.generator.generate(&chunk, &mut rng, |samples| {
                 ensure!(!job.cancelled(), "Cancelled");
-                ensure!(
-                    samples.len() * 2 == FRAME_BYTES && samples.iter().all(|s| s.is_finite()),
-                    "Invalid PCM"
-                );
                 // Keep 50 ms for soft consonants. An all-silence failure must
                 // not start the audio stream. Preserve later pauses in full.
                 if let Some(quiet) = &mut leading {
@@ -208,6 +211,17 @@ impl Pocket {
         ensure!(leading.is_none(), "No speech");
         Ok(())
     }
+}
+
+impl Generator {
+    fn tokenizer(&self) -> Result<&(dyn ptts::Tokenizer + Send + Sync)> {
+        self.model
+            .flow_lm
+            .conditioner
+            .tokenizer
+            .as_deref()
+            .context("Missing tokenizer")
+    }
 
     fn generate(
         &self,
@@ -219,8 +233,9 @@ impl Pocket {
             flow_lm_state: FlowLMState {
                 transformer_state: self
                     .voice
+                    .transformer_state
                     .with_seq_budget(chunk.seq_budget() + chunk.frames_after_eos)?,
-                conditions: None,
+                conditions: self.voice.conditions.clone(),
             },
         };
         self.model.prompt_text(&mut state, &chunk.tokens)?;
@@ -236,18 +251,27 @@ impl Pocket {
                 .as_ref()
                 .map_or(StepInput::Bos { batch: 1 }, StepInput::Latent);
             let (latent, end) = self.model.generate_step(&mut state, input, rng)?;
-            // Pocket ignores early EOS and stops before decoding the last step.
-            if eos.should_stop(end && step >= 6) {
+            // Pocket ignores early EOS and stops before the last step.
+            // Phonon decodes the EOS frame and its full tail.
+            let stop = eos.should_stop(end && (self.phonon || step >= 6));
+            if stop && !self.phonon {
                 return Ok(());
             }
             let mut pcm = self.model.decode_latent(&latent, &mut decoder)?.to_vec()?;
-            if step == 0 {
+            ensure!(
+                pcm.len() * 2 == FRAME_BYTES && pcm.iter().all(|s| s.is_finite()),
+                "Invalid PCM"
+            );
+            if !self.phonon && step == 0 {
                 // Fade in the first 5 ms after each codec reset.
                 for (i, sample) in pcm.iter_mut().take(120).enumerate() {
                     *sample *= i as f32 / 119.;
                 }
             }
             emit(&pcm)?;
+            if stop {
+                return Ok(());
+            }
             previous = Some(latent);
         }
         bail!("Generation limit reached")
@@ -265,15 +289,10 @@ fn send(job: &worker::Job, block: &[f32]) -> Result<()> {
 // Phonon can generate over half a second of silence after the last word.
 // Stream the first 120 ms of quiet immediately. If speech resumes, restore
 // the rest of the pause before the new sound. Hold at most one second.
-fn phonon_audio(
-    stream: impl Iterator<Item = ptts::Result<Vec<f32>>>,
-    mut emit: impl FnMut(&[f32]) -> Result<bool>,
-) -> Result<()> {
+fn phonon_audio(mut emit: impl FnMut(&[f32]) -> Result<()>) -> impl FnMut(&[f32]) -> Result<()> {
     let mut pending = Vec::new();
     let mut quiet = None;
-    for samples in stream {
-        let samples = samples?;
-        ensure!(samples.iter().all(|s| s.is_finite()), "Invalid PCM");
+    move |samples| {
         // 10 ms windows at 24 kHz, with a -60 dBFS RMS floor.
         for window in samples.chunks(240) {
             if window.iter().map(|&v| v * v).sum::<f32>() > 1e-6 * window.len() as f32 {
@@ -282,50 +301,74 @@ fn phonon_audio(
                 *n += window.len();
             }
         }
-        pending.extend_from_slice(&samples);
+        pending.extend_from_slice(samples);
         let held = quiet.unwrap_or(0).saturating_sub(2880).min(24000);
         let ready = pending.len() - held;
-        if !emit(&pending[..ready])? {
-            break;
-        }
+        emit(&pending[..ready])?;
         pending.drain(..ready);
+        Ok(())
     }
-    Ok(())
 }
 
-// Phonon stores speaker embeddings. ptts can load them directly and joins
-// its decoder on stream drop, before the host receives an idle receipt.
-fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
-    use ptts::{
-        preprocess::Lang,
-        synth::{DeviceKind, SynthBuilder},
-    };
-    let config = serde_json::from_slice(&worker::asset(&mut args, true)?.1)?;
-    let tokenizer = tokenizer(&worker::asset(&mut args, true)?.1, &config)?;
-    let weights = worker::asset(&mut args, false)?.0;
-    let voice = worker::asset(&mut args, false)?.0;
-    ensure!(args.next().is_none(), "Unexpected Phonon resource");
-    let synth = SynthBuilder::new(config, weights, Lang::En)
-        .device(DeviceKind::Cpu)
-        .tokenizer(Box::new(tokenizer))
-        .add_voice("speaker", voice)
-        .voice("speaker")
-        .build()?;
+fn phonon_model(
+    config: &[u8],
+    tokens: &[u8],
+    weights: &std::path::Path,
+    speaker: &std::path::Path,
+) -> Result<Generator> {
+    use ptts::loader;
+
+    let config = serde_json::from_slice(config)?;
+    let tokenizer = tokenizer(tokens, &config)?;
+    let weights = loader::load_weights::<Cpu>(weights, &CPU)?;
+    let model = TTSModel::load(&weights, Box::new(tokenizer), &config, &Default::default())?;
+    let emb = loader::load_voice_emb(
+        speaker,
+        config.embeddings_ext.as_deref(),
+        model.speaker_proj(),
+        &CPU,
+    )?;
     ensure!(
-        synth.sample_rate() == 24000,
-        "Unexpected Phonon sample rate"
+        model.sample_rate() == 24000 && model.mimi.frame_rate == FRAME_RATE,
+        "Unexpected Phonon codec"
     );
+    let mut voice = model.init_flow_lm_state(1, model.voice_prompt_len(emb.dim(1usize)?))?;
+    voice.flow_lm_state.conditions =
+        loader::load_conditions(&weights, &config, &Default::default())?;
+    weights.check_all_used_with_ignore(loader::is_unused_by_tts_model)?;
+    model.prompt_audio(&mut voice, &emb)?;
+    Ok(Generator {
+        model,
+        voice: voice.flow_lm_state,
+        phonon: true,
+    })
+}
+
+fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let reader = phonon_model(
+        &worker::asset(&mut args, true)?.1,
+        &worker::asset(&mut args, true)?.1,
+        &worker::asset(&mut args, false)?.0,
+        &worker::asset(&mut args, false)?.0,
+    )?;
+    ensure!(args.next().is_none(), "Unexpected Phonon resource");
     worker::serve(protocol::PHONON, MAX_TEXT_BYTES, |input, job| {
-        let stream = synth.stream(std::str::from_utf8(input)?)?;
-        phonon_audio(stream, |samples| {
+        let mut rng = NormalRng::new(0.3, PHONON_SEED)?;
+        for chunk in text::phonon(reader.tokenizer()?, std::str::from_utf8(input)?)? {
+            let emit = phonon_audio(|samples| {
+                ensure!(!job.cancelled(), "Cancelled");
+                for block in samples.chunks(FRAME_BYTES / 2) {
+                    send(job, block)?;
+                }
+                Ok(())
+            });
+            let result = reader.generate(&chunk, &mut rng, emit);
             if job.cancelled() {
-                return Ok(false);
+                return Ok(());
             }
-            for block in samples.chunks(FRAME_BYTES / 2) {
-                send(job, block)?;
-            }
-            Ok(true)
-        })
+            result?;
+        }
+        Ok(())
     })
 }
 
@@ -361,16 +404,50 @@ mod tests {
         samples[33600..33840].fill(-0.0011);
         for (end, keep) in [(48000, 33840 + 2880), (72000, 72000 - 24000)] {
             let mut spoken = Vec::new();
-            let frames = samples[..end].chunks(1920).map(|frame| Ok(frame.to_vec()));
-            phonon_audio(frames, |frame| {
+            let mut push = phonon_audio(|frame| {
                 if spoken.is_empty() {
                     assert_eq!(frame, &samples[..1920]);
                 }
                 spoken.extend_from_slice(frame);
-                Ok(true)
-            })?;
+                Ok(())
+            });
+            for frame in samples[..end].chunks(1920) {
+                push(frame)?;
+            }
+            drop(push);
             assert_eq!(spoken, &samples[..keep]);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BOUBOU_TEST_PHONON and BOUBOU_TEST_PHONON_SPEAKER (The Thing Under the Stairs)"]
+    fn phonon_requires_eos_and_emits_the_tail_even_on_the_boundary() -> Result<()> {
+        let dir = std::path::PathBuf::from(env::var("BOUBOU_TEST_PHONON")?);
+        let reader = phonon_model(
+            &std::fs::read(dir.join("config.json"))?,
+            &std::fs::read(dir.join("tokenizer.json"))?,
+            &dir.join("model.safetensors"),
+            std::path::Path::new(&env::var("BOUBOU_TEST_PHONON_SPEAKER")?),
+        )?;
+        let text = "Soft, clean, blue, green, left, right, stop, bright, open, close, dark, young, brave, live, free, slow, calm, now, drive, sleep, stay beside the window.";
+        let mut chunks = text::phonon(reader.tokenizer()?, text)?;
+        assert_eq!(chunks.len(), 1);
+        let chunk = &mut chunks[0];
+        let read = |chunk: &Chunk| -> Result<usize> {
+            let mut frames = 0;
+            reader.generate(chunk, &mut NormalRng::new(0.3, PHONON_SEED)?, |_| {
+                frames += 1;
+                Ok(())
+            })?;
+            Ok(frames)
+        };
+        let frames = read(chunk)?;
+        assert!(frames > ptts::plan::frame_budget(chunk.tokens.len(), FRAME_RATE));
+        chunk.frame_budget = frames - chunk.frames_after_eos;
+        assert_eq!(read(chunk)?, frames);
+        chunk.frame_budget -= 1;
+        assert!(read(chunk).is_err());
         Ok(())
     }
 

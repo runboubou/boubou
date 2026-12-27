@@ -220,6 +220,79 @@ fn queued_audio_corrections_invalidate_a_pending_count_and_rebuild_the_exact_nex
 }
 
 #[test]
+fn only_a_deliberate_stop_marks_an_unheard_request_in_the_next_prompt() {
+    for (mode, stopped) in [
+        (Mode::Public, true),
+        (Mode::Game, true),
+        (Mode::Game, false),
+    ] {
+        let d = Driver::new(mode, all());
+        let id = d.insert("old request");
+        let (job, _) = d.begin(json!({}));
+        let cancel = if mode == Mode::Game {
+            crate::audio::gaps::cancel(stopped)
+        } else {
+            json!({"type":"response.cancel","event_id":"client-42"})
+        };
+        done(&d.send(cancel), "cancelled");
+        assert!(
+            d.finish(&job, ResultPart::Text("Too late".into()))
+                .is_empty()
+        );
+        let retrieved = d.send(json!({"type":"conversation.item.retrieve","item_id":id}));
+        assert_eq!(
+            history::text(&find(&retrieved, "conversation.item.retrieved")["item"]),
+            "old request"
+        );
+        d.insert("new request");
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(messages.first(), Some(&"old request"));
+        assert_eq!(messages.last(), Some(&"new request"));
+        assert_eq!(messages.len(), if stopped { 3 } else { 2 });
+        if stopped {
+            assert!(messages[1].contains("cancelled"));
+        }
+    }
+}
+
+#[test]
+fn an_explicit_retry_after_a_stop_answers_the_original_request() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("retry");
+    d.begin(json!({}));
+    done(&d.cancel(), "cancelled");
+    let (g, p) = d.begin(json!({"output_modalities":["text"]}));
+    assert_eq!(contents(&p), ["retry"]);
+    d.finish(&g, ResultPart::Text("answer".into()));
+    done(
+        &d.finish(&g, ResultPart::Finished(Finish::Stop)),
+        "completed",
+    );
+    d.insert("next");
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["retry", "answer", "next"]);
+}
+
+#[test]
+fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("old");
+    let (g, _) = d.begin(json!({}));
+    let (voice, item) = d.read(&g, "Not played.");
+    d.finish(&voice, ResultPart::Pcm(vec![12; 24000]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    heard(&d, &item, 0);
+    d.insert("next");
+    let (_, p) = d.begin(json!({}));
+    let messages = contents(&p);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0], "old");
+    assert!(messages[1].contains("cancelled"));
+    assert_eq!(messages[2], "next");
+}
+
+#[test]
 fn late_offset_after_cancellation_can_replace_the_estimate_but_never_add_unsent_text() {
     let d = Driver::new(Mode::Public, all());
     d.insert("committed");
@@ -233,9 +306,17 @@ fn late_offset_after_cancellation_can_replace_the_estimate_but_never_add_unsent_
     d.finish(&voice, ResultPart::Pcm(vec![50; 24000]));
     d.finish(&voice, ResultPart::Spoken);
     done(&d.cancel(), "cancelled");
+    heard(&d, item, 0);
+    d.insert("follow-up");
+    assert!(
+        d.session.0.borrow().history.messages(0, None)[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled")
+    );
     heard(&d, item, 1000);
     let (_, p) = d.begin(json!({}));
-    assert_eq!(contents(&p), ["committed", "First line."]);
+    assert_eq!(contents(&p), ["committed", "First line.", "follow-up"]);
 }
 
 #[test]
@@ -488,6 +569,39 @@ fn an_app_line_queues_without_shortening_the_reply_still_playing() {
     done(&d.finish(&voice, ResultPart::Spoken), "completed");
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["Still playing."]);
+}
+
+#[test]
+fn a_cancelled_text_reply_reports_only_delivered_deltas() {
+    for visible in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        let (g, _) = d.begin(json!({"output_modalities":["text"]}));
+        d.updates
+            .send((g, ResultPart::Text("你好".into())))
+            .unwrap();
+        assert_eq!(
+            d.session.read().unwrap().unwrap().event["type"],
+            "response.output_item.added"
+        );
+        if visible {
+            assert_eq!(
+                find(&d.take(), "response.output_text.delta")["delta"],
+                "你好"
+            );
+        }
+        let events = d.cancel();
+        let expected = if visible { "你好" } else { "" };
+        assert_eq!(find(&events, "response.output_text.done")["text"], expected);
+        assert_eq!(
+            find(&events, "response.content_part.done")["part"]["text"],
+            expected
+        );
+        assert_eq!(
+            done(&events, "cancelled")[0]["content"][0]["text"],
+            expected
+        );
+        assert!(events.iter().all(|e| e.event.get("delta").is_none()));
+    }
 }
 
 #[test]

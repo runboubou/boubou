@@ -54,6 +54,8 @@ fn a_service_checks_its_port_and_key_before_its_models() {
         &["--headless"][..],
         &["--apis", "speech"],
         &["--apis", "speech,transcription"],
+        &["--apis", "realtime"],
+        &["--apis", "detection,realtime,transcription"],
     ] {
         checks_port_and_key(options);
     }

@@ -15,6 +15,7 @@ struct Driver {
     session: Session,
     work: mpsc::Receiver<jobs::Slot>,
     updates: mpsc::Sender<Update>,
+    scores: mpsc::Sender<Update>,
 }
 
 fn all() -> Selection {
@@ -55,12 +56,14 @@ fn contents(prompt: &Prompt) -> Vec<&str> {
 
 impl Driver {
     fn new(mode: Mode, selection: Selection) -> Self {
-        let (jobs, work, updates) = jobs::controlled();
+        let (scores, detections) = mpsc::channel();
+        let (jobs, work, updates) = jobs::controlled(detections);
         let session = Session::new(selection, mode, jobs);
         let driver = Self {
             session,
             work,
             updates,
+            scores,
         };
         let created = driver.take();
         let session = &find(&created, "session.created")["session"];
@@ -88,7 +91,12 @@ impl Driver {
     }
 
     fn finish(&self, id: &Job, part: ResultPart) -> Vec<Event> {
-        self.updates.send((id.clone(), part)).unwrap();
+        let sender = if matches!(part, ResultPart::Scores(..)) {
+            &self.scores
+        } else {
+            &self.updates
+        };
+        sender.send((id.clone(), part)).unwrap();
         self.take()
     }
 

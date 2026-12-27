@@ -129,45 +129,84 @@ pub struct Moved {
     pub kept: Vec<String>,
 }
 
-/// Moves each voice from `from` to `to` whole, its recording before its words, and never over a
-/// file `to` already has. Files that are no voice's, and hidden ones, stay.
+/// Move only complete voices and recordings awaiting transcription. A conflict
+/// with either filename keeps the entire entry at its original location.
 fn gather(from: &Path, to: &Path) -> Result<Moved> {
     let mut found = Moved::default();
-    let Ok(entries) = fs::read_dir(from) else {
-        return Ok(found);
+    let absent = |path: &Path| {
+        path.symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     };
+    if absent(from) {
+        return Ok(found);
+    }
     owned_folder(from)?;
-    if fs::canonicalize(from).ok() == fs::canonicalize(to).ok() {
+    if same(from, to) {
         return Ok(found);
     }
-    let mut voices: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some((stem, extension)) = parts(&path)
-            && matches!(extension.as_str(), "wav" | "json")
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
-        {
-            voices.entry(stem).or_default().push(path);
-        }
-    }
-    if voices.is_empty() {
-        return Ok(found);
-    }
-    create_folder(to)?;
-    for (stem, mut files) in voices {
-        let target = |file: &PathBuf| to.join(file.file_name().unwrap_or_default());
-        if files
-            .iter()
-            .any(|file| target(file).symlink_metadata().is_ok())
-        {
-            found.kept.push(stem);
+    let library = scan(from);
+    let pairs = library
+        .voices
+        .into_iter()
+        .map(|v| (v.name, Some(v.revision)));
+    let recordings = library.unheard.into_iter().map(|name| (name, None));
+    for (name, revision) in pairs.chain(recordings).collect::<BTreeMap<_, _>>() {
+        let audio = format!("{name}.wav");
+        let metadata = format!("{name}.json");
+        // A link or directory in place of the words is not a dropped WAV.
+        if revision.is_none() && !absent(&from.join(&metadata)) {
             continue;
         }
-        files.sort_by_key(|file| parts(file).is_some_and(|(_, extension)| extension == "json"));
-        for file in &files {
-            move_file(file, &target(file))?;
+        if !absent(&to.join(&audio)) || !absent(&to.join(&metadata)) {
+            found.kept.push(name);
+            continue;
         }
-        found.moved.push(stem);
+        let wav = read_file(&from.join(&audio))?;
+        let words = if let Some(revision) = revision {
+            inspect::check_names(from, &name)?;
+            let raw = read_file(&from.join(&metadata))?;
+            let voice = Voice::from_words(name.clone(), &raw, &digest(&wav))?;
+            ensure!(voice.revision == revision, CHANGED);
+            Some(raw)
+        } else {
+            check_recording(&wav)?;
+            None
+        };
+        let mut files = vec![(audio.as_str(), Some(wav.as_slice()))];
+        if let Some(raw) = &words {
+            files.push((metadata.as_str(), Some(raw)));
+        }
+        let verify = |dir: &Path| -> Result<()> {
+            owned_folder(dir)?;
+            ensure!(read_file(&dir.join(&audio))? == wav, CHANGED);
+            if let Some(raw) = &words {
+                ensure!(read_file(&dir.join(&metadata))? == *raw, CHANGED);
+            }
+            Ok(())
+        };
+        edit_files(to, &files, false, |_| Ok(()))?;
+        let delete = [(audio.as_str(), None), (metadata.as_str(), None)];
+        let delete = &delete[..files.len()];
+        // Even during rollback, recheck both copies after taking the
+        // directory lock and again before discarding the displaced files.
+        let discard = |folder: &Path, backup: &Path| {
+            edit_files(folder, delete, false, |dir| {
+                verify(dir)?;
+                verify(backup)?;
+                if folder == from && words.is_none() {
+                    ensure!(
+                        absent(&from.join(&metadata)) && absent(&to.join(&metadata)),
+                        CHANGED
+                    );
+                }
+                Ok(())
+            })
+        };
+        if let Err(error) = discard(from, to) {
+            discard(to, from)?;
+            return Err(error);
+        }
+        found.moved.push(name);
     }
     Ok(found)
 }
@@ -298,9 +337,7 @@ fn edit(
     words: Option<&Value>,
     replace: Option<&str>,
 ) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     ensure!(named(name) && !built_in(name), "Choose a local voice name.");
-    owned_folder(folder)?;
     let audio = format!("{name}.wav");
     let metadata = format!("{name}.json");
     let deleting = words.is_none();
@@ -320,24 +357,39 @@ fn edit(
         Ok(())
     };
 
+    let raw = words.map(Value::to_string);
+    let mut files = Vec::new();
+    if deleting || wav.is_some() {
+        files.push((audio.as_str(), wav));
+    }
+    files.push((metadata.as_str(), raw.as_deref().map(str::as_bytes)));
+    edit_files(folder, &files, swap, verify)
+}
+
+/// Publish the selected files together, or stage their removal for absent content.
+/// Verify the originals before the edit and the displaced files before discarding them.
+fn edit_files(
+    folder: &Path,
+    changes: &[(&str, Option<&[u8]>)],
+    swap: bool,
+    verify: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    owned_folder(folder)?;
     let directory = fs::File::open(folder)?;
     let stage = folder.join(temporary_name()?);
     fs::DirBuilder::new().mode(0o700).create(&stage)?;
-    let raw = words.map(Value::to_string);
     let mut files = Vec::new();
     let mut published = 0;
     let result = (|| {
-        for (file, content) in [
-            (&audio, wav),
-            (&metadata, raw.as_deref().map(str::as_bytes)),
-        ] {
+        for &(file, content) in changes {
             let path = folder.join(file);
             let part = stage.join(file);
             if let Some(content) = content {
                 new_file(&part, |out| Ok(out.write_all(content)?))?;
                 let inode = part.symlink_metadata()?.ino();
                 files.push((part, path, Some((inode, content))));
-            } else if deleting {
+            } else {
                 files.push((path, part, None));
             }
         }
@@ -1076,11 +1128,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn moving_a_library_takes_only_its_voices_and_untranscribed_recordings() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let source = TestDir::new("source");
+        let target = TestDir::new("target");
+        let (from, to) = (&source.0, &target.0);
+        keep(from, "voice", "en");
+        let words = br#"{ "language": "en", "text": "Hello.", "extra": true }"#;
+        fs::write(from.join("voice.json"), words)?;
+        fs::copy(from.join("voice.wav"), from.join("pending.wav"))?;
+        fs::write(from.join("notes.json"), b"{}")?;
+        fs::write(from.join("other.wav"), b"not a recording")?;
+        keep(from, "invalid", "en");
+        fs::write(from.join("invalid.json"), b"{}")?;
+        keep(from, "taken", "en");
+        symlink("missing", to.join("taken.json"))?;
+        let moved = gather(from, to)?;
+        assert_eq!(moved.moved, ["pending", "voice"]);
+        assert_eq!(moved.kept, ["taken"]);
+        assert_eq!(fs::read(to.join("voice.json"))?, words);
+        assert_eq!(fs::read_link(to.join("taken.json"))?, Path::new("missing"));
+        assert_eq!(
+            files(to),
+            ["pending.wav", "taken.json", "voice.json", "voice.wav"]
+        );
+        assert_eq!(
+            files(from),
+            [
+                "invalid.json",
+                "invalid.wav",
+                "notes.json",
+                "other.wav",
+                "taken.json",
+                "taken.wav"
+            ]
+        );
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn locked_words_restore_the_original_after_a_confirmed_swap_fails() -> Result<()> {
+    fn locked_words_restore_the_original_after_failed_replacement_and_relocation() -> Result<()> {
         use std::os::fd::AsRawFd;
         let dir = TestDir::new("swap");
+        let target = TestDir::new("relocate");
         let folder = &dir.0;
         keep(folder, "me", "en");
         let original = scan(folder).voices.pop().unwrap();
@@ -1097,13 +1189,19 @@ mod tests {
             &words,
             Some(&original.revision),
         );
+        let relocation = gather(folder, &target.0);
         assert_eq!(lock(0), 0);
+        assert!(relocation.is_err());
+        assert!(files(&target.0).is_empty());
         assert_eq!(
             result.unwrap_err().downcast::<io::Error>()?.kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(files(folder), ["me.json", "me.wav"]);
         assert_eq!(scan(folder).voices, [original]);
+        assert_eq!(gather(folder, &target.0)?.moved, ["me"]);
+        assert!(files(folder).is_empty());
+        assert_eq!(scan(&target.0).voices.len(), 1);
         Ok(())
     }
 

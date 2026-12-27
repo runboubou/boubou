@@ -34,8 +34,12 @@ cargo build --locked --release -p boubou -p boubou-llama \
 ```
 
 The service listens on loopback port 2682 and loads no models at startup.
-Use `--apis speech,transcription` to offer just those file operations, or
-name one of them. On macOS and Linux, `--headless --lan` allows authenticated
+Use `--apis` with any comma-separated selection of `speech`, `transcription`,
+`detection` and `realtime`. For example, `--apis realtime,transcription` offers
+Realtime with all its stages and separate file transcription. Only an
+unrestricted service accepts private voices.
+
+On macOS and Linux, `--headless --lan` allows authenticated
 HTTPS and WSS on a private network. Use `--require-key` to require the key
 for all local clients as well. The Unix default trusts native loopback clients,
 including other local users. Browser clients always need the key.
@@ -84,7 +88,7 @@ unsupported voice or a busy worker never changes the selection.
 | Speech | `supertonic:3` | `onnxruntime` | Multilingual speech, default `M1` |
 | Speech | `kokoro:82m` | `onnxruntime` | Each voice lists its own languages |
 | Speech | `kitten-tts:mini-0.8` and other listed Kitten checkpoints | `onnxruntime` | English speech |
-| Speech | `chattts:en` | `onnxruntime` | English speech |
+| Speech | `chattts:en` | `onnxruntime` | English and Mandarin Chinese, including mixed text, voice `314` |
 | Speech | `qwen3-tts:0.6b-customvoice` and `qwen3-tts:1.7b-customvoice` | `candle` | Incremental speech with a stock voice |
 | Speech | `omnivoice:0.6b` | `candle` | Stock voice |
 | Private speech | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech using a temporary grant |
@@ -103,7 +107,7 @@ bindings finish synthesis first. Live WAV sizes are `0xffffffff`.
 Require the final HTTP chunk
 before treating a stream as complete.
 
-Transcription accepts WAV, FLAC, MP3 and Ogg Vorbis up to 25 MiB and
+Transcription accepts WAV, FLAC, MP3 and Ogg (Vorbis or Opus) up to 25 MiB and
 600 seconds. Omit `language` for automatic detection among the binding's
 `automatic_language_codes`. For a hint, send one of its `language_codes`.
 An empty list means the binding takes no hint.
@@ -129,6 +133,12 @@ model. BouBou checks credentials, model selection and physical memory
 before upgrading. Downloads and loading happen after the upgrade.
 Wait for `session.created` and check the models and backends in its
 `session` object. Reconnect to change them.
+
+With `tts`, add `voice=marius` to open directly with that built-in voice.
+Choose an ID from `GET /v1/audio/voices` for the selected model and backend.
+Omitting `voice` requires the default voice. An offline session fails if
+that voice is missing. Check `session.audio.output.voice` in `session.created`.
+Use `session.update` to select another voice on the same backend.
 
 During startup the service answers pings and queues at most 64 data messages
 totaling up to 64 KiB. Overflow closes the connection with code 1009.
@@ -183,7 +193,12 @@ the first turn. An invalid update leaves the previous settings in effect.
   `conversation.item.truncate` with `item_id`, `content_index: 0` and the
   actual `audio_end_ms`, including zero for unplayed items. A correction
   can follow cancellation. Within a sentence, the last whole word is an
-  estimate. Committed user input survives cancellation.
+  estimate. Committed user input survives cancellation. If the user stops
+  a spoken reply before hearing a word, the next question carries a note
+  that the previous request was cancelled. A direct retry skips the note.
+  While the user is speaking, cancellation defaults to a continuation.
+  Use `stopped: true` on `response.cancel` for a deliberate stop during
+  speech, or `stopped: false` to cancel without marking the request.
 - **Use tools.** Supply function definitions in `session.tools` alongside
   instructions and voice. Set `tool_choice` to `"auto"`, `"none"`,
   `"required"` or a named function. Act only on calls from a completed

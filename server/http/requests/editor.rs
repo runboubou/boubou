@@ -30,7 +30,7 @@ pub fn edit_voices(
         require_key: true,
         identity: None,
         runtime: runtime.clone(),
-        files: None,
+        apis: None,
         editor: Some(Editor {
             folder: Mutex::new(folder.into()),
             attention: Mutex::default(),
@@ -106,6 +106,7 @@ impl Request<'_, '_> {
                     client: &visitor,
                     permission: &native::Permission::Preview(voice),
                     cancelled: &self.desk.closing,
+                    started: false,
                 };
                 let size = audio.len() + 44;
                 write!(

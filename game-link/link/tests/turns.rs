@@ -206,14 +206,13 @@ fn a_new_turn_can_race_response_created_without_losing_its_reply() {
 }
 
 #[test]
-fn only_the_users_own_stop_is_marked_for_the_runner() {
-    let stop = [Some("boubou-stopped")];
+fn only_a_deliberate_stop_cancels_the_unheard_request() {
     for (end, expected) in [
-        ("hold", &stop[..]),
-        ("cancel", &stop),
-        ("turn", &[None]),
-        ("event", &[None]),
-        ("status", &[None]),
+        ("hold", true),
+        ("cancel", true),
+        ("turn", false),
+        ("event", false),
+        ("status", false),
     ] {
         let mut game = Game::new(vec![FOLLOW_CALL]);
         game.turn("g1", 1, "Follow me.");
@@ -232,9 +231,9 @@ fn only_the_users_own_stop_is_marked_for_the_runner() {
         game.link.read(&game.file, game.now);
         let cancels: Vec<_> = (game.link.out.runner.iter())
             .filter(|event| event["type"] == "response.cancel")
-            .map(|event| event["event_id"].as_str())
+            .map(|event| event["stopped"].as_bool())
             .collect();
-        assert_eq!(cancels, expected, "{end}");
+        assert_eq!(cancels, [Some(expected)], "{end}");
     }
 }
 

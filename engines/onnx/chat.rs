@@ -1,10 +1,10 @@
-//! ChatTTS 0.2.5 (2Noise/ChatTTS) English reading with one built-in speaker,
+//! ChatTTS 0.2.5 (2Noise/ChatTTS) English and Mandarin with one built-in speaker,
 //! through the LiveBabel int8 ONNX export: a GPT prefill graph, a one-step
 //! GPT decode graph with a 20-layer key/value cache, the DVAE decoder and the
 //! Vocos backbone, whose spectrum this module inverts.
 //!
-//! Each sentence is one isolated turn of `Chat.infer` with
-//! `skip_refine_text=True`, the default `InferCodeParams` and `spk_emb` set.
+//! Each piece is one isolated turn of `Chat.infer` with
+//! `skip_refine_text=True` and `spk_emb` set.
 //! The export has no text head and no DVAE encoder, so the refine-text stage
 //! and the reference's reuse of the first sentence's audio as a prompt for
 //! later sentences cannot run. Every sentence uses the same speaker vector.
@@ -19,8 +19,11 @@ use ort::{
     },
 };
 use rand::Rng;
+use regex::{Captures, Regex};
 use rustfft::{FftPlanner, num_complex::Complex};
+use std::{collections::HashMap, sync::LazyLock};
 use tokenizers::Tokenizer;
+use unicode_normalization::UnicodeNormalization;
 
 /// Vocos output rate. Samples are mono f32.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -41,6 +44,9 @@ const EOS: usize = CODES - 1;
 const TEXT_TOKENS: usize = 21_178;
 /// `max_position_embeddings` of the pinned GPT config.
 const MAX_POSITIONS: usize = 4096;
+/// With the int8 export, earlier EOS can cut a one-word reply down to
+/// the onset of its first syllable. Twenty codes span about 420 ms.
+const MIN_NEW: usize = 20;
 /// `InferCodeParams` defaults.
 const MAX_NEW: usize = 2048;
 const TEMPERATURE: f32 = 0.3;
@@ -138,17 +144,18 @@ pub struct Synthesizer {
     decoder: Session,
     vocos: Session,
     tokenizer: Tokenizer,
+    homophones: HashMap<char, char>,
     speaker: Vec<f32>,
     /// `[Stts][spk_emb][speed_5]` before the text and `[Ptts]` after it.
     head: [i64; 3],
+    pause: i64,
     tail: i64,
 }
 
 impl Synthesizer {
     /// Takes gpt_prefill.int8.onnx, gpt_decode.int8.onnx, decoder.int8.onnx,
-    /// vocos.int8.onnx and 2Noise/ChatTTS asset/tokenizer/tokenizer.json in
-    /// that order. Each graph's bytes are released once ONNX Runtime holds
-    /// its copy.
+    /// vocos.int8.onnx, the 2Noise tokenizer and the homophone map in that
+    /// order. Release each graph's bytes once ONNX Runtime holds its copy.
     pub fn load(mut asset: impl FnMut() -> Result<Vec<u8>>) -> Result<Self> {
         let prefill = graph("ChatTTS prefill", &asset()?, PREFILL)?;
         let decode = graph("ChatTTS decode", &asset()?, DECODE)?;
@@ -173,6 +180,7 @@ impl Synthesizer {
                 .with_context(|| format!("ChatTTS tokenizer lacks {token}"))
         };
         let head = [id("[Stts]")?, id("[spk_emb]")?, id("[speed_5]")?];
+        let pause = id("[uv_break]")?;
         let tail = id("[Ptts]")?;
         Ok(Self {
             prefill,
@@ -180,14 +188,15 @@ impl Synthesizer {
             decoder,
             vocos,
             tokenizer,
+            homophones: serde_json::from_slice(&asset()?)?,
             speaker: speaker(),
             head,
+            pause,
             tail,
         })
     }
 
-    /// Reads English text ("en", "eng" or a regional tag such as "en-US") as
-    /// mono samples at SAMPLE_RATE. Reject text without words.
+    /// Reads English and Mandarin, including mixed lines, as mono samples.
     /// Cancellation is checked at every decode step and yields no
     /// samples. A sentence that does not finish within MAX_NEW codes fails.
     pub fn synthesize(
@@ -197,25 +206,31 @@ impl Synthesizer {
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<f32>> {
         let primary = language.split(['-', '_']).next().unwrap_or_default();
+        let chinese = primary.eq_ignore_ascii_case("zh");
         ensure!(
-            primary.eq_ignore_ascii_case("en") || primary.eq_ignore_ascii_case("eng"),
-            "ChatTTS English cannot read language {language:?}"
+            chinese || primary.eq_ignore_ascii_case("en") || primary.eq_ignore_ascii_case("eng"),
+            InvalidInput
         );
         let mut samples = Vec::new();
-        for sentence in sentences(&crate::english::normalize(text))? {
-            // The added tokens are looked up, never parsed from the text,
-            // which `clean` limits to letters, spaces, commas and periods.
+        for sentence in sentences(text, chinese, &self.homophones)? {
             let encoding = self
                 .tokenizer
                 .encode(sentence.as_str(), false)
                 .map_err(|e| anyhow!("ChatTTS tokenizer failed: {e}"))?;
             let mut ids = self.head.to_vec();
-            ids.extend(encoding.get_ids().iter().map(|&id| i64::from(id)));
+            // Only the reader can add the refiner's pause token.
+            for (&id, token) in encoding.get_ids().iter().zip(encoding.get_tokens()) {
+                match token.as_str() {
+                    "[UNK]" => bail!(InvalidInput),
+                    "." | "。" | "，" => ids.push(self.pause),
+                    _ => (),
+                }
+                ids.push(i64::from(id));
+            }
             ids.push(self.tail);
             let Some(hiddens) = self.hiddens(&ids, &cancelled)? else {
                 return Ok(Vec::new());
             };
-            ensure!(!hiddens.is_empty(), "ChatTTS returned no audio");
             samples.extend(self.audio(&hiddens)?);
         }
         Ok(samples)
@@ -258,7 +273,7 @@ impl Synthesizer {
                 return Ok(None);
             }
             ensure!(logits.iter().all(|v| v.is_finite()), "Invalid audio logits");
-            let next = sample(&logits, &codes, step == 0, &mut rng);
+            let next = sample(&logits, &codes, step < MIN_NEW, &mut rng);
             if next.contains(&(EOS as i64)) {
                 return Ok(Some(hiddens));
             }
@@ -334,45 +349,110 @@ fn speaker() -> Vec<f32> {
     values.iter().map(|&b| f32::from_le_bytes(b)).collect()
 }
 
-/// Cleaned sentences with at least one letter. `Chat.infer` splits at
-/// newlines if there are any, otherwise after a period and a space.
-fn sentences(text: &str) -> Result<Vec<String>> {
-    let mut parts = Vec::new();
-    if text.contains('\n') {
-        parts.extend(text.split('\n'));
-    } else {
-        let (mut start, mut previous) = (0, None);
-        for (i, c) in text.char_indices() {
-            if previous == Some('.') && c.is_whitespace() {
-                parts.push(&text[start..i + c.len_utf8()]);
-                start = i + c.len_utf8();
-            }
-            previous = Some(c);
-        }
-        parts.push(&text[start..]);
-    }
+fn han(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// Keep short clauses together so a one-word opener has enough context.
+/// The 256-byte limit only bounds grouping. It never truncates a sentence.
+fn sentences(text: &str, chinese: bool, homophones: &HashMap<char, char>) -> Result<Vec<String>> {
     let mut sentences = Vec::new();
-    for part in parts {
-        let part = clean(part)?;
-        if part.contains(|c: char| c.is_ascii_alphabetic()) {
-            sentences.push(part);
+    for line in text.lines() {
+        let mut group = String::new();
+        let mut period = false;
+        for part in line.split_inclusive(|c: char| {
+            let end = c == '。' || period && c.is_whitespace();
+            period = c == '.';
+            end
+        }) {
+            let zh = chinese || part.contains(han);
+            let normalized = if zh {
+                mandarin(part, homophones)
+            } else {
+                crate::english::normalize(part)
+            };
+            let part = clean(&normalized, zh)?;
+            if !part.contains(char::is_alphabetic) {
+                continue;
+            }
+            if !group.is_empty() && group.len() + part.len() > 256 {
+                sentences.push(std::mem::take(&mut group));
+            }
+            group.push_str(&part);
+        }
+        if !group.is_empty() {
+            sentences.push(group);
         }
     }
     ensure!(!sentences.is_empty(), InvalidInput);
     Ok(sentences)
 }
 
-/// The 0.2.5 Normalizer for English without a registered normalizer: keep
-/// letters, spaces, commas and periods, turn clause punctuation into commas
-/// and `!` into a period, and drop quotes and other punctuation. Text the
-/// reference would silently lose (digits, symbols, other scripts) is
-/// rejected. Dashes become commas like `-`, where the reference drops them.
-fn clean(text: &str) -> Result<String> {
+/// The original normalizer drops digits in Chinese. Keep years, codes and
+/// long strings as individual digits, and read ordinary quantities by place.
+fn mandarin(text: &str, homophones: &HashMap<char, char>) -> String {
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[-−]?([0-9]+)(?:\.([0-9]+))?(%)?").unwrap());
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    let digit = |d: u8| DIGITS[usize::from(d - b'0')];
+    let text: String = text
+        .nfkc()
+        .map(|c| homophones.get(&c).copied().unwrap_or(c))
+        .collect();
+    NUMBER
+        .replace_all(&text, |n: &Captures| {
+            let integer = &n[1];
+            let full = n.get(0).unwrap();
+            let mut words = String::new();
+            if full.as_str().starts_with(['-', '−']) {
+                let range = text[..full.start()].ends_with(|c: char| c.is_ascii_alphanumeric());
+                words.push(if range { ',' } else { '负' });
+            }
+            if n.get(3).is_some() {
+                words.push_str("百分之");
+            }
+            if integer.starts_with('0')
+                || integer.len() > 4
+                || integer.len() == 4 && text[full.end()..].starts_with('年')
+            {
+                words.extend(integer.bytes().map(digit));
+            } else {
+                let mut zero = false;
+                for (i, d) in integer.bytes().enumerate() {
+                    if d == b'0' {
+                        zero = true;
+                        continue;
+                    }
+                    if zero {
+                        words.push('零');
+                        zero = false;
+                    }
+                    let place = integer.len() - i - 1;
+                    if !(i == 0 && d == b'1' && place == 1) {
+                        words.push(digit(d));
+                    }
+                    words.push_str(["", "十", "百", "千"][place]);
+                }
+            }
+            if let Some(fraction) = n.get(2) {
+                words.push('点');
+                words.extend(fraction.as_str().bytes().map(digit));
+            }
+            words
+        })
+        .into_owned()
+}
+
+/// Match the punctuation used by the model. Refuse unsupported scripts
+/// instead of silently dropping words or interpreting control tokens.
+fn clean(text: &str, zh: bool) -> Result<String> {
     text.chars()
         .filter_map(|c| match c {
-            'A'..='Z' | 'a'..='z' | ',' | '.' => Some(Ok(c)),
-            ':' | ';' | '(' | ')' | '<' | '>' | '-' | '–' | '—' => Some(Ok(',')),
-            '!' => Some(Ok('.')),
+            'A'..='Z' | 'a'..='z' | '、' | '。' => Some(Ok(c)),
+            c if han(c) => Some(Ok(c)),
+            ',' | ':' | ';' | '(' | ')' | '<' | '>' | '-' | '–' | '—' | '【' | '】' | '『'
+            | '』' | '「' | '」' | '《' | '》' => Some(Ok(if zh { '，' } else { ',' })),
+            '.' | '!' => Some(Ok(if zh { '。' } else { '.' })),
             c if c.is_whitespace() => Some(Ok(' ')),
             '?' | '\'' | '"' | '‘' | '’' | '“' | '”' | '[' | ']' | '{' | '}' | '…' => {
                 None
@@ -382,16 +462,19 @@ fn clean(text: &str) -> Result<String> {
         .collect()
 }
 
-/// One code per codebook from `logits` [1, CODES, VQ]. The first step cannot
-/// end: the reference regenerates until it does not, and since the prefill is
-/// deterministic and the codebooks are drawn independently, that is the same
-/// as removing the end code after the warpers, which always keep 3 codes.
-fn sample(logits: &[f32], codes: &[[i64; VQ]], first: bool, rng: &mut impl Rng) -> [i64; VQ] {
+/// One code per codebook from `logits` [1, CODES, VQ]. Apply the minimum
+/// length after the warpers, as in GPT.generate.
+fn sample(
+    logits: &[f32],
+    codes: &[[i64; VQ]],
+    suppress_end: bool,
+    rng: &mut impl Rng,
+) -> [i64; VQ] {
     let recent = &codes[codes.len().saturating_sub(PENALTY_WINDOW)..];
     std::array::from_fn(|q| {
         let mut row: Vec<f32> = (0..CODES).map(|code| logits[code * VQ + q]).collect();
         warp(&mut row, recent.iter().map(|c| c[q]));
-        if first {
+        if suppress_end {
             row[EOS] = f32::NEG_INFINITY;
         }
         draw(&row, rng) as i64
@@ -499,29 +582,39 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
-    fn text_is_split_and_cleaned_like_the_reference() -> Result<()> {
+    fn short_clauses_share_context_and_keep_both_languages_and_numbers() -> Result<()> {
+        let map = HashMap::from([('請', '请')]);
+        let sentences = |s: &str| super::sentences(s, false, &map);
         assert_eq!(
             sentences("Hello: world! Don't stop (now). Bye-bye")?,
-            ["Hello, world. Dont stop ,now,. ", "Bye,bye"]
+            ["hello, world. dont stop ,now,. bye,bye"]
         );
         // Newlines take precedence; parts without letters are skipped.
-        assert_eq!(sentences("One. Two\n\n ?\n“Three”")?, ["One. Two", "Three"]);
+        assert_eq!(sentences("One. Two\n\n ?\n“Three”")?, ["one. two", "three"]);
+        assert_eq!(
+            sentences("你好，世界。請说 Hello!")?,
+            ["你好，世界。请说 Hello。"]
+        );
+        assert_eq!(
+            sentences("2026年，下午3点15分，-5度，密码0142，折扣10.5%。")?,
+            ["二零二六年，下午三点十五分，负五度，密码零一四二，折扣百分之十点五。"]
+        );
+        let long = "请到门口等我。".repeat(20);
+        let parts = sentences(&long)?;
+        assert!(parts.len() > 1);
+        assert_eq!(parts.concat(), long);
         Ok(())
     }
 
     #[test]
     fn text_the_reference_would_lose_is_rejected() {
-        for text in [
-            "I have 3 cats.",
-            "Café.",
-            "你好",
-            "salt & pepper",
-            "[uv_break]",
-            "...",
-            "**Hello**",
-            "🙂",
-        ] {
-            assert!(sentences(text).unwrap_err().is::<InvalidInput>(), "{text}");
+        for text in ["你好こんにちは", "[uv_break]", "...", "**Hello**", "🙂"] {
+            assert!(
+                sentences(text, false, &HashMap::new())
+                    .unwrap_err()
+                    .is::<InvalidInput>(),
+                "{text}"
+            );
         }
     }
 
@@ -551,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_step_cannot_end() {
+    fn the_minimum_length_masks_only_the_end_code() {
         let mut logits = vec![0.0; CODES * VQ];
         logits[EOS * VQ..].fill(100.0);
         let mut rng = StdRng::seed_from_u64(314);
@@ -611,8 +704,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BOUBOU_TEST_CHATTTS with the four LiveBabel graphs, tokenizer.json and an ONNX Runtime library"]
-    fn reads_english_only_and_stops_when_cancelled() -> Result<()> {
+    #[ignore = "requires BOUBOU_TEST_CHATTTS with four LiveBabel graphs, tokenizer.json and homophones_map.json"]
+    fn reads_english_and_mandarin_and_stops_when_cancelled() -> Result<()> {
         let dir = std::path::PathBuf::from(std::env::var("BOUBOU_TEST_CHATTTS")?);
         let mut names = [
             "gpt_prefill.int8.onnx",
@@ -620,6 +713,7 @@ mod tests {
             "decoder.int8.onnx",
             "vocos.int8.onnx",
             "tokenizer.json",
+            "homophones_map.json",
         ]
         .into_iter();
         let mut tts = Synthesizer::load(|| Ok(std::fs::read(dir.join(names.next().unwrap()))?))?;
@@ -627,10 +721,21 @@ mod tests {
             .synthesize(&"a ".repeat(2048), "en", || false)
             .unwrap_err();
         assert!(error.is::<InvalidInput>());
-        let audio = tts.synthesize("Hello, world.", "en-US", || false)?;
-        let rate = SAMPLE_RATE as usize;
-        assert!(audio.len() > rate / 2 && audio.len() < 10 * rate);
-        assert!(audio.iter().all(|s| s.is_finite()));
+        for (line, language) in [
+            ("Hello, world.", "en-US"),
+            ("请在下午3点15分到达车站。", "zh"),
+            ("請說 Good morning。", "zh"),
+        ] {
+            let audio = tts.synthesize(line, language, || false)?;
+            let rate = SAMPLE_RATE as usize;
+            assert!(audio.len() > rate / 2 && audio.len() < 10 * rate);
+            assert!(audio.iter().all(|s| s.is_finite()));
+        }
+        assert!(
+            tts.synthesize("测试鿿。", "zh", || false)
+                .unwrap_err()
+                .is::<InvalidInput>()
+        );
         assert!(tts.synthesize("Bonjour.", "fr", || false).is_err());
         assert!(tts.synthesize("Hello.", "en", || true)?.is_empty());
         Ok(())

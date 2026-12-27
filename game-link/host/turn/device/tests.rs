@@ -221,6 +221,31 @@ fn a_reply_that_began_without_a_device_never_starts_in_the_middle() {
 }
 
 #[test]
+fn a_stop_while_opening_reports_only_speech_waiting_to_play() {
+    for retry in [false, true] {
+        let mut rig = rig();
+        rig.pass();
+        if retry {
+            rig.find(Err(PlaybackError::OutputUnavailable));
+            rig.say("text", 500);
+            // Its last piece is still in the reserve when the next look starts.
+            rig.say("text", 50);
+            rig.now += LOOK;
+            rig.done();
+        }
+        rig.whole("a", 500);
+        rig.say("b", 50);
+        assert!(rig.sink.opening());
+        let stopped = rig.queue.clear(&mut rig.sink).unwrap();
+        rig.find(Ok(FakeSink::default()));
+        assert_eq!(stopped, [heard("a", 0), heard("b", 0)]);
+        assert!(rig.sink.device().played.is_empty());
+        assert!(rig.sent.is_empty());
+        assert!(rig.queue.clear(&mut rig.sink).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn a_press_after_a_loss_reports_the_played_prefix_once() {
     let mut rig = rig().on();
     rig.say("a", 2_000);

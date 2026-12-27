@@ -66,7 +66,7 @@ fn refused_commands_and_options_leave_no_cache() {
         &["pull", "unknown-model"],
         &["doctor"],
         &["serve", "--lan"],
-        &["serve", "--apis", "realtime"][..],
+        &["serve", "--apis", "generation"],
         &["serve", "--voice", "alba"],
         &["serve", "--language", "en"],
     ] {

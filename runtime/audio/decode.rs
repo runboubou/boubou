@@ -36,7 +36,7 @@ mod resample;
 use resample::float_to_i16;
 pub(crate) type Resampler = resample::Resampler<TARGET_RATE>;
 
-/// Decodes a bounded, non-empty WAV, FLAC, MP3 or Ogg Vorbis recording to 16 kHz mono PCM16.
+/// Decodes a bounded, non-empty WAV, FLAC, MP3 or Ogg (Vorbis or Opus) recording to 16 kHz mono PCM16.
 pub fn decode(file: &[u8]) -> Result<Vec<i16>> {
     // Some codec readers assert on invalid container metadata before
     // returning a track. Reject that file without losing the request.
@@ -75,6 +75,9 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
     let track_id = track.id;
     let params = track.codec_params.clone();
     let codec = params.codec;
+    if codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+        return decode_opus(file, params.start_ts);
+    }
     let expected_n_frames = params.n_frames;
 
     if let Some(rate) = params.sample_rate {
@@ -196,6 +199,82 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
         total_frames > 0 && !out.is_empty(),
         "Audio input contains no audio frames"
     );
+    Ok(out)
+}
+
+// Symphonia recognizes Opus but cannot decode it. Ogg granules and pre-skip
+// always count 48 kHz samples, even when the encoder used another rate.
+fn decode_opus(file: &[u8], start_ts: u64) -> Result<Vec<i16>> {
+    use opus_pure::{MAX_PACKET_SAMPLES, OggOpusReader, OggPacket, OpusMSDecoder, Trim};
+
+    const RATE: u32 = 48_000;
+    let mut reader = OggOpusReader::new_strict(file)?;
+    let head = reader.head();
+    if head.input_sample_rate != 0 {
+        validate_rate(head.input_sample_rate)?;
+    }
+    let channels = usize::from(head.channel_count);
+    validate_channels(channels)?;
+    let mut decoder = OpusMSDecoder::new(RATE as i32, channels, head.mapping_family)?;
+    let layout = decoder.layout();
+    ensure!(
+        usize::from(head.stream_count) == layout.nb_streams
+            && usize::from(head.coupled_count) == layout.nb_coupled_streams
+            && (head.mapping_family == 0 || head.channel_mapping == layout.mapping),
+        "Unsupported Opus channel mapping"
+    );
+    for stream in decoder.streams_mut() {
+        stream.gain_q8 = i32::from(head.output_gain_q8);
+    }
+    let limit = MAX_SECONDS * u64::from(RATE) + u64::from(head.pre_skip);
+    let mut trim = Trim::new(head, RATE as i32, channels)?;
+    let mut resampler = Resampler::new(RATE);
+    let mut packet = OggPacket::default();
+    let mut block = vec![0.; MAX_PACKET_SAMPLES * channels];
+    let mut mono = Vec::new();
+    let mut out = Vec::new();
+    let start = i64::try_from(start_ts)?;
+    let mut total = 0;
+    let mut page_end = 0;
+    while reader.read_packet_into(&mut packet)? {
+        // Cropped streams can retain their original time base (RFC 7845 §4.5).
+        packet.page_granule = packet.page_granule.saturating_sub(start);
+        let end = u64::try_from(packet.page_granule)?;
+        ensure!(
+            end <= limit,
+            "Audio input exceeds the {MAX_SECONDS}-second limit"
+        );
+        // Only the final packet may contain padding past the page granule.
+        ensure!(
+            page_end == end || page_end == total,
+            "Invalid Ogg page duration"
+        );
+        page_end = end;
+        let n = decoder.decode(&packet.data, MAX_PACKET_SAMPLES, &mut block)?;
+        let next = total + n as u64;
+        ensure!(
+            next <= end || (packet.end_of_stream && total <= end),
+            "Invalid Opus duration"
+        );
+        total = next;
+        let pcm = trim.keep(&packet, &block[..n * channels]);
+        mono.clear();
+        mono.extend(
+            pcm.chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+        ensure!(
+            mono.iter().all(|s| s.is_finite()),
+            "Non-finite Opus samples"
+        );
+        resampler.push(&mono, &mut out);
+    }
+    ensure!(
+        page_end <= total && reader.into_inner().is_empty(),
+        "Invalid Ogg Opus stream"
+    );
+    resampler.finish(&mut out);
+    ensure!(!out.is_empty(), "Audio input contains no audio frames");
     Ok(out)
 }
 
@@ -403,6 +482,46 @@ mod tests {
             peak < 32,
             "insufficient anti-aliasing attenuation, peak={peak}"
         );
+    }
+
+    #[test]
+    fn opus_skips_encoder_delay_and_padding_and_requires_a_complete_stream() {
+        use opus_pure::{Application, OpusEncoder};
+        let mut encoder = OpusEncoder::new(16_000, 2, Application::Voip).unwrap();
+        let stereo: Vec<i16> = (0..825)
+            .flat_map(|i| [(i * 173 % 20_000 - 10_000) as i16, 0])
+            .collect();
+        let file = encoder.encode_ogg_s16(&stereo, Vec::new()).unwrap();
+        let pcm = decode(&file).unwrap();
+        assert_eq!(pcm.len(), stereo.len() / 2);
+        assert!(pcm.iter().any(|x| x.unsigned_abs() > 1_000));
+        assert!(decode(&file[..file.len() - 1]).is_err());
+        let mut broken = file;
+        *broken.last_mut().unwrap() ^= 1;
+        assert!(decode(&broken).is_err());
+    }
+
+    #[test]
+    fn opus_checks_page_continuity_relative_to_the_first_timestamp() {
+        use opus_pure::{OggOpusWriter, OpusHead};
+
+        // One 20 ms packet of digital silence, 960 samples at 48 kHz.
+        let packet = [0xf8, 0xff, 0xfe];
+        let pages = |first_end| {
+            let mut writer =
+                OggOpusWriter::new(Vec::new(), OpusHead::new(1, 48_000).unwrap()).unwrap();
+            writer.set_page_target(1);
+            writer
+                .write_packet_with_duration(&packet, first_end)
+                .unwrap();
+            writer.write_packet(&packet).unwrap();
+            let boundary = writer.get_ref().unwrap().len();
+            (writer.finish().unwrap(), boundary)
+        };
+        let (file, cut) = pages(1_920);
+        assert_eq!(decode(&file).unwrap().len(), (1_920 - 312) / 3);
+        assert!(decode(&file[..cut]).is_err());
+        assert!(decode(&pages(959).0).is_err());
     }
 
     #[test]
