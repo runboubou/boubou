@@ -40,23 +40,7 @@ fn a_microphone_that_does_not_open_says_why() {
     assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
     assert_eq!(rig.mic.opens.get(), 1);
     assert_eq!(rig.runner.sent, [crate::gaps::cancel(true)]);
-    // Nothing is left held: a later typed turn's reply plays.
-    let done = json!({"type":"response.done","response":{"id":"a","status":"cancelled"}});
-    rig.runner.events.push_back(Ok(done));
-    rig.poll();
-    rig.talk
-        .say(&mut rig.runner, &rig.sink, "hello", rig.base)
-        .unwrap();
-    let created = json!({"type":"response.created","response":{"id":"b"}});
-    let delta = json!({"type":"response.output_audio.delta","response_id":"b","delta":"AQACAA=="});
-    let done = json!({"type":"response.done","response":{"id":"b","status":"completed"}});
-    rig.runner.events.extend([Ok(created), Ok(delta), Ok(done)]);
-    for _ in 0..3 {
-        rig.poll();
-    }
-    assert_eq!(rig.sink.0.played, [1, 2]);
-    let cancel = crate::gaps::cancel(true);
-    assert_eq!(rig.runner.sent.iter().filter(|e| **e == cancel).count(), 1);
+    assert!(!rig.talk.replying);
 }
 
 #[test]
@@ -152,7 +136,6 @@ fn a_stopped_microphone_is_closed_only_after_the_open_press() {
     rig.release(300);
     rig.tick(300);
     assert!(!rig.voice.busy() && rig.mic.closed.get());
-    rig.reply();
     assert!(rig.runner.sent.is_empty());
 }
 

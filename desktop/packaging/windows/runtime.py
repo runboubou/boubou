@@ -1,147 +1,212 @@
-"""Choose what to sign in the Windows runner, and check that signing changed nothing else.
+"""Stage Windows native workers and only the pinned DLLs they load.
 
-`plan` copies every executable file of `py` and `llm` to a tree of its own, with a policy for
-verify_signatures.py and the list of files for us to sign. A vendor's signature stays only if
-vendors.json names that file. Any other signed file, and a file for another processor, stops the release.
-`lay` puts the signed files into a runner, and `pack` writes its archive and index.
+A build writes a PE-only signing tree. Verify it on a machine that cannot sign,
+then bind the final bytes to the desktop through the digest of BUILD.json.
 """
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import struct
-import sys
+import subprocess
+from tempfile import TemporaryDirectory
+import zipfile
 
+import licenses
 import pe
-import release
-import stage
 
-VENDORS = Path(__file__).with_name("vendors.json")
-
-
-def vendors():
-    table = json.loads(VENDORS.read_text(encoding="utf-8"))
-    return {name: [table["signers"][key] for key in keys] for name, keys in table["files"].items()}
+VENDORS = json.loads(Path(__file__).with_name("vendors.json").read_bytes())
+WORKERS = {f"{name}.exe": key for name, key in licenses.NATIVE["WORKERS"].items()}
+RECEIPT = "BUILD.json"
 
 
-def plan(runner, output, known, signer):
-    output.mkdir()
-    files, ours = {}, []
-    for part in ("llm", "py"):
-        for path in sorted((runner / part).rglob("*")):
-            if not path.is_file():
-                continue
-            name = path.relative_to(runner).as_posix()
-            with path.open("rb") as file:
-                try:
-                    image = pe.inspect(file, path.stat().st_size, authenticode=True)
-                except ValueError as error:
-                    raise AssertionError(f"{name}: {error}") from error
-            if image is None:
-                stage.require(path.suffix.lower() not in (".dll", ".exe", ".pyd"), f"{name} is no PE image")
-                continue
-            machine, signed = image
-            stage.require(machine == pe.AMD64, f"{name} is for another processor")
-            stage.require(signed == (name in known),
-                          f"{name} has a signature that vendors.json does not list" if signed
-                          else f"{name} lost its vendor's signature")
-            files[name] = {"role": f"runtime-{part}", "owner": "vendor", "signatures": known[name],
-                           "upstream_sha256": stage.digest_file(path)} if signed else {
-                               "role": f"runtime-{part}", "owner": "boubou", "signatures": [signer]}
-            if not signed:
-                ours.append(name)
-            copy = output / "tree" / name
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, copy)
-    stage.require(not known.keys() - files.keys(), f"Missing vendor files: {sorted(known.keys() - files.keys())}")
-    policy = {"schema_version": 1, "files": files}
-    (output / "policy.json").write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8", newline="\n")
-    # Microsoft's signing action reads paths relative to this list.
-    (output / "sign.txt").write_text("".join(f"tree/{name}\n" for name in ours), encoding="utf-8", newline="\n")
-    print(f"{len(ours)} files to sign, {len(files) - len(ours)} with a vendor's signature")
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
 
 
-def without_signature(data):
-    """Clear what Authenticode adds: the checksum, the certificate table's place and the table itself."""
-    data = bytearray(data)
-    optional = struct.unpack_from("<I", data, 0x3C)[0] + 24
-    entry = optional + 112 + 4 * 8
-    offset, _ = struct.unpack_from("<II", data, entry)
-    data[optional + 64:optional + 68] = bytes(4)
-    data[entry:entry + 8] = bytes(8)
-    return bytes(data[:offset] if offset else data)
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def compare(planned, signed):
-    """Every file we signed must be the planned one plus a signature."""
-    names = (planned / "sign.txt").read_text(encoding="utf-8").splitlines()
-    for name in names:
-        before, after = (without_signature((root / name).read_bytes()) for root in (planned, signed))
-        padding = after[len(before):]
-        stage.require(after.startswith(before) and len(padding) < 8 and not any(padding),
-                      f"Signing changed {name}")
-    print(f"{len(names)} signed files hold the planned bytes")
+def vendors(cuda):
+    packages = list(VENDORS["libraries"].values())
+    if cuda:
+        packages.extend(VENDORS["cuda"].values())
+    return {name: (sha256, [VENDORS["signers"][key] for key in item.get("signatures", [])])
+            for item in packages for name, sha256 in item.get("files", {}).items()}
 
 
-def lay(planned, signed, runner):
-    """Replace each file of a new build that has the planned bytes with its signed copy."""
-    names = (planned / "sign.txt").read_text(encoding="utf-8").splitlines()
-    for name in names:
-        path = runner / name.removeprefix("tree/")
-        stage.require(path.read_bytes() == (planned / name).read_bytes(), f"This build differs from the plan: {name}")
-        shutil.copyfile(signed / name, path)
-    print(f"{len(names)} signed files are in the runner")
+def check_files(root, names):
+    require({path.name for path in root.iterdir()} == set(names), "Unexpected native file inventory")
+    for path in root.iterdir():
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                f"Unexpected link or directory: {path.name}")
 
 
-def pack(signed, runner, output):
-    """Write the archive and index of a complete runner whose executable files are exactly the signed ones."""
-    stage.require((runner / "py/licenses/components.json").is_file(), "The runner has no license texts")
-    found = set()
-    for path in sorted(path for part in ("llm", "py") for path in (runner / part).rglob("*") if path.is_file()):
+def inspect(root, *, cuda, signed):
+    """Reject an unexpected CPU, a missing signature, or any changed vendor file."""
+    libraries = vendors(cuda)
+    for name in (*WORKERS, *libraries):
+        path = root / name
+        expected, signatures = libraries.get(name, (None, []))
         with path.open("rb") as file:
             image = pe.inspect(file, path.stat().st_size, authenticode=True)
-        if image is not None:
-            name = path.relative_to(runner).as_posix()
-            copy = signed / "tree" / name
-            stage.require(copy.is_file() and path.read_bytes() == copy.read_bytes(), f"{name} is not the signed file")
-            found.add(name)
-    checked = {path.relative_to(signed / "tree").as_posix() for path in (signed / "tree").rglob("*") if path.is_file()}
-    stage.require(found == checked, f"Missing signed files: {sorted(checked - found)}")
+        require(image and image[0] == pe.AMD64, f"{name} is not an AMD64 PE image")
+        require(image[1] == (signed or bool(signatures)), f"Unexpected signature state: {name}")
+        # CUDA redistributables arrive unsigned. Verify their upstream bytes
+        # before signing and compare their contents after signing.
+        if expected and (signatures or not signed):
+            require(digest(path) == expected, f"Changed upstream library: {name}")
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "engines/windows"))
-    import build_archive
 
-    build_archive.write_archive(runner, output)
-    print(f"{len(found)} checked programs and libraries. Index SHA-256: {stage.digest_file(output / 'index.json')}")
+def policy(cuda, signer):
+    files = {}
+    libraries = vendors(cuda)
+    for name in (*WORKERS, *libraries):
+        original, signatures = libraries.get(name, (None, []))
+        files[name] = {"role": "library", "owner": "vendor", "signatures": signatures,
+                       "upstream_sha256": original} if signatures else {
+                           "role": "worker" if name in WORKERS else "library",
+                           "owner": "boubou", "signatures": [signer]}
+    return files
+
+
+def plan(output, *, cuda, signer):
+    tree = output / "tree"
+    files = policy(cuda, signer)
+    check_files(tree, files)
+    inspect(tree, cuda=cuda, signed=False)
+    (output / "policy.json").write_bytes(json.dumps({"schema_version": 1, "files": files}, indent=2).encode())
+    # Microsoft's signing action reads paths relative to this list.
+    names = [f"tree/{name}\n" for name in files if files[name]["owner"] == "boubou"]
+    (output / "sign.txt").write_text("".join(names), encoding="utf-8", newline="\n")
+
+
+def signed_content(path):
+    """Digest all bytes other than the PE checksum and Authenticode certificate."""
+    size = path.stat().st_size
+    with path.open("rb") as file:
+        # Both trees passed PE inspection. SignTool pads to an eight-byte offset.
+        file.seek(0x3C)
+        optional = struct.unpack("<I", file.read(4))[0] + 24
+        entry = optional + 112 + 4 * 8
+        file.seek(0)
+        header = bytearray(file.read(entry + 8))
+        offset, length = struct.unpack_from("<II", header, entry)
+        require(not length or offset + length == size, f"Unexpected signed trailer: {path.name}")
+        end = offset or size
+        header[optional + 64:optional + 68] = bytes(4)
+        header[entry:] = bytes(8)
+        sha = hashlib.sha256(header)
+        while file.tell() < end:
+            part = file.read(min(1024 * 1024, end - file.tell()))
+            require(part, f"Truncated program: {path.name}")
+            sha.update(part)
+        sha.update(bytes(-end % 8))
+        return sha.digest()
+
+
+def compare(planned, signed, *, cuda):
+    files = json.loads((planned / "policy.json").read_bytes())["files"]
+    check_files(signed, files)
+    inspect(signed, cuda=cuda, signed=True)
+    for name, entry in files.items():
+        if entry["owner"] == "boubou":
+            require(signed_content(planned / "tree" / name) == signed_content(signed / name),
+                    f"Signing changed {name}")
+
+
+def receipt(root, *, cuda):
+    return json.dumps({
+        **{key: digest(root / name) for name, key in WORKERS.items()},
+        "dlls": {name: digest(root / name) for name in vendors(cuda)},
+    }, sort_keys=True, indent=2).encode() + b"\n"
+
+
+def files(root, *, cuda, signed):
+    names = [*WORKERS, *vendors(cuda), RECEIPT]
+    check_files(root, names)
+    inspect(root, cuda=cuda, signed=signed)
+    require((root / RECEIPT).read_bytes() == receipt(root, cuda=cuda), "Worker receipt differs from staged bytes")
+    return [root / name for name in names]
+
+
+def archive(item, target):
+    subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "--retry-all-errors", "--connect-timeout", "20",
+                    "--max-time", "600", "-o", str(target), item["url"]], check=True)
+    require(digest(target) == item["sha256"], "Unexpected runtime component digest")
+    return zipfile.ZipFile(target)
+
+
+def build(output, *, release, cuda):
+    from release import SIGNER
+
+    tree = output / "tree"
+    tree.mkdir(parents=True)
+    target = licenses.ROOT / "target"
+    command = ["cargo", "build", "--locked", "--target", licenses.TARGET, "--target-dir", str(target)]
+    if release:
+        command.append("--release")
+    for worker in licenses.NATIVE["WORKERS"]:
+        command += ["--bin", worker]
+    env = os.environ.copy()
+    with TemporaryDirectory() as temp:
+        source = Path(temp)
+        for item in VENDORS["libraries"].values():
+            with archive(item, source / "library.zip") as package:
+                for name in item["files"]:
+                    (tree / name).write_bytes(package.read(f"{item['prefix']}/{name}"))
+        if cuda:
+            # Build and ship the same pinned Toolkit. Nothing is installed on the machine.
+            toolkit = source / "cuda"
+            for item in VENDORS["cuda"].values():
+                with archive(item, source / "cuda.zip") as package:
+                    package.extractall(source)
+                component = source / Path(item["url"]).stem
+                shutil.copytree(component, toolkit, dirs_exist_ok=True)
+                for name in item.get("files", {}):
+                    shutil.copyfile(toolkit / "bin" / name, tree / name)
+            env.update(CUDA_PATH=str(toolkit), PATH=f"{toolkit / 'bin'};{env['PATH']}",
+                       CMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;100;120")
+            command += ["--features", "llama-cpp-2/cuda"]
+        licenses.NATIVE["build_workers"](command, env)
+    folder = target / licenses.TARGET / ("release" if release else "debug")
+    for name in WORKERS:
+        shutil.copyfile(folder / name, tree / name)
+    plan(output, cuda=cuda, signer=SIGNER)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("plan")
-    command.add_argument("runner", type=Path, help="The folder that holds `py` and `llm`")
-    command.add_argument("output", type=Path)
-    command = commands.add_parser("compare")
-    command.add_argument("planned", type=Path, help="The output of `plan`")
-    command.add_argument("signed", type=Path, help="The same folder after signing")
-    command = commands.add_parser("lay")
-    command.add_argument("planned", type=Path)
-    command.add_argument("signed", type=Path)
-    command.add_argument("runner", type=Path, help="A new build of `py` and `llm`")
-    command = commands.add_parser("pack")
-    command.add_argument("signed", type=Path)
-    command.add_argument("runner", type=Path, help="The folder with all six components")
-    command.add_argument("output", type=Path)
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="command", required=True)
+    builder = actions.add_parser("build")
+    builder.add_argument("output", type=Path)
+    builder.add_argument("--release", action="store_true")
+    diff = actions.add_parser("compare")
+    diff.add_argument("planned", type=Path)
+    diff.add_argument("signed", type=Path)
+    bind = actions.add_parser("receipt")
+    bind.add_argument("tree", type=Path)
+    bind.add_argument("--unsigned", action="store_true")
+    for action in (builder, diff, bind):
+        action.add_argument("--cuda", action="store_true")
     args = parser.parse_args()
-    if args.command == "plan":
-        plan(args.runner, args.output, vendors(), release.SIGNER)
+    if args.command == "build":
+        build(args.output, release=args.release, cuda=args.cuda)
     elif args.command == "compare":
-        compare(args.planned, args.signed)
-    elif args.command == "lay":
-        lay(args.planned, args.signed, args.runner)
+        compare(args.planned, args.signed, cuda=args.cuda)
     else:
-        pack(args.signed, args.runner, args.output)
+        check_files(args.tree, [*WORKERS, *vendors(args.cuda)])
+        inspect(args.tree, cuda=args.cuda, signed=not args.unsigned)
+        (args.tree / RECEIPT).write_bytes(receipt(args.tree, cuda=args.cuda))
 
 
 if __name__ == "__main__":

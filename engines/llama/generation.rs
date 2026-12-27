@@ -20,6 +20,7 @@ pub(super) struct Model {
     weights: LlamaModel,
     template: Environment<'static>,
     backend: LlamaBackend,
+    cpu_threads: Option<i32>,
 }
 
 pub(super) struct Generator<'a> {
@@ -28,20 +29,30 @@ pub(super) struct Generator<'a> {
 }
 
 impl Model {
-    pub(super) fn load(path: &Path, maximum: u32) -> Result<Self> {
+    pub(super) fn load(path: &Path, maximum: u32, billions: u32, cuda: bool) -> Result<Self> {
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
-        let metal = list_llama_ggml_backend_devices()
-            .into_iter()
-            .find(|device| device.backend == "MTL")
-            .context("Metal unavailable")?;
-        let options = LlamaModelParams::default()
-            .with_devices(&[metal.index])?
-            .with_n_gpu_layers(u32::MAX);
+        let options = LlamaModelParams::default();
+        let accelerated = cfg!(all(target_os = "macos", target_arch = "aarch64")) || cuda;
+        let options = if accelerated {
+            let name = if cuda { "CUDA" } else { "MTL" };
+            let mut devices = list_llama_ggml_backend_devices()
+                .into_iter()
+                .filter(|device| device.backend == name);
+            let gpu = devices.next().context("Selected device unavailable")?;
+            ensure!(devices.next().is_none(), "Ambiguous device");
+            options
+                .with_devices(&[gpu.index])?
+                .with_n_gpu_layers(u32::MAX)
+        } else {
+            // CPU kernels repack weights. Keeping the original GGUF mapped
+            // as well can put a 27B process over its memory reservation.
+            options.with_n_gpu_layers(0).with_use_mmap(false)
+        };
         let weights = LlamaModel::load_from_file(&backend, path, &options)?;
         ensure!(
             weights.meta_val_str("general.architecture")? == "qwen35"
-                && weights.meta_val_str("general.size_label")? == "4B"
+                && weights.meta_val_str("general.size_label")? == format!("{billions}B")
                 // LLAMA_FTYPE_MOSTLY_Q4_K_M. Other exports have different memory costs.
                 && weights.meta_val_str("general.file_type")? == "15"
                 && weights.n_ctx_train() == maximum,
@@ -54,6 +65,8 @@ impl Model {
             weights,
             template,
             backend,
+            cpu_threads: (!accelerated)
+                .then(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as i32)),
         })
     }
 
@@ -190,8 +203,12 @@ impl<'a> Generator<'a> {
             self.ctx = None;
             let options = LlamaContextParams::default()
                 .with_n_ctx(NonZeroU32::new(limit))
-                // Bound non-interruptible Metal prefill independently of the context size.
+                // Bound non-interruptible prefill independently of the context size.
                 .with_n_batch(128);
+            let options = match self.model.cpu_threads {
+                Some(n) => options.with_n_threads(n).with_n_threads_batch(n),
+                None => options,
+            };
             let ctx = self
                 .model
                 .weights
@@ -215,15 +232,21 @@ impl<'a> Generator<'a> {
         prompt: &Prompt,
         emit: impl FnMut(&str) -> Result<()>,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Finish> {
+    ) -> Result<Option<Finish>> {
         let model = self.model;
+        let prepared = model.prepare(prompt)?;
+        // Count before touching the cache. llama.cpp's padded capacity does
+        // not enlarge the caller's budget.
+        if !prompt.fits(prepared.0.len()) {
+            return Ok(None);
+        }
         let ctx = self.context(prompt.context_tokens)?;
-        let result = model.decode(ctx, prompt, emit, cancelled);
+        let result = model.decode(ctx, prompt, prepared, emit, cancelled);
         // An abort may leave partial batches. Clear both attention and recurrent state
         // before the worker reports idle, including on write or inference failure.
         ctx.synchronize();
         ctx.clear_kv_cache();
-        result
+        result.map(Some)
     }
 }
 
@@ -232,12 +255,10 @@ impl Model {
         &self,
         ctx: &mut LlamaContext<'_>,
         prompt: &Prompt,
+        (tokens, mut pending): (Vec<LlamaToken>, Vec<u8>),
         mut emit: impl FnMut(&str) -> Result<()>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Finish> {
-        let (tokens, mut pending) = self.prepare(prompt)?;
-        // llama.cpp rounds physical capacity up. Padding is never part of the app's budget.
-        ensure!(prompt.fits(tokens.len()), "Context limit exceeded");
         for chunk in tokens.chunks(ctx.n_batch() as usize) {
             if cancelled() {
                 return Ok(Finish::Cancelled);
@@ -266,13 +287,7 @@ impl Model {
                 };
             }
             vocab.token_to_piece_into(token, &mut pending, true, None);
-            // Hold partial characters and potential tool markup until unambiguous.
-            if !pending.contains(&b'<')
-                && let Ok(s) = str::from_utf8(&pending)
-            {
-                emit(s)?;
-                pending.clear();
-            }
+            stream_plain(&mut pending, &mut emit)?;
             if left > 0 {
                 ctx.decode(&mut LlamaBatch::get_one(&[token])?)?;
             }
@@ -283,6 +298,20 @@ impl Model {
         }
         Ok(Finish::Length)
     }
+}
+
+// Keep a possible tag or a partial code point, not every comparison
+// after the first literal '<'. Never rescan a growing tool payload.
+fn stream_plain(pending: &mut Vec<u8>, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+    if TAGS.iter().any(|tag| pending.starts_with(tag.as_bytes())) {
+        return Ok(());
+    }
+    let plain = incomplete_text(pending);
+    if !plain.is_empty() {
+        emit(plain)?;
+        pending.drain(..plain.len());
+    }
+    Ok(())
 }
 
 fn finish(prompt: &Prompt, tail: &str, mut emit: impl FnMut(&str) -> Result<()>) -> Result<Finish> {
@@ -322,10 +351,17 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
             ensure!(!markup(value), "Nested tool markup");
             let value = value.strip_prefix('\n').unwrap_or(value);
             let value = value.strip_suffix('\n').unwrap_or(value);
-            let arg = if tool["parameters"]["properties"][key]["type"] == "string" {
-                Value::from(value)
-            } else {
-                serde_json::from_str(value).unwrap_or_else(|_| Value::from(value))
+            // Qwen also emits Python literals for boolean parameters. Never
+            // coerce string identifiers or infer truth from arbitrary text.
+            let spec = &tool["parameters"]["properties"][key];
+            let arg = match value {
+                _ if allows(spec, "string") => Value::from(value),
+                "True" | "False" if allows(spec, "boolean") => Value::Bool(value == "True"),
+                _ => match crate::json::parse_json(value.as_bytes()) {
+                    Ok((arg, None)) => arg,
+                    Ok((_, Some(_))) => anyhow::bail!("Ambiguous parameter"),
+                    Err(_) => Value::from(value),
+                },
             };
             ensure!(
                 args.insert(key.to_owned(), arg).is_none(),
@@ -351,6 +387,20 @@ fn parse_calls(prompt: &Prompt, mut rest: &str) -> Result<Finish> {
     } else {
         Finish::Calls(calls)
     })
+}
+
+// The XML dialect omits quotes even for string arguments. Prefer the
+// literal spelling whenever the schema explicitly offers a string.
+fn allows(schema: &Value, kind: &str) -> bool {
+    schema["type"] == kind
+        || schema["type"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|v| v == kind))
+        || ["anyOf", "oneOf"].iter().any(|key| {
+            schema[*key]
+                .as_array()
+                .is_some_and(|variants| variants.iter().any(|v| allows(v, kind)))
+        })
 }
 
 const TAGS: &[&str] = &[

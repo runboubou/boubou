@@ -1,10 +1,11 @@
 //! Both the menu and the CLI listen through the same gateway.
-use crate::http::{DEFAULT_PORT, Door, Options, Service};
+use crate::http::{DEFAULT_PORT, Door, Options};
 use anyhow::Result;
 use boubou_runtime::Runtime;
+#[cfg(unix)]
+use std::net::{Ipv4Addr, TcpStream};
 use std::{
     io,
-    net::{Ipv4Addr, TcpStream},
     path::Path,
     sync::{
         Arc,
@@ -36,11 +37,7 @@ fn claim(
     mut pause: impl FnMut(),
 ) -> Result<Option<Door>> {
     while !stopped.load(Ordering::SeqCst) {
-        match Door::open(
-            &loopback(port),
-            cache,
-            Service::Local(runtime.clone(), None),
-        ) {
+        match Door::open(&Options::loopback(port), cache, runtime.clone()) {
             // Game Link can own sessions before Desktop owns the API port.
             Err(error) if taken(&error) => runtime.expire(Instant::now()),
             door => return door.map(Some),
@@ -52,6 +49,7 @@ fn claim(
 
 /// Binding alone cannot tell: macOS lets a loopback listener take local traffic from one on every
 /// address, such as `boubou serve --lan`.
+#[cfg(unix)]
 pub(crate) fn vacant(port: u16) -> bool {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), RETRY)
         .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
@@ -63,19 +61,7 @@ fn taken(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
 }
 
-fn loopback(port: u16) -> Options {
-    Options {
-        port,
-        local: true,
-        headless: true,
-        lan: false,
-        require_key: false,
-        self_signed: true,
-        files: None,
-        ink: Default::default(),
-    }
-}
-
+#[cfg(unix)]
 /// Do not send credentials to another process merely because it has the default port.
 fn running(port: u16) -> bool {
     let Ok(client) = reqwest::blocking::Client::builder()
@@ -102,13 +88,10 @@ fn running(port: u16) -> bool {
 }
 
 pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBool) -> Result<()> {
-    let runtime = Arc::new(Runtime::new(cache, offline));
-    let door = match Door::open(
-        options,
-        cache,
-        Service::Local(runtime.clone(), options.files),
-    ) {
+    let runtime = Arc::new(Runtime::new(cache, cfg!(windows) || offline));
+    let door = match Door::open(options, cache, runtime.clone()) {
         Ok(door) => door,
+        #[cfg(unix)]
         Err(error)
             if options.files.is_none()
                 && options.port == DEFAULT_PORT
@@ -124,11 +107,11 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
         }
         Err(error) => return Err(error),
     };
+    eprintln!("{}", door.ready());
     attend(&door, &runtime, stopped)
 }
 
-fn attend(door: &Door, runtime: &Runtime, stopped: &AtomicBool) -> Result<()> {
-    eprintln!("{}", door.ready());
+pub(crate) fn attend(door: &Door, runtime: &Runtime, stopped: &AtomicBool) -> Result<()> {
     let mut last = Instant::now();
     door.wait(stopped, || {
         if last.elapsed() >= Duration::from_secs(10) {
@@ -142,7 +125,7 @@ fn attend(door: &Door, runtime: &Runtime, stopped: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, TcpListener};
 
     fn port(door: &Door) -> u16 {
         let (_, address) = door.ready().split_once("127.0.0.1:").unwrap();
@@ -153,16 +136,17 @@ mod tests {
     fn the_desktop_serves_once_the_other_boubou_closes() {
         let cache = std::env::temp_dir().join(format!("boubou-handover-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
-        let other =
-            Door::open(&loopback(0), &cache, Service::Local(runtime.clone(), None)).unwrap();
+        let other = Door::open(&Options::loopback(0), &cache, runtime.clone()).unwrap();
         let port = port(&other);
         let mut other = Some(other);
         let door = claim(&cache, &runtime, port, &AtomicBool::new(false), || {
+            #[cfg(unix)]
             assert!(running(port));
             drop(other.take().expect("the port is free after one wait"));
         })
         .unwrap();
         assert!(other.is_none(), "the desktop did not wait");
+        #[cfg(unix)]
         assert!(running(port));
         drop(door);
         std::fs::remove_dir_all(cache).unwrap();
@@ -180,18 +164,23 @@ mod tests {
         })
         .unwrap();
         assert!(door.is_none());
+        #[cfg(unix)]
         assert!(!vacant(port));
-        let result = serve(&cache, true, &loopback(port), &stopped);
+        let result = serve(&cache, true, &Options::loopback(port), &stopped);
         assert!(taken(&result.unwrap_err()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_default_probe_distinguishes_a_file_only_listener_before_model_load() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
-        for files in [None, Some(crate::http::Beside::ALL)] {
-            let service = Service::Local(runtime.clone(), files);
-            let door = Door::open(&loopback(0), &cache, service).unwrap();
+        for files in [None, Some(crate::http::FileApis::ALL)] {
+            let options = Options {
+                files,
+                ..Options::loopback(0)
+            };
+            let door = Door::open(&options, &cache, runtime.clone()).unwrap();
             assert_eq!(running(port(&door)), files.is_none());
         }
         assert!(!cache.join("qwen").exists());

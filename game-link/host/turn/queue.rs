@@ -62,6 +62,12 @@ pub(in crate::host) struct Queue {
 }
 
 impl Queue {
+    /// Stop draining the model stream until the device has room again.
+    pub(in crate::host) fn full(&self) -> bool {
+        self.scheduled + self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset
+            >= AHEAD
+    }
+
     /// `item` is the conversation item that the speech belongs to.
     pub(in crate::host) fn push(&mut self, pcm: Vec<i16>, item: Option<&str>) {
         self.open = true;
@@ -111,6 +117,7 @@ impl Queue {
     /// knows of the cancel: how much was heard. No events without an output device.
     pub(in crate::host) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Value>> {
         let waiting = self.drop_waiting();
+        self.scheduled = 0;
         let items = std::mem::take(&mut self.items);
         let unheard = self.unheard.take();
         (self.open, self.cut) = (false, false);

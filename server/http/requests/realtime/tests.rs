@@ -4,6 +4,32 @@ const WAIT: Duration = Duration::from_secs(5);
 
 type Client = WebSocket<TcpStream>;
 
+#[test]
+fn startup_answers_pings_and_bounds_both_count_and_payload() -> Result<()> {
+    for (messages, size) in [(MAX_EARLY + 1, 0), (2, MAX_MESSAGE / 2 + 1)] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let near = TcpStream::connect(listener.local_addr()?)?;
+        near.set_read_timeout(Some(WAIT))?;
+        let mut client = WebSocket::from_raw_socket(near, Role::Client, None);
+        let far = listener.accept()?.0;
+        far.set_nonblocking(true)?;
+        let mut page = page(far, Vec::new());
+        client.send(Message::Ping(b"ready".to_vec().into()))?;
+        for _ in 0..messages {
+            client.send(Message::Text("a".repeat(size).into()))?;
+        }
+        let mut early = VecDeque::new();
+        let until = Instant::now() + WAIT;
+        let result = preparing(&mut page, &mut early, &AtomicBool::new(false), || {
+            Instant::now() > until
+        });
+        assert_eq!(result, Err(Some(CloseCode::Size)));
+        assert_eq!(early.len(), messages - 1);
+        assert_eq!(client.read()?, Message::Pong(b"ready".to_vec().into()));
+    }
+    Ok(())
+}
+
 /// Runs `visit` as the client of an exchange that sends what `next` returns. Returns the close
 /// code, and what the session was asked meanwhile.
 fn conversation(
@@ -24,7 +50,7 @@ fn conversation(
             let socket = far.try_clone().unwrap();
             let mut page = page(far, Vec::new());
             let accept = |input| asked.send(input).map_err(anyhow::Error::new);
-            let code = exchange(&mut page, closing, accept, next);
+            let code = exchange(&mut page, VecDeque::new(), closing, accept, next);
             if let Some(code) = code {
                 let _ = leave(&mut page, &socket, code);
             }
@@ -89,6 +115,18 @@ fn audio_is_base64_only_on_the_wire_and_malformed_events_never_reach_the_session
                 (
                     r#"{"type":"session.update","event_id":"mine","session":{"temperature":1,"temperature":0}}"#,
                     "session.temperature",
+                ),
+                (
+                    r#"{"type":"session.update","event_id":"mine","session":{"audio":{"output":{"voice":"bad","vo\u0069ce":"alba"}}}}"#,
+                    "session.audio.output.voice",
+                ),
+                (
+                    r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"create_response":false,"create_response":true}}}}}"#,
+                    "session.audio.input.turn_detection.create_response",
+                ),
+                (
+                    r#"{"type":"response.create","response":{"tools":[{"name":"look","name":"edit"}]}}"#,
+                    "response.tools.0.name",
                 ),
                 (r#"{"type":1,"event_id":"mine"}"#, "type"),
                 (r#"{"type":"input_audio_buffer.append"}"#, "audio"),

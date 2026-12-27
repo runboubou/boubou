@@ -11,6 +11,7 @@ const LIFETIME: Duration = Duration::from_secs(1);
 const DRIFT: Duration = Duration::from_micros(250);
 const LIMIT: usize = 32;
 /// The longest time from the start of a press to the end of the observation.
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
 const COVERED: Duration = Duration::from_millis(500);
 /// The trace names a report that missed a press by no more than this.
 #[cfg(any(windows, test))]
@@ -94,6 +95,10 @@ fn shift(at: Instant, nanos: i128) -> Option<Instant> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    not(any(windows, all(target_os = "macos", target_arch = "aarch64"), test)),
+    allow(dead_code)
+)]
 struct Report {
     /// The `s` of the app's message.
     s: u64,
@@ -148,11 +153,13 @@ impl Matcher {
     }
 
     /// The `s` of the report that the accepted press claimed.
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(crate) fn take_claimed(&mut self) -> Option<u64> {
         self.claimed.take()
     }
 
     /// Sticky until read, including failures after a report has been claimed.
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(crate) fn take_invalidated(&mut self) -> bool {
         std::mem::take(&mut self.invalidated)
     }
@@ -234,7 +241,10 @@ impl Matcher {
         });
         true
     }
+}
 
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
+impl Matcher {
     /// Whether the report can be about the press that began from `lo` to `hi`. Both times then
     /// hold its start, so they overlap. Neither has to contain the other, as both can be only a
     /// few milliseconds long. The report can still be about another press: `claim` rules out an

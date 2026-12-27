@@ -35,7 +35,7 @@ pub(super) struct Settings {
     pub trim: bool,
     pub input_rate: u32,
     pub output_rate: u32,
-    pub voice: Option<&'static str>,
+    pub voice: Option<&'static Speech>,
     pub detect: Option<Detection>,
     pub language: Option<String>,
     pub reply_language: Option<(&'static str, &'static str)>,
@@ -108,7 +108,7 @@ impl Settings {
             trim: true,
             input_rate: if mode == Mode::Game { 16000 } else { 24000 },
             output_rate: 24000,
-            voice: selection.tts.map(|b| b.voice),
+            voice: selection.tts,
             detect: (selection.stt.is_some() && mode == Mode::Public).then(|| Detection {
                 create_response: selection.llm.is_some(),
                 ..Detection::default()
@@ -144,7 +144,7 @@ impl Settings {
             session["audio"]["input"] = json!({"format":{"type":"audio/pcm","rate":self.input_rate},"turn_detection":detect,"transcription":{"language":self.language}});
         }
         if let Some(voice) = self.voice {
-            session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":self.output_rate},"voice":voice,"speed":Speech::SPEED});
+            session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":self.output_rate},"voice":voice.voice,"speed":Speech::SPEED});
         }
         session
     }
@@ -165,12 +165,11 @@ impl Settings {
                 "metadata" if once && v.is_object() => (),
                 "decision_turns" | "exact_instructions" | "app_reply_length"
                     if !once && mode == Mode::Game && v == true => {}
-                "decision_model" if !once && mode == Mode::Game && v == "disabled" => (),
                 "audio" => next.audio(v, selection, once)?,
-                "model" | "llm" | "tts" | "stt" | "llm_backend" | "tts_backend" | "stt_backend" => {
+                "model" | "llm" | "tts" | "stt" | "vad" | "turn" | "llm_backend"
+                | "tts_backend" | "stt_backend" | "vad_backend" | "turn_backend" => {
                     return Err("selection");
                 }
-                "decision_model" => return Err("decision_model"),
                 "type" => return Err("type"),
                 _ if selection.llm.is_none() => return Err("llm"),
                 "instructions" => next.instructions = v.as_str().ok_or("instructions")?.into(),
@@ -246,7 +245,7 @@ impl Settings {
             binding.sampling(next.temperature, next.top_p)?;
             if next.audio
                 && let Some((_, language)) = next.reply_language
-                && selection.tts.is_some_and(|b| !b.speaks(language))
+                && next.voice.is_some_and(|b| !b.speaks(language))
             {
                 return Err("reply_language");
             }
@@ -268,8 +267,7 @@ impl Settings {
                                     rate(v, self.input_rate).ok_or("audio.input.format")?
                             }
                             "turn_detection" => {
-                                self.detect =
-                                    detection(v, self.detect.as_ref(), selection.llm.is_some())?
+                                self.detect = detection(v, self.detect.as_ref(), selection)?
                             }
                             "transcription" => {
                                 if v.is_null() {
@@ -309,8 +307,16 @@ impl Settings {
                                     rate(v, self.output_rate).ok_or("audio.output.format")?
                             }
                             "speed" if v.as_f64() == Some(Speech::SPEED.into()) => (),
-                            "voice" if v.is_null() || v.as_str() == self.voice => (),
-                            "voice" => return Err("audio.output.voice"),
+                            "voice" => {
+                                let binding = selection.tts.unwrap();
+                                let id = if v.is_null() {
+                                    None
+                                } else {
+                                    Some(v.as_str().ok_or("audio.output.voice")?)
+                                };
+                                self.voice =
+                                    Some(binding.with_voice(id).map_err(|_| "audio.output.voice")?);
+                            }
                             _ => return Err("audio.output"),
                         }
                     }
@@ -369,7 +375,12 @@ fn rate(v: &Value, current: u32) -> Option<u32> {
     }
 }
 
-fn detection(v: &Value, current: Option<&Detection>, llm: bool) -> Checked<Option<Detection>> {
+fn detection(
+    v: &Value,
+    current: Option<&Detection>,
+    selection: Selection,
+) -> Checked<Option<Detection>> {
+    let llm = selection.llm.is_some();
     let field = "audio.input.turn_detection";
     if v.is_null() {
         return Ok(None);
@@ -398,7 +409,7 @@ fn detection(v: &Value, current: Option<&Detection>, llm: bool) -> Checked<Optio
         return Err("audio.input.turn_detection.threshold");
     }
     let turn_ms = crate::audio::MAX_TURN_SAMPLES / 16;
-    let frame_ms = audio::FRAME / 16;
+    let frame_ms = audio::frame_size(selection) / 16;
     // Leave room for a voiced frame and the complete final silent frame.
     if !(frame_ms..=turn_ms - frame_ms).contains(&d.silence_duration_ms) {
         return Err("audio.input.turn_detection.silence_duration_ms");

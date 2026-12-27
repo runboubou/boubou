@@ -18,6 +18,7 @@ import zipfile
 
 import licenses
 import pe
+import runtime
 
 ROOT = Path(__file__).resolve().parents[3]
 APP = "boubou-desktop.exe"
@@ -145,7 +146,7 @@ def describe(file, size, path, *, executable=False, installed_path=None, image_s
     return entry
 
 
-def verify_candidate(path, version, texts, app_sha256=None):
+def verify_candidate(path, version, texts, app_sha256=None, native=()):
     """`texts` is the folder that licenses.py wrote.
 
     Without `app_sha256`, the executables are signed, so their digests are not the known ones."""
@@ -155,10 +156,9 @@ def verify_candidate(path, version, texts, app_sha256=None):
     require(installed_texts, "There are no license texts to compare with")
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
-        # EasyZip emits only the seven files in MEMBERS and the license texts for this fixture:
-        # no directory records, optional icon/splash, extra payload or symlink markers.
         names = [item.orig_filename for item in members]
-        expected = sorted([name for name, _ in MEMBERS.values()] + [f"lib/app/{name}" for name in installed_texts])
+        expected = sorted([name for name, _ in MEMBERS.values()] + [f"lib/app/{name}" for name in installed_texts]
+                          + [f"lib/app/{path.name}" for path in native])
         require(sorted(names) == expected,
                 f"Unexpected full package members: {sorted(set(names) ^ set(expected)) or names}")
         by_name = dict(zip(names, members))
@@ -168,11 +168,14 @@ def verify_candidate(path, version, texts, app_sha256=None):
             require(mode in (0, stat.S_IFREG) and item.filename == name and not item.extra
                     and not item.external_attr & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT),
                     f"Unexpected full package member attributes: {name}")
-        for name, text in installed_texts.items():
+        for name, source in [*installed_texts.items(), *((path.name, path) for path in native)]:
             item = by_name[f"lib/app/{name}"]
+            require(item.file_size == source.stat().st_size, f"Changed size: {name}")
             with archive.open(item) as file:
-                files[name] = describe(file, item.file_size, item.filename, installed_path=f"current/{name}")
-            require(files[name]["sha256"] == digest_file(text), f"Changed license text: {name}")
+                files[name] = describe(file, item.file_size, item.filename, installed_path=f"current/{name}",
+                                       executable=name.endswith((".dll", ".exe")))
+            kind = "license text" if name in installed_texts else "worker file"
+            require(files[name]["sha256"] == digest_file(source), f"Changed {kind}: {name}")
         for role, (name, installed_path) in MEMBERS.items():
             item = by_name[name]
             executable = role in ("desktop", "updater-uninstaller", "launcher-stub")
@@ -223,8 +226,8 @@ def verify_embedded_package(setup, package):
     return offset
 
 
-def payload_inventory(setup, package, scratch, version, texts, app_sha256):
-    files = verify_candidate(package, version, texts, app_sha256)
+def payload_inventory(setup, package, scratch, version, texts, app_sha256, native=()):
+    files = verify_candidate(package, version, texts, app_sha256, native)
     image_size = verify_embedded_package(setup, package)
     with setup.open("rb") as file:
         entry = describe(file, os.fstat(file.fileno()).st_size, setup.relative_to(scratch).as_posix(),
@@ -252,8 +255,8 @@ def inventory_bytes(inventory):
     return (json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode()
 
 
-def write_inventory(setup, package, scratch, version, texts, app_sha256):
-    inventory = payload_inventory(setup, package, scratch, version, texts, app_sha256)
+def write_inventory(setup, package, scratch, version, texts, app_sha256, native=()):
+    inventory = payload_inventory(setup, package, scratch, version, texts, app_sha256, native)
     (scratch / INVENTORY).write_bytes(inventory_bytes(inventory))
     return inventory
 
@@ -274,7 +277,7 @@ def require_clean_start(exe):
             f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
 
 
-def run_velopack(exe, scratch, *, version, tool, texts, signing=()):
+def run_velopack(exe, scratch, *, version, tool, texts, signing=(), native=()):
     """Return Velopack's Setup and full package. `signing` holds its options for signing them."""
     require(exe.name == APP, f"Expected the built {APP}")
     require_clean_start(exe)
@@ -282,6 +285,8 @@ def run_velopack(exe, scratch, *, version, tool, texts, signing=()):
     for folder in (source_dir, output, temp):
         folder.mkdir()
     shutil.copyfile(exe, source_dir / APP)
+    for path in native:
+        shutil.copyfile(path, source_dir / path.name)
     licenses.verify(texts)  # Velopack signs the programs that it finds in this folder.
     shutil.copytree(texts, source_dir / "licenses")
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("VPK_")}
@@ -297,16 +302,17 @@ def run_velopack(exe, scratch, *, version, tool, texts, signing=()):
     return output / SETUP, package
 
 
-def pack(exe, scratch, *, version, tool, texts):
-    setup, package = run_velopack(exe, scratch, version=version, tool=tool, texts=texts)
-    return write_inventory(setup, package, scratch, version, texts, digest_file(exe))
+def pack(exe, scratch, *, version, tool, texts, native=()):
+    setup, package = run_velopack(exe, scratch, version=version, tool=tool, texts=texts, native=native)
+    return write_inventory(setup, package, scratch, version, texts, digest_file(exe), native)
 
 
 def cargo_version():
     return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 
 
-def build(exe, scratch):
+def build(exe, scratch, workers):
     texts = scratch / "licenses"
     licenses.build(texts)
-    return pack(exe, scratch, version=cargo_version(), tool=prepare_tool(scratch), texts=texts)
+    return pack(exe, scratch, version=cargo_version(), tool=prepare_tool(scratch), texts=texts,
+                native=runtime.files(workers, cuda=False, signed=False))

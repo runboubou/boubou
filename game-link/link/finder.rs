@@ -55,6 +55,7 @@ struct Mailbox {
 #[derive(Clone, Deserialize)]
 struct Game {
     id: String,
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     storage: Option<String>,
     /// One log relative to the game home. Mods cannot grant themselves access to other files.
     log: Option<String>,
@@ -96,6 +97,7 @@ impl From<Vec<PathBuf>> for Mailboxes {
     }
 }
 
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
 impl Mailboxes {
     #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     pub fn new(given: Vec<PathBuf>) -> Self {
@@ -115,35 +117,27 @@ impl Mailboxes {
         #[derive(Deserialize)]
         struct Shipped {
             folder: String,
-            mailboxes: Vec<String>,
             #[serde(default)]
             apps: Vec<Game>,
         }
         let shipped: Vec<Shipped> = serde_json::from_str(shipped).expect("valid mailbox list");
         let mut all = Self::from(Vec::new());
         let mut fixed = Vec::new();
-        let mut add = |folder: &Path, spec: &Shipped, fixed: &mut Vec<PathBuf>| {
+        let mut add = |folder: &Path, spec: &Shipped| {
             for game in &spec.apps {
                 if let Some(storage) = &game.storage {
                     all.root(folder.join(storage), Some(game.clone()));
                 }
             }
-            for path in &spec.mailboxes {
-                fixed.push(folder.join(path));
-            }
         };
         if let Some(home) = &home {
             for game in &shipped {
-                add(
-                    &home.join(game.folder.trim_start_matches("~/")),
-                    game,
-                    &mut fixed,
-                );
+                add(&home.join(game.folder.trim_start_matches("~/")), game);
             }
         }
         for folder in given {
             for game in &shipped {
-                add(&folder, game, &mut fixed);
+                add(&folder, game);
             }
             fixed.push(folder);
         }
@@ -168,8 +162,9 @@ impl Mailboxes {
             });
         }
     }
+}
 
-    #[cfg(any(target_os = "macos", windows, test))]
+impl Mailboxes {
     pub(super) fn one(folder: PathBuf, origin: MailboxKind) -> Self {
         let mut one = Self::from(vec![folder]);
         one.watched[0].origin = origin;
@@ -180,12 +175,12 @@ impl Mailboxes {
         matches!(&self.watched[..], [m] if matches!(m.origin, MailboxKind::Mod { .. }))
     }
 
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(super) fn is_one(&self, folder: &Path, origin: &MailboxKind) -> bool {
         matches!(&self.watched[..], [one] if one.folder == folder && &one.origin == origin)
     }
 
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(super) fn found(&self) -> impl Iterator<Item = (&Path, &MailboxKind)> {
         self.watched
             .iter()
@@ -260,12 +255,11 @@ impl Mailboxes {
         let shared = self.roots.iter().find(|r| r.game.is_none());
         let apps = shared.and_then(|r| r.path.canonicalize().ok());
         let noted = &mut self.noted;
-        let mut ignore = |path: &Path, name: OsString| {
+        let mut ignore = |name: OsString| {
             if noted.len() < LISTED && noted.insert(name) {
-                notes.push(format!(
-                    "Ignored {}. Its name must be an app ID: up to 64 lowercase ASCII letters \
-                     and digits, in groups joined by a single \".\", \"_\" or \"-\".",
-                    path.display()
+                notes.push(String::from(
+                    "Ignored a folder. Its name must be an app ID: up to 64 lowercase ASCII letters \
+                     and digits, in groups joined by a single \".\", \"_\" or \"-\"."
                 ));
             }
         };
@@ -297,7 +291,7 @@ impl Mailboxes {
                 && let Some(name) = name_in(apps, real, &m.folder)
             {
                 let Some(id) = name.to_str().filter(|name| is_app_id(name)) else {
-                    ignore(&m.folder, name);
+                    ignore(name);
                     return false;
                 };
                 if watched.contains(real) {
@@ -374,7 +368,7 @@ impl Mailboxes {
                     }
                     MailboxKind::Shared(id.into())
                 } else {
-                    ignore(&folder, name.into());
+                    ignore(name.into());
                     continue;
                 };
                 if !is_recent(modified) {

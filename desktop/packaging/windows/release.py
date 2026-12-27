@@ -8,6 +8,7 @@ import struct
 import zipfile
 
 import stage
+import runtime
 
 BOUBOU_SETUP = "BouBou-Setup.exe"
 # As the Azure portal shows our certificate profile. The EKU is the profile's own and changes only if the profile is
@@ -19,11 +20,12 @@ SIGNER = {
 }
 
 
-def pack(exe, texts, output, signing):
+def pack(exe, texts, output, signing, workers, *, cuda):
     """Write Velopack's signed Setup and full package to the new directory `output`."""
     output.mkdir()
     setup, package = stage.run_velopack(exe, output, version=stage.cargo_version(),
-                                        tool=stage.prepare_tool(output), texts=texts, signing=signing)
+                                        tool=stage.prepare_tool(output), texts=texts, signing=signing,
+                                        native=runtime.files(workers, cuda=cuda, signed=True))
     for file in (setup, package):
         file.rename(output / file.name)
     for name in ("app", "pack", "temp", "tool"):
@@ -41,13 +43,14 @@ def embedded_package(setup):
     return data[offset:offset + length]
 
 
-def lay_out(boubou_setup, packed, texts, output, signer):
+def lay_out(boubou_setup, packed, texts, output, signer, workers, *, cuda):
     """Check that the three layers hold the same files. Write the tree and the policy for it to `output`."""
     version = stage.cargo_version()
     setup, package = packed / stage.SETUP, packed / f"{stage.PACKAGE}-{version}-full.nupkg"
     stage.require(setup.read_bytes() in boubou_setup.read_bytes(), "BouBou Setup does not carry this Velopack Setup")
     stage.require(embedded_package(setup) == package.read_bytes(), "Velopack's Setup carries another package")
-    stage.verify_candidate(package, version, texts)
+    native = runtime.files(workers, cuda=cuda, signed=True)
+    stage.verify_candidate(package, version, texts, native=native)
     tree = output / "tree"
     tree.mkdir(parents=True)
     shutil.copyfile(boubou_setup, tree / BOUBOU_SETUP)
@@ -59,13 +62,17 @@ def lay_out(boubou_setup, packed, texts, output, signer):
             name = Path(installed).name
             (tree / name).write_bytes(archive.read(member))
             roles[name] = role
-    policy = {"schema_version": 1, "files": {
-        name: {"role": role, "owner": "boubou", "signatures": [signer]} for name, role in roles.items()}}
+    files = runtime.policy(cuda, signer)
+    for name in files:
+        shutil.copyfile(workers / name, tree / name)
+    files.update({name: {"role": role, "owner": "boubou", "signatures": [signer]} for name, role in roles.items()})
+    policy = {"schema_version": 1, "files": files}
     (output / "policy.json").write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("pack")
     command.add_argument("exe", type=Path)
@@ -80,9 +87,9 @@ def main():
     args = parser.parse_args()
     if args.command == "pack":
         pack(args.exe.resolve(), args.licenses.resolve(), args.output.resolve(),
-             ["--azureTrustedSignFile", str(args.azure.resolve())])
+             ["--azureTrustedSignFile", str(args.azure.resolve())], args.workers, cuda=True)
     else:
-        lay_out(args.setup, args.packed, args.licenses, args.output, SIGNER)
+        lay_out(args.setup, args.packed, args.licenses, args.output, SIGNER, args.workers, cuda=True)
 
 
 if __name__ == "__main__":

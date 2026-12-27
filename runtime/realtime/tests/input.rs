@@ -235,6 +235,31 @@ fn manual_chunks_waiting_for_a_mode_change_are_limited_by_duration() {
 }
 
 #[test]
+fn a_pending_mode_change_cannot_hide_overflow_or_commit_part_of_a_turn() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(
+        json!({"type":"session.update","session":{"instructions":"next",
+        "audio":{"input":{"format":{"rate":24000},"turn_detection":null}}}}),
+    );
+    for _ in 0..100 {
+        d.session.append(vec![0; 9600]).unwrap();
+    }
+    d.send(json!({"type":"input_audio_buffer.commit"}));
+    let events = d.count(40);
+    find(&events, "session.updated");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event["error"]["code"] == "audio_too_long")
+            .count(),
+        2
+    );
+    d.idle();
+    find(&commit(&d, 24000), "input_audio_buffer.committed");
+    recognition(&d, 16000);
+}
+
+#[test]
 fn failed_automatic_detection_does_not_block_a_committed_question_or_isolated_work() {
     let d = Driver::new(Mode::Public, all());
     d.insert("typed");
@@ -559,4 +584,69 @@ fn detection_resets_respect_the_selected_stages_and_turn_capacity() {
         find(&configure(invalid), "error");
     }
     d.idle();
+}
+
+#[test]
+fn replayed_held_audio_still_interrupts_pending_replies() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(json!({"type":"session.update","session":{"instructions":"new","audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.}}}}}));
+    d.session.append(vec![0; 1024]).unwrap();
+    d.send(json!({"type":"response.create"}));
+    let events = d.count(12);
+    find(&events, "input_audio_buffer.speech_started");
+    d.idle();
+}
+
+#[test]
+fn automatic_response_includes_edits_received_before_the_final_transcript() {
+    let d = Driver::new(Mode::Public, all());
+    d.session
+        .0
+        .borrow_mut()
+        .commit(vec![1; 512], Some(true))
+        .unwrap();
+    d.take();
+    let stt = recognition(&d, 512);
+    d.send(json!({"type":"session.update","session":{"instructions":"latest"}}));
+    d.finish(&stt, ResultPart::Transcript("question".into()));
+    find(&d.count(17), "session.updated");
+    let (_, prompt) = d.generate();
+    assert_eq!(contents(&prompt), ["latest", "question"]);
+}
+
+#[test]
+fn pending_transcription_reserves_its_announced_item_id() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(json!({"type":"session.update","session":{"instructions":"new"}}));
+    let mut item = user("duplicate");
+    item["item"]["id"] = "spoken".into();
+    d.send(item);
+    let mut state = d.session.0.borrow_mut();
+    state.speech = Some("spoken".into());
+    state.commit(vec![2; 512], Some(false)).unwrap();
+    drop(state);
+    let result = d.count(13);
+    assert_eq!(
+        find(&result, "error")["error"]["code"],
+        "invalid_conversation_item"
+    );
+    let job = recognition(&d, 512);
+    d.finish(&job, ResultPart::Transcript("heard".into()));
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["new", "heard"]);
+}
+
+#[test]
+fn commit_without_recognition_fails_without_invalidating_text() {
+    let d = Driver::new(
+        Mode::Public,
+        Selection::resolve([("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap(),
+    );
+    d.insert("question");
+    let events = d.send(json!({"type":"input_audio_buffer.commit","event_id":"bad"}));
+    let error = &find(&events, "error")["error"];
+    assert_eq!(error["param"], "stt");
+    assert_eq!(error["event_id"], "bad");
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(contents(&prompt), ["question"]);
 }

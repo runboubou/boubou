@@ -4,7 +4,6 @@ use super::*;
 /// first argument is whether the player has quit. The game must have the reply by the time the
 /// runner may stop, and never the action, even if BouBou has `dropped` it since the last write.
 fn quit_with_a_reply(
-    version: u64,
     dropped: bool,
     patience: Duration,
     mut attempt: impl FnMut(bool, &Path, &str, &dyn Fn() -> bool) -> std::io::Result<bool>
@@ -12,7 +11,7 @@ fn quit_with_a_reply(
     + 'static,
 ) {
     let mailbox = Mailbox::new();
-    let (mut game, mut host, stage) = staged(&mailbox, version);
+    let (mut game, mut host, stage) = staged(&mailbox);
     assert!(stage.replace());
     stage.record();
     let quit = Arc::new(AtomicBool::new(false));
@@ -23,7 +22,7 @@ fn quit_with_a_reply(
     .unwrap();
     game.writer.select(&mailbox.0);
     let ack = ready(&mailbox).unwrap();
-    app(&mailbox, version, [status("k3h9x0qa", 3, ack), turn(4)]);
+    app(&mailbox, [status("k3h9x0qa", 3, ack), turn(4)]);
     let deadline = Instant::now() + Duration::from_secs(5);
     let act = Act {
         call: "c1".into(),
@@ -53,16 +52,7 @@ fn quit_with_a_reply(
     // The second folder has no game, so there is nothing to wait for.
     let folders = vec![mailbox.0.clone(), mailbox.0.join("unused")];
     let mut group = desktop::DesktopGroup::new(folders, |_| false);
-    let mut game = Some(game);
-    group
-        .poll(|slot, _| {
-            if let Some(game) = game.take() {
-                *slot = game;
-            }
-            Ok(None::<()>)
-        })
-        .unwrap();
-
+    group.games.push(game);
     let (done, finished) = channel();
     quit.store(true, Ordering::Release);
     std::thread::spawn(move || {
@@ -74,51 +64,41 @@ fn quit_with_a_reply(
     assert!(
         mail.iter()
             .any(|m| m["final"] == true && m["text"] == "Hello." && m["s"] == reply),
-        "version {version}: {mail:?}"
+        "{mail:?}"
     );
-    assert!(
-        mail.iter().all(|m| m["t"] != "act"),
-        "version {version}: {mail:?}"
-    );
+    assert!(mail.iter().all(|m| m["t"] != "act"), "{mail:?}");
 }
 
 #[test]
 fn quitting_waits_until_a_blocked_file_takes_the_reply() {
-    for (version, dropped) in [(1, false), (2, false), (1, true), (2, true)] {
+    for dropped in [false, true] {
         let mut tries = 0;
         let patience = Duration::from_secs(60);
-        quit_with_a_reply(
-            version,
-            dropped,
-            patience,
-            move |quit, folder, contents, current| {
-                // A folder in the staging file's place blocks every try until the third after Quit.
-                tries += usize::from(quit);
-                let block = folder.join("to_game.json.tmp");
-                let _ = if tries < 3 {
-                    fs::create_dir(block)
-                } else {
-                    fs::remove_dir(block)
-                };
-                writer::attempt(folder, contents, current)
-            },
-        );
+        quit_with_a_reply(dropped, patience, move |quit, folder, contents, current| {
+            // A folder in the staging file's place blocks every try until the third after Quit.
+            tries += usize::from(quit);
+            let block = folder.join("to_game.json.tmp");
+            let _ = if tries < 3 {
+                fs::create_dir(block)
+            } else {
+                fs::remove_dir(block)
+            };
+            writer::attempt(folder, contents, current)
+        });
     }
 }
 
 #[test]
 fn quitting_ends_a_try_that_never_finishes_and_writes_the_reply() {
-    for version in [1, 2] {
-        let patience = Duration::from_millis(50);
-        quit_with_a_reply(version, false, patience, |_, folder, contents, current| {
-            writer::attempt(folder, contents, &|| {
-                while current() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                false
-            })
-        });
-    }
+    let patience = Duration::from_millis(50);
+    quit_with_a_reply(false, patience, |_, folder, contents, current| {
+        writer::attempt(folder, contents, &|| {
+            while current() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        })
+    });
 }
 
 /// A retry in the desktop app drops the failed group and starts another on the same files.
@@ -126,7 +106,7 @@ fn quitting_ends_a_try_that_never_finishes_and_writes_the_reply() {
 fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
     let mailbox = Mailbox::new();
     let turn = |epoch: &str, s: u64, input: &str| {
-        json!({"v": 1, "e": epoch, "s": s, "t": "turn", "id": format!("g{s}"), "gen": s,
+        json!({"v": 2, "e": epoch, "s": s, "t": "turn", "id": format!("g{s}"), "gen": s,
             "input": input, "state": {}, "offered": []})
     };
     let boot = |mail: &[Value]| mail.iter().find_map(|m| m["b"].as_str().map(str::to_owned));
@@ -162,9 +142,9 @@ fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
         host.sent.iter().any(|m| m["type"] == "response.create")
     });
     group
-        .poll(|game, _| {
-            game.runner_failed(Instant::now());
-            Ok(None::<()>)
+        .poll(desktop::Waiting::Loading, |game| {
+            game.finish(Some(Instant::now()));
+            Ok(())
         })
         .unwrap();
     drop(group);
@@ -187,7 +167,7 @@ fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
             .iter()
             .all(|m| m["t"] == "welcome" || m["t"] == "status")
     );
-    assert_eq!(group.selected_lease(), None);
+    assert_eq!(selection(&mut group), None);
     assert!(host.restarts.is_empty() && host.sent.is_empty());
 
     // So the game starts over, and only its new turn is answered.
@@ -205,68 +185,88 @@ fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
 
 #[test]
 fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
-    for (version, request, confirmed) in [
-        (1, Some("enabled"), None),
-        (2, None, Some("disabled")),
-        (2, Some("enabled"), Some("unavailable")),
-    ] {
-        let mailbox = Mailbox::new();
-        let (mut game, mut host) = waiting(&mailbox);
-        let app = |mut line: Value| {
-            line["v"] = json!(version);
-            mailbox.app(&[line]);
-        };
-        let turn = |s: u64, id: &str, input: &str| {
-            json!({"e": "k3h9x0qa", "s": s, "t": "turn", "id": id, "gen": 1, "input": input,
+    let mailbox = Mailbox::new();
+    let (mut game, mut host) = waiting(&mailbox);
+    let app = |mut line: Value| {
+        line["v"] = json!(VERSION);
+        mailbox.app(&[line]);
+    };
+    let turn = |s: u64, id: &str, input: &str| {
+        json!({"e": "k3h9x0qa", "s": s, "t": "turn", "id": id, "gen": 1, "input": input,
                 "state": {}, "offered": []})
-        };
-        let mut first = hello("k3h9x0qa");
-        if let Some(request) = request {
-            first["decision_model"] = json!(request);
-        }
-        app(first);
-        let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
-        assert_eq!(wait["error"]["code"], "not_ready");
-        let notes = host.shown.concat();
-        assert!(notes.contains("is waiting.") && !notes.contains("Cannot link"));
-        app(turn(2, "g1", "Too early."));
-        let mut paused = status("k3h9x0qa", 3, 1);
-        paused["paused"] = json!(true);
-        app(paused);
-        // Heartbeats go on.
-        until(&mut game, &mut host, &mailbox, |m| {
-            m["t"] == "status" && m["ack"] == 3
-        });
-        assert!(host.restarts.is_empty() && host.sent.is_empty() && !game.linked());
+    };
+    let mut first = hello("k3h9x0qa");
+    first["talk_key"] = json!(true);
+    first["named_key"] = json!(true);
+    app(first);
+    let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+    assert_eq!(wait["error"]["code"], "not_ready");
+    let notes = host.shown.concat();
+    assert!(notes.contains(GETTING_READY));
+    app(turn(2, "g1", "Too early."));
+    let mut paused = status("k3h9x0qa", 3, 1);
+    paused["paused"] = json!(true);
+    app(paused);
+    // Heartbeats go on.
+    until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "status" && m["ack"] == 3
+    });
+    assert!(host.restarts.is_empty() && host.sent.is_empty() && !game.linked());
 
-        host.loading = false;
-        game.activate(Ready::windows(false));
-        // The session opens, but a paused game is welcomed only once it resumes.
-        for _ in 0..5 {
-            game.tick_with(&mut host, false).unwrap();
-        }
-        assert!(game.linked() && game.configuring());
-        app(status("k3h9x0qa", 4, 1));
-        let ready = until(&mut game, &mut host, &mailbox, |m| {
-            m["t"] == "welcome" && m["text"] == true
-        });
-        assert_eq!((&ready["e"], &ready["b"]), (&wait["e"], &wait["b"]));
-        assert!(ready["s"].as_u64() > wait["s"].as_u64());
-        assert_eq!(ready["voice"], false);
-        assert_eq!(ready["decision_model"], json!(confirmed));
-
-        app(turn(5, "g2", "Hi."));
-        let say = until(&mut game, &mut host, &mailbox, |m| {
-            m["t"] == "say" && m["final"] == true
-        });
-        assert_eq!(say["turn"], "g2");
-        assert_eq!(host.restarts, [true]);
-        assert!(!json!(host.sent).to_string().contains("Too early."));
-        assert_eq!(host.shown.concat().matches("Linked with").count(), 1);
+    host.loading = false;
+    game.activate(|_| false);
+    // The session opens, but a paused game is welcomed only once it resumes.
+    for _ in 0..5 {
+        game.tick_with(&mut host, false).unwrap();
     }
+    assert!(game.linked() && game.configuring());
+    app(status("k3h9x0qa", 4, 1));
+    let ready = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["text"] == true
+    });
+    assert_eq!((&ready["e"], &ready["b"]), (&wait["e"], &wait["b"]));
+    assert!(ready["s"].as_u64() > wait["s"].as_u64());
+    assert_eq!(ready["voice"], false);
+
+    app(turn(5, "g2", "Hi."));
+    let say = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(say["turn"], "g2");
+    assert_eq!(host.restarts, [true]);
+    assert!(!json!(host.sent).to_string().contains("Too early."));
+    assert_eq!(host.shown.concat().matches("Linked with").count(), 1);
 }
 
-/// The Mac app keeps the epoch while it waits for the person.
+#[test]
+fn a_waiting_game_distinguishes_missing_files_from_contention_and_capacity() {
+    use desktop::Waiting;
+    let mailbox = Mailbox::new();
+    let (mut game, mut host) = waiting(&mailbox);
+    mailbox.app(&[hello("k3h9x0qa")]);
+    until(&mut game, &mut host, &mailbox, |m| {
+        m["error"]["code"] == "not_ready"
+    });
+    mailbox.app(&[status("k3h9x0qa", 2, 1)]);
+    for (state, code) in [
+        (Waiting::MissingFiles, "missing_files"),
+        (Waiting::Busy, "busy"),
+        (Waiting::Memory, "insufficient_capacity"),
+        (Waiting::Loading, "not_ready"),
+    ] {
+        game.waits(state);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| {
+            m["error"]["code"] == code
+        });
+        Message::parse(&welcome.to_string()).unwrap();
+        assert_eq!(game.reserved(), Some("k3h9x0qa"));
+    }
+    host.loading = false;
+    until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+    assert_eq!(host.restarts, [true]);
+}
+
+/// The desktop keeps the epoch while it waits for the person.
 #[test]
 fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
     use desktop::Waiting;
@@ -285,9 +285,9 @@ fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
         let told = |fix: &'static str| {
             move |m: &Value| m["error"]["code"] == "not_ready" && m["error"]["fix"] == fix
         };
-        app(&mailbox, 2, [hello("k3h9x0qa")]);
+        app(&mailbox, [hello("k3h9x0qa")]);
         let first = until(&mut game, &mut host, &mailbox, told(GETTING_READY));
-        app(&mailbox, 2, [status("k3h9x0qa", 2, 1)]);
+        app(&mailbox, [status("k3h9x0qa", 2, 1)]);
         game.waits(why);
         let halted = until(&mut game, &mut host, &mailbox, told(fix));
         // Saying it again brings no new message.
@@ -296,10 +296,10 @@ fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
         assert_eq!(same["s"], halted["s"]);
         game.waits(Waiting::Loading);
         let retried = until(&mut game, &mut host, &mailbox, told(GETTING_READY));
-        app(&mailbox, 2, [status("k3h9x0qa", 3, 1)]);
+        app(&mailbox, [status("k3h9x0qa", 3, 1)]);
         game.tick_with(&mut host, false).unwrap();
         host.loading = false;
-        game.activate(Ready::windows(false));
+        game.activate(|_| false);
         let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         for (old, new) in [(&first, &halted), (&halted, &retried), (&retried, &ready)] {
             assert_eq!((&old["e"], &old["b"]), (&new["e"], &new["b"]));
@@ -310,33 +310,26 @@ fn a_waiting_app_hears_what_the_person_can_do_until_a_retry() {
         let mailbox = Mailbox::new();
         let (mut game, mut host) = waiting(&mailbox);
         game.waits(why);
-        app(&mailbox, 2, [hello("k3h9x0qa")]);
+        app(&mailbox, [hello("k3h9x0qa")]);
         let first = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
         assert!(told(fix)(&first) && first["s"] == 1);
     }
 }
 
-/// The Mac app goes on with the epoch when its runner stops.
+/// The desktop goes on with the epoch when its runner stops.
 #[test]
 fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
-    for (case, version) in [
-        ("reply", 1),
-        ("reply", 2),
-        ("decision", 2),
-        ("action", 2),
-        ("ask", 2),
+    for case in [
+        "reply", "decision", "action", "ask",
         // The runner has not even confirmed the input.
-        ("queued", 2),
-        ("event", 2),
-        ("line", 2),
-        ("idle", 2),
+        "queued", "event", "line", "idle",
     ] {
         let mailbox = Mailbox::new();
         let mut host = Scripted {
             hangs: true,
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
         let mut greeting = hello("k3h9x0qa");
         greeting["tools"] = json!([{"name": "follow", "description": "Follow the user.",
             "parameters": {"type": "object", "properties": {}}}]);
@@ -347,10 +340,10 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
         if case == "line" {
             greeting["app_reply"] = json!(true);
         }
-        app(&mailbox, version, [greeting]);
+        app(&mailbox, [greeting]);
         let first = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         let ack = first["s"].as_u64().unwrap();
-        app(&mailbox, version, [status("k3h9x0qa", 2, ack)]);
+        app(&mailbox, [status("k3h9x0qa", 2, ack)]);
         let mut asked = turn(3);
         host.withheld = matches!(case, "queued" | "event" | "line");
         if case == "line" {
@@ -361,7 +354,6 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
         match case {
             "ask" => app(
                 &mailbox,
-                version,
                 [
                     json!({"e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a", "instructions": "Count.",
                     "input": "Two."}),
@@ -369,14 +361,13 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
             ),
             "event" => app(
                 &mailbox,
-                version,
                 [
                     json!({"e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0,
                     "kind": "bell", "facts": {}}),
                 ],
             ),
             "idle" => {}
-            _ => app(&mailbox, version, [asked]),
+            _ => app(&mailbox, [asked]),
         }
         if case != "idle" {
             let wanted = if host.withheld {
@@ -458,7 +449,7 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
         let ack = mail.iter().filter_map(|m| m["s"].as_u64()).max().unwrap();
         let mut early = turn(5);
         (early["gen"], early["input"]) = (json!(2), json!("Too early."));
-        app(&mailbox, version, [status("k3h9x0qa", 4, ack), early]);
+        app(&mailbox, [status("k3h9x0qa", 4, ack), early]);
         until(&mut game, &mut gone, &mailbox, |m| {
             m["t"] == "status" && m["ack"] == 5
         });
@@ -466,14 +457,14 @@ fn a_lost_runner_ends_the_turn_and_another_one_continues_on_the_same_epoch() {
 
         // Another runner starts without the old conversation.
         let mut host = Scripted::default();
-        game.activate(Ready::windows(false));
+        game.activate(|_| false);
         let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         assert_eq!((&ready["e"], &ready["b"]), (&first["e"], &first["b"]));
         let ack = ready["s"].as_u64().unwrap();
         assert!(ack > lost["s"].as_u64().unwrap());
         let mut next = turn(7);
         (next["id"], next["gen"], next["input"]) = (json!("g3"), json!(3), json!("Later."));
-        app(&mailbox, version, [status("k3h9x0qa", 6, ack), next]);
+        app(&mailbox, [status("k3h9x0qa", 6, ack), next]);
         let say = until(&mut game, &mut host, &mailbox, |m| {
             m["t"] == "say" && m["turn"] == "g3" && m["final"] == true
         });
@@ -494,16 +485,17 @@ fn session_setup_ends_during_a_pause_and_resuming_repeats_nothing() {
             withheld: true,
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
-        app(&mailbox, 2, [hello("k3h9x0qa")]);
+        let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
+        app(&mailbox, [hello("k3h9x0qa")]);
         let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
         assert_eq!(wait["error"]["code"], "not_ready");
+        game.activate(|_| false);
         // No heartbeat from here on, so any status from BouBou is its immediate one.
         game.beat += Duration::from_secs(60);
 
         let mut latest = status("k3h9x0qa", 2, 1);
         latest["paused"] = json!(paused);
-        app(&mailbox, 2, [latest]);
+        app(&mailbox, [latest]);
         game.tick_with(&mut host, false).unwrap();
         if !paused {
             // The next status is overdue, but the link is still open.
@@ -516,13 +508,12 @@ fn session_setup_ends_during_a_pause_and_resuming_repeats_nothing() {
         let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         assert_eq!((&ready["e"], &ready["b"]), (&wait["e"], &wait["b"]));
         assert!(ready["s"].as_u64() > wait["s"].as_u64());
-        assert_eq!(ready["decision_model"], "disabled");
 
         // The game, now paused in both cases, acknowledges it and sends its first turn.
         let ack = ready["s"].as_u64().unwrap();
         let mut seen = status("k3h9x0qa", 3, ack);
         seen["paused"] = json!(true);
-        app(&mailbox, 2, [seen, turn(4)]);
+        app(&mailbox, [seen, turn(4)]);
         for _ in 0..3 {
             game.tick_with(&mut host, false).unwrap();
         }
@@ -531,7 +522,7 @@ fn session_setup_ends_during_a_pause_and_resuming_repeats_nothing() {
         // BouBou's immediate status and the reply wait until it resumes.
         let mut resumed = status("k3h9x0qa", 5, ack);
         resumed["gen"] = json!(1);
-        app(&mailbox, 2, [resumed]);
+        app(&mailbox, [resumed]);
         game.tick_with(&mut host, false).unwrap();
         // Keep it fresh, so that a slow machine does not hold the reply back.
         game.link.epoch.as_mut().unwrap().game.as_mut().unwrap().at += SILENT;

@@ -1,8 +1,7 @@
-//! Mailbox v1 and v2.
+//! Mailbox v2.
 //! See <https://runboubou.com/docs/mailbox-reference/> for the contract and `vectors/` for the shared examples.
 
 use super::app::Button;
-pub use boubou_runtime::models::definitions::Tier;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, ser::CharEscape};
 use std::{
@@ -86,9 +85,6 @@ pub struct Hello {
     /// Request that a failed player turn ends without a spoken line. `fallback` is then optional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silent_failure: Option<bool>,
-    /// Omit this request for native selection.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision_model: Option<DecisionRequest>,
     /// Request the chance to answer a user turn before generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
@@ -107,8 +103,7 @@ pub struct Hello {
     pub named_key: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
-    /// Request `tool_choice` with or without the decision model. An older host ignores this,
-    /// but drops a greeting with `tool_choice` alone.
+    /// Request tool choice for typed turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_tool_choice: Option<bool>,
     /// Preserve explicit values, including null, for a field-specific
@@ -133,20 +128,9 @@ pub struct Hello {
     /// Request the ID of the voice that speaks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<bool>,
-    /// The model sets that the app works with, best first. A desktop app downloads one of them.
-    /// A host that takes `STAGES` refuses this.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profiles: Option<Vec<String>>,
-    /// Retain even a null whole-session selector so a native host can refuse it.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub model: Option<Value>,
-    /// Keep the greeting readable so the host can refuse the repeated setting by name.
+    /// Reject malformed or repeated selection fields before acquiring any model.
     #[serde(skip)]
-    pub duplicate_setting: Option<&'static str>,
+    pub invalid_setting: Option<&'static str>,
     /// See `STAGES`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
@@ -168,7 +152,6 @@ fn model_settings<'de, D: Deserializer<'de>>(d: D) -> Result<Map<String, Value>,
     Ok(values)
 }
 
-/// Keeps an explicit null apart from an omitted field.
 fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
@@ -188,7 +171,7 @@ impl Hello {
     }
 
     /// A hello from a version this host cannot read, kept only to refuse it.
-    fn newer(object: &Map<String, Value>) -> Self {
+    fn unsupported(object: &Map<String, Value>) -> Self {
         let text = |key: &str| {
             object
                 .get(key)
@@ -205,13 +188,6 @@ impl Hello {
             ..Self::default()
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionRequest {
-    Disabled,
-    Enabled,
 }
 
 /// Lines by situation, used in turn.
@@ -275,11 +251,6 @@ pub struct Welcome {
     pub voice: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<bool>,
-    /// `tier` and `model` describe a runner with fixed models. Otherwise the stages below do.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tier: Option<Tier>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     /// The model and backend of each stage that runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
@@ -295,14 +266,11 @@ pub struct Welcome {
     pub tts_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Refusal>,
-    /// A ready v2 welcome confirms the decision status. Pending and failed welcomes omit it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision_model: Option<DecisionStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_turns: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silent_failure: Option<bool>,
-    /// Only after the runner has confirmed manual response creation.
+    /// Only after the session has confirmed manual response creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -322,10 +290,10 @@ pub struct Welcome {
     pub tool_choice: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_tool_choice: Option<bool>,
-    /// Only for an app that sent `context_budget`, once the runner has confirmed it.
+    /// Only for an app that sent `context_budget`, once the session has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudget>,
-    /// The limit in effect, only for an app that asked for it, once the runner has confirmed it.
+    /// The limit in effect, only for an app that asked for it, once the session has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
     /// Effective values, only for settings the app requested.
@@ -340,13 +308,13 @@ pub struct Welcome {
     /// Only for an app that sent `ask_timeout`, once the runner has left the deadlines to the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<AskTimeout>,
-    /// Only after the runner has confirmed it.
+    /// Only after the session has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_instructions: Option<bool>,
-    /// Only after the runner has confirmed it.
+    /// Only after the session has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply_length: Option<bool>,
-    /// Only for an app that sent `long_reply`, once the runner has confirmed that it reads
+    /// Only for an app that sent `long_reply`, once the session has confirmed that it reads
     /// every sentence of a line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub long_reply: Option<LongReply>,
@@ -355,9 +323,6 @@ pub struct Welcome {
     /// Only for an app that sent `voice_id`. Never a private name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<String>,
-    /// The model set that runs, only for an app that sent `profiles`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
 }
 
 impl Welcome {
@@ -396,14 +361,6 @@ pub struct AskTimeout {
     pub maximum_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionStatus {
-    Disabled,
-    Enabled,
-    Unavailable,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Refusal {
@@ -437,6 +394,8 @@ pub enum Code {
     UpdateMod,
     UpdateBoubou,
     NotReady,
+    Busy,
+    MissingFiles,
     /// The hello's fields do not go together, or this host cannot honor one of them.
     InvalidRequest,
     UnsupportedModel,
@@ -481,10 +440,12 @@ pub struct Review {
     pub max_output_tokens: Option<u64>,
 }
 
-/// Link accepts a subset of Realtime choices. Omission keeps normal selection.
+/// The app may specify the choice for one turn or let the model choose.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Value", into = "Value")]
 pub enum ToolChoice {
+    Auto,
+    Required,
     None,
     Function(String),
 }
@@ -493,8 +454,11 @@ impl TryFrom<Value> for ToolChoice {
     type Error = &'static str;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        if value == "none" {
-            return Ok(Self::None);
+        match value.as_str() {
+            Some("auto") => return Ok(Self::Auto),
+            Some("required") => return Ok(Self::Required),
+            Some("none") => return Ok(Self::None),
+            _ => {}
         }
         if let Value::Object(fields) = value
             && fields.len() == 2
@@ -504,13 +468,15 @@ impl TryFrom<Value> for ToolChoice {
         {
             return Ok(Self::Function(name.clone()));
         }
-        Err("choose none or one function by name")
+        Err("choose auto, required, none or one function by name")
     }
 }
 
 impl From<ToolChoice> for Value {
     fn from(choice: ToolChoice) -> Self {
         match choice {
+            ToolChoice::Auto => Value::from("auto"),
+            ToolChoice::Required => Value::from("required"),
             ToolChoice::None => Value::from("none"),
             ToolChoice::Function(name) => serde_json::json!({"type":"function","name":name}),
         }
@@ -811,7 +777,7 @@ impl fmt::Display for Fault {
 }
 
 /// The top-level fields that a fault can name.
-const FIELDS: [&str; 39] = [
+const FIELDS: [&str; 38] = [
     "id",
     "gen",
     "input",
@@ -848,7 +814,6 @@ const FIELDS: [&str; 39] = [
     "tools",
     "voices",
     "fallback",
-    "decision_model",
     "context_budget",
     "t",
 ];
@@ -881,58 +846,30 @@ fn misshapen(object: &Value, error: &serde_json::Error) -> Fault {
     }
 }
 
-// A plain JSON map would silently keep the last choice for each stage.
-struct Fields;
-
-impl<'de> serde::de::Visitor<'de> for Fields {
-    type Value = (Map<String, Value>, Option<&'static str>);
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a message object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut object = Map::new();
-        let mut duplicate = None;
-        while let Some((key, value)) = map.next_entry::<String, Value>()? {
-            if duplicate.is_none() && object.contains_key(&key) {
-                duplicate = STAGES
-                    .into_iter()
-                    .chain(MODEL_SETTINGS)
-                    .find(|field| *field == key);
-            }
-            object.insert(key, value);
-        }
-        Ok((object, duplicate))
-    }
-}
-
 impl Message {
     /// Reads one line. An error names the rule the message breaks.
     pub fn parse(line: &str) -> Result<Self, Fault> {
-        Self::parse_for(line, VERSION)
+        Self::parse_in_epoch(line, REPLY_CHARACTERS)
     }
 
-    pub fn parse_for(line: &str, version: u64) -> Result<Self, Fault> {
-        Self::parse_in_epoch(line, version, version, REPLY_CHARACTERS)
-    }
-
-    /// Even during a v1 epoch, a new greeting negotiates with the host's current reader.
     /// An exact `reply` has at most `longest` characters.
-    pub fn parse_in_epoch(
-        line: &str,
-        reader: u64,
-        version: u64,
-        longest: usize,
-    ) -> Result<Self, Fault> {
-        if !matches!(reader, 1 | 2) || !matches!(version, 1 | 2) {
-            return Err("unsupported reader version".into());
-        }
-        let mut decoder = serde_json::Deserializer::from_str(line);
-        let (mut object, mut duplicate) = match decoder.deserialize_map(Fields) {
-            Ok(fields) if decoder.end().is_ok() => fields,
-            _ => return Err("a message is one JSON object".into()),
+    pub fn parse_in_epoch(line: &str, longest: usize) -> Result<Self, Fault> {
+        let Ok((Value::Object(mut object), duplicate)) =
+            boubou_runtime::parse_json(line.as_bytes())
+        else {
+            return Err("a message is one JSON object".into());
         };
+        let mut invalid = None;
+        if let Some(name) = duplicate {
+            let key = name.split('.').next().unwrap();
+            invalid = STAGES
+                .into_iter()
+                .chain(MODEL_SETTINGS)
+                .find(|field| *field == key);
+            if object.get("t").and_then(Value::as_str) != Some("hello") || invalid.is_none() {
+                return Err("each field may appear only once".into());
+            }
+        }
         let mut number = |key: &str| object.remove(key).and_then(|value| value.as_u64());
         let (v, s) = (number("v"), number("s"));
         let e = object.remove("e");
@@ -947,16 +884,16 @@ impl Message {
         // and null for absent fields. The wire format has just one spelling of each.
         let kind = object.get("t").and_then(Value::as_str);
         let hello = kind == Some("hello");
-        // A later version may reshape any field, so read only the envelope and the names
+        // Another version may reshape any field, so read only the envelope and the names
         // the refusal note shows. The welcome still echoes e, and a hello is always s 1.
-        if hello && v > reader + 1 {
+        if hello && v != VERSION {
             if !token(&e) {
                 return Err("e is 8 to 16 characters from 0-9a-z".into());
             }
             if s != 1 {
                 return Err(Fault::at("s", "hello is always s 1"));
             }
-            let body = Body::Hello(Box::new(Hello::newer(&object)));
+            let body = Body::Hello(Box::new(Hello::unsupported(&object)));
             return Ok(Self { v, e, s, body });
         }
         let welcome = kind == Some("welcome");
@@ -985,22 +922,34 @@ impl Message {
                 ));
             }
         }
-        // Legacy greetings treat these as extensions.
-        if hello && (reader == 1 || v == 1) {
-            duplicate = None;
-            for key in ["decision_model"].into_iter().chain(STAGES) {
-                object.remove(key);
+        if hello {
+            // Game speech uses a held button and explicit commit.
+            for key in ["vad", "turn", "vad_backend", "turn_backend"] {
+                if object.contains_key(key) {
+                    invalid.get_or_insert(key);
+                }
             }
-        } else if hello && let Some(key) = duplicate {
-            // Refuse the repeated field even if the last value would not parse.
-            object.remove(key);
-        }
-        for key in STAGES {
-            if hello && object.get(key).is_some_and(|value| !value.is_string()) {
-                return Err(Fault::at(
-                    key,
-                    "name one model or backend, otherwise omit it",
-                ));
+            if object.get("turn_detection").is_some_and(|v| !v.is_null()) {
+                invalid.get_or_insert("turn_detection");
+            }
+            // Ignore unrelated extensions, but never silently discard a requested stage.
+            if object.keys().any(|key| {
+                (key.ends_with("_model") || key.ends_with("_backend"))
+                    && !STAGES.contains(&key.as_str())
+            }) {
+                invalid.get_or_insert("selection");
+            }
+            for key in ["model", "profiles", "profile", "tier", "backend"]
+                .into_iter()
+                .chain(STAGES)
+            {
+                if object
+                    .get(key)
+                    .is_some_and(|value| !STAGES.contains(&key) || !value.is_string())
+                {
+                    invalid.get_or_insert(key);
+                    object.remove(key);
+                }
             }
         }
         let flags = [
@@ -1017,29 +966,6 @@ impl Message {
             "rejections",
         ];
         let requests = ["ask_timeout", "long_reply", "voice_id"];
-        if hello && (reader == 1 || v != 2) {
-            let settings = ["review_offers", "tool_choice", "profiles"];
-            for key in flags
-                .into_iter()
-                .chain(requests)
-                .chain(settings)
-                .chain(MODEL_SETTINGS)
-            {
-                object.remove(key);
-            }
-        }
-        let id = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty());
-        if hello
-            && !(object.get("profiles").is_none_or(|ids| {
-                ids.as_array()
-                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(id))
-            }))
-        {
-            return Err(Fault::at(
-                "profiles",
-                "list one or more model IDs, otherwise omit it",
-            ));
-        }
         for key in requests {
             if hello && object.get(key).is_some_and(|flag| flag != true) {
                 return Err(Fault::at(key, "request this with true, otherwise omit it"));
@@ -1048,11 +974,10 @@ impl Message {
         let review = object.get("review").filter(|_| !hello);
         // Native settings reach Runtime even when malformed, so it can
         // answer the first hello with a field and the model's actual range.
-        let native = hello && STAGES.iter().any(|key| object.contains_key(*key));
         for (field, limit) in [
             (
                 "max_output_tokens",
-                object.get("max_output_tokens").filter(|_| !native),
+                object.get("max_output_tokens").filter(|_| !hello),
             ),
             (
                 "review.max_output_tokens",
@@ -1090,17 +1015,9 @@ impl Message {
         }
         if (hello || welcome)
             && let Some(flag) = object.get("tool_choice")
-            && (flag != true
-                || !object.contains_key("app_reply")
-                || object.get("decision_model").is_none_or(|v| v != "enabled"))
+            && (flag != true || !object.contains_key("app_reply"))
         {
-            return Err(
-                "tool_choice requires true, app_reply and an enabled decision model".into(),
-            );
-        }
-        let has_decision = object.contains_key("decision_model");
-        if has_decision && !object["decision_model"].is_string() {
-            return Err("decision_model must be a string".into());
+            return Err("tool_choice requires true and app_reply".into());
         }
         if hello {
             let (turns, fallback) = (
@@ -1130,13 +1047,13 @@ impl Message {
                 field: FIELDS.into_iter().find(|field| field == key),
                 .."omit optional fields instead of sending null".into()
             });
-        } else if let Some(key) = ["t", "tier", "mode", "status", "reason"]
+        } else if let Some(key) = ["t", "mode", "status", "reason"]
             .into_iter()
             .find(|key| object.get(*key).is_some_and(|value| !value.is_string()))
         {
             return Err(Fault::at(
                 key,
-                "message types, tiers, modes, statuses and reasons are strings",
+                "message types, modes, statuses and reasons are strings",
             ));
         } else if object
             .get("error")
@@ -1147,24 +1064,21 @@ impl Message {
         let object = Value::Object(object);
         let mut body = Body::deserialize(&object).map_err(|error| misshapen(&object, &error))?;
         if let Body::Hello(hello) = &mut body {
-            hello.duplicate_setting = duplicate;
+            hello.invalid_setting = invalid;
         }
         let message = Self { v, e, s, body };
-        message.check(version, longest)?;
+        message.check(longest)?;
         Ok(message)
     }
 
     /// Rules beyond the shapes the types enforce. Size errors need a reply, so the link
     /// checks the content limit after parsing.
-    fn check(&self, version: u64, longest: usize) -> Result<(), Fault> {
+    fn check(&self, longest: usize) -> Result<(), Fault> {
         let rule = |holds: bool, rule: &'static str| holds.then_some(()).ok_or(Fault::from(rule));
         let field = |holds: bool, field, rule| holds.then_some(()).ok_or(Fault::at(field, rule));
         rule(token(&self.e), "e is 8 to 16 characters from 0-9a-z")?;
-        // A welcome with an error and a hello are read in every version.
-        let error_welcome = matches!(&self.body, Body::Welcome(w) if w.error.is_some());
-        let any_version = error_welcome || matches!(self.body, Body::Hello(_));
         field(
-            any_version || self.v == version,
+            self.v == VERSION,
             "v",
             "message version must match the reader version",
         )?;
@@ -1183,17 +1097,12 @@ impl Message {
             _ => (None, &None),
         };
         field(
-            limit.is_none_or(|_| self.v == 2 && line.is_none()),
+            limit.is_none_or(|_| line.is_none()),
             name,
             "only a v2 message without an app reply can set max_output_tokens",
         )?;
         match &self.body {
             Body::Hello(hello) => {
-                rule(
-                    hello.decision_turns.is_none()
-                        || hello.decision_model != Some(DecisionRequest::Enabled),
-                    "decision turns use native selection",
-                )?;
                 field(self.s == 1, "s", "hello is always s 1")?;
                 let names = [
                     &hello.game,
@@ -1243,11 +1152,6 @@ impl Message {
             }
             Body::Welcome(welcome) => {
                 rule(token(&welcome.b), "b is 8 to 16 characters from 0-9a-z")?;
-                rule(
-                    welcome.decision_turns.is_none()
-                        || welcome.decision_model == Some(DecisionStatus::Disabled),
-                    "decision turns use native selection",
-                )?;
                 rule(!welcome.boubou.is_empty(), "boubou names a version")?;
                 let stages = welcome.stages();
                 let selected = stages.iter().any(|(_, model, _)| model.is_some());
@@ -1256,10 +1160,6 @@ impl Message {
                         .iter()
                         .all(|(_, model, backend)| model.is_some() == backend.is_some()),
                     "a stage names both its model and its backend",
-                )?;
-                rule(
-                    welcome.decision_model.is_some() == (self.v == 2 && welcome.error.is_none()),
-                    "only a successful v2 welcome carries decision_model",
                 )?;
                 rule(
                     (!selected
@@ -1276,23 +1176,13 @@ impl Message {
                         && welcome.app_reply_length.is_none()
                         && welcome.long_reply.is_none()
                         && welcome.rejections.is_none()
-                        && welcome.voice_id.is_none()
-                        && welcome.profile.is_none())
-                        || self.v == 2 && welcome.error.is_none(),
+                        && welcome.voice_id.is_none())
+                        || welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
                 rule(
                     welcome.voice_id.as_deref() != Some(""),
                     "voice_id names a voice",
-                )?;
-                rule(
-                    welcome.profile.as_deref() != Some(""),
-                    "profile names a model",
-                )?;
-                rule(
-                    welcome.turn_tool_choice.is_none()
-                        || welcome.decision_model != Some(DecisionStatus::Unavailable),
-                    "an unavailable decision model leaves no tools to choose",
                 )?;
                 rule(
                     welcome.context_budget.is_none_or(|budget| {
@@ -1311,32 +1201,28 @@ impl Message {
                     let named = match error.code {
                         Code::UnsupportedSetting
                         | Code::InvalidRequest
+                        | Code::UnsupportedModel
                         | Code::UnsupportedBackend => error.field.is_some(),
-                        Code::UnsupportedModel => true,
                         _ => error.field.is_none(),
                     };
                     rule(
                         named
                             && error.minimum.is_some() == ranged
-                            && error.maximum.is_some() == ranged
-                            && (self.v == 2 || error.field.is_none()),
+                            && error.maximum.is_some() == ranged,
                         "a v2 refusal of a field names it, and unsupported_setting also its range",
                     )?;
                 }
                 let ready = [welcome.voice.is_some(), welcome.text.is_some()];
-                let fixed = [welcome.tier.is_some(), welcome.model.is_some()];
                 match &welcome.error {
                     Some(error) => rule(
                         !error.fix.is_empty()
                             && !error.fix.contains(['\r', '\n'])
-                            && !ready.into_iter().chain(fixed).any(|field| field),
+                            && !ready.into_iter().any(|field| field),
                         "a welcome carries capabilities or an error, not both",
                     ),
                     None => rule(
-                        ready == [true; 2]
-                            && fixed == [!selected; 2]
-                            && welcome.model.as_deref() != Some(""),
-                        "a welcome is complete, with either fixed models or stages",
+                        ready == [true; 2] && selected,
+                        "a ready welcome names its stages",
                     ),
                 }
             }
@@ -1350,7 +1236,7 @@ impl Message {
                 field(!turn.input.is_empty(), "input", "input is not empty")?;
                 if let Some(choice) = &turn.tool_choice {
                     field(
-                        self.v == 2 && turn.reply.is_none() && !turn.input.trim().is_empty(),
+                        turn.reply.is_none() && !turn.input.trim().is_empty(),
                         "tool_choice",
                         "a tool choice requires a v2 input with words and no app reply",
                     )?;
@@ -1364,14 +1250,14 @@ impl Message {
                 }
                 if let Some(line) = &turn.reply {
                     field(
-                        self.v == 2 && turn.offered.is_empty() && !turn.input.trim().is_empty(),
+                        turn.offered.is_empty() && !turn.input.trim().is_empty(),
                         "reply",
                         "a typed app reply requires a v2 input with words and no offers",
                     )?;
                     reply_line("reply", line, longest)?;
                 }
                 flat("state", &turn.state)?;
-                offered("offered", self.v, &turn.offered)
+                offered("offered", &turn.offered)
             }
             Body::Say(say) => {
                 rule(turn_id(&say.turn), "a turn id is g1, b1, ...")?;
@@ -1380,14 +1266,12 @@ impl Message {
                     "heard is on every say of a speech turn and on no other",
                 )?;
                 rule(
-                    say.incomplete.is_none()
-                        || self.v == 2 && say.done && say.incomplete == Some(true),
+                    say.incomplete.is_none() || say.done && say.incomplete == Some(true),
                     "only a final v2 say can be incomplete, as true",
                 )
             }
             Body::Delivery(delivery) => rule(
-                self.v == 2
-                    && token(&delivery.b)
+                token(&delivery.b)
                     && turn_id(&delivery.turn)
                     && (1..self.s).contains(&delivery.say),
                 "a v2 delivery identifies a boot, turn and earlier final say",
@@ -1401,14 +1285,9 @@ impl Message {
             }
             Body::Result(outcome) => {
                 field(!outcome.call.is_empty(), "call", "result names its call")?;
-                field(
-                    self.v == 2 || outcome.status != Ending::Silent,
-                    "status",
-                    "silent requires v2",
-                )?;
                 if let Some(reply) = &outcome.reply {
                     field(
-                        self.v == 2 && matches!(outcome.status, Ending::Done | Ending::Failed),
+                        matches!(outcome.status, Ending::Done | Ending::Failed),
                         "reply",
                         "only v2 done and failed results can supply a reply",
                     )?;
@@ -1443,17 +1322,13 @@ impl Message {
                 )?;
                 if let Some(names) = &event.offered {
                     field(
-                        self.v == 2
-                            && event.call.is_none()
-                            && event.reply.is_none()
-                            && !names.is_empty(),
+                        event.call.is_none() && event.reply.is_none() && !names.is_empty(),
                         "offered",
                         "only a new v2 event without a reply can offer tools",
                     )?;
-                    offered("offered", self.v, names)?;
+                    offered("offered", names)?;
                 }
                 if let Some(reply) = &event.reply {
-                    field(self.v == 2, "reply", "only v2 events can supply a reply")?;
                     reply_line("reply", reply, longest)?;
                 }
                 flat("facts", &event.facts)
@@ -1467,11 +1342,7 @@ impl Message {
                     let needs = "ask needs a non-empty id, instructions and input";
                     field(!text.is_empty(), name, needs)?;
                 }
-                field(
-                    self.v == 2 || ask.timeout_ms.is_none(),
-                    "timeout_ms",
-                    "only a v2 ask can set its timeout",
-                )
+                Ok(())
             }
             Body::Answer(answer) => {
                 let (Answer::Done { id, .. }
@@ -1486,16 +1357,11 @@ impl Message {
                     ..
                 } = answer
                 {
-                    rule(
-                        self.v == 2 || *reason != Failure::MaxOutputTokens,
-                        "only a v2 answer can reach a token limit",
-                    )?;
                     let invalid = *reason == Failure::Invalid;
                     rule(
                         field.is_some() == invalid
                             && minimum.is_some() == invalid
-                            && maximum.is_some() == invalid
-                            && (self.v == 2 || !invalid),
+                            && maximum.is_some() == invalid,
                         "only a v2 invalid answer names a field and its range",
                     )?;
                 }
@@ -1504,7 +1370,7 @@ impl Message {
             Body::Status(status) => {
                 if let Some(review) = &status.review {
                     field(
-                        self.v == 2 && status.r#gen.is_some() && numbered(&review.turn, &['b']),
+                        status.r#gen.is_some() && numbered(&review.turn, &['b']),
                         "review",
                         "a review belongs to an app's v2 status for a speech turn",
                     )?;
@@ -1514,7 +1380,7 @@ impl Message {
                             "review.offered",
                             "only a model review can narrow offers",
                         )?;
-                        offered("review.offered", self.v, names)?;
+                        offered("review.offered", names)?;
                     }
                     if let Some(line) = &review.reply {
                         field(
@@ -1535,7 +1401,7 @@ impl Message {
                 let shape = |fields: &[bool], all| fields.iter().all(|&field| field == all);
                 if let Some(mic) = &status.mic {
                     rule(
-                        self.v == 2 && status.b.is_some() && mic.key > 0,
+                        status.b.is_some() && mic.key > 0,
                         "mic belongs to BouBou's v2 status and names a key message",
                     )?;
                 }
@@ -1545,7 +1411,7 @@ impl Message {
                         Button::Mouse(number) => (1..=5).contains(&number),
                     };
                     field(
-                        self.v == 2 && status.b.is_none() && named,
+                        status.b.is_none() && named,
                         "talk_key",
                         "talk_key belongs to an app's v2 status and names a key or a mouse button",
                     )?;
@@ -1554,7 +1420,7 @@ impl Message {
                     rule(token(status.b.as_ref().unwrap()), "b is a token")
                 } else if shape(&boubou, false) && shape(&game, true) {
                     flat("state", status.state.as_ref().unwrap())?;
-                    offered("offered", self.v, status.offered.as_ref().unwrap())
+                    offered("offered", status.offered.as_ref().unwrap())
                 } else {
                     let missing = ["gen", "paused", "state", "offered"].into_iter().zip(game);
                     Err(Fault {
@@ -1588,18 +1454,17 @@ impl Message {
             }
             // A clock set back between the checks leaves `up` after `at`. No press matches that.
             Body::Key(key) => rule(
-                self.v == 2 && key.up >= 1 && key.at >= 1,
+                key.up >= 1 && key.at >= 1,
                 "a key report is v2, with both times from 1",
             ),
             Body::Rejected(rejected) => {
                 let one_line = |text: &str| !text.is_empty() && !text.contains(['\r', '\n']);
                 rule(
-                    self.v == 2
-                        && match (rejected.message, &rejected.turn) {
-                            (Some(s), None) => s >= 1,
-                            (None, Some(turn)) => numbered(turn, &['b']),
-                            _ => false,
-                        },
+                    match (rejected.message, &rejected.turn) {
+                        (Some(s), None) => s >= 1,
+                        (None, Some(turn)) => numbered(turn, &['b']),
+                        _ => false,
+                    },
                     "a rejection is v2 and names one message or one speech turn",
                 )?;
                 rule(
@@ -1725,7 +1590,7 @@ fn tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn offered(field: &'static str, version: u64, offers: &[Offer]) -> Result<(), Fault> {
+fn offered(field: &'static str, offers: &[Offer]) -> Result<(), Fault> {
     let mut names = HashSet::new();
     for offer in offers {
         if !names.insert(offer.name()) {
@@ -1738,8 +1603,7 @@ fn offered(field: &'static str, version: u64, offers: &[Offer]) -> Result<(), Fa
         } = offer
         {
             let mut seen = HashSet::new();
-            if version != 2
-                || !tool_name(name)
+            if !tool_name(name)
                 || parameter.is_empty()
                 || values.is_empty()
                 || !values.iter().all(|v| !v.is_empty() && seen.insert(v))
@@ -1765,7 +1629,7 @@ fn anchor(name: &str) -> bool {
 }
 
 /// Whether `value` is a JSON Schema: the 2020-12 meta-schema's rule for each keyword's value.
-/// Formats and regular expressions are left to the runner that reads the schema.
+/// Formats and regular expressions are left to the binding.
 fn schema(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return value.is_boolean();

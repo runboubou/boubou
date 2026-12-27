@@ -30,18 +30,11 @@ IDCANCEL, IDYES, IDNO = 2, 6, 7
 LEFT, CANCELLED = 3, 5
 
 # In the data folder. desktop/data/tests.rs has the complete list.
-RELEASE = "runner/0123456789abcdef"
-ACTIONS = "decision/0123456789abcdef0123456789abcdef01234567"
 OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
-        "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index", "runner/tested",
-        f"{RELEASE}/runner/py/python.exe", f"{RELEASE}/runner/llm/llama-server.exe",
-        "runner/fedcba9876543210.partial/runner.tar.gz.0", f"{ACTIONS}.download/model.safetensors"]
-MODELS = [f"{RELEASE}/index.json", f"{RELEASE}/runner/model/qwen.gguf",
-          f"{RELEASE}/runner/py/licenses/Qwen/LICENSE",
-          "runner/fedcba9876543210.partial/index.json",
-          "runner/fedcba9876543210.partial/runner/model/qwen.gguf", f"{ACTIONS}/NOTICE",
-          f"{ACTIONS}/model.safetensors"]
-OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "runner/notes.txt"]
+        "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index"]
+SNAPSHOT = "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1"
+MODELS = [f"{SNAPSHOT}/ggml-base.bin", f"{SNAPSHOT}/ggml-tiny.bin.part"]
+OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "qwen/hub/other.gguf", "qwen/install.lock"]
 
 
 def known_folder(guid):
@@ -265,7 +258,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
     exe, update = root / "current" / APP, root / "Update.exe"
     lock = data / "BouBou/desktop.lock"
     run, own, name = smoke.RUN, smoke.OWN, "BouBou"
-    settings = [(run, name), (own, smoke.OFFERED), (own, smoke.ASSISTANCE), (APPROVED, name),
+    settings = [(run, name), (own, smoke.OFFERED), (APPROVED, name),
                 (own, smoke.PAUSE), (run, RECOVERY)]
     # This user's own programs with voice go and come back too.
     settings += [(smoke.PROGRAMS, app) for app in {smoke.READER} | value_names(reg, smoke.PROGRAMS)]
@@ -327,8 +320,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
             outside = lay(home)
             junction = home / "cuda-cache/junction"
             _winapi.CreateJunction(str(data / "elsewhere"), str(junction))
-            for key in (smoke.ASSISTANCE, smoke.PAUSE):
-                smoke.restore(own, key, (1, reg.REG_DWORD))
+            smoke.restore(own, smoke.PAUSE, (1, reg.REG_DWORD))
             smoke.restore(smoke.PROGRAMS, smoke.READER, (r"C:\Reader\Reader.exe", reg.REG_SZ))
             smoke.restore(run, RECOVERY, (f'"{home / "BouBou-Setup.exe"}" --recover', reg.REG_SZ))
             smoke.restore(APPROVED, name, disabled)
@@ -529,6 +521,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
+    parser.add_argument("--workers", type=Path, required=True)
     parser.add_argument("--inventory-output", type=Path, help="copy only the verified payload inventory JSON here")
     args = parser.parse_args()
 
@@ -542,7 +535,7 @@ def main():
     mt = max(sdk.glob("10.*/x64/mt.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
     with TemporaryDirectory(prefix="boubou-setup-proof-", dir=os.environ["RUNNER_TEMP"]) as folder:
         scratch = Path(folder).resolve(strict=True)
-        inventory = stage.build(exe, scratch)
+        inventory = stage.build(exe, scratch, args.workers)
         with chdir(scratch):
             check(inventory, root, shortcut, scratch, mt, smoke, winreg)
         if args.inventory_output is not None:

@@ -1,11 +1,10 @@
-//! The one small window that shows how far the setup of the runner is, and later how BouBou is, with
-//! standard controls and system colors. The menu and the setup share its words and its state, so it
-//! only looks at them now and then. Closing it hides it, and the setup goes on.
+//! Model preparation and connection status share the menu's state and labels.
+//! Closing this window leaves setup running.
 
 use super::{
     icon,
     startup::{self, Keys, Startup, wide},
-    tray::{self, CONTROLS, STATE},
+    tray::{self, STATE},
 };
 use boubou_game_link::windows::{Bar, Page};
 use std::{
@@ -20,13 +19,13 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
-            COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DeleteObject,
-            FW_SEMIBOLD, GetDC, GetSysColor, GetSysColorBrush, GetTextMetricsW, HDC, HFONT,
-            ReleaseDC, SelectObject, SetBkColor, SetTextColor, TEXTMETRICW,
+            COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DeleteObject, FW_SEMIBOLD, GetDC,
+            GetSysColor, GetSysColorBrush, GetTextMetricsW, HDC, HFONT, ReleaseDC, SelectObject,
+            SetBkColor, SetTextColor, TEXTMETRICW,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
-            SystemServices::{SS_EDITCONTROL, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT},
+            SystemServices::{SS_EDITCONTROL, SS_LEFT, SS_NOPREFIX, SS_RIGHT},
         },
         UI::{
             Controls::{
@@ -65,7 +64,6 @@ const DETAIL: i32 = 102;
 const AMOUNT: i32 = 103;
 const BAR: i32 = 104;
 const ACTION: i32 = 105;
-const DEVICE: i32 = 106;
 const PERCENT: i32 = 107;
 const STARTUP: i32 = 108;
 /// Escape chooses the control with this number.
@@ -94,8 +92,8 @@ static LINE: AtomicI32 = AtomicI32::new(0);
 /// The button that had the focus before the person went to another window.
 static FOCUS: AtomicI32 = AtomicI32::new(BACKGROUND);
 
-/// Makes the window. It opens now or, once it is clear that a runner needs repair, soon, but not in
-/// the `background`. If Windows cannot make it, the menu still shows everything.
+/// On a foreground launch, show the window if setup needs attention.
+/// The menu remains available even if window creation fails.
 pub(super) fn start(background: bool) {
     let window = create();
     WINDOW.store(window, Ordering::Release);
@@ -104,7 +102,7 @@ pub(super) fn start(background: bool) {
     }
     // SAFETY: the window is alive and belongs to this thread.
     unsafe {
-        if CONTROLS.unfinished() {
+        if tray::unfinished() {
             SendMessageW(window, OPEN, 1, 0);
         } else {
             WAITING.store(true, Ordering::Relaxed);
@@ -142,12 +140,11 @@ fn shown() -> MutexGuard<'static, Option<Page>> {
 
 /// What the window has to say now.
 fn page() -> Page {
-    let trouble = *(CONTROLS.trouble.lock()).unwrap_or_else(PoisonError::into_inner);
-    let setup = *(CONTROLS.menu.lock()).unwrap_or_else(PoisonError::into_inner);
+    let trouble = *tray::TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let setup = *tray::SETUP.lock().unwrap_or_else(PoisonError::into_inner);
     let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let state = (state.as_ref()).filter(|_| !FOR_SETUP.load(Ordering::Relaxed));
-    let card = (CONTROLS.card.lock()).unwrap_or_else(PoisonError::into_inner);
-    Page::new(trouble, setup, state, card.clone())
+    Page::new(trouble, setup, state)
 }
 
 /// The hidden window with its controls, or null.
@@ -196,7 +193,6 @@ fn create() -> HWND {
             let text = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
             // In reading order. Assistive technology calls the bar what the text before it says.
             for (class, id, style) in [
-                (WC_STATICW, DEVICE, text | SS_ENDELLIPSIS),
                 (WC_STATICW, HEADING, text | SS_LEFT),
                 // It also breaks a long name that has no spaces.
                 (WC_STATICW, DETAIL, text | SS_EDITCONTROL),
@@ -274,7 +270,7 @@ unsafe fn use_fonts(window: HWND, dpi: u32) {
     // SAFETY: the window is alive. A font is deleted only after every control has another one.
     unsafe {
         for id in [
-            DEVICE, HEADING, DETAIL, AMOUNT, PERCENT, STARTUP, ACTION, BACKGROUND,
+            HEADING, DETAIL, AMOUNT, PERCENT, STARTUP, ACTION, BACKGROUND,
         ] {
             let font = if id == HEADING { large } else { plain };
             SendMessageW(GetDlgItem(window, id), WM_SETFONT, font as usize, 1);
@@ -309,7 +305,7 @@ fn size(line: i32) -> (i32, i32) {
 
 /// Where each control is: left, top, width and height. Without the bar, the explanation can take
 /// its place. Nothing else ever moves.
-fn places(line: i32, bar: bool) -> [(i32, [i32; 4]); 9] {
+fn places(line: i32, bar: bool) -> [(i32, [i32; 4]); 8] {
     let (width, height) = size(line);
     let edge = line * 7 / 4;
     let (inner, button) = (width - 2 * edge, line * 7 / 4);
@@ -317,7 +313,6 @@ fn places(line: i32, bar: bool) -> [(i32, [i32; 4]); 9] {
     let (background, action) = (8 * line, 6 * line);
     let left = width - edge - background;
     [
-        (DEVICE, [edge, line * 5 / 4, inner, line]),
         (HEADING, [edge, line * 5 / 2, inner, 2 * line]),
         (
             DETAIL,
@@ -394,7 +389,6 @@ unsafe fn update(window: HWND, page: Page) {
     // SAFETY: the window belongs to this thread, and Windows copies each text.
     unsafe {
         for (id, old, new) in [
-            (DEVICE, &*old.card, &*page.card),
             (HEADING, old.heading, page.heading),
             (DETAIL, &old.detail, &page.detail),
             (AMOUNT, &old.amount, &page.amount),
@@ -471,7 +465,7 @@ unsafe fn show_startup(window: HWND) {
 
 unsafe fn open(window: HWND, front: bool) {
     WAITING.store(false, Ordering::Relaxed);
-    FOR_SETUP.store(CONTROLS.unfinished(), Ordering::Relaxed);
+    FOR_SETUP.store(tray::unfinished(), Ordering::Relaxed);
     // SAFETY: the window belongs to this thread.
     unsafe {
         update(window, page());
@@ -508,11 +502,11 @@ unsafe fn look(window: HWND) {
         if !WAITING.load(Ordering::Relaxed) {
             update(window, page());
             show_startup(window);
-        } else if CONTROLS.unfinished() {
+        } else if tray::unfinished() {
             // The person may be in another window by now.
             open(window, false);
         } else if page().bar == Bar::Hidden {
-            // The runner is ready, or the menu says what is wrong.
+            // The session is ready, or the menu says what is wrong.
             WAITING.store(false, Ordering::Relaxed);
             KillTimer(window, LOOK);
         }
@@ -562,13 +556,7 @@ unsafe extern "system" fn procedure(
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let context = wparam as HDC;
-                let device = GetDlgCtrlID(lparam as HWND) == DEVICE;
-                let color = if device {
-                    COLOR_GRAYTEXT
-                } else {
-                    COLOR_WINDOWTEXT
-                };
-                SetTextColor(context, GetSysColor(color));
+                SetTextColor(context, GetSysColor(COLOR_WINDOWTEXT));
                 SetBkColor(context, GetSysColor(COLOR_WINDOW));
                 return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
             }
@@ -684,7 +672,6 @@ mod tests {
                 _ => String::new(),
             };
             for (id, text) in [
-                (DEVICE, Some(&*page.card)),
                 (HEADING, Some(page.heading)),
                 (DETAIL, Some(&page.detail)),
                 (AMOUNT, Some(&page.amount)),
@@ -713,15 +700,12 @@ mod tests {
         let window = create();
         assert!(!window.is_null());
         let (done, total) = (999_000_000_000, 1_000_000_000_000);
-        let card = "NVIDIA GeForce RTX 5090 Laptop GPU · 24 GB";
-        let show = |trouble, setup, state: Option<State>| {
-            Page::new(trouble, setup, state.as_ref(), Some(card.into()))
-        };
+        let show = |trouble, setup, state: Option<State>| Page::new(trouble, setup, state.as_ref());
         let mut pages: Vec<_> = [
             Setup::Checking,
             Setup::Standby,
             Setup::Downloading { done, total },
-            Setup::Testing,
+            Setup::WaitingForMemory,
             Setup::Paused,
             Setup::Ready,
             // A bar that moves by itself also goes back to one with a size.
@@ -735,12 +719,10 @@ mod tests {
             pages.push(show(None, None, Some(state)));
         }
         for trouble in [
-            Trouble::Damaged,
-            Trouble::Occupied,
-            Trouble::Card,
-            Trouble::Memory,
-            Trouble::Reply,
-            Trouble::Prepare,
+            Trouble::Options,
+            Trouble::VoiceProgram,
+            Trouble::Model,
+            Trouble::Failed,
         ] {
             pages.push(show(Some(trouble), None, None));
         }
@@ -776,13 +758,13 @@ mod tests {
                 }
             }
             // It closes by itself after a setup, but not if it was opened later.
-            let setup = |setup| *CONTROLS.menu.lock().unwrap() = setup;
-            setup(Some(Setup::Testing));
+            let setup = |setup| *tray::SETUP.lock().unwrap() = setup;
+            setup(Some(Setup::WaitingForMemory));
             open(window, false);
             setup(Some(Setup::Ready));
             look(window);
             assert_ne!(KillTimer(window, CLOSE), 0);
-            for last in [Setup::Ready, Setup::Testing] {
+            for last in [Setup::Ready, Setup::WaitingForMemory] {
                 setup(Some(last));
                 open(window, false);
                 hide(window);

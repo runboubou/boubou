@@ -7,7 +7,7 @@
       "file": "to_boubou.txt",
       "why": "Epoch k3h9x0qa starts: the game empties the file and appends hello.",
       "rewrite": [
-        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -23,7 +23,7 @@
       "file": "to_game.json",
       "why": "BouBou answers.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {
@@ -39,7 +39,7 @@
       "file": "to_boubou.txt",
       "why": "Heartbeat: the game has handled BouBou's s 1.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -55,7 +55,7 @@
       "file": "to_boubou.txt",
       "why": "The player types: gen 1.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Meet me at the marker.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Meet me at the marker.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -71,8 +71,8 @@
       "file": "to_game.json",
       "why": "The response speaks, then proposes go_to_marker.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "See you there.", "final": true},
-        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "act", "call": "c1", "turn": "g1", "gen": 1, "name": "go_to_marker", "args": {}}
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "See you there.", "final": true},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "act", "call": "c1", "turn": "g1", "gen": 1, "name": "go_to_marker", "args": {}}
       ]
     },
     {
@@ -88,7 +88,7 @@
       "file": "to_boubou.txt",
       "why": "Walking takes game time: started at once, and the action marker shows.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "result", "call": "c1", "status": "started"}
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "result", "call": "c1", "status": "started"}
       ]
     },
     {
@@ -104,7 +104,7 @@
       "file": "to_boubou.txt",
       "why": "Heartbeat.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -120,7 +120,7 @@
       "file": "to_boubou.txt",
       "why": "She reaches the marker by herself.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 6, "t": "event", "id": "g2", "gen": 1, "kind": "action_done", "call": "c1", "facts": {"status": "done"}}
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "event", "id": "g2", "gen": 1, "kind": "action_done", "call": "c1", "facts": {"status": "done"}}
       ]
     },
     {
@@ -136,7 +136,7 @@
       "file": "to_game.json",
       "why": "The response to the event.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "say", "turn": "g2", "gen": 1, "text": "I'm at the marker.", "final": true}
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "say", "turn": "g2", "gen": 1, "text": "I'm at the marker.", "final": true}
       ]
     },
     {

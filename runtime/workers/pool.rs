@@ -1,15 +1,13 @@
 //! A worker belongs to one request until it confirms idle. Launching or stopping a
 //! worker never holds the pool lock.
+use super::Server;
+use crate::models::catalog::Model;
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
-#[cfg(unix)]
-use {super::unix::Server, crate::models::catalog::Model};
-#[cfg(windows)]
-use {super::windows::Owner as Server, crate::models::windows::Component as Model};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 
@@ -26,8 +24,6 @@ struct Entry {
     idle: Option<(Server, Instant)>,
     loaded: bool,
     pending: Option<ExitCheck>,
-    #[cfg(windows)]
-    footprint: super::windows::Footprint,
 }
 
 #[derive(Debug)]
@@ -49,90 +45,14 @@ pub struct Lease<'a> {
     pool: &'a Pool,
     model: Model,
     worker: Option<Server>,
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(super) fresh: bool,
 }
 
-/// Free RAM already excludes the working sets. Reserve only the growth still possible.
-#[cfg(any(windows, test))]
-fn additional(
-    bytes: u64,
-    reused: u64,
-    active: impl Iterator<Item = (u64, u64)>,
-    game: Option<u64>,
-) -> u64 {
-    let game = game.map(|resident| (crate::models::windows::Component::game_memory(), resident));
-    active
-        .chain(game)
-        .fold(bytes.saturating_sub(reused), |need, (budget, resident)| {
-            need.saturating_add(budget.saturating_sub(resident))
-        })
-}
-
-#[cfg(windows)]
-fn fits_windows(entries: &HashMap<Model, Entry>, requested: Option<Model>, bytes: u64) -> bool {
-    let game = super::windows::foreground();
-    let reused = requested
-        .and_then(|id| entries.get(&id))
-        .map_or(0, |e| e.footprint.resident());
-    let active = entries
-        .values()
-        .filter(|e| e.idle.is_none())
-        .map(|e| (e.bytes, e.footprint.resident()));
-    let needed = additional(bytes, reused, active, game);
-    let other = entries.values().any(|e| e.idle.is_none()) || requested.is_some() && game.is_some();
-    let available = super::windows::capacity(other, game.is_some());
-    available > 0 && needed <= available
-}
-
-fn take_oldest(
-    entries: &mut HashMap<Model, Entry>,
-    except: Option<Model>,
-) -> Option<(Model, Server)> {
-    let id = entries
-        .iter()
-        .filter(|&(&id, _)| Some(id) != except)
-        .filter_map(|(&id, e)| Some((id, e.idle.as_ref()?.1)))
-        .min_by_key(|(_, at)| *at)?
-        .0;
-    Some((id, entries.get_mut(&id)?.idle.take()?.0))
-}
-
-#[cfg(windows)]
-impl Pool {
-    /// Close idle readers only when a damaged installation needs exclusive
-    /// access. Keep new starts out until the installer owns its file lock.
-    pub fn before_repair(&self, check: &dyn Fn() -> Result<()>) -> Result<impl Drop + '_> {
-        self.make_room(check, true)
-    }
-
-    pub(super) fn admit_game(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
-        drop(self.make_room(check, false)?);
-        Ok(())
-    }
-
-    fn make_room(
-        &self,
-        check: &dyn Fn() -> Result<()>,
-        exclusive: bool,
-    ) -> Result<std::sync::MutexGuard<'_, HashMap<Model, Entry>>> {
-        self.reap();
-        loop {
-            check()?;
-            let mut entries = self.entries.lock().unwrap();
-            // T1 alone keeps the existing platform checks. Budget its growth
-            // whenever it shares the machine with an API worker.
-            if entries.is_empty() || (!exclusive && fits_windows(&entries, None, 0)) {
-                return Ok(entries);
-            }
-            let (id, worker) = take_oldest(&mut entries, None).ok_or(if exclusive {
-                Unavailable::Busy
-            } else {
-                Unavailable::Capacity
-            })?;
-            drop(entries);
-            self.retire(id, worker);
-        }
+// A stock voice owns its worker, but discovery and idle retention are per binding.
+fn same_binding(a: Model, b: Model) -> bool {
+    match (a, b) {
+        (Model::Speech(a), Model::Speech(b)) => a.model == b.model && a.backend == b.backend,
+        _ => a == b,
     }
 }
 
@@ -145,23 +65,15 @@ impl Pool {
     }
 
     pub fn loaded(&self, model: Model) -> bool {
-        self.entries
-            .lock()
-            .unwrap()
-            .get_mut(&model)
-            .is_some_and(|e| {
-                #[cfg(unix)]
-                if e.idle.as_mut().is_some_and(|(worker, _)| worker.finished()) {
-                    return false;
-                }
-                e.loaded
-            })
+        self.entries.lock().unwrap().iter_mut().any(|(&id, e)| {
+            same_binding(id, model)
+                && e.loaded
+                && !e.idle.as_mut().is_some_and(|(worker, _)| worker.finished())
+        })
     }
 
     /// Keep the reservation while the process and its descendants are shutting down.
     fn retire(&self, model: Model, worker: Server) {
-        #[cfg(windows)]
-        worker.cancel_component();
         if self.stop(model, worker).is_ok() {
             self.forget(model);
         }
@@ -169,10 +81,7 @@ impl Pool {
 
     fn stop(&self, model: Model, mut worker: Server) -> Result<()> {
         worker.stop().inspect_err(|_| {
-            #[cfg(unix)]
             self.defer(model, Box::new(move || worker.exited()));
-            #[cfg(windows)]
-            self.forget(model);
         })
     }
 
@@ -185,7 +94,7 @@ impl Pool {
 
     // Only the thread that took the check can free the slot. Never repeat the
     // stop signal: the original process group number may have been reused.
-    fn reap(&self) {
+    fn reap(&self) -> bool {
         let pending: Vec<_> = self
             .entries
             .lock()
@@ -193,48 +102,40 @@ impl Pool {
             .iter_mut()
             .filter_map(|(&model, entry)| Some((model, entry.pending.take()?)))
             .collect();
+        let mut freed = false;
         for (model, mut check) in pending {
             if check() {
+                freed = true;
                 self.entries.lock().unwrap().remove(&model);
             } else {
                 self.defer(model, check);
             }
         }
+        freed
     }
 
     fn forget(&self, model: Model) {
-        // An exit error can still mean the whole Windows job retired. Conversely a failed
-        // start can leave a job behind even though no worker was returned.
-        #[cfg(windows)]
-        if super::windows::component_occupied(model) {
-            self.defer(
-                model,
-                Box::new(move || !super::windows::component_occupied(model)),
-            );
-            return;
-        }
         self.entries.lock().unwrap().remove(&model);
     }
 
     pub fn expire(&self, now: Instant) {
         self.reap();
-        self.retire_idle(|at| now.saturating_duration_since(at) >= KEEP_ALIVE);
+        self.retire_idle(|_, at| now.saturating_duration_since(at) >= KEEP_ALIVE);
     }
 
     /// A live session keeps healthy workers between turns. A crashed
     /// worker's watcher still holds its claim until we retire it.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn reap_session(&self) {
         self.reap();
-        self.retire_idle(|_| false);
+        self.retire_idle(|_, _| false);
     }
 
-    #[cfg(unix)]
-    pub(crate) fn evict_idle(&self) -> bool {
-        self.retire_idle(|_| true)
+    pub(crate) fn evict_idle(&self, device_only: bool) -> bool {
+        let reaped = self.reap();
+        self.retire_idle(|model, _| !device_only || model.uses_vram()) || reaped
     }
 
-    fn retire_idle(&self, eligible: impl Fn(Instant) -> bool) -> bool {
+    fn retire_idle(&self, eligible: impl Fn(Model, Instant) -> bool) -> bool {
         let retired: Vec<_> = self
             .entries
             .lock()
@@ -242,9 +143,7 @@ impl Pool {
             .iter_mut()
             .filter_map(|(&id, entry)| {
                 let idle = entry.idle.as_mut()?;
-                let retire = eligible(idle.1);
-                #[cfg(unix)]
-                let retire = retire || idle.0.finished();
+                let retire = eligible(id, idle.1) || idle.0.finished();
                 retire.then(|| (id, entry.idle.take().unwrap().0))
             })
             .collect();
@@ -255,6 +154,7 @@ impl Pool {
         any
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn acquire(
         &self,
         model: Model,
@@ -283,12 +183,29 @@ impl Pool {
                     busy + if entry.idle.is_none() { entry.bytes } else { 0 },
                 )
             });
+            // A session budgets one worker per stage. Do not evict another
+            // stage to overlap a replacement with a still-retiring voice.
+            if !entries.contains_key(&model)
+                && self.capacity.saturating_sub(used) < bytes
+                && entries
+                    .iter()
+                    .any(|(&id, e)| same_binding(id, model) && e.idle.is_none())
+            {
+                bail!(Unavailable::Busy)
+            }
             if self.capacity.saturating_sub(busy) < bytes {
                 bail!(Unavailable::Capacity)
             }
+            // Prefer replacing an idle voice over evicting a different stage.
+            if let Some((&id, entry)) = entries.iter_mut().find(|(id, entry)| {
+                **id != model && entry.idle.is_some() && same_binding(**id, model)
+            }) {
+                let old = entry.idle.take().unwrap().0;
+                drop(entries);
+                self.retire(id, old);
+                continue;
+            }
             let fits = entries.contains_key(&model) || self.capacity.saturating_sub(used) >= bytes;
-            #[cfg(windows)]
-            let fits = fits && fits_windows(&entries, Some(model), bytes);
             if fits {
                 if let Some(entry) = entries.get_mut(&model) {
                     entry.bytes = bytes;
@@ -304,8 +221,12 @@ impl Pool {
                 break None;
             }
             // A verified idle worker may make room for this model. Leave active ones alone.
-            let (oldest, retired) =
-                take_oldest(&mut entries, Some(model)).ok_or(Unavailable::Capacity)?;
+            let (&oldest, _) = entries
+                .iter()
+                .filter_map(|(id, entry)| Some((id, entry.idle.as_ref()?.1)))
+                .min_by_key(|(_, at)| *at)
+                .ok_or(Unavailable::Capacity)?;
+            let retired = entries.get_mut(&oldest).unwrap().idle.take().unwrap().0;
             drop(entries);
             self.retire(oldest, retired);
         };
@@ -320,38 +241,24 @@ impl Pool {
                 self.retire(model, started);
                 return Err(error);
             }
-            let mut entries = self.entries.lock().unwrap();
-            let entry = entries.get_mut(&model).unwrap();
-            entry.loaded = true;
-            #[cfg(windows)]
-            {
-                entry.footprint = started.footprint();
-            }
+            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = true;
             worker = Some(started);
         }
         Ok(Lease {
             pool: self,
             model,
             worker,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             fresh,
         })
     }
 }
 
 impl Lease<'_> {
-    #[cfg(windows)]
-    pub fn endpoint(&mut self) -> Result<&super::windows::Endpoint> {
-        self.worker.as_mut().expect("worker started").check()
-    }
-
-    #[cfg(unix)]
     pub fn worker(&self) -> &Server {
         self.worker.as_ref().expect("worker started")
     }
 
     /// A refusal before dispatch must not leave a new reservation behind.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn release_unused(self) {
         if !self.fresh {
             self.release();
@@ -360,11 +267,18 @@ impl Lease<'_> {
 
     /// Only a worker that has confirmed idle may return to the pool.
     pub fn release(mut self) {
-        #[cfg(unix)]
-        if self.model == Model::PrivateVoice {
+        if matches!(self.model, Model::Reference(_)) {
             return;
         }
         let mut entries = self.pool.entries.lock().unwrap();
+        // Another voice can finish while this one is busy. Let Drop retire
+        // this worker after unlocking rather than keeping both warm.
+        if entries
+            .iter()
+            .any(|(&id, e)| e.idle.is_some() && same_binding(id, self.model))
+        {
+            return;
+        }
         entries.get_mut(&self.model).unwrap().idle =
             self.worker.take().map(|w| (w, Instant::now()));
     }
@@ -382,44 +296,132 @@ impl Drop for Lease<'_> {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    const SPEECH: Model = Model::Speech(&crate::models::catalog::POCKET);
+    const OTHER: Model = Model::Reference(crate::models::catalog::QWEN_BASE);
+
     #[test]
-    fn repair_releases_idle_components_and_cannot_displace_an_active_one() {
-        let pool = Pool::new(u64::MAX);
+    fn changing_voice_retires_only_the_previous_idle_binding() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let pool = Pool::new(2);
+        let recognizer = Model::supported()
+            .find(|m| matches!(m, Model::Recognition(_)))
+            .unwrap();
+        pool.acquire(recognizer, 1, test_support::loaded_reader)?
+            .release();
+        pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+            .release();
+        let alternate = Model::Speech(
+            crate::models::catalog::POCKET
+                .with_voice(Some("eve"))
+                .unwrap(),
+        );
+        let voice = pool.acquire(alternate, 1, test_support::loaded_reader)?;
+        assert!(voice.fresh);
+        assert!(pool.loaded(SPEECH));
+        assert!(pool.loaded(recognizer));
+        assert!(!pool.entries.lock().unwrap().contains_key(&SPEECH));
+        voice.release();
+        let reused = pool.acquire(alternate, 1, || panic!("must reuse"))?;
+        assert!(!reused.fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_voice_exit_does_not_displace_a_healthy_stage() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let pool = Pool::new(2);
+        let other = Model::supported()
+            .find(|m| matches!(m, Model::Recognition(_)))
+            .unwrap();
+        pool.acquire(other, 1, test_support::loaded_reader)?
+            .release();
         pool.entries.lock().unwrap().insert(
-            Model::Speech,
+            SPEECH,
             Entry {
-                idle: Some((Server::default(), Instant::now())),
+                bytes: 1,
+                pending: Some(Box::new(|| false)),
                 ..Entry::default()
             },
         );
-        let guard = pool.before_repair(&|| Ok(())).unwrap();
-        assert!(pool.entries.try_lock().is_err());
-        drop(guard);
-        assert!(pool.entries.lock().unwrap().is_empty());
-
-        pool.entries
-            .lock()
-            .unwrap()
-            .insert(Model::Transcription, Entry::default());
-        let error = pool.before_repair(&|| Ok(())).err().unwrap();
-        assert!(matches!(error.downcast_ref(), Some(Unavailable::Busy)));
-        assert!(
-            pool.entries
-                .lock()
-                .unwrap()
-                .contains_key(&Model::Transcription)
+        let alternate = Model::Speech(
+            crate::models::catalog::POCKET
+                .with_voice(Some("eve"))
+                .unwrap(),
         );
+        let error = pool
+            .acquire(alternate, 1, || panic!("no slot yet"))
+            .err()
+            .unwrap();
+        assert!(matches!(error.downcast_ref(), Some(Unavailable::Busy)));
+        assert!(pool.loaded(other));
+        pool.defer(SPEECH, Box::new(|| true));
+        pool.acquire(alternate, 1, test_support::loaded_reader)?
+            .release();
+        assert!(pool.loaded(other));
+        Ok(())
     }
 
-    #[cfg(unix)]
-    const SPEECH: Model = Model::Speech(&crate::models::catalog::POCKET);
-    #[cfg(windows)]
-    const SPEECH: Model = Model::Speech;
-    #[cfg(unix)]
-    const OTHER: Model = Model::PrivateVoice;
-    #[cfg(windows)]
-    const OTHER: Model = Model::Transcription;
+    #[test]
+    fn reclaim_rechecks_delayed_exits_even_when_no_worker_is_idle() {
+        let pool = Pool::new(1);
+        pool.entries.lock().unwrap().insert(
+            SPEECH,
+            Entry {
+                bytes: 1,
+                pending: Some(Box::new(|| true)),
+                ..Entry::default()
+            },
+        );
+        assert!(pool.evict_idle(false));
+        assert!(!pool.evict_idle(false));
+    }
+
+    #[test]
+    fn overlapping_stock_voices_keep_just_one_warm_worker() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let pool = Pool::new(8);
+        let alternate = Model::Speech(
+            crate::models::catalog::POCKET
+                .with_voice(Some("eve"))
+                .unwrap(),
+        );
+        let first = pool.acquire(SPEECH, 1, test_support::loaded_reader)?;
+        let other = pool.acquire(alternate, 1, test_support::loaded_reader)?;
+        assert_eq!(pool.entries.lock().unwrap().len(), 2);
+        other.release();
+        first.release();
+        assert_eq!(pool.entries.lock().unwrap().len(), 1);
+        assert!(pool.loaded(SPEECH));
+        pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+            .release();
+        assert_eq!(pool.entries.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn even_a_clean_reset_retires_private_voice_state() -> Result<()> {
+        use crate::{test_support, workers::native::Job};
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let pool = Pool::new(4);
+        let lease = pool.acquire(OTHER, 4, test_support::loaded_reader)?;
+        let mut job = Job::begin(lease, b"clean", &|| Ok(()))?;
+        let mut frame = [0; 2];
+        assert_eq!(job.next(&mut frame, false, &|| Ok(()))?, Some(2));
+        assert!(job.next(&mut frame, true, &|| Ok(()))?.is_none());
+        assert!(!pool.loaded(OTHER));
+        Ok(())
+    }
 
     #[test]
     fn delayed_exit_blocks_replacement_and_holds_capacity_only_until_confirmed() {
@@ -454,19 +456,6 @@ mod tests {
             }
             assert_eq!(request(model).to_string(), "started");
         }
-    }
-
-    #[test]
-    fn available_memory_already_excludes_resident_weights() {
-        // A resident 8 GiB transcription leaves the whole 8 GiB of free RAM available.
-        assert_eq!(additional(2, 0, [(8, 8)].into_iter(), None), 2);
-        // During a cold start its pending allocation still counts, even on reuse.
-        assert_eq!(additional(4, 3, [(8, 0)].into_iter(), None), 9);
-        assert_eq!(additional(2, 3, [(8, 5)].into_iter(), None), 3);
-        // Either T1 or an API worker may be starting second.
-        let game = crate::models::windows::Component::game_memory();
-        assert_eq!(additional(0, 0, [(8, 5)].into_iter(), Some(0)), game + 3);
-        assert_eq!(additional(4, 3, [(8, 5)].into_iter(), Some(game - 2)), 6);
     }
 
     #[test]

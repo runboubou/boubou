@@ -5,6 +5,7 @@ const CONTEXT: u32 = 8192;
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 mod conversation;
+mod detection;
 mod input;
 mod tools;
 
@@ -144,7 +145,7 @@ impl Driver {
         let events = self.finish(generate, ResultPart::Text(line.into()));
         let item = find(&events, "response.output_item.added")["item"]["id"].clone();
         self.finish(generate, ResultPart::Finished(Finish::Stop));
-        let (voice, Work::Speak(text)) = self.job() else {
+        let (voice, Work::Speak(_, _, text)) = self.job() else {
             panic!("expected speech")
         };
         assert_eq!(text, line.trim());

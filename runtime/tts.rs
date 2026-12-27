@@ -1,69 +1,65 @@
-//! Standalone local text-to-speech: Pocket TTS and the private voice cloner.
-use crate::{
-    models::{
-        catalog::{CLONER, Model},
-        install,
-    },
-    voices::registry::Registered,
-    workers::unix::Server,
-};
-use anyhow::Result;
-use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//! Speech jobs produce mono 24 kHz PCM. Reference jobs never reuse decoder state.
 pub(crate) mod native;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use native::{MAX_AUDIO_SECONDS, Reading};
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub(crate) fn start_speech(
-    model: Model,
-    cache: &Path,
-    offline: bool,
-    stopped: &AtomicBool,
-) -> Result<Server> {
-    crate::check_cancel(stopped)?;
-    let (installed, paths) = install::prepare_model(model, cache, offline)?;
-    crate::check_cancel(stopped)?;
-    let entry = install::release_dir()?.join("pocket_speech.py");
-    let mut command = install::private_command(
-        &installed,
-        &entry,
-        cache,
-        &paths,
-        crate::workers::unix::PrivateApi::Speech,
-    );
-    install::reserve(&mut command, model, cache)?;
-    Server::start_speech(command, Duration::from_secs(300), stopped)
-}
+use crate::{
+    Runtime,
+    models::catalog::{Model, Reference},
+    voices::{Pinned, registry::Registered},
+};
+use anyhow::{Result, ensure};
 
-pub fn start_clone(
-    cache: &Path,
-    offline: bool,
-    share: &Registered,
-    stopped: &AtomicBool,
-) -> Result<Server> {
-    crate::check_cancel(stopped)?;
-    anyhow::ensure!(
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-        "Voice registration requires Apple Silicon."
-    );
-    anyhow::ensure!(share.on(), "Voice access was withdrawn.");
-    let (installed, _) = install::prepare_model(Model::PrivateVoice, cache, offline)?;
-    crate::check_cancel(stopped)?;
-    anyhow::ensure!(share.on(), "Voice access was withdrawn.");
-    let dir = install::release_dir()?;
-    let mut command = install::interpreter(&installed);
-    command
-        .arg(install::entry(&dir)?)
-        .arg("serve-clone")
-        .arg(cache.join("qwen"))
-        .arg(dir.join("models.json"))
-        .env("BOUBOU_CLONER", CLONER)
-        .env("BOUBOU_SHARED_VOICE", &share.runner)
-        .env("HF_HUB_OFFLINE", "1")
-        .env_remove("BOUBOU_LINK_KEY")
-        .env_remove("BOUBOU_DECISION_MODEL");
-    install::reserve(&mut command, Model::PrivateVoice, cache)?;
-    Server::start_speech(command, Duration::from_secs(300), stopped)
+impl Runtime {
+    pub fn speak_private<'a>(
+        &'a self,
+        voice: &'a Registered,
+        input: &str,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Reading<'a>> {
+        let active = || {
+            check()?;
+            ensure!(voice.on(), "Voice access was withdrawn");
+            Ok(())
+        };
+        let mut reading = self.reference_job(voice.binding, &voice.pinned, input, None, &active)?;
+        reading.grant = Some(voice);
+        Ok(reading)
+    }
+
+    /// Preview a saved voice locally under the editor's current authorization.
+    #[cfg(unix)]
+    pub fn speak_reference(
+        &self,
+        voice: &Pinned,
+        input: &str,
+        seed: Option<u64>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Reading<'_>> {
+        let binding = crate::voices::binding(voice.language.0)?;
+        self.reference_job(binding, voice, input, seed, check)
+    }
+
+    fn reference_job(
+        &self,
+        binding: &'static Reference,
+        voice: &Pinned,
+        input: &str,
+        seed: Option<u64>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Reading<'_>> {
+        ensure!(
+            binding.reader == voice.reader
+                && binding.languages().any(|code| code == voice.language.0)
+                && !input.trim().is_empty()
+                && input.chars().count() <= crate::models::MAX_INPUT_CHARS,
+            crate::workers::InferenceError::InvalidInput
+        );
+        check()?;
+        let (wav, words) = voice.reference()?;
+        let mut request = serde_json::to_vec(&(input, voice.language.0, words, seed))?;
+        request.push(0);
+        request.extend(wav);
+        let lease = self.ops.lease(Model::Reference(binding), check)?;
+        Reading::begin(lease, &request, check)
+    }
 }

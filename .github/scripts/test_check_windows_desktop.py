@@ -1,104 +1,18 @@
 """Regression checks for the parts of the Windows desktop check that need no Windows."""
 import ctypes
 import errno
-import json
 import os
 from pathlib import Path
 import subprocess  # Before the stubs: finding msvcrt makes it expect Windows.
 import sys
 import tempfile
 import unittest
-from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, patch
 
 # The check loads these at import, and only Windows has them.
 with patch.dict(sys.modules, _winapi=MagicMock(), msvcrt=MagicMock(), winreg=MagicMock()), \
         patch.object(ctypes, "WinDLL", create=True):
     import check_windows_desktop as desktop
-
-
-def welcome(epoch, boot):
-    return json.dumps([{"v": 1, "e": epoch, "s": 1, "t": "welcome", "b": boot}])
-
-
-class RetryTests(unittest.TestCase):
-    def test_only_a_new_welcome_for_the_same_epoch_ends_the_wait(self):
-        with tempfile.TemporaryDirectory() as mailbox:
-            reply = Path(mailbox, "to_game.json")
-            reply.write_text(welcome("m4j0y1rb", "first"))
-            game = desktop.Game(Path(mailbox), "m4j0y1rb")
-            for what, text, ends in [
-                ("missing", None, False),
-                ("incomplete", "[", False),
-                ("no messages", "[]", False),
-                ("another epoch", welcome("p8d2w6mf", "second"), False),
-                ("an empty boot", welcome("m4j0y1rb", ""), False),
-                ("the original welcome", welcome("m4j0y1rb", "first"), False),
-                ("a new welcome", welcome("m4j0y1rb", "second"), True),
-            ]:
-                with self.subTest(what):
-                    reply.unlink(missing_ok=True)
-                    if text:
-                        reply.write_text(text)
-                    self.assertEqual(game.welcomed_again(), ends)
-            # The file can change between two reads, so each poll reads it once.
-            with patch.object(game, "answer", side_effect=["first", None]):
-                self.assertFalse(game.welcomed_again())
-
-
-class PlayingTests(unittest.TestCase):
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.reply = Path(folder.name, "to_game.json")
-        self.reply.write_text(welcome("t6z1b9hu", "first"))
-        self.game = desktop.Game(Path(folder.name), "t6z1b9hu")
-
-    def sent(self):
-        with self.game.saying:
-            lines = self.reply.with_name("to_boubou.txt").read_text().splitlines()
-        return [json.loads(line) for line in lines]
-
-    def test_a_reply_outlives_its_confirmation(self):
-        turn = self.game.type("Hi.")
-        self.reply.write_text(json.dumps([
-            {"e": self.game.epoch, "s": s, "t": "say", "turn": turn, "text": text, "final": final}
-            for s, text, final in [(2, "Hel", False), (3, "Hello.", True)]]))
-        with self.game.playing():
-            desktop.wait(lambda: self.sent()[-1].get("ack") == 3, "the game to confirm the reply")
-            self.reply.write_text("[]")  # BouBou removes what is confirmed.
-        self.assertEqual(self.game.reply(turn), "Hello.")
-        self.assertIsNone(self.game.reply("g2"))
-
-    def test_no_status_counts_a_turn_before_it_is_sent(self):
-        say = self.game.say
-
-        def report_before(**message):
-            if message["t"] == "turn":
-                self.game.play()  # BouBou would ignore a turn that this status counts.
-            say(**message)
-
-        with patch.object(self.game, "say", report_before):
-            self.game.type("Hi.")
-            self.game.play()
-        self.assertEqual([(message["t"], message["gen"]) for message in self.sent()[1:]],
-                         [("status", 0), ("turn", 1), ("status", 1)])
-
-
-class SiteTests(unittest.TestCase):
-    def test_it_sends_ranges_and_keeps_every_request(self):
-        with tempfile.TemporaryDirectory() as pair:
-            Path(pair, "runner.tar.gz").write_bytes(b"archive")
-            Path(pair, "index.json").write_bytes(b"{}")
-            with desktop.Site(Path(pair)) as site:
-                archive, index, size, pin = site.release("0a").splitlines()
-                self.assertEqual((size, pin, site.asked), ("2", "0a", []))
-                with urlopen(index) as answer:
-                    self.assertEqual((answer.status, answer.read()), (200, b"{}"))
-                with urlopen(Request(archive, headers={"Range": "bytes=2-4"})) as answer:
-                    self.assertEqual((answer.status, answer.headers["Content-Range"], answer.read()),
-                                     (206, "bytes 2-4/7", b"chi"))
-                self.assertEqual(site.asked, [("/index.json", None), ("/runner.tar.gz", "bytes=2-4")])
 
 
 class ReportsTests(unittest.TestCase):
@@ -130,11 +44,7 @@ class ReportsTests(unittest.TestCase):
 
 
 class LogTests(unittest.TestCase):
-    EVENTS = ("started version=1", "setup=Standby", "setup=Downloading { done: 0, total: 1 }", "setup=Ready",
-              "phase=Preparing", "phase=Connected { sound: false }", "phase=Released",
-              "runner=Loading profile=T1 version=00", "runner=Ended status=1",
-              "runner=Ended status=71", "runner=Ended status=0", "trouble=Options",
-              "trouble=Failed", "trouble=Model", "trouble=Damaged", "quit")
+    EVENTS = ("started version=1", "quit")
 
     def refused(self, lines, name="boubou.log"):
         with tempfile.TemporaryDirectory() as data:
@@ -155,7 +65,7 @@ class LogTests(unittest.TestCase):
         for private in (*desktop.PRIVATE, r"C:\Users", "http://127.0.0.1"):
             with self.subTest(private):
                 self.assertIn("must not have", self.refused([*self.EVENTS, private]))
-        self.assertIn("size", self.refused(self.EVENTS * 1_000))
+        self.assertIn("size", self.refused(self.EVENTS * 10_000))
         self.assertIn("size", self.refused(self.EVENTS, "boubou.3.log"))
 
 

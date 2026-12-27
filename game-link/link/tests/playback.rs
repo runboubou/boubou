@@ -15,21 +15,12 @@ fn second_refusal_awaiting_receipt() -> Game {
             calls: again,
         },
     ];
-    let mut game = Game::new(talk(), replies);
+    let mut game = Game::new(replies);
     game.status(0, false);
     game.turn("g1", 1, "Give me the axe.");
-    assert!(
-        game.runner.events[0]["response"]["metadata"]
-            .get("boubou_correction")
-            .is_none()
-    );
     game.step(100);
     game.send(
         json!({"t": "result", "call": "c1", "status": "refused", "reason": "She has no axe."}),
-    );
-    assert_eq!(
-        game.runner.events[0]["response"]["metadata"]["boubou_correction"],
-        "1"
     );
     game.step(100);
     game.append(
@@ -102,7 +93,7 @@ fn each_fallback_rotates_once_and_only_its_audio_reaches_the_player() {
         "  Again? Ça va.\n",
     ];
     hello["fallback"] = json!({"no_answer": [lines[0], lines[2]], "refused": [lines[1], lines[3]]});
-    let mut game = Game::with_hello(talk(), vec![], hello);
+    let mut game = Game::with_hello(vec![], hello);
     for (i, line) in lines.iter().enumerate() {
         let turn = format!("g{}", i + 1);
         let generation = (i + 1) as u64;
@@ -209,7 +200,7 @@ fn a_failed_reading_keeps_the_subtitle_and_releases_waiting_work_once() {
                 game.status(1, false);
                 game.step(1_000);
             }
-            // Neither empty nor truncated PCM can keep a stalled reading alive.
+            // Empty and truncated PCM do not reach playback.
             for delta in ["", "AA==", "AAAB"] {
                 let mut invalid = audio.clone();
                 invalid["delta"] = json!(delta);
@@ -221,21 +212,16 @@ fn a_failed_reading_keeps_the_subtitle_and_releases_waiting_work_once() {
         assert_eq!(game.runner.responses, 1);
         game.link.out.silence = false;
         if status == "timeout" {
-            game.now += Duration::from_secs(1);
-            assert!(game.link.runner_event(&audio, game.now).is_none());
-            game.runner.take(&mut game.link);
-            assert_eq!(game.runner.cancels, 1);
-            game.link.tick(game.now);
-            assert!(game.link.out.runner.is_empty(), "wait for cancellation");
+            end["response"]["status"] = json!("failed");
+            end["response"]["status_details"] = json!({"error":{"code":"timeout"}});
+        } else if status == "rejected" {
+            end = json!({"type":"error","error":{"message":"Private failure.",
+                "event_id":created["response"]["metadata"]["boubou_request"]}});
         } else {
-            game.runner.active = None;
             end["response"]["status"] = json!(status);
-            if status == "rejected" {
-                end = json!({"type":"error","error":{"message":"Private failure.",
-                    "event_id":created["response"]["metadata"]["boubou_request"]}});
-            }
-            game.link.runner_event(&end, game.now);
         }
+        game.runner.active = None;
+        game.link.runner_event(&end, game.now);
         assert_eq!(game.link.out.silence, status != "rejected");
         for _ in 0..3 {
             game.step(0);

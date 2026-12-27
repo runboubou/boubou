@@ -1,5 +1,5 @@
 {
-  "about": "Three apps ask for a voice one after the other. BouBou runs with a voice that no option names. The welcome says which voice speaks, only to the apps that ask.",
+  "about": "Each app can choose an offered voice and request its ID in the welcome.",
   "steps": [
     {
       "ms": 0,
@@ -7,7 +7,7 @@
       "file": "to_boubou.txt",
       "why": "The guide links, asks for a voice and wants to know which one speaks.",
       "rewrite": [
-        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "com.example.guide", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": "AF_Bella"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "com.example.guide", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"pocket-tts": "marius"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -23,23 +23,23 @@
       "file": "to_game.json",
       "why": "This run offers the voice, so the welcome has its ID.",
       "replace": [
-        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "voice_id": "af_bella"}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "voice_id": "marius", "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {
       "ms": 250,
       "side": "game",
       "file": "to_game.json",
-      "why": "The guide sees its voice, apart from the letter case.",
+      "why": "The guide sees the exact selected voice.",
       "handle": [1]
     },
     {
       "ms": 3000,
       "side": "game",
       "file": "to_boubou.txt",
-      "why": "The guide has left, and a reader links. It names a file.",
+      "why": "The reader chooses the default voice.",
       "rewrite": [
-        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "hello", "game": "com.example.reader", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": "voices/mine.safetensors"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true}
+        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "hello", "game": "com.example.reader", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -53,16 +53,16 @@
       "ms": 3100,
       "side": "boubou",
       "file": "to_game.json",
-      "why": "BouBou takes only names that it offers. The startup voice speaks, and the welcome has its ID.",
+      "why": "The welcome names the default voice.",
       "replace": [
-        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "voice_id": "default"}
+        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "voice_id": "alba", "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {
       "ms": 3250,
       "side": "game",
       "file": "to_game.json",
-      "why": "Another ID than the request means that BouBou declined it.",
+      "why": "The reader sees the default voice ID.",
       "handle": [1]
     },
     {
@@ -71,7 +71,7 @@
       "file": "to_boubou.txt",
       "why": "A third app asks for a voice, but not for its ID.",
       "rewrite": [
-        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "com.example.classic", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": "af_bella"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "com.example.classic", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"pocket-tts": "marius"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -87,7 +87,7 @@
       "file": "to_game.json",
       "why": "The welcome has no new field.",
       "replace": [
-        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled"}
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {

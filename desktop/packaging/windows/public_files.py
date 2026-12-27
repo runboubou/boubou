@@ -2,7 +2,7 @@
 
 Players get one program, `BouBou-Setup.exe`, with the bytes that verify_signatures.py recorded. The Setup of
 Velopack inside it must not be public on its own, because it does not check for an active game. Of all other files,
-only the approved runner archive, files approved by digest (such as the Mac installer) and plain text may be public.
+only files approved by digest (such as the Mac installer) and plain text may be public.
 This refuses every other format, whatever its name.
 
 The folder must hold everything that will be at the version's address, with the files already uploaded there.
@@ -17,7 +17,6 @@ import release
 import stage
 
 DOWNLOADS = "https://dl.runboubou.com/windows"  # One folder for each version
-RUNNER, INDEX = "runner.tar.gz", "index.json"  # The names that build_archive.py writes
 TEXT = (".json", ".sha256", ".txt")
 TEXT_LIMIT = 16 * 1024 * 1024
 
@@ -36,7 +35,6 @@ def check(folder, target, signatures, approved):
 
     `signatures` is the inventory of verify_signatures.py for the approved candidate. `approved` maps file names to
     the SHA-256 that their build recorded. It must name the Setup, because an older inventory matches an older Setup.
-    The runner's index holds the SHA-256 of its archive.
     """
     url = f"{DOWNLOADS}/{stage.cargo_version()}/{release.BOUBOU_SETUP}"
     stage.require(target == url, f"The download is {target}, not {url}")
@@ -58,11 +56,8 @@ def check(folder, target, signatures, approved):
         digest = stage.digest_file(path)
         if name == release.BOUBOU_SETUP:
             stage.require(digest == setup["sha256"], f"{name} is not the verified one, but {roles.get(digest, digest)}")
-        elif name == INDEX or name in approved:
+        elif name in approved:
             stage.require(digest == approved.get(name) and digest not in roles, f"{name} is not the approved one")
-        elif name == RUNNER:
-            stage.require(INDEX in files and digest == json.loads(files[INDEX].read_bytes())["sha256"],
-                          f"{name} is not the approved runner")
         else:
             stage.require(is_text(path), f"{name} must not be public ({roles.get(digest, 'unapproved file')})")
             if path.suffix == ".sha256":

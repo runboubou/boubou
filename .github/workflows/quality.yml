@@ -65,10 +65,13 @@ jobs:
       - name: Test
         run: cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
       - name: Minimum supported Rust version
+        # Rust 1.91 on Apple silicon cannot compile the fp16 intrinsics used by the tensor backend.
+        env:
+          RUSTFLAGS: -C target-feature=-fp16
         run: cargo +1.91 check --locked --workspace --all-targets --all-features
       - name: Native playback cancellation
         run: |
-          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio desktop/macos/audio/audio_tests.m -o "$RUNNER_TEMP/boubou-audio-tests"
+          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio -framework AppKit -framework AudioToolbox -framework Security desktop/macos/audio/audio_tests.m -o "$RUNNER_TEMP/boubou-audio-tests"
           "$RUNNER_TEMP/boubou-audio-tests"
       - name: Compile native route probe
         run: |
@@ -78,12 +81,14 @@ jobs:
           "$RUNNER_TEMP/audio-route-probe" --help
           for args in '' '--engine' '--raw 1' '--engine 1 2 0' '--engine 1 2 301' '--engine 1 2 1 2' '--engine -1 2 1' '--raw 1x 2' '--help extra' '--stop-on-loss' '--engine 1 2 --stop-on-loss' '--engine 1 2 1 2 --stop-on-loss' '--engine 1 2 1 --stop-on-loss 1' '--raw 1 2 --stop-on-loss'; do
             status=0
-            "$RUNNER_TEMP/audio-route-probe" $args >/dev/null 2>&1 || status=$?
+            read -ra flags <<< "$args"
+            "$RUNNER_TEMP/audio-route-probe" "${flags[@]}" >/dev/null 2>&1 || status=$?
             test "$status" -eq 2
           done
           for args in '--raw 0 0' '--engine 0 0 1 --stop-on-loss' '--engine 0 0 1 1 --stop-on-loss'; do
             status=0
-            "$RUNNER_TEMP/audio-route-probe" $args </dev/null >/dev/null 2>&1 || status=$?
+            read -ra flags <<< "$args"
+            "$RUNNER_TEMP/audio-route-probe" "${flags[@]}" </dev/null >/dev/null 2>&1 || status=$?
             test "$status" -eq 1
           done
 
@@ -108,6 +113,9 @@ jobs:
           python3 -m unittest discover -s .github/scripts -p 'test_*.py' 2>&1 | tee "$RUNNER_TEMP/tests.log"
           grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
 
+      - name: Native API acceptance helpers
+        run: python3 -B -m unittest discover -s engines -p 'test_smoke*.py'
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -119,57 +127,42 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: ALSA headers
+      - name: ALSA and OpenSSL headers
         # Canonical's mirror names sometimes stop resolving. apt verifies the archive's signatures,
         # so a kernel.org mirror after the runner's own list is a safe fallback.
         run: |
           if [ -f /etc/apt/apt-mirrors.txt ]; then
             echo 'http://mirrors.edge.kernel.org/ubuntu/' | sudo tee -a /etc/apt/apt-mirrors.txt > /dev/null
           fi
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
 
-  # The Linux voice runner with its pinned Python packages and a scripted model server.
-  linux-realtime:
+  # Build the standalone crates without Game Link, ALSA headers or inference workers.
+  linux-native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      # Only what the tests import, without torch and CUDA. If one is missing, the tests fail and name it.
-      - name: Pinned packages
+      - name: Rust toolchain
         run: |
-          printf '^%s( @|==)\n' annotated-doc annotated-types anyio attrs certifi cffi click defusedxml distro fastapi filelock h11 httpcore httpcore2 \
-            httpx httpx2 huggingface-hub idna jiter jsonschema jsonschema-specifications nltk numpy openai opentelemetry-api pillow pycparser pydantic pydantic-core python-multipart pyyaml referencing regex requests rich rpds-py \
-            scipy sniffio soundfile soxr speech-to-speech starlette tqdm truststore typing-extensions typing-inspection urllib3 uvicorn |
-            grep -Ef - engines/requirements-linux.lock > "$RUNNER_TEMP/requirements.txt"
-          python -m pip install --isolated --only-binary=:all: --require-hashes --no-deps -r "$RUNNER_TEMP/requirements.txt"
-      - name: Runner tests
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Exercise the offline public service without model downloads
         run: |
-          set -o pipefail
-          for tests in test_cuda test_transcription_route test_pocket_stream test_private_speech; do
-            python -I -B "engines/$tests.py" -v 2>&1 | tee "$RUNNER_TEMP/$tests.log"
-            # Python 3.11 also succeeds when it runs no test or skips some. Only a full run ends in a bare OK.
-            grep -q '^Ran [1-9]' "$RUNNER_TEMP/$tests.log" && grep -qx OK "$RUNNER_TEMP/$tests.log" ||
-              { echo "::error::$tests.py ran no tests or skipped some"; exit 1; }
-          done
-          # The other tests must not hide the loss of a class that needs the pinned packages.
-          for class in Pipeline Context; do
-            grep -q "(__main__\.$class\." "$RUNNER_TEMP/test_cuda.log" ||
-              { echo "::error::test_cuda.py ran no $class tests"; exit 1; }
-          done
+          cargo build --locked --package boubou-server
+          cargo build --locked --package boubou
+          python3 -B engines/smoke.py target/debug/boubou
 
   # Merging requires this check. A skipped or cancelled job fails it too, except the Mac's after a pass on the team's Mac.
   quality:
-    needs: [team-mac, mac, scripts, linux, linux-realtime]
+    needs: [team-mac, mac, scripts, linux, linux-native]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

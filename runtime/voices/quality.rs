@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 /// The voice's level, in dBFS, below which Boubou hears it faintly.
 const FAINT: f64 = -40.0;
@@ -33,8 +33,7 @@ pub struct Measure {
 
 /// Measures a WAV recording in 20 ms frames.
 pub fn measure(wav: impl io::Read) -> Result<Measure> {
-    let mut reader = hound::WavReader::new(io::BufReader::new(wav))
-        .context("Boubou cannot read this WAV file")?;
+    let mut reader = super::wav_reader(wav)?;
     let spec = reader.spec();
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
@@ -50,12 +49,12 @@ pub fn measure(wav: impl io::Read) -> Result<Measure> {
         .iter()
         .filter(|sample| sample.abs() >= 0.999)
         .count();
-    let channels = usize::from(spec.channels.max(1));
+    let channels = usize::from(spec.channels);
     let mono: Vec<f32> = samples
         .chunks(channels)
         .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
         .collect();
-    let rate = f64::from(spec.sample_rate.max(1));
+    let rate = f64::from(spec.sample_rate);
     let size = (spec.sample_rate as usize / 50).max(1);
     let mut levels: Vec<f64> = mono
         .chunks(size)
@@ -174,37 +173,26 @@ pub fn fine(measure: &Measure, words: Option<(&str, &str)>) -> Vec<String> {
     fine
 }
 
+pub fn report(measure: &Measure, words: Option<(&str, &str)>) -> serde_json::Value {
+    json!({
+        "seconds":measure.seconds,"speech":measure.speech,"level":measure.level,
+        "noise":measure.noise,"clipped":measure.clipped,
+        "fine":fine(measure,words), "advice":advice(measure,words),
+        "differ":words.is_some_and(|(words, heard)| !words.trim().is_empty() && alike(words, heard) < SAME)
+    })
+}
+
 /// `boubou voices --check`: says whether a recording will clone well.
 pub fn command(path: &Path, words: Option<&str>, heard: Option<&str>, json: bool) -> Result<()> {
-    let measure =
-        measure(fs::File::open(path).with_context(|| format!("Cannot open {}", path.display()))?)?;
+    let bytes = super::inspect::read_file(path)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
+    let measure = measure(bytes.as_slice())?;
     let words = words.zip(Some(heard.unwrap_or_default()));
-    let advice = advice(&measure, words);
-    let fine = fine(&measure, words);
-    // Whether the page should offer the words Whisper heard instead.
-    let differ =
-        words.is_some_and(|(words, heard)| !words.trim().is_empty() && alike(words, heard) < SAME);
     if json {
-        let Measure {
-            seconds,
-            speech,
-            level,
-            noise,
-            clipped,
-        } = measure;
-        let answer = json!({
-            "seconds": seconds,
-            "speech": speech,
-            "level": level,
-            "noise": noise,
-            "clipped": clipped,
-            "fine": fine,
-            "advice": advice,
-            "differ": differ,
-        });
-        println!("{answer}");
+        println!("{}", report(&measure, words));
         return Ok(());
     }
+    let advice = advice(&measure, words);
     println!(
         "{}: {:.1} s, {:.1} s of speech, voice at {:.0} dBFS, noise at {:.0} dBFS.",
         path.display(),

@@ -1,6 +1,8 @@
-//! Run this same test executable as the peer on a real private worker socket.
+//! Run this test executable as the peer on a real private worker channel.
 use super::*;
-use std::{env, fs::OpenOptions, thread};
+#[cfg(unix)]
+use std::os::{fd::FromRawFd, unix::net::UnixStream};
+use std::{env, thread};
 
 const CHILD: &str = "BOUBOU_TEST_READER";
 
@@ -9,7 +11,7 @@ pub(super) fn start() -> Result<Server> {
     command
         .args(["--exact", thread::current().name().unwrap()])
         .env(CHILD, "1");
-    Server::native(command, std::fs::File::open("/dev/null")?)
+    crate::workers::native::test_worker(command)
 }
 
 pub fn loaded() -> Result<Server> {
@@ -22,10 +24,14 @@ pub fn responding() -> Result<bool> {
     if env::var_os(CHILD).is_none() {
         return Ok(false);
     }
-    let mut pipe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fd/4")?;
+    #[cfg(unix)]
+    // SAFETY: the parent passes one connected socket on descriptor four.
+    let mut pipe = unsafe { UnixStream::from_raw_fd(4) };
+    #[cfg(windows)]
+    let mut pipe = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(std::io::stdin().as_handle().try_clone_to_owned()?)
+    };
     pipe.write_all(READY)?;
     loop {
         let mut request = [0; 8];

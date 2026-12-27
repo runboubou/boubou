@@ -17,12 +17,12 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 WINDOWS = REPO / "desktop/packaging/windows"
-SPEECH = REPO / "engines/windows"
-sys.path[:0] = [str(WINDOWS), str(SPEECH)]
+sys.path.insert(0, str(WINDOWS))
 import verify_signatures as verifier
-from boubou_speech import REDIST
-from build_runtime import REDIST_DIR, REDIST_SHA256, REDIST_URL, download
+import notices
 
+CRT = json.loads((WINDOWS / "vendors.json").read_bytes())["libraries"]["CRT"]
+REDIST = CRT["files"]
 DLL = "vcruntime140_1.dll"
 SIZE = 50544
 ROLE = "vc-runtime"
@@ -141,9 +141,9 @@ class NativeSignatures(NativeSignatureCase):
         cls.addClassCleanup(scratch.cleanup)
         archive = Path(scratch.name) / "redist.vsix"
         print("Downloading pinned CRT fixture", flush=True)
-        download(REDIST_URL, REDIST_SHA256, archive)
+        archive.write_bytes(notices.fetch(CRT))
         with zipfile.ZipFile(archive) as source:
-            cls.fixture = source.read(f"{REDIST_DIR}.CRT/{DLL}")
+            cls.fixture = source.read(f"{CRT['prefix']}/{DLL}")
         if len(cls.fixture) != SIZE or digest(cls.fixture) != REDIST[DLL]:
             raise ValueError(f"pinned {DLL} does not match the reviewed fixture size/hash")
 

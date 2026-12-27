@@ -1,18 +1,20 @@
-//! A whole `multipart/form-data` body with one recording in the part named `file`.
+//! One binary part and a set of distinct text fields.
 
-use std::{collections::HashMap, io::Write};
+use std::collections::HashMap;
 
 pub(super) struct Form<'a> {
     pub file: &'a [u8],
     /// Every other part, by name.
     pub fields: HashMap<String, &'a str>,
-    body: &'a [u8],
-    boundary: String,
 }
 
 /// Read a complete body. Duplicate names or headers, a missing file, a text field that is not
 /// UTF-8, and any framing a client would not send make it unreadable.
 pub(super) fn parse<'a>(content_type: &str, body: &'a [u8]) -> Option<Form<'a>> {
+    part(content_type, body, "file")
+}
+
+pub(super) fn part<'a>(content_type: &str, body: &'a [u8], binary: &str) -> Option<Form<'a>> {
     let (media, params) = split(content_type)?;
     if !media.eq_ignore_ascii_case("multipart/form-data") {
         return None;
@@ -46,7 +48,7 @@ pub(super) fn parse<'a>(content_type: &str, body: &'a [u8]) -> Option<Form<'a>> 
         }
         let name = params.into_iter().find(|(name, _)| name == "name")?.1;
         let content = &part[start..end];
-        let repeated = if name == "file" {
+        let repeated = if name == binary {
             file.replace(content).is_some()
         } else {
             let value = str::from_utf8(content).ok()?;
@@ -62,38 +64,7 @@ pub(super) fn parse<'a>(content_type: &str, body: &'a [u8]) -> Option<Form<'a>> 
     Some(Form {
         file: file?,
         fields,
-        body,
-        boundary: boundary.to_owned(),
     })
-}
-
-impl Form<'_> {
-    /// The original body with only the value of `model` changed. Without that field, a `model`
-    /// part comes first.
-    // Only a worker's HTTP API needs it.
-    #[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), allow(dead_code))]
-    pub(super) fn replace_model(&self, model: &str) -> Vec<u8> {
-        let mut body = Vec::with_capacity(self.body.len() + model.len() + 64);
-        match self.fields.get("model") {
-            Some(old) => {
-                // Every field borrows its bytes from the body.
-                let start = old.as_ptr() as usize - self.body.as_ptr() as usize;
-                body.extend_from_slice(&self.body[..start]);
-                body.extend_from_slice(model.as_bytes());
-                body.extend_from_slice(&self.body[start + old.len()..]);
-            }
-            None => {
-                let boundary = &self.boundary;
-                write!(
-                    body,
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
-                )
-                .unwrap();
-                body.extend_from_slice(self.body);
-            }
-        }
-        body
-    }
 }
 
 /// The first delimiter that ends a part: one followed by `--` or a line break. A recording may
@@ -206,27 +177,6 @@ mod tests {
             assert_eq!(form.fields["model"], "whisper");
             assert_eq!(form.fields["language"], "en");
         }
-    }
-
-    #[test]
-    fn replacing_the_model_changes_only_its_value() {
-        let mut body = file("model.wav");
-        body.extend((part("model", "model") + &part("language", "model")).bytes());
-        body.extend_from_slice(b"--XyZ--\r\n");
-        let replaced = parse(TYPE, &body).unwrap().replace_model("local/whisper");
-        let expected = String::from_utf8_lossy(&body).replacen(
-            "name=\"model\"\r\n\r\nmodel",
-            "name=\"model\"\r\n\r\nlocal/whisper",
-            1,
-        );
-        assert_eq!(String::from_utf8_lossy(&replaced), expected);
-
-        let mut body = file("a.wav");
-        body.extend_from_slice(b"--XyZ--");
-        let added = parse(TYPE, &body).unwrap().replace_model("local/whisper");
-        let form = parse(TYPE, &added).unwrap();
-        assert_eq!(form.file, RECORDING);
-        assert_eq!(form.fields["model"], "local/whisper");
     }
 
     #[test]

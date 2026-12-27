@@ -1,24 +1,17 @@
-name: Qwen Mac runtime
+name: Native CLI acceptance
 
-# The archives as a release builds them, with real models. A release checks both native recognizers. A manual run does the
-# same, or checks only the standalone APIs it selects. The run's summary says what ran.
+# Release runs cover two Whisper sizes. A manual run can select just the standalone APIs.
 on:
-  # Without models: a merge that changes the runner or a Rust dependency renews what pull requests reuse.
+  # Refresh the Cargo cache after dependency changes without loading models.
   push:
     branches: [main]
     paths:
-      - 'engines/build_runner.py'
-      - 'engines/requirements-macos.lock'
-      - 'engines/lock_models.py'
-      - 'engines/model-sources.json'
-      - 'engines/catalog.json'
       - 'Cargo.lock'
       - '.github/workflows/qwen-macos.yml'
   # A change to this workflow builds the packages with it, also without models.
   pull_request:
     paths:
       - '.github/workflows/qwen-macos.yml'
-      - '.github/scripts/published_runner.py'
       - '.github/scripts/release_archives.sh'
       - '.github/scripts/check_release_notes.sh'
       - 'packaging/native-archives.md'
@@ -32,7 +25,7 @@ on:
         description: Intended Cargo version tag for a fresh main candidate ledger
         type: string
         default: ''
-      all_profiles:
+      all_recognizers:
         description: Check both Whisper models in Realtime unless a standalone API is selected
         type: boolean
         default: true
@@ -50,7 +43,7 @@ on:
         default: false
   workflow_call:
     inputs:
-      all_profiles:
+      all_recognizers:
         type: boolean
         default: true
     outputs:
@@ -76,7 +69,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
-      binary-sha256: ${{ steps.binary.outputs.sha256 }}
+      inventory-sha256: ${{ steps.inventory.outputs.sha256 }}
     steps:
       - name: Reject incompatible inputs
         env:
@@ -106,33 +99,28 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: ALSA headers
-        # Canonical's mirror names sometimes stop resolving. apt verifies the archive's signatures,
-        # so a kernel.org mirror after the runner's own list is a safe fallback.
-        run: |
-          if [ -f /etc/apt/apt-mirrors.txt ]; then
-            echo 'http://mirrors.edge.kernel.org/ubuntu/' | sudo tee -a /etc/apt/apt-mirrors.txt > /dev/null
-          fi
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
       # Runs on main keep their Cargo cache for pull requests. A release uses none.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           shared-key: release
-      - name: Build the Linux CLI
+      - name: Build and hash the Linux CLI and native workers
+        id: inventory
         run: |
-          set -e
-          python3 -I -B engines/test_cuda.py ModelMetadata
-          cargo build --locked --release --bin boubou
-      - name: Hash the Linux CLI
-        id: binary
-        run: echo "sha256=$(sha256sum target/release/boubou | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if ! pkg-config --exists openssl; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
+          fi
+          cargo fetch --locked
+          python3 -B packaging/build-macos.py --build-linux "$RUNNER_TEMP/linux"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/linux/SHA256SUMS" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: boubou-linux-x64
           retention-days: 3
-          path: target/release/boubou
+          path: ${{ runner.temp }}/linux
+          if-no-files-found: error
 
   candidate:
     needs: linux
@@ -141,13 +129,8 @@ jobs:
     outputs:
       shards: ${{ steps.models.outputs.shards }}
       version: ${{ steps.pack.outputs.version }}
-      darwin-arm64-locks: ${{ steps.pack.outputs.darwin-arm64-locks }}
-      linux-x64-locks: ${{ steps.pack.outputs.linux-x64-locks }}
-      runner-url: ${{ steps.published.outputs.url }}
       native-id: ${{ steps.native-upload.outputs.artifact-id }}
       native-digest: ${{ steps.native-upload.outputs.artifact-digest }}
-      runner-id: ${{ steps.runner-upload.outputs.artifact-id }}
-      runner-digest: ${{ steps.runner-upload.outputs.artifact-digest }}
       darwin-arm64-sha256: ${{ steps.pack.outputs.darwin-arm64-sha256 }}
       linux-x64-sha256: ${{ steps.pack.outputs.linux-x64-sha256 }}
     steps:
@@ -165,39 +148,10 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           shared-key: release
-      - name: Build the relocatable arm64 runtime and lock the model files
-        run: |
-          set -euo pipefail
-          target="$RUNNER_TEMP/qwen"
-          mkdir -p "$target"
-          python -B engines/lock_models.py "$target/models.json"
-          # The archives leave out the runner. The Release workflow uploads a new one to this URL.
-          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/boubou-qwen-runner-$version-darwin-arm64.tar.gz"
-          python -B engines/build_runner.py "$target" --url "$url"
-      - name: Keep the runner and the model list for pull requests
-        id: kept
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          bash .github/scripts/check_mac_packages.sh keep "$RUNNER_TEMP"
-          echo "key=$(bash .github/scripts/check_mac_packages.sh key)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          key: qwen-mac-${{ steps.kept.outputs.key }}
-          path: ${{ runner.temp }}/kept
-      # This version's own address answers 404 until its release uploads a new runner.
-      - name: Use the address of an identical published runner
-        id: published
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          url=$(python -B .github/scripts/published_runner.py "$RUNNER_TEMP/qwen")
-          echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: Choose models for offline conversation checks
         id: models
         env:
-          ALL: ${{ inputs.all_profiles == true || github.event_name == 'pull_request' }}
+          ALL: ${{ inputs.all_recognizers == true || github.event_name == 'pull_request' }}
         run: |
           models="pocket-tts:english_2026-10 whisper-base"
           if [ "$ALL" = true ]; then models+=" whisper-large-v3-turbo"; fi
@@ -210,27 +164,21 @@ jobs:
         with:
           artifact-ids: ${{ needs.linux.outputs.artifact-id }}
           path: ${{ runner.temp }}/linux
-      - name: Lock the Linux model files beside the published Linux runner
+      - name: Verify the Linux producer inventory
+        env:
+          INVENTORY: ${{ needs.linux.outputs.inventory-sha256 }}
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/linux/qwen"
-          cp engines/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
-          python -B engines/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json"
+          cd "$RUNNER_TEMP/linux"
+          echo "$INVENTORY  SHA256SUMS" | shasum -a 256 -c -
+          shasum -a 256 -c SHA256SUMS
       - name: Build the candidate
         id: pack
         run: |
           set -euo pipefail
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          locks() {
-            printf '%s-locks=%s\n' "$1" "$(shasum -a 256 "$2/runtime.json" "$2/models.json" | awk '{print $1}' | paste -sd ' ' -)"
-          }
-          {
-            locks darwin-arm64 "$RUNNER_TEMP/qwen"
-            locks linux-x64 "$RUNNER_TEMP/linux/qwen"
-          } >> "$GITHUB_OUTPUT"
           cargo fetch --locked
-          python -B packaging/build-macos.py --qwen "$RUNNER_TEMP/qwen" --linux "$RUNNER_TEMP/linux"
+          python -B packaging/build-macos.py --linux "$RUNNER_TEMP/linux"
           native="target/dist/$(git rev-parse HEAD | cut -c1-7)"
           for target in darwin-arm64 linux-x64; do
             archive="$native/boubou-$version-$target.tar.gz"
@@ -248,17 +196,6 @@ jobs:
           path: |
             ${{ steps.pack.outputs.native-dir }}/*.tar.gz
             ${{ steps.pack.outputs.native-dir }}/*.tar.gz.sha256
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: runner-upload
-        with:
-          name: qwen-native-runner
-          retention-days: 3
-          compression-level: 0
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/qwen/runtime.json
-            ${{ runner.temp }}/qwen/models.json
-            ${{ runner.temp }}/qwen/runner.tar.gz
 
   native_cli:
     needs: [candidate, linux]
@@ -283,7 +220,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.candidate.outputs.native-id }}
           path: ${{ runner.temp }}/native
-      # A release runs the same script on the same files before it attaches them.
+      # A release runs the same script on these exact archives.
       - name: Check the archives' names and digests
         env:
           VERSION: ${{ needs.candidate.outputs.version }}
@@ -293,18 +230,18 @@ jobs:
       - name: Check the archive before and after relocation
         env:
           PLATFORM: ${{ matrix.platform }}
-          LOCKS: ${{ needs.candidate.outputs[format('{0}-locks', matrix.platform)] }}
           VERSION: ${{ needs.candidate.outputs.version }}
           COLD: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' }}
           HOSTED: ${{ runner.environment }}
           ARCHIVE_SHA: ${{ needs.candidate.outputs.linux-x64-sha256 }}
-          BINARY_SHA: ${{ needs.linux.outputs.binary-sha256 }}
+          INVENTORY: ${{ needs.linux.outputs.inventory-sha256 }}
         run: |
           set -euo pipefail
           version="$VERSION"
-          read -r runtime models <<< "$LOCKS"
-          archive="$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz"
-          args=("$archive" --manifest-sha256 "$runtime" "$models")
+          args=("$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz")
+          if [ "$PLATFORM" = linux-x64 ]; then
+            args+=(--linux-sha256 "$INVENTORY")
+          fi
           if [ "$COLD" = true ]; then
             test "$HOSTED" = github-hosted
             test "$(uname -m)" = x86_64
@@ -314,16 +251,14 @@ jobs:
             test ! -e /proc/driver/nvidia
             test ! -e /dev/nvidiactl
             test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 12582912
-            test "$(sha256sum engines/runner-linux-x64.json | cut -d ' ' -f 1)" = "$runtime"
             export TMPDIR="$RUNNER_TEMP"
-            args+=(--archive-sha256 "$ARCHIVE_SHA" --binary-sha256 "$BINARY_SHA" --cold-linux-pocket)
+            args+=(--archive-sha256 "$ARCHIVE_SHA" --cold-linux-pocket)
           fi
           python3 -B engines/smoke_native_cli.py "${args[@]}"
           if [ "$COLD" = true ]; then
             {
               echo '### Linux native cold Pocket and offline restart passed'
-              printf 'Commit: `%s`  \nArchive SHA-256: `%s`  \nBinary SHA-256: `%s`  \nRuntime manifest SHA-256: `%s`  \nModels manifest SHA-256: `%s`  \n' "$GITHUB_SHA" "$ARCHIVE_SHA" "$BINARY_SHA" "$runtime" "$models"
-              python3 -c 'import json; r=json.load(open("engines/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
+              printf 'Commit %s  \nArchive SHA-256 %s  \nLinux inventory SHA-256 %s  \n' "$GITHUB_SHA" "$ARCHIVE_SHA" "$INVENTORY"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Install it as the release notes say
@@ -348,15 +283,14 @@ jobs:
       - name: Check public Whisper cold and warm transcription
         shell: bash
         env:
-          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
           VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/whisper-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          read -r runtime models <<< "$LOCKS"
           python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli"
+            --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
           cli="$work/cli/boubou"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
@@ -381,22 +315,21 @@ jobs:
       - name: Check public Pocket cold and warm speech
         shell: bash
         env:
-          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
           VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          read -r runtime models <<< "$LOCKS"
           python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli"
+            --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
           cli="$work/cli/boubou"
           sw_vers -productVersion
           test "$(uname -m)" = arm64
           uname -m
           python3 -B engines/smoke_speech_api.py \
             --boubou "$cli" --cache "$work/cache"
-          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$work/cache"
+          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
 
   speech_transcription_acceptance:
     needs: candidate
@@ -414,15 +347,14 @@ jobs:
       - name: Check public combined cold and warm speech and transcription
         shell: bash
         env:
-          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
           VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-transcription-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          read -r runtime models <<< "$LOCKS"
           python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$work/cli"
+            --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
           cli="$work/cli/boubou"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
@@ -431,7 +363,7 @@ jobs:
           uname -m
           python3 -B engines/smoke_speech_transcription_api.py \
             --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
-          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$work/cache"
+          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
 
   inference:
     needs: candidate
@@ -476,12 +408,11 @@ jobs:
       - name: Prepare verified native candidate outside the checkout
         env:
           VERSION: ${{ needs.candidate.outputs.version }}
-          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
+          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
         run: |
           set -euo pipefail
-          read -r runtime models <<< "$LOCKS"
           python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-            --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$RUNNER_TEMP/cli"
+            --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$RUNNER_TEMP/cli"
       - name: Pull and verify model files
         run: |
           read -ra models <<< "$MODELS"
@@ -501,8 +432,8 @@ jobs:
         run: python3 -I -B .github/scripts/team_mac.py voices
       - name: Check native Pocket speech and offline restart with the same warm cache
         env:
-          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
-        run: bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$RUNNER_TEMP/native-cache"
+          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
+        run: bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$RUNNER_TEMP/native-cache"
 
   # A skipped job looks the same whether it was not selected or never reached.
   summary:
@@ -576,16 +507,13 @@ jobs:
             {
               tag: $tag, archives: $archives,
               version: $c.version, shards: $c.shards,
-              published_runner_url: $c["runner-url"],
-              linux_binary_sha256: $l["binary-sha256"],
               artifacts: {
                 linux: {id: ($l["artifact-id"] | tonumber), digest: $l["artifact-digest"]},
-                native: {id: ($c["native-id"] | tonumber), digest: $c["native-digest"]},
-                runner: {id: ($c["runner-id"] | tonumber), digest: $c["runner-digest"]}
+                native: {id: ($c["native-id"] | tonumber), digest: $c["native-digest"]}
               },
               platforms: {
-                "darwin-arm64": {archive_sha256: $c["darwin-arm64-sha256"], locks: $c["darwin-arm64-locks"]},
-                "linux-x64": {archive_sha256: $c["linux-x64-sha256"], locks: $c["linux-x64-locks"]}
+                "darwin-arm64": {archive_sha256: $c["darwin-arm64-sha256"]},
+                "linux-x64": {archive_sha256: $c["linux-x64-sha256"], inventory_sha256: $l["inventory-sha256"]}
               }
             }' > "$RUNNER_TEMP/native-evidence-config.json"
           python3 -B .github/scripts/native_candidate_evidence.py \

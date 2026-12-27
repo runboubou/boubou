@@ -65,22 +65,6 @@ where
     S: Sink + Send + 'static,
     O: Fn() -> Result<S, PlaybackError> + Clone + Send + 'static,
 {
-    fn close(&mut self) {
-        (self.device, self.lost, self.opening) = (None, None, None);
-        self.silent = false;
-    }
-
-    fn reopen(&mut self, now: Instant) -> Result<(), PlaybackError> {
-        self.close();
-        self.looked = Some(now);
-        self.device = match (self.open)() {
-            Err(PlaybackError::OutputUnavailable) => None,
-            device => Some(device?),
-        };
-        self.silent = self.device.is_none();
-        Ok(())
-    }
-
     fn release(&mut self) {
         self.lost = self.device.take();
     }

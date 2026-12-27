@@ -1,5 +1,4 @@
-//! Whether the person paused the setup of the runner, kept beside the choice about Start with
-//! Windows, so a later launch does not go on by itself.
+//! Remember paused model setup across launches, including automatic startup.
 
 use super::startup::{Keys, read, write};
 use std::io;

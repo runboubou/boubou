@@ -1,11 +1,19 @@
 use super::*;
+#[cfg(unix)]
 use crate::{Runtime, assets::sha256, models::catalog::POCKET, test_support};
+#[cfg(unix)]
 use anyhow::Result;
-use std::{collections::HashSet, env, fs, path::Path, process};
+use std::{collections::HashSet, path::Path};
+#[cfg(unix)]
+use std::{env, fs, process};
 
 #[test]
 fn each_native_binding_pins_distinct_files_for_its_worker() {
-    for model in Model::supported().filter(|m| *m != Model::PrivateVoice) {
+    for model in Model::supported().chain(crate::models::catalog::voices().map(Model::Speech)) {
+        if matches!(model, Model::Detector(d) if d.embedded()) {
+            assert!(model.assets().is_empty());
+            continue;
+        }
         let files = model.assets();
         assert!(!files.is_empty(), "{model:?}");
         let mut paths = HashSet::new();
@@ -18,12 +26,20 @@ fn each_native_binding_pins_distinct_files_for_its_worker() {
                 assert!(pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
             }
         }
-        if let Model::Speech(s) = model {
-            assert_eq!(Path::new(s.state.path).file_stem().unwrap(), s.voice);
+        if let Model::Speech(s) = model
+            && matches!(s.reader, Synth::Pocket(_))
+        {
+            assert_eq!(
+                Path::new(s.state.as_ref().unwrap().path)
+                    .file_stem()
+                    .unwrap(),
+                s.voice
+            );
         }
     }
 }
 
+#[cfg(unix)]
 fn isolated_host() -> Result<Option<std::path::PathBuf>> {
     // Run beside an isolated build receipt without mutating the Cargo binaries.
     let exe = env::current_exe()?;
@@ -35,10 +51,19 @@ fn isolated_host() -> Result<Option<std::path::PathBuf>> {
         ));
         fs::create_dir(&dir)?;
         let test = dir.join("test-host");
-        fs::copy(exe, &test)?;
+        // Never let parallel forks inherit a writable handle to the executable.
+        assert!(
+            process::Command::new("/bin/cp")
+                .arg(exe)
+                .arg(&test)
+                .status()?
+                .success()
+        );
         let output = process::Command::new(test)
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("HOME", &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
             .output()?;
         fs::remove_dir_all(dir)?;
         let log = String::from_utf8_lossy(&output.stdout);
@@ -48,6 +73,7 @@ fn isolated_host() -> Result<Option<std::path::PathBuf>> {
     Ok(Some(exe.parent().unwrap().to_owned()))
 }
 
+#[cfg(unix)]
 const fn tiny(asset: &Asset) -> Asset {
     Asset {
         path: asset.path,
@@ -57,15 +83,15 @@ const fn tiny(asset: &Asset) -> Asset {
 }
 
 #[test]
+#[cfg(unix)]
 fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
     let runtime = Runtime::new(&dir, true);
     const FIXTURE: Speech = Speech {
-        tokenizer: tiny(&POCKET.tokenizer),
-        weights: tiny(&POCKET.weights),
-        state: tiny(&POCKET.state),
+        files: &[tiny(&POCKET.files[0]), tiny(&POCKET.files[1])],
+        state: Some(tiny(POCKET.state.as_ref().unwrap())),
         ..POCKET
     };
     let model = Model::Speech(&FIXTURE);
@@ -75,11 +101,12 @@ fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Resu
     test_support::write_program(&helper, worker);
     fs::write(
         dir.join("BUILD.json"),
-        json!({"pocket_sha256":sha256(worker.as_bytes(), None)?}).to_string(),
+        json!({"pocket_sha256":sha256(worker.as_bytes())?}).to_string(),
     )?;
     let files = FIXTURE
         .files()
-        .map(|asset| dir.join("qwen").join(asset.path));
+        .map(|asset| dir.join("qwen").join(asset.path))
+        .collect::<Vec<_>>();
     for path in &files {
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, b"a")?;
@@ -107,13 +134,55 @@ fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Resu
     Ok(())
 }
 
+#[cfg(unix)]
 const STT: Recognizer = Recognizer {
-    weights: tiny(&RECOGNIZERS[0].weights),
+    files: &[tiny(&RECOGNIZERS[0].files[0])],
     peak: 1,
     ..RECOGNIZERS[0]
 };
 
 #[test]
+#[cfg(unix)]
+fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() -> Result<()> {
+    use crate::workers::pool::Unavailable;
+    use std::io::Write;
+
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    let runtime = Runtime::new(&dir, true);
+    const VOICE: Speech = Speech { peak: 1, ..POCKET };
+    let models = Selection {
+        stt: Some(&STT),
+        tts: Some(&VOICE),
+        ..Selection::resolve([("stt", STT.model)]).unwrap()
+    };
+    assert!(models.check_capacity().is_ok());
+    // Any attempt to prepare the first stage would fail on this file.
+    fs::write(dir.join("qwen"), b"not a directory")?;
+    test_support::write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
+    let open = || {
+        runtime
+            .open_game_with_downloads(models, &|| Ok(()))
+            .err()
+            .unwrap()
+    };
+
+    let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
+    assert!(workers.starts_with(&dir));
+    fs::create_dir_all(&workers)?;
+    let mut held = fs::File::create_new(workers.join("0"))?;
+    fs2::FileExt::lock_exclusive(&held)?;
+    write!(held, "{:021}", u64::MAX)?;
+    assert!(matches!(open().downcast_ref(), Some(Unavailable::Capacity)));
+    drop(held);
+    assert_eq!(open().downcast_ref(), Some(&Model::Speech(&VOICE)));
+    assert!(runtime.ops.files.offline);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
@@ -129,6 +198,8 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
         stt: Some(&STT),
         llm: Some(&LLM),
         tts: None,
+        vad: None,
+        turn: None,
     };
     for asset in models.models().flat_map(Model::assets) {
         let file = dir.join("qwen").join(asset.path);
@@ -136,7 +207,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
         fs::write(file, b"a")?;
     }
     let stt = std::str::from_utf8(crate::workers::native::whisper::READY)?;
-    let llm = std::str::from_utf8(crate::generation::READY)?;
+    let llm = std::str::from_utf8(Model::Generation(&LLM).ready())?;
     test_support::write_program(
         &dir.join("boubou-whisper"),
         &format!("#!/bin/sh\nprintf '%s' '{stt}' >&4\nexit 37\n"),
@@ -154,12 +225,13 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<()> {
     use crate::workers::pool::Unavailable;
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
-    let file = dir.join("qwen").join(STT.weights.path);
+    let file = dir.join("qwen").join(STT.files[0].path);
     fs::create_dir_all(file.parent().unwrap())?;
     fs::write(file, b"a")?;
     let ready = std::str::from_utf8(crate::workers::native::whisper::READY)?;
@@ -173,8 +245,10 @@ fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<
         stt: Some(&STT),
         llm: None,
         tts: None,
+        vad: None,
+        turn: None,
     };
-    let session = runtime.session_workers(models, &|| Ok(()))?;
+    let session = runtime.session_workers(models, true, &|| Ok(()))?;
     let model = Model::Recognition(&STT);
     let file = runtime.ops.lease(model, &|| Ok(()))?;
     let admit = || {
@@ -190,6 +264,13 @@ fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<
         busy.unwrap_err().downcast_ref(),
         Some(Unavailable::Busy)
     ));
+    let pressure = session.with_capacity::<()>(|| {
+        Err(anyhow::Error::new(Unavailable::Capacity).context(crate::workers::budget::DeviceMemory))
+    });
+    assert!(matches!(
+        pressure.unwrap_err().downcast_ref(),
+        Some(Unavailable::Capacity)
+    ));
     assert!(runtime.ops.pool.loaded(model));
     admit()?;
     assert!(!runtime.ops.pool.loaded(model));
@@ -198,6 +279,7 @@ fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<
 }
 
 #[test]
+#[cfg(unix)]
 fn desktop_removal_waits_for_other_owners_and_the_install_lock() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
@@ -208,12 +290,12 @@ fn desktop_removal_waits_for_other_owners_and_the_install_lock() -> Result<()> {
     let service = || Arc::new(Runtime::new(root.parent().unwrap(), true));
     let runtime = service();
     let held = crate::assets::preparation_lock(&root)?;
-    let source = root.join(STT.weights.path);
+    let source = root.join(STT.files[0].path);
     fs::create_dir_all(source.parent().unwrap())?;
     fs::write(&source, b"a")?;
     let cache = dirs::cache_dir().unwrap().join("boubou");
     assert!(cache.starts_with(&dir));
-    let inventory = crate::models::install::Inventory::new(&cache);
+    let inventory = crate::models::install::Inventory::new(&cache, true);
     let import = || {
         inventory.native_files(
             Model::Recognition(&STT),
@@ -238,7 +320,7 @@ fn desktop_removal_waits_for_other_owners_and_the_install_lock() -> Result<()> {
     service().remove_desktop_files()?;
     assert!(!download.exists());
     assert!(!source.exists());
-    assert_eq!(fs::read(cache.join("qwen").join(STT.weights.path))?, b"a");
+    assert_eq!(fs::read(cache.join("qwen").join(STT.files[0].path))?, b"a");
     assert!(voices.is_dir() && root.join("install.lock").is_file());
     Ok(())
 }

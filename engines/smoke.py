@@ -1,121 +1,122 @@
-"""Exercise the installed offline Linux pipeline without opening audio devices."""
+#!/usr/bin/env python3
+"""Run the public service from an empty cache with no inference workers or Python on PATH."""
 
-import base64
 import io
 import json
-import os
-import runpy
-import secrets
-import socket
-import subprocess
-import sys
-import time
-import wave
 from pathlib import Path
-from urllib.request import ProxyHandler, Request, build_opener
+import sys
+import tempfile
+from urllib.parse import urlencode
+import wave
 
-from websockets.sync.client import connect
-
-
-def serve(model, cache, manifest, port):
-    # An archive keeps the entry scripts beside the model manifest.
-    entry = Path(manifest).resolve().parent / "cuda.py"
-    run = runpy.run_path(str(entry))["run"]
-    run("serve", model, cache, manifest, "--host", "127.0.0.1", "--port", port)
+from smoke_transcription_api import json_response, require, service
 
 
-def check(model, cache, manifest):
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        exercise(model, cache, manifest, reserved)
+def registration(port, key, readers):
+    """Grant and revoke a synthetic recording while offline."""
+    model, binding = readers[0]
+    sample = io.BytesIO()
+    with wave.open(sample, "wb") as audio:
+        audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\x00\x10\x00\xf0" * 36000)
+    fields = {"model": model, "backend": binding["id"], "language": binding["reference_language_codes"][0],
+              "text": "Test voice."}
+    path = "/v1/audio/voices"
+    headers = {"Content-Type": "multipart/form-data; boundary=voice"}
+
+    def enroll(status):
+        body = b"".join(f'--voice\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                        for k, v in fields.items())
+        body += (b'--voice\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n\r\n'
+                 + sample.getvalue() + b"\r\n--voice--\r\n")
+        return json_response(port, "POST", path, status, key, body, headers)
+
+    require(enroll(400)["error"]["code"] == "consent_required", "voice consent was not enforced")
+    fields["consent"] = "true"
+    grant = enroll(201)
+    require(grant["model"] == model and grant["voice_key"] and grant["id"], "incomplete voice grant")
+    owner = {"Boubou-Voice-Key": grant["voice_key"]}
+    route = f"{path}/{grant['id']}"
+
+    def denied(reader, auth):
+        payload = json.dumps({"model": reader, "voice": grant["id"], "input": "Hello."}).encode()
+        result = json_response(port, "POST", "/v1/audio/speech", 403, key, payload,
+                               {**auth, "Content-Type": "application/json"})
+        require(result["error"]["code"] == "voice_access_denied", "unexpected voice error")
+
+    denied(model, {})
+    second = enroll(201)
+    other_key = {"Boubou-Voice-Key": second["voice_key"]}
+    denied(model, other_key)
+    json_response(port, "DELETE", route, 403, key, headers=other_key)
+    json_response(port, "DELETE", f"{path}/{second['id']}", 200, key, headers=other_key)
+    for other, _ in readers:
+        if other != model:
+            denied(other, owner)
+    json_response(port, "DELETE", route, 403, key)
+    json_response(port, "DELETE", route + "?backend=other", 400, key, headers=owner)
+    require(json_response(port, "DELETE", route, 200, key, headers=owner)["deleted"], "revocation failed")
+    denied(model, owner)
+    json_response(port, "DELETE", route, 403, key, headers=owner)
 
 
-def exercise(model, cache, manifest, reserved):
-    port = str(reserved.getsockname()[1])
-    key = secrets.token_hex(32)
-    command = [sys.executable, "-I", "-B", __file__, "--serve", model, cache, manifest, port]
-    env = dict(os.environ, HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
-               ALL_PROXY="http://127.0.0.1:9", NO_PROXY="localhost,127.0.0.1")
-    env.pop("BOUBOU_LINK_KEY", None)
-    reader, writer = os.pipe()
-    with os.fdopen(reader, "rb"):
-        with os.fdopen(writer, "wb") as pipe:
-            pipe.write(key.encode("ascii"))
-        env.update(BOUBOU_RUNNER_FD=str(reader), BOUBOU_RUNNER_SOCKET=str(reserved.fileno()))
-        child = subprocess.Popen(command, env=env, pass_fds=(reader, reserved.fileno()))
-    try:
-        deadline = time.monotonic() + 480
-        while child.poll() is None and time.monotonic() < deadline:
-            try:
-                sock = socket.create_connection(reserved.getsockname(), timeout=3)
-                ws = connect(f"ws://127.0.0.1:{port}/v1/realtime", sock=sock, proxy=None, open_timeout=3,
-                             additional_headers={"Boubou-Runner-Key": key})
-                break
-            except (OSError, TimeoutError):
-                time.sleep(1)
-        else:
-            raise RuntimeError(f"{model} server failed to become ready (exit {child.poll()})")
-        with ws:
-            ws.send(json.dumps({"type": "conversation.item.create", "item": {
-                "type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": "Please say hello in English."}]}}))
-            ws.send(json.dumps({"type": "response.create"}))
-            start = time.monotonic()
-            deadline = start + 180
-            heard = False
-            while time.monotonic() < deadline:
-                event = json.loads(ws.recv(timeout=max(1, deadline - time.monotonic())))
-                if event["type"] == "response.output_audio.delta" and not heard:
-                    audio = base64.b64decode(event["delta"], validate=True)
-                    if len(audio) >= 2 and any(audio):
-                        print(f"{model}: first non-silent PCM after {time.monotonic()-start:.2f}s", flush=True)
-                        heard = True
-                elif event["type"] == "response.done":
-                    if event["response"]["status"] == "completed" and heard:
-                        break
-                    raise RuntimeError(f"{model} produced no completed spoken response")
-                elif event["type"] == "error":
-                    raise RuntimeError(f"{model}: {event['error']}")
-            else:
-                raise TimeoutError(f"{model} timed out waiting for audio")
-        # After the conversation, the same voice reads a text aloud.
-        request = Request(f"http://127.0.0.1:{port}/v1/audio/speech", b'{"input": "Hello. Dinner is ready."}',
-                          {"Content-Type": "application/json"})
-        request.add_unredirected_header("Boubou-Runner-Key", key)
-        start = time.monotonic()
-        with build_opener(ProxyHandler({})).open(request, timeout=180) as response:
-            with wave.open(io.BytesIO(response.read())) as wav:
-                speech = wav.readframes(wav.getnframes())
-                if wav.getparams()[:3] != (1, 2, 24000) or not any(speech):
-                    raise RuntimeError(f"{model} read nothing aloud")
-        print(f"{model}: read {len(speech) / 48000:.2f}s of speech aloud in {time.monotonic()-start:.2f}s", flush=True)
-        # The same recording, written down again by the pipeline's speech recognition.
-        file = io.BytesIO()
-        with wave.open(file, "wb") as wav:
-            wav.setparams((1, 2, 24000, 0, "NONE", "NONE"))
-            wav.writeframes(speech)
-        form = (b'--b\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
-                b"Content-Type: audio/wav\r\n\r\n" + file.getvalue() + b"\r\n--b--\r\n")
-        request = Request(f"http://127.0.0.1:{port}/v1/audio/transcriptions", form,
-                          {"Content-Type": "multipart/form-data; boundary=b"})
-        request.add_unredirected_header("Boubou-Runner-Key", key)
-        start = time.monotonic()
-        with build_opener(ProxyHandler({})).open(request, timeout=180) as response:
-            text = json.load(response)["text"]
-        if "dinner" not in text.lower():
-            raise RuntimeError(f"{model} wrote down {text!r}")
-        print(f"{model}: wrote it down as {text!r} in {time.monotonic()-start:.2f}s", flush=True)
-    finally:
-        child.terminate()
-        try:
-            child.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
+def voices(port, key, model):
+    offer = model["operations"].get("speech")
+    if not offer:
+        return
+    require(offer["backends"][0]["id"] == offer["default_backend"], "unexpected speech backend order")
+    for binding in offer["backends"]:
+        require(binding["sample_rate_hz"] == 24000 and binding["channels"] == 1
+                and type(binding["incremental"]) is bool, "missing speech output properties")
+        if binding.get("voice_registration"):
+            require(binding["reference_language_codes"] and "voices" not in binding, "invalid private speech metadata")
+            continue
+        query = urlencode({"model": model["id"], "backend": binding["id"]})
+        entries = json_response(port, "GET", f"/v1/audio/voices?{query}", 200, key, backend=binding["id"])["voices"]
+        ids = [v["id"] for v in entries]
+        require(ids == binding["voices"] and len(set(ids)) == len(ids)
+                and binding["default_voice"] in ids, "missing or repeated built-in voice")
+        languages = set()
+        for entry in entries:
+            codes = [language["code"] for language in entry["languages"]]
+            require(codes and all(codes) and len(set(codes)) == len(codes), "invalid voice language list")
+            languages.update(codes)
+        require(languages == set(binding["language_codes"]), "voice and model languages disagree")
+
+
+def probe(executable):
+    with tempfile.TemporaryDirectory(prefix="boubou-service-") as directory:
+        cache = Path(directory).resolve() / "cache"
+        with service(executable.resolve(strict=True), cache, True, api=None, cwd=directory) as (port, key):
+            json_response(port, "GET", "/v1/models", 401)
+            models = json_response(port, "GET", "/v1/models", 200, key)
+            ids = [model["id"] for model in models["data"]]
+            require("earshot:1.2" in ids and "whisper-base" in ids, "missing native models")
+            for model in models["data"]:
+                voices(port, key, model)
+            readers = [(m["id"], b) for m in models["data"] for b in
+                       m["operations"].get("speech", {}).get("backends", []) if b.get("voice_registration")]
+            require(readers, "no reference voices available")
+            registration(port, key, readers)
+            headers = {"Connection": "Upgrade", "Upgrade": "websocket",
+                       "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+            endpoint = "/v1/realtime?stt=whisper-base&stt_backend=unavailable"
+            refusal = json_response(port, "GET", endpoint, 400, key, headers=headers)["error"]
+            require(refusal["code"] == "unsupported_backend" and refusal["param"] == "stt_backend",
+                    "Realtime did not reject the backend before upgrade")
+            data = io.BytesIO()
+            with wave.open(data, "wb") as audio:
+                audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                audio.writeframes(bytes(32000))
+            payload = (b'--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nearshot:1.2\r\n'
+                       b'--b\r\nContent-Disposition: form-data; name="file"; filename="silence.wav"\r\n\r\n'
+                       + data.getvalue() + b"\r\n--b--\r\n")
+            detected = json_response(port, "POST", "/v1/audio/detections", 200, key, payload,
+                                     {"Content-Type": "multipart/form-data; boundary=b"}, backend="earshot")
+            require(detected == {"model": "earshot:1.2", "segments": []}, "unexpected silence result")
+        require(not (cache / "qwen").exists(), "discovery or detection prepared a model")
+    print("Offline discovery, voices, Realtime selection and Earshot passed; listener released")
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--serve":
-        serve(*sys.argv[2:])
-    else:
-        check(*sys.argv[1:])
+    probe(Path(sys.argv[1]))

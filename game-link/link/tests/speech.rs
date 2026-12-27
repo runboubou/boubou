@@ -2,22 +2,18 @@ use super::*;
 
 #[test]
 fn held_speech_keeps_its_transcript_when_the_reply_stalls() {
-    let mut game = Game::new(talk(), vec![text_reply("Unsent"), text_reply("23")]);
+    let mut game = Game::new(vec![text_reply("Unsent"), text_reply("23")]);
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
     let item = game.runner.speech_started();
     game.link.spoken(game.now);
     game.runner.hear(&item, "Hello?");
     game.step(0);
-    let created = game.runner.events.pop_front().unwrap();
-    assert_eq!(created["type"], "response.created");
-    game.link.runner_event(&created, game.now);
-    game.runner.events.clear();
-    for _ in 0..31 {
-        game.status(0, false);
-        game.step(1_000);
-    }
-    assert_eq!(game.runner.cancels, 1);
+    game.runner.timed_out();
+    let end = game.runner.events.pop_back().unwrap();
+    game.runner.events.truncate(1);
+    game.runner.events.push_back(end);
+    game.step(0);
     assert_eq!(game.runner.readings, ["Say that again?"]);
     game.before_events(ask("a"));
     game.step(0);
@@ -39,7 +35,7 @@ fn held_speech_keeps_its_transcript_when_the_reply_stalls() {
 
 #[test]
 fn a_voice_detection_without_a_transcript_or_reply_stays_silent() {
-    let mut game = Game::new(talk(), vec![text_reply("23")]);
+    let mut game = Game::new(vec![text_reply("23")]);
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
     // Both runners can discard a segment after just this one event.
@@ -72,7 +68,7 @@ fn a_speech_turn_cancels_the_reply_and_answers_with_what_was_heard() {
         ),
         reply(&[], "Take care with it.", &[]),
     ];
-    let mut game = Game::new(talk(), replies);
+    let mut game = Game::new(replies);
     game.send(json!({"t": "status", "ack": 0, "gen": 0, "paused": false, "state": {"bag": "bandage"}, "offered": ALL}));
     game.turn("g1", 1, "Tell me a story.");
     game.link.heartbeat(false, true);
@@ -104,7 +100,7 @@ fn a_hold_with_nothing_heard_leaves_the_next_turns_their_replies() {
         text,
         calls: &[],
     };
-    let mut game = Game::new(talk(), vec![reply("Coming."), reply("Hi.")]);
+    let mut game = Game::new(vec![reply("Coming."), reply("Hi.")]);
     game.status(0, false);
     // A tap, then speech, then a typed line: each answer goes to its own turn.
     game.speak(None);
@@ -134,7 +130,7 @@ fn a_spoken_answer_the_player_moved_on_from_is_cancelled() {
         calls: &[],
     };
     for stale in [FOLLOW_CALL, reply("Following.")] {
-        let mut game = Game::new(talk(), vec![stale, reply("Stopping.")]);
+        let mut game = Game::new(vec![stale, reply("Stopping.")]);
         game.status(0, false);
         game.link.speech(game.now);
         game.runner.take(&mut game.link);
@@ -161,7 +157,7 @@ fn a_spoken_answer_the_player_moved_on_from_is_cancelled() {
 
 #[test]
 fn a_rejected_private_hold_cannot_become_an_automatic_reply() {
-    let mut game = Game::new(talk(), vec![]);
+    let mut game = Game::new(vec![]);
     game.link.speech(game.now);
     game.runner.exchange(&mut game.link, game.now);
     let id = game.runner.hold.as_deref().unwrap();
@@ -174,14 +170,14 @@ fn a_rejected_private_hold_cannot_become_an_automatic_reply() {
 
 #[test]
 fn late_audio_cannot_borrow_a_new_hold_or_its_actions() {
-    for version in [1, 2] {
+    for single_offer in [false, true] {
         let example = vectors("v2.json");
-        let mut game = if version == 2 {
+        let mut game = if single_offer {
             let mut game = v2_pending(&example, vec![V2_CALL]);
             game.step(0);
             game
         } else {
-            Game::new(talk(), vec![FOLLOW_CALL])
+            Game::new(vec![FOLLOW_CALL])
         };
         let mut status = example["offer"].clone();
         status["gen"] = json!(3);
@@ -193,7 +189,7 @@ fn late_audio_cannot_borrow_a_new_hold_or_its_actions() {
         game.link.spoken(game.now);
 
         // VAD is still draining the first recording when a silent tap gets new permissions.
-        status["offered"] = if version == 2 {
+        status["offered"] = if single_offer {
             json!(["follow"])
         } else {
             json!(ALL)
@@ -257,7 +253,7 @@ fn a_tap_after_speech_cancels_the_answer_still_coming() {
         text,
         calls: &[],
     };
-    let mut game = Game::new(talk(), vec![reply("Following you.")]);
+    let mut game = Game::new(vec![reply("Following you.")]);
     game.status(0, false);
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
@@ -294,7 +290,7 @@ fn speech_with_no_words_leaves_the_next_turn_its_reply() {
         text,
         calls: &[],
     };
-    let mut game = Game::new(talk(), vec![reply("Hi there.")]);
+    let mut game = Game::new(vec![reply("Hi there.")]);
     game.status(0, false);
     game.link.speech(game.now);
     game.runner.take(&mut game.link);

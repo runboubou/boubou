@@ -40,7 +40,7 @@ def set_fixture_version(source, manifest_template, lock_template, version):
     lock = tomllib.loads(lock_template)
     original = manifest["workspace"]["package"]["version"]
     members = {"boubou", "boubou-runtime", "boubou-desktop", "boubou-game-link", "boubou-server",
-               "boubou-pocket", "boubou-whisper", "boubou-llama"}
+               *licenses.NATIVE["WORKERS"]}
 
     def member(p):
         return p["name"] in members and "source" not in p

@@ -1,34 +1,57 @@
 # Local inference
 
-On Apple silicon, Desktop and `boubou serve` run the same local API. Game Link
-calls [Runtime](../runtime/realtime/mod.rs) directly. Each connection owns its
+`boubou serve` exposes the same local API on Windows, macOS and Linux.
+Desktop starts it on Windows and macOS.
+[Server](../server/http.rs) and [Game Link](../game-link/link.rs) both call
+[Rust Runtime](../runtime/realtime/mod.rs). Each connection owns its
 conversation. The app chooses the models, instructions, tools and memory policy.
-Native speech, transcription and Realtime need neither Python nor a
-speech-to-speech server.
+The native workers below run without Python.
 
 ## Start a local server
 
-For a source build on an Apple silicon Mac, use macOS 15 or later, the Xcode
-Command Line Tools, CMake and Rust 1.91 or later. From the repository root,
-build the CLI and keep its three workers beside it.
+Use Rust 1.91 or later, CMake, Clang and the platform C++ build tools.
+On Ubuntu, the ONNX worker build needs `pkg-config` and `libssl-dev`.
+On an Apple silicon Mac use macOS 15 or later and the Xcode Command Line Tools.
+For the minimum-version check on that host, use
+`RUSTFLAGS="-C target-feature=-fp16" cargo +1.91 check --locked --workspace --all-targets --all-features`.
+Use current stable Rust for production builds.
+For the Windows GPU build, see the [Windows instructions](windows/README.md).
+Build the CLI with the workers you need and keep the binaries together.
 
 ```sh
 cargo build --locked --release --bin boubou --bin boubou-whisper \
-  --bin boubou-llama --bin boubou-pocket
+  --bin boubou-llama --bin boubou-pocket --bin boubou-onnx --bin boubou-candle
 target/release/boubou serve --headless
 ```
 
+For NVIDIA generation on Linux, build the host and its worker together
+with CUDA 13 and a compatible driver. Enable both features below. Cargo's
+`--all-features` enables the host probe alone. Speech and recognition stay on CPU.
+
+```sh
+cargo build --locked --release -p boubou -p boubou-llama \
+  --features boubou-runtime/cuda,llama-cpp-2/cuda
+```
+
 The service listens on loopback port 2682 and loads no models at startup.
-Use `--apis speech,transcription` to serve only those file operations, or
-name just one. For LAN access use `--headless --lan`, HTTPS or WSS, and the
-service key. Use `--require-key` to require it from local native clients.
-Browser clients always need the key. For a browser WebSocket, offer
-`realtime` and `openai-insecure-api-key.<key>` as subprotocols.
+Use `--apis speech,transcription` to offer just those file operations, or
+name one of them. On macOS and Linux, `--headless --lan` allows authenticated
+HTTPS and WSS on a private network. Use `--require-key` to require the key
+for all local clients as well. The Unix default trusts native loopback clients,
+including other local users. Browser clients always need the key.
+For a browser WebSocket, offer `realtime` and `openai-insecure-api-key.<key>`
+as subprotocols.
 
-## Standalone speech on Apple silicon
+Windows accepts only a keyed loopback request with the listener's exact
+`Host` and a matching `Origin` if present. Use the `127.0.0.1` address
+printed by the service and send `Authorization: Bearer <key>` with the key
+from the indicated file. The Windows service uses verified local assets.
+Run `boubou pull MODEL` to prepare any missing ones before starting work.
 
-In another terminal, list the models and voices, synthesize a WAV and
-transcribe it. Only inference requests prepare models.
+## Standalone speech
+
+In another terminal on macOS or Linux, list the models and voices, synthesize
+a WAV and transcribe it. A Linux file-only service needs no GPU or audio device.
 
 ```sh
 api=http://127.0.0.1:2682/v1
@@ -50,22 +73,45 @@ unsupported voice or a busy worker never changes the selection.
 | Operation | Native model ID | Backend | Result |
 | --- | --- | --- | --- |
 | Detection | `earshot:1.2` | `earshot` | Speech spans from a mono 16 kHz PCM16 WAV |
-| Transcription | `whisper-base` or `whisper-large-v3-turbo` | `whisper.cpp` on Metal | Final text from WAV, FLAC, MP3 or Ogg Vorbis |
-| Generation | `Qwen3.5-4B-Q4_K_M` | `llama.cpp` on Metal | Text deltas and completed function calls |
-| Speech | `pocket-tts:english_2026-10` | `xn` on CPU | English speech in the `alba` voice |
+| Detection | `silero-vad:5` | `onnxruntime` | Speech spans from the same WAV format |
+| Detection | `smart-turn:3.2` | `onnxruntime` | Turn completion probability from the last eight seconds |
+| Transcription | `whisper-tiny`, `whisper-base`, `whisper-large-v3-turbo` | `whisper.cpp` | Final text with an optional language hint |
+| Transcription | `parakeet-tdt-0.6b-v3` | `onnxruntime` | Final text with automatic language detection |
+| Generation | `Qwen3.5-4B-Q4_K_M` and other listed checkpoints | `llama.cpp` | Text deltas and completed function calls |
+| Speech | `pocket-tts:english_2026-10` | `xn` | English speech in the selected voice, default `alba` |
+| Speech | `phonon:31m-en` | `xn` | Incremental English speech, default `Zoey` |
+| Speech | `mms-tts:eng` | `onnxruntime` | English speech, voice `eng` |
+| Speech | `supertonic:3` | `onnxruntime` | Multilingual speech, default `M1` |
+| Speech | `kokoro:82m` | `onnxruntime` | Each voice lists its own languages |
+| Speech | `kitten-tts:mini-0.8` and other listed Kitten checkpoints | `onnxruntime` | English speech |
+| Speech | `chattts:en` | `onnxruntime` | English speech |
+| Speech | `qwen3-tts:0.6b-customvoice` and `qwen3-tts:1.7b-customvoice` | `candle` | Incremental speech with a stock voice |
+| Speech | `omnivoice:0.6b` | `candle` | Stock voice |
+| Private speech | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech using a temporary grant |
 
 Successful native audio requests return `Boubou-Backend`. Speech also returns
-`Boubou-Voice`. Each reading accepts up to 4,096 characters and produces
+`Boubou-Voice` for a built-in voice. To specify a language, use a
+`language` code offered by that voice in `GET /v1/audio/voices`.
+When omitted for Qwen3-TTS, the model uses the text and selected speaker.
+Each reading accepts up to 4,096 characters and produces
 at most 600 seconds of audio. The default is a buffered WAV.
 For raw mono 24 kHz signed little-endian PCM16, set
-`"response_format":"pcm"`. With `"stream":true`, playback can begin during
-synthesis. Live WAV sizes are `0xffffffff`. Require the final HTTP chunk
+`"response_format":"pcm"`. Use `"stream":true` for chunked delivery.
+When `incremental` is true, playback can begin during inference. Other
+bindings finish synthesis first. Live WAV sizes are `0xffffffff`.
+Require the final HTTP chunk
 before treating a stream as complete.
 
-Transcription accepts recordings up to 25 MiB and 600 seconds. Omit
-`language` for automatic detection or send one of the selected backend's
-`language_codes`. For speech spans alone, post `model` and `file` as
-multipart fields to `/v1/audio/detections`. Earshot is built in.
+Transcription accepts WAV, FLAC, MP3 and Ogg Vorbis up to 25 MiB and
+600 seconds. Omit `language` for automatic detection among the binding's
+`automatic_language_codes`. For a hint, send one of its `language_codes`.
+An empty list means the binding takes no hint.
+With `response_format=verbose_json`, the result includes duration and
+the decoder's language code, or an empty string if it reports none.
+For detection, post `model` and `file` as multipart fields to
+`/v1/audio/detections`. A backend with `turn_completion: true` returns
+`probability`. Other detectors return `segments` with `start_ms` and `end_ms`.
+Earshot is built in.
 
 ## Realtime
 
@@ -78,9 +124,26 @@ ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocke
 
 Omit unused stages. For text alone, send only `llm`. To require
 a backend, add `stt_backend`, `llm_backend` or `tts_backend` alongside its
-model. BouBou validates these fields before upgrading. Allow time for
-downloads and loading on the first connection. Check the models and backends
-in the `session` object of `session.created`. Reconnect to change them.
+model. BouBou checks credentials, model selection and physical memory
+before upgrading. Downloads and loading happen after the upgrade.
+Wait for `session.created` and check the models and backends in its
+`session` object. Reconnect to change them.
+
+During startup the service answers pings and queues at most 64 data messages
+totaling up to 64 KiB. Overflow closes the connection with code 1009.
+If a model fails to load, the service sends an `error` event and closes
+with code 1011. For example, missing offline weights give `missing_files`
+and the affected stage in `error.param`. No session starts in that case.
+
+With `stt`, choose the activity detector and turn completion model
+independently. Add `vad=silero-vad:5&vad_backend=onnxruntime` to replace
+the built-in Earshot detector. Add `turn=smart-turn:3.2&turn_backend=onnxruntime`
+to check for a completed turn when speech gives way to silence. Both
+backend fields are optional. Without `turn`, silence alone ends the turn.
+Smart Turn evaluates the last eight seconds at most once per silence.
+If the speaker has more to say, the session waits for more speech or
+a manual action. Setting `turn_detection` to null bypasses both detectors.
+A manual commit bypasses the completion check.
 
 Send each line below as one text message. Wait for `session.updated` before
 the first turn. An invalid update leaves the previous settings in effect.
@@ -94,8 +157,11 @@ the first turn. An invalid update leaves the previous settings in effect.
 - **Listen continuously.** Send `input_audio_buffer.append` events with
   base64 little-endian PCM16 in `audio`. Use mono 24 kHz by default. Set
   either direction to 16 kHz in its `audio/pcm` format if needed. Limit
-  each encoded message to 64 KiB and each turn to 30 seconds. To give
-  Whisper a language hint, set `session.audio.input.transcription.language`.
+  each encoded message to 64 KiB and each turn to 30 seconds. If pending
+  audio exceeds the same duration while detection is busy, the service
+  reports `audio_too_long`. Send `input_audio_buffer.clear` before resuming.
+  To give Whisper a language hint, set
+  `session.audio.input.transcription.language`.
   By default Earshot interrupts on speech and ends the turn after 480 ms
   of silence. With an LLM, the final transcript starts a reply. Set
   `interrupt_response` and `create_response` independently in
@@ -165,9 +231,9 @@ prefix separately from what the recognizer and the next answer say.
 
 ## Game Link
 
-On Mac, use [mailbox v2](../game-link/link/protocol.rs). Append one JSON
+On macOS and Windows, use [mailbox v2](../game-link/link/protocol.rs). Append one JSON
 message per line to `to_boubou.txt`. Put the same stage and optional backend
-fields in `hello`. Omit `profiles`. A ready `welcome` in `to_game.json`
+fields in `hello`. A ready `welcome` in `to_game.json`
 confirms the selection for that epoch. Start a new epoch to change it.
 Set `context_budget` and a positive integer `max_output_tokens` in
 `hello` to request the same limits. With a budget, check the confirmed
@@ -177,8 +243,7 @@ The native `hello` also accepts Whisper's `language` hint and the same
 `welcome` for each requested value.
 Keep acknowledging messages in `status` while the game runs.
 The app sends typed input in `turn`, offers actions and decides whether to
-execute each `act`. Report the outcome with `result`. Separate action scoring
-is unavailable here. Leave `decision_model` omitted.
+execute each `act`. Report the outcome with `result`.
 
 For held speech, select `stt` and either an LLM or app replies. Request
 `talk_key` and `named_key` in `hello`. Wait for `welcome.voice` to be true,
@@ -186,7 +251,7 @@ name the button in `status.talk_key` and report presses with `key`. Release
 submits the audio. After a focus or device change, press again.
 
 The game must have focus and the player must allow microphone access.
-For a shared mailbox at `~/.boubou/apps/<id>`, the signed app bundle must
+On macOS, for a shared mailbox at `~/.boubou/apps/<id>`, the signed app bundle must
 have the same ID and set `BouBouGameLink` to true in its `Info.plist` to
 use the microphone. [Known games](../game-link/link/mailboxes.json)
 use their registered executable identity.
@@ -202,7 +267,9 @@ model history. See the [mailbox tests](../game-link/link/tests/native.rs).
 `boubou list` shows IDs for `boubou pull MODEL` and `boubou doctor MODEL`.
 Pull each model the app will request, then run `boubou serve --offline`.
 Set `BOUBOU_HOME` to choose a CLI cache. `pull` fetches missing files from
-Hugging Face. `doctor` verifies locally. Neither runs inference.
+Hugging Face. `doctor` verifies locally. Both accept `--backend` and, for
+speech, `--voice`. Run `boubou pull pocket-tts:english_2026-10 --voice marius`
+to prepare that voice. Neither command runs inference.
 
 1. **Declare the binding.** Add a compatible export to the hardware order
    in the [speech](../runtime/models/catalog.rs) or
@@ -211,11 +278,11 @@ Hugging Face. `doctor` verifies locally. Neither runs inference.
    immutable revision, size and SHA-256. Pocket's tokenizer, voice state
    and weights can come from different revisions. Discovery reads file
    metadata only. `installed` can still be true after same-size corruption.
-2. **Verify and load.** [Preparation](../runtime/models/install/local.rs)
+2. **Verify and load.** [Preparation](../runtime/models/install.rs)
    verifies the selected assets and opens read-only descriptors.
    [Workers](worker.rs) check the bytes they consume. Format checks belong
-   with [Whisper](whisper/recognition.rs), [Qwen](llama/generation.rs)
-   or [Pocket](pocket/main.rs). For native workers, `loaded` means the
+   with [Whisper](whisper/recognition.rs), [Parakeet](onnx/recognition.rs),
+   [Qwen](llama/generation.rs) or [Pocket](pocket/main.rs). For native workers, `loaded` means the
    worker has opened the model and reported readiness.
 3. **Exercise the public path.** Test discovery, missing or corrupt files,
    incompatible exports, a clean download and offline inference. Compare
@@ -235,170 +302,40 @@ Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.
 A broken connection never causes automatic replay.
 
-## Private voices on Mac
+## Private voices
 
-The optional [voice editor and private speech runner](mac.py) use Python
-and MLX. Their [dependencies](requirements-macos.lock) and model pins
-are separate from native conversation. `boubou clone` keeps an editor
-library on this Mac. API registration uses `POST /v1/audio/voices`,
-`qwen3-tts:0.6b-base`, a service key and explicit consent. Keep the
-returned voice key private. Supply it in `Boubou-Voice-Key` along with
-service authentication for speech or revocation. The
-[registry](../runtime/voices/registry.rs) removes its temporary reference
-files on revocation or normal shutdown.
+To register a voice, send a multipart request to `POST /v1/audio/voices`
+with a service key, `model`, an optional `backend`, a 3–30 second WAV (up to 25 MiB) in
+`file`, reference `text` (1 to 500 characters after trimming), `language`
+and `consent=true`. Choose a speech
+backend with `voice_registration` and one of its `reference_language_codes`.
+Only register a recording you have permission to use.
 
-[build_runner.py](build_runner.py) records source and file hashes in
-`runtime.json`. The Mac CLI archive carries the manifest and app
-scripts separately. When a release finds a verified runner with the same
-size and SHA-256, it reuses the earlier asset. Keep that asset available.
-See the [Mac checks](../.github/scripts/check_mac_packages.sh).
+Keep the returned `voice_key` private. Supply it in `Boubou-Voice-Key`
+along with service authentication. Use the returned `id` as `voice` on
+`POST /v1/audio/speech` with the same model and backend. Withdraw access
+with `DELETE /v1/audio/voices/{id}`. The [registry](../runtime/voices/registry.rs)
+keeps up to eight references in memory. Grants end on withdrawal or shutdown.
 
-## Linux and Windows
+On Mac, `boubou clone` opens a [Rust editor](../server/http/requests/editor.rs)
+on a separate loopback port. Each invocation creates a fresh key.
+Native Whisper transcribes clips. The local library stays separate from
+API grants. A saved recording's name grants no API access.
 
-The [Windows T1 runner](windows/README.md) and x86-64 Linux conversations
-still use speech-to-speech. Their [Windows](windows/requirements.lock)
-and [Linux](requirements-linux.lock) locks pin the same wheel, built from
-upstream commit `358dbfe225c5d91e6887987d781054fe9070146d` with a local
-version tag. The [optional action scorer](decision-model.json) stays
-separate. On Linux, prepare it with `--decision-model` on a fixed profile
-and opt in per session. The app still owns all effects.
+## Verify the service
 
-### x86-64 Linux with an NVIDIA GPU
+Run `python3 -B engines/smoke.py target/release/boubou` for an isolated
+offline check of authentication, discovery, voice grants, Realtime selection and Earshot.
+Only the test client uses Python. The service starts with an empty `PATH`
+and a disposable cache.
 
-The Linux service also supports standalone Pocket speech and Parakeet
-transcription on CPU. For a full conversation, the runner uses
-nano-parakeet, Qwen3.5-4B Q4_K_M through a local llama.cpp CUDA server,
-and the voice from the selected [profile](catalog.json). It shares
-PyTorch's CUDA libraries. Use glibc 2.39 or later and NVIDIA driver
-580.65.06 or later. Cards older than RTX 30 need driver 615.
-
-Build in a fresh output directory on Ubuntu 24.04 or newer with Python
-3.11 or newer and Git.
+Use [the file API check](smoke_speech_transcription_api.py) to exercise
+Pocket and Whisper together. Supply a private, empty cache and a synthetic
+recording of “Hello. Dinner is ready.” The check verifies the selected
+backends, downloaded files, offline restart, streamed audio and transcription.
 
 ```sh
-cargo build --locked --release --bin boubou
-out=target/release/qwen
-mkdir "$out"
-python3 -B engines/lock_models.py --cuda "$out/models.json"
-python3 -B engines/build_runner.py "$out"
-target/release/boubou pull kokoro:82m
-target/release/boubou serve kokoro:82m --offline
+python3 -B engines/smoke_speech_transcription_api.py \
+  --boubou "$PWD/target/release/boubou" --cache /absolute/path/to/cache \
+  --wav /absolute/path/to/words.wav
 ```
-
-The CLI uses a [pinned runner manifest](runner-linux-x64.json).
-`sources_sha256` ties it to the Python and llama.cpp pins, wheel lock and
-runner data tools. The CLI carries the app scripts separately. Linux
-profile and voice data in [catalog.json](catalog.json) refer to the
-revisions and files in [model-sources.json](model-sources.json).
-`lock_models.py` resolves sizes and hashes for the declared files.
-A metadata test alone cannot establish that an export loads or runs.
-
-<details>
-<summary>Reproduce the pinned speech-to-speech wheel</summary>
-
-```sh
-work="$(mktemp -d)"
-git -C "$work" clone -q https://github.com/huggingface/speech-to-speech.git src
-git -C "$work/src" checkout -q 358dbfe225c5d91e6887987d781054fe9070146d
-sed 's/^version = "1.1.0"$/version = "1.1.0+g358dbfe"/' "$work/src/pyproject.toml" > "$work/pyproject.toml"
-mv "$work/pyproject.toml" "$work/src/"
-python3 -m venv "$work/tools"
-"$work/tools/bin/pip" install -q setuptools==80.9.0 wheel==0.45.1
-(cd "$work/src" && SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
-  "$work/tools/bin/pip" wheel . --no-deps --no-build-isolation -w "$work/dist")
-shasum -a 256 "$work"/dist/*.whl
-```
-
-Compare the complete digest with the lock before using the wheel.
-Use an immutable URL for a new wheel.
-
-</details>
-
-### Manual transcription deadline check
-
-Run [the Linux deadline check](smoke_transcription_deadline.py) offline
-with a verified archive, its `.sha256` sidecar, a matching runner and a
-read-only seed cache. It stages a temporary copy. Use two different
-synthetic English WAVs under 25 seconds, mono 16 kHz PCM16, each containing
-the specified marker words. Supply `runtime.json` and `models.json`
-SHA-256 digests in that order.
-
-```sh
-python3 -B engines/smoke_transcription_deadline.py \
-  --scenario connected --service transcription \
-  --archive /absolute/path/to/native.tar.gz --runner /absolute/path/to/runner.tar.gz \
-  --seed /absolute/path/to/model-cache --version VERSION --source FULL_COMMIT \
-  --manifest-sha256 RUNTIME_SHA256 MODELS_SHA256 \
-  --wav-a /tmp/a.wav --markers-a hello dinner ready \
-  --wav-b /tmp/b.wav --markers-b purple bicycle north
-```
-
-Choose `transcription` or `full`. With `connected`, expect `504 runner_timeout`
-after 300 seconds. With `disconnect`, the client leaves after 80 seconds.
-Both cases require a fresh worker and a successful second request.
-
-### Letters that a Kokoro voice cannot read
-
-Kokoro skips letters it cannot read while leaving them in the transcript.
-To check this on Linux, start the service and wait for `Ready`.
-
-```sh
-boubou serve kokoro:82m --local
-```
-
-Save this script as `letters.py` and use the key file printed by the service.
-
-```python
-import asyncio, base64, json, sys, wave
-import websockets
-
-ASK = "Repeat the text exactly, with every letter as written. Say nothing else: "
-TEXTS = {"mixed": "The Korean word 안녕하세요 means hello.", "unread": "안녕하세요"}
-
-
-async def main(url, key):
-    for name, text in TEXTS.items():
-        async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {key}"}) as server:
-            for event in (
-                {"type": "session.update", "session": {"type": "realtime", "audio": {
-                    "output": {"format": {"type": "audio/pcm", "rate": 24000}}}}},
-                {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": ASK + text}]}},
-                {"type": "response.create"},
-            ):
-                await server.send(json.dumps(event))
-            audio, transcript = b"", ""
-            async for message in server:
-                event = json.loads(message)
-                if event["type"] == "response.output_audio.delta":
-                    audio += base64.b64decode(event["delta"])
-                elif event["type"] == "response.output_audio_transcript.done":
-                    transcript += event["transcript"]
-                elif event["type"] in ("error", "response.done"):
-                    break
-        with wave.open(f"{name}.wav", "wb") as file:
-            file.setparams((1, 2, 24000, 0, "NONE", ""))
-            file.writeframes(audio)
-        status = event["response"]["status"] if event["type"] == "response.done" else event
-        print(f"{name}: {status}, {transcript!r}, {len(audio) / 48000:.1f} s of audio")
-
-
-asyncio.run(main("ws://127.0.0.1:2682/v1/realtime", open(sys.argv[1]).read().strip()))
-```
-
-Run it with the key file and listen to `mixed.wav`.
-
-```sh
-python3 -m pip install websockets
-python3 letters.py KEY_FILE
-```
-
-| Reply | Status | Transcript | Audio |
-| --- | --- | --- | --- |
-| `mixed` | `completed` | The whole sentence, with the Korean word | “The Korean word means hello.” |
-| `unread` | `completed` | `안녕하세요` | None, 0.0 s |
-
-If the model paraphrases the prompt, repeat the test.
-
-The runner writes a warning internally. The host discards runner output
-after startup because it may contain private text.

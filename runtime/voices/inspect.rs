@@ -1,7 +1,6 @@
 //! Read just the selected pair. Neither migration nor the editor's repairs belong here.
 
-use super::{LARGEST, SETTING, Voice, built_in, data, digest, named, parts, recording, saved_path};
-use crate::profiles::{Reader, reader};
+use super::{Pinned, Source, check_recording, library::*, reader_name};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
@@ -29,10 +28,12 @@ struct Version {
 impl Version {
     fn of(meta: fs::Metadata) -> Result<Self> {
         ensure!(
-            meta.is_file() && meta.nlink() == 1,
-            "Use regular files without links."
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.mode() & 0o400 != 0
+                && meta.uid() == unsafe { libc::geteuid() },
+            "Use your own readable regular files without links."
         );
-        ensure!(meta.len() <= LARGEST, "A voice file exceeds 64 MiB.");
         Ok(Self {
             file: (meta.dev(), meta.ino(), meta.created().ok()),
             length: meta.len(),
@@ -55,6 +56,7 @@ impl Version {
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        ensure!(self.length <= LARGEST, "A voice file exceeds 25 MiB.");
         let file = self.open(path)?;
         let mut bytes = Vec::with_capacity(self.length as usize);
         file.take(self.length + 1).read_to_end(&mut bytes)?;
@@ -77,6 +79,24 @@ impl Version {
     }
 }
 
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
+    let version = Version::at(path)?;
+    let bytes = version.read(path)?;
+    ensure!(Version::at(path)? == version, CHANGED);
+    Ok(bytes)
+}
+
+pub(super) fn open_file(path: &Path) -> Result<fs::File> {
+    Version::at(path)?.open(path)
+}
+
+/// Read one dropped recording for the editor's native recognizer.
+pub fn recording(folder: &Path, name: &str) -> Result<Vec<u8>> {
+    ensure!(named(name) && !built_in(name), "Choose a local voice name.");
+    owned_folder(folder)?;
+    read_file(&folder.join(format!("{name}.wav")))
+}
+
 // Only an absent setting selects the default. Keep the version too, so changing
 // the choice and restoring the same path during inspection is still detected.
 fn saved_folder(data: &Path) -> Result<(PathBuf, Option<Version>)> {
@@ -97,7 +117,7 @@ fn opaque(fields: impl Serialize) -> Result<String> {
 
 // A direct lookup can ignore case. The library groups extensions without regard
 // to case but requires the actual filenames to be lowercase.
-fn check_names(folder: &Path, name: &str) -> Result<()> {
+pub(super) fn check_names(folder: &Path, name: &str) -> Result<()> {
     const LOWER: &str = "Keep one lowercase .wav file and one lowercase .json file for this voice.";
     let mut found = 0;
     for entry in fs::read_dir(folder).context("Cannot check filenames in the voice folder")? {
@@ -116,114 +136,45 @@ fn check_names(folder: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_recording(bytes: &[u8]) -> Result<()> {
-    const INVALID: &str =
-        "Incomplete or invalid WAV. Restore the complete recording and try again.";
-    let mut samples = recording(bytes).map_err(anyhow::Error::msg)?;
-    // Hound stops at the first data chunk. Check the entire container, including
-    // trailing metadata, and compare the declared frame size with what it decodes.
-    let mut rest = bytes;
-    ensure!(
-        hound::read_wave_header(&mut rest)? == bytes.len() as u64,
-        INVALID
-    );
-    let mut expected = None;
-    let mut audio = false;
-    while !rest.is_empty() {
-        let (kind, body) = rest.split_first_chunk::<4>().context(INVALID)?;
-        let (size, body) = body.split_first_chunk::<4>().context(INVALID)?;
-        let size = u32::from_le_bytes(*size);
-        let (chunk, tail) = body.split_at_checked(size as usize).context(INVALID)?;
-        match kind {
-            b"fmt " => {
-                ensure!(expected.is_none() && chunk.len() >= 16, INVALID);
-                let frame = u16::from_le_bytes([chunk[12], chunk[13]]);
-                expected = Some(u64::from(frame) * u64::from(samples.duration()));
-            }
-            b"data" => {
-                ensure!(!audio && expected == Some(u64::from(size)), INVALID);
-                audio = true;
-            }
-            _ => {}
-        }
-        // A pad byte separates an odd-sized chunk from the next one.
-        rest = if size % 2 == 1 && !tail.is_empty() {
-            &tail[1..]
-        } else {
-            tail
-        };
-    }
-    ensure!(
-        audio
-            && samples.spec().sample_rate > 0
-            && match samples.spec().sample_format {
-                hound::SampleFormat::Int => samples.samples::<i32>().all(|s| s.is_ok()),
-                hound::SampleFormat::Float => samples
-                    .samples::<f32>()
-                    .all(|s| s.is_ok_and(f32::is_finite)),
-            },
-        INVALID
-    );
-    Ok(())
-}
-
-/// One voice exactly as both of its files were when they were read. It keeps no audio and no words.
 #[derive(Clone)]
-pub struct Pinned {
-    pub language: (&'static str, &'static str),
-    pub reader: Reader,
-    entry_id: String,
-    revision: String,
-    /// The recording, then its words, each with its digest.
-    files: [(PathBuf, Version, String); 2],
-}
+pub(super) struct Files([(PathBuf, Version, String); 2]);
 
-impl Pinned {
-    pub fn reader_name(&self) -> &'static str {
-        reader_name(self.reader)
+impl Files {
+    pub(super) fn changed(&self) -> bool {
+        self.0.iter().any(|(path, version, _)| {
+            !path
+                .parent()
+                .is_some_and(|folder| owned_folder(folder).is_ok())
+                || !Version::at(path).is_ok_and(|now| now == *version)
+        })
     }
 
-    /// Whether a file is no longer the one that was read, or cannot be found.
-    pub fn changed(&self) -> bool {
-        let same = |(path, version, _): &(PathBuf, Version, String)| {
-            Version::at(path).is_ok_and(|now| now == *version)
+    pub(super) fn reference(&self) -> Result<(Vec<u8>, String)> {
+        let load = |(path, version, hash): &(PathBuf, Version, String)| {
+            let bytes = version.read(path)?;
+            ensure!(digest(&bytes) == *hash, CHANGED);
+            Ok::<_, anyhow::Error>(bytes)
         };
-        !self.files.iter().all(same)
-    }
-
-    /// Both files as `Shared` in `engines/boubou_speech_api.py` compares them. The device is left out:
-    /// Python can report another number for it on macOS, and a new mount changes it.
-    pub fn files(&self) -> Result<Value> {
-        let file = |(path, version, digest): &(PathBuf, Version, String)| {
-            let Version {
-                file: (_, inode, _),
-                length,
-                modified,
-                changed,
-            } = version;
-            let path = std::path::absolute(path)?;
-            let path = path
-                .to_str()
-                .context("Use a voice folder with a UTF-8 name.")?;
-            anyhow::Ok(json!({
-                "path": path, "sha256": digest,
-                "version": [inode, length, modified.0, modified.1, changed.0, changed.1],
-            }))
-        };
-        Ok(json!([file(&self.files[0])?, file(&self.files[1])?]))
-    }
-}
-
-fn reader_name(reader: Reader) -> &'static str {
-    match reader {
-        Reader::Qwen => "Qwen3-TTS",
-        Reader::VoxCpm => "VoxCPM2",
-        Reader::OmniVoice => "OmniVoice",
+        let wav = load(&self.0[0])?;
+        let meta: Value = serde_json::from_slice(&load(&self.0[1])?)?;
+        ensure!(!self.changed(), CHANGED);
+        Ok((
+            wav,
+            meta["text"]
+                .as_str()
+                .and_then(super::reference_text)
+                .context(CHANGED)?
+                .to_owned(),
+        ))
     }
 }
 
 /// Reads and checks the voice `name` without changing the library.
 pub fn read(chosen: Option<PathBuf>, name: &str) -> Result<Pinned> {
+    Ok(entry(chosen, name)?.0)
+}
+
+fn entry(chosen: Option<PathBuf>, name: &str) -> Result<(Pinned, String, String)> {
     ensure!(
         named(name) && !built_in(name),
         "Choose a cloned voice by its lowercase library name."
@@ -240,6 +191,7 @@ pub fn read(chosen: Option<PathBuf>, name: &str) -> Result<Pinned> {
     // Check both names before either read and again after consuming both files. A
     // replacement can leave an open handle pointing to the old, unchanged bytes.
     let versions = || -> Result<_> {
+        owned_folder(&folder)?;
         Ok((
             Version::at(&wav)
                 .context("Cannot find the voice recording. Check the name and folder")?,
@@ -256,16 +208,9 @@ pub fn read(chosen: Option<PathBuf>, name: &str) -> Result<Pinned> {
         .read(&metadata)
         .context("Cannot read the reference words")?;
     check_recording(&bytes)?;
-    let info: Value = serde_json::from_slice(&raw)
-        .context("Invalid voice metadata. Check the reference words and language")?;
-    let voice = Voice::from_words(name.to_owned(), &info)
-        .context("The voice needs reference words and a supported language code.")?;
     let sum = digest(&bytes);
-    ensure!(
-        info.get("sha256").is_none_or(|saved| saved == &sum),
-        "The recording and reference words do not match. Restore the matching pair."
-    );
-    let reader = reader(voice.speaks());
+    let voice = Voice::from_words(name.to_owned(), &raw, &sum)?;
+    let reader = voice.reader;
     let entry_id = opaque(("entry", unsafe { libc::geteuid() }, name, audio.file))?;
     let revision = opaque((
         "revision",
@@ -286,24 +231,28 @@ pub fn read(chosen: Option<PathBuf>, name: &str) -> Result<Pinned> {
     check_names(&folder, name)?;
     let pinned = (audio, words);
     ensure!(
-        select()? == (folder, setting) && versions()? == pinned,
+        versions()? == pinned && select()? == (folder, setting),
         CHANGED
     );
     let (audio, words) = pinned;
-    Ok(Pinned {
-        language: (voice.language, voice.speaks()),
-        reader,
+    Ok((
+        Pinned {
+            language: (voice.language, voice.title),
+            reader,
+            source: Source::Files(Box::new(Files([
+                (wav, audio, sum),
+                (metadata, words, digest(&raw)),
+            ]))),
+        },
         entry_id,
         revision,
-        files: [(wav, audio, sum), (metadata, words, digest(&raw))],
-    })
+    ))
 }
 
 pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
-    let voice = read(chosen, name)?;
+    let (voice, entry_id, revision) = entry(chosen, name)?;
     let (code, title) = voice.language;
     let reader = voice.reader_name();
-    let (entry_id, revision) = (voice.entry_id, voice.revision);
     if json {
         println!(
             "{}",

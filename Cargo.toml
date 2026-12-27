@@ -1,5 +1,5 @@
 [workspace]
-members = ["runtime", "server", "cli", "game-link", "desktop", "engines/pocket", "engines/whisper", "engines/llama"]
+members = ["runtime", "server", "cli", "game-link", "desktop", "engines/pocket", "engines/whisper", "engines/llama", "engines/onnx", "engines/candle"]
 resolver = "3"
 
 [workspace.package]
@@ -16,16 +16,13 @@ boubou-runtime = { path = "runtime" }
 boubou-server = { path = "server" }
 boubou-game-link = { path = "game-link" }
 clap = { version = "4.5", features = ["derive", "env"] }
-crossterm = "0.29"
 ctrlc = { version = "3.4", features = ["termination"] }
 dirs = "7"
-flate2 = "1"
 form_urlencoded = "1"
 fs2 = "0.4"
 hound = "3.5"
 httparse = "1"
 libc = "0.2"
-qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -34,9 +31,9 @@ serde_json = "1"
 sha2 = "0.11"
 shlex = "2"
 socket2 = "0.6"
-tar = "0.4"
 tungstenite = "0.30"
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Console"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = "thin"

@@ -80,7 +80,7 @@ class LicensesTest(unittest.TestCase):
                                "linked": ["own-1.0.0", "one-1.0.0", "bare-1.0.0"]}, "missing": "why"}
         reviewed = OTHERS | {"Velopack": velopack}
         own = self.crate("own", {"LICENSE": b"b"})
-        self.enterContext(patch.object(licenses.build_licenses, "download", sources.__getitem__))
+        self.enterContext(patch.object(licenses.notices, "download", sources.__getitem__))
         with self.assertRaisesRegex(ValueError, r"not in licenses.json: \['bare-1.0.0'\]"):
             self.collect([own], reviewed)
         shutil.rmtree(self.root / "licenses")
@@ -92,7 +92,8 @@ class LicensesTest(unittest.TestCase):
 
     def test_only_plain_texts_with_the_name_of_a_license_are_taken(self):
         for name in ("LICENSE", "license-apache-2.0", "UNLICENSE", "COPYRIGHT-library.html", "LICENSE_MIT.txt", "LICENSE.MIT",
-                     "LICENSE.BSD-3-Clause", "LICENSE-Apache-2.0_WITH_LLVM-exception"):
+                     "LICENSE.BSD-2-Clause", "LICENSE.BSD-3-Clause", "LICENSE-Apache-2.0_WITH_LLVM-exception",
+                     "LICENSE.Higgs-Audio", "LICENSE.candle-MIT", "LICENSE.candle-APACHE"):
             licenses.accept(f"one-1.0.0/{name}", b"a")
         for name in ("LICENSE.exe", "license-1.0.dll", "notice.ps1", "my-license", "Cargo.toml"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "name of a license"):

@@ -63,8 +63,29 @@ impl Runtime {
         mode: Mode,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Session> {
+        self.open_with(selection, mode, self.ops.files.offline, check)
+    }
+
+    /// Only the desktop may fetch a consenting game's selected assets.
+    /// Public requests and later session operations retain the host's offline policy.
+    #[cfg(any(windows, test))]
+    pub fn open_game_with_downloads(
+        &self,
+        selection: Selection,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Session> {
+        self.open_with(selection, Mode::Game, false, check)
+    }
+
+    fn open_with(
+        &self,
+        selection: Selection,
+        mode: Mode,
+        offline: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Session> {
         ensure!(selection.models().next().is_some(), "Select a model");
-        let operations = self.session_workers(selection, check)?;
+        let operations = self.session_workers(selection, offline, check)?;
         let jobs = Jobs::start(operations, selection)?;
         Ok(Session::new(selection, mode, jobs))
     }
@@ -78,6 +99,9 @@ fn id(prefix: &str) -> String {
 enum Input {
     Event(Value),
     Audio(Vec<i16>),
+    // Keep the capture's position while a detector is working. Later
+    // requests remain visible to interruption, even during audio replay.
+    Listening,
     Transcribe {
         item: String,
         pcm: Vec<i16>,
@@ -115,6 +139,7 @@ struct State {
     settings: Settings,
     history: History,
     audio: Buffer,
+    checking: Option<(Ticket, &'static crate::models::catalog::Detector)>,
     speech: Option<String>,
     recognition: Option<Recognition>,
     hold: Option<String>,
@@ -159,6 +184,7 @@ impl Session {
             history: History::default(),
             jobs,
             audio: Buffer::default(),
+            checking: None,
             speech: None,
             recognition: None,
             hold: None,
@@ -211,11 +237,7 @@ impl Session {
 
 impl State {
     fn describe(&self) -> Value {
-        let mut value = self.settings.describe(&self.id, self.models);
-        if self.mode == Mode::Game {
-            value["decision_model"] = json!("disabled");
-        }
-        value
+        self.settings.describe(&self.id, self.models)
     }
 
     fn emit(&mut self, mut event: Value) {
@@ -250,7 +272,10 @@ impl State {
     }
 
     fn blocked(&self, input: &Input) -> bool {
-        if self.preparing.is_some() || self.recognition.is_some() {
+        if self.preparing.is_some()
+            || self.recognition.is_some()
+            || matches!(input, Input::Listening)
+        {
             return true;
         }
         // Serialize edits with the visible reply. Capture, transcription and
@@ -339,22 +364,47 @@ impl State {
                 Input::Audio(_) => false,
                 _ => true,
             })
-            && let Input::Audio(pcm) = input
         {
-            return self.append(pcm);
+            match input {
+                Input::Audio(pcm) => return self.append(pcm, false),
+                Input::Event(ref event)
+                    if audio_update(event)
+                        && self.settings.resets_input(&event["session"])
+                        && matches!(self.waiting.front(), Some(Input::Listening))
+                        && !self.blocked(&input) =>
+                {
+                    return self.dispatch(input);
+                }
+                Input::Event(ref event) if event["type"] == "input_audio_buffer.clear" => {
+                    return self.dispatch(input);
+                }
+                Input::Event(ref event) if event["type"] == "input_audio_buffer.commit" => {
+                    // Freeze capture here even if a previous recognition is
+                    // still running. The commit owns all pending samples.
+                    self.stop_listening();
+                    position = self.waiting.len();
+                }
+                _ => (),
+            }
         }
         if self.blocked(&input) || !self.waiting.is_empty() {
             if let Input::Audio(more) = &input
                 && let Some(Input::Audio(last)) = self.waiting.back_mut()
             {
-                ensure!(
-                    last.len() + more.len() <= crate::audio::MAX_TURN_SAMPLES * 3 / 2 + 1,
-                    "Too much pending audio"
-                );
-                last.extend_from_slice(more);
+                // Keep one excess sample to reject the whole turn once the
+                // pending update settles. Never commit a truncated prefix.
+                let room = (audio::MAX_QUEUED + 1).saturating_sub(last.len());
+                last.extend_from_slice(&more[..more.len().min(room)]);
                 return Ok(());
             }
             ensure!(self.waiting.len() < 64, "Too many pending requests");
+            if matches!(input, Input::Transcribe { .. }) {
+                position = self
+                    .waiting
+                    .iter()
+                    .position(|i| matches!(i, Input::Listening))
+                    .unwrap_or(position);
+            }
             self.waiting.insert(position, input);
             Ok(())
         } else {
@@ -365,6 +415,7 @@ impl State {
     fn interrupt(&mut self) {
         self.queued_until = Instant::now();
         self.history.stop_audio(self.queued_until);
+        let mut cancelled = Vec::new();
         self.waiting.retain_mut(|input| match input {
             Input::Auto => false,
             Input::Transcribe { create, .. } => {
@@ -373,9 +424,20 @@ impl State {
                 }
                 true
             }
-            Input::Event(v) => v["type"] != "response.create",
+            Input::Event(v)
+                if v["type"] == "response.create"
+                    || v["type"] == "boubou.link.speak" && self.mode == Mode::Game =>
+            {
+                if self.mode == Mode::Game {
+                    cancelled.push(v.take());
+                }
+                false
+            }
             _ => true,
         });
+        for event in cancelled {
+            self.error(&event, "response_cancelled", "response");
+        }
         if let Some(recognition) = &mut self.recognition {
             recognition.create = false;
         }
@@ -391,25 +453,44 @@ impl State {
 
     fn cancel_reply(&mut self) {
         if let Some(reply) = self.reply.take() {
-            let mut visible = true;
+            let mut unpublished = None;
             self.events.retain(|e| {
                 if e.event["type"] == "response.created" && e.event["response"]["id"] == reply.id {
-                    visible = false;
+                    unpublished = Some(e.event["response"]["metadata"]["boubou_request"].clone());
                     return false;
                 }
                 // Keep the structural events paired for a visible response.
                 // No pending text or audio delta may follow cancellation.
                 e.event["response_id"] != reply.id
-                    || visible
+                    || unpublished.is_none()
                         && matches!(
                             e.event["type"].as_str(),
                             Some("response.output_item.added" | "response.content_part.added")
                         )
             });
-            if visible {
+            if let Some(request) = unpublished {
+                if self.mode == Mode::Game {
+                    self.error(
+                        &json!({"event_id":request}),
+                        "response_cancelled",
+                        "response",
+                    );
+                }
+            } else {
                 self.finish(reply, "cancelled", vec![]);
             }
         }
+    }
+
+    fn stop_listening(&mut self) {
+        self.checking = None;
+        self.waiting.retain(|i| !matches!(i, Input::Listening));
+    }
+
+    fn clear_audio(&mut self) {
+        self.stop_listening();
+        self.audio = Buffer::default();
+        self.speech = None;
     }
 
     fn discard(&mut self) {
@@ -419,8 +500,7 @@ impl State {
             .take_if(|p| p.event["type"] == "boubou.link.accept");
         self.failed_input = None;
         self.hold = None;
-        self.audio = Buffer::default();
-        self.speech = None;
+        self.clear_audio();
         self.events.retain(|e| {
             !matches!(
                 e.event["type"].as_str(),
@@ -436,14 +516,8 @@ impl State {
 
     fn dispatch(&mut self, input: Input) -> Result<()> {
         let event = match input {
-            Input::Audio(pcm) => {
-                // Process buffered audio in its original position, before any
-                // controls that arrived during a format or mode change.
-                let later = std::mem::take(&mut self.waiting);
-                self.append(pcm)?;
-                self.waiting.extend(later);
-                return Ok(());
-            }
+            Input::Listening => unreachable!("pending capture blocks dispatch"),
+            Input::Audio(pcm) => return self.append(pcm, true),
             Input::Transcribe { item, pcm, create } => {
                 let ticket = self
                     .jobs
@@ -473,6 +547,10 @@ impl State {
                         s.is_empty()
                             || self.history.contains(s)
                             || self.speech.as_deref() == Some(s)
+                            || self
+                                .waiting
+                                .iter()
+                                .any(|i| matches!(i,Input::Transcribe{item,..} if item == s))
                     })
                 });
                 let turn = match item["type"].as_str() {
@@ -532,14 +610,17 @@ impl State {
                 }
             }
             "input_audio_buffer.clear" => {
-                self.audio = Buffer::default();
-                self.speech = None;
+                self.clear_audio();
                 self.emit(json!({"type":"input_audio_buffer.cleared"}));
+            }
+            "input_audio_buffer.commit" if self.models.stt.is_none() => {
+                self.error(&event, "invalid_request", "stt");
             }
             "input_audio_buffer.commit" => {
                 if self.mode == Mode::Game && self.hold.is_none() {
                     return Ok(());
                 }
+                self.stop_listening();
                 match self.audio.commit() {
                     Ok(pcm) => self.commit(pcm, None)?,
                     Err(code) => {
@@ -603,7 +684,7 @@ impl State {
         Ok(())
     }
 
-    fn append(&mut self, pcm: Vec<i16>) -> Result<()> {
+    fn append(&mut self, pcm: Vec<i16>, replay: bool) -> Result<()> {
         if self.models.stt.is_none() {
             self.error(&Value::Null, "invalid_request", "stt");
             return Ok(());
@@ -611,8 +692,30 @@ impl State {
         if self.mode == Mode::Game && self.hold.is_none() {
             return Ok(());
         }
-        for event in self.audio.append(pcm, &self.settings) {
+        let boundary = self.audio.append(pcm, &self.settings);
+        if boundary.is_some() {
+            self.stop_listening();
+            self.failed_input = Some("audio_too_long");
+        } else if self.settings.detect.is_some() && self.checking.is_none() {
+            let position = if replay { 0 } else { self.waiting.len() };
+            self.waiting.insert(position, Input::Listening);
+        }
+        self.listen(boundary)
+    }
+
+    fn listen(&mut self, mut boundary: Option<Boundary>) -> Result<()> {
+        while self.checking.is_none() {
+            let Some(event) = boundary
+                .take()
+                .or_else(|| self.audio.next(self.models, self.settings.detect.as_ref()?))
+            else {
+                break;
+            };
             match event {
+                Boundary::Check(binding, input) => {
+                    let ticket = self.jobs.submit(Work::Detect(binding, input))?;
+                    self.checking = Some((ticket, binding));
+                }
                 Boundary::Start(at) => {
                     let item = self.history.item_id();
                     self.emit(json!({"type":"input_audio_buffer.speech_started","item_id":item,"audio_start_ms":at}));
@@ -632,12 +735,12 @@ impl State {
                     if let Some(item) = self.speech.take() {
                         self.emit(json!({"type":"input_audio_buffer.speech_stopped","item_id":item,"audio_end_ms":at}));
                     }
-                    if self.settings.detect.is_none() {
-                        self.failed_input = Some("audio_too_long");
-                    }
                     self.error(&Value::Null, "audio_too_long", "audio");
                 }
             }
+        }
+        if self.checking.is_none() {
+            self.stop_listening();
         }
         Ok(())
     }
@@ -685,6 +788,18 @@ impl State {
                     return Ok(());
                 }
             };
+        if settings.voice != self.settings.voice
+            && settings
+                .voice
+                .is_some_and(|voice| self.jobs.missing_voice(voice))
+        {
+            self.error(
+                &event,
+                "missing_files",
+                &format!("{scope}.audio.output.voice"),
+            );
+            return Ok(());
+        }
         if self.models.llm.is_none() || audio_update(&event) {
             self.apply(settings, &options);
             return Ok(());
@@ -830,15 +945,14 @@ impl State {
 
     fn apply(&mut self, settings: Settings, requested: &Value) {
         if self.settings.resets_input(requested) {
-            self.audio = Buffer::default();
-            self.speech = None;
+            self.clear_audio();
         } else if let Some(vad) = &settings.detect {
             self.audio.trim_idle(vad);
         }
         self.settings = settings;
         let mut updated = if self.mode == Mode::Game {
             json!({
-                "decision_model_confirmed":true, "decision_turns_confirmed":true,
+                "decision_turns_confirmed":true,
                 "exact_instructions_confirmed":true,"app_reply_length_confirmed":true,
                 "max_output_tokens_confirmed":self.models.llm.is_some(),"host_deadlines_confirmed":true,
                 "long_reply_confirmed":{"maximum_characters":crate::models::MAX_INPUT_CHARS},
@@ -874,7 +988,28 @@ impl State {
     }
 
     fn receive(&mut self, (id, part): Update) -> Result<()> {
-        if let Some(active) = self.recognition.take_if(|r| r.ticket.owns(&id)) {
+        if let Some((_, binding)) = self.checking.take_if(|(ticket, _)| ticket.owns(&id)) {
+            if let ResultPart::Scores(state, scores) = part {
+                let boundary = self.audio.scored(binding, state, scores);
+                return self.listen(boundary);
+            }
+            self.clear_audio();
+            let code = if matches!(part, ResultPart::Capacity) {
+                "insufficient_capacity"
+            } else {
+                "inference_failed"
+            };
+            self.failed_input = Some("input_audio_transcription_failed");
+            self.error(
+                &Value::Null,
+                code,
+                if binding.turn_completion {
+                    "turn"
+                } else {
+                    "vad"
+                },
+            );
+        } else if let Some(active) = self.recognition.take_if(|r| r.ticket.owns(&id)) {
             let item = active.item;
             if let ResultPart::Transcript(text) = &part
                 && !text.trim().is_empty()
@@ -898,7 +1033,12 @@ impl State {
                     }
                     self.failed_input = None;
                     if active.create {
-                        self.waiting.push_front(Input::Auto);
+                        // Apply already ordered edits and tool results before generating,
+                        // but keep this reply ahead of the next captured turn.
+                        let position = self.waiting.iter().take_while(|i| matches!(i,
+                            Input::Event(v) if matches!(v["type"].as_str(),Some("session.update"|"conversation.item.create"|"conversation.item.delete"|"conversation.item.truncate"))
+                        )).count();
+                        self.waiting.insert(position, Input::Auto);
                     }
                 }
             } else {

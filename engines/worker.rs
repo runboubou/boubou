@@ -3,21 +3,41 @@ use crate::frames::{CANCEL, END, FAILED, IDLE, PROGRESS, header, parse};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, Write},
     path::PathBuf,
     process::ExitCode,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
 // Hash exactly the bytes passed to the library. The mapped reader reopens
 // the inherited descriptor, so replacing a path cannot swap the weights.
 pub fn asset(args: &mut impl Iterator<Item = String>, retain: bool) -> Result<(PathBuf, Vec<u8>)> {
-    let fd: u32 = args.next().context("Missing file")?.parse()?;
+    let fd: usize = args.next().context("Missing file")?.parse()?;
     let size: u64 = args.next().context("Missing size")?.parse()?;
     let digest = args.next().context("Missing digest")?;
+    #[cfg(target_os = "macos")]
     let path = PathBuf::from(format!("/dev/fd/{fd}"));
+    #[cfg(target_os = "linux")]
+    let path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        // The inherited handle denies writes, renames and deletion for the
+        // lifetime of the mapping. Never accept a path on the command line.
+        let mut name = vec![0u16; 32768];
+        // SAFETY: the API validates the handle and bounds the UTF-16 output.
+        let n =
+            unsafe { GetFinalPathNameByHandleW(fd as _, name.as_mut_ptr(), name.len() as u32, 0) }
+                as usize;
+        ensure!(n > 0 && n < name.len(), "Missing model handle");
+        PathBuf::from(std::ffi::OsString::from_wide(&name[..n]))
+    };
     let mut file = File::open(&path)?;
     let mut bytes = Vec::with_capacity(if retain { size as usize } else { 0 });
     let mut hash = Sha256::new();
@@ -43,16 +63,16 @@ pub fn asset(args: &mut impl Iterator<Item = String>, retain: bool) -> Result<(P
     Ok((path, bytes))
 }
 
-pub struct Job<'a> {
-    channel: &'a File,
+pub struct Job {
+    channel: File,
     id: u32,
     start: Instant,
     progress: AtomicU64,
 }
 
-impl Job<'_> {
+impl Job {
     pub fn send(&self, data: &[u8]) -> Result<()> {
-        let mut socket = self.channel;
+        let mut socket = &self.channel;
         socket.write_all(&header(self.id, data.len().try_into()?))?;
         socket.write_all(data)?;
         Ok(())
@@ -64,7 +84,7 @@ impl Job<'_> {
         // A long file or an unfinished structured call may have no visible
         // output yet. Only decoder checkpoints can extend the read wait.
         let checkpoint = self.start.elapsed().as_secs() / 5;
-        let mut socket = self.channel;
+        let mut socket = &self.channel;
         if checkpoint > 0
             && self.progress.fetch_max(checkpoint, Ordering::Relaxed) < checkpoint
             && socket.write_all(&header(self.id, PROGRESS)).is_err()
@@ -82,20 +102,46 @@ impl Job<'_> {
             // SAFETY: fd is initialized and the borrowed file stays open.
             unsafe { libc::poll(&mut fd, 1, 0) > 0 }
         }
-        #[cfg(not(unix))]
-        false
+        #[cfg(windows)]
+        {
+            use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+            let mut pending = 0;
+            // SAFETY: only the byte count is requested on our private pipe.
+            let open = unsafe {
+                PeekNamedPipe(
+                    self.channel.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut pending,
+                    null_mut(),
+                )
+            };
+            open == 0 || pending != 0
+        }
     }
 }
 
 pub fn serve(
     ready: &[u8],
     limit: usize,
-    mut run: impl FnMut(&[u8], &Job<'_>) -> Result<()>,
+    mut run: impl FnMut(&[u8], &Arc<Job>) -> Result<()>,
 ) -> Result<()> {
-    let mut channel = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fd/4")?;
+    #[cfg(unix)]
+    let mut channel = {
+        use std::os::fd::FromRawFd;
+        // Linux cannot reopen a connected socket through /dev/fd.
+        let fd = unsafe { libc::dup(4) };
+        ensure!(fd >= 0, "Missing worker channel");
+        // SAFETY: dup returned a new descriptor that belongs to this file.
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(windows)]
+    let mut channel = {
+        use std::os::windows::io::AsHandle;
+        File::from(std::io::stdin().as_handle().try_clone_to_owned()?)
+    };
     channel.write_all(ready)?;
     loop {
         let mut request = [0; 8];
@@ -110,13 +156,18 @@ pub fn serve(
         );
         let mut input = vec![0; size as usize];
         channel.read_exact(&mut input)?;
-        let job = Job {
-            channel: &channel,
+        let job = Arc::new(Job {
+            channel,
             id,
             start: Instant::now(),
             progress: AtomicU64::new(0),
-        };
-        if let Err(error) = run(&input, &job) {
+        });
+        let result = run(&input, &job);
+        // Model-specific cancellation callbacks must be detached before reset.
+        channel = Arc::into_inner(job)
+            .context("Outstanding worker callback")?
+            .channel;
+        if let Err(error) = result {
             channel.write_all(&header(id, FAILED))?;
             return Err(error);
         }

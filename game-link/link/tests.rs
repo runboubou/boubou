@@ -1,18 +1,14 @@
-//! Replays the protocol's vectors against BouBou's side, with a fake runner in place of the
-//! speech-to-speech server.
+//! Exercise the mailbox against deterministic Realtime events, including delayed receipts.
 
 use super::*;
 use crate::link::Game as LiveGame;
-use boubou_runtime::offered::AppVoices;
 
 mod asks;
 mod decisions;
-mod desktop;
 mod diagnostics;
 mod limits;
 mod mailbox;
 mod messages;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native;
 mod playback;
 mod rejections;
@@ -35,24 +31,6 @@ fn vectors(name: &str) -> Value {
     serde_json::from_str(&text).expect("the vectors are JSON")
 }
 
-fn talk() -> Ready {
-    Ready::Talk {
-        offer: Conversation {
-            profile: "kokoro:82m-27b",
-            model: "qwen3.5-9b",
-            tier: Tier::T3,
-            engine: "kokoro",
-            voices: AppVoices {
-                startup: "default".into(),
-                others: ["af_heart", "af_bella"]
-                    .map(|name| (name, name.into()))
-                    .into(),
-            },
-        },
-        voice: true,
-    }
-}
-
 /// One response of the model: the tools it must be offered, its text and its calls.
 struct Reply {
     tools: &'static [&'static str],
@@ -60,14 +38,12 @@ struct Reply {
     calls: &'static [(&'static str, &'static str, &'static str)],
 }
 
-/// Stands in for the speech-to-speech server, and fails the test on what the server refuses.
+/// Records the session writes and supplies the scripted replies.
 #[derive(Default)]
 struct Runner {
     replies: VecDeque<Reply>,
     named: VecDeque<&'static str>,
-    tools: Vec<String>,
-    decision_model: Option<Value>,
-    detection: Option<Value>,
+    requests: Vec<Value>,
     /// Events the link has not received yet.
     events: VecDeque<Value>,
     active: Option<String>,
@@ -90,9 +66,10 @@ struct Runner {
     /// Input audio items, one per held speech.
     items: u32,
     hold: Option<String>,
+    discarded: usize,
     /// Set by a scenario: the link gets no events until the scenario releases them.
     withheld: bool,
-    /// Set by a scenario: receipts echo the decision model without confirming it.
+    /// Echo the requested session settings without confirming optional capabilities.
     unconfirmed: bool,
     /// Set by a scenario: the next reply ends at its token limit.
     cut: bool,
@@ -103,10 +80,8 @@ struct Runner {
 impl Runner {
     /// A new session: what the last one held is gone.
     fn restart(&mut self) {
-        (self.tools, self.events, self.active) = Default::default();
-        self.decision_model = None;
+        (self.events, self.active) = Default::default();
         self.hold = None;
-        self.detection = None;
         self.pending.clear();
     }
 
@@ -152,33 +127,7 @@ impl Runner {
                         }
                     }
                     receipt["session"]["id"] = json!("live");
-                    // The runner also reports the settings in use that nobody asked for.
-                    if let Some(detection) =
-                        receipt.pointer_mut("/session/audio/input/turn_detection")
-                    {
-                        detection["threshold"] = json!(0.6);
-                        detection["prefix_padding_ms"] = json!(500);
-                    }
-                    if let Some(strategy) = event["session"].get("decision_model") {
-                        self.decision_model = Some(strategy.clone());
-                        if !self.unconfirmed {
-                            receipt["decision_model_confirmed"] = json!(true);
-                        }
-                    }
-                    if let Some(strategy) = &self.decision_model {
-                        receipt["session"]["decision_model"] = strategy.clone();
-                    }
-                    if let Some(td) = event["session"]["audio"]["input"].get("turn_detection") {
-                        self.detection = Some(td.clone());
-                    }
-                    if let Some(td) = &self.detection {
-                        receipt["session"]["audio"]["input"]["turn_detection"] = td.clone();
-                    }
                     self.events.push_back(receipt);
-                    if let Some(tools) = event["session"]["tools"].as_array() {
-                        let name = |tool: &Value| tool["name"].as_str().unwrap().to_owned();
-                        self.tools = tools.iter().map(name).collect();
-                    }
                 }
                 "conversation.item.create" if event["item"]["type"] == "function_call_output" => {
                     let item = &event["item"];
@@ -201,6 +150,14 @@ impl Runner {
                     self.inputs.push(text.as_str().unwrap().into());
                 }
                 HOLD => self.hold = Some(event["event_id"].as_str().unwrap().to_owned()),
+                ACCEPT => self.events.push_back(json!({
+                    "type": "conversation.item.created", "item": {"id": event["item_id"]}
+                })),
+                DISCARD => {
+                    self.discarded += 1;
+                    self.hold = None;
+                }
+                "boubou.link.end_turn" => (),
                 "response.create" => self.create(&event),
                 SPEAK => {
                     assert!(self.active.is_none() && self.pending.is_empty());
@@ -274,18 +231,17 @@ impl Runner {
                 assert!(response["tools"].is_array());
                 self.chosen.push(response.clone());
             } else {
-                assert!(response.get("tool_choice").is_none());
-                assert!(response.get("tools").is_none());
+                assert_eq!(response["tool_choice"], "auto");
+                assert!(response["tools"].is_array());
             }
         }
-        // Like the runner, a response's own tools replace the session's.
-        let tools = match event["response"]["tools"].as_array() {
-            Some(tools) => tools
-                .iter()
-                .map(|t| t["name"].as_str().unwrap().to_owned())
-                .collect(),
-            None => self.tools.clone(),
-        };
+        self.requests.push(event["response"].clone());
+        let tools: Vec<_> = event["response"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
         assert_eq!(tools, reply.tools, "the tools offered");
         if aside {
             self.asides.push(event["response"].clone());
@@ -346,12 +302,11 @@ impl Runner {
         }));
     }
 
-    /// The live session loses the decision model and says so unasked, then echoes the loss.
-    fn lose(&mut self) {
-        let session = json!({"id": "live", "decision_model": "disabled"});
-        self.decision_model = Some(session["decision_model"].clone());
-        self.events
-            .push_back(json!({"type": "session.updated", "session": session}));
+    /// Runtime reports a worker timeout after a partial reply.
+    fn timed_out(&mut self) {
+        let end = self.events.back_mut().unwrap();
+        end["response"]["status"] = json!("failed");
+        end["response"]["status_details"] = json!({"error":{"code":"timeout"}});
     }
 
     /// Hands the link what the server sent, and takes its answers.
@@ -389,13 +344,13 @@ struct Game {
 }
 
 impl Game {
-    fn new(ready: Ready, replies: Vec<Reply>) -> Self {
-        Self::with_hello(ready, replies, vectors("valid.json")[0].clone())
+    fn new(replies: Vec<Reply>) -> Self {
+        Self::with_hello(replies, vectors("valid.json")[0].clone())
     }
 
-    fn with_hello(ready: Ready, replies: Vec<Reply>, hello: Value) -> Self {
+    fn with_hello(replies: Vec<Reply>, hello: Value) -> Self {
         let mut game = Self {
-            link: Link::new("m2p7r4tz".into(), ready),
+            link: Link::new("m2p7r4tz".into()),
             runner: Runner {
                 replies: replies.into(),
                 ..Runner::default()
@@ -416,9 +371,8 @@ impl Game {
 
     fn append(&mut self, mut message: Value) {
         self.s += 1;
-        let version = self.link.epoch.as_ref().map_or(1, |epoch| epoch.version);
         (message["v"], message["e"], message["s"]) =
-            (json!(version), json!("k3h9x0qa"), json!(self.s));
+            (json!(VERSION), json!("k3h9x0qa"), json!(self.s));
         self.file += &format!("{message}\n");
     }
 
@@ -435,6 +389,7 @@ impl Game {
     fn before_events(&mut self, message: Value) {
         self.append(message);
         self.link.read(&self.file, self.now);
+        self.link.activate(|_| false, self.now);
         self.link.tick(self.now);
         self.runner.exchange(&mut self.link, self.now);
     }
@@ -476,6 +431,7 @@ impl Game {
         self.now += Duration::from_millis(ms);
         self.runner.deliver(&mut self.link, self.now);
         self.link.read(&self.file, self.now);
+        self.link.activate(|_| false, self.now);
         self.link.tick(self.now);
         self.runner.exchange(&mut self.link, self.now);
         self.link.file(self.now);
@@ -515,7 +471,7 @@ fn text_reply(text: &'static str) -> Reply {
 
 fn v2_pending(examples: &Value, replies: Vec<Reply>) -> Game {
     let mut game = Game {
-        link: Link::new("m2p7r4tz".into(), talk()),
+        link: Link::new("m2p7r4tz".into()),
         runner: Runner {
             replies: replies.into(),
             ..Runner::default()
@@ -528,17 +484,9 @@ fn v2_pending(examples: &Value, replies: Vec<Reply>) -> Game {
     assert_welcome(&mut game, &examples["pending"]);
     game.append(examples["empty"].clone());
     game.link.read(&game.file, game.now);
+    game.link.activate(|_| false, game.now);
     game.runner.take(&mut game.link);
     assert_eq!(game.runner.sessions[0]["tools"], json!([]));
-    let initial = game.runner.events.pop_front().unwrap();
-    game.link.runner_event(&initial, game.now);
-    game.runner.take(&mut game.link);
-    assert_eq!(
-        game.runner.sessions[1],
-        json!({
-            "type":"realtime","tools":[],"tool_choice":"auto","decision_model":"enabled"
-        })
-    );
     game
 }
 
@@ -557,7 +505,7 @@ const V2_CALL: Reply = Reply {
 fn reviewed_game(replies: Vec<Reply>) -> Game {
     let mut hello = vectors("v2.json")["hello"].clone();
     hello["app_reply"] = json!(true);
-    let mut game = Game::with_hello(talk(), replies, hello);
+    let mut game = Game::with_hello(replies, hello);
     assert_eq!(game.mail()[0]["app_reply"], true);
     game.status(1, false);
     game
@@ -577,9 +525,8 @@ fn choosing_game(replies: Vec<Reply>, named: &[&'static str]) -> Game {
     hello["tools"] = vectors("valid.json")[0]["tools"].clone();
     hello["app_reply"] = json!(true);
     hello["tool_choice"] = json!(true);
-    let mut game = Game::with_hello(talk(), replies, hello);
+    let mut game = Game::with_hello(replies, hello);
     let welcome = &game.mail()[0];
-    assert_eq!(welcome["decision_model"], "enabled");
     assert_eq!(welcome["app_reply"], true);
     assert_eq!(welcome["tool_choice"], true);
     game.runner.named.extend(named);
@@ -590,7 +537,6 @@ fn decision_hello() -> Value {
     let mut hello = vectors("valid.json")[0].clone();
     hello["v"] = json!(2);
     hello["decision_turns"] = json!(true);
-    hello["decision_model"] = json!("disabled");
     hello["tools"][4]["parameters"]["properties"]["item"]["enum"] = json!(["apple", "pear", "tea"]);
     hello.as_object_mut().unwrap().remove("fallback");
     hello
@@ -607,7 +553,7 @@ fn notes(game: &mut Game) -> Vec<String> {
 }
 
 /// The line that says that a reply to the player is lost.
-const LOST: &str = "The voice runner could not finish a reply for the game.";
+const LOST: &str = "BouBou could not finish a reply for the game.";
 
 /// The game sends one message of this kind with its own token limit. A held turn sends it in
 /// the review.
@@ -658,7 +604,7 @@ impl Drop for TestMailbox {
 
 fn app_status(s: u64, ack: u64, paused: bool, offered: &[&str]) -> Value {
     json!({
-        "v": 1, "e": "k3h9x0qa", "s": s, "t": "status", "ack": ack,
+        "v": 2, "e": "k3h9x0qa", "s": s, "t": "status", "ack": ack,
         "gen": 0, "paused": paused, "state": {"health": 92}, "offered": offered,
     })
 }
@@ -674,7 +620,7 @@ fn welcomed(live: &mut LiveGame, now: Instant) -> Value {
 
 /// The link has chosen the final subtitle, just before sending it to the voice.
 fn failed_turn() -> Game {
-    let mut game = Game::new(talk(), vec![text_reply("Partial.")]);
+    let mut game = Game::new(vec![text_reply("Partial.")]);
     game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hi","state":{},"offered":[]}));
     game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
     game.runner.deliver(&mut game.link, game.now);

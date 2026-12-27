@@ -10,7 +10,7 @@ fn limited(replies: Vec<Reply>, confirmed: bool) -> Game {
 fn limited_with(replies: Vec<Reply>, confirmed: bool, mut hello: Value) -> Game {
     hello["max_output_tokens"] = json!(60);
     let mut game = Game {
-        link: Link::new("m2p7r4tz".into(), talk()),
+        link: Link::new("m2p7r4tz".into()),
         runner: Runner {
             replies: replies.into(),
             unconfirmed: !confirmed,
@@ -65,7 +65,7 @@ fn a_cut_reply_keeps_its_words_and_only_a_confirmed_app_learns_of_the_cut() {
                 let mail = game.mail();
                 let last = mail.iter().rfind(|m| m["t"] == "say").unwrap();
                 assert_eq!(last["final"], true, "{case}");
-                Message::parse_for(&last.to_string(), 2).unwrap();
+                Message::parse(&last.to_string()).unwrap();
                 let incomplete = confirmed.then_some(&Value::Bool(true));
                 assert_eq!(last.get("incomplete"), incomplete, "{case}");
                 if confirmed || !text.is_empty() {
@@ -96,7 +96,7 @@ fn a_cut_reply_sends_no_action_and_the_next_one_is_whole() {
         };
         vec![cut, whole]
     };
-    let mut plain = Game::new(talk(), replies());
+    let mut plain = Game::new(replies());
     plain.status(0, false);
     for mut game in [limited(replies(), true), limited(replies(), false), plain] {
         game.runner.cut = true;

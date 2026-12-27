@@ -1,0 +1,34 @@
+[package]
+name = "boubou-candle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "boubou-candle"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+candle-core = "=0.11.0"
+data-encoding = "2"
+hound.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+talechime-omnivoice = "=0.2.0"
+talechime-qwen3-tts = "=0.5.0"
+talechime-voxcpm = "=0.3.0"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+talechime-omnivoice = { version = "=0.2.0", features = ["metal"] }
+talechime-qwen3-tts = { version = "=0.5.0", features = ["metal"] }
+talechime-voxcpm = { version = "=0.3.0", features = ["metal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

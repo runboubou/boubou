@@ -13,7 +13,7 @@ import winreg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import check_windows_desktop as smoke
-from check_windows_installer import APP, LOCAL_APP_DATA, PACKAGE, UNINSTALL, known_folder, require, verify_icon
+from check_windows_installer import APP, LOCAL_APP_DATA, MODELS, PACKAGE, UNINSTALL, known_folder, require, verify_icon
 import pair
 import stage
 
@@ -26,10 +26,8 @@ RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
 DONE, GAME, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 3, 4, 5
 BROKEN = "0.0.12-boubouproof"
-# What a player has from an earlier installation. An uninstall would remove all but the first.
-PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index",
-          "decision/0123456789abcdef0123456789abcdef01234567/model.safetensors",
-          "runner/0123456789abcdef/index.json", "runner/0123456789abcdef/runner/model/qwen.gguf"]
+# Existing files must survive an update or rollback.
+PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index", *MODELS]
 
 
 def build(scratch):
@@ -136,26 +134,18 @@ def check(machine, a, b, broken, game_folder):
     machine.settled(old, "after the first install")
     machine.quit()
 
-    # A game that paused before its runner started counts too.
-    mailbox = game_folder / "Lua/Someone"
-    mailbox.mkdir(parents=True)
-    unused = machine.data / "no-runner"
-    owner, window = smoke.launch(machine.exe, machine.env, "--runner", unused, "--index", unused,
-                                 "--index-sha256", "0" * 64, "--game-folder", game_folder)
-    game = smoke.Game(mailbox, "k3h9x0qa")
-    for _ in range(3):
-        game.say(t="status", ack=0, gen=0, paused=True, state={}, offered=[])
-        time.sleep(0.5)
-    machine.setup(b, GAME)
-    require(owner.poll() is None and machine.owner() == window and machine.installed() == old,
-            "Setup did not leave a game alone")
-    require(smoke.value(smoke.RUN, RECOVERY) is None, "Setup changed something although a game runs")
-    game.say(t="status", ack=0, gen=0, paused=True, state={}, offered=[])
-    refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=60)
-    require(refused.returncode == GAME, f"--uninstall ended with {refused.returncode} during a game")
-    require(owner.poll() is None and machine.owner() == window, "--uninstall did not leave a game alone")
-    require(machine.installed() == old, "--uninstall removed the program during a game")
-    machine.untouched("although it was not to be uninstalled during a game")
+    game_folder.mkdir(parents=True, exist_ok=True)
+    owner, window = smoke.launch(machine.exe, machine.env, "--game-folder", game_folder)
+    with smoke.paused_game(game_folder):
+        machine.setup(b, GAME)
+        require(owner.poll() is None and machine.owner() == window and machine.installed() == old,
+                "Setup did not leave a game alone")
+        require(smoke.value(smoke.RUN, RECOVERY) is None, "Setup changed something although a game runs")
+        refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=60)
+        require(refused.returncode == GAME, f"--uninstall ended with {refused.returncode} during a game")
+        require(owner.poll() is None and machine.owner() == window, "--uninstall did not leave a game alone")
+        require(machine.installed() == old, "--uninstall removed the program during a game")
+        machine.untouched("although it was not to be uninstalled during a game")
     time.sleep(6)  # BouBou gives a silent game up after five seconds.
     machine.setup(b, DONE)
     require(owner.wait(timeout=5) == 0, "The old version must quit by itself")

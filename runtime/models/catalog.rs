@@ -1,19 +1,56 @@
-//! Resolve operation and model together.
-use super::{PARAKEET, POCKET_SPEECH_PROFILE};
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-use crate::profiles;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//! The same hardware order and exact backend choice apply to all callers.
+use super::POCKET_SPEECH_PROFILE;
 mod native;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use native::*;
-
 pub use super::{CLONER, DETECTOR};
-pub const RECOGNIZER: &str = PARAKEET;
+pub use native::*;
+pub const CLONER_BACKEND: &str = "candle";
 pub const DETECTOR_BACKEND: &str = "earshot";
 
-pub fn detection(model: &str, backend: Option<&str>) -> Result<&'static str, Unsupported> {
-    resolve(&[DETECTOR_BACKEND], model, backend, |id| (DETECTOR, *id)).copied()
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Detector {
+    pub model: &'static str,
+    pub backend: &'static str,
+    pub turn_completion: bool,
+    weights: Option<Asset>,
+}
+
+impl Detector {
+    pub fn embedded(&self) -> bool {
+        self.weights.is_none()
+    }
+}
+
+const DETECTORS: &[Detector] = &[
+    Detector {
+        model: DETECTOR,
+        backend: DETECTOR_BACKEND,
+        turn_completion: false,
+        weights: None,
+    },
+    Detector {
+        model: "silero-vad:5",
+        backend: "onnxruntime",
+        turn_completion: false,
+        weights: Some(Asset {
+            path: "hub/models--onnx-community--silero-vad/snapshots/e71cae966052b992a7eca6b17738916ce0eca4ec/onnx/model.onnx",
+            size: 2243022,
+            sha256: "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808",
+        }),
+    },
+    Detector {
+        model: "smart-turn:3.2",
+        backend: "onnxruntime",
+        turn_completion: true,
+        weights: Some(Asset {
+            path: "hub/models--pipecat-ai--smart-turn-v3/snapshots/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
+            size: 8679182,
+            sha256: "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+        }),
+    },
+];
+
+pub fn detection(model: &str, backend: Option<&str>) -> Result<&'static Detector, Unsupported> {
+    resolve(DETECTORS, model, backend, |b| (b.model, b.backend))
 }
 
 /// The hardware order is fixed by this build. Capabilities and cache state
@@ -23,9 +60,11 @@ pub struct Speech {
     pub model: &'static str,
     pub backend: &'static str,
     pub voice: &'static str,
-    tokenizer: Asset,
-    state: Asset,
-    weights: Asset,
+    pub(crate) reader: Synth,
+    languages: &'static [&'static str],
+    files: &'static [Asset],
+    state: Option<Asset>,
+    peak: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -36,62 +75,101 @@ pub(crate) struct Asset {
 }
 
 impl Speech {
-    /// Pocket generates at the voice's native speed.
+    /// Use the voice's native speed.
     pub const SPEED: u8 = 1;
 
-    pub fn with_voice(&self, voice: Option<&str>) -> Result<&Self, Unsupported> {
-        if voice.is_none_or(|id| id == self.voice) {
-            Ok(self)
+    fn variants(&self) -> impl Iterator<Item = &'static Speech> + '_ {
+        SPEECH
+            .iter()
+            .chain(VOICES)
+            .filter(|b| b.model == self.model && b.backend == self.backend)
+    }
+
+    pub fn voices(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.variants().map(|b| b.voice)
+    }
+
+    pub fn languages(&self) -> impl Iterator<Item = &'static str> {
+        self.languages.iter().copied()
+    }
+
+    /// Discovery lists the union. A concrete voice can narrow this set.
+    pub fn supported_languages(&self) -> impl Iterator<Item = &'static str> {
+        let mut seen = std::collections::HashSet::new();
+        self.variants()
+            .flat_map(Self::languages)
+            .filter(move |code| seen.insert(*code))
+    }
+
+    /// Qwen selects the speaker per request from the same checkpoint.
+    /// Readers with voice-specific weights keep distinct worker keys.
+    pub(crate) fn worker_binding(&'static self) -> &'static Self {
+        if self.reader == Synth::Qwen {
+            self.variants().next().unwrap()
         } else {
-            Err(Unsupported::Voice)
+            self
         }
     }
 
-    pub(crate) fn files(&self) -> [&Asset; 3] {
-        [&self.tokenizer, &self.state, &self.weights]
+    pub fn incremental(&self) -> bool {
+        matches!(self.reader, Synth::Pocket(_) | Synth::Phonon | Synth::Qwen)
+    }
+
+    pub fn with_voice(&'static self, voice: Option<&str>) -> Result<&'static Self, Unsupported> {
+        match voice {
+            Some(id) if id != self.voice => self
+                .variants()
+                .find(|b| b.voice == id)
+                .ok_or(Unsupported::Voice),
+            _ => Ok(self),
+        }
+    }
+
+    fn files(&self) -> impl Iterator<Item = &Asset> {
+        self.files.iter().chain(self.state.iter())
     }
 }
 
-pub(crate) const POCKET: Speech = Speech {
-    model: POCKET_SPEECH_PROFILE,
-    backend: if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "xn"
-    } else {
-        "torch"
-    },
-    voice: "alba",
-    tokenizer: Asset {
-        path: "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english_2026-09/tokenizer.json",
-        size: 245020,
-        sha256: "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
-    },
-    state: Asset {
-        path: "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/embeddings/alba.safetensors",
-        size: 6244152,
-        sha256: "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
-    },
-    weights: Asset {
-        path: "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
-        size: 219029196,
-        sha256: "4c56cbd171c63e8a26ea61f5d48b8a0cd8f3c51f4652c0ab9a19bfcced8c931d",
-    },
-};
+mod readers;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use readers::POCKET;
+use readers::{SPEECH, VOICES};
 
-// Only advertise combinations that have an implementation for this host.
-pub(crate) const SPEECH: &[Speech] = if cfg!(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)) {
-    &[POCKET]
-} else {
-    &[]
-};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Synth {
+    Pocket(&'static str),
+    Phonon,
+    Mms,
+    Supertonic,
+    Kitten,
+    Kokoro,
+    Chat,
+    Qwen,
+    Omni,
+}
+
+impl Synth {
+    pub(crate) fn family(self) -> &'static str {
+        match self {
+            Self::Pocket(_) => "pocket",
+            Self::Phonon => "phonon",
+            Self::Mms => "mms",
+            Self::Supertonic => "supertonic",
+            Self::Kitten => "kitten",
+            Self::Kokoro => "kokoro",
+            Self::Chat => "chattts",
+            Self::Qwen => "qwen-custom",
+            Self::Omni => "omni-stock",
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
     Model,
     Backend,
     Voice,
+    Hardware(&'static str),
 }
 
 pub fn speech(model: &str, backend: Option<&str>) -> Result<&'static Speech, Unsupported> {
@@ -114,15 +192,10 @@ fn resolve<'a, T>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Model {
     Speech(&'static Speech),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Recognition(&'static Recognizer),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Detector(&'static Detector),
     Generation(&'static LanguageModel),
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    Transcription,
-    PrivateVoice,
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    Realtime(&'static str),
+    Reference(&'static Reference),
 }
 
 impl std::fmt::Display for Model {
@@ -135,76 +208,38 @@ impl Model {
     pub fn id(self) -> &'static str {
         match self {
             Self::Speech(binding) => binding.model,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Recognition(b) => b.model,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Detector(b) => b.model,
             Self::Generation(b) => b.model,
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Self::Transcription => RECOGNIZER,
-            Self::PrivateVoice => CLONER,
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Self::Realtime(id) => id,
+            Self::Reference(b) => b.model,
         }
     }
+
+    pub fn backend(self) -> &'static str {
+        match self {
+            Self::Speech(b) => b.backend,
+            Self::Recognition(b) => b.backend,
+            Self::Detector(b) => b.backend,
+            Self::Generation(b) => b.backend,
+            Self::Reference(b) => b.backend,
+        }
+    }
+
     pub fn operation(self) -> &'static str {
         match self {
-            Self::Speech(_) | Self::PrivateVoice => "speech",
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Speech(_) | Self::Reference(_) => "speech",
             Self::Recognition(_) => "transcription",
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Detector(_) => "detection",
             Self::Generation(_) => "generation",
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Self::Transcription => "transcription",
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Self::Realtime(_) => "realtime",
         }
     }
 
     pub fn supported() -> impl Iterator<Item = Self> {
-        let speech = SPEECH.iter().map(Self::Speech);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let others = native::supported();
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let others =
-            std::iter::once(Self::Transcription).chain(profiles::supported().map(Self::Realtime));
-        speech.chain(others)
-    }
-
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    pub fn realtime<S: AsRef<str>>(fields: impl IntoIterator<Item = (S, S)>) -> Option<Self> {
-        let keys = ["model", "stt", "llm", "tts"];
-        let mut asked = [None, None, None, None];
-        for (name, value) in fields {
-            let slot = keys.iter().position(|&key| key == name.as_ref())?;
-            if asked[slot].replace(value).is_some() {
-                return None;
-            }
-        }
-        if asked.iter().all(Option::is_none) {
-            return None;
-        }
-        let mut matches = profiles::supported().filter(|&id| {
-            let (stt, llm, tts) = components(id);
-            asked
-                .iter()
-                .zip([id, stt, llm, tts])
-                .all(|(name, actual)| name.as_ref().is_none_or(|s| s.as_ref() == actual))
-        });
-        let selected = matches.next()?;
-        matches.next().is_none().then_some(Self::Realtime(selected))
+        SPEECH.iter().map(Self::Speech).chain(native::supported())
     }
 
     pub fn select(operation: &str, id: &str) -> Option<Self> {
         Self::supported().find(|m| m.operation() == operation && m.id() == id)
-    }
-}
-
-/// The components the engine starts for a named conversation.
-pub fn components(id: &str) -> (&str, &str, &str) {
-    if id == "custom" {
-        ("custom", "custom", "custom")
-    } else {
-        (PARAKEET, "Qwen3.5-4B-Q4_K_M", id)
     }
 }
 
@@ -219,7 +254,7 @@ fn host_order_is_stable_across_overrides_and_voice_refusals() {
         voice: "other",
         ..POCKET
     };
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "test-support"))]
+    #[cfg(all(unix, feature = "test-support"))]
     if crate::test_support::responding_to_speech().unwrap() || crate::test_support::passed_alone() {
         return;
     }
@@ -242,10 +277,10 @@ fn host_order_is_stable_across_overrides_and_voice_refusals() {
             Err(Unsupported::Backend)
         );
         assert_eq!(
-            resolve(host, RECOGNIZER, None, |b| (b.model, b.backend)),
+            resolve(host, super::PARAKEET, None, |b| (b.model, b.backend)),
             Err(Unsupported::Model)
         );
-        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "test-support"))]
+        #[cfg(all(unix, feature = "test-support"))]
         {
             use crate::{Runtime, test_support::loaded_reader, workers::pool::Unavailable};
             let runtime = Runtime::with_workers(
@@ -273,39 +308,32 @@ fn host_order_is_stable_across_overrides_and_voice_refusals() {
     }
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-fn realtime_offers_every_profile_available_on_this_platform() {
-    for &id in &profiles::catalog().profiles {
-        assert_eq!(
-            Model::select("realtime", id),
-            Some(Model::Realtime(id)),
-            "{id}"
-        );
+fn qwen_shares_weights_without_sharing_the_requested_speaker() {
+    for reader in SPEECH.iter().filter(|b| b.reader == Synth::Qwen) {
+        for voice in reader.variants() {
+            assert_eq!(voice.worker_binding(), reader);
+            assert_eq!(voice.files, reader.files);
+            assert!(voice.state.is_none());
+        }
     }
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-fn realtime_requires_one_unambiguous_match() {
-    let profile = POCKET_SPEECH_PROFILE;
+fn selecting_a_stock_voice_changes_only_the_pinned_state() {
+    let default = speech(POCKET.model, None).unwrap();
+    let other = default.with_voice(Some("marius")).unwrap();
+    assert_eq!(other.voice, "marius");
+    assert_ne!(other.state, default.state);
+    assert_eq!(other.files, default.files);
     assert_eq!(
-        Model::realtime([("model", profile)]),
-        Some(Model::Realtime(profile))
+        speech(POCKET.model, Some(default.backend)).unwrap().voice,
+        "alba"
     );
-    assert_eq!(
-        Model::realtime([("tts", profile)]),
-        Some(Model::Realtime(profile))
-    );
-    assert_eq!(Model::realtime([("stt", PARAKEET)]), None);
-    assert_eq!(
-        Model::realtime([("model", profile), ("tts", "unknown")]),
-        None
-    );
-    assert_eq!(
-        Model::realtime([("model", profile), ("model", profile)]),
-        None
-    );
-    assert_eq!(Model::realtime([("voice", "alba")]), None);
-    assert_eq!(Model::realtime::<&str>([]), None);
+    assert_eq!(default.with_voice(Some("Marius")), Err(Unsupported::Voice));
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(crate) fn voices() -> impl Iterator<Item = &'static Speech> {
+    VOICES.iter()
 }

@@ -1,4 +1,5 @@
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(super) struct History {
@@ -95,28 +96,30 @@ impl History {
         // Count a late tool result in exactly the place it will be committed.
         let items = &self.items[skip..];
         let at = extra.map_or(items.len(), |v| items.partition_point(|i| i.turn <= v.turn));
+        let mut assistant_turn = None;
         for item in items[..at].iter().chain(extra).chain(&items[at..]) {
             let v = &item.value;
             match v["type"].as_str() {
                 Some("function_call") => {
                     let call = json!({"type":"function","id":v["call_id"],"function":{"name":v["name"],"arguments":v["arguments"]}});
-                    if let Some(calls) = messages
-                        .last_mut()
-                        .and_then(|m| m.get_mut("tool_calls"))
-                        .and_then(Value::as_array_mut)
-                    {
-                        calls.push(call);
-                    } else {
-                        messages.push(json!({"role":"assistant","content":"","tool_calls":[call]}));
+                    if assistant_turn != Some(item.turn) {
+                        messages.push(json!({"role":"assistant","content":""}));
                     }
+                    let calls = &mut messages.last_mut().unwrap()["tool_calls"];
+                    if calls.is_null() {
+                        *calls = json!([]);
+                    }
+                    calls.as_array_mut().unwrap().push(call);
                 }
                 Some("function_call_output") => messages
                     .push(json!({"role":"tool","tool_call_id":v["call_id"],"content":v["output"]})),
                 _ if !text(v).is_empty() => {
                     messages.push(json!({"role":v["role"],"content":text(v)}))
                 }
-                _ => (),
+                _ => continue,
             }
+            assistant_turn =
+                (messages.last().is_some_and(|m| m["role"] == "assistant")).then_some(item.turn);
         }
         messages
     }
@@ -199,6 +202,19 @@ impl Playback {
         sent.saturating_sub(remaining)
     }
 
+    /// A cancelled synthesis has no final sample count. Bound the speaking
+    /// rate in both characters and words so compact scripts do not inherit
+    /// the timing of an English sentence of the same length.
+    pub fn unfinished(&mut self) {
+        let before = self.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
+        if let Some((text, end)) = self.sentences.last_mut() {
+            let rate = self.rate as usize;
+            let estimate =
+                (text.chars().count() * rate / 13).max(text.unicode_words().count() * rate / 4);
+            *end = (self.samples + 1).max(before + estimate);
+        }
+    }
+
     pub fn heard(&self, ms: u64) -> String {
         let heard = (ms.saturating_mul(u64::from(self.rate)) / 1000).min(self.samples as u64);
         let mut out = String::new();
@@ -210,13 +226,13 @@ impl Playback {
             if heard >= *end as u64 {
                 out.push_str(sentence);
             } else {
-                let n = sentence.chars().count() * (heard as usize - start) / (*end - start);
-                let mut chars = sentence.chars();
-                let partial = chars.by_ref().take(n).collect::<String>();
-                if chars.next().is_some_and(char::is_whitespace) {
-                    out.push_str(&partial);
-                } else if let Some((whole, _)) = partial.rsplit_once(char::is_whitespace) {
-                    out.push_str(whole);
+                let mut left = sentence.chars().count() * (heard as usize - start) / (*end - start);
+                for part in sentence.split_word_bounds() {
+                    let Some(remaining) = left.checked_sub(part.chars().count()) else {
+                        break;
+                    };
+                    out.push_str(part);
+                    left = remaining;
                 }
                 break;
             }

@@ -2,7 +2,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const READY: &[u8] = concat!("llama/2 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes();
+pub fn ready(cuda: bool) -> &'static [u8] {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " metal\n").as_bytes()
+    } else if cuda {
+        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " cuda\n").as_bytes()
+    } else {
+        concat!("llama/3 ", env!("CARGO_PKG_VERSION"), " cpu\n").as_bytes()
+    }
+}
 pub const MAX_PROMPT: usize = 2 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,6 +44,7 @@ pub enum Finish {
 #[derive(Serialize, Deserialize)]
 pub enum Output {
     Count(usize),
+    ContextLimit,
     Text(String),
     Done(Finish),
 }

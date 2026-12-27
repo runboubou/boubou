@@ -1,11 +1,10 @@
-//! Names on the local network that browsers already trust, so a phone opens the page without
-//! a warning. The names service at `lan.runboubou.com` points
+//! Names on the local network that browsers already trust, for authenticated HTTPS and WSS. The names service at `lan.runboubou.com` points
 //! `192-168-1-20.<id>.lan.runboubou.com` at 192.168.1.20 and has Let's Encrypt certify
 //! `*.<id>.lan.runboubou.com` for the key whose hash is `<id>`. That key never leaves this
 //! computer, and conversations never pass through the service: only the signing request and
 //! the certificate do.
 
-use super::{hold, hold_until_free, private};
+use super::credentials::{hold, hold_until_free, private, read_secret};
 use anyhow::{Context, Result, ensure};
 use rcgen::{KeyPair, PublicKeyData};
 use rustls::{
@@ -98,7 +97,7 @@ impl Names {
         if !stored.exists() {
             private(&stored)?.write_all(&KeyPair::generate()?.serialize_der())?;
         }
-        let key = KeyPair::try_from(fs::read(&stored)?.as_slice()).with_context(|| {
+        let key = KeyPair::try_from(read_secret(&stored)?.as_slice()).with_context(|| {
             format!(
                 "The key in {} is damaged. Delete that file and retry.",
                 stored.display()
@@ -156,7 +155,10 @@ impl Names {
         let mut request = rcgen::CertificateParams::new([format!("*.{}.{ZONE}", self.id)])?;
         request.distinguished_name = rcgen::DistinguishedName::new();
         let request = request.serialize_request(&self.key)?;
-        let response = reqwest::blocking::Client::builder()
+        let client = reqwest::blocking::Client::builder();
+        #[cfg(test)]
+        let client = client.no_proxy();
+        let response = client
             .connect_timeout(Duration::from_secs(10))
             // Let's Encrypt takes seconds to check the service's records and issue.
             .timeout(Duration::from_secs(120))

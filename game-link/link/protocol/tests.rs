@@ -2,6 +2,15 @@
 
 use super::*;
 
+#[test]
+fn ambiguous_turn_authority_is_rejected() {
+    let line = r#"{"v":2,"s":2,"e":"k3h9x0qa","t":"event","id":"bell","gen":0,"kind":"bell","facts":{},"offered":[],"offered":["read"]}"#;
+    assert_eq!(
+        Message::parse(line).unwrap_err().rule,
+        "each field may appear only once"
+    );
+}
+
 /// One keyword and value per row, with the verdict of jsonschema 4.26.0's
 /// `Draft202012Validator(META_SCHEMA).is_valid` without a format checker, which matches the
 /// rule: formats and regular expressions are left to the runner.

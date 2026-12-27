@@ -7,7 +7,7 @@
       "file": "to_boubou.txt",
       "why": "Epoch k3h9x0qa starts: the game empties the file and appends hello.",
       "rewrite": [
-        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -23,7 +23,7 @@
       "file": "to_game.json",
       "why": "BouBou answers at once: not_ready, with a one-line fix.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Wait for BouBou to finish getting ready. The first start can take a few minutes."}}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Wait for BouBou to finish getting ready. The first start can take a few minutes."}}
       ]
     },
     {
@@ -39,7 +39,7 @@
       "file": "to_boubou.txt",
       "why": "Heartbeat: the game has handled BouBou's s 1. While BouBou is not ready, it offers no tools.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": []}
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": []}
       ]
     },
     {
@@ -55,7 +55,7 @@
       "file": "to_game.json",
       "why": "BouBou's heartbeat goes on while it gets ready. It accepts no work yet.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 2, "b": "m2p7r4tz", "mode": "idle"}
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 2, "b": "m2p7r4tz", "mode": "idle"}
       ]
     },
     {
@@ -71,7 +71,7 @@
       "file": "to_boubou.txt",
       "why": "Heartbeat: a fresh, unpaused status, still with no tools.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": []}
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": []}
       ]
     },
     {
@@ -88,7 +88,7 @@
       "why": "BouBou finishes getting ready. It opens the session and, once the runner confirms it, adds a successful welcome: the same e and b with a higher s. The game's latest status is fresh and unpaused, so the welcome goes out at once.",
       "ready": true,
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {
@@ -104,7 +104,7 @@
       "file": "to_boubou.txt",
       "why": "The game acknowledges the welcome at once with its current state and offers.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 3, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 3, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -120,7 +120,7 @@
       "file": "to_game.json",
       "why": "The first status that acknowledges the welcome: BouBou answers it at once instead of waiting for its next heartbeat.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 4, "b": "m2p7r4tz", "mode": "idle"}
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 4, "b": "m2p7r4tz", "mode": "idle"}
       ]
     },
     {
@@ -136,7 +136,7 @@
       "file": "to_boubou.txt",
       "why": "The player types right away, before either side's next heartbeat: gen 1, with the turn's own state and offers.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "turn", "id": "g1", "gen": 1, "input": "Are you there?", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "turn", "id": "g1", "gen": 1, "input": "Are you there?", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -152,8 +152,8 @@
       "file": "to_game.json",
       "why": "BouBou answers. Its status s 4 stays in the file until the game's next status acknowledges it.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 4, "b": "m2p7r4tz", "mode": "idle"},
-        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "say", "turn": "g1", "gen": 1, "text": "I'm here.", "final": true}
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 4, "b": "m2p7r4tz", "mode": "idle"},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "say", "turn": "g1", "gen": 1, "text": "I'm here.", "final": true}
       ]
     },
     {

@@ -298,8 +298,9 @@
     $('sentence').textContent = sentence();
     $('again').textContent = voice.way === 'record' ? 'Record again' : 'Choose another clip';
     if (!voice.clip) { $('checks').hidden = true; $('decide').hidden = true; $('heard').hidden = true; }
-    for (const step of ['hear', 'save-step']) $(step).classList.toggle('waiting', !(voice.clip && voice.ready));
-    $('hear-note').textContent = voice.clip && voice.ready
+    const ready = voice.clip && voice.ready && voice.language;
+    for (const step of ['hear', 'save-step']) $(step).classList.toggle('waiting', !ready);
+    $('hear-note').textContent = ready
       ? 'A preview before you save: type any sentence and play it in the new voice, then compare it with your recording. If it does not sound like the voice, give it again.'
       : 'Give a voice first.';
   }
@@ -347,6 +348,7 @@
   // the person gave something else meanwhile.
   async function review(turn, words = '', language = '') {
     voice.ready = false;
+    if (voice.way === 'upload') voice.language = '';
     $('checks').replaceChildren(Object.assign(document.createElement('li'), { textContent: 'Checking the recording…', className: 'muted' }));
     $('checks').hidden = false;
     $('decide').hidden = true;
@@ -461,10 +463,10 @@
 
   function heardClip(heard) {
     $('words').value = voice.words = heard.text;
-    if (heard.language) voice.language = heard.language;
+    voice.language = heard.language || '';
     $('spoken-row').hidden = false;
-    $('spoken').value = heard.language || '';
-    $('line').value = hello(voice.language);
+    $('spoken').value = voice.language;
+    $('line').value = voice.language ? hello(voice.language) : '';
     forget();
     show();
   }
@@ -515,6 +517,7 @@
   // Reads the sentence in the box in the voice being given, and plays it. A sentence reads the
   // same each time: one seed for every preview.
   async function preview(control) {
+    if (!voice.language) return say('Choose the language the clip speaks.', 'bad', 'heard-status');
     const seed = 0;
     const line = $('line').value.trim();
     if (!line) return say('Type a sentence to hear.', 'bad', 'heard-status');
@@ -549,6 +552,7 @@
   $('original').onclick = () => voice.clip && play(voice.clip);
 
   async function save() {
+    if (!voice.language) return say('Choose the language the clip speaks.', 'bad', 'saved');
     const name = $('name').value.trim().toLowerCase();
     if (voice.way === 'upload') voice.words = $('words').value.trim();
     if (!voice.clip) return say(voice.way === 'record' ? 'Record the sentence first.' : 'Choose a clip first.', 'bad', 'saved');
@@ -556,8 +560,10 @@
     if (!voice.words) return say('Write what the clip says.', 'bad', 'saved');
     if (!$('consent').checked) return say('Tick the box to confirm you may use this voice.', 'bad', 'saved');
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) return say('Name it with lowercase letters and digits, such as me.', 'bad', 'saved');
-    if (listed.voices.some((kept) => kept.name === name) && !confirm(`Replace the voice ${name} on this Mac?`)) return;
+    const kept = listed.voices.find((voice) => voice.name === name);
+    if (kept && !confirm(`Replace the voice ${name} on this Mac?`)) return;
     const form = new FormData();
+    if (kept) form.append('replace', kept.revision);
     form.append('audio', voice.clip, 'voice.wav');
     for (const [field, value] of Object.entries({ name, text: voice.words, language: voice.language, consent: 'yes' })) form.append(field, value);
     $('save').disabled = true;
@@ -602,10 +608,10 @@
   }
 
   // Gives a kept voice the language the person picked; Boubou writes its words down again.
-  async function speakIn(name, language, title) {
+  async function speakIn(name, revision, language, title) {
     say(`Listening to ${name} again in that language…`, '', 'archive');
     try {
-      render(await (await api(`/voices/${encodeURIComponent(name)}/language`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language }) })).json());
+      render(await (await api(`/voices/${encodeURIComponent(name)}/language`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language, revision }) })).json());
       say(`${name} now speaks ${title}.`, 'good', 'archive');
     } catch (error) {
       say(error.message, 'bad', 'archive');
@@ -626,7 +632,7 @@
       warning.textContent = 'This folder may sync to iCloud or another cloud service, so your voices may leave this Mac. Change folder to keep them here.';
     }
     $('none').hidden = found.voices.length > 0;
-    $('voices').replaceChildren(...found.voices.map(({ name, language, speaks: known }) => {
+    $('voices').replaceChildren(...found.voices.map(({ name, revision, language, speaks: known }) => {
       const row = document.createElement('li');
       const title = document.createElement('b');
       title.textContent = name;
@@ -635,7 +641,7 @@
       relabel.setAttribute('aria-label', `Language ${name} speaks`);
       relabel.onchange = () => {
         const chosen = relabel.value;
-        speakIn(name, chosen, relabel.selectedOptions[0]?.textContent ?? chosen).catch(() => { relabel.value = language; });
+        speakIn(name, revision, chosen, relabel.selectedOptions[0]?.textContent ?? chosen).catch(() => { relabel.value = language; });
       };
       row.append(title, relabel);
       const tools = document.createElement('span');
@@ -644,7 +650,7 @@
       const keepIt = button('', () => download(name), 'down');
       const remove = button('', async () => {
         if (!confirm(`Delete ${name} from this Mac?`)) return;
-        await api(`/voices/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch((error) => say(error.message, 'bad', 'archive'));
+        await api(`/voices/${encodeURIComponent(name)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision }) }).catch((error) => say(error.message, 'bad', 'archive'));
         list();
       }, 'trash');
       for (const [control, what] of [[listen, 'Play'], [keepIt, 'Export'], [remove, 'Delete']]) {

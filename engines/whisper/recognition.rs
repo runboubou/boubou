@@ -15,9 +15,13 @@ impl Recognizer {
         let words = complete_ggml(weights).context("Incomplete Whisper export")?;
         whisper_rs::install_logging_hooks();
         let mut options = WhisperContextParameters::default();
-        options.use_gpu(true).flash_attn(true);
+        options
+            .use_gpu(cfg!(all(target_os = "macos", target_arch = "aarch64")))
+            .flash_attn(true);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let before = metal_bytes()?;
         let context = WhisperContext::new_from_buffer_with_params(weights, options)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ensure!(
             metal_bytes()? > before,
             "Whisper weights did not load on Metal"
@@ -47,7 +51,12 @@ impl Recognizer {
         Ok(Self { context, settings })
     }
 
-    pub fn recognize(&self, pcm: &[i16], language: Option<&str>, job: &Job<'_>) -> Result<String> {
+    pub fn recognize(
+        &self,
+        pcm: &[i16],
+        language: Option<&str>,
+        job: &Job,
+    ) -> Result<(String, Option<&'static str>)> {
         let (_, params) = self
             .settings
             .iter()
@@ -55,18 +64,20 @@ impl Recognizer {
             .context("Unsupported Whisper language")?;
         let windows = speech(pcm, job);
         if windows.is_empty() || job.cancelled() {
-            return Ok(String::new());
+            return Ok((String::new(), None));
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let before = metal_bytes()?;
         let mut state = self.context.create_state()?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ensure!(
             metal_bytes()? > before,
             "Whisper decoder did not load on Metal"
         );
         unsafe extern "C" fn cancelled(data: *mut std::ffi::c_void) -> bool {
             // SAFETY: each full() call borrows the job below for its entire duration.
-            unsafe { &*data.cast::<Job<'_>>() }.cancelled()
+            unsafe { &*data.cast::<Job>() }.cancelled()
         }
         let mut params = params.clone();
         // SAFETY: whisper.cpp calls the callback synchronously between graphs.
@@ -76,17 +87,21 @@ impl Recognizer {
             params.set_abort_callback_user_data(std::ptr::from_ref(job).cast_mut().cast());
         }
         let mut text = Vec::new();
+        let mut detected = None;
         for samples in windows {
             let result = state.full(params.clone(), &samples);
             if job.cancelled() {
-                return Ok(String::new());
+                return Ok((String::new(), None));
             }
             result?;
+            if detected.is_none() && state.full_n_segments() > 0 {
+                detected = whisper_rs::get_lang_str(state.full_lang_id_from_state());
+            }
             for segment in state.as_iter() {
                 text.extend_from_slice(segment.to_bytes()?);
             }
         }
-        Ok(std::str::from_utf8(&text)?.trim().to_owned())
+        Ok((std::str::from_utf8(&text)?.trim().to_owned(), detected))
     }
 }
 
@@ -148,7 +163,7 @@ fn complete_ggml(bytes: &[u8]) -> Option<usize> {
 
 // Whisper guesses words in silent windows. Keep half a second beside every
 // detected frame, including quiet consonants at either edge of speech.
-fn speech(pcm: &[i16], job: &Job<'_>) -> Vec<Vec<f32>> {
+fn speech(pcm: &[i16], job: &Job) -> Vec<Vec<f32>> {
     const FRAME: usize = 256;
     const PAD: usize = 8_000;
     let mut detector = earshot::Detector::default();
@@ -189,6 +204,7 @@ fn speech(pcm: &[i16], job: &Job<'_>) -> Vec<Vec<f32>> {
 
 // use_gpu is advisory. This worker owns one model and one state at a time.
 // ggml Metal reports the process's MTLDevice.currentAllocatedSize as total - free.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn metal_bytes() -> Result<usize> {
     // SAFETY: ggml owns registered devices. Both outputs are live during the call.
     unsafe {
@@ -201,7 +217,7 @@ fn metal_bytes() -> Result<usize> {
 }
 
 #[test]
-#[ignore = "requires Metal and BOUBOU_TEST_WHISPER_BASE"]
+#[ignore = "requires BOUBOU_TEST_WHISPER_BASE"]
 fn readiness_requires_complete_weights_and_the_advertised_vocabulary() -> Result<()> {
     let mut base = std::fs::read(std::env::var("BOUBOU_TEST_WHISPER_BASE")?)?;
     Recognizer::load(&base, 99)?;

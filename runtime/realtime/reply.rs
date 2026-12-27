@@ -88,7 +88,11 @@ impl Reply {
                     spoken.push_str(sentence);
                 }
             } else {
-                self.synthesis = Some(jobs.submit(Work::Speak(sentence.trim().into()))?);
+                self.synthesis = Some(jobs.submit(Work::Speak(
+                    self.settings.voice.context("Missing voice")?,
+                    self.settings.reply_language.map(|(code, _)| code),
+                    sentence.trim().into(),
+                ))?);
                 self.playback.sentences.push((sentence.into(), 0));
             }
         }
@@ -160,20 +164,30 @@ impl State {
     pub(super) fn begin_line(&mut self, text: &str, event: &Value) -> Result<()> {
         let mut reply = Reply::new(
             self.history.item_id(),
-            self.settings.clone(),
+            // Reading a supplied line does not generate a reply or choose
+            // tools. A text-only language constrains the LLM alone.
+            Settings {
+                voice: self.settings.voice,
+                output_rate: self.settings.output_rate,
+                reply_language: self.settings.reply_language.filter(|_| self.settings.audio),
+                ..Settings::new(self.models, self.mode)
+            },
             json!({"boubou_request":event["event_id"]}),
             None,
         );
         // The game can end a turn by supplying its own line instead of
         // generating one. Previous input can now leave as a complete turn.
         self.history.commit_script();
-        reply.settings.audio = true;
         self.created(&reply);
         self.delta(&mut reply, text);
         reply.finish = Some(Finish::Stop);
         reply.sent = text.len();
         reply.playback.sentences.push((text.into(), 0));
-        reply.synthesis = Some(self.jobs.submit(Work::Speak(text.into()))?);
+        reply.synthesis = Some(self.jobs.submit(Work::Speak(
+            reply.settings.voice.context("Missing voice")?,
+            reply.settings.reply_language.map(|(code, _)| code),
+            text.into(),
+        ))?);
         self.reply = Some(reply);
         Ok(())
     }
@@ -183,7 +197,7 @@ impl State {
     }
 
     fn delta(&mut self, r: &mut Reply, delta: &str) {
-        if delta.is_empty() {
+        if delta.is_empty() || (r.text.is_empty() && delta.trim().is_empty()) {
             return;
         }
         if r.text.is_empty() {
@@ -225,6 +239,21 @@ impl State {
             ResultPart::Text(delta) => self.delta(&mut r, &delta),
             ResultPart::Finished(finish) => {
                 r.generation = None;
+                let valid = match &finish {
+                    Finish::Stop => {
+                        !r.text.trim().is_empty()
+                            && matches!(r.settings.choice.as_str(), Some("auto" | "none"))
+                    }
+                    Finish::Calls(calls) => {
+                        crate::generation::valid_calls(&r.settings.tools, &r.settings.choice, calls)
+                    }
+                    Finish::Length => true,
+                    Finish::Cancelled | Finish::Invalid => false,
+                };
+                if !valid {
+                    self.finish(r, "failed", vec![]);
+                    return Ok(());
+                }
                 r.finish = Some(finish);
             }
             ResultPart::Pcm(pcm) => {
@@ -254,23 +283,10 @@ impl State {
                 last.1 = r.playback.samples;
             }
             match finish {
-                Finish::Stop
-                    if !r.text.trim().is_empty()
-                        && matches!(r.settings.choice.as_str(), Some("auto" | "none")) =>
-                {
-                    self.finish(r, "completed", vec![])
-                }
-                Finish::Calls(calls)
-                    if crate::generation::valid_calls(
-                        &r.settings.tools,
-                        &r.settings.choice,
-                        &calls,
-                    ) =>
-                {
-                    self.finish(r, "completed", calls)
-                }
+                Finish::Calls(calls) => self.finish(r, "completed", calls),
                 Finish::Length => self.finish(r, "incomplete", vec![]),
-                _ => self.finish(r, "failed", vec![]),
+                Finish::Stop => self.finish(r, "completed", vec![]),
+                _ => unreachable!("rejected before synthesis"),
             }
         } else {
             self.reply = Some(r);
@@ -295,22 +311,14 @@ impl State {
             "cancelled" => json!({"type":"cancelled","reason":"client_cancelled"}),
             _ => Value::Null,
         };
+        let stopped = matches!(status, "cancelled" | "failed");
         let mut output = Vec::new();
         if !r.text.is_empty() {
             if r.settings.audio {
                 if r.synthesis.is_some() {
-                    // There is no final frame count for an interrupted sentence.
-                    // Use the length of the spoken prefix as a lower bound.
-                    let before = r.playback.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
-                    if let Some((text, end)) = r.playback.sentences.last_mut() {
-                        let samples_per_second = r.playback.rate as usize;
-                        // Pocket's stock English voice averages about 13 characters
-                        // per second. Never assume an unfinished sentence ended.
-                        let expected = text.chars().count() * samples_per_second / 13;
-                        *end = (r.playback.samples + 1).max(before + expected);
-                    }
+                    r.playback.unfinished();
                 }
-                if status == "cancelled" || r.heard.is_some() {
+                if stopped || r.heard.is_some() {
                     if r.playback.until == Some(self.queued_until) {
                         self.queued_until = Instant::now();
                     }
@@ -334,10 +342,10 @@ impl State {
             part["part"] = item["content"][0].clone();
             self.emit(part);
             self.emit(json!({"type":"response.output_item.done","response_id":r.id,"output_index":0,"item":item}));
-            if status == "cancelled" && r.settings.audio && r.playback.samples == 0 {
+            if stopped && r.settings.audio && r.playback.samples == 0 {
                 self.history.unplayed = Some(r.item);
             } else if let Some(turn) = r.turn
-                && (status == "completed" || (status == "cancelled" && r.settings.audio))
+                && (status == "completed" || (stopped && r.settings.audio))
             {
                 self.history.insert(Item {
                     id: r.item,

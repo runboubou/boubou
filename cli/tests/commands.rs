@@ -1,5 +1,4 @@
 //! What the real binary offers, and refuses before it touches anything.
-#![cfg(unix)]
 
 use std::{
     path::{Path, PathBuf},
@@ -49,8 +48,11 @@ fn refused_commands_and_options_leave_no_cache() {
         help.contains("Usage: boubou") && !help.contains('\u{1b}'),
         "{help}"
     );
-    for command in ["serve", "pull", "doctor", "clone", "voices", "list"] {
+    for command in ["serve", "pull", "doctor", "list"] {
         assert!(help.contains(&format!("  {command} ")), "{help}");
+    }
+    for (command, available) in [("clone", cfg!(target_os = "macos")), ("voices", cfg!(unix))] {
+        assert_eq!(help.contains(&format!("  {command} ")), available, "{help}");
     }
     for retired in ["run", "ask", "devices"] {
         assert!(!help.contains(&format!("  {retired} ")), "{help}");
@@ -61,31 +63,19 @@ fn refused_commands_and_options_leave_no_cache() {
         &["devices"],
         &["serve", "unknown"],
         &["serve", "--apis", "speech,speech"],
-        &["pull", "LFM3-Audio-2B"],
+        &["pull", "unknown-model"],
         &["doctor"],
         &["serve", "--lan"],
-    ] {
-        boubou.fails(args, 2);
-    }
-    // Options of a conversation. Apple silicon has none, so it does not know them.
-    for args in [
         &["serve", "--apis", "realtime"][..],
         &["serve", "--voice", "alba"],
         &["serve", "--language", "en"],
-        &["serve", "--decision-model", "--offline"],
     ] {
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            boubou.fails(args, 2);
-        } else {
-            let error = boubou.fails(args, 1);
-            assert!(error.contains("without a model"), "{args:?}: {error}");
-        }
+        boubou.fails(args, 2);
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn apple_silicon_checks_each_native_model_and_has_no_conversation_profiles() {
+fn the_cli_checks_each_model_and_has_no_conversation_profiles() {
     let boubou = Boubou::new("native");
     let listed = boubou.run(&["list"]);
     assert!(listed.status.success());
@@ -96,22 +86,48 @@ fn apple_silicon_checks_each_native_model_and_has_no_conversation_profiles() {
         "whisper-large-v3-turbo",
         "whisper-base",
         "Qwen3.5-4B-Q4_K_M",
+        "earshot:1.2",
+        "silero-vad:5",
+        "smart-turn:3.2",
     ] {
         assert!(ids.contains(&id), "{id}: {ids:?}");
     }
     for id in ids {
+        if id == "earshot:1.2" {
+            assert!(boubou.run(&["doctor", id]).status.success());
+            assert!(boubou.run(&["pull", id, "--offline"]).status.success());
+            assert!(!boubou.cache.exists());
+            continue;
+        }
         let error = boubou.fails(&["doctor", id], 1);
         assert!(error.contains(&format!("`boubou pull {id}`")), "{error}");
     }
-    // A profile, and the private reader that `clone` and voice registration prepare themselves.
-    for id in ["kokoro:82m", "qwen3-tts:0.6b-base"] {
-        for command in ["pull", "doctor"] {
-            boubou.fails(&[command, id], 2);
-        }
+    for args in [
+        &["doctor", "whisper-base", "--backend", "xn"][..],
+        &["pull", "whisper-base", "--voice", "alba"],
+        &["pull", "pocket-tts:english_2026-10", "--voice", "default"],
+    ] {
+        boubou.fails(args, 1);
     }
+    let error = boubou.fails(
+        &[
+            "doctor",
+            "pocket-tts:english_2026-10",
+            "--backend",
+            "xn",
+            "--voice",
+            "alba",
+        ],
+        1,
+    );
+    assert!(
+        error.contains("boubou pull pocket-tts:english_2026-10 --backend xn --voice alba"),
+        "{error}"
+    );
     for args in [
         &["serve", "pocket-tts:english_2026-10"][..],
         &["serve", "kokoro:82m", "--headless"],
+        &["serve", "--runner", "bin"],
         &["serve", "--stt", "whisper"],
         &["serve", "--share-voice", "granny"],
     ] {

@@ -1,6 +1,4 @@
 use super::*;
-use crate::host::console::{Floor, Guest, converse};
-use crate::host::turn::queue::Queue;
 
 #[test]
 fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
@@ -71,7 +69,6 @@ fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
 #[cfg(windows)]
 #[test]
 fn stalled_mailbox_report_does_not_open_a_microphone() {
-    use crate::host::console::game::ObservedGame;
     use crate::link::DesktopKeyFixture;
 
     let mut fixture = DesktopKeyFixture::new();
@@ -79,18 +76,13 @@ fn stalled_mailbox_report_does_not_open_a_microphone() {
     let mut r = rig_at(base, Arc::default(), &[(100, 480)], &ALWAYS, |_| Ok(()));
     in_front(&mut r.speech);
     r.speech
-        .tick(
-            &mut ObservedGame(&mut fixture.game),
-            &mut r.runner,
-            &mut r.sink,
-            base,
-        )
+        .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base)
         .unwrap();
     r.keyboard.borrow_mut().read_until(112);
     r.clock.set(base + ms(112));
     r.speech
         .tick(
-            &mut ObservedGame(&mut fixture.game),
+            &mut fixture.game,
             &mut r.runner,
             &mut r.sink,
             base + ms(112),
@@ -103,7 +95,7 @@ fn stalled_mailbox_report_does_not_open_a_microphone() {
     r.clock.set(base + ms(200));
     r.speech
         .tick(
-            &mut ObservedGame(&mut fixture.game),
+            &mut fixture.game,
             &mut r.runner,
             &mut r.sink,
             base + ms(200),
@@ -119,7 +111,6 @@ fn stalled_mailbox_report_does_not_open_a_microphone() {
 #[cfg(windows)]
 #[test]
 fn desktop_mailbox_report_admits_only_the_matching_press() {
-    use crate::host::console::game::ObservedGame;
     use crate::link::DesktopKeyFixture;
 
     for (down, report, polls, accepted) in [
@@ -138,12 +129,7 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
         r.sink.pending = 4500;
         in_front(&mut r.speech);
         r.speech
-            .tick(
-                &mut ObservedGame(&mut fixture.game),
-                &mut r.runner,
-                &mut r.sink,
-                base,
-            )
+            .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base)
             .unwrap();
 
         for (index, &at) in polls.iter().enumerate() {
@@ -160,12 +146,7 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
             r.keyboard.borrow_mut().read_until(at);
             r.clock.set(base + ms(at));
             r.speech
-                .tick(
-                    &mut ObservedGame(&mut fixture.game),
-                    &mut r.runner,
-                    &mut r.sink,
-                    base + ms(at),
-                )
+                .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base + ms(at))
                 .unwrap();
             if index == 1 && accepted {
                 // Told before the open, without another pass of the link.
@@ -189,7 +170,7 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
         }
         r.speech
             .tick(
-                &mut ObservedGame(&mut fixture.game),
+                &mut fixture.game,
                 &mut r.runner,
                 &mut r.sink,
                 base + ms(*polls.last().unwrap()),
@@ -206,7 +187,6 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
 #[cfg(windows)]
 #[test]
 fn a_press_without_a_game_report_says_so_in_the_trace() {
-    use crate::host::console::game::ObservedGame;
     use crate::link::DesktopKeyFixture;
 
     let mut fixture = DesktopKeyFixture::new();
@@ -218,12 +198,7 @@ fn a_press_without_a_game_report_says_so_in_the_trace() {
             r.keyboard.borrow_mut().read_until(at);
             r.clock.set(base + ms(at));
             r.speech
-                .tick(
-                    &mut ObservedGame(&mut fixture.game),
-                    &mut r.runner,
-                    &mut r.sink,
-                    base + ms(at),
-                )
+                .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base + ms(at))
                 .unwrap();
         }
     });
@@ -424,77 +399,6 @@ fn a_microphone_that_takes_too_long_loses_the_hold() {
     let mut rig = pressed(&[(100, 90_000)], &ALWAYS, 60_000);
     rig.tick(60_000);
     assert!(rig.over());
-}
-
-/// A game link that takes `steps` in turn and runs the voice on `Speech`. The second part of a
-/// step is whether the game lets the player talk.
-struct Steps {
-    steps: VecDeque<(Floor, bool)>,
-    grant: Arc<Grant>,
-    /// Whether the talk key counted before each step.
-    counted: Vec<bool>,
-}
-
-impl<R: Holds, S: Sink> Guest<R, S> for Steps {
-    fn tick(
-        &mut self,
-        runner: &mut R,
-        sink: &mut S,
-        _: &mut Queue,
-        voice: &mut impl Voice,
-    ) -> Result<Floor> {
-        let now = Instant::now();
-        self.counted
-            .push(self.grant.allows(now, || Some(&*PROGRAM)));
-        let (floor, talks) = self.steps.pop_front().unwrap();
-        if matches!(floor, Floor::Speech) {
-            let mut game = Linked {
-                app: None,
-                until: talks.then_some(now + ms(60_000)),
-                open: false,
-                reports: None,
-            };
-            voice.tick(&mut game, runner, sink, now)?;
-        }
-        Ok(floor)
-    }
-}
-
-#[test]
-fn the_talk_key_counts_only_while_the_game_takes_held_speech() {
-    let mut rig = rig(&[], &ALWAYS, |_| Ok(()));
-    let (_, grant) = rig.keyboard.borrow().started.clone().unwrap();
-    let talks = (Floor::Speech, true);
-    let steps = [
-        talks,
-        // Linked, but paused or silent, or it has not read that voice is available.
-        (Floor::Speech, false),
-        talks,
-        // It has just linked, or its session is being set up.
-        (Floor::Game, true),
-        talks,
-        // It is no longer linked.
-        (Floor::Waiting, true),
-        talks,
-        // Another game is selected, or BouBou quits.
-        (Floor::Release, true),
-    ];
-    let mut link = Steps {
-        steps: steps.into(),
-        grant: Arc::clone(&grant),
-        counted: Vec::new(),
-    };
-    converse(
-        &mut link,
-        &mut rig.runner,
-        &mut rig.sink,
-        &mut rig.speech,
-        Instant::now,
-    )
-    .unwrap();
-    let (t, f) = (true, false);
-    assert_eq!(link.counted, [f, t, f, t, f, t, f, t]);
-    assert!(!grant.allows(Instant::now(), || Some(&*PROGRAM)));
 }
 
 #[test]

@@ -10,10 +10,17 @@ use anyhow::{Context, Result, bail, ensure};
 mod protocol;
 pub use protocol::MAX_PROMPT;
 use protocol::Output;
-pub(crate) use protocol::READY;
+pub(crate) use protocol::ready;
 pub use protocol::{Finish, Prompt};
 use serde_json::Value;
 use std::collections::HashSet;
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
 
 pub(crate) fn validate_tools(
     tools: &[Value],
@@ -23,10 +30,7 @@ pub(crate) fn validate_tools(
     for tool in tools {
         let name = tool["name"].as_str().ok_or("tools")?;
         if tool["type"] != "function"
-            || !(1..=64).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || !valid_name(name)
             || !names.insert(name)
             || tool.get("description").is_some_and(|d| !d.is_string())
             || tool
@@ -51,6 +55,11 @@ pub(crate) fn validate_tools(
     }
 }
 
+fn arguments(value: &Value) -> Option<Value> {
+    let (args, duplicate) = crate::parse_json(value.as_str()?.as_bytes()).ok()?;
+    (args.is_object() && duplicate.is_none()).then_some(args)
+}
+
 pub(crate) fn valid_calls(tools: &[Value], choice: &Value, calls: &[Value]) -> bool {
     if choice == "none" || calls.is_empty() {
         return false;
@@ -63,16 +72,11 @@ pub(crate) fn valid_calls(tools: &[Value], choice: &Value, calls: &[Value]) -> b
         let Some(tool) = tools.iter().find(|t| t["name"] == function["name"]) else {
             return false;
         };
-        let Some(Ok(args)) = function["arguments"]
-            .as_str()
-            .map(serde_json::from_str::<Value>)
-        else {
+        let Some(args) = arguments(&function["arguments"]) else {
             return false;
         };
-        args.is_object()
-            && tool
-                .get("parameters")
-                .is_none_or(|s| jsonschema::validator_for(s).is_ok_and(|v| v.is_valid(&args)))
+        tool.get("parameters")
+            .is_none_or(|s| jsonschema::validator_for(s).is_ok_and(|v| v.is_valid(&args)))
     })
 }
 
@@ -86,12 +90,7 @@ impl Runtime {
     ) -> Result<Finish> {
         validate_tools(&prompt.tools, &prompt.tool_choice)
             .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
-        ensure!(
-            self.ops
-                .count(binding, prompt, check)?
-                .is_some_and(|n| prompt.fits(n)),
-            "Context limit exceeded"
-        );
+        prompt.validate_messages()?;
         let finish = self.ops.generate(binding, prompt, emit, check)?;
         Ok(match &finish {
             Finish::Calls(batch) if !valid_calls(&prompt.tools, &prompt.tool_choice, batch) => {
@@ -106,6 +105,53 @@ impl Runtime {
 }
 
 impl Prompt {
+    // Direct clients supply their own history. Reject invalid roles,
+    // unmatched results and malformed arguments before acquiring a worker.
+    fn validate_messages(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut pending = HashSet::new();
+        for message in &self.messages {
+            let role = message["role"].as_str().context("Missing role")?;
+            ensure!(
+                matches!(role, "system" | "user" | "assistant" | "tool"),
+                "Invalid role"
+            );
+            if let Some(calls) = message.get("tool_calls") {
+                let calls = calls.as_array().context("Expected function calls")?;
+                ensure!(
+                    role == "assistant"
+                        && !calls.is_empty()
+                        && (message["content"].is_null() || message["content"].is_string()),
+                    "Invalid tool message"
+                );
+                for call in calls {
+                    let id = call["id"].as_str().context("Missing call ID")?;
+                    ensure!(!id.is_empty() && seen.insert(id), "Invalid call ID");
+                    pending.insert(id);
+                    let function = &call["function"];
+                    let name = function["name"].as_str().context("Missing function name")?;
+                    ensure!(valid_name(name), "Invalid function name");
+                    let args = &function["arguments"];
+                    ensure!(
+                        args.is_object() || arguments(args).is_some(),
+                        "Invalid function arguments"
+                    );
+                }
+            } else {
+                ensure!(message["content"].is_string(), "Expected text");
+            }
+            if role == "tool" {
+                ensure!(
+                    message["tool_call_id"]
+                        .as_str()
+                        .is_some_and(|id| pending.remove(id)),
+                    "Unmatched function output"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn request(&self, count: bool) -> Result<Option<Vec<u8>>> {
         let bytes = serde_json::to_vec(&(count, self))?;
         // The decode request must fit too. JSON false is one byte longer than true.
@@ -190,6 +236,14 @@ impl Operations {
                     );
                     return Ok(reason);
                 }
+                Output::ContextLimit => {
+                    job.refused_context();
+                    ensure!(
+                        job.next(&mut [], true, check)?.is_none(),
+                        "Data after refusal"
+                    );
+                    bail!("Context limit exceeded")
+                }
                 Output::Count(_) => bail!("Unexpected count"),
             }
         }
@@ -219,4 +273,42 @@ fn counting_refuses_a_prompt_that_cannot_be_sent_for_generation() -> Result<()> 
         None
     );
     Ok(())
+}
+
+#[test]
+fn malformed_direct_histories_never_start_inference() {
+    use serde_json::json;
+    let model = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
+    let runtime = Runtime::new(&std::env::temp_dir().join("unused-boubou-cache"), true);
+    let call = json!({"role":"assistant","tool_calls":[{"id":"abc","function":{"name":"read","arguments":"{}"}}]});
+    let output = json!({"role":"tool","tool_call_id":"abc","content":"value"});
+    for messages in [
+        vec![json!({"role":"caller","content":"hello"})],
+        vec![output.clone()],
+        vec![
+            json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"read","arguments":r#"{"id":1,"id":2}"#}}]}),
+        ],
+        vec![call.clone(), call.clone()],
+        vec![call.clone(), output.clone(), output],
+        vec![
+            json!({"role":"assistant","tool_calls":[{"id":"abc","function":{"name":"read","arguments":"{"}}]}),
+        ],
+    ] {
+        let prompt = Prompt {
+            messages,
+            tools: vec![],
+            tool_choice: "auto".into(),
+            context_tokens: 8192,
+            max_tokens: 128,
+            temperature: 0.,
+            top_p: 1.,
+        };
+        assert!(
+            runtime
+                .generate(model, &prompt, |_| panic!(), &|| panic!(
+                    "admitted malformed input"
+                ))
+                .is_err()
+        );
+    }
 }

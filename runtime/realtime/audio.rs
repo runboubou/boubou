@@ -1,8 +1,21 @@
 //! PCM is native in both directions. Only the transport converts to wire bytes.
-use super::{Settings, settings::Detection};
-use crate::audio::{MAX_TURN_SAMPLES, MIN_TURN_SAMPLES, Resampler};
+use super::{Selection, Settings, settings::Detection};
+use crate::{
+    audio::{MAX_TURN_SAMPLES, MIN_TURN_SAMPLES, Resampler},
+    models::catalog::{Detector, onnx},
+};
+use std::collections::VecDeque;
 
-pub(super) const FRAME: usize = 256;
+// A pending format change can select either 16 or 24 kHz.
+pub(super) const MAX_QUEUED: usize = MAX_TURN_SAMPLES * 3 / 2;
+
+pub(super) fn frame_size(selection: Selection) -> usize {
+    if selection.vad.is_some_and(|b| !b.embedded()) {
+        onnx::WINDOW
+    } else {
+        256
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Downsample(Option<Resampler>);
@@ -29,6 +42,7 @@ impl Downsample {
 }
 
 pub(super) enum Boundary {
+    Check(&'static Detector, Vec<u8>),
     Start(u64),
     End(u64, Vec<i16>),
     Overflow(u64),
@@ -38,7 +52,10 @@ pub(super) enum Boundary {
 pub(super) struct Buffer {
     convert: Downsample,
     detector: earshot::Detector,
-    tail: Vec<i16>,
+    tail: VecDeque<i16>,
+    state: Vec<u8>,
+    scores: std::vec::IntoIter<f32>,
+    deferred: bool,
     samples: Vec<i16>,
     active: bool,
     quiet: usize,
@@ -47,30 +64,37 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
-    pub fn append(&mut self, pcm: Vec<i16>, config: &Settings) -> Vec<Boundary> {
-        let mut events = Vec::new();
-        if let Some(vad) = &config.detect {
-            let mut framed = std::mem::take(&mut self.tail);
-            framed.extend(self.convert.push(pcm, config.input_rate == 24000));
-            let (frames, tail) = framed.as_chunks::<FRAME>();
-            for frame in frames {
-                self.frame(frame, vad, &mut events);
+    pub fn append(&mut self, pcm: Vec<i16>, config: &Settings) -> Option<Boundary> {
+        // Once an unscored buffer overflows, none of its suffix can start
+        // a new turn. Clear, commit or a format reset starts fresh.
+        if self.overflow && !self.active {
+            return None;
+        }
+        let limit = MAX_TURN_SAMPLES as u64 * u64::from(config.input_rate) / 16000;
+        if config.detect.is_some() {
+            if pcm.len() as u64 <= limit {
+                let samples = self.convert.push(pcm, config.input_rate == 24000);
+                if self.tail.len() + samples.len() <= MAX_TURN_SAMPLES + onnx::WINDOW {
+                    self.tail.extend(samples);
+                    return None;
+                }
             }
-            self.tail.extend_from_slice(tail);
-        } else if !self.overflow {
+        } else {
             // At 24 kHz the converter retains a tail until commit. Apply
             // the duration limit to input before that lookahead.
             self.elapsed += pcm.len() as u64;
-            if self.elapsed > MAX_TURN_SAMPLES as u64 * u64::from(config.input_rate) / 16000 {
-                self.overflow = true;
-                self.samples.clear();
-                events.push(Boundary::Overflow(0));
-            } else {
+            if self.elapsed <= limit {
                 self.samples
                     .extend(self.convert.push(pcm, config.input_rate == 24000));
+                return None;
             }
         }
-        events
+        let at = self.elapsed / 16;
+        *self = Self {
+            overflow: true,
+            ..Self::default()
+        };
+        Some(Boundary::Overflow(at))
     }
 
     pub fn trim_idle(&mut self, vad: &Detection) {
@@ -83,44 +107,100 @@ impl Buffer {
         }
     }
 
-    fn frame(&mut self, frame: &[i16; FRAME], vad: &Detection, events: &mut Vec<Boundary>) {
-        let voiced = self.detector.predict_i16(frame) >= vad.threshold;
-        if voiced && !self.active {
-            self.active = true;
-            events.push(Boundary::Start(
-                (self.elapsed - self.samples.len() as u64) / 16,
-            ));
-        }
-        self.elapsed += FRAME as u64;
-        self.samples.extend_from_slice(frame);
-        if !self.active {
-            self.trim_idle(vad);
-            return;
-        }
-        self.quiet = if voiced { 0 } else { self.quiet + FRAME };
-        if self.samples.len() > MAX_TURN_SAMPLES {
-            if !self.overflow {
-                events.push(Boundary::Overflow(self.elapsed / 16));
+    // The samples stay here until their scores arrive. A manual commit
+    // can cancel either model without waiting for it or losing any PCM.
+    pub fn next(&mut self, selection: Selection, vad: &Detection) -> Option<Boundary> {
+        let size = frame_size(selection);
+        while self.tail.len() >= size {
+            let score = if let Some(binding) = selection.vad.filter(|b| !b.embedded()) {
+                let Some(score) = self.scores.next() else {
+                    // Bound the work before the next possible interruption.
+                    let count = (self.tail.len() / size).min(8) * size;
+                    let mut input = std::mem::take(&mut self.state);
+                    input.resize(binding.state_bytes(), 0);
+                    input.extend(
+                        self.tail
+                            .iter()
+                            .take(count)
+                            .copied()
+                            .flat_map(i16::to_le_bytes),
+                    );
+                    return Some(Boundary::Check(binding, input));
+                };
+                score
+            } else {
+                let frame = &self.tail.make_contiguous()[..size];
+                self.detector.predict_i16(frame)
+            };
+            let voiced = score >= vad.threshold;
+            let start = (self.elapsed - self.samples.len() as u64) / 16;
+            self.elapsed += size as u64;
+            self.samples.extend(self.tail.drain(..size));
+            self.quiet = if voiced || !self.active {
+                0
+            } else {
+                self.quiet + size
+            };
+            if voiced {
+                self.deferred = false;
+                if !self.active {
+                    self.active = true;
+                    return Some(Boundary::Start(start));
+                }
             }
-            self.samples.clear();
-            self.overflow = true;
-        }
-        if self.quiet >= vad.silence_duration_ms * 16 {
-            if !self.overflow {
-                events.push(Boundary::End(
-                    self.elapsed / 16,
-                    std::mem::take(&mut self.samples),
-                ));
+            if !self.active {
+                self.trim_idle(vad);
+                continue;
             }
-            self.samples.clear();
-            self.active = false;
-            self.overflow = false;
+            let pause = self.quiet >= vad.silence_duration_ms * 16;
+            if self.overflow || self.samples.len() > MAX_TURN_SAMPLES {
+                let first = !self.overflow;
+                self.samples.clear();
+                self.active = !pause;
+                self.overflow = !pause;
+                if first {
+                    return Some(Boundary::Overflow(self.elapsed / 16));
+                }
+            } else if pause && !self.deferred {
+                if let Some(binding) = selection.turn {
+                    let tail = &self.samples[self.samples.len().saturating_sub(onnx::TAIL)..];
+                    let input = tail.iter().copied().flat_map(i16::to_le_bytes).collect();
+                    return Some(Boundary::Check(binding, input));
+                }
+                return Some(self.end());
+            }
         }
+        None
+    }
+
+    pub fn scored(
+        &mut self,
+        binding: &Detector,
+        state: Vec<u8>,
+        scores: Vec<f32>,
+    ) -> Option<Boundary> {
+        if binding.turn_completion {
+            // One check per pause. A continuation keeps the same turn,
+            // including its pre-roll, until speech resumes and pauses again.
+            self.deferred = scores[0] <= 0.5;
+            if !self.deferred {
+                return Some(self.end());
+            }
+        } else {
+            self.state = state;
+            self.scores = scores.into_iter();
+        }
+        None
+    }
+
+    fn end(&mut self) -> Boundary {
+        self.active = false;
+        Boundary::End(self.elapsed / 16, std::mem::take(&mut self.samples))
     }
 
     pub fn commit(&mut self) -> Result<Vec<i16>, &'static str> {
         let mut input = std::mem::take(self);
-        input.samples.append(&mut input.tail);
+        input.samples.extend(input.tail);
         input.samples.extend(input.convert.finish());
         if input.overflow || input.samples.len() > MAX_TURN_SAMPLES {
             Err("audio_too_long")

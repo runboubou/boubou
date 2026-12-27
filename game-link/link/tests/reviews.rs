@@ -1,14 +1,14 @@
 use super::*;
 
 #[test]
-fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
+fn a_typed_app_reply_requires_negotiation() {
     let mut examples = vectors("v2.json");
     let line = "You told me you like green.";
     let turn = json!({"t":"turn","id":"g1","gen":1,"input":"What color?","state":{},
                       "offered":[],"reply":line});
     for mut plain in [
-        Game::new(talk(), vec![]),
-        Game::with_hello(talk(), vec![], examples["hello"].clone()),
+        Game::new(vec![]),
+        Game::with_hello(vec![], examples["hello"].clone()),
     ] {
         plain.send(turn.clone());
         assert!(plain.runner.inputs.is_empty());
@@ -17,19 +17,9 @@ fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
 
     examples["hello"]["app_reply"] = json!(true);
     let mut game = v2_pending(&examples, vec![]);
-    let detection = game.runner.detection.as_ref().unwrap();
-    assert_eq!(
-        *detection,
-        json!({"type":"server_vad","interrupt_response":false,
-                                  "silence_duration_ms":30000,"create_response":false})
-    );
-    game.runner.events.clear();
-    game.send(turn.clone());
-    assert!(game.runner.inputs.is_empty());
-    let rejected = examples["unconfirmed"].as_array().unwrap().last().unwrap();
-    game.link.runner_event(rejected, game.now);
+    assert!(game.runner.sessions[0]["audio"]["input"]["turn_detection"].is_null());
+    game.step(0);
     let welcome = &game.mail()[0];
-    assert_eq!(welcome["decision_model"], "unavailable");
     assert_eq!(welcome["app_reply"], true);
     game.send(turn.clone());
     game.send(turn);
@@ -45,9 +35,10 @@ fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
 fn missing_or_lost_manual_detection_never_grants_an_automatic_reply() {
     let mut hello = vectors("v2.json")["hello"].clone();
     hello["app_reply"] = json!(true);
-    let mut link = Link::new("m2p7r4tz".into(), talk());
+    let mut link = Link::new("m2p7r4tz".into());
     let now = Instant::now();
     link.read(&format!("{hello}\n"), now);
+    link.activate(|_| false, now);
     let missing = json!({"type":"session.updated","session":{"id":"live"}});
     link.runner_event(&missing, now);
     assert!(link.session().is_none());
@@ -98,18 +89,9 @@ fn one_held_input_needs_release_a_final_transcript_and_its_own_ack() {
     let line = "You said green.";
     decision["review"]["reply"] = json!(line);
     game.send(decision.clone());
-    // A local answer must not leave an unanswered question in the next prompt.
-    assert_eq!(game.runner.events[0]["type"], "conversation.item.deleted");
-    assert_eq!(game.runner.events[0]["item_id"], item);
-    assert!(game.runner.readings.is_empty());
-    for wrong in [
-        json!({"type":"conversation.item.created","item":{"id":item}}),
-        json!({"type":"conversation.item.deleted","item_id":"someone-else"}),
-    ] {
-        game.link.runner_event(&wrong, game.now);
-        game.link.tick(game.now);
-        assert!(game.link.out.runner.is_empty());
-    }
+    // A local answer discards the pending audio before it can enter history.
+    assert_eq!(game.runner.discarded, 1);
+    assert_eq!(game.runner.readings, [line]);
     game.send(decision);
     game.step(0);
     assert_eq!(game.says(), [line]);
@@ -149,7 +131,7 @@ fn a_heard_turn_that_expires_while_paused_reports_the_timeout_once() {
     game.speak(Some("Take the first one."));
     game.now += REPLY_LIMIT + HEARTBEAT;
     game.status(1, true);
-    assert_eq!(game.runner.events[0]["type"], "conversation.item.deleted");
+    assert_eq!(game.runner.discarded, 1);
     game.status(1, false);
     assert_eq!(
         game.link
@@ -226,7 +208,7 @@ fn a_late_transcript_or_review_cannot_cross_a_hold_or_boot() {
     game.now += SILENT + Duration::from_millis(1);
     game.link.tick(game.now);
     assert!(game.link.session().is_none());
-    game.link = Link::new("q5n1c8vy".into(), talk());
+    game.link = Link::new("q5n1c8vy".into());
     game.step(0);
     assert!(game.link.session().is_none());
     assert_eq!(game.mail()[0]["error"]["code"], "not_ready");
@@ -267,7 +249,7 @@ fn a_spoken_call_includes_the_request_before_the_action_even_without_reply_text(
     current.step(0);
     examples["offer"]["gen"] = json!(3);
     current.send(examples["offer"].clone());
-    let mut legacy = Game::new(talk(), vec![FOLLOW_CALL]);
+    let mut legacy = Game::new(vec![FOLLOW_CALL]);
     legacy.status(3, false);
     for mut game in [legacy, current] {
         game.speak(Some("Follow me."));
@@ -332,7 +314,7 @@ fn supplied(kind: &str, line: &str, asked: bool, confirmed: bool) -> Game {
         hello["long_reply"] = json!(true);
     }
     let mut game = Game {
-        link: Link::new("m2p7r4tz".into(), talk()),
+        link: Link::new("m2p7r4tz".into()),
         runner: Runner {
             replies: [FOLLOW_CALL].into(),
             unconfirmed: !confirmed,

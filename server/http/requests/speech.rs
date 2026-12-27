@@ -1,5 +1,17 @@
 use super::*;
-use boubou_runtime::models::catalog::{self, Unsupported};
+pub(super) enum Voice {
+    BuiltIn(&'static catalog::Speech),
+    Private(Arc<boubou_runtime::voices::registry::Registered>),
+}
+
+impl Voice {
+    pub(super) fn active(&self) -> bool {
+        match self {
+            Self::BuiltIn(_) => true,
+            Self::Private(grant) => grant.on(),
+        }
+    }
+}
 
 impl Request<'_, '_> {
     pub(super) fn bad(&self, client: &mut impl Write, field: &str, reason: &str) -> Result<()> {
@@ -24,7 +36,16 @@ impl Request<'_, '_> {
 
     pub(super) fn unsupported(&self, client: &mut impl Write, cause: Unsupported) -> Result<()> {
         match cause {
-            Unsupported::Model => self.option_error(client, "model", MODEL_ERROR.0, MODEL_ERROR.1),
+            Unsupported::Hardware(reason) => self.send(
+                client,
+                "503 Service Unavailable",
+                json!({"error":{
+                    "type":"server_error","code":"runner_unavailable","param":"llm","message":reason
+                }}),
+            ),
+            Unsupported::Model => {
+                self.option_error(client, "model", "unsupported_model", MODEL_ERROR)
+            }
             Unsupported::Backend => {
                 self.option_error(client, "backend", "unsupported_backend", BACKEND_ERROR)
             }
@@ -48,37 +69,36 @@ impl Request<'_, '_> {
                 return self.bad(client, &key, "Specify a non-empty value once.");
             }
         }
-        if backend.is_some() && model.is_none() {
-            return self.bad(client, "model", "A backend requires a model.");
-        }
-        let id = model
-            .as_deref()
-            .unwrap_or(boubou_runtime::models::POCKET_SPEECH_PROFILE);
-        let list = match catalog::speech(id, backend.as_deref()) {
-            Ok(binding) => input::voices(binding.voice),
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Err(Unsupported::Model)
-                if self.files.is_none()
-                    && backend.is_none()
-                    && Model::select("realtime", id).is_some() =>
-            {
-                serde_json::from_str(&crate::host::voices(id, None))?
-            }
+        let Some(id) = model else {
+            return self.bad(client, "model", "Specify a speech model.");
+        };
+        let binding = match catalog::speech(&id, backend.as_deref()) {
+            Ok(binding) => binding,
             Err(cause) => return self.unsupported(client, cause),
         };
-        self.send(client, "200 OK", list)
+        let voices = discovery::voices(binding);
+        self.complete(
+            client,
+            "application/json",
+            binding.backend,
+            &voices.to_string(),
+        )
     }
 
     pub(super) fn speech(&self, mut client: impl Stream, kind: &str, body: &[u8]) -> Result<()> {
-        if !input::json_content(kind) {
+        if !kind
+            .split(';')
+            .next()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+        {
             return self.bad(
                 &mut client,
                 "Content-Type",
                 "Use application/json for speech.",
             );
         }
-        let mut data = match fields(body) {
-            Ok((data, None)) => data,
+        let data = match parse_json(body) {
+            Ok((data, None)) if data.is_object() => data,
             Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
             _ => return self.bad(&mut client, "body", "Expected a JSON object."),
         };
@@ -92,16 +112,7 @@ impl Request<'_, '_> {
                 "Provide the text to read as a string.",
             );
         };
-        if (model == CLONER || !cfg!(all(target_os = "macos", target_arch = "aarch64")))
-            && !input::valid_text(text)
-        {
-            return self.bad(
-                &mut client,
-                "input",
-                "Provide between 1 and 4096 characters.",
-            );
-        };
-        for name in ["backend", "voice"] {
+        for name in ["backend", "voice", "language"] {
             if data
                 .get(name)
                 .is_some_and(|value| value.as_str().is_none_or(|s| s.trim().is_empty()))
@@ -109,34 +120,35 @@ impl Request<'_, '_> {
                 return self.bad(&mut client, name, "Specify a non-empty string.");
             }
         }
-        if self.files.is_none() && model == CLONER && Model::select("speech", CLONER).is_some() {
-            if data.get("backend").is_some() {
-                return self.unsupported(&mut client, Unsupported::Backend);
-            }
-            let voice = data["voice"]
-                .as_str()
-                .and_then(|id| self.runtime.voices.get(id, self.field("Boubou-Voice-Key")?));
-            let Some(grant) = voice.filter(|_| self.access == Access::Key) else {
-                return Refusal::VoiceAccessDenied.send(&mut client, self.cors, false);
+        let backend = data["backend"].as_str();
+        let named = data["voice"].as_str();
+        let voice =
+            match catalog::speech(model, backend).and_then(|binding| binding.with_voice(named)) {
+                Ok(binding) => Voice::BuiltIn(binding),
+                Err(Unsupported::Model) if self.desk.files.is_none() => {
+                    let binding = match catalog::reference(model, backend) {
+                        Ok(binding) => binding,
+                        Err(error) => return self.unsupported(&mut client, error),
+                    };
+                    let grant = named.filter(|_| self.access == Access::Key).and_then(|id| {
+                        self.desk
+                            .runtime
+                            .voices
+                            .get(id, self.field("Boubou-Voice-Key")?)
+                    });
+                    let Some(grant) = grant.filter(|voice| voice.binding == binding) else {
+                        return Refusal::VoiceAccessDenied.send(&mut client, self.cors, false);
+                    };
+                    Voice::Private(grant)
+                }
+                Err(error) => return self.unsupported(&mut client, error),
             };
-            data["model"] = MODEL.into();
-            return self.post(
-                client,
-                Model::PrivateVoice,
-                &serde_json::to_vec(&data)?,
-                kind,
-                Some(grant),
-            );
-        }
-        let binding = match catalog::speech(model, data["backend"].as_str())
-            .and_then(|binding| binding.with_voice(data["voice"].as_str()))
-        {
-            Ok(binding) => binding,
-            Err(error) => return self.unsupported(&mut client, error),
-        };
         for (key, value) in data.as_object().unwrap() {
             let valid = match key.as_str() {
                 "model" | "backend" | "input" | "voice" => true,
+                "language" => {
+                    matches!(&voice, Voice::BuiltIn(b) if b.languages().any(|code| code == value))
+                }
                 "stream" => value.is_boolean(),
                 "response_format" => matches!(value.as_str(), Some("wav" | "pcm")),
                 "stream_format" => value == "audio",
@@ -148,28 +160,13 @@ impl Request<'_, '_> {
                 return self.bad(&mut client, key, "Unsupported speech option or value.");
             }
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            self.native_speech(
-                &mut client,
-                binding,
-                text,
-                data["response_format"] != "pcm",
-                data["stream"] == true,
-            )
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            data["model"] = MODEL.into();
-            data["voice"] = binding.voice.into();
-            data.as_object_mut().unwrap().remove("backend");
-            self.post(
-                client,
-                Model::Speech(binding),
-                &serde_json::to_vec(&data)?,
-                kind,
-                None,
-            )
-        }
+        self.native_speech(
+            &mut client,
+            voice,
+            text,
+            data["language"].as_str(),
+            data["response_format"] != "pcm",
+            data["stream"] == true,
+        )
     }
 }

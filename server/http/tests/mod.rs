@@ -1,13 +1,14 @@
+#[cfg(unix)]
+mod editor;
 mod headers;
+#[cfg(unix)]
 mod keys;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native;
 mod openapi;
+#[cfg(unix)]
+mod policy;
 mod selection;
 mod shared;
-
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-use super::fixed::tests::{RUNNER_KEY, VOICES, fixed_post, local, loopback, offers, release_queue};
 use super::*;
 
 /// A cache folder of this test's own.
@@ -18,70 +19,51 @@ pub(super) fn cache() -> std::path::PathBuf {
 }
 
 /// Every operation, with no model files and no download of any.
-fn local_service(cache: &Path) -> Service {
-    Service::Local(Arc::new(boubou_runtime::Runtime::new(cache, true)), None)
+fn local_service(cache: &Path) -> Arc<Runtime> {
+    Arc::new(Runtime::new(cache, true))
 }
 
-pub(super) const ROBOT: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 7);
+fn offline(cache: &Path) -> Door {
+    Door::open(&Options::loopback(0), cache, local_service(cache)).unwrap()
+}
+
+#[cfg(unix)]
 const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
 
-/// Serves over loopback sockets. Only the two addresses normally reported by the accepted
-/// socket stand in for a private LAN.
-pub(super) fn at_lan(
-    cache: &Path,
-    service: Service,
-    require_key: bool,
-    headless: bool,
-) -> (Door, String) {
+/// The TCP sockets stay on loopback. Only the addresses reported by accept stand in for a LAN.
+#[cfg(unix)]
+fn at_lan(cache: &Path) -> Door {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let key = super::key(cache, false).unwrap();
-    let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
     let accept = |stream: TcpStream, desk: &Arc<Desk>| {
         let local = SocketAddr::from((LAN, stream.local_addr()?.port()));
-        accept_from(stream, ROBOT.into(), local, desk)
+        let robot = Ipv4Addr::new(192, 168, 1, 7);
+        accept_from(stream, robot.into(), local, desk)
     };
-    let tls = Some(identity(cache, LAN, None).unwrap());
-    let links = plain_links(link.clone());
-    let door = Door::listen(
-        listener,
-        cache,
-        key,
-        require_key,
-        tls,
-        service,
-        accept,
-        headless,
-        links,
-        Ink::default(),
-    )
-    .unwrap();
-    (door, link)
+    let desk = Arc::new(Desk {
+        key: credentials::key(cache).unwrap(),
+        identity: Some(credentials::identity(cache, LAN, None).unwrap()),
+        editor: None,
+        runtime: local_service(cache),
+        require_key: false,
+        files: None,
+        closing: Arc::default(),
+        connections: AtomicUsize::new(0),
+        working: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+    });
+    Door::listen(vec![listener], desk, String::new(), accept, None).unwrap()
 }
 
-/// Links to a door that a test listens with, reached only at `here`.
-pub(super) fn plain_links(here: String) -> Links {
-    Links {
-        here,
-        network: None,
-        fallback: None,
-        api_here: String::new(),
-        api_elsewhere: String::new(),
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        guide: Guide::default(),
-    }
-}
-
-pub(super) fn lan_tls(
-    cache: &Path,
-    link: &str,
-) -> StreamOwned<rustls::ClientConnection, TcpStream> {
+#[cfg(unix)]
+fn lan_tls(cache: &Path, link: &str) -> StreamOwned<rustls::ClientConnection, TcpStream> {
     let root = fs::read(cache.join(format!("serve/{LAN}/certificate.der"))).unwrap();
     let port = address(link).parse::<SocketAddr>().unwrap().port();
     client(&root, IpAddr::from(LAN).into(), port)
 }
 
 /// A TLS client that trusts only `root` and asks for `name`.
-pub(super) fn client(
+#[cfg(unix)]
+fn client(
     root: &[u8],
     name: rustls::pki_types::ServerName<'static>,
     port: u16,
@@ -99,7 +81,7 @@ pub(super) fn client(
     StreamOwned::new(session, stream)
 }
 
-pub(super) fn request(link: &str, text: &str) -> String {
+fn request(link: &str, text: &str) -> String {
     let stream = TcpStream::connect(address(link)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -107,7 +89,7 @@ pub(super) fn request(link: &str, text: &str) -> String {
     exchange(stream, text)
 }
 
-pub(super) fn exchange(mut stream: impl Stream, text: &str) -> String {
+fn exchange(mut stream: impl Stream, text: &str) -> String {
     // A refused request may be cut off while it is still being written.
     let _ = stream.write_all(text.as_bytes());
     let mut response = String::new();
@@ -115,24 +97,43 @@ pub(super) fn exchange(mut stream: impl Stream, text: &str) -> String {
     response
 }
 
-pub(super) fn address(link: &str) -> &str {
+fn address(link: &str) -> &str {
     link.split('/').nth(2).unwrap()
 }
 
-pub(super) fn key(link: &str) -> &str {
+fn key(link: &str) -> &str {
     link.split('#').nth(1).unwrap()
 }
 
-pub(super) fn api_error(response: &str, status: u16, code: &str) {
+fn multipart(name: &str, fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (field, value) in fields {
+        write!(
+            body,
+            "--x\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n"
+        )
+        .unwrap();
+    }
+    write!(
+        body,
+        "--x\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"sample\"\r\n\r\n"
+    )
+    .unwrap();
+    body.extend_from_slice(file);
+    body.extend_from_slice(b"\r\n--x--\r\n");
+    body
+}
+
+fn api_error(response: &str, status: u16, code: &str) {
     let (head, _) = response.split_once("\r\n\r\n").unwrap();
     assert!(head.contains("Access-Control-Allow-Origin: *"));
     assert!(head.contains(
-        "Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
+        "Access-Control-Expose-Headers: Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
     ));
     api_refusal(response, status, code);
 }
 
-pub(super) fn api_refusal(response: &str, status: u16, code: &str) {
+fn api_refusal(response: &str, status: u16, code: &str) {
     assert!(
         response.starts_with(&format!("HTTP/1.1 {status} ")),
         "{response}"
@@ -153,7 +154,6 @@ pub(super) fn api_refusal(response: &str, status: u16, code: &str) {
             401 => "authentication_error",
             403 => "permission_error",
             409 => "conflict_error",
-            429 => "rate_limit_error",
             500.. => "server_error",
             _ => "invalid_request_error",
         }
@@ -162,5 +162,18 @@ pub(super) fn api_refusal(response: &str, status: u16, code: &str) {
     assert_eq!(error.get("param"), Some(&serde_json::Value::Null));
 }
 
-pub(super) const UPGRADE: &str = "Host: localhost\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\
+const UPGRADE: &str = "Host: localhost\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\
                        Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+fn silence(hz: u32, seconds: u32) -> Vec<u8> {
+    let bytes = hz * seconds * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(hz.to_le_bytes());
+    wav.extend((hz * 2).to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data");
+    wav.extend(bytes.to_le_bytes());
+    wav.resize(44 + bytes as usize, 0);
+    wav
+}

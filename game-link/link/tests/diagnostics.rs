@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn malformed_ask_values_do_not_appear_in_diagnostics() {
-    let mut game = Game::new(talk(), vec![]);
+    let mut game = Game::new(vec![]);
     let mut invalid = ask("a");
     invalid["input"] = json!(720913);
     game.send(invalid);
@@ -24,28 +24,10 @@ fn a_broken_rule_names_its_field_and_never_quotes_the_message() {
             Some("reply"),
         ),
     ] {
-        let fault = Message::parse_for(&line(body), 2).unwrap_err();
+        let fault = Message::parse(&line(body)).unwrap_err();
         assert_eq!(fault.field, field, "{body}");
         assert!(!format!("{fault:?} {fault}").contains("zq"), "{fault}");
     }
-}
-
-/// The runner's own sentence, so a new wording there cannot silently hide the author's line.
-fn too_long_message(tool: &str, tokens: &str, limit: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engines/boubou_decision.py");
-    let source = fs::read_to_string(path).unwrap();
-    let (_, call) = source.split_once("super().__init__(").unwrap();
-    let (call, _) = call.split_once(")\n").unwrap();
-    call.lines()
-        .map(|part| {
-            part.trim()
-                .trim_start_matches('f')
-                .trim_matches(['\'', '"'])
-        })
-        .collect::<String>()
-        .replace("{tool}", tool)
-        .replace("{tokens}", tokens)
-        .replace("{limit}", limit)
 }
 
 /// Fails the current reply as the runner does: an error without an ID, then the failed end.
@@ -62,69 +44,18 @@ fn fail_reply(game: &mut Game, code: &str, param: &str, message: &str) {
 }
 
 #[test]
-fn a_description_too_long_for_the_decision_model_is_named_to_the_author() {
-    let offered = Reply {
-        tools: ALL,
-        ..text_reply("")
-    };
-    let line = "The decision model reads at most 64 tokens of a tool's name and description. \
-                \"follow\" takes 66, so turns that offer it can fail. Shorten its description.";
-    let message = too_long_message("follow", "66", "64");
-    let fitting = Reply {
-        tools: &["wait"],
-        text: "",
-        calls: &[("c1", "wait", "{}")],
-    };
-    let replies = vec![Reply { ..offered }, Reply { ..offered }, fitting];
-    let mut game = Game::new(talk(), replies);
-    game.status(0, false);
-    notes(&mut game);
-    for (id, r#gen, expected) in [("g1", 1, vec![line, LOST]), ("g2", 2, vec![LOST])] {
-        game.turn(id, r#gen, "Hello.");
-        fail_reply(&mut game, "invalid_value", "response.tools", &message);
-        assert_eq!(notes(&mut game), expected, "the screen gets it once");
-        assert_eq!(game.says().len() as u64, r#gen, "the turn still fails");
-        assert!(!game.mail().iter().any(|m| m["t"] == "act"));
-    }
-    let log = &game.link.out.log;
-    assert_eq!(log.iter().filter(|l| l.ends_with(line)).count(), 2);
-    assert!(!log.iter().any(|l| l.contains("Shorten the name")));
-    // The same conversation goes on with a turn that leaves the long tool out.
-    game.send(json!({"t":"turn", "id":"g3", "gen":3, "input":"Wait here.", "state":{}, "offered":["wait"]}));
-    game.step(0);
-    let act = game.mail().into_iter().find(|m| m["t"] == "act").unwrap();
-    assert_eq!(act["name"], "wait");
-    assert!(notes(&mut game).is_empty());
-
-    // The runner can also refuse the request before it creates a response.
-    let mut game = Game::new(talk(), vec![offered]);
-    game.status(0, false);
-    notes(&mut game);
-    game.turn("g1", 1, "Hello.");
-    let request = game.runner.events[0]["response"]["metadata"]["boubou_request"].clone();
-    game.runner.events.clear();
-    game.link.runner_event(
-        &json!({"type":"error","error":{"type":"invalid_request_error","event_id":request,
-            "code":"invalid_value","param":"response.tools","message":message}}),
-        game.now,
-    );
-    assert_eq!(notes(&mut game), [line, LOST]);
-    assert_eq!(game.says().len(), 1);
-}
-
-#[test]
 fn a_lost_reply_is_told_after_its_words_unless_the_player_moved_on() {
     for (how, words, told) in [
         ("failed", true, true),
         ("rejected", false, true),
-        ("late", false, true),
+        ("late", true, true),
         ("cancelled", false, false),
     ] {
         let reply = Reply {
             tools: ALL,
             ..text_reply("Partial.")
         };
-        let mut game = Game::new(talk(), vec![reply]);
+        let mut game = Game::new(vec![reply]);
         game.status(0, false);
         game.turn("g1", 1, "Hello.");
         let mut events = std::mem::take(&mut game.runner.events);
@@ -159,79 +90,35 @@ fn a_lost_reply_is_told_after_its_words_unless_the_player_moved_on() {
 }
 
 #[test]
-fn other_runner_errors_stay_private() {
-    let message = |tool, tokens, limit| too_long_message(tool, tokens, limit);
-    let good = message("follow", "66", "64");
-    for (code, param, message) in [
-        ("invalid_value", "response", good.clone()),
-        ("decision_model_unavailable", "response.tools", good.clone()),
-        ("invalid_value", "response.tools", "PRIVATE".into()),
-        // Not offered in this turn, and not a name an app can offer.
-        (
-            "invalid_value",
-            "response.tools",
-            message("PRIVATE", "66", "64"),
-        ),
-        (
-            "invalid_value",
-            "response.tools",
-            message("follow\u{1b}[J", "66", "64"),
-        ),
-        (
-            "invalid_value",
-            "response.tools",
-            message("follow", "PRIVATE", "64"),
-        ),
-        (
-            "invalid_value",
-            "response.tools",
-            message("follow", "64", "64"),
-        ),
-        (
-            "invalid_value",
-            "response.tools",
-            message("follow", "6.6", "64"),
-        ),
-        (
-            "invalid_value",
-            "response.tools",
-            message("follow", "99999999999", "64"),
-        ),
-        ("invalid_value", "response.tools", good + " PRIVATE 7"),
-    ] {
+fn runner_errors_stay_private() {
+    for param in ["response", "response.tools"] {
         let reply = Reply {
             tools: ALL,
             ..text_reply("")
         };
-        let mut game = Game::new(talk(), vec![reply]);
+        let mut game = Game::new(vec![reply]);
         game.status(0, false);
         notes(&mut game);
         game.turn("g1", 1, "Hello.");
-        fail_reply(&mut game, code, param, &message);
-        assert_eq!(notes(&mut game), [LOST], "{message}");
+        fail_reply(&mut game, "invalid_value", param, "PRIVATE");
+        assert_eq!(notes(&mut game), [LOST]);
         let log = &game.link.out.log;
         assert!(
             log.iter()
-                .any(|l| l.ends_with("The runner reported an error."))
+                .any(|l| l.ends_with("The session reported an error."))
         );
-        assert!(
-            !log.iter()
-                .any(|l| l.contains("PRIVATE") || l.contains("decision model"))
-        );
+        assert!(!log.iter().any(|l| l.contains("PRIVATE")));
         assert_eq!(game.says().len(), 1, "the turn still fails");
     }
 }
 
 #[test]
 fn a_report_bundles_the_turns_mods_and_game_log_without_the_user_name() {
-    let mut game = Game::new(
-        talk(),
-        vec![Reply {
-            tools: ALL,
-            text: "Hi.",
-            calls: &[],
-        }],
-    );
+    let mut game = Game::new(vec![Reply {
+        tools: ALL,
+        text: "Hi.",
+        calls: &[],
+    }]);
     game.status(0, false);
     game.turn("g1", 1, "Hello.");
     game.step(100);
@@ -257,7 +144,7 @@ fn a_report_bundles_the_turns_mods_and_game_log_without_the_user_name() {
     let bundle = game.link.bundle(&report, &mailbox);
     for part in [
         "She froze; <user> here, my files are in ~/Games",
-        "qwen3.5-9b",
+        "Qwen3.5-4B-Q4_K_M",
         "Mods (2): ExampleMod, MapPack",
         "Hello.",
         "Hi.",

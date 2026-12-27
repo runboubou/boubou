@@ -1,5 +1,6 @@
 // Actual output device, silent mono PCM. Never open the microphone in CI.
 #include "../../../game-link/macos/audio/playback.m"
+#include "../../../game-link/macos/audio/input.m"
 
 static void require(BOOL pass, const char *message) {
     if (!pass) {
@@ -12,8 +13,34 @@ static void waitFor(double seconds) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
 
+// Feed the callback directly. The third packet starts after release
+// when a 40 ms gap separates it from the first two 20 ms packets.
+static void releaseAfterGap(bool gap) {
+    BouCapture *mic = [BouCapture new];
+    mic->stopping = true; // No live queue to re-enqueue on.
+    mic->limit = 960;
+    mic->samples = calloc(mic->limit, sizeof(int16_t));
+    mic->began = mach_absolute_time() - [AVAudioTime hostTimeForSeconds:0.1];
+    mic->through = mic->began + [AVAudioTime hostTimeForSeconds:0.06];
+    for (int i = 0; i < 3; i++) {
+        bool late = gap && i == 2;
+        int16_t data[320];
+        for (int j = 0; j < 320; j++) data[j] = late ? 2 : 1;
+        AudioQueueBuffer buffer = { sizeof data, data, sizeof data };
+        AudioTimeStamp stamp = { .mFlags = kAudioTimeStampHostTimeValid,
+            .mHostTime = mic->began + [AVAudioTime hostTimeForSeconds:late ? 0.08 : 0.02 * i] };
+        capture((__bridge void *)mic, NULL, &buffer, &stamp, 0, NULL);
+    }
+    int16_t output[960];
+    size_t count = heldSamples(mic, output);
+    require(!mic->failed && count > 0 && (gap || count == 960), "lost a continuous hold");
+    for (size_t i = 0; i < count; i++) require(output[i] == 1, "captured post-release speech");
+}
+
 int main(void) {
     @autoreleasepool {
+        releaseAfterGap(false);
+        releaseAfterGap(true);
         void *handle = bou_speaker_new();
         require(handle != NULL, "could not start the speaker");
         int16_t silence[480] = {0};

@@ -129,7 +129,7 @@ fn a_sentence_can_play_before_generation_and_synthesis_end_without_replaying_a_t
     d.idle();
     let events = d.finish(&generate, ResultPart::Text(" Two".into()));
     find(&events, "response.output_audio_transcript.delta");
-    let (voice, Work::Speak(line)) = d.job() else {
+    let (voice, Work::Speak(_, _, line)) = d.job() else {
         panic!("expected the first sentence")
     };
     assert_eq!(line, "One.");
@@ -243,7 +243,7 @@ fn isolated_reading_background_ask_and_incomplete_replies_stay_out_of_the_next_p
     let d = Driver::new(Mode::Game, all());
     d.insert("ordinary");
     d.send(json!({"type":"boubou.link.speak","text":"An exact line.","event_id":"ask"}));
-    let (voice, Work::Speak(line)) = d.job() else {
+    let (voice, Work::Speak(_, _, line)) = d.job() else {
         panic!("expected speech only")
     };
     assert_eq!(line, "An exact line.");
@@ -280,11 +280,30 @@ fn terminating_a_whole_word_at_its_boundary_keeps_that_word() {
 }
 
 #[test]
+fn interrupted_audio_keeps_completed_words_without_requiring_spaces() {
+    for (line, prefix) in [
+        ("今天早上天气很好", "今天早上"),
+        ("今日は外で遊ぼう", "今日は外"),
+    ] {
+        let mut playback = history::Playback::new(24000);
+        playback.sentences.push((line.into(), 48000));
+        playback.samples = 48000;
+        assert_eq!(playback.heard(1000), prefix);
+        assert_eq!(playback.heard(2000), line);
+        playback.samples = 24000;
+        playback.unfinished();
+        assert_eq!(playback.heard(1000), prefix);
+        assert_eq!(playback.heard(u64::MAX), prefix);
+        assert_eq!(playback.heard(0), "");
+    }
+}
+
+#[test]
 fn a_closing_symbol_alone_does_not_start_a_second_speech_job() {
     let d = Driver::new(Mode::Public, all());
     let (g, _) = d.begin(json!({}));
     d.finish(&g, ResultPart::Text("Hello! 😊".into()));
-    let (voice, Work::Speak(line)) = d.job() else {
+    let (voice, Work::Speak(_, _, line)) = d.job() else {
         panic!()
     };
     assert_eq!(line, "Hello!");
@@ -302,14 +321,14 @@ fn long_unpunctuated_speech_respects_the_synthesizer_limit_and_keeps_all_text() 
     let line = format!("{words}remaining words");
     d.finish(&g, ResultPart::Text(words.clone()));
     d.finish(&g, ResultPart::Text("remaining words".into()));
-    let (first, Work::Speak(part)) = d.job() else {
+    let (first, Work::Speak(_, _, part)) = d.job() else {
         panic!()
     };
     assert_eq!(part, words.trim());
     d.finish(&g, ResultPart::Finished(Finish::Stop));
     d.finish(&first, ResultPart::Pcm(vec![1; 24000]));
     d.finish(&first, ResultPart::Spoken);
-    let (second, Work::Speak(part)) = d.job() else {
+    let (second, Work::Speak(_, _, part)) = d.job() else {
         panic!()
     };
     assert_eq!(part, "remaining words");
@@ -324,14 +343,14 @@ fn a_symbol_between_sentences_does_not_discard_the_last_sentence() {
     let d = Driver::new(Mode::Public, all());
     let (g, _) = d.begin(json!({}));
     d.finish(&g, ResultPart::Text("First. 😊! Last line.".into()));
-    let (first, Work::Speak(line)) = d.job() else {
+    let (first, Work::Speak(_, _, line)) = d.job() else {
         panic!()
     };
     assert_eq!(line, "First.");
     d.finish(&g, ResultPart::Finished(Finish::Stop));
     d.finish(&first, ResultPart::Pcm(vec![1; 24000]));
     assert!(d.finish(&first, ResultPart::Spoken).is_empty());
-    let (last, Work::Speak(line)) = d.job() else {
+    let (last, Work::Speak(_, _, line)) = d.job() else {
         panic!()
     };
     assert_eq!(line, "Last line.");
@@ -500,4 +519,37 @@ fn cancelling_between_item_events_pairs_the_markers_without_delivering_a_delta()
     }
     let (_, next) = d.begin(json!({}));
     assert!(next.messages.is_empty());
+}
+
+#[test]
+fn game_cancellation_settles_queued_requests_before_any_output_is_published() {
+    for kind in ["response.create", "boubou.link.speak"] {
+        for cancel in ["response.cancel", "boubou.link.hold"] {
+            let d = Driver::new(Mode::Game, all());
+            d.send(user("pending"));
+            d.send(json!({"type":kind,"event_id":"queued","text":"A line."}));
+            let events = d.send(json!({"type":cancel,"event_id":"fresh"}));
+            let error = &find(&events, "error")["error"];
+            assert_eq!(error["event_id"], "queued");
+            assert_eq!(error["code"], "response_cancelled");
+            find(&d.count(24), "conversation.item.created");
+            d.idle();
+        }
+    }
+}
+
+#[test]
+fn an_unread_game_response_is_cancelled_by_request_without_a_phantom_response() {
+    let d = Driver::new(Mode::Game, all());
+    d.session
+        .send(json!({"type":"boubou.link.speak","text":"A line.","event_id":"old"}))
+        .unwrap();
+    let (ticket, _) = d.job();
+    let events = d.cancel();
+    assert_eq!(events.len(), 1);
+    let error = &find(&events, "error")["error"];
+    assert_eq!(error["code"], "response_cancelled");
+    assert_eq!(error["event_id"], "old");
+    assert!(ticket.load(Ordering::Acquire));
+    assert!(d.finish(&ticket, ResultPart::Pcm(vec![1; 100])).is_empty());
 }

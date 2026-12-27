@@ -1,13 +1,13 @@
 {
-  "about": "A v2 game chooses the tool of a turn without the decision model. One typed turn names a function and the next one allows none. Ordinary turns keep native selection.",
+  "about": "A v2 game chooses a tool for one turn. One typed turn names a function and the next one allows none. Ordinary turns keep native selection.",
   "steps": [
     {
       "ms": 0,
       "side": "game",
       "file": "to_boubou.txt",
-      "why": "The game opens an epoch. It asks to choose the tool of a turn, but not for the decision model.",
+      "why": "The game opens an epoch. It asks to choose the tool of a turn.",
       "rewrite": [
-        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "turn_tool_choice": true}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "turn_tool_choice": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -23,7 +23,7 @@
       "file": "to_game.json",
       "why": "The welcome confirms turn_tool_choice with native selection.",
       "replace": [
-        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "turn_tool_choice": true}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "turn_tool_choice": true, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {

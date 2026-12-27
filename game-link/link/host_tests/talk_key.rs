@@ -22,7 +22,7 @@ fn desktop_key_does_not_refresh_heartbeat() {
 
 #[test]
 fn desktop_key_barriers_invalidate_queued_and_claimed_reports() {
-    for barrier in ["ack", "generation", "decision", "clock"] {
+    for barrier in ["ack", "generation", "voice", "clock"] {
         for claimed in [false, true] {
             let mut f = DesktopKeyFixture::new();
             let (_, earliest, press, _) = key_times(f.sample);
@@ -43,19 +43,11 @@ fn desktop_key_barriers_invalidate_queued_and_claimed_reports() {
                     }
                     app(
                         &f.mailbox,
-                        2,
                         [first, status("k3h9x0qa", f.next_s + 1, welcome)],
                     );
                     f.game.tick_with(&mut f.host, false).unwrap();
                 }
-                "decision" => {
-                    let epoch = f.game.link.epoch.as_mut().unwrap();
-                    epoch.request_decision(
-                        DecisionStatus::Enabled,
-                        &mut Out::default(),
-                        Instant::now(),
-                    );
-                }
+                "voice" => f.game.offer_desktop_voice(|_| false),
                 "clock" => {
                     let epoch = f.game.link.epoch.as_mut().unwrap();
                     let mut offset = f.sample;
@@ -123,11 +115,9 @@ fn a_refused_key_tells_a_closed_desktop_from_a_missed_comparison() {
         matches!(refusal, Refusal::Report { lower, upper, .. } if lower < 0.0 && upper > 0.0),
         "{refusal}"
     );
-    // The pending write closes the key, although the clock is armed again.
-    let epoch = f.game.link.epoch.as_mut().unwrap();
-    epoch.request_decision(DecisionStatus::Enabled, &mut Out::default(), Instant::now());
-    assert!(epoch.key_matcher.armed());
-    assert_eq!(refused(&mut f, earliest, press), Refusal::Closed);
+    // A new welcome fences input until the app acknowledges it.
+    f.game.offer_desktop_voice(|_| false);
+    assert_eq!(refused(&mut f, earliest, press), Refusal::Unarmed);
     f.game.link.epoch.as_mut().unwrap().hard_fence_key();
     assert_eq!(refused(&mut f, earliest, press), Refusal::Unarmed);
 }
@@ -135,7 +125,7 @@ fn a_refused_key_tells_a_closed_desktop_from_a_missed_comparison() {
 #[test]
 fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
     let mailbox = Mailbox::new();
-    let (mut game, mut host, stage) = staged(&mailbox, 2);
+    let (mut game, mut host, stage) = staged(&mailbox);
     let sample = past_key_sample();
     game.link.epoch.as_mut().unwrap().staged_key_sample = Some(sample);
     assert!(stage.replace());
@@ -143,7 +133,6 @@ fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
     let (up, earliest, press, at) = key_times(sample);
     app(
         &mailbox,
-        2,
         [
             status("k3h9x0qa", 3, s),
             json!({"e": "k3h9x0qa", "s": 4, "t": "key", "up": up, "at": at}),
@@ -161,7 +150,6 @@ fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
     assert!(game.claim_talk_key(Some(earliest), press, None).is_some());
     app(
         &mailbox,
-        2,
         [json!({"e": "k3h9x0qa", "s": 4, "t": "key", "up": up, "at": at})],
     );
     game.tick_with(&mut host, false).unwrap();
@@ -402,14 +390,14 @@ fn desktop_key_requires_preceding_ack_and_is_consumed_once() {
         let status = status("k3h9x0qa", status_s, s);
         let key = json!({"e": "k3h9x0qa", "s": key_s, "t": "key", "up": up, "at": at});
         if status_first {
-            app(&mailbox, 2, [status, key.clone()]);
+            app(&mailbox, [status, key.clone()]);
         } else {
-            app(&mailbox, 2, [key.clone(), status]);
+            app(&mailbox, [key.clone(), status]);
         }
         game.tick_with(&mut host, false).unwrap();
         let claim = game.claim_talk_key(Some(earliest), press, None);
         assert_eq!(claim.is_some(), status_first);
-        app(&mailbox, 2, [key]);
+        app(&mailbox, [key]);
         game.tick_with(&mut host, false).unwrap();
         assert_eq!(game.claim_talk_key(Some(earliest), press, None), None);
     }
@@ -420,22 +408,15 @@ const RIGHT_CTRL: Button = Button::Key(157);
 #[test]
 fn an_app_that_asks_names_changes_and_withdraws_its_talk_key() {
     let side = Button::Mouse(4);
-    for (asks, named) in [
-        (true, Some(RIGHT_CTRL)),
-        (true, Some(side)),
-        (true, None),
-        (false, Some(side)),
-        (false, None),
-    ] {
+    for named in [Some(RIGHT_CTRL), Some(side), None] {
         let mailbox = Mailbox::new();
         let mut greeting = hello("k3h9x0qa");
-        if asks {
-            greeting["named_key"] = json!(true);
-        }
+        greeting["named_key"] = json!(true);
         let (mut game, _host, s) = connected_by(&mailbox, true, greeting);
         let name = |game: &mut Game, seq, named: Option<Button>| {
             let mut line = status("k3h9x0qa", seq, s);
             line["v"] = json!(2);
+            line.as_object_mut().unwrap().remove("talk_key");
             if let Some(named) = named {
                 line["talk_key"] = json!(named);
             }
@@ -452,8 +433,7 @@ fn an_app_that_asks_names_changes_and_withdraws_its_talk_key() {
         assert!(matcher.report(5, up, at, desktop::key::Sample::now().unwrap()));
 
         name(&mut game, 6, named);
-        // Without the request it stays Right Ctrl.
-        let counts = if asks { named } else { Some(RIGHT_CTRL) };
+        let counts = named;
         assert_eq!(game.talk_until().map(|(_, named, _)| named), counts);
         // Speech and reports of the last key end with it.
         let same = counts == Some(RIGHT_CTRL);
@@ -466,57 +446,54 @@ fn an_app_that_asks_names_changes_and_withdraws_its_talk_key() {
 
 #[test]
 fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
-    for version in [1, 2] {
-        let mailbox = Mailbox::new();
-        let (mut game, mut host) = waiting(&mailbox);
-        let app = |mut line: Value| {
-            line["v"] = json!(version);
-            mailbox.app(&[line]);
-        };
-        let mut greeting = hello("k3h9x0qa");
-        if version == 2 {
-            greeting["talk_key"] = json!(true);
-        }
-        app(greeting);
-        game.tick_with(&mut host, false).unwrap();
-        assert_eq!(game.talk_until(), None);
-        // The game is live, but has been told to wait.
-        app(status("k3h9x0qa", 2, 1));
-        game.tick_with(&mut host, false).unwrap();
-        assert!(game.eligible());
-        assert_eq!(game.connected_app(), None);
-        assert_eq!(game.talk_until(), None);
+    let mailbox = Mailbox::new();
+    let (mut game, mut host) = waiting(&mailbox);
+    let app = |mut line: Value| {
+        line["v"] = json!(VERSION);
+        mailbox.app(&[line]);
+    };
+    let mut greeting = hello("k3h9x0qa");
+    greeting["talk_key"] = json!(true);
+    greeting["named_key"] = json!(true);
+    app(greeting);
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.talk_until(), None);
+    // The game is live, but has been told to wait.
+    app(status("k3h9x0qa", 2, 1));
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.eligible());
+    assert_eq!(game.connected_app(), None);
+    assert_eq!(game.talk_until(), None);
 
-        // The session is being set up.
-        host.loading = false;
-        game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
+    // The session is being set up.
+    host.loading = false;
+    game.activate(|_| true);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.linked() && game.configuring());
+    assert_eq!(game.talk_until(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while game.configuring() {
         game.tick_with(&mut host, false).unwrap();
-        assert!(game.linked() && game.configuring());
-        assert_eq!(game.talk_until(), None);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while game.configuring() {
-            game.tick_with(&mut host, false).unwrap();
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // The game can read the ready welcome, but its latest status does not answer it.
-        let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
-        let s = ready["s"].as_u64().unwrap();
-        app(status("k3h9x0qa", 3, s - 1));
-        game.tick_with(&mut host, false).unwrap();
-        assert!(game.linked() && game.eligible() && !game.configuring());
-        assert_eq!(game.talk_until(), None);
-
-        app(status("k3h9x0qa", 4, s));
-        game.tick_with(&mut host, false).unwrap();
-        let epoch = game.link.epoch.as_ref().unwrap();
-        let end = epoch.game.as_ref().unwrap().at + STALE;
-        assert_eq!(
-            game.talk_until(),
-            (version == 2).then_some((App::Named("example"), RIGHT_CTRL, end))
-        );
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
     }
+
+    // The game can read the ready welcome, but its latest status does not answer it.
+    let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+    let s = ready["s"].as_u64().unwrap();
+    app(status("k3h9x0qa", 3, s - 1));
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.linked() && game.eligible() && !game.configuring());
+    assert_eq!(game.talk_until(), None);
+
+    app(status("k3h9x0qa", 4, s));
+    game.tick_with(&mut host, false).unwrap();
+    let epoch = game.link.epoch.as_ref().unwrap();
+    let end = epoch.game.as_ref().unwrap().at + STALE;
+    assert_eq!(
+        game.talk_until(),
+        Some((App::Named("example"), RIGHT_CTRL, end))
+    );
 }
 
 #[test]
@@ -530,17 +507,17 @@ fn held_speech_lasts_until_the_latest_status_goes_stale_or_pauses() {
         game.talk_until(),
         Some((App::Named("example"), RIGHT_CTRL, first))
     );
-    app(&mailbox, 2, [status("k3h9x0qa", 4, s)]);
+    app(&mailbox, [status("k3h9x0qa", 4, s)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.talk_until().unwrap().2 > first);
 
     let mut paused = status("k3h9x0qa", 5, s);
     paused["paused"] = json!(true);
-    app(&mailbox, 2, [paused]);
+    app(&mailbox, [paused]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.linked());
     assert_eq!(game.talk_until(), None);
-    app(&mailbox, 2, [status("k3h9x0qa", 6, s)]);
+    app(&mailbox, [status("k3h9x0qa", 6, s)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.talk_until().is_some());
 
@@ -562,12 +539,11 @@ fn held_speech_needs_a_welcome_that_offers_voice() {
     let mailbox = Mailbox::new();
     let (mut game, mut host, _) = connected(&mailbox, true);
     assert!(game.talk_until().is_some());
-    game.voice_lost();
+    game.offer_desktop_voice(|_| false);
     assert_eq!(game.talk_until(), None);
     let later = until(&mut game, &mut host, &mailbox, |m| m["voice"] == false);
     app(
         &mailbox,
-        2,
         [status("k3h9x0qa", 4, later["s"].as_u64().unwrap())],
     );
     game.tick_with(&mut host, false).unwrap();
@@ -606,7 +582,7 @@ fn held_speech_is_not_taken_from_a_game_linked_before_this_start() {
     mailbox.app(&[hello("k3h9x0qa"), status("k3h9x0qa", 7, 3)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
+    game.activate(|_| true);
     mailbox.app(&[status("k3h9x0qa", 8, 3)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(!game.linked());

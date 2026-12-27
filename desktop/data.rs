@@ -2,12 +2,9 @@
 //! BouBou itself makes, by name, so everything else in the folder stays. Of a link it removes the
 //! link, never what that leads to. Nothing here needs Windows, so every platform runs its tests.
 
-use boubou_runtime::models::windows::{
-    CHECKED,
-    download::VALIDATOR,
-    install::{INDEX, RUNNER, is_folder, is_piece},
-    ordinary,
-    prepare::{BAD, LOCK, STAGING},
+use boubou_runtime::models::{
+    install::{installed_bytes, remove_models},
+    windows::{is_folder, ordinary},
 };
 use std::{
     fs::{self, File},
@@ -17,28 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RELEASES: &str = "runner";
-/// The home of the action model, with a folder for each revision.
-pub(crate) const DECISION: &str = "decision";
-/// Every file name that any revision has had. An update leaves older revisions on the disk, so a
-/// name stays here when a new revision drops it.
-const DECISION_FILES: [&str; 9] = [
-    "LICENSE",
-    "NOTICE",
-    "README.md",
-    "boubou.json",
-    "config.json",
-    "decider_config.json",
-    "model.safetensors",
-    "tokenizer.json",
-    "tokenizer_config.json",
-];
-/// The programs in an installed release. All else in it is models and what belongs to them.
-const PROGRAMS: [&str; 2] = [PYTHON, SERVER];
-const PYTHON: &str = "py";
-const SERVER: &str = "llm";
-/// The license texts of the release, in `PYTHON`. Models that stay keep theirs.
-const LICENSES: &str = "licenses";
 /// What Setup leaves if it is cut off, and its log.
 const SETUP: [&str; 5] = [
     "previous",
@@ -61,16 +36,7 @@ pub(crate) fn models(data: &Path) -> u64 {
     if !is_folder(data).unwrap_or(false) {
         return 0;
     }
-    let runners = releases(&data.join(RELEASES)).map(|release| release_models(&release));
-    size_of_all(decision_files(&data.join(DECISION))) + runners.sum::<u64>()
-}
-
-/// While a release is installed again or repaired, its models are in the `.partial` folder.
-fn release_models(release: &Path) -> u64 {
-    size_of_all(items(&release.join(RUNNER)).filter(|path| {
-        let name = path.file_name().unwrap_or_default();
-        name != CHECKED && PROGRAMS.iter().all(|program| name != *program)
-    }))
+    installed_bytes(data)
 }
 
 /// Removes the data in `data`, and returns what could not be deleted, usually because it is in
@@ -105,7 +71,6 @@ fn remove_with(
         sweep.left.extend(data.exists().then(|| data.to_owned()));
         return sweep.left;
     }
-    let keep_models = keep_models && models(data) > 0;
     for name in SETUP {
         sweep.remove(&data.join(name));
     }
@@ -113,30 +78,17 @@ fn remove_with(
     sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
     sweep.shared(data);
 
-    let home = data.join(RELEASES);
-    if sweep.enters(&home) {
-        for release in releases(&home) {
-            sweep.release(&release, keep_models && release_models(&release) > 0);
-        }
-        sweep.clear(&home, |name| ["lock", "tested"].contains(&name));
-    }
-    let home = data.join(DECISION);
-    if sweep.enters(&home) {
-        for folder in revisions(&home) {
-            if is_staging(&folder) {
-                sweep.clear(&folder, |name| {
-                    let stem = [VALIDATOR, BAD]
-                        .iter()
-                        .find_map(|end| name.strip_suffix(end));
-                    name == LOCK || DECISION_FILES.contains(&stem.unwrap_or(name))
-                });
-            } else {
-                sweep.clear(&folder, |name| {
-                    !keep_models && DECISION_FILES.contains(&name)
-                });
+    if !keep_models {
+        loop {
+            match remove_models(data) {
+                Ok(()) => break,
+                Err(_) if Instant::now() < sweep.until => thread::sleep(Duration::from_millis(100)),
+                Err(_) => {
+                    sweep.left.push(data.join("qwen"));
+                    break;
+                }
             }
         }
-        let _ = fs::remove_dir(home);
     }
 
     drop(claim);
@@ -223,66 +175,6 @@ impl<D: Fn(&Path) -> io::Result<()>> Sweep<D> {
         drop(held);
         self.remove(&lock);
     }
-
-    /// A release with its index, or only its programs. The next installation takes the models from
-    /// what stays, after it has checked them against its own index.
-    fn release(&mut self, release: &Path, keep_models: bool) {
-        if !self.enters(release) {
-            return;
-        }
-        let runner = release.join(RUNNER);
-        if !keep_models {
-            self.remove(&runner);
-            self.clear(release, |name| name == INDEX || is_piece(name));
-            return;
-        }
-        self.clear(release, is_piece);
-        // Without the last one, the next installation hashes the models that stay.
-        for name in [SERVER, CHECKED] {
-            self.remove(&runner.join(name));
-        }
-        let python = runner.join(PYTHON);
-        if self.enters(&python) {
-            for item in items(&python).filter(|item| name(item) != LICENSES) {
-                self.remove(&item);
-            }
-            self.enters(&python.join(LICENSES));
-            let _ = fs::remove_dir(python);
-        }
-    }
-}
-
-/// The folders in the runner's home that are named like those of `install`.
-fn releases(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    items(home).filter(|path| {
-        let id = name(path);
-        let id = id.strip_suffix(".partial").unwrap_or(id);
-        is_hex(id, 16)
-    })
-}
-
-/// The folders in the home of the action model that are named after a revision, which is a Git
-/// commit, and those of their downloads.
-fn revisions(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    items(home).filter(|path| {
-        let id = path.file_stem().and_then(|id| id.to_str());
-        id.is_some_and(|id| is_hex(id, 40)) && (path.extension().is_none() || is_staging(path))
-    })
-}
-
-fn is_staging(folder: &Path) -> bool {
-    folder.extension().is_some_and(|end| end == STAGING)
-}
-
-/// The installed files of every revision.
-fn decision_files(home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    let installed = revisions(home).filter(|folder| !is_staging(folder));
-    let all = installed.flat_map(|folder| files(&folder));
-    all.filter(|path| DECISION_FILES.contains(&name(path)))
-}
-
-fn is_hex(id: &str, length: usize) -> bool {
-    id.len() == length && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The items of this folder that are no folders themselves.
@@ -303,14 +195,6 @@ fn items(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 fn name(path: &Path) -> &str {
     let name = path.file_name().and_then(|name| name.to_str());
     name.unwrap_or_default()
-}
-
-fn size_of_all(paths: impl Iterator<Item = PathBuf>) -> u64 {
-    let size = |path: PathBuf| match path.symlink_metadata() {
-        Ok(info) if info.is_file() => info.len(),
-        _ => size_of_all(items(&path)),
-    };
-    paths.map(size).sum()
 }
 
 #[cfg(test)]

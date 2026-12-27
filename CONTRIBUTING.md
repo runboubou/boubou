@@ -12,12 +12,12 @@ license.
 
 ## Development
 
-You need Rust 1.91 or later and one of these computers. CI builds and tests on
-all three:
+Use stable Rust (minimum 1.91), CMake, Clang and the C++ toolchain for your platform.
+See the [worker build instructions](engines/README.md#start-a-local-server) for details.
 
-- **Mac** with Apple silicon, macOS 15 or later, the Xcode Command Line Tools and CMake
-- **Linux** on x86-64 with the ALSA headers, `libasound2-dev` on Ubuntu
-- **Windows** on x64 with the Visual Studio C++ build tools
+- **Mac** with Apple silicon, macOS 15 or later, the Xcode Command Line Tools
+- **Linux** on x86-64 with `libasound2-dev`, `libssl-dev` and `pkg-config` on Ubuntu
+- **Windows** on x64 with the [Windows build tools](engines/windows/README.md)
 
 Each one compiles only its own parts, so CI may find a problem that your
 computer does not show. Run the same checks as CI before you push:
@@ -28,8 +28,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 ```
 
-Tests cover protocol, download and lifecycle behavior with fakes. A pull
-request loads no real model. Those run later:
+Pull request CI checks the protocol, downloads and worker lifecycle without
+loading models. Exercise the changed bindings on real hardware before handoff.
 
 - **After a merge**, the team's own Mac tests both Whisper models with Pocket TTS on
   the newest commit of `main`, at most every half hour. It also stops replies
@@ -76,12 +76,8 @@ release refuses.
 The archives and their checksums stay out of GitHub Releases until the
 distribution review is complete.
 
-A release attaches the Mac's voice runner only when no earlier release has
-[an identical one](engines/README.md). Otherwise the archive names the
-runner of that earlier release, so never delete a release or its runner.
-
 ## Privacy
 
 Do not attach recordings, transcripts, raw logs or personal paths to issues or
-pull requests. `boubou doctor` output and your Mac model, memory and macOS
-version are usually enough.
+pull requests. `boubou doctor` output and your hardware and operating system
+versions are usually enough.

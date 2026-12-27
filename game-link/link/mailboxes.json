@@ -1,5 +1,5 @@
 [
-  {"folder": "~/Zomboid", "mailboxes": ["Lua/Someone"],
+  {"folder": "~/Zomboid",
    "apps": [{"id": "projectzomboid", "name": "Project Zomboid",
              "mac_bundle": "Project Zomboid",
              "mac_program": "Project Zomboid.app/Contents/MacOS/JavaAppLauncher",

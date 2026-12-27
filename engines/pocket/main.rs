@@ -1,4 +1,4 @@
-//! Pocket English on xn's f32 CPU backend. The host passes only read-only
+//! Pocket and Phonon on xn's f32 CPU backend. The host passes only read-only
 //! descriptors and a private socket. No model search, network or audio device.
 #[path = "../frames.rs"]
 mod frames;
@@ -37,8 +37,8 @@ fn voice(bytes: &[u8], config: &TTSConfig) -> Result<Voice> {
         );
         let used = usize::try_from(i64::from_le_bytes(offset.data().try_into()?))?;
         let cache = file.tensor(&format!("{name}/cache"))?;
-        let heads = lm.num_heads;
-        let dim = lm.d_model / heads;
+        let heads = lm.num_kv_heads.unwrap_or(lm.num_heads);
+        let dim = lm.attn_dim.unwrap_or(lm.d_model) / lm.num_heads;
         ensure!(
             cache.dtype() == safetensors::Dtype::F32
                 && used > 0
@@ -69,6 +69,8 @@ fn voice(bytes: &[u8], config: &TTSConfig) -> Result<Voice> {
 struct Pocket {
     model: TTSModel<Cpu>,
     voice: Voice,
+    language: String,
+    pad_short: bool,
 }
 
 fn tokenizer(bytes: &[u8], config: &TTSConfig) -> Result<ptts::tok::Tok> {
@@ -84,17 +86,70 @@ fn tokenizer(bytes: &[u8], config: &TTSConfig) -> Result<ptts::tok::Tok> {
     Ok(ptts::tok::Tok::from_bytes(bytes)?)
 }
 
+// The 4.0.1 release has seven tensor layouts. Models and voice states
+// select one explicitly. The decoder context excludes the current frame.
+fn layout_config(layout: &str) -> Result<TTSConfig> {
+    use ptts::flow_lm::FlowType;
+    let mut config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
+    let lm = &mut config.flow_lm;
+    let codec = &mut config.mimi;
+    match layout {
+        "base" => (),
+        "deep" => lm.num_layers = 24,
+        "jan" => codec.inner_dim = Some(512),
+        "drift" => lm.flow_type = FlowType::Drifting,
+        "2m" | "7m" | "18m" => {
+            let (width, heads, ff, attention, kv, rank) = match layout {
+                "2m" => (112, 3, 96, Some(192), Some(1), Some(32)),
+                "7m" => (224, 8, 224, Some(512), Some(2), Some(64)),
+                _ => (512, 8, 512, None, None, None),
+            };
+            let tiny = layout == "2m";
+            lm.d_model = width;
+            lm.lut_dim = width;
+            lm.num_heads = heads;
+            lm.num_layers = 8;
+            lm.dim_feedforward = ff;
+            lm.attn_dim = attention;
+            lm.num_kv_heads = kv;
+            lm.lut_rank = rank;
+            lm.z_dim = Some(64);
+            lm.flow_type = if tiny {
+                FlowType::Pointwise
+            } else {
+                FlowType::Drifting
+            };
+            lm.flow_depth = 4;
+            lm.flow_dim = if tiny { 64 } else { 192 };
+            codec.dimension = 128;
+            codec.quantizer_output_dimension = 128;
+            codec.n_filters = if tiny { 24 } else { 32 };
+            codec.kernel_size = 3;
+            codec.last_kernel_size = 3;
+            codec.transformer_d_model = 128;
+            codec.transformer_num_heads = 4;
+            codec.transformer_num_layers = if tiny { 4 } else { 12 };
+            codec.transformer_context = 49;
+            codec.transformer_dim_feedforward = 384;
+            config.eos_threshold = -1.;
+        }
+        _ => bail!("Unknown Pocket layout"),
+    }
+    Ok(config)
+}
+
 impl Pocket {
-    fn load() -> Result<Self> {
-        let mut args = env::args().skip(1);
-        let config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
+    fn load(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let layout = args.next().context("Missing Pocket layout")?;
+        let language = args.next().context("Missing voice language")?;
+        let config = layout_config(&layout)?;
         let tokenizer = tokenizer(&worker::asset(&mut args, true)?.1, &config)?;
-        let voice = voice(&worker::asset(&mut args, true)?.1, &config)?;
         let weights = VB::from_bytes_with_key_map(
             vec![worker::asset(&mut args, true)?.1],
             CPU,
             ptts::loader::remap_key,
         )?;
+        let voice = voice(&worker::asset(&mut args, true)?.1, &config)?;
         ensure!(args.next().is_none(), "Unexpected speech resource");
         let model = TTSModel::load(
             &weights.root(),
@@ -106,10 +161,15 @@ impl Pocket {
             model.sample_rate() == 24000 && model.mimi.frame_rate == FRAME_RATE,
             "Unexpected codec"
         );
-        Ok(Self { model, voice })
+        Ok(Self {
+            model,
+            voice,
+            language,
+            pad_short: layout == "jan",
+        })
     }
 
-    fn speak(&self, input: &str, mut output: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn speak(&self, input: &str, job: &worker::Job) -> Result<()> {
         let tokenizer = self
             .model
             .flow_lm
@@ -119,42 +179,34 @@ impl Pocket {
             .context("Missing tokenizer")?;
         let mut rng = NormalRng::new(0.3, 42)?;
         let mut leading = Some(Vec::new());
-        for chunk in text::prompts(tokenizer, input)? {
+        for chunk in text::prompts(tokenizer, input, &self.language, self.pad_short)? {
             self.generate(&chunk, &mut rng, |samples| {
+                ensure!(!job.cancelled(), "Cancelled");
                 ensure!(
                     samples.len() * 2 == FRAME_BYTES && samples.iter().all(|s| s.is_finite()),
                     "Invalid PCM"
                 );
-                let mut send = |s: &[f32]| {
+                let send = |s: &[f32]| {
                     let pcm: Vec<u8> = s
                         .iter()
                         .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
                         .collect();
-                    output(&pcm)
+                    job.send(&pcm)
                 };
-                // Send 32 ms immediately. Keep 50 ms before the first sound for
-                // soft consonants, and preserve pauses between later sentences.
+                // Keep 50 ms for soft consonants. An all-silence failure must
+                // not start the audio stream. Preserve later pauses in full.
                 if let Some(quiet) = &mut leading {
                     if let Some(at) = samples.iter().position(|s| s.abs() > 0.002) {
                         let keep = 1200usize.saturating_sub(at).min(quiet.len());
                         if keep > 0 {
                             send(&quiet[quiet.len() - keep..])?;
                         }
-                        let start = if quiet.is_empty() {
-                            0
-                        } else {
-                            at.saturating_sub(1200)
-                        };
+                        let start = at.saturating_sub(1200);
                         leading = None;
                         return send(&samples[start..]);
                     }
-                    if quiet.is_empty() {
-                        send(&samples[..768])?;
-                        quiet.extend_from_slice(&samples[768..]);
-                    } else {
-                        quiet.clear();
-                        quiet.extend_from_slice(samples);
-                    }
+                    quiet.clear();
+                    quiet.extend_from_slice(samples);
                     return Ok(());
                 }
                 send(samples)
@@ -209,15 +261,58 @@ impl Pocket {
     }
 }
 
+// Phonon stores speaker embeddings. ptts can load them directly and joins
+// its decoder on stream drop, before the host receives an idle receipt.
+fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use ptts::{
+        preprocess::Lang,
+        synth::{DeviceKind, SynthBuilder},
+    };
+    let config = serde_json::from_slice(&worker::asset(&mut args, true)?.1)?;
+    let tokenizer = tokenizer(&worker::asset(&mut args, true)?.1, &config)?;
+    let weights = worker::asset(&mut args, false)?.0;
+    let voice = worker::asset(&mut args, false)?.0;
+    ensure!(args.next().is_none(), "Unexpected Phonon resource");
+    let synth = SynthBuilder::new(config, weights, Lang::En)
+        .device(DeviceKind::Cpu)
+        .tokenizer(Box::new(tokenizer))
+        .add_voice("speaker", voice)
+        .voice("speaker")
+        .build()?;
+    ensure!(
+        synth.sample_rate() == 24000,
+        "Unexpected Phonon sample rate"
+    );
+    worker::serve(protocol::PHONON, MAX_TEXT_BYTES, |input, job| {
+        for samples in synth.stream(std::str::from_utf8(input)?)? {
+            for block in samples?.chunks(FRAME_BYTES / 2) {
+                if job.cancelled() {
+                    return Ok(());
+                }
+                ensure!(block.iter().all(|s| s.is_finite()), "Invalid PCM");
+                let bytes: Vec<_> = block
+                    .iter()
+                    .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+                    .collect();
+                job.send(&bytes)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn main() -> ExitCode {
     worker::main(|| {
         xn::set_num_threads(4);
-        let pocket = Pocket::load()?;
+        let mut args = env::args().skip(1);
+        match args.next().as_deref() {
+            Some("phonon") => return phonon(args),
+            Some("pocket") => (),
+            _ => bail!("Unknown xn family"),
+        }
+        let pocket = Pocket::load(args)?;
         worker::serve(READY, MAX_TEXT_BYTES, |input, job| {
-            let result = pocket.speak(std::str::from_utf8(input)?, |pcm| {
-                ensure!(!job.cancelled(), "Cancelled");
-                job.send(pcm)
-            });
+            let result = pocket.speak(std::str::from_utf8(input)?, job);
             if job.cancelled() { Ok(()) } else { result }
         })
     })

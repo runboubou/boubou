@@ -11,7 +11,7 @@ fn rejecting(replies: Vec<Reply>, asked: bool) -> Game {
     if asked {
         hello["rejections"] = json!(true);
     }
-    let mut game = Game::with_hello(talk(), replies, hello);
+    let mut game = Game::with_hello(replies, hello);
     let welcome = &game.mail()[0];
     assert_eq!(welcome.get("rejections"), asked.then_some(&json!(true)));
     assert!(welcome.get("context_budget").is_none(), "nobody asked");
@@ -25,7 +25,7 @@ impl Game {
         let mut mail = self.mail();
         mail.retain(|m| m["t"] == "rejected");
         for message in &mut mail {
-            Message::parse_for(&message.to_string(), 2).unwrap();
+            Message::parse(&message.to_string()).unwrap();
             let fields = message.as_object_mut().unwrap();
             for key in ["t", "s", "v", "e", "rule"] {
                 fields.remove(key).unwrap();
@@ -200,7 +200,7 @@ fn an_unconfirmed_capability_is_named() {
         (read, "reply"),
         (brief, "max_output_tokens"),
     ] {
-        let mut game = Game::with_hello(talk(), vec![], hello.clone());
+        let mut game = Game::with_hello(vec![], hello.clone());
         game.send(message);
         assert_eq!(game.rejected(), [json!({"message": 2, "field": field})]);
     }
@@ -210,7 +210,7 @@ fn an_unconfirmed_capability_is_named() {
 fn an_event_that_cannot_offer_tools_now_is_rejected() {
     let mut hello = decision_hello();
     hello["rejections"] = json!(true);
-    let mut game = Game::with_hello(talk(), vec![], hello);
+    let mut game = Game::with_hello(vec![], hello);
     game.status(0, false);
     let event = |r#gen| json!({"t":"event","id":"g1","gen":r#gen,"kind":"bell","facts":{},"offered":["wait"]});
     game.send(event(1));

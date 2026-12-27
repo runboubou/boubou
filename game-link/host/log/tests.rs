@@ -1,6 +1,4 @@
 use super::*;
-use crate::host::{exit, verify::NoSpace};
-use anyhow::anyhow;
 use std::{cell::RefCell, process::Command};
 
 thread_local! {
@@ -198,9 +196,8 @@ fn every_other_event_is_a_line_of_fixed_words_and_numbers() {
     let events = logged("words", || {
         for event in [
             Event::Setup(Setup::Downloading { done: 1, total: 2 }),
-            Event::Trouble(Trouble::Space(NoSpace(3))),
+            Event::Trouble(Trouble::Model),
             Event::VoiceOff(VoiceOff::Denied),
-            Event::ActionsOff(ActionsOff::NoSpace(NoSpace(4))),
         ] {
             note(event);
         }
@@ -209,43 +206,8 @@ fn every_other_event_is_a_line_of_fixed_words_and_numbers() {
         events,
         [
             "setup=Downloading { done: 1, total: 2 }",
-            "trouble=Space(NoSpace(3))",
-            "voice_off=Denied",
-            "actions_off=NoSpace(NoSpace(4))",
-        ]
-    );
-}
-
-#[test]
-fn a_runner_that_ends_leaves_its_status_and_the_trouble() {
-    let events = logged("runner", || {
-        for (status, error) in [
-            (Some(71), exit::unexpected(71)),
-            (Some(1), exit::unclean(1)),
-            (None, anyhow!(r"C:\Users\Marked\runner timed out")),
-        ] {
-            note(Event::Loading(version("0123456789abcdef0123456789abcdef")));
-            note(Event::Ended(status));
-            note(Event::Trouble(error.into()));
-        }
-        note(Event::Loading(version("marked secret of a person")));
-        note(Event::Loading(version("short")));
-    });
-    let loading = "runner=Loading profile=T1 version=0123456789abcdef";
-    assert_eq!(
-        events,
-        [
-            loading,
-            "runner=Ended status=71",
             "trouble=Model",
-            loading,
-            "runner=Ended status=1",
-            "trouble=Failed",
-            loading,
-            "runner=Killed",
-            "trouble=Failed",
-            "runner=Loading profile=T1",
-            "runner=Loading profile=T1",
+            "voice_off=Denied",
         ]
     );
 }

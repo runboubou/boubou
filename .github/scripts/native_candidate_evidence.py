@@ -123,11 +123,11 @@ def shards_from_output(raw):
     result = []
     for shard in shards:
         require(isinstance(shard, str) and shard and shard == ' '.join(shard.split()), 'invalid shard')
-        profiles = shard.split(' ')
-        require(all(re.fullmatch(r'[a-z0-9][a-z0-9._:-]*', p) for p in profiles), 'invalid profile')
-        require(not seen.intersection(profiles) and len(set(profiles)) == len(profiles), 'duplicate profile')
-        seen.update(profiles)
-        result.append(profiles)
+        models = shard.split(' ')
+        require(all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]*', p) for p in models), 'invalid model')
+        require(not seen.intersection(models) and len(set(models)) == len(models), 'duplicate model')
+        seen.update(models)
+        result.append(models)
     return result
 
 
@@ -184,7 +184,7 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards):
     inference = matching('inference')
     require(len(inference) == len(selected), 'missing or duplicate inference jobs')
     records['inference'] = []
-    for index, profiles in enumerate(selected):
+    for index, models in enumerate(selected):
         marker = f'Verify native shard {index}'
         matches = [j for j in inference if isinstance(j.get('steps'), list) and
                    any(isinstance(s, dict) and s.get('name') == marker for s in j['steps'])]
@@ -195,10 +195,10 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards):
         hardware = any(isinstance(s, dict) and s.get('name') == HARDWARE and s.get('conclusion') == 'success'
                        for s in matches[0]['steps'])
         required[HARDWARE] = 'success' if hardware else 'skipped'
-        if POCKET in profiles:
+        if POCKET in models:
             required[RESTART] = 'success'
         record = verified(matches[0], ['macos-15'], required)
-        record['profiles'] = profiles
+        record['models'] = models
         record['conversations'] = 'team-mac/voices on checkout SHA' if hardware else 'candidate archive'
         records['inference'].append(record)
     require(len({j['id'] for j in records['inference']}) == len(selected), 'multiple shards in one job')
@@ -217,12 +217,9 @@ def api(path):
 def collect(config, *, fetch=api, root=ROOT, environ=None):
     """Validate producer outputs and downloaded archives; return only ledger-safe data.
 
-    config keys: version, shards, linux_binary_sha256;
-    published_runner_url is the address the Mac archive must name, or empty;
-    artifacts maps linux/native/runner to {id, digest}; platforms maps
-    darwin-arm64/linux-x64 to {archive_sha256, locks}, where locks is the
-    two space-separated runtime and models SHA-256 producer outputs.
-    archives is the directory downloaded by the native artifact ID.
+    config keys: version, shards;
+    artifacts maps linux/native to {id, digest}. Each platform names the producer
+    archive digest. Linux also carries the CLI and worker inventory digest.
     """
     env = os.environ if environ is None else environ
     repository = env['GITHUB_REPOSITORY']
@@ -253,7 +250,7 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
         page += 1
     jobs = validate_jobs(pages, run_id=run_id, attempt=attempt, checkout_sha=checkout,
                          shards=config['shards'])
-    names = {'linux': 'boubou-linux-x64', 'native': 'boubou-native-cli', 'runner': 'qwen-native-runner'}
+    names = {'linux': 'boubou-linux-x64', 'native': 'boubou-native-cli'}
     artifacts = {}
     now = dt.datetime.now(dt.timezone.utc)
     for key, name in names.items():
@@ -274,53 +271,45 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
     require({p.name for p in archive_dir.iterdir()} == filenames | {f + '.sha256' for f in filenames},
             'native artifact must contain exactly two archives and sidecars')
     payloads = {}
-    runner = None
     with tempfile.TemporaryDirectory() as temporary:
         for platform in platforms:
             producer = config['platforms'][platform]
-            locks = producer['locks'].split()
-            require(len(locks) == 2, 'missing manifest locks')
-            for lock in locks:
-                sha(lock, 64)
             archive = archive_dir / f'boubou-{cargo_version}-{platform}.tar.gz'
             digest = sha(producer['archive_sha256'], 64)
             require(smoke.sha256(archive) == digest, 'archive producer digest mismatch')
             destination = Path(temporary) / platform
             destination.mkdir()
             try:
-                extracted = smoke.verify(archive, destination, platform, cargo_version, checkout, locks)
+                extracted = smoke.verify(archive, destination, platform, cargo_version, checkout)
             except smoke.SmokeError as error:
                 raise EvidenceError(str(error)) from error
             binary = smoke.sha256(extracted / 'boubou')
-            runtime = json.loads((extracted / 'qwen/runtime.json').read_bytes())
+            workers = {name: smoke.sha256(extracted / name) for name in smoke.BUILD['WORKERS']}
+            payloads[platform] = {'archive_sha256': digest, 'binary_sha256': binary, 'workers': workers}
             if platform == 'linux-x64':
-                require(binary == sha(config['linux_binary_sha256'], 64), 'Linux binary mismatch')
-            else:
-                published = config.get('published_runner_url')
-                require(not published or runtime['url'] == published, 'archive does not name the published runner')
-                runner = {'artifact_id': artifacts['runner']['id'], 'url': runtime['url'],
-                          'sha256': sha(runtime['sha256'], 64), 'size': positive(runtime['size'], 'runner size')}
-            payloads[platform] = {'archive_sha256': digest, 'binary_sha256': binary,
-                                  'runtime_sha256': locks[0], 'models_sha256': locks[1]}
+                inventory = sha(producer['inventory_sha256'], 64)
+                require(smoke.linux_receipt(extracted) == inventory, 'Linux inventory mismatch')
+                payloads[platform]['inventory_sha256'] = inventory
     ancestry = None
     if tag:
         tip = sha(fetch('git/ref/heads/main')['object']['sha'])
         ancestry = validate_ancestry(fetch(f'compare/{checkout}...{tip}'),
                                      checkout_sha=checkout, main_tip_sha=tip)
-    return {'schema': 'native-candidate-evidence-v1', **identity, **version,
+    return {'schema': 'native-candidate-evidence-v2', **identity, **version,
             'ancestry': ancestry, 'artifacts': artifacts, 'platforms': payloads,
-            'mac_runner': runner, 'jobs': jobs,
+            'jobs': jobs,
             'scope': ['development candidate', 'unsigned', 'unpublished',
-                      'selected macOS inference', 'Linux relocation only',
-                      'Linux runner manifest declared only']}
+                      'selected macOS inference', 'Linux relocation and offline gateway']}
 
 
 def summary(ledger):
     """The identities a later hardware run must quote, read from the exact archive."""
-    mac, runner = ledger['platforms']['darwin-arm64'], ledger['mac_runner']
+    mac = ledger['platforms']['darwin-arm64']
     rows = [('Commit', ledger['commit']), ('Mac archive SHA-256', mac['archive_sha256']),
-            ('Runtime manifest SHA-256', mac['runtime_sha256']), ('Models manifest SHA-256', mac['models_sha256']),
-            ('Runner URL', runner['url']), ('Runner SHA-256', runner['sha256']), ('Runner bytes', runner['size'])]
+            ('Linux archive SHA-256', ledger['platforms']['linux-x64']['archive_sha256']),
+            ('Linux inventory SHA-256', ledger['platforms']['linux-x64']['inventory_sha256'])]
+    for platform, details in ledger['platforms'].items():
+        rows.extend((f"{platform} {name} SHA-256", digest) for name, digest in details['workers'].items())
     return '### Native candidate\n\n| | |\n| --- | --- |\n' + ''.join(f'| {name} | `{value}` |\n' for name, value in rows)
 
 

@@ -7,7 +7,7 @@
       "file": "to_boubou.txt",
       "why": "The game asks for replies of at most 100,000 tokens.",
       "rewrite": [
-        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 100000}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 100000, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -23,7 +23,7 @@
       "file": "to_game.json",
       "why": "The refusal names the field and its range. The link stays up.",
       "replace": [
-        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "unsupported_setting", "fix": "The game's mod must ask for a max_output_tokens of 1 to 8191 tokens.", "field": "max_output_tokens", "minimum": 1, "maximum": 8191}}
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "unsupported_setting", "fix": "Check the game's conversation settings.", "field": "max_output_tokens", "minimum": 1, "maximum": 8191}}
       ]
     },
     {
@@ -39,7 +39,7 @@
       "file": "to_boubou.txt",
       "why": "A new epoch asks for at most 60 tokens.",
       "rewrite": [
-        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 60}
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "max_output_tokens": 60, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10"}
       ]
     },
     {
@@ -55,7 +55,7 @@
       "file": "to_game.json",
       "why": "The welcome repeats the limit in effect.",
       "replace": [
-        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "max_output_tokens": 60}
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": false, "text": true, "max_output_tokens": 60, "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10", "stt_backend": "whisper.cpp", "llm_backend": "llama.cpp", "tts_backend": "xn"}
       ]
     },
     {

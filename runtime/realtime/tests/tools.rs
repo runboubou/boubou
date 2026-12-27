@@ -236,3 +236,156 @@ fn a_delayed_result_is_budgeted_in_the_originating_turn() {
     assert_eq!(contents(&actual), ["choose", "", "applied", "follow up"]);
     assert_eq!(plan.messages, actual.messages);
 }
+
+#[test]
+fn offered_voice_is_applied_to_the_job_and_a_refusal_keeps_it() {
+    let d = Driver::new(Mode::Public, all());
+    let updated = d.update(json!({
+        "instructions":"hello", "tools":[tool()], "audio":{"output":{"voice":"marius"}}
+    }));
+    assert_eq!(updated["audio"]["output"]["voice"], "marius");
+    let errors = d.send(json!({"type":"session.update","session":{
+        "instructions":"next","audio":{"output":{"voice":"unknown"}}
+    }}));
+    assert_eq!(
+        find(&errors, "error")["error"]["param"],
+        "session.audio.output.voice"
+    );
+    d.insert("hello");
+    let (job, prompt) = d.begin(json!({}));
+    assert_eq!(prompt.messages[0]["content"], "hello");
+    d.finish(&job, ResultPart::Text("Hello.".into()));
+    d.finish(&job, ResultPart::Finished(Finish::Stop));
+    let (_, Work::Speak(binding, _, _)) = d.job() else {
+        panic!("no speech")
+    };
+    assert_eq!((binding.backend, binding.voice), ("xn", "marius"));
+}
+
+#[test]
+fn both_transports_pass_exact_app_offers_to_the_model() {
+    for mode in [Mode::Game, Mode::Public] {
+        let d = Driver::new(mode, all());
+        let offers =
+            json!([tool(),{"type":"function","name":"other","description":"A second action"}]);
+        let mut options = json!({"tools": offers});
+        if mode == Mode::Game {
+            options["decision_turns"] = true.into();
+        }
+        let updated = d.update(options);
+        assert_eq!(updated["tools"], offers);
+        d.insert("a new request");
+        let (job, prompt) = d.begin(json!({"tool_choice":"auto"}));
+        assert_eq!(json!(prompt.tools), offers);
+        assert_eq!(prompt.tool_choice, "auto");
+        let events = d.finish(
+            &job,
+            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":3}"#)])),
+        );
+        let proposal = done(&events, "completed")[0].clone();
+        assert_eq!(proposal["name"], "light");
+        let mut events = d.send(result(&proposal, "applied"));
+        if events.is_empty() {
+            events = d.count(1);
+        }
+        find(&events, "conversation.item.created");
+        let (_, next) = d.begin(json!({"tool_choice":"none"}));
+        assert_eq!(next.messages.last().unwrap()["content"], "applied");
+        assert_eq!(next.tool_choice, "none");
+    }
+}
+
+#[test]
+fn scripted_speech_is_independent_of_generated_tool_choice_and_text_only_language() {
+    let d = Driver::new(Mode::Game, all());
+    for (choice, modality, language, spoken) in [
+        (json!("required"), "audio", "en", Some("en")),
+        (
+            json!({"type":"function","name":"light"}),
+            "text",
+            "zh",
+            None,
+        ),
+    ] {
+        d.update(json!({"tools":[tool()],"tool_choice":choice,"reply_language":language,"output_modalities":[modality]}));
+        d.send(json!({"type":"boubou.link.speak","text":"An exact line.","event_id":"request"}));
+        let (job, Work::Speak(_, language, line)) = d.job() else {
+            panic!("expected scripted speech")
+        };
+        assert_eq!(language, spoken);
+        assert_eq!(line, "An exact line.");
+        d.finish(&job, ResultPart::Pcm(vec![2; 1200]));
+        done(&d.finish(&job, ResultPart::Spoken), "completed");
+        let (_, prompt) = d.begin(json!({}));
+        assert_eq!(prompt.tool_choice, choice);
+        d.cancel();
+    }
+}
+
+#[test]
+fn leading_newlines_do_not_create_an_empty_audio_item_before_a_call() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"tools":[tool()]}));
+    let (g, _) = d.begin(json!({}));
+    assert!(d.finish(&g, ResultPart::Text("\n ".into())).is_empty());
+    let events = d.finish(
+        &g,
+        ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":12}"#)])),
+    );
+    assert_eq!(
+        find(&events, "response.output_item.added")["output_index"],
+        0
+    );
+    assert_eq!(done(&events, "completed")[0]["type"], "function_call");
+    d.idle();
+}
+
+#[test]
+fn spoken_text_and_calls_in_one_response_form_one_assistant_message() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"tools":[tool()]}));
+    d.insert("choose");
+    let (g, _) = d.begin(json!({}));
+    d.finish(&g, ResultPart::Text("First.".into()));
+    d.finish(
+        &g,
+        ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":12}"#)])),
+    );
+    let (voice, Work::Speak(_, _, _)) = d.job() else {
+        panic!()
+    };
+    d.finish(&voice, ResultPart::Pcm(vec![234; 24000]));
+    let items = done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    d.send(result(&items[1], "done"));
+    d.count(100);
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(contents(&prompt), ["choose", "First.", "done"]);
+    assert_eq!(
+        prompt.messages[1]["tool_calls"][0]["id"],
+        items[1]["call_id"]
+    );
+}
+
+#[test]
+fn invalid_batch_stops_speech_and_keeps_only_confirmed_words() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"tools":[tool()]}));
+    d.insert("choose");
+    let (g, _) = d.begin(json!({}));
+    let text = d.finish(&g, ResultPart::Text("First. Next. Unspoken".into()));
+    let id = find(&text, "response.output_item.added")["item"]["id"].clone();
+    let (voice, _) = d.job();
+    d.finish(&voice, ResultPart::Pcm(vec![90; 24000]));
+    d.finish(&voice, ResultPart::Spoken);
+    let (unfinished, _) = d.job();
+    let events = d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call("{}")])));
+    assert!(unfinished.load(Ordering::Acquire));
+    assert_eq!(done(&events, "failed").as_array().unwrap().len(), 1);
+    assert!(
+        d.finish(&unfinished, ResultPart::Pcm(vec![90; 24000]))
+            .is_empty()
+    );
+    find(&d.send(json!({"type":"conversation.item.truncate","item_id":id,"audio_end_ms":1000,"content_index":0})),"conversation.item.truncated");
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(contents(&prompt), ["choose", "First."]);
+}

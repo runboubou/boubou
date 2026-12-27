@@ -10,10 +10,18 @@ publish.workspace = true
 name = "boubou-whisper"
 path = "main.rs"
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+[dependencies]
 anyhow.workspace = true
 data-encoding = "2"
-libc.workspace = true
 sha2.workspace = true
 earshot = "1.2"
-whisper-rs = { version = "=0.16.0", features = ["metal", "raw-api"] }
+whisper-rs = { version = "=0.16.0", features = ["raw-api"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+whisper-rs = { version = "=0.16.0", features = ["metal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

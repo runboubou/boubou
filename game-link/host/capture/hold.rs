@@ -30,7 +30,7 @@ pub(in crate::host) fn next_identity() -> anyhow::Result<u64> {
     loop {
         let next = id
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("T1 input identities exhausted."))?;
+            .ok_or_else(|| anyhow::anyhow!("Input identities exhausted."))?;
         match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Ok(id),
             Err(actual) => id = actual,

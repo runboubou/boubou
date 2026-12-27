@@ -4,7 +4,6 @@
 //! supplies the instructions and tools. See <https://runboubou.com/docs/mailbox-reference/> for the wire format.
 
 pub(crate) mod app;
-#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) mod desktop;
 mod finder;
 #[cfg(test)]
@@ -17,14 +16,12 @@ mod tests;
 mod writer;
 
 use crate::gaps::{self, HEARD};
-#[cfg(windows)]
-use crate::host::runner::random_hex as token;
 use anyhow::{Context, Result};
 use app::{App, Button};
 use base64::{Engine, engine::general_purpose::STANDARD};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use boubou_runtime::models::catalog::Selection;
-use boubou_runtime::offered::Conversation;
+#[cfg(windows)]
+use boubou_runtime::platform::random_hex as token;
 use finder::MailboxKind;
 pub(crate) use finder::Mailboxes;
 pub use protocol::DeliveryStatus;
@@ -47,7 +44,10 @@ const SILENT: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_secs(2);
 /// Only status, a rejected status and welcome are added while `to_game.json` is this long.
 const FULL: usize = 8_192;
-/// A spoken reply may go this long without progress.
+/// Limit an entire incoming snapshot, allowing a large greeting and pending messages
+/// past the game's 16 KiB compaction threshold.
+const MAX_MAILBOX_BYTES: u64 = 4 << 20;
+/// Default deadline for an ask or the transcript of a held turn.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 /// An ask has the default in total, unless it sets its own time.
 const ASK_TIMEOUT: AskTimeout = AskTimeout {
@@ -56,11 +56,8 @@ const ASK_TIMEOUT: AskTimeout = AskTimeout {
 };
 /// End a session that cannot confirm its inputs, settings or cancellation.
 const ACK_LIMIT: Duration = Duration::from_secs(10);
-/// The runner can take up to thirty seconds to load the optional local component.
-const DECISION_LIMIT: Duration = Duration::from_secs(40);
-/// How long after the release the runner may take to report speech it heard in a held turn.
-/// Windows sends the whole recording at the release, so the runner starts on it later.
-const NO_SPEECH: Duration = Duration::from_secs(if cfg!(windows) { 5 } else { 2 });
+/// Maximum delay from manual commit to the session's receipt.
+const NO_SPEECH: Duration = Duration::from_secs(5);
 /// A missing review is not permission to answer.
 const REVIEW_LIMIT: Duration = Duration::from_secs(5);
 const TURNS_KEPT: usize = 20;
@@ -74,6 +71,7 @@ const STATE_MARK: &str = "[context, not said by the user]";
 const EVENT_MARK: &str = "[event, not said by the user]";
 const UNCONFIRMED: &str = "send this only while the latest welcome confirms it";
 const SPEAK: &str = "boubou.link.speak";
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
 const HOLD: &str = "boubou.link.hold";
 /// Puts a held turn's transcript into the history. Until then no reply can read it.
 const ACCEPT: &str = "boubou.link.accept";
@@ -82,50 +80,11 @@ const DISCARD: &str = "boubou.link.discard";
 const NEEDS_LLM: &str = "without an llm, only the app's own reply can answer";
 const NO_MEMORY: &str = "Not enough memory is available. Free some memory and try again.";
 
-/// What BouBou answers a `hello` with.
-pub(crate) enum Ready {
-    /// A runner with fixed models. A Mac opens a session for the models of each app instead.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    Talk {
-        offer: Conversation,
-        /// Whether held speech reaches the game. Without it, only the app's own turns do.
-        voice: bool,
-    },
-    Refuse(Refusal),
-}
-
-/// The selected models and the exact context their session must reserve.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type Choice = Selection;
-/// What this host runs for an app: one of the model sets that it named.
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-type Choice = &'static str;
-
-/// Resolves what a hello of this protocol version names, or says why the app cannot have it.
-type Choose = fn(u64, &Hello) -> Result<Choice, Refusal>;
-
-impl Ready {
-    #[cfg(any(windows, test))]
-    pub fn windows(voice: bool) -> Self {
-        Self::Talk {
-            offer: Conversation::windows(),
-            voice,
-        }
-    }
-
-    /// The runner is still loading. The app keeps its epoch and waits.
-    pub fn waiting() -> Self {
-        Self::Refuse(Refusal::new(Code::NotReady, GETTING_READY))
-    }
-}
-
 /// The protocol's state on BouBou's side. Time is passed in, so tests replay it exactly.
 pub(crate) struct Link {
     b: String,
-    ready: Ready,
+    waiting: (Code, &'static str),
     origin: MailboxKind,
-    /// How this host chooses what to run for an app.
-    choose: Option<Choose>,
     /// The first read of a mailbox applies the start rule.
     started: bool,
     /// The startup epoch whose app messages belong to the previous boot.
@@ -181,21 +140,9 @@ struct Record {
     done: Option<Duration>,
 }
 
-/// A desktop upgrade has two boundaries. The host must verify the files
-/// before loading, and the app must acknowledge the upgrade before acting.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-#[derive(PartialEq)]
-enum DecisionGate {
-    WaitingForFiles,
-    WaitingForApp,
-    Open,
-}
-
 struct Epoch {
     e: String,
-    version: u64,
-    /// What this host runs for the app, unless its models are fixed.
-    choice: Option<Choice>,
+    choice: Option<Selection>,
     hello: Hello,
     catalogue: HashMap<String, usize>,
     welcome: Box<Welcome>,
@@ -216,7 +163,6 @@ struct Epoch {
     mic: Option<Mic>,
     /// What the last status said of it.
     told_mic: Option<Mic>,
-    decision_gate: DecisionGate,
     /// The highest `s` handled from the game.
     handled: u64,
     next_s: u64,
@@ -229,8 +175,6 @@ struct Epoch {
     game: Option<GameStatus>,
     /// The successful welcome sequence still awaiting its first usable status reply.
     awaiting_state: Option<u64>,
-    /// Voice is off only until the runner answers a change of action assistance.
-    voice_waits: bool,
     r#gen: u64,
     /// Keep a cancelled request here until the runner acknowledges it.
     response: Option<Response>,
@@ -249,16 +193,12 @@ struct Epoch {
     calls: HashMap<String, (ReplyTo, u64)>,
     /// Every call the app got, so that a repeated result is no error.
     acted: HashSet<String>,
-    /// The tools the session offers now.
-    tools: Vec<Offer>,
     /// The next fallback lines to use: no answer, refused.
     lines: [usize; 2],
     speeches: u64,
     speaking: Option<Speech>,
     /// Recognized words for subtitles, including follow-ups to an action.
     understood: HashMap<String, String>,
-    /// Tools already shown as too long for the decision model.
-    too_long: HashSet<String>,
 }
 
 /// Playback can finish before a pause or backpressure lets the subtitle out.
@@ -275,7 +215,7 @@ struct Speech {
     hold: String,
     item: Option<String>,
     /// A native hold writes its context only when its words are accepted.
-    state: Option<String>,
+    state: Option<Flat>,
     r#gen: u64,
     tools: Vec<Offer>,
     released: Option<Instant>,
@@ -288,6 +228,7 @@ struct GameStatus {
     ack: u64,
     paused: bool,
     state: Flat,
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     offered: Vec<Offer>,
     talk_key: Option<Button>,
 }
@@ -302,7 +243,6 @@ struct Receipt {
 #[derive(Clone, Copy, PartialEq)]
 enum Write {
     Session,
-    Decision,
     Item,
     AcceptedSpeech,
     Delete,
@@ -371,7 +311,7 @@ enum Next {
 }
 
 enum LineSource {
-    Context(u64, String),
+    Context(u64, Flat),
     Item(u64, String),
 }
 
@@ -411,7 +351,7 @@ struct ReplyTo {
     message: Option<u64>,
     r#gen: u64,
     /// State and words waiting for the preceding action's result.
-    pending_input: Option<(String, String)>,
+    pending_input: Option<(Flat, String)>,
     /// These items form one input. A refused turn must leave none of them behind.
     items: Vec<String>,
     tools: Vec<Offer>,
@@ -439,23 +379,6 @@ fn linked_note(hello: &Hello) -> String {
         "Linked with {} {} · {}",
         hello.game, hello.game_version, hello.name
     )
-}
-
-/// The settings for a runner with fixed models.
-fn offered_settings(hello: &Hello, offer: &Conversation, out: &mut Out) -> Value {
-    let mut session = session_settings(hello);
-    match (hello.voices.get(offer.engine)).map(|asked| offer.voices.choose(asked)) {
-        Some(Ok(Some(voice))) => session["audio"] = json!({"output": {"voice": voice}}),
-        // Without the app's text, which can be a path or a private name.
-        Some(Err(())) => {
-            out.note("The app asked for a voice that this run does not offer.".into());
-        }
-        _ => {}
-    }
-    // Link interrupts at key-down and requests a reply after transcription.
-    // A delayed speech event must neither cancel nor start a newer reply.
-    session["audio"]["input"]["turn_detection"] = reviewed_detection();
-    session
 }
 
 fn session_settings(hello: &Hello) -> Value {
@@ -487,12 +410,11 @@ fn session_settings(hello: &Hello) -> Value {
 }
 
 impl Link {
-    pub fn new(b: String, ready: Ready) -> Self {
+    fn new(b: String) -> Self {
         Self {
             b,
-            ready,
+            waiting: (Code::NotReady, GETTING_READY),
             origin: MailboxKind::Fixed,
-            choose: None,
             started: false,
             inherited: None,
             opened: String::new(),
@@ -562,11 +484,10 @@ impl Link {
         let mut acted = Vec::new();
         for (index, &line) in lines.iter().enumerate() {
             let epoch = self.epoch.as_ref();
-            let version = epoch.map_or(VERSION, |epoch| epoch.version);
             let longest = epoch
                 .and_then(|epoch| epoch.welcome.long_reply)
                 .map_or(REPLY_CHARACTERS, |long| long.maximum_characters);
-            let message = match Message::parse_in_epoch(line, VERSION, version, longest) {
+            let message = match Message::parse_in_epoch(line, longest) {
                 Ok(message) => message,
                 Err(fault) => {
                     let from = envelope(line);
@@ -635,82 +556,52 @@ impl Link {
         self.out.turns.clear();
         self.out.report = None;
         let inherited = handled > 1;
-        let version = message.v.min(VERSION);
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
         };
-        let chosen = self.choose.map(|choose| choose(version, &hello));
-        // This side reads its version and the one before; the game reads its own and the one before.
-        let refusal = if message.v > VERSION + 1 {
-            Some(Refusal::new(
+        let choice = if message.v > VERSION {
+            Err(Refusal::new(
                 Code::UpdateBoubou,
-                "Update BouBou: this version of the game's mod needs a newer one.",
+                "Update BouBou to read this app's messages.",
             ))
-        } else if let MailboxKind::Mod { id, .. } = &self.origin
+        } else if message.v < VERSION {
+            Err(Refusal::new(
+                Code::UpdateMod,
+                "Update the game's mod to use mailbox version 2.",
+            ))
+        } else if let MailboxKind::Mod { id, .. } | MailboxKind::Shared(id) = &self.origin
             && id != &hello.game
         {
-            Some(Refusal::new(
+            Err(Refusal::new(
                 Code::UpdateMod,
-                format!("Set game to {id} for this game folder."),
+                format!("Set game to {id} for this folder."),
             ))
-        } else if let MailboxKind::Shared(id) = &self.origin
-            && id != &hello.game
-        {
-            Some(Refusal::new(
-                Code::UpdateMod,
-                format!("Set game to {id}, the name of this app's mailbox folder."),
-            ))
-        } else if let Some(Err(refusal)) = &chosen {
-            Some(refusal.clone())
         } else {
-            match &self.ready {
-                Ready::Refuse(refusal) => Some(refusal.clone()),
-                Ready::Talk { .. } => None,
-            }
+            desktop::choose(&hello)
         };
-        let mut welcome = Welcome {
+        let refusal = match &choice {
+            Err(error) => error.clone(),
+            Ok(_) if inherited => {
+                Refusal::new(Code::NotReady, "BouBou restarted. Start a new epoch.")
+            }
+            Ok(_) => Refusal::new(self.waiting.0, self.waiting.1),
+        };
+        if !inherited {
+            self.out.shown.push(Shown::Note(format!(
+                "{} {}. {}",
+                hello.game, hello.game_version, refusal.fix
+            )));
+        }
+        let welcome = Welcome {
             b: self.b.clone(),
             boubou: env!("CARGO_PKG_VERSION").into(),
-            error: refusal.clone(),
+            error: Some(refusal),
             ..Welcome::default()
         };
-        let session = if let (Ready::Talk { offer, voice }, None) = (&self.ready, &refusal) {
-            welcome.offer(&hello, offer, *voice);
-            (!inherited).then(|| offered_settings(&hello, offer, &mut self.out))
-        } else {
-            None
-        };
-        if inherited && refusal.is_none() {
-            self.out
-                .note("Advertising the boot to an inherited epoch".into());
-        } else {
-            self.out.note(format!(
-                "Epoch {} opened: {} {}, mod {}{}",
-                message.e,
-                hello.game,
-                hello.game_version,
-                hello.mod_version,
-                refusal
-                    .as_ref()
-                    .map_or(String::new(), |r| format!(", refused: {}", r.fix)),
-            ));
-            self.out.shown.push(Shown::Note(match &refusal {
-                None => linked_note(&hello),
-                Some(refusal) if refusal.code == Code::NotReady => format!(
-                    "{} {} is waiting. {}",
-                    hello.game, hello.game_version, refusal.fix
-                ),
-                Some(refusal) => format!(
-                    "Cannot link with {} {}. {}",
-                    hello.game, hello.game_version, refusal.fix
-                ),
-            }));
-        }
         let mut epoch = Epoch {
             e: message.e,
-            version,
-            choice: chosen.and_then(Result::ok),
-            talking: session.is_some(),
+            choice: choice.ok(),
+            talking: false,
             promoting: false,
             guarded_promotion: false,
             provisional_welcome: None,
@@ -722,7 +613,6 @@ impl Link {
             mic_key: None,
             mic: None,
             told_mic: None,
-            decision_gate: DecisionGate::Open,
             catalogue: hello
                 .tools
                 .iter()
@@ -739,7 +629,6 @@ impl Link {
             heard: now,
             game: None,
             awaiting_state: None,
-            voice_waits: false,
             r#gen: 0,
             response: None,
             delivery: None,
@@ -751,35 +640,12 @@ impl Link {
             context_tokens: None,
             calls: HashMap::new(),
             acted: HashSet::new(),
-            tools: Vec::new(),
             lines: [0; 2],
             speeches: 0,
             speaking: None,
             understood: HashMap::new(),
-            too_long: HashSet::new(),
         };
-        if let Some(session) = session {
-            epoch.write(Write::Session, session, &mut self.out, now);
-        }
-        let mut first = epoch.welcome.clone();
-        if version == 2 && first.error.is_none() {
-            // Never advertise a strategy for a previous boot or before session setup.
-            first.voice = None;
-            first.text = None;
-            first.model = None;
-            first.tier = None;
-            first.voice_id = None;
-            first.profile = None;
-            first.error = Some(Refusal::new(
-                Code::NotReady,
-                if inherited {
-                    "BouBou restarted. Start a new epoch."
-                } else {
-                    "Wait for BouBou to finish setting up the session."
-                },
-            ));
-        }
-        epoch.queue(Body::Welcome(first));
+        epoch.queue(Body::Welcome(epoch.welcome.clone()));
         self.epoch = Some(epoch);
     }
 
@@ -832,12 +698,11 @@ impl Link {
                     0
                 };
                 let paused = status.paused == Some(true);
-                let talk_key = if epoch.welcome.named_key == Some(true) {
-                    status.talk_key
-                } else {
-                    // Released apps that cannot name a key expect Right Ctrl.
-                    Some(Button::Key(157))
-                };
+                // Remember the named key across setup. Key events remain fenced until
+                // the app acknowledges the welcome granting held speech.
+                let talk_key = status
+                    .talk_key
+                    .filter(|_| epoch.hello.named_key == Some(true));
                 if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
                     if let Some(sample) = desktop::key::Sample::now()
                         && epoch.key_matcher.arm(sample)
@@ -855,20 +720,12 @@ impl Link {
                 {
                     epoch.reset_key();
                 }
-                if epoch.decision_gate == DecisionGate::WaitingForApp
-                    && !paused
-                    && epoch.welcome.decision_model == Some(DecisionStatus::Enabled)
-                    && epoch.awaiting_state.is_some_and(|s| ack >= s)
-                    // One still waiting is the first to say that assistance is on.
-                    && !epoch.welcome_pending()
-                {
-                    epoch.decision_gate = DecisionGate::Open;
-                }
                 let game = GameStatus {
                     at: now,
                     ack,
                     paused,
                     state: status.state.unwrap_or_default(),
+                    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
                     talk_key,
                 };
@@ -921,13 +778,16 @@ impl Link {
         }
         if epoch.talking {
             if epoch.missing_ack(now) {
-                return self.close("the runner did not acknowledge a request");
+                return self.close("the session did not acknowledge a request");
             }
             epoch.expire(out, now);
             epoch.start_next(out, now);
         }
     }
+}
 
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
+impl Link {
     /// Push to talk began: the reply stops, and the answer to the speech gets the game's latest
     /// state and offered tools, as a typed turn does.
     pub fn speech(&mut self, now: Instant) {
@@ -956,12 +816,14 @@ impl Link {
         if let Some(epoch) = &mut self.epoch
             && let Some(speech) = epoch.speaking.take_if(|speech| speech.released.is_none())
         {
-            epoch.discard(None, &mut self.out, Instant::now());
+            self.out.discard();
             self.out
                 .note(format!("Nothing was sent in {}", speech.turn));
         }
     }
+}
 
+impl Link {
     /// Adds BouBou's status, which replaces the last one.
     pub fn heartbeat(&mut self, playing: bool, listening: bool) {
         let Some(epoch) = &mut self.epoch else {
@@ -1012,7 +874,7 @@ impl Link {
         // A missing or rejected write leaves the conversation or tool selection uncertain.
         // Never answer from a partial turn or retry an action in a new session.
         if epoch.missing_ack(now) {
-            self.close("the runner did not acknowledge a request");
+            self.close("the session did not acknowledge a request");
             return None;
         }
         if event["type"] == "session.updated" {
@@ -1022,131 +884,50 @@ impl Link {
             {
                 return None;
             }
-            if epoch.hello.decision_turns.is_some()
-                && epoch.runner_session.is_none()
-                && (event["decision_turns_confirmed"] != true
-                    || session["id"].as_str().is_none_or(str::is_empty))
+            if session["id"].as_str().is_none_or(str::is_empty)
+                || epoch.hello.app_reply.is_some()
+                    && epoch.welcome.stt.is_some()
+                    && session["audio"]["input"].get("turn_detection") != Some(&Value::Null)
             {
-                // An older runner keeps its usual tool rule. The welcome then confirms
-                // only the conversation, so the app can still talk.
-                epoch.hello.decision_turns = None;
+                self.close("the session did not confirm manual replies for held speech");
+                return None;
             }
-            if epoch.runner_session.is_none()
-                && let Ok(budget) = serde_json::from_value::<ContextBudget>(
-                    event["context_budget_confirmed"].clone(),
-                )
-                && epoch
-                    .hello
-                    .settings
-                    .get("context_budget")
-                    .and_then(|asked| asked.get("total_tokens"))
-                    .is_none_or(|total| *total == budget.total_tokens)
-            {
-                epoch.context_tokens = Some(budget.total_tokens);
-                epoch.welcome.context_budget = epoch
-                    .hello
-                    .settings
-                    .contains_key("context_budget")
-                    .then_some(budget);
-            }
-            // An older runner echoes the limit without promising to use it.
-            if epoch.runner_session.is_none() && event["max_output_tokens_confirmed"] == true {
-                epoch.welcome.max_output_tokens = epoch
-                    .hello
-                    .settings
-                    .get("max_output_tokens")
-                    .and_then(Value::as_u64);
-            }
-            if epoch.runner_session.is_none() && epoch.welcome.model.is_none() {
-                let asked = &epoch.hello.settings;
-                let welcome = &mut epoch.welcome;
-                welcome.language = asked.get("language").and_then(|_| {
-                    session["audio"]["input"]["transcription"]["language"]
-                        .as_str()
-                        .map(str::to_owned)
-                });
-                welcome.reply_language = asked
-                    .get("reply_language")
-                    .and_then(|_| session["reply_language"].as_str().map(str::to_owned));
-                welcome.temperature = asked
-                    .get("temperature")
-                    .and(session["temperature"].as_f64());
-                welcome.top_p = asked.get("top_p").and(session["top_p"].as_f64());
-            }
-            // An older runner would still give up on a silent model after 20 seconds.
-            if epoch.runner_session.is_none()
-                && epoch.hello.ask_timeout.is_some()
-                && event["host_deadlines_confirmed"] == true
-            {
-                epoch.welcome.ask_timeout = Some(ASK_TIMEOUT);
-            }
-            // An older runner only echoes these settings.
-            if epoch.runner_session.is_none() && event["exact_instructions_confirmed"] == true {
-                epoch.welcome.exact_instructions = epoch.hello.exact_instructions;
-            }
-            if epoch.runner_session.is_none() && event["app_reply_length_confirmed"] == true {
-                epoch.welcome.app_reply_length = epoch.hello.app_reply_length;
-            }
-            // An older runner can leave out all but the first sentence of a line.
-            if epoch.runner_session.is_none() && epoch.hello.long_reply.is_some() {
-                epoch.welcome.long_reply =
-                    serde_json::from_value(event["long_reply_confirmed"].clone()).ok();
-            }
-            if epoch.hello.app_reply.is_some() {
-                let detection = &session["audio"]["input"]["turn_detection"];
-                let manual = if epoch.welcome.model.is_some() {
-                    let required = reviewed_detection();
-                    (required.as_object().unwrap().iter()).all(|(k, v)| &detection[k] == v)
-                } else {
-                    detection.is_null()
-                };
-                if session["id"].as_str().is_none_or(str::is_empty) || !manual {
-                    self.close("the runner did not confirm manual replies for held speech");
-                    return None;
-                }
-            }
+            epoch.updated(event);
+            return None;
         } else if event["type"] == "response.created"
             && epoch.hello.app_reply.is_some()
             && !event["response"]["metadata"]["boubou_request"].is_string()
         {
-            self.close("the runner answered before the game requested a reply");
+            self.close("the session answered before the game requested a reply");
             return None;
         }
         if event["type"] == "error"
             && let Some(id) = event["error"]["event_id"].as_str()
         {
             if epoch.speaking.as_ref().is_some_and(|s| s.hold == id) {
-                self.close("the runner rejected the held input");
+                self.close("the session rejected the held input");
                 return None;
             }
             let Some(index) = epoch.receipts.iter().position(|receipt| receipt.id == id) else {
                 return epoch.runner_event(event, out, now);
             };
-            // Some runners roll back unfinished calls, others still need an output.
-            // Only a cleanup for such a call may find the call already gone.
-            let kind = epoch.acknowledge(index, now).kind;
-            if kind == Write::Decision {
-                epoch.confirm(DecisionStatus::Unavailable);
-            } else if kind == Write::Session && epoch.refuse_setting(&event["error"], out) {
+            let kind = epoch.receipts.remove(index).kind;
+            if kind == Write::Session && epoch.refuse_setting(&event["error"], out) {
                 // The next tick ends the session. The app can start a new epoch.
-            } else if epoch.welcome.model.is_none()
-                && matches!(kind, Write::Item | Write::AcceptedSpeech)
+            } else if matches!(kind, Write::Item | Write::AcceptedSpeech)
                 && matches!(
                     event["error"]["code"].as_str(),
                     Some("input_too_long" | "insufficient_capacity")
                 )
             {
                 epoch.reject_input(id, &event["error"], out, now);
-            } else if epoch.welcome.model.is_none()
-                && kind == Write::Delete
-                && event["error"]["code"] == "item_not_found"
-            {
+            } else if kind == Write::Delete && event["error"]["code"] == "item_not_found" {
                 // A sibling was also refused or the approval was still pending.
             } else if kind != Write::DiscardedCall
                 || event["error"]["type"] != "invalid_conversation_item"
                     && event["error"]["code"] != "invalid_conversation_item"
             {
-                self.close("the runner rejected an item or session update");
+                self.close("the session rejected an item or session update");
             }
             return None;
         }
@@ -1174,13 +955,6 @@ impl Link {
             std::env::consts::OS,
             std::env::consts::ARCH,
         );
-        if let Ready::Talk {
-            offer: Conversation { model, tier, .. },
-            ..
-        } = &self.ready
-        {
-            text += &format!("Model: {model} · tier {tier:?}\n");
-        }
         if let Some(epoch) = &self.epoch {
             let hello = &epoch.hello;
             text += &format!(
@@ -1233,18 +1007,15 @@ impl Link {
 }
 
 impl Out {
-    fn send(&mut self, key: &str, mut send: impl FnMut(Value) -> Result<()>) -> Result<()> {
-        for mut event in self.runner.drain(..) {
-            // An embedded host owns its connection and has no launcher credential.
-            if !key.is_empty() && matches!(event["type"].as_str(), Some(SPEAK | HOLD)) {
-                event["key"] = json!(key);
-            }
-            send(event)?;
-        }
-        Ok(())
+    fn send(&mut self, send: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        self.runner.drain(..).try_for_each(send)
     }
 
-    /// Tells the runner how much of a stopped reply was heard. It has to know of the cancel before.
+    fn discard(&mut self) {
+        self.runner.push(json!({"type": DISCARD}));
+    }
+
+    /// Report the heard portion of a reply after cancelling it.
     /// What already waits behind that can belong to the next turn.
     fn heard(&mut self, events: Vec<Value>) {
         let cancel = (self.runner.iter()).rposition(|event| event["type"] == "response.cancel");
@@ -1267,12 +1038,12 @@ impl Out {
         ));
     }
 
-    /// The player's reply is lost. The app decides what they get instead. The runner's own message
+    /// The player's reply is lost. The app decides what they get instead. The error message
     /// can quote the app, so it stays private.
     fn reply_failed(&mut self) {
         self.shown.push(Shown::ReplyDone);
         self.shown.push(Shown::Note(
-            "The voice runner could not finish a reply for the game.".into(),
+            "BouBou could not finish a reply for the game.".into(),
         ));
     }
 
@@ -1312,29 +1083,11 @@ fn wire_pcm(event: &Value) -> Option<Vec<i16>> {
         .then(|| samples.iter().copied().map(i16::from_le_bytes).collect())
 }
 
-/// Keep the private connection's full push-to-talk window when replacing turn detection.
-fn reviewed_detection() -> Value {
-    json!({"type":"server_vad", "interrupt_response":false, "create_response":false,
-           "silence_duration_ms":boubou_runtime::audio::MAX_TURN_SAMPLES / 16})
-}
-
 fn function_output(call: &str, output: &str) -> Value {
     json!({"type": "function_call_output", "call_id": call, "output": output})
 }
 
 impl Welcome {
-    fn offer(&mut self, hello: &Hello, offer: &Conversation, voice: bool) {
-        self.voice = Some(voice);
-        self.text = Some(true);
-        self.tier = Some(offer.tier);
-        self.model = Some(offer.model.into());
-        self.voice_id = hello
-            .voice_id
-            .map(|_| offer.voices.speaking(hello.voices.get(offer.engine)));
-        self.profile = hello.profiles.as_ref().map(|_| offer.profile.into());
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn select(&mut self, hello: &Hello, selection: &Selection) {
         let fields = selection.fields();
         let field = |key: &str| fields[key].as_str().map(str::to_owned);
@@ -1347,16 +1100,6 @@ impl Welcome {
 }
 
 impl Epoch {
-    #[cfg(any(windows, test))]
-    fn promote(&mut self, ready: &Ready, out: &mut Out, now: Instant) {
-        let Ready::Talk { offer, voice } = ready else {
-            return;
-        };
-        let session = offered_settings(&self.hello, offer, out);
-        self.welcome.offer(&self.hello, offer, *voice);
-        self.begin(session, out, now);
-    }
-
     /// Opens the conversation of an app that was told to wait. A new welcome on this epoch
     /// follows once the runner confirms the session and the app is neither paused nor silent.
     fn begin(&mut self, session: Value, out: &mut Out, now: Instant) {
@@ -1366,18 +1109,17 @@ impl Epoch {
         self.write(Write::Session, session, out, now);
     }
 
-    /// Whether held speech can reach something that answers it. Fixed models have every stage.
+    /// Whether held speech can reach something that answers it.
     fn hears(&self) -> bool {
-        self.welcome.model.is_some()
-            || self.welcome.stt.is_some() && (self.generates() || self.hello.app_reply.is_some())
+        self.welcome.stt.is_some() && (self.generates() || self.hello.app_reply.is_some())
     }
 
     fn generates(&self) -> bool {
-        self.welcome.model.is_some() || self.welcome.llm.is_some()
+        self.welcome.llm.is_some()
     }
 
     fn speaks(&self) -> bool {
-        self.welcome.model.is_some() || self.welcome.tts.is_some()
+        self.welcome.tts.is_some()
     }
 
     /// Refuses the epoch if the runner's error is about its context budget or token limit, and
@@ -1425,6 +1167,9 @@ impl Epoch {
 
     /// Ends the session, and tells the app so in a new welcome on its epoch.
     fn refuse(&mut self, refusal: Refusal) {
+        if refusal.code != Code::NotReady {
+            self.choice = None;
+        }
         self.talking = false;
         self.promoting = false;
         self.receipts.clear();
@@ -1461,15 +1206,6 @@ impl Epoch {
 
     fn configuring(&self) -> bool {
         self.promoting
-            || (self.version == 2 && self.talking && self.welcome.decision_model.is_none())
-    }
-
-    /// The runner has yet to answer a change of action assistance.
-    #[cfg(any(windows, target_os = "macos", test))]
-    fn deciding(&self) -> bool {
-        self.receipts
-            .iter()
-            .any(|receipt| receipt.kind == Write::Decision)
     }
 
     /// A desktop welcome offers held speech only together with the key reports it needs.
@@ -1479,132 +1215,77 @@ impl Epoch {
         self.welcome.named_key = self.hello.named_key.filter(|_| voice);
     }
 
-    fn confirm(&mut self, strategy: DecisionStatus) {
-        // One welcome says both. Two would make the app acknowledge twice before it may act.
-        if self.voice_waits && !self.deciding() {
-            self.voice_waits = false;
-            self.welcome.voice = Some(true);
-            self.confirm_talk_key(true);
+    fn updated(&mut self, event: &Value) {
+        let Some(index) = self.receipts.iter().position(|r| r.kind == Write::Session) else {
+            return;
+        };
+        self.receipts.remove(index);
+        let session = &event["session"];
+        self.runner_session = session["id"].as_str().map(String::from);
+        if let Ok(budget) =
+            serde_json::from_value::<ContextBudget>(event["context_budget_confirmed"].clone())
+            && self
+                .hello
+                .settings
+                .get("context_budget")
+                .and_then(|asked| asked.get("total_tokens"))
+                .is_none_or(|total| *total == budget.total_tokens)
+        {
+            self.context_tokens = Some(budget.total_tokens);
+            self.welcome.context_budget = self
+                .hello
+                .settings
+                .contains_key("context_budget")
+                .then_some(budget);
         }
-        self.welcome.decision_model = Some(strategy);
+        if event["max_output_tokens_confirmed"] == true {
+            self.welcome.max_output_tokens = self
+                .hello
+                .settings
+                .get("max_output_tokens")
+                .and_then(Value::as_u64);
+        }
+        {
+            let asked = &self.hello.settings;
+            let welcome = &mut self.welcome;
+            welcome.language = asked.get("language").and_then(|_| {
+                session["audio"]["input"]["transcription"]["language"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            welcome.reply_language = asked
+                .get("reply_language")
+                .and_then(|_| session["reply_language"].as_str().map(str::to_owned));
+            welcome.temperature = asked
+                .get("temperature")
+                .and(session["temperature"].as_f64());
+            welcome.top_p = asked.get("top_p").and(session["top_p"].as_f64());
+        }
+        if self.hello.ask_timeout.is_some() && event["host_deadlines_confirmed"] == true {
+            self.welcome.ask_timeout = Some(ASK_TIMEOUT);
+        }
+        if event["exact_instructions_confirmed"] == true {
+            self.welcome.exact_instructions = self.hello.exact_instructions;
+        }
+        if event["app_reply_length_confirmed"] == true {
+            self.welcome.app_reply_length = self.hello.app_reply_length;
+        }
+        if self.hello.long_reply.is_some() {
+            self.welcome.long_reply =
+                serde_json::from_value(event["long_reply_confirmed"].clone()).ok();
+        }
         self.welcome.decision_turns = self
             .hello
             .decision_turns
-            .filter(|_| strategy == DecisionStatus::Disabled);
+            .filter(|_| event["decision_turns_confirmed"] == true);
         self.welcome.silent_failure = self.hello.silent_failure;
         self.welcome.rejections = self.hello.rejections;
         self.welcome.app_reply = self.hello.app_reply;
         self.welcome.review_offers = self.hello.review_offers.and(self.welcome.decision_turns);
         self.welcome.event_reply = self.hello.event_reply;
-        self.welcome.tool_choice = self
-            .hello
-            .tool_choice
-            .filter(|_| strategy == DecisionStatus::Enabled);
-        self.welcome.turn_tool_choice = self
-            .hello
-            .turn_tool_choice
-            .filter(|_| strategy != DecisionStatus::Unavailable);
+        self.welcome.tool_choice = self.hello.tool_choice;
+        self.welcome.turn_tool_choice = self.hello.turn_tool_choice;
         self.queue(Body::Welcome(self.welcome.clone()));
-    }
-
-    fn acknowledge(&mut self, index: usize, now: Instant) -> Receipt {
-        let receipt = self.receipts.remove(index);
-        if receipt.kind == Write::Decision {
-            // The runner processes updates in order. Give chat queued behind a
-            // slow load its normal receipt window, even if the load timed out.
-            for queued in &mut self.receipts[index..] {
-                queued.deadline = now + ACK_LIMIT;
-            }
-        }
-        receipt
-    }
-
-    fn updated(&mut self, event: &Value, out: &mut Out, now: Instant) {
-        let session = &event["session"];
-        let actual = &session["decision_model"];
-        let receipt = self
-            .receipts
-            .iter()
-            .position(|r| matches!(r.kind, Write::Session | Write::Decision))
-            .map(|index| self.acknowledge(index, now));
-        if self.version == 1 && self.promoting && receipt.is_some() {
-            self.queue(Body::Welcome(self.welcome.clone()));
-            return;
-        }
-        // An update without a request counts during setup too.
-        if (receipt.is_none() || !self.configuring())
-            && !receipt.as_ref().is_some_and(|r| r.kind == Write::Decision)
-        {
-            // A live session can withdraw a capability, never grant it unsolicited.
-            if self.welcome.decision_model == Some(DecisionStatus::Enabled)
-                && (receipt.is_some() || self.runner_session.is_some())
-                && actual != "enabled"
-            {
-                self.lost_assistance(out, now);
-            }
-            return;
-        }
-        let Some(receipt) = receipt else { return };
-        self.runner_session = session["id"].as_str().map(String::from);
-        let requested = match self.hello.decision_model {
-            Some(DecisionRequest::Enabled) => DecisionStatus::Enabled,
-            Some(DecisionRequest::Disabled) | None => DecisionStatus::Disabled,
-        };
-        if self.decision_gate == DecisionGate::WaitingForFiles {
-            // A local opt-out also wins over a load that just finished.
-            if self.welcome.decision_model != Some(DecisionStatus::Unavailable) {
-                self.confirm(DecisionStatus::Unavailable);
-            }
-        } else if receipt.kind == Write::Decision {
-            // Both older runners echo unknown session fields. Only an explicit
-            // update on this socket can return the separate server receipt.
-            let confirmed =
-                event["decision_model_confirmed"] == true && *actual == json!(requested);
-            self.confirm(if confirmed {
-                requested
-            } else {
-                DecisionStatus::Unavailable
-            });
-        } else if requested == DecisionStatus::Disabled
-            && (actual.is_null() || actual == "disabled")
-        {
-            // A fresh native session also works with a runner predating the extension.
-            self.confirm(DecisionStatus::Disabled);
-        } else {
-            self.request_decision(requested, out, now);
-        }
-    }
-
-    fn request_decision(&mut self, strategy: DecisionStatus, out: &mut Out, now: Instant) {
-        self.write(
-            Write::Decision,
-            json!({"type":"realtime","decision_model":strategy,"tools":[],"tool_choice":"auto"}),
-            out,
-            now,
-        );
-    }
-
-    fn lost_assistance(&mut self, out: &mut Out, now: Instant) {
-        self.confirm(DecisionStatus::Unavailable);
-        if let Some(game) = &mut self.game {
-            game.offered.clear();
-        }
-        if self.speaking.as_ref().is_some_and(|s| !s.tools.is_empty()) {
-            self.take_speech();
-        }
-        if matches!(self.response.as_ref().map(|r| &r.target), Some(Target::Reply(reply)) if !reply.tools.is_empty())
-        {
-            self.interrupt(false, out, now);
-            out.silence = true;
-        }
-        self.next
-            .retain(|next| !matches!(next, Next::Reply(reply) if !reply.tools.is_empty()));
-        self.waiting.retain(|body| !matches!(body, Body::Act(_)));
-        self.sent.retain(|msg| !matches!(msg.body, Body::Act(_)));
-        for call in std::mem::take(&mut self.calls).keys() {
-            self.output(call, "cancelled: decision model unavailable", out, now);
-        }
-        self.offer(&[], out, now);
     }
 
     fn request_id(&mut self) -> String {
@@ -1621,26 +1302,17 @@ impl Epoch {
     }
 
     fn write(&mut self, kind: Write, mut body: Value, out: &mut Out, now: Instant) -> String {
-        if kind == Write::Decision && self.guarded_promotion {
-            self.reset_key();
-        }
         let id = self.request_id();
-        out.runner
-            .push(if matches!(kind, Write::Session | Write::Decision) {
-                json!({"type": "session.update", "event_id": id, "session": body})
-            } else {
-                body["id"] = json!(id);
-                json!({"type": "conversation.item.create", "event_id": id, "item": body})
-            });
+        out.runner.push(if kind == Write::Session {
+            json!({"type": "session.update", "event_id": id, "session": body})
+        } else {
+            body["id"] = json!(id);
+            json!({"type": "conversation.item.create", "event_id": id, "item": body})
+        });
         self.receipts.push(Receipt {
             id: id.clone(),
             kind,
-            deadline: now
-                + if kind == Write::Decision {
-                    DECISION_LIMIT
-                } else {
-                    ACK_LIMIT
-                },
+            deadline: now + ACK_LIMIT,
         });
         id
     }
@@ -1807,8 +1479,8 @@ impl Epoch {
         let mut line = ascii(&self.sent);
         let mut kept = VecDeque::new();
         while let Some(body) = self.waiting.pop_front() {
-            if (self.guarded_promotion && self.promoting
-                || held && (self.promoting || self.decision_gate == DecisionGate::WaitingForApp))
+            if self.promoting
+                && self.guarded_promotion
                 && matches!(&body, Body::Welcome(w) if w.error.is_none())
             {
                 kept.push_back(body);
@@ -1821,7 +1493,7 @@ impl Epoch {
                 _ => false,
             };
             if immediate || (kept.is_empty() && !held && line.len() < FULL) {
-                let (v, e, s) = (self.version, self.e.clone(), self.next_s);
+                let (v, e, s) = (VERSION, self.e.clone(), self.next_s);
                 if matches!(body, Body::Status(_)) && self.key_fence == Some(None) {
                     self.key_fence = Some(Some(s));
                 }
@@ -1887,7 +1559,7 @@ impl Epoch {
             .position(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()))?;
         let body = self.waiting.remove(index)?;
         let message = Message {
-            v: self.version,
+            v: VERSION,
             e: self.e.clone(),
             s: self.next_s,
             body,
@@ -2019,14 +1691,11 @@ impl Epoch {
             && self.key_matcher.armed()
             && self.guarded_promotion
             && self.talking
-            && self.version == 2
             && self.welcome.error.is_none()
             && self.welcome.text == Some(true)
             && self.welcome.voice == Some(true)
             && self.welcome.talk_key == Some(true)
             && !self.configuring()
-            && !self.deciding()
-            && !self.promoting
             && self.provisional_welcome.is_none()
             && !self.welcome_pending()
             && self.key_welcome.is_some_and(|s| {
@@ -2117,7 +1786,6 @@ impl Epoch {
         if response.id.is_none()
             && let Target::Reply(reply) = &mut target
             && !reply.items.is_empty()
-            && (reply.message.is_none() || self.welcome.llm.is_some())
         {
             self.cancel_input(
                 std::mem::take(&mut reply.items),
@@ -2159,8 +1827,7 @@ impl Epoch {
             }
         }
         if self.take_speech().is_some() {
-            // An older runner has no way to drop it. The input that follows supersedes its words.
-            self.discard(None, out, now);
+            out.discard();
         }
         if let Some((ask, _)) = self.ask.take() {
             self.queue(Body::Answer(Answer::Cancelled { id: ask.id }));
@@ -2179,10 +1846,7 @@ impl Epoch {
     }
 
     fn offered(&self, offers: &[Offer]) -> Vec<Offer> {
-        if self.configuring()
-            || self.welcome.decision_model == Some(DecisionStatus::Unavailable)
-            || self.decision_gate != DecisionGate::Open
-        {
+        if self.configuring() {
             return Vec::new();
         }
         offers
@@ -2246,6 +1910,13 @@ impl Epoch {
                 return Err(Fault::at("tool_choice", UNCONFIRMED));
             }
             match selection {
+                ToolChoice::Required if tools.is_empty() => {
+                    return Err(Fault::at(
+                        "tool_choice",
+                        "a required tool needs a valid offer",
+                    ));
+                }
+                ToolChoice::Required | ToolChoice::Auto => {}
                 ToolChoice::None => tools.clear(),
                 ToolChoice::Function(name) => {
                     tools.retain(|offer| offer.name() == name);
@@ -2300,27 +1971,12 @@ impl Epoch {
         out.asked = true;
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
-        let state = self.context(&turn.state);
         // Serialize native input groups with their receipts and delivery.
         // A call can still arrive in the cancelled response.
-        let settling = matches!(
-            self.response.as_ref().map(|r| &r.target),
-            Some(Target::Cancelled { settle_calls: true })
-        );
         match &mut next {
-            Next::Reply(reply)
-                if self.welcome.llm.is_some() || settling || !self.calls.is_empty() =>
-            {
-                reply.pending_input = Some((state, turn.input));
-            }
-            Next::Reply(_) => {
-                self.write_input(&state, &turn.input, out, now);
-            }
-            Next::Reading { source, .. } if self.welcome.llm.is_some() => {
-                *source = Some(LineSource::Context(s, state));
-            }
-            Next::Reading { .. } if self.generates() => {
-                self.write_context(&state, out, now);
+            Next::Reply(reply) => reply.pending_input = Some((turn.state, turn.input)),
+            Next::Reading { source, .. } if self.generates() => {
+                *source = Some(LineSource::Context(s, turn.state));
             }
             _ => {}
         }
@@ -2338,18 +1994,14 @@ impl Epoch {
     }
 
     // An app-only answer contributes context but no unanswered question.
-    fn write_context(&mut self, state: &str, out: &mut Out, now: Instant) -> String {
-        self.write(
-            Write::Item,
-            user_message(&format!("{STATE_MARK} {state}")),
-            out,
-            now,
-        )
+    fn write_context(&mut self, state: Flat, out: &mut Out, now: Instant) -> String {
+        let item = user_message(&format!("{STATE_MARK} {}", self.context(&state)));
+        self.write(Write::Item, item, out, now)
     }
 
     fn write_input(
         &mut self,
-        state: &str,
+        state: Flat,
         words: &str,
         out: &mut Out,
         now: Instant,
@@ -2362,6 +2014,7 @@ impl Epoch {
 
     /// A hold binds its offers at key-down. Reviewed decision turns can use
     /// the transcript to select their context when the app acknowledges it.
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     fn speech(&mut self, out: &mut Out, now: Instant) {
         out.silence = true;
         // A cancelled reply reports no end of its own.
@@ -2381,22 +2034,14 @@ impl Epoch {
         if self.generates()
             && (self.welcome.decision_turns.is_none() || self.welcome.app_reply.is_none())
         {
-            let context = self
-                .game
-                .as_ref()
-                .map_or_else(|| "{}".to_owned(), |game| self.context(&game.state));
-            if self.welcome.stt.is_some() {
-                state = Some(context);
-            } else {
-                self.write_context(&context, out, now);
-            }
+            state = Some(
+                self.game
+                    .as_ref()
+                    .map_or_else(Flat::new, |game| game.state.clone()),
+            );
         }
         let hold = self.request_id();
         out.runner.push(json!({"type": HOLD, "event_id": hold}));
-        // A reviewed hold may capture a much larger upper bound than the final menu.
-        if self.welcome.review_offers.is_none() {
-            self.offer(&tools, out, now);
-        }
         self.speaking = Some(Speech {
             turn,
             r#gen: self.r#gen,
@@ -2415,16 +2060,6 @@ impl Epoch {
         self.waiting.retain(keep);
         self.sent.retain(|m| keep(&m.body));
         Some(speech)
-    }
-
-    /// Drops a held turn. An older runner has already written the transcript `written`. With no
-    /// answer in the conversation, it must not become a pending request in the next model turn.
-    fn discard(&mut self, written: Option<String>, out: &mut Out, now: Instant) {
-        if self.welcome.stt.is_some() {
-            out.runner.push(json!({"type": DISCARD}));
-        } else if let Some(id) = written {
-            self.delete(id, out, now);
-        }
     }
 
     fn delete(&mut self, id: String, out: &mut Out, now: Instant) {
@@ -2450,7 +2085,7 @@ impl Epoch {
                 // Stop a pending count. A completed write may already have a
                 // receipt in flight, so remove its item in either case.
                 self.receipts.remove(index);
-                self.discard(None, out, now);
+                out.discard();
             }
             if Some(id.as_str()) != failed {
                 self.delete(id, out, now);
@@ -2485,28 +2120,26 @@ impl Epoch {
         }
     }
 
-    /// Lets the next reply read a held turn. An older runner does so without this.
+    /// Lets the next reply read an accepted held turn.
     fn accept(
         &mut self,
         reply: &mut ReplyTo,
-        state: Option<String>,
+        state: Option<Flat>,
         id: String,
         out: &mut Out,
         now: Instant,
     ) {
         if let Some(state) = state {
-            reply.items.push(self.write_context(&state, out, now));
+            reply.items.push(self.write_context(state, out, now));
         }
-        if self.welcome.stt.is_some() {
-            reply.items.push(id.clone());
-            out.runner
-                .push(json!({"type": ACCEPT, "event_id": id, "item_id": id}));
-            self.receipts.push(Receipt {
-                id,
-                kind: Write::AcceptedSpeech,
-                deadline: now + ACK_LIMIT,
-            });
-        }
+        reply.items.push(id.clone());
+        out.runner
+            .push(json!({"type": ACCEPT, "event_id": id, "item_id": id}));
+        self.receipts.push(Receipt {
+            id,
+            kind: Write::AcceptedSpeech,
+            deadline: now + ACK_LIMIT,
+        });
     }
 
     /// Keep the held order. A review may remove tools or narrow the same declared enum.
@@ -2599,11 +2232,11 @@ impl Epoch {
                 let state = self
                     .welcome
                     .decision_turns
-                    .map(|_| self.context(&game.state))
+                    .map(|_| game.state.clone())
                     .or(speech.state);
                 self.accept(reply, state, item, out, now);
             } else {
-                self.discard(Some(item), out, now);
+                out.discard();
             }
             // No event may insert a new item ahead of the reviewed turn.
             match next {
@@ -2642,19 +2275,6 @@ impl Epoch {
             .collect()
     }
 
-    fn offer(&mut self, tools: &[Offer], out: &mut Out, now: Instant) {
-        // Native sessions receive the full offer on the one reply it belongs to.
-        if self.welcome.model.is_some() && self.tools != tools {
-            self.write(
-                Write::Session,
-                json!({"type": "realtime", "tools": self.entries(tools)}),
-                out,
-                now,
-            );
-            self.tools = tools.to_vec();
-        }
-    }
-
     fn expect_response(&mut self, target: Target, deadline: Instant) -> String {
         let request = self.request_id();
         self.response = Some(Response {
@@ -2671,12 +2291,8 @@ impl Epoch {
     }
 
     fn request(&mut self, target: Target, mut response: Value, out: &mut Out, deadline: Instant) {
-        let correction = matches!(&target, Target::Reply(reply) if reply.correction);
         let request = self.expect_response(target, deadline);
         response["metadata"] = json!({"boubou_request": request});
-        if correction {
-            response["metadata"]["boubou_correction"] = json!("1");
-        }
         out.runner
             .push(json!({"type": "response.create", "event_id": request, "response": response}));
     }
@@ -2906,7 +2522,7 @@ impl Epoch {
                         continue;
                     }
                     if let Some(LineSource::Context(s, state)) = source {
-                        let item = self.write_context(&state, out, now);
+                        let item = self.write_context(state, out, now);
                         self.next.push_front(Next::Reading {
                             subtitle_for,
                             r#gen,
@@ -2975,25 +2591,17 @@ impl Epoch {
                 }
                 Next::Reply(mut reply) if reply.r#gen >= self.r#gen => {
                     if let Some((state, words)) = reply.pending_input.take() {
-                        reply.items = self.write_input(&state, &words, out, now);
+                        reply.items = self.write_input(state, &words, out, now);
                         self.next.push_front(Next::Reply(reply));
                         return;
                     }
-                    let mut response = if reply.tools.is_empty() {
-                        // An event or follow-up can disable tools for just this reply.
-                        json!({"tools": [], "tool_choice": "none"})
-                    } else if let Some(choice) = &reply.choice {
-                        json!({"tools": self.entries(&reply.tools), "tool_choice":choice})
-                    } else if self.welcome.llm.is_some() {
-                        json!({"tools":self.entries(&reply.tools),"tool_choice":"auto"})
+                    let choice = reply.choice.as_ref().unwrap_or(if reply.tools.is_empty() {
+                        &ToolChoice::None
                     } else {
-                        self.offer(&reply.tools, out, now);
-                        if !self.receipts.is_empty() {
-                            self.next.push_front(Next::Reply(reply));
-                            return;
-                        }
-                        json!({})
-                    };
+                        &ToolChoice::Auto
+                    });
+                    let mut response =
+                        json!({"tools": self.entries(&reply.tools), "tool_choice":choice});
                     if let Some(limit) = reply.max_output_tokens {
                         response["max_output_tokens"] = json!(limit);
                     }
@@ -3038,8 +2646,7 @@ impl Epoch {
         self.queue(Body::Answer(Answer::failed(id, Failure::Timeout)));
     }
 
-    /// A reply that does not come, or stops coming, fails its turn. A held turn in which the
-    /// runner heard nothing gets no answer.
+    /// A held turn without words gets no answer. Runtime owns worker progress deadlines.
     fn expire(&mut self, out: &mut Out, now: Instant) {
         if let Some(speech) = &self.speaking
             && let Some(released) = speech.released
@@ -3056,7 +2663,7 @@ impl Epoch {
                     .get(&speech.turn)
                     .is_some_and(|words| !words.is_empty())
             {
-                self.discard(speech.item, out, now);
+                out.discard();
                 let note = if self.game.as_ref().is_some_and(|game| game.paused) {
                     "The game was paused. Resume and say that again."
                 } else {
@@ -3066,68 +2673,22 @@ impl Epoch {
                 out.note(note.clone());
                 out.shown.push(Shown::Note(note));
             } else {
-                self.discard(None, out, now);
+                out.discard();
                 out.note(format!("Heard nothing in {}", speech.turn));
             }
         }
-        self.expire_response(out, now);
-    }
-
-    fn expire_response(&mut self, out: &mut Out, now: Instant) {
         self.expire_ask(out, now);
-        // Native workers report progress to Runtime during prefill, before
-        // Link can see a single generated token. Only fixed runners need this timer.
-        if self.welcome.model.is_some()
-            && let Some(response) = &self.response
-            && matches!(response.target, Target::Reply(_) | Target::Reading)
-            && now >= response.deadline
-        {
-            out.silence |= response.audio_started;
-            self.deliver(Some(DeliveryStatus::Failed));
-            match self.interrupt(false, out, now) {
-                Some(Target::Reply(reply)) => {
-                    out.note(format!("The reply to {} timed out", reply.turn));
-                    self.fail(reply, out);
-                }
-                Some(Target::Reading) => out.reply_failed(),
-                _ => {}
-            }
-        }
-    }
-
-    /// The offered tool that the decision model cannot read, its tokens and the limit. Of the
-    /// runner's message, only a tool name from this very reply and two numbers may pass.
-    fn long_description(&self, error: &Value) -> Option<(String, u32, u32)> {
-        if error["code"] != "invalid_value" || error["param"] != "response.tools" {
-            return None;
-        }
-        let Target::Reply(reply) = &self.response.as_ref()?.target else {
-            return None;
-        };
-        let message = error["message"].as_str()?;
-        reply.tools.iter().find_map(|offer| {
-            let (_, rest) = message.split_once(&format!("\"{}\"", offer.name()))?;
-            let numbers: Vec<u32> = rest
-                .split(|c: char| !c.is_ascii_digit())
-                .filter(|digits| !digits.is_empty())
-                .map(|digits| digits.parse().ok())
-                .collect::<Option<_>>()?;
-            match numbers[..] {
-                [tokens, limit] if tokens > limit => Some((offer.name().into(), tokens, limit)),
-                _ => None,
-            }
-        })
     }
 
     fn runner_event(&mut self, event: &Value, out: &mut Out, now: Instant) -> Option<Vec<i16>> {
         // A terminal or a delta may arrive after the deadline between two ticks.
-        self.expire_response(out, now);
+        self.expire_ask(out, now);
         let id = event["response_id"]
             .as_str()
             .or_else(|| event["response"]["id"].as_str());
         let kind = event["type"].as_str().unwrap_or_default();
         let item = event["item_id"].as_str();
-        // Some runners name the item once they hear speech, others when the key commits it.
+        // The speech item may be named at speech start or commit.
         if matches!(
             kind,
             "input_audio_buffer.speech_started" | "input_audio_buffer.committed"
@@ -3160,7 +2721,7 @@ impl Epoch {
                     out.note(format!("Heard nothing in {}", speech.turn));
                 }
                 self.speaking = None;
-                self.discard(None, out, now);
+                out.discard();
                 return None;
             }
             if let Some(record) = out.turn(&speech.turn) {
@@ -3168,10 +2729,6 @@ impl Epoch {
             }
             out.shown.push(Shown::Input(heard.into()));
             self.understood.insert(speech.turn.clone(), heard.into());
-            return None;
-        }
-        if kind == "session.updated" {
-            self.updated(event, out, now);
             return None;
         }
         if kind == "conversation.item.created" {
@@ -3194,7 +2751,7 @@ impl Epoch {
         if kind == "response.created" {
             let id = id?.to_owned();
             if let Some(request) = request {
-                // Both runners echo the metadata even if cancellation raced the create.
+                // A cancellation can race the response creation event.
                 // A late create cannot claim a different request or cancel the new one.
                 if let Some(response) = &mut self.response
                     && response.request == request
@@ -3215,24 +2772,13 @@ impl Epoch {
             // A rejected create has no response.done. Generation errors after creation
             // do have one. Never include a runner's message (possibly app input) in a report.
             let request = event["error"]["event_id"].as_str();
-            let long = self.long_description(&event["error"]);
-            let explained = long.is_some();
-            if let Some((tool, tokens, limit)) = long {
-                let note = format!(
-                    "The decision model reads at most {limit} tokens of a tool's name and description. \"{tool}\" takes {tokens}, so turns that offer it can fail. Shorten its description."
-                );
-                out.note(note.clone());
-                if self.too_long.insert(tool) {
-                    out.shown.push(Shown::Note(note));
-                }
-            }
             if let Some(response) = self
                 .response
                 .take_if(|r| r.id.is_none() && Some(r.request.as_str()) == request)
             {
                 let purpose = response.target.purpose();
                 out.note(format!(
-                    "The runner rejected response.create for the {purpose}."
+                    "The session rejected response.create for the {purpose}."
                 ));
                 // No shorter input can make room for a reply limit as large as the context budget.
                 let status = match event["error"]["code"].as_str() {
@@ -3247,8 +2793,8 @@ impl Epoch {
                     self.unfit(&response.target, &event["error"]);
                 }
                 self.done(response, status, out, now);
-            } else if !explained {
-                out.note("The runner reported an error.".into());
+            } else {
+                out.note("The session reported an error.".into());
             }
             return None;
         }
@@ -3256,7 +2802,7 @@ impl Epoch {
         let matches_id = response.id.as_deref() == Some(id?);
         if kind == "response.done" {
             let status = event["response"]["status"].as_str().unwrap_or_default();
-            // The runners echo the request on response.done. If response.created
+            // The session echoes the request on response.done. If response.created
             // was lost, settle readings and failures without accepting unseen model output.
             let confirmed = response.id.is_none()
                 && request == Some(&response.request)
@@ -3275,7 +2821,7 @@ impl Epoch {
                 if matches!(status, "failed" | "incomplete") {
                     let purpose = response.target.purpose();
                     out.note(format!(
-                        "The runner ended the {purpose} with status {status}."
+                        "The session ended the {purpose} with status {status}."
                     ));
                 }
                 let details = &event["response"]["status_details"];
@@ -3321,7 +2867,6 @@ impl Epoch {
             if response.audio != Audio::Invalid {
                 response.audio = Audio::Streaming;
             }
-            response.deadline = now + REPLY_LIMIT;
             return Some(samples);
         }
         if kind == "response.function_call_arguments.done"
@@ -3346,7 +2891,6 @@ impl Epoch {
             }
             Target::Reply(reply) => reply,
         };
-        response.deadline = now + REPLY_LIMIT;
         match kind {
             "response.output_audio_transcript.delta" | "response.output_text.delta" => {
                 if kind == "response.output_audio_transcript.delta" && response.audio == Audio::None
@@ -3549,6 +3093,41 @@ fn is_recent(modified: SystemTime) -> bool {
     !modified.elapsed().is_ok_and(|age| age > SILENT)
 }
 
+/// Reject the whole snapshot if it grew past the bound. A prefix could omit
+/// a cancellation or a newer epoch. Allow the game to replace an open file.
+fn read_mailbox(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+    if size > MAX_MAILBOX_BYTES {
+        return Ok(None);
+    }
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.read(true).open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    file.take(MAX_MAILBOX_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_MAILBOX_BYTES).then_some(bytes))
+}
+
 /// The complete lines of `to_boubou.txt`.
 fn lines(contents: &str) -> Vec<&str> {
     contents
@@ -3580,7 +3159,7 @@ fn tail(path: &Path) -> std::io::Result<String> {
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(4 * LOG_TAIL as u64)))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(4 * LOG_TAIL as u64).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
     let skip = text.chars().count().saturating_sub(LOG_TAIL);
     Ok(text.chars().skip(skip).collect())
@@ -3640,11 +3219,6 @@ fn without(text: &str, home: &Path) -> String {
     out + &text[from..]
 }
 
-/// A new `Game::runner_key`, also for a runner that starts before there is a game.
-pub(crate) fn runner_key() -> Result<String> {
-    token::<16>()
-}
-
 #[cfg(unix)]
 fn token<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
@@ -3652,9 +3226,7 @@ fn token<const N: usize>() -> Result<String> {
     Ok(boubou_runtime::assets::hex(&bytes))
 }
 
-/// What a linked game takes over: the runner's one conversation, its playback and the screen.
-///
-/// Supply a private Realtime conversation. Its event methods must not block polling.
+/// A private Realtime conversation with nonblocking event methods.
 /// Playback and display are optional. Their defaults serve text only.
 pub trait Host {
     /// Whether there is a conversation to hand over.
@@ -3681,7 +3253,7 @@ pub trait Host {
     }
     /// `item` is the conversation item that the speech belongs to.
     fn play(&mut self, _pcm: Vec<i16>, _item: Option<&str>) {}
-    /// The runner ended a reply, however it ended. Nothing more of it plays.
+    /// The session ended a reply, however it ended. Nothing more of it plays.
     fn finish(&mut self) {}
     /// Drop the reply that is playing or waiting to play. Returns events that tell the runner how
     /// much of it was heard, if this host knows.
@@ -3719,15 +3291,12 @@ impl Host for Loading {
 }
 
 /// A game linked through the one of `mailboxes` whose `to_boubou.txt` changed last. Once it is
-/// reserved, it stays until its epoch ends. While an epoch talks, it holds the runner's one
-/// conversation, with push to talk.
+/// reserved, it holds the conversation until its epoch ends.
 pub(crate) struct Game {
     mailboxes: Mailboxes,
     /// Only a desktop app can take its folder away.
     watching: bool,
     link: Link,
-    /// A launcher secret, separate from the boot token the game sees.
-    pub(crate) runner_key: String,
     mailbox: Option<(PathBuf, Option<(u64, SystemTime)>)>,
     writer: Writer,
     beat: Instant,
@@ -3736,10 +3305,10 @@ pub(crate) struct Game {
 }
 
 impl Game {
-    pub fn new(mailboxes: impl Into<Mailboxes>, ready: Ready) -> Result<Self> {
+    fn new(mailboxes: impl Into<Mailboxes>) -> Result<Self> {
         let mailboxes = mailboxes.into();
         let direct = mailboxes.is_mod();
-        let mut link = Link::new(token::<6>()?, ready);
+        let mut link = Link::new(token::<6>()?);
         link.out.shown.push(Shown::Note(format!(
             "Watching for a game in {}",
             mailboxes.places().join(" or ")
@@ -3748,7 +3317,6 @@ impl Game {
             mailboxes,
             watching: true,
             link,
-            runner_key: runner_key()?,
             mailbox: None,
             writer: Writer::start(move |folder, contents, current| {
                 // The game can replace a mod folder between discovery and an async retry.
@@ -3762,72 +3330,29 @@ impl Game {
         })
     }
 
-    /// One pass while the runner loads. A game that says hello is told to wait.
+    /// One pass while the session opens. A game that says hello is told to wait.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn wait(&mut self) -> Result<()> {
         self.tick_with(&mut Loading, false).map(drop)
     }
 
-    /// The runner has loaded. Later apps link at once, and the one that was told to wait is
-    /// promoted on its own epoch by the next tick, which needs a host that talks. An epoch
-    /// from an earlier boot has to start over, and any other refusal stands.
-    #[cfg(test)]
-    pub(crate) fn activate(&mut self, ready: Ready) {
-        let link = &mut self.link;
-        if let Some(epoch) = &mut link.epoch
-            && link.inherited.as_ref() != Some(&epoch.e)
-            && epoch
-                .welcome
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == Code::NotReady)
-        {
-            link.out.shown.push(Shown::Note(linked_note(&epoch.hello)));
-            epoch.promote(&ready, &mut link.out, Instant::now());
-        }
-        link.ready = ready;
-    }
-
-    /// The microphone has stopped for good. Later games link without held speech.
-    #[cfg(any(windows, test))]
-    pub(crate) fn voice_lost(&mut self) {
-        if let Ready::Talk { voice, .. } = &mut self.link.ready {
-            *voice = false;
-        }
-        self.offer_voice(|_| false);
-    }
-
-    /// Says whether held speech works for this app. A linked game is told of a
-    /// change by a new welcome on its epoch, or by the one that ends its setup.
-    #[cfg(any(windows, test))]
-    pub(crate) fn offer_voice(&mut self, voice: impl FnOnce(App) -> bool) {
-        self.update_voice(voice, false);
-    }
-
-    fn update_voice(&mut self, voice: impl FnOnce(App) -> bool, desktop: bool) {
+    /// Recheck microphone authority without changing the selected models.
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
+    pub(crate) fn offer_desktop_voice(&mut self, voice: impl FnOnce(App) -> bool) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
         let Some(before) = epoch.welcome.voice else {
             return;
         };
-        let offered = voice(App::of(&self.link.origin, &epoch.hello.game));
-        let desktop = desktop || epoch.guarded_promotion;
-        // The runner reads nothing while it loads the decision model, so nobody would hear speech.
-        // The first setup needs no word of this: its welcome waits until the runner has answered.
-        let loading = !epoch.configuring() && epoch.deciding();
-        let mut voice = offered
+        let voice = epoch.guarded_promotion
             && epoch.hears()
-            && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
-        epoch.voice_waits = desktop && voice && loading;
-        voice &= !epoch.voice_waits;
+            && voice(App::of(&self.link.origin, &epoch.hello.game));
         if voice == before {
             return;
         }
         epoch.welcome.voice = Some(voice);
-        if desktop {
-            epoch.confirm_talk_key(voice);
-        }
+        epoch.confirm_talk_key(voice);
         // A welcome held back for a paused game would still say the opposite.
         let held = epoch
             .waiting
@@ -3847,12 +3372,8 @@ impl Game {
     /// The epoch that opened with this boot, and talks or waits for the runner.
     fn live_epoch(&self) -> Option<&str> {
         let epoch = self.link.epoch.as_ref()?;
-        (self.link.inherited.as_ref() != Some(&epoch.e)
-            && match &epoch.welcome.error {
-                Some(error) => error.code == Code::NotReady,
-                None => epoch.talking,
-            })
-        .then_some(&epoch.e)
+        (self.link.inherited.as_ref() != Some(&epoch.e) && epoch.choice.is_some())
+            .then_some(&epoch.e)
     }
 
     /// The live epoch, once its game has sent a status.
@@ -3874,15 +3395,9 @@ impl Game {
     }
 
     /// The link owns the session during setup, but cannot accept a hold yet.
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub fn configuring(&self) -> bool {
         self.link.epoch.as_ref().is_some_and(Epoch::configuring)
-    }
-
-    /// Runner loss can precede the next mailbox write, even for an already selected
-    /// fallback. Try once to deliver final messages under the usual mailbox rules.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    pub fn runner_failed(&mut self, now: Instant) {
-        self.finish(Some(now));
     }
 
     pub(super) fn finish(&mut self, runner_failed: Option<Instant>) {
@@ -3942,7 +3457,10 @@ impl Game {
         }
         pcm
     }
+}
 
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
+impl Game {
     /// Push to talk began.
     pub(crate) fn speech_with(
         &mut self,
@@ -3952,7 +3470,7 @@ impl Game {
         self.link.speech(now);
         // Capture can send PCM before the next mailbox tick.
         if self.linked.is_some() {
-            self.link.out.send(&self.runner_key, send)?;
+            self.link.out.send(send)?;
         }
         Ok(())
     }
@@ -4013,8 +3531,66 @@ impl Game {
     pub(crate) fn unspoken(&mut self) {
         self.link.unspoken();
     }
+}
 
-    /// Reads and writes the mailbox, and hands the runner's conversation to the epoch that talks
+impl Game {
+    fn receive(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce(&Path, u64) -> std::io::Result<Option<Vec<u8>>>,
+    ) {
+        let Some((folder, seen)) = &mut self.mailbox else {
+            return;
+        };
+        let path = folder.join("to_boubou.txt");
+        let Ok(meta) = path.symlink_metadata() else {
+            return;
+        };
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        let stamp = (meta.len(), modified);
+        let link = &mut self.link;
+        if *seen == Some(stamp)
+            || !meta.is_file()
+            || matches!(link.origin, MailboxKind::Mod { .. })
+                && !folder.canonicalize().is_ok_and(|p| p == *folder)
+        {
+            return;
+        }
+        // Retry failed reads and incomplete handoffs on the next tick.
+        let Ok(contents) = read(&path, stamp.0) else {
+            return;
+        };
+        // The ready welcome may have landed during this read. Wait for its
+        // delivery receipt before handling the first turn that answers it.
+        if resolve_promotion_ticket(link) {
+            return;
+        }
+        *seen = Some(stamp);
+        let Some(contents) = contents else {
+            link.out.note(
+                "Ignored to_boubou.txt over 4 MiB. Keep only unacknowledged messages.".into(),
+            );
+            return;
+        };
+        // A running game writes every second, even while paused. A stale file
+        // on the first pass may belong to a game that already quit.
+        if link.started || is_recent(modified) {
+            link.read(&String::from_utf8_lossy(&contents), now);
+            // Only a fresh status can start a session. A file with a bad
+            // timestamp counts no later than the previous heartbeat.
+            if !modified.elapsed().is_ok_and(|age| age <= STALE)
+                && let Some(epoch) = &mut link.epoch
+                && !epoch.talking
+                && let Some(status) = &mut epoch.game
+            {
+                status.at = status.at.min(self.beat - HEARTBEAT);
+            }
+        }
+    }
+
+    /// Reads and writes the mailbox, and hands the session to the epoch that talks
     /// or back to the microphone. Returns whether it changed hands.
     pub(crate) fn tick_with(
         &mut self,
@@ -4022,7 +3598,6 @@ impl Game {
         held: bool,
     ) -> Result<bool> {
         let now = Instant::now();
-        let was_configuring = self.configuring();
         let bound = self.mailboxes.bound();
         let search =
             self.watching && (self.mailbox.is_none() || !bound && !self.keeps_mailbox(now));
@@ -4058,44 +3633,8 @@ impl Game {
         }
         link.out.shown.extend(notes.into_iter().map(Shown::Note));
         let previous = link.epoch.as_ref().map(|epoch| epoch.e.clone());
-        if let Some((folder, seen)) = mailbox {
-            let path = folder.join("to_boubou.txt");
-            if let Ok(meta) = fs::metadata(&path) {
-                let stamp = (meta.len(), meta.modified()?);
-                // A line may be written as this reads it; the reader skips an incomplete last line.
-                // Retry a failed read on the next tick.
-                if *seen != Some(stamp)
-                    && (!matches!(link.origin, MailboxKind::Mod { .. })
-                        || folder.canonicalize().is_ok_and(|p| p == *folder)
-                            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()))
-                    && let Ok(contents) = fs::read(&path)
-                    // These lines may answer a ready welcome whose delivery is not recorded yet,
-                    // and a first turn handled now would be dropped as too early. Leave them for
-                    // the next tick. Ask after the read, since the welcome can land during it.
-                    && !resolve_promotion_ticket(link)
-                {
-                    *seen = Some(stamp);
-                    let contents = String::from_utf8_lossy(&contents);
-                    // A running game writes every second, even while paused. Until one does, an
-                    // older file may be left by a game that quit. It opens nothing.
-                    if link.started || is_recent(stamp.1) {
-                        link.read(&contents, now);
-                        // Only a fresh status may start the desktop's runner, and a waiting game
-                        // may have quit after this one. Unless the file's time shows it is fresh,
-                        // date it no later than the last heartbeat, so that one left unread through
-                        // a gap is stale. While BouBou keeps looking, a game whose file time is
-                        // wrong still gets the runner.
-                        if !stamp.1.elapsed().is_ok_and(|age| age <= STALE)
-                            && let Some(epoch) = &mut link.epoch
-                            && !epoch.talking
-                            && let Some(status) = &mut epoch.game
-                        {
-                            status.at = status.at.min(self.beat - HEARTBEAT);
-                        }
-                    }
-                }
-            }
-        }
+        self.receive(now, read_mailbox);
+        let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         // A final say has its own sequence. Wait for this response's PCM to drain
         // before starting any subsequent output. A new input above wins the race.
         if let Some(epoch) = &mut link.epoch
@@ -4151,8 +3690,7 @@ impl Game {
                 self.linked = wanted;
             }
             if self.linked.is_some() {
-                link.out
-                    .send(&self.runner_key, |event| host.send_event(event))?;
+                link.out.send(|event| host.send_event(event))?;
                 // As in the microphone loop, leave time for keys, heartbeats and deadlines.
                 for _ in 0..64 {
                     let Some(event) = host.read()? else { break };
@@ -4184,26 +3722,6 @@ impl Game {
                 }
             }
             publish_current(&self.writer, link, Instant::now());
-        }
-        // Both notes are about the microphone.
-        let speech = self
-            .link
-            .epoch
-            .as_ref()
-            .is_some_and(|epoch| epoch.talking && epoch.welcome.voice == Some(true));
-        if (changed || was_configuring) && speech {
-            if !self.configuring() {
-                let hint = if cfg!(windows) {
-                    "Hold Right Ctrl in this window to talk to the game, and release it to send."
-                } else {
-                    "Press Enter to talk to the game, and Enter again to send."
-                };
-                host.show(Shown::Note(hint.into()));
-            } else if changed {
-                host.show(Shown::Note(
-                    "Setting up game speech. Wait for the prompt before talking.".into(),
-                ));
-            }
         }
         Ok(changed)
     }

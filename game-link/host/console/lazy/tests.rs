@@ -1,5 +1,5 @@
 use super::super::super::playback::PlaybackError;
-use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
+use super::super::super::turn::{FakeSink, Runner, Script, TestTalk};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
 use super::super::key::{Gate, Key, Link, POLL, Sample, Up, link};
@@ -8,7 +8,6 @@ use super::*;
 use crate::gaps::Stats;
 use crate::trace::Refusal;
 use cpal::{InputStreamTimestamp, StreamInstant};
-use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -117,7 +116,7 @@ struct Rig {
     link: Rc<Link>,
     mic: Rc<Fake>,
     voice: Lazy<Open, Check, Stream>,
-    talk: Conversation,
+    talk: TestTalk,
     runner: Script,
     sink: Speaker,
 }
@@ -160,7 +159,7 @@ fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static
         link,
         mic: Rc::clone(&mic),
         voice: Lazy::new(keys, open, check),
-        talk: Conversation::new(base),
+        talk: TestTalk::default(),
         runner: Script::default(),
         sink: Speaker(
             FakeSink {
@@ -226,18 +225,8 @@ impl Rig {
         self.tick(release + 10);
     }
 
-    /// The runner starts a reply.
     fn reply(&mut self) {
-        let created = json!({"type":"response.created","response":{"id":"a"}});
-        self.runner.events.push_back(Ok(created));
-        self.poll();
-    }
-
-    /// The console reads one runner event.
-    fn poll(&mut self) {
-        self.talk
-            .poll(&mut self.runner, &mut self.sink, self.base)
-            .unwrap();
+        self.talk.replying = true;
     }
 }
 
