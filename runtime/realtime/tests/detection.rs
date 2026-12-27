@@ -75,7 +75,14 @@ fn barge_in_preempts_queued_audio_while_the_reader_is_blocked() {
             .send((voice.clone(), ResultPart::Pcm(vec![20; 1920])))
             .unwrap();
     }
+    d.session.append(vec![0; WINDOW]).unwrap();
+    let (quiet, _) = check(&d, VAD.1);
+    d.session.send(user("queued")).unwrap();
     d.session.append(vec![1; WINDOW]).unwrap();
+    d.scores
+        .send((quiet, ResultPart::Scores(vec![0; STATE_BYTES], vec![0.])))
+        .unwrap();
+    assert!(d.session.poll(false).unwrap().is_none());
     let (vad, _) = check(&d, VAD.1);
     d.scores
         .send((vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![0.9])))
@@ -86,6 +93,7 @@ fn barge_in_preempts_queued_audio_while_the_reader_is_blocked() {
     find(&events, "input_audio_buffer.speech_started");
     done(&events, "cancelled");
     assert!(events.iter().all(|e| e.pcm.is_none()));
+    find(&d.count(20), "conversation.item.created");
     d.idle();
 }
 
@@ -277,6 +285,123 @@ fn failed_or_rejected_detection_reports_the_stage_and_never_switches() {
     d.session.append(vec![2; WINDOW]).unwrap();
     let (_, input) = check(&d, VAD.1);
     assert_eq!(&input[..STATE_BYTES], &[0; STATE_BYTES]);
+}
+
+#[test]
+fn manual_controls_cancel_detection_even_when_text_splits_the_pending_samples() {
+    for clear in [false, true] {
+        let d = Driver::new(
+            Mode::Public,
+            Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap(),
+        );
+        d.update(json!({"audio":{"input":{"format":{"rate":16000}}}}));
+        d.session.append(vec![1; WINDOW]).unwrap();
+        let (old, _) = check(&d, VAD.1);
+        d.send(user("earlier"));
+        d.session.append(vec![2; WINDOW]).unwrap();
+        let action = if clear {
+            "input_audio_buffer.clear"
+        } else {
+            "input_audio_buffer.commit"
+        };
+        let receipt = d.send(json!({"type":action}));
+        assert!(old.load(Ordering::Acquire));
+        d.count(15);
+        if clear {
+            find(&receipt, "input_audio_buffer.cleared");
+            d.session.append(vec![3; WINDOW]).unwrap();
+            let (vad, _) = check(&d, VAD.1);
+            d.send(json!({"type":"input_audio_buffer.commit"}));
+            assert!(vad.load(Ordering::Acquire));
+        }
+        let (_, Work::Recognize(pcm, _)) = d.job() else {
+            panic!()
+        };
+        if clear {
+            assert_eq!(pcm, [3; WINDOW]);
+        } else {
+            assert_eq!(pcm, [[1; WINDOW], [2; WINDOW]].concat());
+        }
+        d.idle();
+    }
+}
+
+#[test]
+fn text_between_detector_batches_is_ordered_before_the_second_capture() {
+    for success in [false, true] {
+        let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
+        let d = Driver::new(Mode::Public, models);
+        d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"create_response":false,"interrupt_response":false,"silence_duration_ms":32}}}}));
+        d.session.append(vec![0; WINDOW]).unwrap();
+        let (silence, _) = check(&d, VAD.1);
+        d.send(user("earlier"));
+        d.session.append(vec![1; WINDOW * 2]).unwrap();
+        d.send(json!({"type":"response.create"}));
+        d.finish(&silence, ResultPart::Scores(vec![0; STATE_BYTES], vec![0.]));
+        let (next, _) = check(&d, VAD.1);
+        if success {
+            d.finish(
+                &next,
+                ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]),
+            );
+        } else {
+            find(&d.finish(&next, ResultPart::Failed), "error");
+        }
+        let events = d.count(18);
+        find(&events, "conversation.item.created");
+        if success {
+            let (stt, Work::Recognize(..)) = d.job() else {
+                panic!()
+            };
+            d.finish(&stt, ResultPart::Transcript("later".into()));
+            let (_, p) = d.generate();
+            assert_eq!(contents(&p), ["earlier", "later"]);
+        } else {
+            assert_eq!(
+                find(&events, "error")["error"]["code"],
+                "input_audio_transcription_failed"
+            );
+            d.idle();
+        }
+    }
+}
+
+#[test]
+fn pending_detection_cannot_hide_withdrawn_tools_from_an_automatic_reply() {
+    for speech in [false, true] {
+        let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
+        let d = Driver::new(Mode::Public, models);
+        d.update(
+        json!({"tools":[{"type":"function","name":"move"}],"tool_choice":"required",
+        "audio":{"input":{"format":{"rate":16000},"turn_detection":{"silence_duration_ms":32,"interrupt_response":false}}}}),
+    );
+        d.session.append(vec![1; WINDOW * 2]).unwrap();
+        let (utterance, _) = check(&d, VAD.1);
+        d.finish(
+            &utterance,
+            ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]),
+        );
+        let (stt, Work::Recognize(..)) = d.job() else {
+            panic!()
+        };
+        d.session.append(vec![0; WINDOW * 2]).unwrap();
+        let (pending, _) = check(&d, VAD.1);
+        d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}));
+        d.finish(&stt, ResultPart::Transcript("next".into()));
+        d.finish(
+            &pending,
+            ResultPart::Scores(vec![0; STATE_BYTES], vec![if speech { 1. } else { 0. }, 0.]),
+        );
+        find(&d.count(13), "session.updated");
+        let (_, p) = d.generate();
+        assert!(p.tools.is_empty());
+        assert_eq!(p.tool_choice, "none");
+        assert_eq!(contents(&p), ["next"]);
+        if speech {
+            assert!(matches!(d.job().1, Work::Recognize(..)));
+        }
+        d.idle();
+    }
 }
 
 #[test]

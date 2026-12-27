@@ -383,13 +383,6 @@ fn linked_note(hello: &Hello) -> String {
     )
 }
 
-impl Tool {
-    fn function(&self) -> Value {
-        json!({"type":"function","name":self.name,"description":self.description,
-               "parameters":self.parameters})
-    }
-}
-
 fn session_settings(hello: &Hello) -> Value {
     let mut session = json!({
         "type": "realtime",
@@ -2297,7 +2290,9 @@ impl Epoch {
         tools
             .iter()
             .filter_map(|offer| {
-                let mut entry = self.tool(offer.name())?.function();
+                let tool = self.tool(offer.name())?;
+                let mut entry = json!({"type":"function","name":tool.name,
+                    "description":tool.description,"parameters":tool.parameters});
                 if let Offer::Subset {
                     parameter, values, ..
                 } = offer

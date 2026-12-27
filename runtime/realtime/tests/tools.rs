@@ -470,11 +470,12 @@ fn scripted_speech_is_independent_of_generated_tool_choice_and_text_only_languag
 }
 
 #[test]
-fn leading_newlines_do_not_create_an_empty_audio_item_before_a_call() {
+fn an_unspoken_prefix_does_not_hide_a_call_or_create_an_empty_audio_item() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"tools":[tool()]}));
     let (g, _) = d.begin(json!({}));
     assert!(d.finish(&g, ResultPart::Text("\n ".into())).is_empty());
+    assert!(d.finish(&g, ResultPart::Text("…".into())).is_empty());
     let events = d.finish(
         &g,
         ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":12}"#)])),
@@ -483,7 +484,9 @@ fn leading_newlines_do_not_create_an_empty_audio_item_before_a_call() {
         find(&events, "response.output_item.added")["output_index"],
         0
     );
-    assert_eq!(done(&events, "completed")[0]["type"], "function_call");
+    let call = &done(&events, "completed")[0];
+    assert_eq!(call["type"], "function_call");
+    find(&d.send(result(call, "done")), "conversation.item.created");
     d.idle();
 }
 
@@ -493,6 +496,7 @@ fn spoken_text_and_calls_in_one_response_form_one_assistant_message() {
     d.update(json!({"tools":[tool()]}));
     d.insert("choose");
     let (g, _) = d.begin(json!({}));
+    d.finish(&g, ResultPart::Text("…".into()));
     d.finish(&g, ResultPart::Text("First.".into()));
     d.finish(
         &g,
@@ -508,7 +512,7 @@ fn spoken_text_and_calls_in_one_response_form_one_assistant_message() {
         "conversation.item.created",
     );
     let (_, prompt) = d.begin(json!({}));
-    assert_eq!(contents(&prompt), ["choose", "First.", "done"]);
+    assert_eq!(contents(&prompt), ["choose", "…First.", "done"]);
     assert_eq!(
         prompt.messages[1]["tool_calls"][0]["id"],
         items[1]["call_id"]

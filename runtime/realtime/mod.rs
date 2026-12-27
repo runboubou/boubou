@@ -103,15 +103,39 @@ enum Input {
     Transcribe {
         item: String,
         pcm: Vec<i16>,
-        create: bool,
+        reply: ReplyMode,
     },
     Auto,
+}
+
+impl Input {
+    fn edit(&self) -> bool {
+        matches!(self, Input::Event(e) if matches!(e["type"].as_str(), Some(
+            "session.update" | "conversation.item.create" | "conversation.item.delete" |
+            "conversation.item.retrieve" | "conversation.item.truncate"
+        )))
+    }
+}
+
+#[derive(PartialEq)]
+enum ReplyMode {
+    Manual,
+    Automatic,
+    Interrupted,
+}
+
+impl ReplyMode {
+    fn interrupt(&mut self) {
+        if *self == Self::Automatic {
+            *self = Self::Interrupted;
+        }
+    }
 }
 
 struct Recognition {
     ticket: Ticket,
     item: String,
-    create: bool,
+    reply: ReplyMode,
 }
 
 enum Change {
@@ -230,6 +254,18 @@ impl Session {
             state.check_reader()?;
             state.receive(update)?;
         }
+        // Audio split by a queued edit can still interrupt a blocked reply.
+        while state.checking.is_none()
+            && let Some(at) = state
+                .waiting
+                .iter()
+                .position(|i| matches!(i, Input::Audio(_)))
+            && state.can_capture(at)
+            && let Some(Input::Audio(pcm)) = state.waiting.remove(at)
+        {
+            state.check_reader()?;
+            state.append(pcm, at)?;
+        }
         if !output_ready {
             return Ok(None);
         }
@@ -336,6 +372,25 @@ impl State {
         Ok(())
     }
 
+    // A rate or mode change and an explicit clear or commit must settle
+    // before any later samples are interpreted.
+    fn can_capture(&self, position: usize) -> bool {
+        !self
+            .preparing
+            .as_ref()
+            .is_some_and(|p| self.settings.resets_input(&p.event["session"]))
+            && self.waiting.iter().take(position).all(|i| match i {
+                Input::Event(e) => {
+                    !self.settings.resets_input(&e["session"])
+                        && !matches!(
+                            e["type"].as_str(),
+                            Some("input_audio_buffer.clear" | "input_audio_buffer.commit")
+                        )
+                }
+                _ => true,
+            })
+    }
+
     fn input(&mut self, input: Input) -> Result<()> {
         self.check_reader()?;
         let mut position = self.waiting.len();
@@ -406,24 +461,22 @@ impl State {
         }
         // Keep listening while a previous utterance is being recognized or
         // counted, without overtaking a format or detection mode change.
-        if !self
-            .preparing
-            .as_ref()
-            .is_some_and(|p| self.settings.resets_input(&p.event["session"]))
-            && self.waiting.iter().all(|i| match i {
-                Input::Event(event) => {
-                    !self.settings.resets_input(&event["session"])
-                        && !matches!(
-                            event["type"].as_str(),
-                            Some("input_audio_buffer.clear" | "input_audio_buffer.commit")
-                        )
-                }
-                Input::Audio(_) => false,
-                _ => true,
-            })
-        {
+        if self.can_capture(position) {
             match input {
-                Input::Audio(pcm) => return self.append(pcm, false),
+                // Never join samples across an edit while an earlier batch
+                // is still being scored. Each batch needs its own queue position.
+                Input::Audio(pcm)
+                    if self
+                        .waiting
+                        .iter()
+                        .rev()
+                        .take_while(|i| !matches!(i, Input::Listening))
+                        .all(|i| {
+                            !matches!(i, Input::Audio(_)) && (self.checking.is_none() || !i.edit())
+                        }) =>
+                {
+                    return self.append(pcm, position);
+                }
                 Input::Event(ref event)
                     if updates_only(event, "audio")
                         && self.settings.resets_input(&event["session"])
@@ -434,12 +487,19 @@ impl State {
                     return self.dispatch(input);
                 }
                 Input::Event(ref event) if event["type"] == "input_audio_buffer.clear" => {
+                    self.waiting.retain(|i| !matches!(i, Input::Audio(_)));
                     return self.dispatch(input);
                 }
                 Input::Event(ref event) if event["type"] == "input_audio_buffer.commit" => {
                     // Freeze capture here even if a previous recognition is
                     // still running. The commit owns all pending samples.
                     self.stop_listening();
+                    self.waiting.retain_mut(|i| {
+                        let Input::Audio(pcm) = i else { return true };
+                        self.audio
+                            .append(std::mem::take(pcm), &self.settings, self.models);
+                        false
+                    });
                     position = self.waiting.len();
                 }
                 _ => (),
@@ -478,8 +538,8 @@ impl State {
         let mut cancelled = Vec::new();
         self.waiting.retain_mut(|input| match input {
             Input::Auto => false,
-            Input::Transcribe { create, .. } => {
-                *create = false;
+            Input::Transcribe { reply, .. } => {
+                reply.interrupt();
                 true
             }
             Input::Event(v)
@@ -497,7 +557,7 @@ impl State {
             self.error(&event, "response_cancelled", "response");
         }
         if let Some(recognition) = &mut self.recognition {
-            recognition.create = false;
+            recognition.reply.interrupt();
         }
         if let Some(prep) = self
             .preparing
@@ -579,15 +639,15 @@ impl State {
                 self.failed_input = Some(code);
                 return Ok(());
             }
-            Input::Audio(pcm) => return self.append(pcm, true),
-            Input::Transcribe { item, pcm, create } => {
+            Input::Audio(pcm) => return self.append(pcm, 0),
+            Input::Transcribe { item, pcm, reply } => {
                 let ticket = self
                     .jobs
                     .submit(Work::Recognize(pcm, self.settings.language.clone()))?;
                 self.recognition = Some(Recognition {
                     ticket,
                     item,
-                    create,
+                    reply,
                 });
                 return Ok(());
             }
@@ -757,7 +817,7 @@ impl State {
         Ok(())
     }
 
-    fn append(&mut self, pcm: Vec<i16>, replay: bool) -> Result<()> {
+    fn append(&mut self, pcm: Vec<i16>, position: usize) -> Result<()> {
         if self.models.stt.is_none() {
             self.error(&Value::Null, "invalid_request", "stt");
             return Ok(());
@@ -767,7 +827,6 @@ impl State {
         }
         let boundary = self.audio.append(pcm, &self.settings, self.models);
         if self.checking.is_none() && (self.settings.detect.is_some() || boundary.is_some()) {
-            let position = if replay { 0 } else { self.waiting.len() };
             self.waiting.insert(position, Input::Listening);
         }
         if boundary.is_some() {
@@ -832,7 +891,11 @@ impl State {
         let next = Input::Transcribe {
             item,
             pcm,
-            create: create == Some(true),
+            reply: if create == Some(true) {
+                ReplyMode::Automatic
+            } else {
+                ReplyMode::Manual
+            },
         };
         if create.is_some() {
             // Capture is immediate. The final transcript must not overtake
@@ -1113,19 +1176,24 @@ impl State {
                         self.history.items.push(Item::new(value, self.history.turn));
                     }
                     self.failed_input = None;
-                    if active.create {
+                    if active.reply == ReplyMode::Automatic {
                         // Apply already ordered edits and tool results before generating,
                         // but keep this reply ahead of the next captured turn.
-                        let position = self.waiting.iter().take_while(|i| matches!(i,
-                            Input::Event(v) if matches!(v["type"].as_str(),Some("session.update"|"conversation.item.create"|"conversation.item.delete"|"conversation.item.truncate"))
-                        )).count();
+                        let mut position = self.waiting.iter().take_while(|i| i.edit()).count();
+                        if matches!(self.waiting.get(position), Some(Input::Listening)) {
+                            self.waiting.remove(position);
+                            while self.waiting.get(position).is_some_and(Input::edit) {
+                                position += 1;
+                            }
+                            self.waiting.insert(position, Input::Listening);
+                        }
                         self.waiting.insert(position, Input::Auto);
                     }
                 }
             } else {
                 // A passive false start must not invalidate a committed question.
                 // A requested reply must not silently answer the previous turn.
-                if !active.create
+                if active.reply == ReplyMode::Manual
                     || self
                         .waiting
                         .iter()

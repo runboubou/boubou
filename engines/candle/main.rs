@@ -204,7 +204,7 @@ fn qwen(
             if job.cancelled() {
                 break;
             }
-            let options = SynthesisOptions {
+            let mut options = SynthesisOptions {
                 // The unseeded 0.5.0 sampler draws only the bottom 6% of
                 // the cumulative distribution, often missing the stop token.
                 seed: Some(input.random_seed()),
@@ -213,6 +213,9 @@ fn qwen(
                 ..Default::default()
             };
             let mut reader = if let Some(speaker) = speaker {
+                // At 12.5 frames/s a short prompt can drift for minutes before EOS.
+                // Keep 28.8 s for slow speech and scale longer passages by character.
+                options.max_length = (8 * text.chars().count()).max(360);
                 model.synthesize_streaming(text, speaker, language, options)?
             } else {
                 model.synthesize_voice_clone_streaming(

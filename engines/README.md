@@ -97,6 +97,9 @@ Successful native audio requests return `Boubou-Backend`. Speech also returns
 `Boubou-Voice` for a built-in voice. To specify a language, use a
 `language` code offered by that voice in `GET /v1/audio/voices`.
 When omitted for Qwen3-TTS, the model uses the text and selected speaker.
+For Qwen3-TTS CustomVoice, a passage of up to 160 characters has a generation
+limit of 28.8 seconds or 0.64 seconds per character, whichever is longer.
+If the model does not finish, the request fails or the stream ends early.
 Supertonic uses English when the language is omitted.
 Each reading accepts up to 4,096 characters and produces
 at most 600 seconds of audio. The default is a buffered WAV.

@@ -438,6 +438,7 @@ fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
     let (id, Work::Recognize(_, _)) = d.job() else {
         panic!()
     };
+    d.cancel();
     d.finish(&id, ResultPart::Transcript(String::new()));
     d.idle();
     let (_, p) = d.begin(json!({}));

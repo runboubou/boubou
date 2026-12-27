@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn ambiguous_turn_authority_is_rejected() {
+    let line = r#"{"v":2,"s":2,"e":"k3h9x0qa","t":"event","id":"bell","gen":0,"kind":"bell","facts":{},"offered":[],"offered":["read"]}"#;
+    assert_eq!(
+        Message::parse(line).unwrap_err().rule,
+        "each field may appear only once"
+    );
+}
+
+#[test]
 fn valid_messages_parse_and_write_back_the_same() {
     for file in ["valid.json", "v2/valid.json"] {
         for (index, value) in vectors(file).as_array().unwrap().iter().enumerate() {

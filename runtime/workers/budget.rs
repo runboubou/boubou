@@ -76,7 +76,7 @@ impl std::iter::Sum for Peak {
 }
 
 pub(super) fn check(peak: Peak, active: &dyn Fn() -> Result<()>) -> Result<()> {
-    admit(&mut [], peak, 0, active).map(drop)
+    admit(&mut [], peak, None, active).map(drop)
 }
 
 /// Attach all reservations under one lock, before starting any worker.
@@ -85,7 +85,7 @@ pub(super) fn reserve_all(
     active: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<File>> {
     let peak = commands.iter().map(|(_, peak)| *peak).sum();
-    Ok(admit(commands, peak, 0, active)?.1)
+    Ok(admit(commands, peak, None, active)?.1)
 }
 
 #[cfg(unix)]
@@ -110,7 +110,7 @@ pub(super) fn grow(
     extra.ram = extra.ram.saturating_sub(old.ram);
     extra.vram = extra.vram.map(|bytes| bytes.saturating_sub(previous));
     let reclaim = previous.saturating_sub(peak);
-    let _guard = admit(&mut [], extra, reclaim, active)?;
+    let _guard = admit(&mut [], extra, Some(reclaim), active)?;
     if peak > previous {
         write_peak(record, peak)?;
     }
@@ -185,10 +185,10 @@ pub(super) fn shrink(record: &File, bytes: u64, active: &dyn Fn() -> Result<()>)
 fn admit(
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    reclaim: u64,
+    resize: Option<u64>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
-    claim(&folder()?, commands, peak, reclaim, active, |reserve| {
+    claim(&folder()?, commands, peak, resize, active, |reserve| {
         Some((
             platform::memory()?,
             platform::available()?.saturating_sub(reserve),
@@ -291,14 +291,16 @@ fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
     Ok(admission)
 }
 
-// Leave room for Windows and a foreground application while another
-// worker is resident. A warm job or a shrinking cache needs no new margin.
+// Keep headroom for Windows. Allow extra launch space for a new group of
+// workers alongside a live one. Expanding an existing cache starts no process.
 #[cfg(any(windows, test))]
-fn windows_reserve(growth: u64, occupied: u64) -> u64 {
-    match (growth, occupied) {
-        (0, _) => 0,
-        (_, 0) => 2 << 30,
-        _ => 4 << 30,
+fn windows_reserve(growth: u64, occupied: u64, resize: Option<u64>) -> u64 {
+    if growth == 0 {
+        0
+    } else if occupied > 0 && resize.is_none() {
+        4 << 30
+    } else {
+        2 << 30
     }
 }
 
@@ -306,10 +308,11 @@ fn claim(
     folder: &Path,
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    reclaim: u64,
+    resize: Option<u64>,
     active: &dyn Fn() -> Result<()>,
     memory: impl FnOnce(u64) -> Option<(u64, u64)>,
 ) -> Result<(File, Vec<File>)> {
+    let reclaim = resize.unwrap_or(0);
     #[cfg(all(windows, feature = "cuda"))]
     let device = peak.vram.map(|_| platform::device()).transpose()?;
     #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -391,7 +394,7 @@ fn claim(
         reclaim
     };
     #[cfg(windows)]
-    let reserve = windows_reserve(peak.ram, ram.used);
+    let reserve = windows_reserve(peak.ram, ram.used, resize);
     #[cfg(not(windows))]
     let reserve = 0;
     ram.check(

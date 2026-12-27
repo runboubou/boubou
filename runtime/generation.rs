@@ -22,6 +22,11 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+/// Check that the argument schema can be compiled locally before offering a tool.
+pub fn valid_parameters(schema: &Value) -> bool {
+    schema.is_object() && jsonschema::validator_for(schema).is_ok()
+}
+
 pub(crate) fn validate_tools(
     tools: &[Value],
     choice: &Value,
@@ -33,9 +38,7 @@ pub(crate) fn validate_tools(
             || !valid_name(name)
             || !names.insert(name)
             || tool.get("description").is_some_and(|d| !d.is_string())
-            || tool
-                .get("parameters")
-                .is_some_and(|s| !s.is_object() || jsonschema::validator_for(s).is_err())
+            || tool.get("parameters").is_some_and(|s| !valid_parameters(s))
         {
             return Err("tools");
         }

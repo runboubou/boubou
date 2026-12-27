@@ -2,7 +2,6 @@
 //! See <https://runboubou.com/docs/mailbox-reference/> for the contract and `vectors/` for the shared examples.
 
 use super::app::Button;
-use jsonschema::draft202012::meta::is_valid as schema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, ser::CharEscape};
 use std::{
@@ -1145,8 +1144,7 @@ impl Message {
                         "a tool description is one line",
                     )?;
                     rule(
-                        tool.parameters.get("type").and_then(Value::as_str) == Some("object")
-                            && schema(&Value::Object(tool.parameters.clone())),
+                        tool.parameters.get("type").and_then(Value::as_str) == Some("object"),
                         "tool parameters must be a JSON Schema of an object",
                     )?;
                 }
@@ -1619,7 +1617,3 @@ fn offered(field: &'static str, offers: &[Offer]) -> Result<(), Fault> {
     }
     Ok(())
 }
-
-/// A plain-name fragment: `^[A-Za-z_][-A-Za-z0-9._]*$` with no line break before the end.
-#[cfg(test)]
-mod tests;

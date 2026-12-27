@@ -69,12 +69,18 @@ pub(super) fn choose(hello: &Hello) -> Result<Selection, protocol::Refusal> {
             "Name an stt for a language hint.",
         ));
     }
-    // Validate every declaration before acquiring models. Only the offers
-    // for the current turn reach the live session.
-    let mut settings = native_settings(selection, hello);
-    if selection.llm.is_some() {
-        settings["tools"] = hello.tools.iter().map(Tool::function).collect();
+    // Check every declaration before acquiring models. Only the current
+    // turn's offers reach the session.
+    if hello.tools.iter().any(|tool| {
+        !boubou_runtime::generation::valid_parameters(&Value::Object(tool.parameters.clone()))
+    }) {
+        return Err(refuse(
+            Code::InvalidRequest,
+            "tools",
+            "Check the tool parameter schemas.",
+        ));
     }
+    let settings = native_settings(selection, hello);
     let selection = Session::validate(selection, Mode::Game, &settings).map_err(|invalid| {
         let mut error = refuse(
             Code::InvalidRequest,

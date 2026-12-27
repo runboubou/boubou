@@ -168,6 +168,9 @@ fn game_link_runs_and_confirms_only_the_models_that_the_app_names() {
     let mut fields = all_stages();
     fields["voice_id"] = json!(true);
     fields["voices"] = json!({"pocket-tts": "alba", "kokoro": "af_heart"});
+    fields["tools"] = json!([{"name":"move","description":"Move to a room.",
+        "parameters":{"type":"object","$defs":{"name":{"type":"string"}},
+        "properties":{"room":{"$ref":"#/$defs/name"}}}}]);
     let (game, welcome) = Native::start(fields);
     assert_eq!(game.first["error"]["code"], "not_ready");
     assert!(game.first.get("stt").is_none());
@@ -193,6 +196,7 @@ fn game_link_runs_and_confirms_only_the_models_that_the_app_names() {
     // Only the key ends a turn.
     let input = &game.sent[0]["session"]["audio"]["input"];
     assert_eq!(*input, json!({"turn_detection": null}));
+    assert_eq!(game.sent[0]["session"]["tools"], json!([]));
 }
 
 #[test]
@@ -224,6 +228,12 @@ fn game_link_refuses_what_it_cannot_run_before_anything_starts() {
         (
             json!({"llm": LLM, "tools": [{"name":"move","description":"Move to a room.",
                 "parameters":{"type":"object","properties":{"room":{"type":"string","pattern":"["}}}}]}),
+            "invalid_request",
+            Some("tools"),
+        ),
+        (
+            json!({"tts": TTS, "tools": [{"name":"move","description":"Move to a room.",
+                "parameters":{"type":"object","properties":{"room":{"$ref":"#/$defs/missing"}}}}]}),
             "invalid_request",
             Some("tools"),
         ),

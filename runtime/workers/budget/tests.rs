@@ -21,7 +21,7 @@ impl Scratch {
             .zip(amounts.iter().map(|n| Peak::new(SPEECH, *n)))
             .collect();
         let peak = claims.iter().map(|(_, p)| *p).sum();
-        Ok(claim(&self.0, &mut claims, peak, 0, &|| Ok(()), |_| {
+        Ok(claim(&self.0, &mut claims, peak, None, &|| Ok(()), |_| {
             Some((10, free))
         })?
         .1)
@@ -48,7 +48,7 @@ fn a_suspended_peer_cannot_hold_admission_after_cancellation_or_timeout() -> Res
     let lock = fs::File::create(budget.0.join("lock"))?;
     lock.lock_exclusive()?;
     let wait = |active: &dyn Fn() -> Result<()>| {
-        claim(&budget.0, &mut [], Peak::default(), 0, active, |_| {
+        claim(&budget.0, &mut [], Peak::default(), None, active, |_| {
             unreachable!("still locked")
         })
         .unwrap_err()
@@ -108,9 +108,11 @@ fn never_truncate_a_linked_file_when_reusing_a_record() -> Result<()> {
 
 #[test]
 fn windows_leaves_room_for_the_foreground_without_recharging_a_warm_session() {
-    assert_eq!(windows_reserve(1, 0), 2 << 30);
-    assert_eq!(windows_reserve(1, 1), 4 << 30);
-    assert_eq!(windows_reserve(0, 1), 0);
+    assert_eq!(windows_reserve(1, 0, None), 2 << 30);
+    assert_eq!(windows_reserve(1, 1, None), 4 << 30);
+    assert_eq!(windows_reserve(1, 1, Some(0)), 2 << 30);
+    assert_eq!(windows_reserve(0, 1, Some(1)), 0);
+    assert_eq!(windows_reserve(0, 1, None), 0);
 }
 
 #[test]
@@ -176,7 +178,7 @@ fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Re
         &budget.0,
         &mut [(&mut command, peak)],
         peak,
-        0,
+        None,
         &|| Ok(()),
         |_| Some((10, 10)),
     )?;
@@ -221,9 +223,14 @@ fn a_cpu_host_accounts_for_a_gpu_peers_system_memory() -> Result<()> {
     #[cfg(windows)]
     assert_eq!(record.seek_write(&1u64.to_le_bytes(), ADAPTER)?, 8);
     let check = |free| {
-        claim(&budget.0, &mut [], Peak::default(), 0, &|| Ok(()), |_| {
-            Some((16 << 30, free))
-        })
+        claim(
+            &budget.0,
+            &mut [],
+            Peak::default(),
+            None,
+            &|| Ok(()),
+            |_| Some((16 << 30, free)),
+        )
         .map(drop)
     };
     let host = if cfg!(windows) { 8704 << 20 } else { 2 << 30 };
@@ -251,7 +258,7 @@ fn a_cold_cuda_claim_pins_the_visible_gpu_before_loading() -> Result<()> {
             &budget.0,
             &mut [(command, peak)],
             peak,
-            0,
+            None,
             &|| Ok(()),
             |_| Some((u64::MAX, u64::MAX)),
         )

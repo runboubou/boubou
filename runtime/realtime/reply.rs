@@ -15,6 +15,7 @@ pub(super) struct Reply {
     generation: Option<Ticket>,
     synthesis: Option<Ticket>,
     finish: Option<Finish>,
+    leading: String,
     text: String,
     // Text bytes handed to the speech worker or the text-only reader.
     pub sent: usize,
@@ -35,6 +36,7 @@ impl Reply {
             generation: None,
             synthesis: None,
             finish: None,
+            leading: String::new(),
             text: String::new(),
             sent: 0,
             boundary: Sentence::default(),
@@ -237,7 +239,19 @@ impl State {
 
     pub(super) fn progress(&mut self, mut r: Reply, part: ResultPart) -> Result<()> {
         match part {
-            ResultPart::Text(delta) => self.delta(&mut r, &delta),
+            ResultPart::Text(delta) => {
+                // Wait for a speakable word before opening an audio item.
+                // A symbol followed by a tool call needs only the call.
+                if r.settings.audio && r.text.is_empty() && !delta.contains(char::is_alphanumeric) {
+                    r.leading.push_str(&delta);
+                } else {
+                    if !r.leading.is_empty() {
+                        let prefix = std::mem::take(&mut r.leading);
+                        self.delta(&mut r, &prefix);
+                    }
+                    self.delta(&mut r, &delta);
+                }
+            }
             ResultPart::Finished(finish) => {
                 r.generation = None;
                 let valid = match &finish {
