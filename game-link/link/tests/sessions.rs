@@ -705,3 +705,94 @@ fn rereading_an_older_hello_repeats_nothing() {
     );
     assert_eq!(game.runner.responses, 1);
 }
+
+#[test]
+fn delayed_snapshots_cannot_reopen_a_settled_action() {
+    for restart in [false, true] {
+        let mut game = Game::with_hello(vec![FOLLOW_CALL], decision_hello());
+        let greeting = game.file.clone();
+        game.status(0, false);
+        let ready = game.file.clone();
+        game.turn("g1", 1, "Follow.");
+        let pending = game.file.clone();
+        game.step(0);
+        assert!(
+            game.mail()
+                .iter()
+                .any(|m| m["t"] == "act" && m["call"] == "c1")
+        );
+        game.send(json!({"t":"result","call":"c1","status":"silent"}));
+        game.step(0);
+
+        game.runner.restart();
+        let next = greeting.replace("k3h9x0qa", "p8d2w6mf");
+        if restart {
+            // A restart can see both epochs in the same file.
+            game.link = Link::new("q5n1c8vy".into());
+            game.file += &next;
+        } else {
+            game.file = ready.replace("k3h9x0qa", "p8d2w6mf");
+        }
+        game.step(1);
+        assert_eq!(game.link.session(), Some("p8d2w6mf"));
+        for old in [&ready, &pending, &greeting] {
+            assert!(game.link.read(old, game.now).is_empty());
+            assert_eq!(game.link.session(), Some("p8d2w6mf"));
+            assert!(game.link.out.runner.is_empty());
+        }
+        assert_eq!(game.runner.responses, 1);
+    }
+}
+
+#[test]
+fn compacted_work_from_a_previous_boot_cannot_displace_a_fresh_greeting() {
+    let now = Instant::now();
+    let mut link = Link::new("q5n1c8vy".into());
+    let old = decision_hello();
+    let mut fresh = old.clone();
+    fresh["e"] = json!("p8d2w6mf");
+    let status = json!({"v":2,"e":old["e"],"s":2,"t":"status","ack":1,"gen":0,
+        "paused":false,"state":{},"offered":[]});
+    assert!(link.read(&format!("{status}\n"), now).is_empty());
+    link.read(&format!("{old}\n"), now);
+    link.activate(|_| false, now);
+    assert!(link.session().is_none());
+    let later = now + SILENT + HEARTBEAT;
+    link.tick(later);
+    assert_eq!(link.read(&format!("{fresh}\n"), later), [1]);
+    link.activate(|_| false, later);
+    assert_eq!(link.session(), Some("p8d2w6mf"));
+    fresh["e"] = json!("k3h9x0qb");
+    assert_eq!(link.read(&format!("{fresh}\n{old}\n"), later), [1]);
+    link.activate(|_| false, later);
+    assert_eq!(link.session(), Some("k3h9x0qb"));
+}
+
+#[test]
+fn a_used_snapshot_outside_the_epoch_history_cannot_displace_a_fresh_handshake() {
+    let mut game = Game::new(vec![]);
+    game.status(0, false);
+    let old = game.file;
+    let next = old.replace("k3h9x0qa", "p8d2w6mf");
+    let (greeting, status) = next.split_once('\n').unwrap();
+    for restart in [false, true] {
+        let mut link = Link::new("q5n1c8vy".into());
+        if restart {
+            assert_eq!(link.read(&next, game.now), [1]);
+        } else {
+            // A long-running host can still admit new IDs after history rolls over.
+            for n in 0..=EPOCHS_KEPT {
+                let id = format!("e{n:07}");
+                let hello = greeting.replace("p8d2w6mf", &id);
+                assert_eq!(link.read(&format!("{hello}\n"), game.now), [1]);
+                assert_eq!(link.read(&status.replace("p8d2w6mf", &id), game.now), [2]);
+            }
+            assert_eq!(link.retired.len(), EPOCHS_KEPT);
+        }
+        assert!(link.read(&old, game.now).is_empty());
+        let fresh = greeting.replace("p8d2w6mf", "m4j0y1rb");
+        assert_eq!(link.read(&format!("{fresh}\n"), game.now), [1]);
+        link.activate(|_| false, game.now);
+        assert_eq!(link.session(), Some("m4j0y1rb"));
+    }
+}

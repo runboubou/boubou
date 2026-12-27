@@ -160,7 +160,12 @@ impl Settings {
         for (name, v) in raw.as_object().ok_or("type")? {
             match name.as_str() {
                 "type" if !once && v == "realtime" => (),
-                "conversation" if once && (v == "none" || v == "auto") => (),
+                "conversation" if once && (v == "none" || v == "auto") => {
+                    // A Game Link ask supplies its entire system message.
+                    if mode == Mode::Game && v == "none" {
+                        next.reply_language = None;
+                    }
+                }
                 "input" if once && v.is_array() => (),
                 "metadata" if once && v.is_object() => (),
                 "decision_turns" | "exact_instructions" | "app_reply_length"

@@ -1518,7 +1518,7 @@ pub fn ascii(value: &impl Serialize) -> String {
     String::from_utf8(out).expect("ASCII")
 }
 
-fn token(text: &str) -> bool {
+pub(super) fn token(text: &str) -> bool {
     (8..=16).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z'))
 }
 

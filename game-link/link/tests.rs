@@ -279,7 +279,8 @@ impl Runner {
         }
         if std::mem::take(&mut self.too_long) {
             done["response"]["status"] = json!("failed");
-            done["response"]["status_details"] = json!({"error": {"type": "input_too_long"}});
+            done["response"]["status_details"] =
+                json!({"error":{"type":"invalid_request_error","code":"input_too_long"}});
         }
         self.events.push_back(done);
         self.active = Some(id);

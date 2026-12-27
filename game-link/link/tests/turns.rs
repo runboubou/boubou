@@ -42,7 +42,7 @@ fn a_turn_that_does_not_raise_the_generation_is_ignored() {
 
 #[test]
 fn rejected_inputs_and_results_never_prompt_a_reply() {
-    for rejected in ["input", "event", "result"] {
+    for rejected in ["input", "event", "result", "full"] {
         let mut game = Game::new(vec![Reply {
             tools: ALL,
             text: "",
@@ -50,7 +50,7 @@ fn rejected_inputs_and_results_never_prompt_a_reply() {
         }]);
         match rejected {
             "event" => game.append(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}})),
-            "result" => {
+            "result" | "full" => {
                 game.turn("g1", 1, "Wait.");
                 game.step(0);
                 game.append(json!({"t":"result","call":"c1","status":"done"}));
@@ -65,7 +65,12 @@ fn rejected_inputs_and_results_never_prompt_a_reply() {
         let write = game.link.out.runner.pop().unwrap();
         game.runner.exchange(&mut game.link, game.now);
         assert!(game.runner.events.is_empty());
-        let error = json!({"type":"error","error":{"type":"invalid_conversation_item",
+        let code = if rejected == "full" {
+            "input_too_long"
+        } else {
+            "invalid_conversation_item"
+        };
+        let error = json!({"type":"error","error":{"type":"invalid_request_error","code":code,
             "event_id":write["event_id"],"message":"Private input."}});
         game.link.runner_event(&error, game.now);
         game.step(0);
@@ -73,7 +78,10 @@ fn rejected_inputs_and_results_never_prompt_a_reply() {
             game.link.session().is_none() && game.mail().is_empty(),
             "{rejected}"
         );
-        assert_eq!(game.runner.responses, u32::from(rejected == "result"));
+        assert_eq!(
+            game.runner.responses,
+            u32::from(matches!(rejected, "result" | "full"))
+        );
         assert!(
             game.link
                 .out

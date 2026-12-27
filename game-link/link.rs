@@ -60,6 +60,8 @@ const ACK_LIMIT: Duration = Duration::from_secs(10);
 const NO_SPEECH: Duration = Duration::from_secs(5);
 /// A missing review is not permission to answer.
 const REVIEW_LIMIT: Duration = Duration::from_secs(5);
+/// Keep only small epoch IDs, never the greetings or actions from earlier loads.
+const EPOCHS_KEPT: usize = 256;
 const TURNS_KEPT: usize = 20;
 const LOG_KEPT: usize = 200;
 /// Characters of the game's log in a report.
@@ -89,8 +91,8 @@ pub(crate) struct Link {
     started: bool,
     /// The startup epoch whose app messages belong to the previous boot.
     inherited: Option<String>,
-    /// The `e` of the last epoch opened: only a `hello` of another opens one, even once it closed.
-    opened: String,
+    /// Used epochs of this mailbox cannot reopen from delayed snapshots.
+    retired: VecDeque<String>,
     /// The `game` whose status stopped, until the next epoch opens.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     quiet: Option<String>,
@@ -244,6 +246,7 @@ struct Receipt {
 enum Write {
     Session,
     Item,
+    ToolResult,
     AcceptedSpeech,
     Delete,
     DiscardedCall,
@@ -417,7 +420,7 @@ impl Link {
             origin: MailboxKind::Fixed,
             started: false,
             inherited: None,
-            opened: String::new(),
+            retired: VecDeque::new(),
             quiet: None,
             ended: false,
             unreadable: String::new(),
@@ -454,7 +457,17 @@ impl Link {
     pub fn read(&mut self, contents: &str, now: Instant) -> Vec<u64> {
         let lines = lines(contents);
         if !self.started {
-            let Some(hello) = last_hello(&lines) else {
+            let hello = greetings(&lines).next();
+            // Until it reads a welcome, the app only sends hello at s:1.
+            let mut handled = 1;
+            for (e, s) in lines.iter().filter_map(|line| envelope(line)) {
+                if hello.as_ref().is_some_and(|h| h.e == e) {
+                    handled = handled.max(s);
+                } else if s > 1 && protocol::token(&e) {
+                    self.retire(e);
+                }
+            }
+            let Some(hello) = hello else {
                 // A compacted mailbox can contain earlier work without its greeting.
                 if let Some(&line) = lines.iter().rev().find(|line| {
                     Message::parse(line).is_err() && envelope(line).is_none_or(|(_, s)| s <= 1)
@@ -467,17 +480,12 @@ impl Link {
                 }
                 return Vec::new();
             };
-            // Until it reads a welcome, the app only sends hello at s:1.
-            let handled = lines
-                .iter()
-                .filter_map(|line| envelope(line))
-                .filter_map(|(e, s)| (e == hello.e).then_some(s))
-                .fold(1, u64::max);
             if handled == 1 && !contents.ends_with('\n') {
                 return Vec::new();
             }
             self.started = true;
-            self.inherited = (handled > 1).then(|| hello.e.clone());
+            self.inherited =
+                (handled > 1 || self.retired.contains(&hello.e)).then(|| hello.e.clone());
             self.open(hello, now, handled);
             return vec![1];
         }
@@ -520,15 +528,30 @@ impl Link {
                 }
             };
             if matches!(message.body, Body::Hello(_)) {
-                // Rereading an older hello before the current one must not reset
-                // handled sequence numbers and replay a turn or an ask.
-                if message.e != self.opened
-                    && self.inherited.as_ref() != Some(&message.e)
-                    && last_hello(&lines[index + 1..]).is_none()
+                // Only the last live greeting can replace the current session.
+                if epoch.is_some_and(|current| current.e == message.e)
+                    || self.retired(&message.e)
+                    || greetings(&lines[index + 1..]).any(|hello| !self.retired(&hello.e))
                 {
-                    acted.push(message.s);
-                    self.open(message, now, 1);
+                    continue;
                 }
+                // With incomplete history, require the same handshake as at
+                // startup. A game sends only its greeting until it gets a welcome.
+                if self.inherited.is_some() || self.retired.len() == EPOCHS_KEPT {
+                    if lines
+                        .iter()
+                        .filter_map(|line| envelope(line))
+                        .any(|(e, s)| e == message.e && s > 1)
+                    {
+                        self.retire(message.e);
+                        continue;
+                    }
+                    if !contents.ends_with('\n') {
+                        continue;
+                    }
+                }
+                acted.push(message.s);
+                self.open(message, now, 1);
                 continue;
             }
             let Some(epoch) = &mut self.epoch else {
@@ -551,11 +574,10 @@ impl Link {
         self.close("a new epoch started");
         self.quiet = None;
         self.ended = false;
-        self.opened.clone_from(&message.e);
         // A report covers only the turns of one load.
         self.out.turns.clear();
         self.out.report = None;
-        let inherited = handled > 1;
+        let inherited = self.inherited.as_ref() == Some(&message.e);
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
         };
@@ -649,19 +671,31 @@ impl Link {
         self.epoch = Some(epoch);
     }
 
+    fn retired(&self, e: &String) -> bool {
+        self.inherited.as_ref() == Some(e) || self.retired.contains(e)
+    }
+
+    fn retire(&mut self, e: String) {
+        if !self.retired.contains(&e) {
+            if self.retired.len() == EPOCHS_KEPT {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(e);
+        }
+    }
+
     /// Ends the epoch: its session closes, playback stops and `to_game.json` empties.
     fn close(&mut self, why: &str) {
         if let Some(epoch) = self.epoch.take() {
-            if epoch.handled == 1 {
-                // The game sends its hello again until it reads a welcome: one that missed the
-                // welcome may open this epoch again, which repeats nothing but the hello.
-                self.opened.clear();
-            }
             self.out.runner.clear();
             self.out.silence = true;
             self.out.note(format!("Epoch {} closed: {why}", epoch.e));
             if self.inherited.as_ref() != Some(&epoch.e) {
                 self.out.shown.push(Shown::Note(format!("Unlinked: {why}")));
+                // A game that missed the welcome may repeat its greeting.
+                if epoch.handled > 1 {
+                    self.retire(epoch.e);
+                }
             }
         }
     }
@@ -1318,7 +1352,7 @@ impl Epoch {
     }
 
     fn output(&mut self, call: &str, output: &str, out: &mut Out, now: Instant) {
-        self.write(Write::Item, function_output(call, output), out, now);
+        self.write(Write::ToolResult, function_output(call, output), out, now);
     }
 
     /// Why the app may not send this now, apart from a turn or review, which can be stale first.
@@ -2736,7 +2770,7 @@ impl Epoch {
             self.receipts.retain(|r| {
                 !matches!(
                     r.kind,
-                    Write::Item | Write::DiscardedCall | Write::AcceptedSpeech
+                    Write::Item | Write::ToolResult | Write::DiscardedCall | Write::AcceptedSpeech
                 ) || r.id != id
             });
             return None;
@@ -2828,7 +2862,7 @@ impl Epoch {
                 let status = if status == "failed" {
                     match &details["error"] {
                         e if e["code"] == "insufficient_capacity" => "insufficient_capacity",
-                        e if e["type"] == "input_too_long" => "input_too_long",
+                        e if e["code"] == "input_too_long" => "input_too_long",
                         _ => status,
                     }
                 } else if status == "incomplete"
@@ -2973,7 +3007,7 @@ impl Epoch {
             };
             for (call, ..) in calls {
                 let kind = if status == "completed" {
-                    Write::Item
+                    Write::ToolResult
                 } else {
                     Write::DiscardedCall
                 };
@@ -3137,8 +3171,8 @@ fn lines(contents: &str) -> Vec<&str> {
         .collect()
 }
 
-fn last_hello(lines: &[&str]) -> Option<Message> {
-    lines.iter().rev().find_map(|line| {
+fn greetings(lines: &[&str]) -> impl Iterator<Item = Message> {
+    lines.iter().rev().filter_map(|line| {
         Message::parse(line)
             .ok()
             .filter(|message| matches!(message.body, Body::Hello(_)))
@@ -3628,6 +3662,7 @@ impl Game {
             changed = self.linked.is_some();
             link.close("the game moved to another folder");
             link.started = false;
+            link.retired.clear();
             self.writer.select(&folder);
             *mailbox = Some((folder, None));
         }

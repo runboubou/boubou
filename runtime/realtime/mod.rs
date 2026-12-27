@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use settings::Settings;
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -46,13 +46,10 @@ pub struct InvalidSetting {
 
 // A reply has its own output settings. Audio controls do not change the
 // model prompt and must reach the detector even while generation is busy.
-fn audio_update(event: &Value) -> bool {
+fn updates_only(event: &Value, field: &str) -> bool {
     event["type"] == "session.update"
         && event["session"].as_object().is_some_and(|fields| {
-            fields.contains_key("audio")
-                && fields
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "type" | "audio"))
+            fields.contains_key(field) && fields.keys().all(|k| k == "type" || k == field)
         })
 }
 
@@ -145,6 +142,8 @@ struct State {
     review: Option<Value>,
     failed_input: Option<&'static str>,
     failed_outputs: HashSet<String>,
+    // Only the call ID and its charge survive an isolated response.
+    isolated: HashMap<String, usize>,
     preparing: Option<Preparation>,
     reply: Option<Reply>,
     waiting: VecDeque<Input>,
@@ -196,6 +195,7 @@ impl Session {
             review: None,
             failed_input: None,
             failed_outputs: HashSet::new(),
+            isolated: HashMap::new(),
             preparing: None,
             reply: None,
             waiting: VecDeque::new(),
@@ -312,7 +312,7 @@ impl State {
             && match input {
                 Input::Auto => true,
                 Input::Event(e) => {
-                    !audio_update(e)
+                    !updates_only(e, "audio")
                         && matches!(
                             e["type"].as_str(),
                             Some(
@@ -355,13 +355,15 @@ impl State {
                             return Ok(());
                         }
                     };
-                    if stopped
-                        && let Some(reply) = &self.reply
-                        && reply.uses_history
-                        && reply.settings.audio
-                        && let Some(turn) = reply.turn
-                    {
-                        self.history.stop_request(turn);
+                    if stopped {
+                        let turn = match &self.reply {
+                            Some(r) if r.uses_history && r.settings.audio => r.turn,
+                            None => self.history.queued_turn(),
+                            _ => None,
+                        };
+                        if let Some(turn) = turn {
+                            self.history.stop_request(turn);
+                        }
                     }
                     if v.get("response_id").is_some() {
                         self.cancel_reply();
@@ -422,7 +424,7 @@ impl State {
             match input {
                 Input::Audio(pcm) => return self.append(pcm, false),
                 Input::Event(ref event)
-                    if audio_update(event)
+                    if updates_only(event, "audio")
                         && self.settings.resets_input(&event["session"])
                         && self.waiting.len() == 1
                         && matches!(self.waiting.front(), Some(Input::Listening))
@@ -593,7 +595,7 @@ impl State {
             "session.update" => self.prepare(event, Change::Settings, 0)?,
             "conversation.item.truncate" => self.truncate(&event)?,
             "conversation.item.create" => {
-                let item = &event["item"];
+                let mut item = event["item"].clone();
                 let duplicate = item.get("id").is_some_and(|v| {
                     v.as_str().is_none_or(|s| {
                         s.is_empty()
@@ -605,8 +607,19 @@ impl State {
                                 .any(|i| matches!(i,Input::Transcribe{item,..} if item == s))
                     })
                 });
+                if item.is_object() && item.get("id").is_none() {
+                    item["id"] = self.history.item_id().into();
+                }
                 let turn = match item["type"].as_str() {
                     Some("function_call_output") => {
+                        if !duplicate
+                            && item["output"].is_string()
+                            && let Some(id) = item["call_id"].as_str()
+                            && self.isolated.remove(id).is_some()
+                        {
+                            self.emit(json!({"type":"conversation.item.created","item":item}));
+                            return Ok(());
+                        }
                         let turn = self.history.pending(&item["call_id"]);
                         if self.mode == Mode::Public
                             && turn.is_some()
@@ -618,22 +631,23 @@ impl State {
                         }
                         turn.filter(|_| item["output"].is_string())
                     }
-                    Some("message") if message(item).is_some() => Some(self.history.turn),
+                    Some("message") if message(&item).is_some() => Some(self.history.turn),
                     _ => None,
                 };
-                if self.mode == Mode::Public && item["role"] == "user" {
+                if self.mode == Mode::Public && item["type"] == "message" && item["role"] == "user"
+                {
                     self.failed_input = Some("invalid_conversation_item");
                 }
                 if let Some(turn) = turn.filter(|_| !duplicate && self.models.llm.is_some()) {
-                    let mut item = item.clone();
-                    if item.get("id").is_none() {
-                        item["id"] = self.history.item_id().into();
-                    }
                     let item = Item::new(item, turn);
-                    if self.mode == Mode::Game && item.value["type"] == "function_call_output" {
-                        // An applied effect cannot be replayed. Settle its result
-                        // before budgeting any optional continuation.
-                        self.insert(item);
+                    if item.value["type"] == "function_call_output" {
+                        // An effect may already have happened. Settle within
+                        // storage limits even if no further reply would fit.
+                        if self.admit_history(item.bytes, None) {
+                            self.insert(item);
+                        } else {
+                            self.error(&event, "input_too_long", "item");
+                        }
                     } else {
                         self.prepare(event, Change::Insert(item), 0)?;
                     }
@@ -856,7 +870,12 @@ impl State {
             );
             return Ok(());
         }
-        if self.models.llm.is_none() || audio_update(&event) {
+        // A settled result may have filled the context. Re-enabling
+        // truncation changes no prompt and must still be possible.
+        if self.models.llm.is_none()
+            || updates_only(&event, "audio")
+            || updates_only(&event, "truncation")
+        {
             self.apply(settings, &options);
             return Ok(());
         }
@@ -908,7 +927,7 @@ impl State {
         } = plan;
         let fits = match (tokens.filter(|&n| prompt.fits(n)), &change) {
             (None, _) => false,
-            (Some(_), Change::Insert(item)) => self.history.fits(skip, &item.value),
+            (Some(_), Change::Insert(item)) => self.history.fits(skip, item.bytes),
             (Some(n), Change::Reply) if settings.budget.output.is_none() => {
                 // The resolved limit may need more digits than the one-token reservation.
                 prompt.max_tokens = settings.budget.total - n as u32;
@@ -980,17 +999,14 @@ impl State {
         }
     }
 
-    // Speech commits before any request to generate. Never remove a turn
-    // still receiving an answer, or anything at all on a refused transcript.
-    fn admit_transcript(&mut self, value: &Value) -> bool {
+    // Never remove a turn still receiving an answer, or anything on refusal.
+    fn admit_history(&mut self, bytes: usize, active: Option<u64>) -> bool {
         let mut skip = 0;
-        while !self.history.fits(skip, value) {
+        while !self.history.fits(skip, bytes) {
             let Some(next) = self.history.trim_to(skip) else {
                 return false;
             };
-            if !self.settings.trim
-                || self.reply.as_ref().and_then(|r| r.turn) == Some(self.history.items[skip].turn)
-            {
+            if !self.settings.trim || active == Some(self.history.items[skip].turn) {
                 return false;
             }
             skip = next;
@@ -1073,7 +1089,8 @@ impl State {
                 let value = audio_item(&item, text);
                 if self.mode == Mode::Public
                     && self.models.llm.is_some()
-                    && !self.admit_transcript(&value)
+                    && !self
+                        .admit_history(Item::cost(&value), self.reply.as_ref().and_then(|r| r.turn))
                 {
                     self.failed_input = Some("input_audio_transcription_failed");
                     self.emit(json!({"type":"conversation.item.input_audio_transcription.failed","item_id":item,"content_index":0,

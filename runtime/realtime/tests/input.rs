@@ -537,12 +537,16 @@ fn a_full_conversation_makes_room_for_speech_only_by_dropping_complete_turns() {
     let (job, _) = d.begin(json!({"output_modalities":["text"]}));
     d.finish(
         &job,
-        ResultPart::Text("a".repeat(crate::generation::MAX_PROMPT)),
+        ResultPart::Text("a".repeat(crate::generation::MAX_PROMPT - 512)),
     );
-    d.finish(&job, ResultPart::Finished(Finish::Stop));
+    done(
+        &d.finish(&job, ResultPart::Finished(Finish::Stop)),
+        "completed",
+    );
+    let next = "n".repeat(512);
     let hear = || {
         commit(&d, 512);
-        d.finish(&recognition(&d, 512), ResultPart::Transcript("next".into()))
+        d.finish(&recognition(&d, 512), ResultPart::Transcript(next.clone()))
     };
     let events = hear();
     find(
@@ -564,7 +568,7 @@ fn a_full_conversation_makes_room_for_speech_only_by_dropping_complete_turns() {
         2
     );
     let (_, p) = d.begin(json!({}));
-    assert_eq!(contents(&p), ["next"]);
+    assert_eq!(contents(&p), [next]);
 }
 
 #[test]

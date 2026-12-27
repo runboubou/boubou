@@ -178,7 +178,7 @@ fn a_silent_failure_ends_a_player_turn_with_one_empty_line() {
                     let response = &mut game.runner.events.back_mut().unwrap()["response"];
                     response["status"] = json!("failed");
                     if case == "too long" {
-                        response["status_details"] = json!({"error":{"type":"input_too_long"}});
+                        response["status_details"] = json!({"error":{"type":"invalid_request_error","code":"input_too_long"}});
                     }
                 }
                 "stalled" => game.runner.timed_out(),

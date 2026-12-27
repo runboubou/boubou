@@ -247,7 +247,8 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
             let mut end = game.runner.events.pop_back().unwrap();
             if status == "overflow" {
                 end["response"]["status"] = json!("failed");
-                end["response"]["status_details"] = json!({"error":{"type":"input_too_long"}});
+                end["response"]["status_details"] =
+                    json!({"error":{"type":"invalid_request_error","code":"input_too_long"}});
             } else {
                 end["response"]["status"] = json!(status);
             }

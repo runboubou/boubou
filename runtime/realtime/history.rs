@@ -13,6 +13,8 @@ pub(super) struct Item {
     pub id: String,
     pub turn: u64,
     pub value: Value,
+    // A later playback correction can restore a truncated transcript.
+    pub bytes: usize,
     // A Game Link insertion is tentative until the app commits the turn.
     pub trim_before: u64,
     pub playback: Option<Playback>,
@@ -24,10 +26,23 @@ impl Item {
         Self {
             id: value["id"].as_str().unwrap().to_owned(),
             turn,
+            bytes: Self::cost(&value),
             value,
             trim_before: 0,
             playback: None,
             stopped: false,
+        }
+    }
+
+    pub fn cost(value: &Value) -> usize {
+        // Keep room for a compact result even if other inputs arrive first.
+        // Two generated IDs (u64), the result envelope and a boolean fit here.
+        const RECEIPT: usize = 128;
+        let bytes = value.to_string().len();
+        match value["type"].as_str() {
+            Some("function_call") => bytes + RECEIPT,
+            Some("function_call_output") => bytes.saturating_sub(RECEIPT),
+            _ => bytes,
         }
     }
 }
@@ -68,12 +83,9 @@ impl History {
 
     // Manual audio may be committed indefinitely without requesting a
     // reply. Count the whole item, including fields outside the template.
-    pub fn fits(&self, skip: usize, next: &Value) -> bool {
-        let used: usize = self.items[skip..]
-            .iter()
-            .map(|i| i.value.to_string().len())
-            .sum();
-        used + next.to_string().len() <= crate::generation::MAX_PROMPT
+    pub fn fits(&self, skip: usize, bytes: usize) -> bool {
+        self.items[skip..].iter().map(|i| i.bytes).sum::<usize>() + bytes
+            <= crate::generation::MAX_PROMPT
     }
 
     pub fn insert(&mut self, item: Item) {
@@ -106,12 +118,9 @@ impl History {
 
     pub fn messages(&self, skip: usize, extra: Option<&Item>) -> Vec<Value> {
         let mut messages: Vec<Value> = Vec::new();
-        // Count a late tool result in exactly the place it will be committed.
-        let items = &self.items[skip..];
-        let at = extra.map_or(items.len(), |v| items.partition_point(|i| i.turn <= v.turn));
         let mut assistant_turn = None;
         let mut stopped = false;
-        for item in items[..at].iter().chain(extra).chain(&items[at..]) {
+        for item in self.items[skip..].iter().chain(extra) {
             let v = &item.value;
             match v["type"].as_str() {
                 Some("function_call") => {
@@ -159,15 +168,20 @@ impl History {
         (!outstanding).then_some(end)
     }
 
-    /// Delivery can finish well before playback. A client-supplied position
-    /// takes precedence over this clock, even if it arrives after the stop.
+    /// A completed reply can still be playing when a cancellation arrives.
+    pub fn queued_turn(&self) -> Option<u64> {
+        let last = self.items.last()?;
+        last.playback.as_ref()?.until.map(|_| last.turn)
+    }
+
+    /// A late client position still takes precedence over this estimate.
     pub fn stop_audio(&mut self, now: Instant) {
         for item in &mut self.items {
-            if let Some(playback) = &mut item.playback
-                && playback.until.is_some_and(|t| t > now)
-            {
-                item.value["content"][0]["transcript"] =
-                    playback.heard(playback.elapsed(now)).into();
+            if let Some(playback) = &mut item.playback {
+                if playback.until.is_some_and(|t| t > now) {
+                    item.value["content"][0]["transcript"] =
+                        playback.heard(playback.elapsed(now)).into();
+                }
                 playback.until = None;
             }
         }
@@ -193,9 +207,10 @@ impl History {
         let heard = playback.heard(ms);
         let transcript = &mut item.value["content"][0]["transcript"];
         let changed = *transcript != heard;
+        let unplayed = heard.is_empty();
         *transcript = heard.into();
         // A fast worker can finish the reply before playback even starts.
-        if stopped && latest && ms == 0 && until.is_some() {
+        if stopped && latest && unplayed && until.is_some() {
             let turn = item.turn;
             self.stop_request(turn);
         }

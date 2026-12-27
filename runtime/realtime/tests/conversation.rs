@@ -276,20 +276,32 @@ fn an_explicit_retry_after_a_stop_answers_the_original_request() {
 
 #[test]
 fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
-    let d = Driver::new(Mode::Public, all());
-    d.insert("old");
-    let (g, _) = d.begin(json!({}));
-    let (voice, item) = d.read(&g, "Not played.");
-    d.finish(&voice, ResultPart::Pcm(vec![12; 24000]));
-    done(&d.finish(&voice, ResultPart::Spoken), "completed");
-    heard(&d, &item, 0);
-    d.insert("next");
-    let (_, p) = d.begin(json!({}));
-    let messages = contents(&p);
-    assert_eq!(messages.len(), 3);
-    assert_eq!(messages[0], "old");
-    assert!(messages[1].contains("cancelled"));
-    assert_eq!(messages[2], "next");
+    for cancel in [
+        None,
+        Some(json!({"type":"response.cancel"})),
+        Some(json!({"type":"response.cancel","stopped":false})),
+    ] {
+        let d = Driver::new(Mode::Public, all());
+        d.insert("old");
+        let (g, _) = d.begin(json!({}));
+        let (voice, item) = d.read(&g, "Not played.");
+        d.finish(&voice, ResultPart::Pcm(vec![12; 24000]));
+        done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        let stopped = cancel.as_ref().is_none_or(|v| v["stopped"] != false);
+        if let Some(event) = cancel {
+            assert!(d.send(event).is_empty());
+        }
+        heard(&d, &item, 0);
+        d.insert("next");
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(messages.first(), Some(&"old"));
+        assert_eq!(messages.last(), Some(&"next"));
+        assert_eq!(messages.len(), if stopped { 3 } else { 2 });
+        if stopped {
+            assert!(messages[1].contains("cancelled"));
+        }
+    }
 }
 
 #[test]
@@ -322,6 +334,7 @@ fn late_offset_after_cancellation_can_replace_the_estimate_but_never_add_unsent_
 #[test]
 fn isolated_reading_background_ask_and_incomplete_replies_stay_out_of_the_next_prompt() {
     let d = Driver::new(Mode::Game, all());
+    d.update(json!({"exact_instructions":true,"reply_language":"en"}));
     d.insert("ordinary");
     d.send(json!({"type":"boubou.link.speak","text":"An exact line.","event_id":"ask"}));
     let (voice, Work::Speak(_, _, line)) = d.job() else {
@@ -330,8 +343,11 @@ fn isolated_reading_background_ask_and_incomplete_replies_stay_out_of_the_next_p
     assert_eq!(line, "An exact line.");
     d.finish(&voice, ResultPart::Pcm(vec![34; 4096]));
     done(&d.finish(&voice, ResultPart::Spoken), "completed");
-    let (g,p)=d.begin(json!({"conversation":"none","input":[user("separate")["item"]],"output_modalities":["text"],"tools":[],"tool_choice":"none"}));
-    assert_eq!(contents(&p), ["separate"]);
+    let (g, p) = d.begin(json!({
+        "conversation":"none","input":[user("separate")["item"]],"instructions":"Return a number.",
+        "output_modalities":["text"],"tools":[],"tool_choice":"none"
+    }));
+    assert_eq!(contents(&p), ["Return a number.", "separate"]);
     d.finish(&g, ResultPart::Text("secret".into()));
     done(
         &d.finish(&g, ResultPart::Finished(Finish::Stop)),
@@ -346,7 +362,7 @@ fn isolated_reading_background_ask_and_incomplete_replies_stay_out_of_the_next_p
     let (g, _) = d.begin(json!({}));
     done(&d.finish(&g, ResultPart::Failed), "failed");
     let (_, p) = d.begin(json!({}));
-    assert_eq!(contents(&p), ["ordinary"]);
+    assert_eq!(contents(&p), ["Reply in English.", "ordinary"]);
 }
 
 #[test]

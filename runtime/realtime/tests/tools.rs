@@ -71,16 +71,19 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
     );
     assert_eq!(items.as_array().unwrap().len(), 2);
     let other = Driver::new(Mode::Public, all());
-    d.send(result(&items[0], "too large"));
-    find(&d.count(CONTEXT as usize), "error");
+    let too_large = d.send(result(
+        &items[0],
+        &"x".repeat(crate::generation::MAX_PROMPT),
+    ));
+    assert_eq!(find(&too_large, "error")["error"]["code"], "input_too_long");
     for i in [1, 0] {
         if i == 0 {
             find(&d.send(json!({"type":"response.create"})), "error");
         }
-        let event = result(&items[i], ["first", "second"][i]);
+        let mut event = result(&items[i], ["first", "second"][i]);
+        event["item"]["role"] = "user".into();
         find(&other.send(event.clone()), "error");
-        d.send(event.clone());
-        find(&d.count(100), "conversation.item.created");
+        find(&d.send(event.clone()), "conversation.item.created");
         find(&d.send(event), "error");
         d.idle();
     }
@@ -91,6 +94,81 @@ fn only_complete_valid_batches_can_authorize_out_of_order_results_once() {
     assert_eq!(p.messages[3]["tool_calls"][0]["id"], items[0]["call_id"]);
     assert_eq!(p.messages[4]["tool_call_id"], items[1]["call_id"]);
     assert_eq!(p.tool_choice, "none");
+}
+
+#[test]
+fn isolated_results_are_matched_once_without_entering_the_next_prompt() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("ordinary");
+    let (job, _) =
+        d.begin(json!({"conversation":"none","tools":[tool()],"tool_choice":"required"}));
+    let calls = done(
+        &d.finish(
+            &job,
+            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)])),
+        ),
+        "completed",
+    );
+    let output = result(&calls[0], "applied");
+    let mut malformed = output.clone();
+    malformed["item"]["output"] = Value::Null;
+    find(&d.send(malformed), "error");
+    find(
+        &Driver::new(Mode::Public, all()).send(output.clone()),
+        "error",
+    );
+    find(&d.send(output.clone()), "conversation.item.created");
+    find(&d.send(output), "error");
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["ordinary"]);
+}
+
+#[test]
+fn explicit_input_cannot_overfill_history_or_strand_an_earlier_proposal() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"tools":[tool()],"output_modalities":["text"]}));
+    let reply = || d.begin(json!({"input":[user("choose")["item"]]})).0;
+    let calls = || ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)]));
+    let first = done(&d.finish(&reply(), calls()), "completed");
+    let job = reply();
+    let used = d.session.0.borrow().history.items[0].bytes;
+    // Leave space for one proposal, but not the entire next batch.
+    let bytes = crate::generation::MAX_PROMPT - used - 512;
+    d.finish(&job, ResultPart::Text("a".repeat(bytes)));
+    done(
+        &d.finish(&job, ResultPart::Finished(Finish::Stop)),
+        "completed",
+    );
+    let batch = vec![
+        call(r#"{"id":2}"#),
+        call(r#"{"id":3}"#),
+        call(r#"{"id":4}"#),
+    ];
+    let refused = d.finish(&reply(), ResultPart::Finished(Finish::Calls(batch)));
+    assert_eq!(refused.len(), 1);
+    assert_eq!(done(&refused, "failed"), json!([]));
+    let job = reply();
+    d.finish(&job, ResultPart::Text("b".repeat(512)));
+    let refused = d.finish(&job, ResultPart::Finished(Finish::Stop));
+    assert_eq!(
+        find(&refused, "response.done")["response"]["status_details"]["error"]["code"],
+        "input_too_long"
+    );
+    find(
+        &d.send(result(&first[0], "ok")),
+        "conversation.item.created",
+    );
+    d.idle();
+    find(&d.send(result(&first[0], "duplicate")), "error");
+    let job = reply();
+    d.finish(&job, ResultPart::Text("c".repeat(512)));
+    let events = d.finish(&job, ResultPart::Finished(Finish::Stop));
+    done(&events, "completed");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event["type"] == "conversation.item.deleted")
+    );
 }
 
 #[test]
@@ -144,8 +222,7 @@ fn trim_old_turns_together_without_dropping_an_outstanding_call() {
     );
     d.send(user("cannot fit"));
     find(&d.count(8192), "error");
-    d.send(result(&call[0], "ok"));
-    find(&d.count(300), "conversation.item.created");
+    find(&d.send(result(&call[0], "ok")), "conversation.item.created");
     d.idle();
 }
 
@@ -240,6 +317,41 @@ fn a_completed_game_effect_settles_even_if_its_continuation_does_not_fit() {
 }
 
 #[test]
+fn a_settled_result_can_outgrow_the_context_without_preventing_recovery() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"tools":[tool()],"truncation":"disabled"}));
+    d.insert("choose");
+    let (job, _) = d.begin(json!({}));
+    let calls = done(
+        &d.finish(
+            &job,
+            ResultPart::Finished(Finish::Calls(vec![call(r#"{"id":1}"#)])),
+        ),
+        "completed",
+    );
+    let output = result(&calls[0], "applied");
+    find(&d.send(output.clone()), "conversation.item.created");
+    d.send(json!({"type":"response.create"}));
+    find(&d.count(CONTEXT as usize), "error");
+    find(&d.send(output), "error");
+    let change = d.send(json!({"type":"session.update","session":{"truncation":"auto"}}));
+    find(&change, "session.updated");
+    d.idle();
+    d.send(user("next"));
+    assert!(d.count(CONTEXT as usize).is_empty());
+    let events = d.count(30);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event["type"] == "conversation.item.deleted")
+            .count(),
+        3
+    );
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["next"]);
+}
+
+#[test]
 fn a_delayed_result_is_budgeted_in_the_originating_turn() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"tools":[tool()],"tool_choice":"required"}));
@@ -253,15 +365,22 @@ fn a_delayed_result_is_budgeted_in_the_originating_turn() {
         "completed",
     );
     d.insert("follow up");
-    d.send(result(&calls[0], "applied"));
+    find(
+        &d.send(result(&calls[0], "applied")),
+        "conversation.item.created",
+    );
+    d.idle();
+    d.send(json!({"type":"response.create"}));
     let (id, Work::Count(plan)) = d.job() else {
         panic!()
     };
     find(
         &d.finish(&id, ResultPart::Count(Some(100))),
-        "conversation.item.created",
+        "response.created",
     );
-    let (_, actual) = d.begin(json!({}));
+    let (_, Work::Generate(actual)) = d.job() else {
+        panic!()
+    };
     assert_eq!(contents(&actual), ["choose", "", "applied", "follow up"]);
     assert_eq!(plan.messages, actual.messages);
 }
@@ -313,11 +432,10 @@ fn both_transports_pass_exact_app_offers_to_the_model() {
         );
         let proposal = done(&events, "completed")[0].clone();
         assert_eq!(proposal["name"], "light");
-        let mut events = d.send(result(&proposal, "applied"));
-        if events.is_empty() {
-            events = d.count(1);
-        }
-        find(&events, "conversation.item.created");
+        find(
+            &d.send(result(&proposal, "applied")),
+            "conversation.item.created",
+        );
         let (_, next) = d.begin(json!({"tool_choice":"none"}));
         assert_eq!(next.messages.last().unwrap()["content"], "applied");
         assert_eq!(next.tool_choice, "none");
@@ -385,8 +503,10 @@ fn spoken_text_and_calls_in_one_response_form_one_assistant_message() {
     };
     d.finish(&voice, ResultPart::Pcm(vec![234; 24000]));
     let items = done(&d.finish(&voice, ResultPart::Spoken), "completed");
-    d.send(result(&items[1], "done"));
-    d.count(100);
+    find(
+        &d.send(result(&items[1], "done")),
+        "conversation.item.created",
+    );
     let (_, prompt) = d.begin(json!({}));
     assert_eq!(contents(&prompt), ["choose", "First.", "done"]);
     assert_eq!(

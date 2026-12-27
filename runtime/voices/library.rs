@@ -127,8 +127,8 @@ fn absent(path: &Path) -> bool {
 fn gather(
     from: &Path,
     to: &Path,
-    copies: &mut Vec<(String, String)>,
-    pending: &mut Vec<String>,
+    copies: &mut Vec<(String, String, String)>,
+    pending: &mut Vec<PathBuf>,
 ) -> Result<Moved> {
     let mut found = Moved::default();
     if absent(from) {
@@ -139,6 +139,7 @@ fn gather(
         return Ok(found);
     }
     let library = scan(from);
+    let mut renamed = renamed_words(from)?;
     let pairs = library
         .voices
         .into_iter()
@@ -155,8 +156,16 @@ fn gather(
             found.kept.push(name);
             continue;
         }
+        let mut original = metadata.clone();
         let (wav, words) = if let Some(revision) = revision {
             let (wav, raw) = confirmed_pair(from, &name, &revision)?;
+            (wav, Some(raw))
+        } else if let Some((source, revision)) = renamed.remove(&name) {
+            let wav = inspect::recording(from, &name)?;
+            let raw = check_revision(&name, &wav, &from.join(&source), &revision)?;
+            pending.push(from.join(&metadata));
+            pending.push(from.join(&source).with_extension("wav"));
+            original = source;
             (wav, Some(raw))
         } else {
             let wav = read_file(&from.join(&audio))?;
@@ -168,11 +177,12 @@ fn gather(
             files.push((metadata.as_str(), Some(raw)));
         }
         edit_files(to, &files, false, None, |_| Ok(()))?;
-        copies.push((audio, digest(&wav)));
+        copies.push((audio.clone(), audio, digest(&wav)));
         if let Some(raw) = words {
-            copies.push((metadata, digest(&raw)));
+            copies.push((original, metadata, digest(&raw)));
         } else {
-            pending.push(metadata);
+            pending.push(from.join(&metadata));
+            pending.push(to.join(&metadata));
         }
         found.moved.push(name);
     }
@@ -463,32 +473,35 @@ fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
     }
     let delete: Vec<_> = copies
         .iter()
-        .map(|(file, _)| (file.as_str(), None))
+        .map(|(source, _, _)| (source.as_str(), None))
         .collect();
-    let verify = |folder: &Path| -> Result<()> {
-        owned_folder(folder)?;
-        for (file, expected) in &copies {
+    let verify = |originals: &Path, published: &Path| -> Result<()> {
+        owned_folder(originals)?;
+        owned_folder(published)?;
+        for (source, target, expected) in &copies {
             ensure!(
-                digest(&read_file(&folder.join(file))?) == *expected,
+                digest(&read_file(&originals.join(source))?) == *expected
+                    && digest(&read_file(&published.join(target))?) == *expected,
                 CHANGED
             );
         }
         Ok(())
     };
     let moved = copied.and_then(|found| {
+        let renames: Vec<_> = copies
+            .iter()
+            .filter_map(|(source, target, _)| {
+                (source != target).then_some((source.as_str(), target.as_str()))
+            })
+            .collect();
         edit_files(from, &delete, false, None, |dir| {
             let check = || {
-                verify(dir)?;
-                verify(&to)?;
-                ensure!(
-                    pending
-                        .iter()
-                        .all(|file| absent(&from.join(file)) && absent(&to.join(file))),
-                    CHANGED
-                );
+                verify(dir, &to)?;
+                ensure!(pending.iter().all(|file| absent(file)), CHANGED);
                 Ok(())
             };
             if dir == from {
+                check_renames(from, &renames)?;
                 check()
             } else {
                 // Recheck the displaced originals and copies while the selection
@@ -502,11 +515,12 @@ fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
         Ok(found) => Ok((to, found)),
         Err(error) => {
             // Never discard a copy if the other side changed during recovery.
-            edit_files(&to, &delete, false, None, |dir| {
-                verify(dir)?;
-                verify(from)
-            })
-            .context("The move could not be undone. Check both voice folders.")?;
+            let undo: Vec<_> = copies
+                .iter()
+                .map(|(_, target, _)| (target.as_str(), None))
+                .collect();
+            edit_files(&to, &undo, false, None, |dir| verify(from, dir))
+                .context("The move could not be undone. Check both voice folders.")?;
             Err(error)
         }
     }
@@ -737,6 +751,70 @@ pub fn scan(folder: &Path) -> Scan {
     found
 }
 
+/// A digest must identify one pending recording and one valid set of words.
+/// Never resolve an ambiguous rename by directory order.
+fn renamed_words(folder: &Path) -> Result<BTreeMap<String, (String, String)>> {
+    let mut recordings = BTreeMap::new();
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some((stem, extension)) = parts(&path) else {
+            continue;
+        };
+        if !named(&stem) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        if extension == "json" && absent(&path.with_extension("wav")) {
+            candidates.push(entry.file_name().into_string().ok().context(CHANGED)?);
+        } else if extension == "wav"
+            && !built_in(&stem)
+            && absent(&path.with_extension("json"))
+            && let Ok(bytes) = read_file(&path)
+        {
+            recordings
+                .entry(digest(&bytes))
+                .and_modify(|name| *name = None)
+                .or_insert(Some(stem));
+        }
+    }
+    let mut matches = BTreeMap::new();
+    for source in candidates {
+        if recordings.is_empty() {
+            break;
+        }
+        if let Ok(bytes) = read_file(&folder.join(&source))
+            && let Ok(words) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(sum) = words["sha256"].as_str()
+            && let Some(name) = recordings.get(sum).and_then(Option::as_ref)
+            && let Ok(voice) = Voice::from_words(name.clone(), &bytes, sum)
+            && matches
+                .insert(voice.name, (source, voice.revision))
+                .is_some()
+        {
+            // A second valid sidecar excludes this digest, including any later candidates.
+            matches.remove(name);
+            recordings.remove(sum);
+        }
+    }
+    Ok(matches)
+}
+
+// An unpaired recording or second set of words can arrive while publication waits for the lock.
+fn check_renames(folder: &Path, renames: &[(&str, &str)]) -> Result<()> {
+    if !renames.is_empty() {
+        let available = renamed_words(folder)?;
+        for &(source, target) in renames {
+            let name = target.strip_suffix(".json").context(CHANGED)?;
+            ensure!(
+                available.get(name).is_some_and(|(file, _)| file == source),
+                CHANGED
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Gives each voice the digest of its recording, and the words of a renamed recording back to it
 /// by that digest.
 pub fn tidy(folder: &Path) -> Result<()> {
@@ -746,51 +824,36 @@ pub fn tidy(folder: &Path) -> Result<()> {
     owned_folder(folder)?;
     let found = scan(folder);
     let path = |name: &str, extension| folder.join(format!("{name}.{extension}"));
-    // Words left behind when their recording was renamed, by the digest they keep.
-    let mut orphans = BTreeMap::new();
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        if entry.file_type()?.is_file()
-            && let Some((stem, extension)) = parts(&entry.path())
-            && extension == "json"
-            && named(&stem)
-            && absent(&path(&stem, "wav"))
-            && let Ok(bytes) = read_file(&entry.path())
-            && let Ok(words) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(sum) = words["sha256"].as_str()
-        {
-            orphans.insert(sum.to_owned(), (entry.path(), digest(&bytes)));
-        }
-    }
+    let mut renamed = renamed_words(folder)?;
     for name in &found.unheard {
+        let Some((source, revision)) = renamed.remove(name) else {
+            continue;
+        };
         let wav = path(name, "wav");
-        let sum = digest(&read_file(&wav)?);
-        if let Some((words, expected)) = orphans.remove(&sum) {
-            let raw = read_file(&words)?;
-            ensure!(digest(&raw) == expected, CHANGED);
-            let source = words
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context(CHANGED)?;
-            let target = format!("{name}.json");
-            edit_files(
-                folder,
-                &[(source, None), (&target, Some(&raw))],
-                false,
-                None,
-                |dir| {
-                    ensure!(
-                        absent(&words.with_extension("wav"))
-                            && read_file(&dir.join(source))? == raw
-                            && digest(&read_file(&wav)?) == sum,
-                        CHANGED
-                    );
-                    if dir != folder {
-                        ensure!(read_file(&folder.join(&target))? == raw, CHANGED);
-                    }
-                    Ok(())
-                },
-            )?;
-        }
+        let bytes = read_file(&wav)?;
+        let words = folder.join(&source);
+        let raw = check_revision(name, &bytes, &words, &revision)?;
+        let target = format!("{name}.json");
+        edit_files(
+            folder,
+            &[(&source, None), (&target, Some(&raw))],
+            false,
+            None,
+            |dir| {
+                ensure!(
+                    absent(&words.with_extension("wav"))
+                        && read_file(&dir.join(&source))? == raw
+                        && read_file(&wav)? == bytes,
+                    CHANGED
+                );
+                if dir == folder {
+                    check_renames(folder, &[(&source, &target)])?;
+                } else {
+                    ensure!(read_file(&folder.join(&target))? == raw, CHANGED);
+                }
+                Ok(())
+            },
+        )?;
     }
     for voice in &found.voices {
         let mut words: Value = serde_json::from_slice(&read_file(&path(&voice.name, "json"))?)?;
@@ -1081,6 +1144,14 @@ pub fn command(
     names: &[String],
     json: bool,
 ) -> Result<()> {
+    let skipped = |files: Vec<(String, String)>| {
+        Value::Array(
+            files
+                .into_iter()
+                .map(|(file, why)| json!({"file": file, "why": why}))
+                .collect(),
+        )
+    };
     let mut done = serde_json::Map::new();
     let mut said = Vec::new();
     let mut folder = folder.to_owned();
@@ -1102,9 +1173,18 @@ pub fn command(
         }
         done.insert("moved".into(), json!(moved.moved));
         done.insert("kept".into(), json!(moved.kept));
+        if json {
+            let left = if same(&folder, &chosen) {
+                Vec::new()
+            } else {
+                scan(&folder).attention
+            };
+            done.insert("skipped".into(), skipped(left));
+        }
         folder = chosen;
+    } else {
+        tidy(&folder)?;
     }
-    tidy(&folder)?;
     if let Some(zip) = zip_to {
         let exported = export(&folder, names, &zip)?;
         said.push(format!(
@@ -1130,13 +1210,8 @@ pub fn command(
             .iter()
             .map(|(from, to)| json!({"from": from, "to": to}))
             .collect();
-        let skipped: Vec<_> = imported
-            .skipped
-            .iter()
-            .map(|(file, why)| json!({"file": file, "why": why}))
-            .collect();
         done.insert("added".into(), json!(added));
-        done.insert("skipped".into(), json!(skipped));
+        done.insert("skipped".into(), skipped(imported.skipped));
     }
     if json {
         let mut listed = list(&folder, false);
@@ -1307,7 +1382,11 @@ mod tests {
         let source = data.0.join("original");
         let setting = data.0.join(SETTING);
         keep(&source, "me", "en");
-        fs::copy(source.join("me.wav"), source.join("pending.wav"))?;
+        tidy(&source)?;
+        let words = fs::read(source.join("me.json"))?;
+        fs::rename(source.join("me.wav"), source.join("renamed.wav"))?;
+        keep(&source, "pending", "zh");
+        fs::remove_file(source.join("pending.json"))?;
         let original = files(&source);
         write(&setting, format!("{}\n", source.display()).as_bytes())?;
         let file = fs::File::open(&setting)?;
@@ -1324,7 +1403,11 @@ mod tests {
             assert!(files(&target).is_empty());
         }
         let (chosen, _) = choose_in(&data.0, &source, &data.0.join("other"))?;
-        assert_eq!(files(&chosen), original);
+        assert_eq!(
+            files(&chosen),
+            ["pending.wav", "renamed.json", "renamed.wav"]
+        );
+        assert_eq!(fs::read(chosen.join("renamed.json"))?, words);
         assert!(files(&source).is_empty());
         Ok(())
     }
@@ -1570,6 +1653,40 @@ mod tests {
         tidy(folder).unwrap();
         assert_eq!(scan(folder).voices.len(), 2);
         assert!(scan(&folder.join("nowhere")).voices.is_empty());
+    }
+
+    #[test]
+    fn a_rename_requires_one_recording_and_one_valid_set_of_words() -> Result<()> {
+        let dir = TestDir::new("ambiguous");
+        let folder = &dir.0;
+        keep(folder, "old", "zh");
+        let wav = folder.join("new.wav");
+        fs::rename(folder.join("old.wav"), &wav)?;
+        let sum = digest(&fs::read(&wav)?);
+        let manifest = json!({"sha256": sum, "track": 3}).to_string();
+        fs::write(folder.join("manifest.json"), &manifest)?;
+        fs::remove_file(folder.join("old.json"))?;
+        tidy(folder)?;
+        assert_eq!(scan(folder).unheard, ["new"]);
+        assert_eq!(fs::read_to_string(folder.join("manifest.json"))?, manifest);
+
+        let words = json!({"sha256":sum, "language":"zh", "text":"Corrected."}).to_string();
+        fs::write(folder.join("old.json"), &words)?;
+        fs::write(folder.join("other.json"), &words)?;
+        tidy(folder)?;
+        assert!(absent(&folder.join("new.json")));
+        fs::remove_file(folder.join("other.json"))?;
+        fs::copy(&wav, folder.join("other.wav"))?;
+        tidy(folder)?;
+        assert_eq!(scan(folder).unheard, ["new", "other"]);
+
+        fs::remove_file(folder.join("other.wav"))?;
+        let to = folder.join("chosen");
+        choose_in(&folder.join("data"), folder, &to)?;
+        assert_eq!(fs::read_to_string(to.join("new.json"))?, words);
+        assert_eq!(scan(&to).voices[0].language, "zh");
+        assert_eq!(fs::read_to_string(folder.join("manifest.json"))?, manifest);
+        Ok(())
     }
 
     #[test]

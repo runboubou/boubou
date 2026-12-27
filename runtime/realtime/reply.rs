@@ -296,13 +296,43 @@ impl State {
     }
 
     pub(super) fn finish(&mut self, mut r: Reply, reason: &str, calls: Vec<Value>) {
-        let status = if reason == "insufficient_capacity" {
-            "failed"
+        let mut calls: Vec<_> = calls
+            .into_iter()
+            .map(|call| {
+                let f = &call["function"];
+                json!({"type":"function_call","id":self.history.item_id(),"call_id":id("call"),
+                "status":"completed","name":f["name"],"arguments":f["arguments"]})
+            })
+            .collect();
+        // Explicit response.input can bypass the dialogue during generation.
+        // Admit the entire output before announcing even the first proposal.
+        let message_bytes = if r.text.is_empty() {
+            0
         } else {
+            Item::cost(&r.message("completed"))
+        };
+        let call_bytes = calls.iter().map(Item::cost).sum::<usize>();
+        let fits = if r.turn.is_some() {
+            reason == "incomplete"
+                || (reason != "completed" && !r.settings.audio)
+                || self.admit_history(message_bytes + call_bytes, r.turn)
+        } else {
+            self.isolated.values().sum::<usize>() + call_bytes <= crate::generation::MAX_PROMPT
+        };
+        let reason = if fits || reason != "completed" {
             reason
+        } else {
+            calls.clear();
+            "input_too_long"
+        };
+        let status = match reason {
+            "insufficient_capacity" | "input_too_long" => "failed",
+            other => other,
         };
         let mut response = r.response(status, &self.id);
         response["status_details"] = match reason {
+            "input_too_long" => json!({"type":"failed","error":{"type":"invalid_request_error",
+                "code":reason,"message":"The conversation is full."}}),
             "insufficient_capacity" => json!({"type":"failed","error":{"type":"server_error",
                 "code":reason,"message":"Not enough memory for the selected models."}}),
             "incomplete" => json!({"type":"incomplete","reason":"max_output_tokens"}),
@@ -349,11 +379,13 @@ impl State {
             if stopped && r.settings.audio && r.playback.samples == 0 {
                 self.history.unplayed = Some(r.item);
             } else if let Some(turn) = r.turn
+                && fits
                 && (status == "completed" || (stopped && r.settings.audio))
             {
                 self.history.insert(Item {
                     id: r.item,
                     turn,
+                    bytes: message_bytes,
                     trim_before: 0,
                     value: item.clone(),
                     playback: r.settings.audio.then_some(r.playback),
@@ -362,17 +394,20 @@ impl State {
             }
             output.push(item);
         }
-        for call in calls {
+        for item in calls {
             let index = output.len();
-            let mut item = json!({"type":"function_call","id":self.history.item_id(),"call_id":id("call"),"status":"in_progress","name":call["function"]["name"],"arguments":""});
-            self.emit(json!({"type":"response.output_item.added","response_id":r.id,"output_index":index,"item":item}));
-            item["status"] = "completed".into();
-            item["arguments"] = call["function"]["arguments"].clone();
+            let mut added = item.clone();
+            added["status"] = "in_progress".into();
+            added["arguments"] = "".into();
+            self.emit(json!({"type":"response.output_item.added","response_id":r.id,"output_index":index,"item":added}));
             self.emit(json!({"type":"response.function_call_arguments.done","response_id":r.id,"output_index":index,"item_id":item["id"],
                 "call_id":item["call_id"],"name":item["name"],"arguments":item["arguments"]}));
             self.emit(json!({"type":"response.output_item.done","response_id":r.id,"output_index":index,"item":item}));
             if let Some(turn) = r.turn {
                 self.history.insert(Item::new(item.clone(), turn));
+            } else {
+                self.isolated
+                    .insert(item["call_id"].as_str().unwrap().into(), Item::cost(&item));
             }
             output.push(item);
         }

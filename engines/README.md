@@ -208,8 +208,10 @@ the first turn. An invalid update leaves the previous settings in effect.
   `"required"` or a named function. Act only on calls from a completed
   `response.done`. The app authorizes each effect. Send one
   `function_call_output` item per `call_id` through
-  `conversation.item.create` with the result string in `output`. Request
-  a continuation with `response.create`.
+  `conversation.item.create` with the result string in `output`. A result
+  settles the call once. Request a continuation with `response.create`.
+  The model checks the resulting prompt at that point. A refused
+  continuation leaves the result settled.
 - **Choose the reply.** Set `temperature` and `top_p` on the session or
   one response. Qwen defaults to greedy decoding at temperature zero.
   Use a positive temperature to sample with `top_p` (default 1).
@@ -220,7 +222,11 @@ the first turn. An invalid update leaves the previous settings in effect.
 - **Manage history.** Automatic truncation removes whole old turns and
   reports deletions. Set
   `session.truncation` to `"disabled"` to reject overflow instead. Use
-  `"conversation":"none"` in `response` for an isolated request.
+  `"conversation":"none"` in `response` for an isolated request. Its calls
+  still require results. Neither enters dialogue history. Supplying
+  `response.input` alone replaces the input for one generation and
+  keeps its output in the conversation. A full history can reject
+  a whole batch with `input_too_long` before any calls are announced.
 
 ### Choose a context budget
 
