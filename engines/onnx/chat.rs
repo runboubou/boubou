@@ -8,7 +8,7 @@
 //! The export has no text head and no DVAE encoder, so the refine-text stage
 //! and the reference's reuse of the first sentence's audio as a prompt for
 //! later sentences cannot run. Every sentence uses the same speaker vector.
-use crate::graph::{Io, graph};
+use crate::graph::{Io, graph, graph_with_prepacking};
 use crate::worker::InvalidInput;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ort::{
@@ -157,7 +157,8 @@ impl Synthesizer {
     /// vocos.int8.onnx, the 2Noise tokenizer and the homophone map in that
     /// order. Release each graph's bytes once ONNX Runtime holds its copy.
     pub fn load(mut asset: impl FnMut() -> Result<Vec<u8>>) -> Result<Self> {
-        let prefill = graph("ChatTTS prefill", &asset()?, PREFILL)?;
+        // Prefill runs once per piece. Avoid retaining a second copy of its weights.
+        let prefill = graph_with_prepacking("ChatTTS prefill", &asset()?, PREFILL, false)?;
         let decode = graph("ChatTTS decode", &asset()?, DECODE)?;
         let decoder = graph("ChatTTS decoder", &asset()?, DECODER)?;
         let vocos = graph("Vocos", &asset()?, VOCOS)?;

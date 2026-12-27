@@ -18,7 +18,7 @@ const CHANGED: &str =
     "The voice changed during inspection. Wait for both files to finish syncing and try again.";
 
 #[derive(Clone, PartialEq, Serialize)]
-struct Version {
+pub(super) struct Version {
     file: (u64, u64, Option<SystemTime>),
     length: u64,
     modified: (i64, i64),
@@ -44,6 +44,11 @@ impl Version {
 
     fn at(path: &Path) -> Result<Self> {
         Self::of(path.symlink_metadata()?)
+    }
+
+    // A rename can update ctime. The caller also checks the saved path.
+    pub(super) fn moved(&self, other: &Self) -> bool {
+        self.file == other.file && self.length == other.length && self.modified == other.modified
     }
 
     fn open(&self, path: &Path) -> Result<fs::File> {
@@ -99,7 +104,7 @@ pub fn recording(folder: &Path, name: &str) -> Result<Vec<u8>> {
 
 // Only an absent setting selects the default. Keep the version too, so changing
 // the choice and restoring the same path during inspection is still detected.
-fn saved_folder(data: &Path) -> Result<(PathBuf, Option<Version>)> {
+pub(super) fn saved_folder(data: &Path) -> Result<(PathBuf, Option<Version>)> {
     let setting = data.join(SETTING);
     let version = match setting.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((data.join("voices"), None)),
@@ -107,7 +112,12 @@ fn saved_folder(data: &Path) -> Result<(PathBuf, Option<Version>)> {
     };
     let bytes = version.read(&setting)?;
     ensure!(Version::at(&setting)? == version, CHANGED);
-    let path = saved_path(std::str::from_utf8(&bytes)?).context("Expected an absolute folder")?;
+    let text = std::str::from_utf8(&bytes)?;
+    let path = PathBuf::from(text.strip_suffix('\n').unwrap_or(text));
+    ensure!(
+        path.is_absolute() && !text.contains('\0'),
+        "Expected an absolute folder"
+    );
     Ok((path, Some(version)))
 }
 

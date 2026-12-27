@@ -241,6 +241,7 @@ impl Generator {
         self.model.prompt_text(&mut state, &chunk.tokens)?;
         let mut decoder = self.model.init_mimi_state(1)?;
         let mut previous = None;
+        let mut batch = Vec::new();
         let mut eos = EosPolicy::new(chunk.frames_after_eos);
         // Even EOS on the last allowed frame gets its full decoder tail.
         for step in 0..chunk.frame_budget + chunk.frames_after_eos {
@@ -257,9 +258,24 @@ impl Generator {
             if stop && !self.phonon {
                 return Ok(());
             }
-            let mut pcm = self.model.decode_latent(&latent, &mut decoder)?.to_vec()?;
+            // Keep the first frame immediate, then amortize Phonon's codec passes.
+            if self.phonon && step > 0 {
+                batch.push(latent.clone());
+                if !stop && batch.len() < 4 {
+                    previous = Some(latent);
+                    continue;
+                }
+            }
+            let frames = batch.len().max(1);
+            let audio = if frames > 1 {
+                Tensor::cat(&batch.iter().collect::<Vec<_>>(), 1)?
+            } else {
+                latent.clone()
+            };
+            batch.clear();
+            let mut pcm = self.model.decode_latent(&audio, &mut decoder)?.to_vec()?;
             ensure!(
-                pcm.len() * 2 == FRAME_BYTES && pcm.iter().all(|s| s.is_finite()),
+                pcm.len() * 2 == frames * FRAME_BYTES && pcm.iter().all(|s| s.is_finite()),
                 "Invalid PCM"
             );
             if !self.phonon && step == 0 {
@@ -436,8 +452,8 @@ mod tests {
         let chunk = &mut chunks[0];
         let read = |chunk: &Chunk| -> Result<usize> {
             let mut frames = 0;
-            reader.generate(chunk, &mut NormalRng::new(0.3, PHONON_SEED)?, |_| {
-                frames += 1;
+            reader.generate(chunk, &mut NormalRng::new(0.3, PHONON_SEED)?, |pcm| {
+                frames += pcm.len() * 2 / FRAME_BYTES;
                 Ok(())
             })?;
             Ok(frames)

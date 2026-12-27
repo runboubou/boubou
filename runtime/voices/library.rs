@@ -63,25 +63,13 @@ pub(super) fn data() -> Result<PathBuf> {
         .context("Cannot find a folder for your voices. Set BOUBOU_VOICES_DIR or --voices-dir.")
 }
 
-/// Where voices stay unless `--voices-dir` names a folder: the folder a person chose, which
-/// `data` keeps, or `data`'s own `voices`.
-fn kept(data: &Path) -> PathBuf {
-    read_file(&data.join(SETTING))
-        .ok()
-        .and_then(|text| saved_path(str::from_utf8(&text).ok()?))
-        .unwrap_or_else(|| data.join("voices"))
-}
-
-pub(super) fn saved_path(text: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(text.trim_end_matches('\n'));
-    path.is_absolute().then_some(path)
-}
+const SETTING_ERROR: &str = "Cannot confirm the saved voice folder. Restore voices-folder before changing it or use --voices-dir temporarily.";
 
 /// Use the selected library without importing recordings from the cache.
 pub fn open(chosen: Option<PathBuf>) -> Result<PathBuf> {
     match chosen {
         Some(chosen) => Ok(std::path::absolute(chosen)?),
-        None => Ok(kept(&data()?)),
+        None => Ok(inspect::saved_folder(&data()?).context(SETTING_ERROR)?.0),
     }
 }
 
@@ -129,14 +117,20 @@ pub struct Moved {
     pub kept: Vec<String>,
 }
 
-/// Move only complete voices and recordings awaiting transcription. A conflict
-/// with either filename keeps the entire entry at its original location.
-fn gather(from: &Path, to: &Path) -> Result<Moved> {
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Copy only complete voices and recordings awaiting transcription. Record
+/// every publication so earlier copies can be undone if a later one fails.
+fn gather(
+    from: &Path,
+    to: &Path,
+    copies: &mut Vec<(String, String)>,
+    pending: &mut Vec<String>,
+) -> Result<Moved> {
     let mut found = Moved::default();
-    let absent = |path: &Path| {
-        path.symlink_metadata()
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    };
     if absent(from) {
         return Ok(found);
     }
@@ -161,66 +155,28 @@ fn gather(from: &Path, to: &Path) -> Result<Moved> {
             found.kept.push(name);
             continue;
         }
-        let wav = read_file(&from.join(&audio))?;
-        let words = if let Some(revision) = revision {
-            inspect::check_names(from, &name)?;
-            let raw = read_file(&from.join(&metadata))?;
-            let voice = Voice::from_words(name.clone(), &raw, &digest(&wav))?;
-            ensure!(voice.revision == revision, CHANGED);
-            Some(raw)
+        let (wav, words) = if let Some(revision) = revision {
+            let (wav, raw) = confirmed_pair(from, &name, &revision)?;
+            (wav, Some(raw))
         } else {
+            let wav = read_file(&from.join(&audio))?;
             check_recording(&wav)?;
-            None
+            (wav, None)
         };
         let mut files = vec![(audio.as_str(), Some(wav.as_slice()))];
         if let Some(raw) = &words {
             files.push((metadata.as_str(), Some(raw)));
         }
-        let verify = |dir: &Path| -> Result<()> {
-            owned_folder(dir)?;
-            ensure!(read_file(&dir.join(&audio))? == wav, CHANGED);
-            if let Some(raw) = &words {
-                ensure!(read_file(&dir.join(&metadata))? == *raw, CHANGED);
-            }
-            Ok(())
-        };
-        edit_files(to, &files, false, |_| Ok(()))?;
-        let delete = [(audio.as_str(), None), (metadata.as_str(), None)];
-        let delete = &delete[..files.len()];
-        // Even during rollback, recheck both copies after taking the
-        // directory lock and again before discarding the displaced files.
-        let discard = |folder: &Path, backup: &Path| {
-            edit_files(folder, delete, false, |dir| {
-                verify(dir)?;
-                verify(backup)?;
-                if folder == from && words.is_none() {
-                    ensure!(
-                        absent(&from.join(&metadata)) && absent(&to.join(&metadata)),
-                        CHANGED
-                    );
-                }
-                Ok(())
-            })
-        };
-        if let Err(error) = discard(from, to) {
-            discard(to, from)?;
-            return Err(error);
+        edit_files(to, &files, false, None, |_| Ok(()))?;
+        copies.push((audio, digest(&wav)));
+        if let Some(raw) = words {
+            copies.push((metadata, digest(&raw)));
+        } else {
+            pending.push(metadata);
         }
         found.moved.push(name);
     }
     Ok(found)
-}
-
-/// Moves a file, never over another, and on another volume removes the original only once the
-/// copy is whole.
-fn move_file(from: &Path, to: &Path) -> Result<()> {
-    let bytes = read_file(from)?;
-    new_file(to, |out| Ok(out.write_all(&bytes)?))?;
-    ensure!(
-        read_file(from)? == bytes,
-        "The source changed while it was moved."
-    );
-    Ok(fs::remove_file(from)?)
 }
 
 fn private_file(path: &Path) -> io::Result<fs::File> {
@@ -298,19 +254,24 @@ fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
 
 const CHANGED: &str = "The voice changed. Refresh the page and try again.";
 
-fn check_revision(name: &str, audio: &[u8], words: &Path, revision: &str) -> Result<()> {
+fn check_revision(name: &str, audio: &[u8], words: &Path, revision: &str) -> Result<Vec<u8>> {
     check_recording(audio)?;
-    let previous = Voice::from_words(name.into(), &read_file(words)?, &digest(audio))?;
+    let raw = read_file(words)?;
+    let previous = Voice::from_words(name.into(), &raw, &digest(audio))?;
     ensure!(previous.revision == revision, CHANGED);
-    Ok(())
+    Ok(raw)
+}
+
+fn confirmed_pair(folder: &Path, name: &str, revision: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let audio = inspect::recording(folder, name)?;
+    inspect::check_names(folder, name)?;
+    let words = check_revision(name, &audio, &folder.join(format!("{name}.json")), revision)?;
+    Ok((audio, words))
 }
 
 /// Read the recording only if the pair still matches the displayed revision.
 pub fn confirmed_recording(folder: &Path, name: &str, revision: &str) -> Result<Vec<u8>> {
-    let audio = inspect::recording(folder, name)?;
-    inspect::check_names(folder, name)?;
-    check_revision(name, &audio, &folder.join(format!("{name}.json")), revision)?;
-    Ok(audio)
+    Ok(confirmed_pair(folder, name, revision)?.0)
 }
 
 /// Save both files, or just the words for a recording already here.
@@ -363,7 +324,7 @@ fn edit(
         files.push((audio.as_str(), wav));
     }
     files.push((metadata.as_str(), raw.as_deref().map(str::as_bytes)));
-    edit_files(folder, &files, swap, verify)
+    edit_files(folder, &files, swap, None, verify)
 }
 
 /// Publish the selected files together, or stage their removal for absent content.
@@ -372,6 +333,7 @@ fn edit_files(
     folder: &Path,
     changes: &[(&str, Option<&[u8]>)],
     swap: bool,
+    locked: Option<&Path>,
     verify: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -395,7 +357,9 @@ fn edit_files(
         }
         // Check the actual displaced bytes too. A sync service need not
         // respect the editor's directory lock.
-        directory.lock()?;
+        if !locked.is_some_and(|held| same(held, folder)) {
+            directory.lock()?;
+        }
         verify(folder)?;
         for (from, to, _) in &files {
             publish(from, to, swap)?;
@@ -431,23 +395,121 @@ pub fn choose(from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
     choose_in(&data()?, from, to)
 }
 
+fn select_folder(
+    data: &Path,
+    previous: &(PathBuf, Option<inspect::Version>),
+    destination: Option<&str>,
+    locked: Option<&Path>,
+    verify: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let selected = |folder: &Path| inspect::saved_folder(folder).context(SETTING_ERROR);
+    let after = destination.map_or_else(|| data.join("voices"), PathBuf::from);
+    let text = destination.map(|path| format!("{path}\n"));
+    let check = || {
+        ensure!(selected(data)? == *previous, SETTING_ERROR);
+        Ok(())
+    };
+    if text.is_none() && previous.1.is_none() {
+        verify()?;
+        return check();
+    }
+    // The data folder can itself be the source, whose lock we already hold.
+    let changes = [(SETTING, text.as_deref().map(str::as_bytes))];
+    edit_files(
+        data,
+        &changes,
+        text.is_some() && previous.1.is_some(),
+        locked,
+        |dir| {
+            if dir == data {
+                return check();
+            }
+            let (old, displaced) = selected(dir)?;
+            if let Some(expected) = &previous.1 {
+                ensure!(
+                    old == previous.0 && displaced.is_some_and(|v| expected.moved(&v)),
+                    SETTING_ERROR
+                );
+            } else {
+                ensure!(displaced.is_none(), SETTING_ERROR);
+            }
+            verify()?;
+            let (folder, current) = selected(data)?;
+            ensure!(
+                folder == after && current.is_some() == text.is_some(),
+                SETTING_ERROR
+            );
+            Ok(())
+        },
+    )
+}
+
 fn choose_in(data: &Path, from: &Path, to: &Path) -> Result<(PathBuf, Moved)> {
+    let previous = inspect::saved_folder(data).context(SETTING_ERROR)?;
     create_folder(to)?;
     let to = fs::canonicalize(to)?;
-    let moved = gather(from, &to)?;
-    fs::create_dir_all(data)?;
-    if fs::canonicalize(data.join("voices")).ok().as_ref() == Some(&to) {
-        match fs::remove_file(data.join(SETTING)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-    } else {
-        write(
-            &data.join(SETTING),
-            format!("{}\n", to.display()).as_bytes(),
-        )?;
+    let path = to.to_str().context("Choose a folder with a UTF-8 name.")?;
+    create_folder(data)?;
+    let default = data.join("voices");
+    let own = owned_folder(&default).is_ok() && same(&to, &default);
+    let destination = (!own).then_some(path);
+    let mut copies = Vec::new();
+    let mut pending = Vec::new();
+    let copied = gather(from, &to, &mut copies, &mut pending);
+    if copies.is_empty() {
+        let found = copied?;
+        select_folder(data, &previous, destination, None, || Ok(()))?;
+        return Ok((to, found));
     }
-    Ok((to, moved))
+    let delete: Vec<_> = copies
+        .iter()
+        .map(|(file, _)| (file.as_str(), None))
+        .collect();
+    let verify = |folder: &Path| -> Result<()> {
+        owned_folder(folder)?;
+        for (file, expected) in &copies {
+            ensure!(
+                digest(&read_file(&folder.join(file))?) == *expected,
+                CHANGED
+            );
+        }
+        Ok(())
+    };
+    let moved = copied.and_then(|found| {
+        edit_files(from, &delete, false, None, |dir| {
+            let check = || {
+                verify(dir)?;
+                verify(&to)?;
+                ensure!(
+                    pending
+                        .iter()
+                        .all(|file| absent(&from.join(file)) && absent(&to.join(file))),
+                    CHANGED
+                );
+                Ok(())
+            };
+            if dir == from {
+                check()
+            } else {
+                // Recheck the displaced originals and copies while the selection
+                // itself can still be rolled back. Taking its lock may have waited.
+                select_folder(data, &previous, destination, Some(from), check)
+            }
+        })?;
+        Ok(found)
+    });
+    match moved {
+        Ok(found) => Ok((to, found)),
+        Err(error) => {
+            // Never discard a copy if the other side changed during recovery.
+            edit_files(&to, &delete, false, None, |dir| {
+                verify(dir)?;
+                verify(from)
+            })
+            .context("The move could not be undone. Check both voice folders.")?;
+            Err(error)
+        }
+    }
 }
 
 /// Whether a sync service may copy `folder` off this computer: iCloud's Desktop, Documents and
@@ -678,10 +740,7 @@ pub fn scan(folder: &Path) -> Scan {
 /// Gives each voice the digest of its recording, and the words of a renamed recording back to it
 /// by that digest.
 pub fn tidy(folder: &Path) -> Result<()> {
-    if folder
-        .symlink_metadata()
-        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    {
+    if absent(folder) {
         return Ok(());
     }
     owned_folder(folder)?;
@@ -694,17 +753,43 @@ pub fn tidy(folder: &Path) -> Result<()> {
             && let Some((stem, extension)) = parts(&entry.path())
             && extension == "json"
             && named(&stem)
-            && path(&stem, "wav").symlink_metadata().is_err()
+            && absent(&path(&stem, "wav"))
             && let Ok(bytes) = read_file(&entry.path())
             && let Ok(words) = serde_json::from_slice::<Value>(&bytes)
             && let Some(sum) = words["sha256"].as_str()
         {
-            orphans.insert(sum.to_owned(), entry.path());
+            orphans.insert(sum.to_owned(), (entry.path(), digest(&bytes)));
         }
     }
     for name in &found.unheard {
-        if let Some(words) = orphans.remove(&digest(&read_file(&path(name, "wav"))?)) {
-            move_file(&words, &path(name, "json"))?;
+        let wav = path(name, "wav");
+        let sum = digest(&read_file(&wav)?);
+        if let Some((words, expected)) = orphans.remove(&sum) {
+            let raw = read_file(&words)?;
+            ensure!(digest(&raw) == expected, CHANGED);
+            let source = words
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context(CHANGED)?;
+            let target = format!("{name}.json");
+            edit_files(
+                folder,
+                &[(source, None), (&target, Some(&raw))],
+                false,
+                None,
+                |dir| {
+                    ensure!(
+                        absent(&words.with_extension("wav"))
+                            && read_file(&dir.join(source))? == raw
+                            && digest(&read_file(&wav)?) == sum,
+                        CHANGED
+                    );
+                    if dir != folder {
+                        ensure!(read_file(&folder.join(&target))? == raw, CHANGED);
+                    }
+                    Ok(())
+                },
+            )?;
         }
     }
     for voice in &found.voices {
@@ -754,20 +839,21 @@ fn archive(folder: &Path, names: &[String], out: &mut fs::File) -> Result<Vec<St
             "No voice is named {name}."
         );
     }
-    let chosen: Vec<_> = voices
-        .iter()
-        .filter(|voice| names.is_empty() || names.contains(&voice.name))
-        .map(|voice| voice.name.clone())
-        .collect();
-    ensure!(!chosen.is_empty(), "There are no voices to export yet.");
+    ensure!(!voices.is_empty(), "There are no voices to export yet.");
+    let mut chosen = Vec::new();
     let mut writer = zip::ZipWriter::new(out);
     let options = zip::write::SimpleFileOptions::default().unix_permissions(0o600);
-    for name in &chosen {
-        for extension in ["wav", "json"] {
-            let file = format!("{name}.{extension}");
-            writer.start_file(file.as_str(), options)?;
-            writer.write_all(&read_file(&folder.join(&file))?)?;
+    for voice in voices {
+        let name = voice.name;
+        if !names.is_empty() && !names.contains(&name) {
+            continue;
         }
+        let (wav, words) = confirmed_pair(folder, &name, &voice.revision)?;
+        for (extension, bytes) in [("wav", wav), ("json", words)] {
+            writer.start_file(format!("{name}.{extension}"), options)?;
+            writer.write_all(&bytes)?;
+        }
+        chosen.push(name);
     }
     writer.finish()?;
     Ok(chosen)
@@ -883,18 +969,16 @@ pub fn import_reader(folder: &Path, zip: impl Read + io::Seek) -> Result<Importe
             start.truncate(32 - suffix.len());
             name = format!("{start}{suffix}");
         }
-        new_file(&path(&name, "wav"), |file| Ok(file.write_all(&wav)?))?;
-        // Keep the recording so the editor can transcribe it again.
-        if json.is_some() {
-            if let Some(mut words) = words
-                && let Some(text) = words["text"].as_str().and_then(reference_text)
-            {
-                words["text"] = text.to_owned().into();
-                words["sha256"] = sum.into();
-                new_file(&path(&name, "json"), |file| {
-                    Ok(serde_json::to_writer(file, &words)?)
-                })?;
-            } else {
+        if let Some(mut words) = words
+            && let Some(text) = words["text"].as_str().and_then(reference_text)
+        {
+            words["text"] = text.to_owned().into();
+            words["sha256"] = sum.into();
+            save(folder, &name, Some(&wav), &words, None)?;
+        } else {
+            // Keep the recording so the editor can transcribe it again.
+            new_file(&path(&name, "wav"), |file| Ok(file.write_all(&wav)?))?;
+            if json.is_some() {
                 found.skipped.push((
                     format!("{stem}.json"),
                     "Expected 1 to 500 reference characters.".into(),
@@ -1144,7 +1228,8 @@ mod tests {
         fs::write(from.join("invalid.json"), b"{}")?;
         keep(from, "taken", "en");
         symlink("missing", to.join("taken.json"))?;
-        let moved = gather(from, to)?;
+        let data = TestDir::new("move-choice");
+        let (_, moved) = choose_in(&data.0, from, to)?;
         assert_eq!(moved.moved, ["pending", "voice"]);
         assert_eq!(moved.kept, ["taken"]);
         assert_eq!(fs::read(to.join("voice.json"))?, words);
@@ -1175,6 +1260,7 @@ mod tests {
         let target = TestDir::new("relocate");
         let folder = &dir.0;
         keep(folder, "me", "en");
+        tidy(folder)?;
         let original = scan(folder).voices.pop().unwrap();
         let mut replacement = fs::read(folder.join("me.wav"))?;
         replacement[100] ^= 1;
@@ -1189,8 +1275,15 @@ mod tests {
             &words,
             Some(&original.revision),
         );
-        let relocation = gather(folder, &target.0);
+        let data = TestDir::new("locked-choice");
+        let relocation = choose_in(&data.0, folder, &target.0);
+        let wav = folder.join("me.wav");
+        let renamed = folder.join("renamed.wav");
+        fs::rename(&wav, &renamed)?;
+        let repair = tidy(folder);
         assert_eq!(lock(0), 0);
+        fs::rename(&renamed, &wav)?;
+        assert!(repair.is_err());
         assert!(relocation.is_err());
         assert!(files(&target.0).is_empty());
         assert_eq!(
@@ -1199,9 +1292,40 @@ mod tests {
         );
         assert_eq!(files(folder), ["me.json", "me.wav"]);
         assert_eq!(scan(folder).voices, [original]);
-        assert_eq!(gather(folder, &target.0)?.moved, ["me"]);
+        let (_, moved) = choose_in(&data.0, folder, &target.0)?;
+        assert_eq!(moved.moved, ["me"]);
         assert!(files(folder).is_empty());
         assert_eq!(scan(&target.0).voices.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_folder_choice_keeps_the_original_library_retriable() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let data = TestDir::new("locked-setting");
+        let source = data.0.join("original");
+        let setting = data.0.join(SETTING);
+        keep(&source, "me", "en");
+        fs::copy(source.join("me.wav"), source.join("pending.wav"))?;
+        let original = files(&source);
+        write(&setting, format!("{}\n", source.display()).as_bytes())?;
+        let file = fs::File::open(&setting)?;
+        for target in [data.0.join("other"), data.0.join("voices")] {
+            assert_eq!(
+                unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_IMMUTABLE) },
+                0
+            );
+            let moved = choose_in(&data.0, &source, &target);
+            assert_eq!(unsafe { libc::fchflags(file.as_raw_fd(), 0) }, 0);
+            assert!(moved.is_err());
+            assert_eq!(inspect::saved_folder(&data.0)?.0, source);
+            assert_eq!(files(&source), original);
+            assert!(files(&target).is_empty());
+        }
+        let (chosen, _) = choose_in(&data.0, &source, &data.0.join("other"))?;
+        assert_eq!(files(&chosen), original);
+        assert!(files(&source).is_empty());
         Ok(())
     }
 
@@ -1237,14 +1361,15 @@ mod tests {
     fn the_chosen_folder_is_kept_and_takes_the_voices_along() {
         let dir = TestDir::new("choose");
         let data = dir.0.join("data");
-        assert_eq!(kept(&data), data.join("voices"));
+        let selected = || inspect::saved_folder(&data).unwrap().0;
+        assert_eq!(selected(), data.join("voices"));
         keep(&data.join("voices"), "me", "en");
 
         let archive = dir.0.join("Archive/Boubou voices");
         let (folder, moved) = choose_in(&data, &data.join("voices"), &archive).unwrap();
         assert_eq!(folder, archive);
         assert_eq!(moved.moved, ["me"]);
-        assert_eq!(kept(&data), archive);
+        assert_eq!(selected(), archive);
         assert_eq!(scan(&archive).voices.len(), 1);
         assert!(files(&data.join("voices")).is_empty());
 
@@ -1252,7 +1377,7 @@ mod tests {
         let (folder, _) = choose_in(&data, &archive, &data.join("voices")).unwrap();
         assert_eq!(folder, data.join("voices"));
         assert!(!data.join(SETTING).exists());
-        assert_eq!(kept(&data), data.join("voices"));
+        assert_eq!(selected(), data.join("voices"));
         assert_eq!(scan(&folder).voices.len(), 1);
 
         // A chosen folder on a drive that is not connected is not made again.
@@ -1271,7 +1396,9 @@ mod tests {
 
         // A relative path written by hand is not a folder Boubou can find again.
         fs::write(data.join(SETTING), "voices\n").unwrap();
-        assert_eq!(kept(&data), data.join("voices"));
+        assert!(inspect::saved_folder(&data).is_err());
+        assert!(choose_in(&data, &data.join("voices"), &archive).is_err());
+        assert_eq!(fs::read(data.join(SETTING)).unwrap(), b"voices\n");
     }
 
     #[test]

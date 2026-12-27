@@ -207,26 +207,23 @@ fn a_conversation_ends_with_its_client_its_session_or_an_oversized_event() {
 
 #[test]
 fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
-    let taken = AtomicUsize::new(0);
-    let blocked = AtomicUsize::new(0);
+    let (notify, stalled) = mpsc::sync_channel(1);
+    let mut blocked = 0;
     let speaking = |ready: bool| {
         if !ready {
-            blocked.fetch_add(1, Ordering::SeqCst);
+            blocked += 1;
+            let _ = notify.try_send(());
             return Ok(None);
         }
-        taken.fetch_add(1, Ordering::SeqCst);
+        blocked = 0;
         Ok(Some(Event {
             event: json!({"type": "response.output_audio.delta"}),
             pcm: Some(vec![0; 24_000]),
         }))
     };
     let code = conversation(speaking, |client, inputs, _| {
-        // Once the socket is full, no more is taken from the session.
-        let mut before = 0;
-        while before == 0 || taken.load(Ordering::SeqCst) != before {
-            before = taken.load(Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(100));
-        }
+        // Wait for a blocked flush. TCP may still make room after a delayed ACK.
+        stalled.recv_timeout(WAIT).unwrap();
         say(client, r#"{"type":"response.cancel"}"#);
         assert_eq!(
             inputs.recv_timeout(STALLED).unwrap(),
@@ -237,8 +234,8 @@ fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
             inputs.recv_timeout(WAIT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
-        assert_eq!(taken.load(Ordering::SeqCst), before);
-        assert!(blocked.load(Ordering::SeqCst) > 1);
     });
+    // The session stays responsive without delivering more during the final stall.
+    assert!(blocked > 1);
     assert_eq!(code, None);
 }
