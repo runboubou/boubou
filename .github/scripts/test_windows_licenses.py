@@ -3,6 +3,7 @@ import json
 from hashlib import sha256
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -14,6 +15,38 @@ import licenses
 import stage
 
 OTHERS = {name: {"missing": "why"} for name in licenses.OTHERS}
+
+
+@patch("sys.stderr", new=io.StringIO())
+class LicenseDownloadTest(unittest.TestCase):
+    def test_a_crashed_curl_restarts_once_and_discards_partial_bytes(self):
+        text = b"upstream text\r\n"
+        pin = {"url": "https://example.test/notice", "sha256": sha256(text).hexdigest()}
+        crash = subprocess.CalledProcessError(0xC0000005, "curl", output=b"partial")
+        self.addCleanup(licenses.notices.download.cache_clear)
+        with patch.object(subprocess, "check_output", side_effect=[crash, text]) as curl:
+            self.assertEqual(licenses.notices.fetch(pin), text)
+            self.assertEqual(curl.call_args_list[0], curl.call_args_list[1])
+        with patch.object(subprocess, "check_output", side_effect=[crash, b"wrong"]):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                licenses.notices.fetch(pin | {"url": "https://example.test/other"})
+
+    def test_a_second_crash_and_ordinary_curl_failures_propagate(self):
+        for code, attempts in [(0xC0000005, 2), (22, 1)]:
+            failure = subprocess.CalledProcessError(code, "curl")
+            with patch.object(subprocess, "check_output", side_effect=failure) as curl:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    licenses.NATIVE["download"]("https://example.test/crate")
+                self.assertEqual(curl.call_count, attempts)
+
+    def test_curl_can_restart_on_the_same_pinned_github_fallback(self):
+        failures = [subprocess.CalledProcessError(code, "curl") for code in (22, 0xC0000005)]
+        with patch.object(subprocess, "check_output", side_effect=[*failures, b"text"]) as curl:
+            url = "https://raw.githubusercontent.com/owner/repo/rev/LICENSE"
+            self.assertEqual(licenses.NATIVE["download"](url), b"text")
+            _, first, retry = curl.call_args_list
+            self.assertEqual(first.args[0][-1], "https://api.github.com/repos/owner/repo/contents/LICENSE?ref=rev")
+            self.assertEqual(first, retry)
 
 
 class LicensesTest(unittest.TestCase):

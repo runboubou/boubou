@@ -47,11 +47,22 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def download(url):
-    curl = ["curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3", "--retry-all-errors",
-            "--connect-timeout", "10", "--max-time", "120"]
+def curl(*args):
+    command = ["curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3", "--retry-all-errors",
+               "--connect-timeout", "10", "--max-time", "120", *args]
     try:
-        return subprocess.check_output([*curl, url])
+        return subprocess.check_output(command)
+    except subprocess.CalledProcessError as error:
+        # A Windows access violation stops curl itself before --retry can run.
+        if error.returncode != 0xC0000005:
+            raise
+        print("curl crashed. Retrying the pinned download once.", file=sys.stderr)
+        return subprocess.check_output(command)
+
+
+def download(url):
+    try:
+        return curl(url)
     except subprocess.CalledProcessError:
         # GitHub's raw host sometimes returns 503 throughout the retries.
         # Request the same file at the same revision via its Contents API.
@@ -60,7 +71,7 @@ def download(url):
             raise
         owner, repo, revision, path = url[len(prefix):].split("/", 3)
         api = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={revision}"
-        return subprocess.check_output([*curl, "-H", "Accept: application/vnd.github.raw+json", api])
+        return curl("-H", "Accept: application/vnd.github.raw+json", api)
 
 
 def fetch_license(path, url, expected):
