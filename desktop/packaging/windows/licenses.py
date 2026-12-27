@@ -8,16 +8,13 @@ licenses.json is the reviewed list of the texts that Velopack does not bring its
 import argparse
 import json
 from pathlib import Path
-import runpy
 import subprocess
 import tarfile
 
 import notices
-from notices import NAMES, accept
+from notices import NAMES, NATIVE, accept
 
 ROOT = Path(__file__).resolve().parents[3]
-
-NATIVE = runpy.run_path(str(ROOT / "packaging/build-macos.py"))
 
 LIST = Path(__file__).with_name("licenses.json")
 TARGET = "x86_64-pc-windows-msvc"

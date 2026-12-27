@@ -82,7 +82,7 @@ def cargo_build(source, target, version, binary, **more):
     return subprocess.run(["cargo", "build", "--frozen", "--target", TARGET, "--target-dir", str(target),
                            "-p", f"boubou-desktop@{version}", "--bin", binary,
                            "--message-format=json-render-diagnostics"],
-                          cwd=source, env=env, stdout=subprocess.PIPE, text=True, timeout=420)
+                          cwd=source, env=env, stdout=subprocess.PIPE, encoding="utf-8", timeout=420)
 
 
 def build_setup(source, target, version, raw, out):

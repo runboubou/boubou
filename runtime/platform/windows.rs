@@ -30,8 +30,12 @@ pub fn memory() -> Option<u64> {
 }
 
 pub(crate) fn available() -> Option<u64> {
+    Some(status()?.ullAvailPhys)
+}
+
+pub(crate) fn commit() -> Option<(u64, u64)> {
     let status = status()?;
-    Some(status.ullAvailPhys.min(status.ullAvailPageFile))
+    Some((status.ullTotalPageFile, status.ullAvailPageFile))
 }
 
 fn creation(process: HANDLE) -> Option<u64> {
@@ -72,16 +76,17 @@ pub(crate) fn process(file: &File, offset: u64) -> Option<OwnedHandle> {
     (creation(raw)? == created).then_some(handle)
 }
 
-pub(crate) fn resident(process: &OwnedHandle) -> u64 {
+/// WDDM can commit device allocations without adding them to the working set.
+pub(crate) fn resident(process: &OwnedHandle) -> (u64, u64) {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of_val(&counters) as u32;
     // SAFETY: use a live process handle and the size of the extended buffer.
     if unsafe { K32GetProcessMemoryInfo(process.as_raw_handle(), (&raw mut counters).cast(), size) }
         == 0
     {
-        return 0;
+        return (0, 0);
     }
-    counters.WorkingSetSize.min(counters.PrivateUsage) as u64
+    (counters.WorkingSetSize as u64, counters.PrivateUsage as u64)
 }
 
 mod key_file;

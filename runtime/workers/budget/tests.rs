@@ -143,7 +143,11 @@ fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> 
     ));
     assert_eq!(grow(&record, SPEECH, 40, &|| Ok(()))?, 80);
     assert_eq!(read_peak(&record)?, 80);
-    write_peak(&record, 40)?;
+    let admission = lock(&folder()?, &|| Ok(()))?;
+    assert!(shrink(&record, 40, &|| Err(crate::Cancelled.into())).is_err());
+    assert_eq!(read_peak(&record)?, 80);
+    drop(admission);
+    shrink(&record, 40, &|| Ok(()))?;
     assert_eq!(read_peak(&record)?, 40);
     Ok(())
 }
@@ -193,6 +197,34 @@ fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Re
         assert!(Instant::now() < deadline, "still held");
         thread::sleep(Duration::from_millis(10));
     }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_cpu_host_accounts_for_a_gpu_peers_system_memory() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let budget = Scratch::new("shared-ram");
+    let record = open(&budget.0.join("0"), true)?;
+    write_peak(&record, 8 << 30)?;
+    #[cfg(target_os = "linux")]
+    record.write_all_at(&[1; 16], ADAPTER)?;
+    #[cfg(windows)]
+    assert_eq!(record.seek_write(&1u64.to_le_bytes(), ADAPTER)?, 8);
+    let check = |free| {
+        claim(&budget.0, &mut [], Peak::default(), 0, &|| Ok(()), || {
+            Some((16 << 30, free))
+        })
+        .map(drop)
+    };
+    let host = if cfg!(windows) { 8704 << 20 } else { 2 << 30 };
+    check(host)?;
+    assert!(matches!(
+        check(host - 1).unwrap_err().downcast_ref(),
+        Some(Unavailable::Capacity)
+    ));
     Ok(())
 }
 

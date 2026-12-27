@@ -5,12 +5,11 @@ import hashlib
 import io
 import re
 import tarfile
-import time
+import runpy
 import tomllib
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPException
-from urllib.request import urlopen
+from pathlib import Path
 
 INDEX = "components.json"
 NAMES = re.compile(r"licen[cs]e|copying|copyright|notice", re.IGNORECASE)
@@ -19,16 +18,9 @@ TEXT = re.compile(r"(un)?(licen[cs]es?|copying|copyrights?|notices?)([-_][\w-]+(
                   r"(\.(txt|md|html|mit|apache2|bsd-[23]-clause|candle-(apache|mit)|higgs-audio))?", re.IGNORECASE)
 
 
-@functools.lru_cache(maxsize=4)  # Entries next to each other share a source. All crates together are 80 MB.
-def download(url):
-    for wait in (5, 15, 45, None):
-        try:
-            with urlopen(url, timeout=120) as response:
-                return response.read()
-        except (OSError, HTTPException):  # GitHub sometimes refuses a burst of requests.
-            if wait is None:
-                raise
-            time.sleep(wait)
+NATIVE = runpy.run_path(str(Path(__file__).resolve().parents[3] / "packaging/build-macos.py"))
+# Entries next to each other share a source. All crates together are 80 MB.
+download = functools.lru_cache(maxsize=4)(NATIVE["download"])
 
 
 def fetch(text):

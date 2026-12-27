@@ -98,6 +98,14 @@ fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Resul
         receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if matches!(model, Model::Generation(_)) {
+        let mut allocation = [0; 8];
+        receive_until(socket, &mut allocation, deadline, check)?;
+        let mapped = u64::from_le_bytes(allocation).min(bytes);
+        ensure!(mapped != 0, "Missing Metal weights");
+        budget::metal_weights(server.reservation(), mapped)?;
+    }
     #[cfg(windows)]
     if let Some(guard) = &server.guard {
         guard.loaded();
@@ -206,7 +214,7 @@ impl Operations {
                 .pool
                 .acquire_ready(
                     model,
-                    model.peak(),
+                    model.host_peak(0),
                     || Ok(worker),
                     |s| ready(s, model, check),
                 )
@@ -235,7 +243,7 @@ impl Operations {
             model,
             // The pool owns one slot per binding. Dynamic context growth
             // is charged to the worker across all sessions and processes.
-            model.peak(),
+            model.host_peak(0),
             || {
                 let peak = Peak::new(model, peak);
                 self.with_capacity(|| budget::check(peak, check))?;
@@ -358,7 +366,7 @@ impl<'a> Job<'a> {
             if let Some((old, new)) = resize
                 && old < new
             {
-                budget::write_peak(lease.worker().reservation(), old)?;
+                budget::shrink(lease.worker().reservation(), old, check)?;
             }
             lease.release_unused();
             return Err(error);
@@ -459,7 +467,7 @@ impl<'a> Job<'a> {
                             return Err(error);
                         }
                         if new < old {
-                            budget::write_peak(lease.worker().reservation(), new)?;
+                            budget::shrink(lease.worker().reservation(), new, check)?;
                         }
                     }
                     lease.release();

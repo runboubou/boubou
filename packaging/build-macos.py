@@ -47,14 +47,27 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def download(url):
+    curl = ["curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3", "--retry-all-errors",
+            "--connect-timeout", "10", "--max-time", "120"]
+    try:
+        return subprocess.check_output([*curl, url])
+    except subprocess.CalledProcessError:
+        # GitHub's raw host sometimes returns 503 throughout the retries.
+        # Request the same file at the same revision via its Contents API.
+        prefix = "https://raw.githubusercontent.com/"
+        if not url.startswith(prefix):
+            raise
+        owner, repo, revision, path = url[len(prefix):].split("/", 3)
+        api = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={revision}"
+        return subprocess.check_output([*curl, "-H", "Accept: application/vnd.github.raw+json", api])
+
+
 def fetch_license(path, url, expected):
-    subprocess.run(
-        ["curl", "-fsSL", "--retry", "5", "--retry-all-errors", "--connect-timeout", "10", "--max-time", "40",
-         "--output", str(path), url],
-        check=True,
-    )
-    if sha256(path) != expected:
+    data = download(url)
+    if hashlib.sha256(data).hexdigest() != expected:
         raise SystemExit(f"Upstream license checksum mismatch: {path.name}")
+    path.write_bytes(data)
 
 
 # jpreprocess-naist-jdic embeds data fetched by its Cargo build script. Check

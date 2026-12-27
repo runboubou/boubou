@@ -5,7 +5,7 @@ use super::{Asset, POCKET_SPEECH_PROFILE, Speech, Synth, native::onnx};
 macro_rules! readers {
     ($($key:ident: ($model:expr,$backend:literal,$reader:expr,$languages:expr,$peak:literal)
       [$($file:expr),*] {
-          $first:literal => $state:expr $(, $id:literal => $style:expr $(; $lang:expr)? )*
+          $first:literal => $state:expr $(, $id:literal => $style:expr $(; $lang:expr $(; $files:expr)?)? )*
       })*) => {
         $(pub(crate) const $key: Speech = Speech {
             model:$model,backend:$backend,reader:$reader,voice:$first,
@@ -13,7 +13,7 @@ macro_rules! readers {
         };)*
         pub(super) const SPEECH:&[Speech]=&[$($key),*];
         pub(super) const VOICES:&[Speech]=&[$($(Speech {
-            voice:$id, state:$style, $(languages:$lang,)? ..$key
+            voice:$id, state:$style, $(languages:$lang,$(files:$files,)?)? ..$key
         },)*)*];
     };
 }
@@ -73,7 +73,7 @@ snapshot!(
     "c02725660cea441db4c383af69f1f26f5cd00947"
 );
 snapshot!(
-    english,
+    espeak,
     "models--Serkan007--espeak-ng-data",
     "6180e37b3c7b7aa3b6fbf99a284cd081139b2459"
 );
@@ -147,6 +147,70 @@ snapshot!(
     "models--openbmb--VoxCPM2",
     "7936080b41163874f38610f46f438e2c0757f9fd"
 );
+
+const PHONDATA: Asset = espeak!(
+    "phondata",
+    554740,
+    "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"
+);
+const PHONINDEX: Asset = espeak!(
+    "phonindex",
+    43316,
+    "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"
+);
+const PHONTAB: Asset = espeak!(
+    "phontab",
+    58652,
+    "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"
+);
+const INTONATIONS: Asset = espeak!(
+    "intonations",
+    2312,
+    "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"
+);
+const EN_DICT: Asset = espeak!(
+    "en_dict",
+    168204,
+    "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"
+);
+const EN: Asset = espeak!(
+    "lang/gmw/en",
+    140,
+    "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"
+);
+const EN_US: Asset = espeak!(
+    "lang/gmw/en-US",
+    257,
+    "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704"
+);
+const KOKORO_MODEL: Asset = kokoro!(
+    "onnx/model.onnx",
+    325532232,
+    "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb"
+);
+const KOKORO_VOCAB: Asset = kokoro!(
+    "tokenizer.json",
+    3497,
+    "77a02c8e164413299b4b4c403b14f8e0e1c1b727db4d46a09d6327b861060a34"
+);
+const KOKORO_HINDI: &[Asset] = &[
+    KOKORO_MODEL,
+    KOKORO_VOCAB,
+    PHONDATA,
+    PHONINDEX,
+    PHONTAB,
+    INTONATIONS,
+    espeak!(
+        "hi_dict",
+        92143,
+        "5a68c9532624e57ac845b26ce1e2e5034c4f6353bede46ecbe57e583ec8effd6"
+    ),
+    espeak!(
+        "lang/inc/hi",
+        23,
+        "3c1c3f916f57f2d6d6cbf7923c0f39a36ac2140e2a69ddffce917d7b8bf3ccab"
+    ),
+];
 
 readers! {
     POCKET: (POCKET_SPEECH_PROFILE, "xn", Synth::Pocket("base"), &["en"], 1) [
@@ -1049,8 +1113,7 @@ readers! {
         "F5" => Some(supertonic!("voice_styles/F5.json", 291479, "45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d"))
     }
     KOKORO: ("kokoro:82m", "onnxruntime", Synth::Kokoro, &["en"], 2) [
-        kokoro!("onnx/model.onnx", 325532232, "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb"),
-        kokoro!("tokenizer.json", 3497, "77a02c8e164413299b4b4c403b14f8e0e1c1b727db4d46a09d6327b861060a34")
+        KOKORO_MODEL, KOKORO_VOCAB
     ] {
         "af_heart" => Some(kokoro!("voices/af_heart.bin", 522240, "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b")),
         "af_alloy" => Some(kokoro!("voices/af_alloy.bin", 522240, "c4a6b876047fd7fb472edf4ebd63cfac7c3b958a7cae7c106e8f038ca6308c45")); &["en"],
@@ -1084,10 +1147,10 @@ readers! {
         "em_alex" => Some(kokoro!("voices/em_alex.bin", 522240, "27809e9eafdcbcfff90a3016c697568676531de2a2c39cee29c96c7bd6b83e95")); &["es"],
         "em_santa" => Some(kokoro!("voices/em_santa.bin", 522240, "ad43b774e1ca24d05c6161297d8aeb770ac3d29bb95daf516727af5f7d543683")); &["es"],
         "ff_siwis" => Some(kokoro!("voices/ff_siwis.bin", 522240, "a35f5675ad08948e326ae75fd0ea16ba5d0042e4f76b5f3d1df77d0a48c54861")); &["fr"],
-        "hf_alpha" => Some(kokoro!("voices/hf_alpha.bin", 522240, "040be6a4425411cc01fda5fd06693c76bfa78572632852bc8cda9c99232ffb56")); &["hi"],
-        "hf_beta" => Some(kokoro!("voices/hf_beta.bin", 522240, "cd83ae0bb9b2e4e4fb92b4973bd8d1822ca0036d3c498bf4fc89aa8e33917cc7")); &["hi"],
-        "hm_omega" => Some(kokoro!("voices/hm_omega.bin", 522240, "b02d9222d9ed00ce26b302173a862c2c93f96cc40b5c422b8d14910b9ff34137")); &["hi"],
-        "hm_psi" => Some(kokoro!("voices/hm_psi.bin", 522240, "644daf88ba8aeb7bd08950bbdcd4453bb280864e49dc4df93fabc6be32e03f37")); &["hi"],
+        "hf_alpha" => Some(kokoro!("voices/hf_alpha.bin", 522240, "040be6a4425411cc01fda5fd06693c76bfa78572632852bc8cda9c99232ffb56")); &["hi"]; KOKORO_HINDI,
+        "hf_beta" => Some(kokoro!("voices/hf_beta.bin", 522240, "cd83ae0bb9b2e4e4fb92b4973bd8d1822ca0036d3c498bf4fc89aa8e33917cc7")); &["hi"]; KOKORO_HINDI,
+        "hm_omega" => Some(kokoro!("voices/hm_omega.bin", 522240, "b02d9222d9ed00ce26b302173a862c2c93f96cc40b5c422b8d14910b9ff34137")); &["hi"]; KOKORO_HINDI,
+        "hm_psi" => Some(kokoro!("voices/hm_psi.bin", 522240, "644daf88ba8aeb7bd08950bbdcd4453bb280864e49dc4df93fabc6be32e03f37")); &["hi"]; KOKORO_HINDI,
         "if_sara" => Some(kokoro!("voices/if_sara.bin", 522240, "409b69248798fcdc2542330c76953d230710f19b057e59cb82fdc3c4cf71265c")); &["it"],
         "im_nicola" => Some(kokoro!("voices/im_nicola.bin", 522240, "bc578e510d52a96d6940d46f12e96d7b3df00905dbea075113226d100e6e1ab0")); &["it"],
         "jf_alpha" => Some(kokoro!("voices/jf_alpha.bin", 522240, "56b479360aad9f367aeb8cef908f9201cf48b4555e488c5f4590c9dfcd978bb6")); &["ja"],
@@ -1111,13 +1174,7 @@ readers! {
         mini_0_8!("kitten_tts_mini_v0_8.onnx", 78268016, "0f5bbae4fc4800c98dbc544a87ecfa79510de2fb8222db30d12e5bfe9177df91"),
         mini_0_8!("config.json", 470, "6b160bc9b19e24ecb21e84bc14f8a7da21fdf47ec72d42450bc5cf514b61804a"),
         mini_0_8!("voices.npz", 3278902, "40ad2638952b77b7b2f30127e2608e169fc69dd256b53bd8aaa3409a33193c42"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "Bruno" => None,
         "Bella" => None,
@@ -1132,13 +1189,7 @@ readers! {
         micro_0_8!("kitten_tts_micro_v0_8.onnx", 41384970, "95481626fee1ba70ce683e69c534fc7cb38433c46ce42d3abbeafb4b9f1a4123"),
         micro_0_8!("config.json", 473, "1f0bd2208348f9211cb0da64fcd1536eb28228571cc6b09e767eb6e203a0a532"),
         micro_0_8!("voices.npz", 3278902, "112710c1be8ad0e967c190fb0fd95cbe5848ec4791b93209f20b28b7da20dac1"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "Bruno" => None,
         "Bella" => None,
@@ -1153,13 +1204,7 @@ readers! {
         nano_0_8_fp32!("kitten_tts_nano_v0_8.onnx", 56767095, "320564d2615f235de972ca27a7f39551c94185cfa24ca85b07a29084135f1e5e"),
         nano_0_8_fp32!("config.json", 688, "b66006ccbeccd4de5fc3c9272059c47f5725df7215fd889785c03602652fab64"),
         nano_0_8_fp32!("voices.npz", 3278902, "8aa7cee235abb0739cb51e6559685f65a4dacd95568833d05699b1633f519b3f"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "Bruno" => None,
         "Bella" => None,
@@ -1174,13 +1219,7 @@ readers! {
         nano_0_8_int8!("kitten_tts_nano_v0_8.onnx", 24369971, "f7b0afcbee92870b32b8e0276d855b954dc25470c9f051b376ac7eee537c76fc"),
         nano_0_8_int8!("config.json", 688, "b66006ccbeccd4de5fc3c9272059c47f5725df7215fd889785c03602652fab64"),
         nano_0_8_int8!("voices.npz", 3278902, "8aa7cee235abb0739cb51e6559685f65a4dacd95568833d05699b1633f519b3f"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "Bruno" => None,
         "Bella" => None,
@@ -1195,13 +1234,7 @@ readers! {
         mini_0_1!("kitten_tts_mini_v0_1.onnx", 166060559, "8e88125cbcb8194243be001b56ff1069188c2db3dc0197181ab2edf06393d68b"),
         mini_0_1!("config.json", 176, "047e80e9ed2b82d41397ff4ed7dfb0f87aa3b62c37e8165678939df7d62c0463"),
         mini_0_1!("voices.npz", 10294, "77258f1fa40dc0801ce69acda1e9d7461c4bcec5af28e73c1880f0fb4e91882e"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "expr-voice-3-m" => None,
         "expr-voice-2-f" => None,
@@ -1216,13 +1249,7 @@ readers! {
         nano_0_1!("kitten_tts_nano_v0_1.onnx", 23847845, "8818e8f06eb34bc9d17ba3987a9b513c5759e2f5f119b1242cfbb503d12bdc0a"),
         nano_0_1!("config.json", 177, "987312b7ca0b25dca88229a2002c891220d6cd5dcb8350107820c65dc4a62bb4"),
         nano_0_1!("voices.npz", 10294, "d1f3b3ce46c5fa79fa0019824bf572fea74f6a84c88b079cfecd700118d00b62"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "expr-voice-3-m" => None,
         "expr-voice-2-f" => None,
@@ -1237,13 +1264,7 @@ readers! {
         nano_0_2!("kitten_tts_nano_v0_2.onnx", 23804156, "42fa8809db319cd7c4c83b3c501e2313bf90edf610235291cad605e4adcb242d"),
         nano_0_2!("config.json", 177, "010e4433f375686c65b6bff1469ab51e9ee0f77a3f4af1aa89079200126b21ba"),
         nano_0_2!("voices.npz", 10294, "77258f1fa40dc0801ce69acda1e9d7461c4bcec5af28e73c1880f0fb4e91882e"),
-        english!("phondata", 554740, "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"),
-        english!("phonindex", 43316, "384e5fa6f714ba5356c58008249b78699c31c1ad044b243068d263fb806b7d73"),
-        english!("phontab", 58652, "1b40690667e1e9aa1ba5e5234773c799e7e72ea751426e5150423d53c3f24fa2"),
-        english!("intonations", 2312, "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"),
-        english!("en_dict", 168204, "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"),
-        english!("lang/gmw/en", 140, "4605d5330801de3641c6e366d15f129ea1f5ffbce8722642aba01ace07ab9c83"),
-        english!("lang/gmw/en-US", 257, "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704")
+        PHONDATA, PHONINDEX, PHONTAB, INTONATIONS, EN_DICT, EN, EN_US
     ] {
         "expr-voice-3-m" => None,
         "expr-voice-2-f" => None,

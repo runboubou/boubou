@@ -104,7 +104,7 @@ impl Request<'_, '_> {
                 self.socket.set_nonblocking(true)?;
                 let mut output = native::Output {
                     client: &visitor,
-                    active: &|| !voice.changed(),
+                    permission: &native::Permission::Preview(voice),
                     cancelled: &self.desk.closing,
                 };
                 let size = audio.len() + 44;

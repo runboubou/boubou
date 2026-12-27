@@ -5,10 +5,7 @@ use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
 
@@ -24,12 +21,23 @@ pub struct Registration {
 pub struct Registered {
     pub binding: &'static Reference,
     pub(crate) pinned: Pinned,
-    on: AtomicBool,
+    on: Mutex<bool>,
 }
 
 impl Registered {
-    pub fn on(&self) -> bool {
-        self.on.load(Ordering::Acquire)
+    /// Serialize one nonblocking delivery with revocation. Never wait for
+    /// inference or a writable socket while holding the grant.
+    pub fn deliver<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let on = self.on.lock().ok()?;
+        (*on).then(send)
+    }
+
+    pub(crate) fn on(&self) -> bool {
+        self.deliver(|| ()).is_some()
+    }
+
+    fn revoke(&self) {
+        *self.on.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 }
 
@@ -59,7 +67,7 @@ impl Drop for Registry {
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            entry.voice.on.store(false, Ordering::Release);
+            entry.voice.revoke();
         }
     }
 }
@@ -95,7 +103,7 @@ impl Registry {
         let voice = Arc::new(Registered {
             binding,
             pinned,
-            on: AtomicBool::new(true),
+            on: Mutex::new(true),
         });
         voices.insert(
             id.clone(),
@@ -120,7 +128,8 @@ impl Registry {
             return false;
         }
         let entry = voices.remove(id).expect("the entry was just found");
-        entry.voice.on.store(false, Ordering::Release);
+        drop(voices);
+        entry.voice.revoke();
         true
     }
 }
@@ -186,6 +195,41 @@ mod tests {
         let active = registry.get(&grant.id, &grant.token).unwrap();
         drop(registry);
         assert!(!active.on());
+    }
+
+    #[test]
+    fn revocation_waits_only_for_delivery_on_that_grant() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let registry = Registry::default();
+        let wav = tone("delivery");
+        let enroll = || {
+            registry
+                .enroll(crate::models::catalog::QWEN_BASE, &wav, "Hello.", "en")
+                .unwrap()
+        };
+        let mine = enroll();
+        let other = enroll();
+        let held = registry.get(&mine.id, &mine.token).unwrap();
+        thread::scope(|scope| {
+            let revoke = held
+                .deliver(|| {
+                    let revoke = scope.spawn(|| registry.revoke(&mine.id, &mine.token));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while registry.get(&mine.id, &mine.token).is_some() {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    assert!(!revoke.is_finished());
+                    assert!(registry.revoke(&other.id, &other.token));
+                    revoke
+                })
+                .unwrap();
+            assert!(revoke.join().unwrap());
+        });
+        assert!(held.deliver(|| panic!("late delivery")).is_none());
     }
 
     #[test]

@@ -62,7 +62,8 @@ impl Recognizer {
             .iter()
             .find(|(code, _)| *code == language)
             .context("Unsupported Whisper language")?;
-        let windows = speech(pcm, job);
+        let model = self.context.model_type_readable_str()?;
+        let windows = speech(pcm, model, || job.cancelled());
         if windows.is_empty() || job.cancelled() {
             return Ok((String::new(), None));
         }
@@ -163,25 +164,32 @@ fn complete_ggml(bytes: &[u8]) -> Option<usize> {
 
 // Whisper guesses words in silent windows. Keep half a second beside every
 // detected frame, including quiet consonants at either edge of speech.
-fn speech(pcm: &[i16], job: &Job) -> Vec<Vec<f32>> {
+fn speech(pcm: &[i16], model: &str, cancelled: impl Fn() -> bool) -> Vec<Vec<f32>> {
     const FRAME: usize = 256;
     const PAD: usize = 8_000;
+    let mut pauses = 0;
     let mut detector = earshot::Detector::default();
     let mut windows = Vec::new();
     let mut samples = Vec::new();
     let mut voiced_end = 0;
     let mut padded_end = 0;
     for (i, frame) in pcm.as_chunks::<FRAME>().0.iter().enumerate() {
-        if i.is_multiple_of(64) && job.cancelled() {
+        if i.is_multiple_of(64) && cancelled() {
             return Vec::new();
         }
         if detector.predict_i16(frame) < 0.5 {
             continue;
         }
-        // Prefer a 200 ms pause after 24 s. Whisper can lose the first
-        // word of the next phrase if it reaches its own 30 s boundary.
+        // Cut in a pause of at least 200 ms, keeping both quiet edges.
         let pos = i * FRAME;
-        if samples.len() >= 24 * 16_000 && pos - voiced_end >= 3_200 {
+        let pause = voiced_end != 0 && pos - voiced_end >= 3_200;
+        pauses += usize::from(pause);
+        // Tiny can skip a whole phrase in a series of short utterances.
+        // Keep longer windows for continuous speech and bound the cost of brief bursts.
+        let dense = model == "tiny" && pauses >= 8;
+        let split_seconds = if dense { 10 } else { 24 };
+        if pause && samples.len() >= split_seconds * 16_000 {
+            pauses = 0;
             let cut = padded_end.min((voiced_end + pos) / 2);
             samples.truncate(samples.len() - (padded_end - cut));
             windows.push(std::mem::take(&mut samples));
@@ -200,6 +208,23 @@ fn speech(pcm: &[i16], job: &Job) -> Vec<Vec<f32>> {
         windows.push(samples);
     }
     windows
+}
+
+#[test]
+fn tiny_splits_earlier_without_losing_or_repeating_samples() {
+    // One second of harmonics, half a second of silence, repeated for 21 s.
+    let mut burst: Vec<i16> = (0..16_000).map(|i| (i % 150 - 75) * 80).collect();
+    burst.resize(24_000, 0);
+    let pcm = burst.repeat(14);
+    let base = speech(&pcm, "base", || false);
+    let tiny = speech(&pcm, "tiny", || false);
+    assert_eq!(base.len(), 1);
+    assert_eq!(tiny.len(), 2);
+    assert!(tiny.iter().flatten().eq(&base[0]));
+    let mut sustained = burst[..16_000].repeat(18);
+    sustained.extend([0; 8_000]);
+    sustained.extend(burst);
+    assert_eq!(speech(&sustained, "tiny", || false).len(), 1);
 }
 
 // use_gpu is advisory. This worker owns one model and one state at a time.

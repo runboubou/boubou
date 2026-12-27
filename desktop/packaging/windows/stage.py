@@ -273,7 +273,18 @@ def prepare_tool(scratch):
 
 
 def require_clean_start(exe):
-    require(b"vcruntime140" not in exe.read_bytes().lower(),
+    # The host names the workers' CRT files to verify them. Check PE imports
+    # instead of treating the inventory (or an embedded package) as a dependency.
+    vswhere = Path(os.environ["ProgramFiles(x86)"], "Microsoft Visual Studio/Installer/vswhere.exe")
+    tools = subprocess.check_output(
+        [vswhere, "-utf8", "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+         "-find", r"VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe"], encoding="utf-8",
+    ).splitlines()
+    require(tools, "MSVC dumpbin is required to inspect Windows imports")
+    imports = subprocess.check_output([tools[-1], "/nologo", "/dependents", exe]).lower()
+    dlls = [line.strip() for line in imports.splitlines() if line.endswith(b".dll")]
+    require(dlls, f"Cannot read {exe.name} imports")
+    require(not any(name.startswith((b"vcruntime", b"msvcp140")) for name in dlls),
             f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
 
 

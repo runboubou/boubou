@@ -443,6 +443,10 @@ impl Model {
         self.peak_for(0)
     }
 
+    pub(crate) fn host_peak(self, context: u32) -> u64 {
+        crate::workers::budget::host_bytes(self.peak_for(context), self.uses_vram())
+    }
+
     pub(crate) fn peak_for(self, context: u32) -> u64 {
         match self {
             Self::Speech(b) => b.peak,
@@ -593,7 +597,7 @@ impl Selection {
 
     pub fn required_memory(self) -> u64 {
         self.models()
-            .map(|model| model.peak_for(self.context_tokens()))
+            .map(|model| model.host_peak(self.context_tokens()))
             .sum()
     }
 

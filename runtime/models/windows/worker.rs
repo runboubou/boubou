@@ -101,21 +101,23 @@ impl Guard {
                     _held: held,
                 })
             };
-        let guard = Self {
+        Self::verify_names(folder)?;
+        *active = Arc::downgrade(&libraries);
+        Ok(Self {
             _executable: executable,
             libraries,
             loading: AtomicBool::new(true),
-        };
-        *active = Arc::downgrade(&guard.libraries);
-        drop(active);
-        guard.check_names()?;
-        Ok(guard)
+        })
     }
 
     /// Repeat immediately before CreateProcessW, after any model downloads.
     pub(crate) fn check_names(&self) -> Result<()> {
+        Self::verify_names(&self.libraries.folder)
+    }
+
+    fn verify_names(folder: &Path) -> Result<()> {
         let mut count = 0;
-        for entry in fs::read_dir(&self.libraries.folder)? {
+        for entry in fs::read_dir(folder)? {
             let name = entry?.file_name();
             let lower = name.to_string_lossy().to_ascii_lowercase();
             ensure!(

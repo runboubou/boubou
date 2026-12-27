@@ -20,26 +20,35 @@ fn main() -> std::process::ExitCode {
         let path = worker::asset(&mut args, false)?.0;
         anyhow::ensure!(args.next().is_none(), "Unexpected generation resource");
         let model = generation::Model::load(&path, maximum, billions, cuda)?;
+        let ready = protocol::ready(cuda);
+        // Metal pins the file-backed weights outside the process footprint.
+        // Measure the allocation before creating a resizable decoder cache.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let ready = {
+            let metal = llama_cpp_2::list_llama_ggml_backend_devices()
+                .into_iter()
+                .find(|device| device.backend == "MTL")
+                .context("Metal is unavailable")?;
+            let bytes = metal.memory_total.saturating_sub(metal.memory_free);
+            anyhow::ensure!(bytes > 0, "Metal did not allocate the weights");
+            &[ready, &bytes.to_le_bytes()].concat()[..]
+        };
         let mut generator = model.generator(initial)?;
-        worker::serve(
-            protocol::ready(cuda),
-            protocol::MAX_PROMPT,
-            |request, job| {
-                let (count, prompt): (bool, Prompt) = serde_json::from_slice(request)?;
-                let send = |output| job.send(&serde_json::to_vec(&output)?);
-                if count {
-                    return send(Output::Count(generator.count(&prompt)?));
-                }
-                let finish = generator.generate(
-                    &prompt,
-                    |text| send(Output::Text(text.into())),
-                    || job.cancelled(),
-                )?;
-                match finish {
-                    Some(finish) => send(Output::Done(finish)),
-                    None => send(Output::ContextLimit),
-                }
-            },
-        )
+        worker::serve(ready, protocol::MAX_PROMPT, |request, job| {
+            let (count, prompt): (bool, Prompt) = serde_json::from_slice(request)?;
+            let send = |output| job.send(&serde_json::to_vec(&output)?);
+            if count {
+                return send(Output::Count(generator.count(&prompt)?));
+            }
+            let finish = generator.generate(
+                &prompt,
+                |text| send(Output::Text(text.into())),
+                || job.cancelled(),
+            )?;
+            match finish {
+                Some(finish) => send(Output::Done(finish)),
+                None => send(Output::ContextLimit),
+            }
+        })
     })
 }

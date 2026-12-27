@@ -80,6 +80,8 @@ impl Pool {
     }
 
     fn stop(&self, model: Model, mut worker: Server) -> Result<()> {
+        // The worker is no longer usable, but its slot stays charged until exit.
+        self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
         worker.stop().inspect_err(|_| {
             self.defer(model, Box::new(move || worker.exited()));
         })
@@ -233,7 +235,6 @@ impl Pool {
         let fresh = worker.as_mut().is_none_or(|w| w.check().is_err());
         if fresh {
             if let Some(stale) = worker.take() {
-                self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
                 self.stop(model, stale)?;
             }
             let started = launch().inspect_err(|_| self.forget(model))?;

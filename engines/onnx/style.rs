@@ -69,8 +69,23 @@ enum Family {
 const ROOT: &str = "\0espeak";
 
 enum Phonemes {
-    English(Box<espeak_ng::EspeakNg>),
+    Espeak(&'static str, Box<espeak_ng::EspeakNg>),
     Kokoro(Lang),
+}
+
+fn espeak(
+    code: &str,
+    names: &[&str],
+    mut asset: impl FnMut() -> Result<Vec<u8>>,
+) -> Result<Box<espeak_ng::EspeakNg>> {
+    let dir = std::path::Path::new(ROOT);
+    for name in ["phondata", "phonindex", "phontab", "intonations"]
+        .iter()
+        .chain(names)
+    {
+        espeak_ng::vfs::add_file(dir.join(name), asset()?);
+    }
+    Ok(Box::new(espeak_ng::EspeakNg::with_data_dir(code, dir)?))
 }
 
 pub struct Synthesizer {
@@ -115,21 +130,13 @@ impl Synthesizer {
                 && speed > 0.,
             "Incompatible Kitten voice"
         );
-        let dir = std::path::Path::new(ROOT);
-        for name in [
-            "phondata",
-            "phonindex",
-            "phontab",
-            "intonations",
-            "en_dict",
-            "lang/gmw/en",
-            "lang/gmw/en-US",
-        ] {
-            espeak_ng::vfs::add_file(dir.join(name), asset()?);
-        }
-        let en = espeak_ng::EspeakNg::with_data_dir("en-us", dir)?;
+        let en = espeak(
+            "en-us",
+            &["en_dict", "lang/gmw/en", "lang/gmw/en-US"],
+            asset,
+        )?;
         Ok(Self {
-            phonemes: Phonemes::English(Box::new(en)),
+            phonemes: Phonemes::Espeak("en", en),
             family: Family::Kitten,
             session,
             vocab: KITTEN_SYMBOLS.chars().zip(0..).collect(),
@@ -138,19 +145,25 @@ impl Synthesizer {
         })
     }
 
-    /// Takes `model.onnx`, `tokenizer.json` and one `voices/<id>.bin` in
-    /// order. The voice must belong to the language passed to `synthesize`.
+    /// Takes the graph, tokenizer, Hindi eSpeak tables for Hindi speakers
+    /// and the chosen speaker's style in that order.
     pub fn kokoro(mut asset: impl FnMut() -> Result<Vec<u8>>, speaker: &str) -> Result<Self> {
         let language = Lang::from_voice(speaker).context("Unknown Kokoro voice language")?;
         let session = graph(&asset()?, &[1, -1])?;
         let vocab = kokoro_vocab(&asset()?)?;
+        let phonemes = if language == Lang::Hindi {
+            // Keep vowel length, stress and the matra after a nukta (ज़ा).
+            Phonemes::Espeak("hi", espeak("hi", &["hi_dict", "lang/inc/hi"], &mut asset)?)
+        } else {
+            Phonemes::Kokoro(language)
+        };
         let voice = asset()?;
         ensure!(
             !voice.is_empty() && voice.len() % (4 * STYLE) == 0,
             "Incompatible Kokoro voice"
         );
         Ok(Self {
-            phonemes: Phonemes::Kokoro(language),
+            phonemes,
             family: Family::Kokoro,
             session,
             vocab,
@@ -175,7 +188,7 @@ impl Synthesizer {
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<f32>> {
         let code = match &self.phonemes {
-            Phonemes::English(_) => "en",
+            Phonemes::Espeak(code, _) => *code,
             Phonemes::Kokoro(lang) => match lang {
                 Lang::AmericanEnglish | Lang::BritishEnglish => "en",
                 Lang::French => "fr",
@@ -225,8 +238,8 @@ impl Synthesizer {
         let rows = self.styles.len() / STYLE;
         if !kitten || chars <= KITTEN_CHARS {
             let phones = match &self.phonemes {
-                Phonemes::English(en) => SWITCH
-                    .replace_all(&en.text_to_phonemes_phonemizer(&text)?, "")
+                Phonemes::Espeak(_, engine) => SWITCH
+                    .replace_all(&engine.text_to_phonemes_phonemizer(&text)?, "")
                     .into_owned(),
                 Phonemes::Kokoro(lang) => {
                     g2p::phonemize(&text, *lang).map_err(anyhow::Error::msg)?
@@ -426,6 +439,36 @@ mod tests {
     fn assets<'a>(dir: &Path, names: [&'a str; 3]) -> impl FnMut() -> Result<Vec<u8>> + 'a {
         let (dir, mut names) = (dir.to_owned(), names.into_iter());
         move || Ok(fs::read(dir.join(names.next().context("No more assets")?))?)
+    }
+
+    #[test]
+    #[ignore = "requires BOUBOU_TEST_KOKORO, BOUBOU_TEST_DICT with Hindi and ONNX Runtime"]
+    fn hindi_preserves_stress_length_and_the_vowel_after_a_nukta() -> Result<()> {
+        let dir = PathBuf::from(env::var("BOUBOU_TEST_KOKORO")?);
+        let tables = PathBuf::from(env::var("BOUBOU_TEST_DICT")?);
+        let mut files = [
+            dir.join("onnx/model.onnx"),
+            dir.join("tokenizer.json"),
+            tables.join("phondata"),
+            tables.join("phonindex"),
+            tables.join("phontab"),
+            tables.join("intonations"),
+            tables.join("hi_dict"),
+            tables.join("lang/inc/hi"),
+            dir.join("voices/hf_alpha.bin"),
+        ]
+        .into_iter();
+        let tts = Synthesizer::kokoro(|| Ok(fs::read(files.next().unwrap())?), "hf_alpha")?;
+        let mut chunks = Vec::new();
+        tts.plan("नीला दरवाज़ा खुला है।", &mut chunks)?;
+        // Misaki EspeakG2P("hi") with the same eSpeak tables.
+        let ids = encode(
+            &tts.vocab,
+            Family::Kokoro,
+            "nˈiːlaː dˌəɾʋˈaːzaː kʰˈʊlaː hɛː",
+        )?;
+        assert_eq!(chunks, [([&[0][..], &ids, &[0]].concat(), ids.len())]);
+        Ok(())
     }
 
     #[test]

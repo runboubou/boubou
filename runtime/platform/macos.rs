@@ -63,12 +63,16 @@ pub(crate) fn identify(command: &mut Command, fd: RawFd, offset: i64) {
 
 /// Charge the entire claim before spawn, after the leader exits, or if its PID was reused.
 pub(crate) fn resident(fd: RawFd, offset: i64) -> u64 {
-    let mut identity = [0_u64; 2];
+    // A Metal generator appends its mapped weight allocation only after
+    // loading. These wired pages leave the file cache but macOS excludes
+    // them from ri_phys_footprint. Never credit more than the live RSS.
+    let mut identity = [0_u64; 3];
     let len = size_of_val(&identity);
     // SAFETY: both output buffers match the declared sizes and usage flavor.
     unsafe {
         let mut usage: libc::rusage_info_v0 = std::mem::zeroed();
-        if libc::pread(fd, identity.as_mut_ptr().cast(), len, offset) == len as isize
+        let read = libc::pread(fd, identity.as_mut_ptr().cast(), len, offset);
+        if matches!(read, 16 | 24)
             && libc::proc_pid_rusage(
                 identity[0] as libc::pid_t,
                 libc::RUSAGE_INFO_V0,
@@ -77,7 +81,9 @@ pub(crate) fn resident(fd: RawFd, offset: i64) -> u64 {
             && usage.ri_proc_start_abstime <= identity[1]
             && usage.ri_proc_exit_abstime == 0
         {
-            usage.ri_resident_size.min(usage.ri_phys_footprint)
+            usage
+                .ri_resident_size
+                .min(usage.ri_phys_footprint.max(identity[2]))
         } else {
             0
         }

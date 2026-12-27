@@ -4,15 +4,6 @@ pub(super) enum Voice {
     Private(Arc<boubou_runtime::voices::registry::Registered>),
 }
 
-impl Voice {
-    pub(super) fn active(&self) -> bool {
-        match self {
-            Self::BuiltIn(_) => true,
-            Self::Private(grant) => grant.on(),
-        }
-    }
-}
-
 impl Request<'_, '_> {
     pub(super) fn bad(&self, client: &mut impl Write, field: &str, reason: &str) -> Result<()> {
         self.option_error(client, field, "invalid_request", reason)

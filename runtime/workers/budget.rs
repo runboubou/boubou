@@ -12,7 +12,7 @@ use std::os::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -36,16 +36,28 @@ impl std::fmt::Display for DeviceMemory {
 #[derive(Default, Clone, Copy)]
 pub(super) struct Peak {
     ram: u64,
-    #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
     vram: Option<u64>,
 }
 
+/// The CUDA decoder's weights and KV cache live on its device. Linux can
+/// reclaim the upload's file cache. WDDM charges system commit for device
+/// allocations plus driver and staging buffers.
+pub(crate) fn host_bytes(peak: u64, cuda: bool) -> u64 {
+    if cuda && cfg!(target_os = "linux") {
+        peak.min(2 << 30)
+    } else if cuda && cfg!(windows) && peak != 0 {
+        peak.saturating_add(512 << 20)
+    } else {
+        peak
+    }
+}
+
 impl Peak {
-    pub(super) fn new(_model: Model, ram: u64) -> Self {
+    pub(super) fn new(model: Model, bytes: u64) -> Self {
+        let cuda = model.uses_vram();
         Self {
-            ram,
-            #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-            vram: _model.uses_vram().then_some(ram),
+            ram: host_bytes(bytes, cuda),
+            vram: cuda.then_some(bytes),
         }
     }
 }
@@ -55,7 +67,6 @@ impl std::iter::Sum for Peak {
         let mut total = Self::default();
         for peak in iter {
             total.ram += peak.ram;
-            #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
             if let Some(vram) = peak.vram {
                 *total.vram.get_or_insert(0) += vram;
             }
@@ -87,10 +98,13 @@ pub(super) fn grow(
 ) -> Result<u64> {
     let previous = read_peak(record)?;
     // Only this worker receives the credit until it confirms a smaller cache.
-    let extra = peak.saturating_sub(previous);
+    let mut extra = Peak::new(model, peak);
+    let old = Peak::new(model, previous);
+    extra.ram = extra.ram.saturating_sub(old.ram);
+    extra.vram = extra.vram.map(|bytes| bytes.saturating_sub(previous));
     let reclaim = previous.saturating_sub(peak);
-    let _guard = admit(&mut [], Peak::new(model, extra), reclaim, active)?;
-    if extra != 0 {
+    let _guard = admit(&mut [], extra, reclaim, active)?;
+    if peak > previous {
         write_peak(record, peak)?;
     }
     Ok(previous)
@@ -98,12 +112,18 @@ pub(super) fn grow(
 
 // Leave the decimal peak readable while the child appends its identity.
 const PEAK_WIDTH: usize = 21;
-#[cfg(any(windows, all(target_os = "linux", feature = "cuda")))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn metal_weights(record: &File, bytes: u64) -> Result<()> {
+    record.write_all_at(&bytes.to_le_bytes(), PEAK_WIDTH as u64 + 16)?;
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) const IDENTITY: u64 = PEAK_WIDTH as u64;
-#[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 const ADAPTER: u64 = IDENTITY + 16;
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[cfg(target_os = "linux")]
 fn adapter(record: &File) -> Result<Option<[u8; 16]>> {
     let mut raw = [0; 16];
     match record.read_at(&mut raw, ADAPTER)? {
@@ -113,7 +133,7 @@ fn adapter(record: &File) -> Result<Option<[u8; 16]>> {
     }
 }
 
-#[cfg(all(windows, feature = "cuda"))]
+#[cfg(windows)]
 fn adapter(record: &File) -> Result<Option<u64>> {
     let mut raw = [0; 8];
     match record.seek_read(&mut raw, ADAPTER)? {
@@ -137,7 +157,7 @@ fn read_peak(record: &File) -> Result<u64> {
         .context("Invalid worker memory record")
 }
 
-pub(super) fn write_peak(record: &File, peak: u64) -> Result<()> {
+fn write_peak(record: &File, peak: u64) -> Result<()> {
     let text = format!("{peak:0PEAK_WIDTH$}");
     #[cfg(unix)]
     record.write_all_at(text.as_bytes(), 0)?;
@@ -149,16 +169,25 @@ pub(super) fn write_peak(record: &File, peak: u64) -> Result<()> {
     Ok(())
 }
 
+fn folder() -> Result<PathBuf> {
+    Ok(dirs::data_local_dir()
+        .context("Cannot find a folder for BouBou's data")?
+        .join("boubou/workers"))
+}
+
+/// Keep another process from reading an in-progress rollback or shrink.
+pub(super) fn shrink(record: &File, bytes: u64, active: &dyn Fn() -> Result<()>) -> Result<()> {
+    let _guard = lock(&folder()?, active)?;
+    write_peak(record, bytes)
+}
+
 fn admit(
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
     reclaim: u64,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
-    let folder = dirs::data_local_dir()
-        .context("Cannot find a folder for BouBou's data")?
-        .join("boubou/workers");
-    claim(&folder, commands, peak, reclaim, active, || {
+    claim(&folder()?, commands, peak, reclaim, active, || {
         Some((platform::memory()?, platform::available()?))
     })
 }
@@ -238,22 +267,10 @@ impl Reserved {
     }
 }
 
-fn claim(
-    folder: &Path,
-    commands: &mut [(&mut Command, Peak)],
-    peak: Peak,
-    reclaim: u64,
-    active: &dyn Fn() -> Result<()>,
-    memory: impl FnOnce() -> Option<(u64, u64)>,
-) -> Result<(File, Vec<File>)> {
+fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
     fs::create_dir_all(folder).context("Cannot create worker records")?;
     #[cfg(windows)]
     crate::models::windows::local(folder)?;
-    #[cfg(all(windows, feature = "cuda"))]
-    let device = peak.vram.map(|_| platform::device()).transpose()?;
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
-    let device = peak.vram.map(|_| platform::device()).transpose()?.flatten();
-
     let admission = open(&folder.join("lock"), false)?;
     // A suspended peer must not hold a caller past cancellation or shutdown.
     let until = Instant::now() + Duration::from_secs(1);
@@ -267,8 +284,25 @@ fn claim(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    Ok(admission)
+}
 
+fn claim(
+    folder: &Path,
+    commands: &mut [(&mut Command, Peak)],
+    peak: Peak,
+    reclaim: u64,
+    active: &dyn Fn() -> Result<()>,
+    memory: impl FnOnce() -> Option<(u64, u64)>,
+) -> Result<(File, Vec<File>)> {
+    #[cfg(all(windows, feature = "cuda"))]
+    let device = peak.vram.map(|_| platform::device()).transpose()?;
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let device = peak.vram.map(|_| platform::device()).transpose()?.flatten();
+    let admission = lock(folder, active)?;
     let mut ram = Reserved::default();
+    #[cfg(windows)]
+    let mut commit = Reserved::default();
     #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
     let mut vram = Reserved::default();
     let mut free = Vec::new();
@@ -303,17 +337,26 @@ fn claim(
                 #[cfg(windows)]
                 let process = platform::process(&record, IDENTITY);
                 #[cfg(windows)]
-                let resident = process.as_ref().map_or(0, platform::resident);
-                ram.add(bytes, resident);
+                let (resident, private) = process.as_ref().map_or((0, 0), platform::resident);
+                // A CPU-only host also shares RAM with installed GPU builds.
+                #[cfg(any(windows, target_os = "linux"))]
+                let gpu = adapter(&record)?;
+                #[cfg(any(windows, target_os = "linux"))]
+                let host = host_bytes(bytes, gpu.is_some());
+                #[cfg(target_os = "macos")]
+                let host = bytes;
+                ram.add(host, resident);
+                #[cfg(windows)]
+                commit.add(host, private);
                 #[cfg(all(target_os = "linux", feature = "cuda"))]
                 if let Some(card) = device
-                    && adapter(&record)? == Some(card.id)
+                    && gpu == Some(card.id)
                 {
                     vram.add(bytes, process.map_or(0, |(pid, _)| card.resident(pid)));
                 }
                 #[cfg(all(windows, feature = "cuda"))]
                 if let Some(card) = device
-                    && adapter(&record)? == Some(card.luid)
+                    && gpu == Some(card.luid)
                 {
                     vram.add(bytes, process.as_ref().map_or(0, |p| card.resident(p)));
                 }
@@ -326,7 +369,23 @@ fn claim(
         vram.check(peak.vram.unwrap(), reclaim, card.memory()?)
             .context(DeviceMemory)?;
     }
-    ram.check(peak.ram, reclaim, memory().ok_or(Unavailable::Capacity)?)?;
+    // A smaller CUDA cache on Linux returns only device memory.
+    let host_reclaim = if cfg!(target_os = "linux") && peak.vram.is_some() {
+        0
+    } else {
+        reclaim
+    };
+    ram.check(
+        peak.ram,
+        host_reclaim,
+        memory().ok_or(Unavailable::Capacity)?,
+    )?;
+    #[cfg(windows)]
+    commit.check(
+        peak.ram,
+        reclaim,
+        platform::commit().ok_or(Unavailable::Capacity)?,
+    )?;
     let mut records = Vec::with_capacity(commands.len());
     for (_command, worker) in commands {
         let record = match free.pop() {
@@ -338,7 +397,7 @@ fn claim(
             }
         };
         record.set_len(0)?;
-        write_peak(&record, worker.ram)?;
+        write_peak(&record, worker.vram.unwrap_or(worker.ram))?;
         #[cfg(unix)]
         {
             let fd = super::unix::inherit(_command, record.as_raw_fd(), None)?;

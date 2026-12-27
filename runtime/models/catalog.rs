@@ -130,12 +130,16 @@ impl Speech {
     }
 
     pub(super) fn available(&self, present: impl Fn(&Asset) -> bool) -> bool {
-        !self.files.is_empty()
-            && self.files.iter().all(&present)
-            && (self.state.as_ref().is_none_or(&present)
-                || self
-                    .variants()
-                    .any(|b| b.voice != self.voice && b.state.as_ref().is_none_or(&present)))
+        // A voice can require its own language processor as well as a speaker state.
+        let installed = |b: &Speech| {
+            b.state.as_ref().is_none_or(&present)
+                && !b.files.is_empty()
+                && b.files.iter().all(&present)
+        };
+        installed(self)
+            || self
+                .variants()
+                .any(|b| b.voice != self.voice && installed(b))
     }
 }
 

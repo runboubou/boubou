@@ -83,6 +83,15 @@ const fn tiny(asset: &Asset) -> Asset {
 }
 
 #[test]
+fn a_voice_needs_its_own_language_files_to_count_as_installed() {
+    let kokoro = speech("kokoro:82m", None).unwrap();
+    let hindi = kokoro.with_voice(Some("hf_alpha")).unwrap();
+    let state = hindi.state.as_ref().unwrap();
+    assert!(!kokoro.available(|asset| asset == state || kokoro.files.contains(asset)));
+    assert!(kokoro.available(|asset| asset == state || hindi.files.contains(asset)));
+}
+
+#[test]
 #[cfg(unix)]
 fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Result<()> {
     let Some(dir) = isolated_host()? else {
@@ -229,13 +238,18 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
     }
     let stt = std::str::from_utf8(crate::workers::native::whisper::READY)?;
     let llm = std::str::from_utf8(Model::Generation(&LLM).ready())?;
+    let mapped = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        r"\001\000\000\000\000\000\000\000"
+    } else {
+        ""
+    };
     test_support::write_program(
         &dir.join("boubou-whisper"),
         &format!("#!/bin/sh\nprintf '%s' '{stt}' >&4\nexit 37\n"),
     );
     test_support::write_program(
         &dir.join("boubou-llama"),
-        &format!("#!/bin/sh\n/bin/sleep 0.2\nprintf '%s' '{llm}' >&4\nread -r line <&4\n"),
+        &format!("#!/bin/sh\n/bin/sleep 0.2\nprintf '%s{mapped}' '{llm}' >&4\nread -r line <&4\n"),
     );
     let err = runtime
         .open(models, crate::realtime::Mode::Public, &|| Ok(()))

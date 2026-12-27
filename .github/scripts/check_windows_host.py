@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -27,20 +28,31 @@ PARAKEET = "parakeet-tdt-0.6b-v3"
 
 
 def check_acl(path):
-    # Check SID, scope and the complete mask independently of the Rust writer.
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", """
-        $ErrorActionPreference = 'Stop'
-        $acl = Get-Acl -LiteralPath $env:KEY_FILE
-        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $me -or
-            !$acl.AreAccessRulesProtected -or $rules.Count -ne 1) {exit 1}
-        $r = $rules[0]
-        if ($r.IdentityReference -ne $me -or $r.AccessControlType -ne 'Allow' -or $r.IsInherited -or
-            $r.InheritanceFlags -ne 'None' -or $r.PropagationFlags -ne 'None' -or
-            [int]$r.FileSystemRights -ne 0x1f01ff) {exit 1}
-    """], env={**os.environ, "KEY_FILE": str(path)}, capture_output=True, timeout=30)
-    require(result.returncode == 0, "API key is not private to this user")
+    def query(function, *args):
+        size = ctypes.c_uint32()
+        function(*args, None, 0, ctypes.byref(size))
+        data = ctypes.create_string_buffer(size.value)
+        require(size.value and function(*args, data, len(data), ctypes.byref(size)),
+                "could not inspect API key permissions")
+        return data
+
+    advapi = ctypes.windll.advapi32
+    # GetCurrentProcessToken() is the Windows SDK pseudo-handle -4. TokenUser starts with a SID pointer.
+    user = query(advapi.GetTokenInformation, ctypes.c_void_p(-4), 1)
+    sid = ctypes.c_void_p.from_buffer(user)
+    me = ctypes.string_at(sid, advapi.GetLengthSid(sid))
+
+    # GetFileSecurityW returns a self-relative descriptor. Inspect the raw owner and protected DACL
+    # because .NET file rules can discard inheritance flags stored on a file.
+    security = query(advapi.GetFileSecurityW, str(path), 5)  # Owner and DACL
+    _, _, control, owner, _, _, dacl = struct.unpack_from("<BBHIIII", security)
+    private = "API key is not private to this user"
+    # SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT
+    require(control & 0x9004 == 0x9004 and owner and dacl and security[owner:owner + len(me)] == me, private)
+    _, _, _, count, _ = struct.unpack_from("<BBHHH", security, dacl)
+    # One ACCESS_ALLOWED_ACE, no flags, exact size, FILE_ALL_ACCESS and the process user's SID.
+    expected = struct.pack("<BBHI", 0, 0, 8 + len(me), 0x1f01ff) + me
+    require(count == 1 and security[dacl + 8:dacl + 8 + len(expected)] == expected, private)
 
 
 @contextmanager
@@ -79,7 +91,8 @@ def service(exe, cache, apis, offline=False):
         process.send_signal(signal.CTRL_BREAK_EVENT)
         require(process.wait(timeout=30) == 0, "service did not stop cleanly")
         with socket.socket() as probe:
-            probe.settimeout(2)
+            # A refused connection on Windows can take just over two seconds.
+            probe.settimeout(5)
             require(probe.connect_ex(("127.0.0.1", port)) == 10061, "listener survived shutdown")
     finally:
         if process.poll() is None:
