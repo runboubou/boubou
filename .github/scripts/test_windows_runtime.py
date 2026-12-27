@@ -33,15 +33,25 @@ class RuntimeTest(unittest.TestCase):
         text.write_bytes(b"fixture")
         expected = digest(f"{runtime.digest(text)}  dict.words\n".encode())
         message = {"reason": "build-script-executed", "env": [["JPREPROCESS_WORKDIR", str(folder)]]}
+        target = ["--target", runtime.licenses.TARGET, "--target-dir", str(folder)]
+        command = ["cargo", "build", "--release", *target]
+        clean = self.enterContext(patch("subprocess.run"))
         with patch.dict(package, NAIST_JDIC=expected), patch("subprocess.check_output") as cargo:
             cargo.return_value = json.dumps(message).encode()
-            package["build_workers"](["cargo", "build"], {})
+            package["build_workers"](command, {})
+            clean.assert_not_called()
             text.write_bytes(b"changed")
             with self.assertRaisesRegex(SystemExit, "checksum"):
-                package["build_workers"](["cargo", "build"], {})
+                package["build_workers"](command, {})
+            clean.assert_called_once_with(
+                ["cargo", "clean", "--locked", "--offline", *target, "-p", "jpreprocess-naist-jdic", "--release"],
+                cwd=package["ROOT"], env={}, check=True)
+            clean.side_effect = lambda *args, **kwargs: text.write_bytes(b"fixture")
+            package["build_workers"](command, {})
+            self.assertEqual(cargo.call_count, 5)
             cargo.return_value = b""
             with self.assertRaisesRegex(SystemExit, "Expected one"):
-                package["build_workers"](["cargo", "build"], {})
+                package["build_workers"](command, {})
 
     def stage(self):
         self.output = Path(self.enterContext(TemporaryDirectory()))
