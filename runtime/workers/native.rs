@@ -442,21 +442,33 @@ impl<'a> Job<'a> {
         can_end: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<usize>> {
+        // A worker can exit or send an invalid reset while unwinding. Its
+        // response decides reuse, but the caller's stop reason takes priority.
+        let mut cancelled = None;
+        let result = self.read_frame(frame, can_end, check, &mut cancelled);
+        cancelled.map_or(result, |(error, _)| Err(error))
+    }
+
+    fn read_frame(
+        &mut self,
+        frame: &mut [u8],
+        can_end: bool,
+        check: &dyn Fn() -> Result<()>,
+        cancelled: &mut Option<(anyhow::Error, Instant)>,
+    ) -> Result<Option<usize>> {
         let Some(lease) = self.lease.take() else {
             return Ok(None);
         };
         let socket = lease.worker().stream();
         let mut message = [0; 8];
-        let mut cancelled = None;
         loop {
             let mut active = || {
-                if let Some((_, until)) = &cancelled {
+                if let Some((_, until)) = cancelled {
                     if Instant::now() >= *until {
                         return Err(cancelled.take().unwrap().0);
                     }
                 } else if let Err(e) = check() {
-                    // A reference worker never returns to the pool. Drop its lease
-                    // immediately, without waiting for a reset or losing the stop reason.
+                    // Reference workers retire immediately without a reset.
                     if !lease.reusable() {
                         return Err(e);
                     }
@@ -464,7 +476,7 @@ impl<'a> Job<'a> {
                     if control.write_all(&header(self.id, CANCEL)).is_err() {
                         return Err(e);
                     }
-                    cancelled = Some((e, Instant::now() + Duration::from_millis(500)));
+                    *cancelled = Some((e, Instant::now() + Duration::from_millis(500)));
                 }
                 Ok(())
             };
@@ -482,10 +494,7 @@ impl<'a> Job<'a> {
                             InferenceError::Failed
                         );
                         lease.release_unused();
-                        return Err(cancelled.map_or_else(
-                            || InferenceError::InvalidInput.into(),
-                            |(error, _)| error,
-                        ));
+                        return Err(InferenceError::InvalidInput.into());
                     }
                     ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
                     if let Some((old, new)) = self.resize {
@@ -499,18 +508,9 @@ impl<'a> Job<'a> {
                         }
                     }
                     lease.release();
-                    if let Some((error, _)) = cancelled {
-                        return Err(error);
-                    }
                     return Ok(None);
                 }
-                FAILED => {
-                    // A decoder can report failure while unwinding a cancellation.
-                    // Retire it either way, but preserve the caller's stop reason.
-                    return Err(
-                        cancelled.map_or_else(|| InferenceError::Failed.into(), |(error, _)| error)
-                    );
-                }
+                FAILED => return Err(InferenceError::Failed.into()),
                 PROGRESS => continue,
                 size => {
                     let n = size as usize;

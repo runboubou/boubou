@@ -119,10 +119,17 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
     assert!(dirty.next_pcm(&|| Ok(())).is_err());
     assert!(!pool.loaded(model));
 
-    let mut failed = Reading::begin(lease()?, b"failed cancelled", &|| Ok(()))?;
-    let result = failed.next_pcm(&|| Err(crate::Cancelled.into()));
-    assert!(result.unwrap_err().is::<crate::Cancelled>());
-    assert!(!pool.loaded(model));
+    for input in ["failed cancelled", "exit cancelled"] {
+        let mut failed = Reading::begin(lease()?, input.as_bytes(), &|| Ok(()))?;
+        let error = failed
+            .next_pcm(&|| Err(InferenceError::Timeout.into()))
+            .unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(InferenceError::Timeout)),
+            "{error}"
+        );
+        assert!(!pool.loaded(model));
+    }
     Ok(())
 }
 

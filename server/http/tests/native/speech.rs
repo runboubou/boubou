@@ -160,6 +160,8 @@ fn a_single_reference_request_selects_its_worker_and_never_returns_a_voice_id() 
         ("pcm", false, "clean"),
         ("pcm", true, "clean"),
         ("pcm", true, "dirty"),
+        ("pcm", false, "dirty"),
+        ("wav", true, "no audio"),
     ] {
         let root = cache();
         let runtime = Arc::new(Runtime::with_workers(
@@ -181,6 +183,17 @@ fn a_single_reference_request_selects_its_worker_and_never_returns_a_voice_id() 
             ],
             &silence(16_000, 3),
         );
+        assert!(!runtime.state(model).1);
+        drop(door);
+        fs::remove_dir_all(root)?;
+        if input == "no audio" {
+            api_refusal(str::from_utf8(&response)?, 500, "inference_failed");
+            continue;
+        }
+        if input == "dirty" && !stream {
+            api_refusal(str::from_utf8(&response)?, 503, "runner_unavailable");
+            continue;
+        }
         let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let head = str::from_utf8(&response[..end])?;
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
@@ -200,9 +213,6 @@ fn a_single_reference_request_selects_its_worker_and_never_returns_a_voice_id() 
             assert!(bytes.ends_with(&[1, 2]));
         }
         assert_eq!(bytes.windows(4).any(|w| w == b"RIFF"), format == "wav");
-        assert!(!runtime.state(model).1);
-        drop(door);
-        fs::remove_dir_all(root)?;
     }
     Ok(())
 }
