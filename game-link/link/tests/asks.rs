@@ -415,6 +415,22 @@ fn a_long_ask_can_finish_after_the_default_deadline_while_an_event_waits() {
 }
 
 #[test]
+fn stopping_playback_while_an_expired_ask_awaits_its_terminal_event() {
+    let mut game = timed(vec![text_reply("Discard.")]);
+    game.send(timed_ask("a", Some(json!(100))));
+    game.runner.withheld = true;
+    game.step(100);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"failed","reason":"timeout"})]
+    );
+    assert_eq!(game.runner.cancels, 1);
+    game.append(json!({"t":"cancel","gen":1}));
+    game.link.read(&game.file, game.now);
+    assert_eq!(game.link.out.runner, [gaps::cancel(true)]);
+}
+
+#[test]
 fn a_long_ask_still_yields_to_a_cancel_a_hold_and_a_silent_app() {
     for end in ["cancel", "hold", "silence"] {
         let mut game = timed(vec![text_reply("Discard.")]);

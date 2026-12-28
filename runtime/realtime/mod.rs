@@ -461,10 +461,11 @@ impl State {
                             return Ok(());
                         }
                     };
+                    let targeted = v.get("response_id").is_some();
                     if stopped {
-                        self.mark_stopped();
+                        self.mark_stopped(targeted);
                     }
-                    if v.get("response_id").is_some() {
+                    if targeted {
                         self.cancel_reply();
                     } else {
                         self.interrupt()?;
@@ -478,7 +479,7 @@ impl State {
                             self.error(v, "invalid_request", "stt");
                         } else {
                             // After response.done a press can be the only stop signal.
-                            self.mark_stopped();
+                            self.mark_stopped(false);
                             self.hold = v["event_id"].as_str().map(str::to_owned);
                         }
                         self.interrupt()?;
@@ -593,12 +594,12 @@ impl State {
         }
     }
 
-    fn mark_stopped(&mut self) {
+    fn mark_stopped(&mut self, targeted: bool) {
         let turn = match &self.reply {
             Some(r) if r.uses_history && r.settings.audio => r.turn,
-            // A background game ask can run while the last answer plays.
-            Some(r) if self.mode != Mode::Game || r.turn.is_some() => None,
-            _ => self.history.stop_queued(),
+            // Cancelling a background response by ID leaves playback alone.
+            _ if !targeted => self.history.stop_queued(),
+            _ => None,
         };
         if let Some(turn) = turn {
             self.history.stop_request(turn);

@@ -753,30 +753,72 @@ fn a_game_press_keeps_a_finished_caption_until_the_device_reports_a_cut() {
 }
 
 #[test]
-fn stopping_queued_game_audio_during_a_background_ask_marks_the_spoken_request() {
-    for cancel in [
-        crate::audio::gaps::cancel(true),
-        json!({"type":"boubou.link.hold","event_id":"press"}),
-    ] {
-        let d = Driver::new(Mode::Game, all());
-        d.insert("old");
-        let (g, _) = d.begin(json!({}));
-        let (voice, item) = d.read(&g, "Queued.");
-        d.finish(&voice, ResultPart::Pcm(vec![8; 24000]));
-        done(&d.finish(&voice, ResultPart::Spoken), "completed");
-        let (ask, _) = d.begin(json!({
-            "conversation":"none","input":[user("aside")["item"]],
-            "output_modalities":["text"],"tools":[],"tool_choice":"none"
-        }));
+fn stopping_queued_audio_during_or_after_a_background_ask() {
+    use crate::audio::gaps::cancel;
+    for expired in [false, true] {
+        for stop in [
+            cancel(true),
+            json!({"type":"boubou.link.hold","event_id":"press"}),
+        ] {
+            let (d, item, ask) = background_ask(Mode::Game);
+            if expired {
+                done(&d.send(cancel(false)), "cancelled");
+                assert!(d.send(stop).is_empty());
+            } else {
+                done(&d.send(stop), "cancelled");
+            }
+            assert!(ask.load(Ordering::Acquire));
+            heard(&d, &item, 0);
+            d.insert("next");
+            let (_, prompt) = d.begin(json!({}));
+            let messages = contents(&prompt);
+            assert_eq!(messages.len(), 3);
+            assert!(messages[1].contains("cancelled"));
+        }
+    }
+}
+
+#[test]
+fn a_public_stop_can_target_just_the_background_ask() {
+    for (targeted, stopped) in [(true, true), (false, false), (false, true)] {
+        let (d, item, ask) = background_ask(Mode::Public);
+        let end = d.session.0.borrow().queued_until;
+        let mut cancel = crate::audio::gaps::cancel(stopped);
+        if targeted {
+            cancel["response_id"] = json!(d.session.0.borrow().reply.as_ref().unwrap().id);
+        }
         done(&d.send(cancel), "cancelled");
         assert!(ask.load(Ordering::Acquire));
+        if targeted {
+            assert_eq!(d.session.0.borrow().queued_until, end);
+            // A later pause must not inherit the unrelated stop.
+            assert!(d.send(crate::audio::gaps::cancel(false)).is_empty());
+        }
         heard(&d, &item, 0);
         d.insert("next");
         let (_, prompt) = d.begin(json!({}));
         let messages = contents(&prompt);
-        assert_eq!(messages.len(), 3);
-        assert!(messages[1].contains("cancelled"));
+        if stopped && !targeted {
+            assert_eq!(messages.len(), 3);
+            assert!(messages[1].contains("cancelled"));
+        } else {
+            assert_eq!(messages, ["old", "next"]);
+        }
     }
+}
+
+fn background_ask(mode: Mode) -> (Driver, Value, Job) {
+    let d = Driver::new(mode, all());
+    d.insert("old");
+    let (g, _) = d.begin(json!({}));
+    let (voice, item) = d.read(&g, "Queued.");
+    d.finish(&voice, ResultPart::Pcm(vec![8; 24000]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    let (ask, _) = d.begin(json!({
+        "conversation":"none","input":[user("aside")["item"]],
+        "output_modalities":["text"],"tools":[],"tool_choice":"none"
+    }));
+    (d, item, ask)
 }
 
 #[test]

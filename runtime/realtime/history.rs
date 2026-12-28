@@ -172,10 +172,10 @@ impl History {
     pub fn stop_queued(&mut self) -> Option<u64> {
         let last = self.items.last_mut()?;
         let playback = last.playback.as_mut()?;
-        let end = playback.until?;
-        // A late zero offset can still prove the client never started playback.
+        // A late offset can prove playback never started even if a previous
+        // interruption (such as an ask timeout) cleared the estimate.
         playback.explicit_stop = true;
-        (end > Instant::now()).then_some(last.turn)
+        (playback.until? > Instant::now()).then_some(last.turn)
     }
 
     /// A late client position still takes precedence over this estimate.

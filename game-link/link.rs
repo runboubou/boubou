@@ -1810,8 +1810,13 @@ impl Epoch {
             }
             self.r#gen = r#gen;
             out.silence = true;
-            // An explicit stop can still cut queued playback after response.done.
-            if stopped && self.response.is_none() {
+            // A completed or already cancelled request can still have queued audio.
+            if stopped
+                && self
+                    .response
+                    .as_ref()
+                    .is_none_or(|r| matches!(r.target, Target::Cancelled { .. }))
+            {
                 out.runner.push(gaps::cancel(true));
             }
             self.cancel(stopped, out, now);
