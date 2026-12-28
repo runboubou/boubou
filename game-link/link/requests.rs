@@ -8,7 +8,9 @@ pub(super) struct Pending {
     pub seq: u64,
     since: Instant,
     bytes: usize,
-    user: bool,
+    // Keep the input's original order even when cancellation replaces the
+    // request. An earlier queued record can still retire a returned press.
+    user_seq: Option<u64>,
     // A cancellation can settle an operation behind a blocked prefix.
     action: Result<Request, Value>,
 }
@@ -18,8 +20,10 @@ impl Pending {
     // stale cannot invalidate an unrelated question.
     fn cancel(&mut self, current: Option<u64>) -> bool {
         match self.action {
-            Ok(Request::Reply { source, .. }) => self.user &= source.is_none() || source == current,
-            Ok(Request::Press { .. }) => {}
+            Ok(Request::Reply {
+                source: Some(n), ..
+            }) if self.user_seq.is_some() => self.user_seq = (current == Some(n)).then_some(n),
+            Ok(Request::Reply { .. } | Request::Press { .. }) => {}
             _ => return false,
         }
         self.action = Err(cancelled());
@@ -62,7 +66,7 @@ impl Pending {
             seq,
             since,
             bytes: bytes.min(APP_BYTES),
-            user: user && (!sourced || action.is_ok()),
+            user_seq: (user && (!sourced || action.is_ok())).then_some(seq),
             action,
         }
     }
@@ -461,8 +465,9 @@ impl Binding {
             since,
             action,
             bytes,
-            user,
+            user_seq,
         } = pending;
+        let user = user_seq.is_some_and(|n| n > self.voice.last_user);
         let reject = |this: &mut Self, error| {
             if user {
                 host.session().reject_user_input();

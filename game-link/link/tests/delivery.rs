@@ -107,12 +107,15 @@ fn stop_precedes_every_unseen_record_and_the_original_press_cannot_be_rebound() 
 
 #[test]
 fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
-    for order in ["session", "file", "stale_source"] {
+    for order in ["session", "file", "stale_source", "coalesced"] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.arm();
         c.hold(1, 30);
         c.transcribe("Older.");
-        c.send(json!({"seq":2,"type":"record","user_text":"Keep this."}));
+        let keep = json!({"seq":2,"type":"record","user_text":"Keep this."});
+        if order != "coalesced" {
+            c.send(keep.clone());
+        }
         let mut words = json!({"seq":3,"type":"reply","response":{"user_text":"Newer."}});
         let bare = json!({"seq":4,"type":"reply","response":{}});
         if order == "session" {
@@ -120,17 +123,17 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
             c.cut = 3;
             c.send(bare);
         } else {
-            if order == "stale_source" {
+            if matches!(order, "stale_source" | "coalesced") {
                 words["source"] = 1.into();
             }
             c.cut = 3;
-            c.write(&[words, bare]);
+            c.write(&[keep, words, bare]);
             c.step();
         }
         let mail = c.count();
         let saved = record(&mail, 2, "recorded");
         assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
-        if order != "stale_source" {
+        if matches!(order, "session" | "file") {
             assert!(
                 c.player.jobs.next().is_none(),
                 "{order} retargeted the old question"
@@ -146,15 +149,15 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
 }
 
 #[test]
-fn stop_distinguishes_a_live_transcript_return_from_an_expired_one() {
-    for expired in [false, true] {
+fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
+    for source in ["live", "expired", "revoked"] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
         c.count();
         c.arm();
         c.hold(2, 30);
         assert_eq!(c.transcribe("Newer.")["state"]["source"], 2);
-        if expired {
+        if source == "expired" {
             c.game
                 .binding
                 .as_mut()
@@ -164,6 +167,8 @@ fn stop_distinguishes_a_live_transcript_return_from_an_expired_one() {
                 .as_mut()
                 .unwrap()
                 .1 -= SILENT;
+        } else if source == "revoked" {
+            c.state["paused"] = true.into();
         }
         c.cut = 3;
         c.write(&[
@@ -172,7 +177,7 @@ fn stop_distinguishes_a_live_transcript_return_from_an_expired_one() {
         ]);
         let mail = c.step();
         assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
-        if expired {
+        if source != "live" {
             let (_, Work::Count(prompt)) = c.player.job() else {
                 panic!()
             };
