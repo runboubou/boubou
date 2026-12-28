@@ -275,11 +275,17 @@ impl Gate {
 pub(in crate::host) struct Link {
     keys: Sender<Key>,
     gone: Arc<AtomicBool>,
+    // A released clip can wait for room even after the microphone closes.
+    // Keep real loss observable independently of the consumer's edge queue.
+    pub(super) lost: Arc<AtomicBool>,
 }
 
 impl Link {
     /// Hands one message to the console. False once the console is gone.
     pub(in crate::host) fn send(&self, key: Key) -> bool {
+        if matches!(key, Key::Away) {
+            self.lost.store(true, Ordering::Release);
+        }
         self.keys.send(key).is_ok()
     }
 }
@@ -304,7 +310,14 @@ pub(in crate::host) fn link() -> (Link, Keys) {
         next_earliest: None,
         earliest: None,
     };
-    (Link { keys: tx, gone }, keys)
+    (
+        Link {
+            keys: tx,
+            gone,
+            lost: Arc::default(),
+        },
+        keys,
+    )
 }
 
 /// The key thread's loop: reads, steps the gate and sleeps for its period, until
@@ -318,6 +331,11 @@ pub(in crate::host) fn watch(
     let mut previous = None;
     while !link.gone.load(Ordering::Relaxed) {
         let Some(sample) = read() else { return };
+        // A device change may precede the end of a raw scan. A normal
+        // recovery barrier or an unmatched press has no such evidence.
+        if sample.up == Up::Loss || sample.pending == Some(true) {
+            link.lost.store(true, Ordering::Release);
+        }
         if !gate.step(sample, previous, &mut |key| link.send(key)) {
             return;
         }

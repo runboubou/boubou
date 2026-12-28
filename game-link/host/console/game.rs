@@ -80,6 +80,10 @@ impl Input {
         game.offer_desktop_voice(|app| {
             direct && voice.as_mut().is_some_and(|voice| voice.offers(app))
         });
+        // Revoke before a parked recording can enter a newly available slot.
+        if voice.as_ref().is_some_and(Speech::take_loss) && game.takes_speech() {
+            game.revoke_key();
+        }
         let changed = game.tick_with(live, voice.as_ref().is_some_and(Speech::busy))?;
         game.check_desktop_key_clock();
         game.fence_expired_key(Instant::now(), grant);

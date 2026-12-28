@@ -631,7 +631,12 @@ fn a_full_background_queue_still_receives_a_press_and_yields_on_a_match() {
 
 #[test]
 fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
-    for (n, cancel) in [(65, false), (1, false), (65, true)] {
+    for (n, cancel, revoke) in [
+        (65, false, false),
+        (1, false, false),
+        (65, true, false),
+        (65, false, true),
+    ] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.arm();
         c.hold(1, 30);
@@ -659,7 +664,10 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
             .unwrap();
         c.game.unspoken();
         assert_eq!(c.step()["records"], json!([]));
-        if cancel {
+        if revoke {
+            c.game.revoke_key();
+            assert_eq!(record(&c.step(), 1, "done")["status"], "cancelled");
+        } else if cancel {
             let mail = c.send(json!({"seq":n+2,"type":"cancel","request":1}));
             assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
         }
@@ -667,7 +675,7 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
             c.count();
         }
         c.step();
-        if !cancel {
+        if !cancel && !revoke {
             let (job, Work::Recognize(pcm, _)) = c.player.job() else {
                 panic!()
             };

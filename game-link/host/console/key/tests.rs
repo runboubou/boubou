@@ -584,10 +584,7 @@ fn watch_stops_when_a_send_fails() {
     // The receiver is gone but the flag is not set: only a send can tell.
     let (tx, rx) = std::sync::mpsc::channel();
     drop(rx);
-    let broken = Link {
-        keys: tx,
-        gone: Arc::clone(&link.gone),
-    };
+    let broken = Link { keys: tx, ..link };
     watch(
         || {
             reads += 1;

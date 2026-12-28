@@ -84,12 +84,13 @@ impl State {
     /// start interrupts replies, regardless of what else is being transcribed.
     pub(super) fn interrupt(&mut self, command: Option<bool>) {
         let stopped = command == Some(true);
-        // A detector can start on a false positive. With no reply or
-        // player to interrupt this alone is not a dialogue change.
-        let mut superseded = self
-            .preparing
-            .as_ref()
-            .is_some_and(|p| matches!(&p.plan.change, Change::Reply(d) if !d.isolated))
+        // An explicit interruption supersedes a prior turn even after
+        // playback drained. Idle detector activity leaves it alone.
+        let mut superseded = command.is_some() && self.history.turn != 0
+            || self
+                .preparing
+                .as_ref()
+                .is_some_and(|p| matches!(&p.plan.change, Change::Reply(d) if !d.isolated))
             || self
                 .history
                 .playback

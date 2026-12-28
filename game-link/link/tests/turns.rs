@@ -53,6 +53,48 @@ fn ignore_one_transcript_and_take_the_next_without_a_review_or_history_write() {
 }
 
 #[test]
+fn a_question_refused_on_budget_keeps_the_position_without_answering_an_older_question() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    c.send(json!({"seq":1,"type":"record","user_text":"earlier"}));
+    let after = record(&c.count(), 1, "recorded")["position"].clone();
+    c.send(json!({"seq":2,"type":"reply","response":{"user_text":"new"}}));
+    for _ in 0..2 {
+        let (count, Work::Count(_)) = c.player.job() else {
+            panic!()
+        };
+        count.send(ResultPart::Count(Some(65535)));
+        c.step();
+    }
+    let output = c.step();
+    assert_eq!(record(&output, 2, "done")["admitted"], false);
+    assert_eq!(output["state"]["position"], after);
+    let bare = c.send(json!({"seq":3,"type":"reply","response":{}}));
+    assert_eq!(record(&bare, 3, "done")["field"], "input");
+    assert!(c.player.jobs.next().is_none());
+}
+
+#[test]
+fn a_matched_press_retires_an_old_continuation_even_after_the_answer_drains() {
+    let mut c = Client::open(json!({"stt":STT,"tts":TTS}));
+    let opening = c.step()["state"]["position"].clone();
+    c.send(json!({"seq":1,"type":"reply","response":{"after":opening,"say":"Here."}}));
+    let after = record(&c.synthesize("Here.", 24000), 1, "done")["position"].clone();
+    c.player.reports.push(c.player.items.pop_front().unwrap());
+    assert_eq!(c.step()["state"]["position"], after);
+    c.arm();
+    c.hold(2, 20);
+    let transcript = record(&c.transcribe("Next."), 2, "transcript");
+    let stale = c.send(json!({"seq":3,"type":"reply","response":{"after":after,"say":"Old."}}));
+    assert_eq!(record(&stale, 3, "done")["code"], "stale_position");
+    assert!(c.player.jobs.next().is_none());
+    c.send(json!({"seq":4,"type":"reply","source":2,"response":{"after":transcript["position"],"say":"Fresh."}}));
+    assert_eq!(
+        record(&c.synthesize("Fresh.", 24000), 4, "done")["status"],
+        "completed"
+    );
+}
+
+#[test]
 fn a_transcript_can_return_once_as_a_supplied_line_without_an_llm() {
     let mut c = Client::open(json!({"stt":STT,"tts":TTS,"voice":"alba"}));
     c.arm();

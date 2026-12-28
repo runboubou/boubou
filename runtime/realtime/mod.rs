@@ -92,11 +92,11 @@ impl Request {
         }
     }
 
-    fn after(&self) -> Option<&str> {
+    fn after(&self, models: &Selection) -> Option<&str> {
         match &self.command {
-            Command::Record { after, .. }
-            | Command::Delete { after, .. }
-            | Command::Commit { after } => after.as_deref(),
+            Command::Record { after, .. } | Command::Delete { after, .. } => after.as_deref(),
+            // Without STT there is no audio turn to guard or discard.
+            Command::Commit { after } if models.stt.is_some() => after.as_deref(),
             Command::Reply(response) => response.after.as_deref(),
             _ => None,
         }
@@ -376,7 +376,7 @@ impl State {
         if request.user_write() {
             self.failed_input = Some("invalid_conversation_item");
         }
-        if self.stale(request.after()) {
+        if self.stale(request.after(&self.models)) {
             if matches!(request.command, Command::Commit { .. }) {
                 self.clear_audio();
                 self.barrier(at, "input_audio_transcription_failed");

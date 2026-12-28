@@ -159,7 +159,7 @@ impl State {
                 return Ok(());
             }
             // A refused commit still ends its own clip, in queue order.
-            if self.stale(request.after()) {
+            if self.stale(request.after(&self.models)) {
                 if request.user_write() {
                     self.barrier(position, "invalid_conversation_item");
                 } else if matches!(request.command, Command::Commit { .. }) {
@@ -341,7 +341,7 @@ impl State {
             Input::Request(req) => {
                 if req.user_write() {
                     self.barrier(at, "input_too_long");
-                } else {
+                } else if self.models.stt.is_some() {
                     match req.command {
                         Command::Commit { .. } => self.reject_audio(InvalidInput::Commit),
                         Command::Append(_) => self.reject_audio(InvalidInput::Append),

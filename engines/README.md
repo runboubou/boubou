@@ -393,6 +393,7 @@ prefix separately from what the recognizer and the next answer say.
 ## Game Link
 
 On macOS and Windows, a mod exchanges two local files with the desktop app.
+Upgrade Desktop and the mod's Lua client together to use Game Link v3.
 Start with the [Lua client and four runnable examples](../game-link/lua/README.md).
 The client handles files, timing, cancellation and recovery.
 
@@ -407,7 +408,7 @@ local link = BouBou.open({
 })
 
 function link.onTranscript(press, words)
-    if app.valid(press.state) then
+    if link.current(press) and app.valid(press.state) then
         link.reply({ source = press, user_text = words, tools = app.tools(press.state) }, press.state)
     end
 end
@@ -467,8 +468,9 @@ without `after` interrupts the current reply.
   and presses without words. Use `calls` only if `result.completed` is true.
   Otherwise check `status`, `code` and `field`. Stopped and superseded
   requests do not call it.
-- `onPlayback(event)` gives the final `status` and the `text` heard, even
-  after a stop. `onInput` and `onRecorded` confirm conversation input.
+- `onPlayback(event)` gives the final `status` and an estimated `text` prefix,
+  even after a stop. When `text` is absent, check `code` and `field`.
+  `onInput` and `onRecorded` confirm conversation input.
 - `onLost(reason, requests)` means the outcome of those requests is unknown.
   Check the game state. The client starts a new session and never repeats them.
 

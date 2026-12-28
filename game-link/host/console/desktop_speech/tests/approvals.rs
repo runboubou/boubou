@@ -255,6 +255,7 @@ fn an_approval_withdrawn_while_the_microphone_opens_sends_nothing() {
         rig.tick(110);
         assert!(rig.speech.busy());
         rig.record(110, 510);
+        assert!(rig.speech.take_loss());
         rig.tick(510);
         assert!(rig.over());
         rig.tick(520);

@@ -390,18 +390,9 @@ impl Binding {
         stopped: bool,
         now: Instant,
     ) -> Result<()> {
-        let superseded = !self.requests.audio.is_empty()
-            || self
-                .requests
-                .active
-                .values()
-                .any(|f| !matches!(f.kind, Kind::Record));
         self.cut_playback(host, None, stopped)?;
         self.caption = None;
         self.dirty = true;
-        if !stopped && !superseded {
-            return Ok(());
-        }
         for flight in self.requests.active.values_mut() {
             if !matches!(flight.kind, Kind::Record) {
                 flight.cancelled = true;
@@ -601,7 +592,17 @@ impl Binding {
                 }
                 if unguarded {
                     self.cancel_presses(seq - 1, now);
-                    self.interrupt(host, false, now)?;
+                    // An idle question can still fail its token count. Only
+                    // interrupt when there is actual work to supersede.
+                    if !self.requests.audio.is_empty()
+                        || self
+                            .requests
+                            .active
+                            .values()
+                            .any(|f| !matches!(f.kind, Kind::Record))
+                    {
+                        self.interrupt(host, false, now)?;
+                    }
                     self.foreground = seq;
                 } else {
                     self.requests.yield_background(host.session())?;

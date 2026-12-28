@@ -14,6 +14,7 @@ use crate::link::app::App;
 use anyhow::Result;
 use std::io;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 pub(super) struct Speech<S = cpal::Stream> {
     /// Whether the talk key counts. The key thread asks it at every read.
     grant: Arc<Grant>,
+    lost: Arc<AtomicBool>,
     /// `None` after a `discard` that found the key thread ended, and while this is dropped.
     voice: Option<Lazy<Open<S>, Check, S>>,
     /// The key thread, or why there is none.
@@ -74,6 +76,7 @@ impl<S> Speech<S> {
     ) -> Self {
         let grant = Arc::new(Grant::new(approvals));
         let (link, keys) = key::link();
+        let lost = Arc::clone(&link.lost);
         let thread = if denied {
             Err(VoiceOff::Denied)
         } else {
@@ -88,6 +91,7 @@ impl<S> Speech<S> {
         });
         Self {
             grant,
+            lost,
             voice: Some(Lazy::new(keys, open, Box::new(check))),
             thread,
             known: false,
@@ -120,6 +124,10 @@ impl<S> Speech<S> {
 
     pub(super) fn busy(&self) -> bool {
         self.voice.as_ref().is_some_and(Lazy::busy)
+    }
+
+    pub(super) fn take_loss(&self) -> bool {
+        self.lost.swap(false, Ordering::Acquire) || self.grant.withdrawn()
     }
 
     pub(super) fn tick(&mut self, talk: &mut impl Talk, now: Instant) -> Result<()> {

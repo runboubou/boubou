@@ -2,6 +2,8 @@
 
 Copy [BouBou.lua](BouBou.lua) and the [MIT license](../../LICENSE) into your mod.
 The client includes an ASCII-safe JSON codec. It needs no other Lua modules.
+Use Game Link v3 on both sides. Upgrade BouBou Desktop and the Lua client
+together. If setup stalls, check the versions and use one client per folder.
 
 ## Try it in Project Zomboid Build 42
 
@@ -57,7 +59,9 @@ for a different model selection. Retire the old writer first.
   with `source = press` to `link.record`, `link.reply` or `link.say`. The client
   checks the handle's binding and sends the original press number. A source
   expires five seconds after transcription or earlier on revocation.
-  A new pending press can also invalidate the previous source.
+  Check `link.current(press)` before answering. A transcript can arrive
+  after the recording grant expires. A newer pending press can also
+  make a return fail with `stale_source`.
   `link.say(text, { source = press })` uses the position delivered with the
   transcript. Keep intent, permissions and argument choices tied to the original
   target.
@@ -105,8 +109,10 @@ the original turn eligible. Stop cannot undo an effect.
   `status` and any failure code and field. Use final text in place of a caption.
   A compact `result_too_large` failure carries no calls. Check `admitted`
   and `position` before deciding what to do next.
-- `onPlayback(event)` reports the request number, item ID, delivered prefix,
-  sample count and rate. It can arrive after a terminal or Stop.
+- `onPlayback(event)` reports the request number, item ID, status, sample
+  count and rate. It can arrive after a terminal or Stop. `text` estimates
+  the delivered prefix. If absent, check `code` and `field`. The prefix
+  is unknown. Chain dialogue from `onDone`.
 - `link.cancel(request)` targets one pending press or reply. For published work
   the cancellation has its own handle and `onDone` result. The client skips
   `onDone` for the cancelled, stopped or superseded request. `link.stop()`

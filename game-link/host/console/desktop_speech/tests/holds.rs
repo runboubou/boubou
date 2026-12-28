@@ -283,6 +283,47 @@ fn only_a_press_in_the_linked_game_opens_the_microphone() {
 }
 
 #[test]
+fn a_stray_second_press_preserves_the_grant_until_focus_is_lost() {
+    let mut rig = pressed(&[(100, 400), (500, 600)], &[(0, 1700), (1800, 2000)], 110);
+    rig.record(110, 410);
+    rig.tick(410);
+    assert_eq!(rig.sent(), 1);
+    rig.game.reports = Some(VecDeque::new());
+    rig.tick(1610);
+    assert!(!rig.speech.voice.as_ref().unwrap().captures());
+    assert!(!rig.speech.take_loss());
+    rig.keyboard.borrow_mut().read_until(1710);
+    assert!(rig.speech.take_loss());
+    rig.tick(1810);
+    assert!(!rig.speech.take_loss());
+}
+
+#[test]
+fn device_loss_reaches_the_mailbox_even_with_the_key_up() {
+    let mut rig = pressed(&[(100, 400)], &ALWAYS, 110);
+    rig.record(110, 410);
+    rig.tick(410);
+    let link = rig.keyboard.borrow().started.clone().unwrap().0;
+    for (up, pending) in [(Up::Loss, None), (Up::Unknown, Some(true))] {
+        let at = rig.base + ms(420);
+        let mut sample = Some(Sample {
+            eligible: pending.is_none(),
+            away: false,
+            down: false,
+            checking_release: false,
+            skipped: 0,
+            pending,
+            up,
+            before: at,
+            after: at,
+        });
+        watch(|| sample.take(), |_| {}, &link);
+        assert!(rig.speech.take_loss());
+        assert!(!rig.speech.take_loss());
+    }
+}
+
+#[test]
 fn a_slow_microphone_keeps_the_first_hold() {
     // It takes three seconds, and the status before it counts for two.
     let mut rig = pressed(&[(100, 3_600)], &ALWAYS, 3_100);

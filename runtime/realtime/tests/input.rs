@@ -743,6 +743,7 @@ fn pending_transcription_reserves_its_announced_item_id() {
 #[test]
 fn missing_recognition_rejects_buffer_commands_without_invalidating_text() {
     let d = Driver::new(Selection::resolve([("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap());
+    let initial = d.session.position();
     assert!(d.send(record("question")).is_empty());
     for (op, cmd) in [
         ("clear", Command::Clear),
@@ -754,16 +755,32 @@ fn missing_recognition_rejects_buffer_commands_without_invalidating_text() {
             },
         ),
         ("commit", Command::Commit { after: None }),
+        (
+            "queued",
+            Command::Commit {
+                after: Some(initial.clone()),
+            },
+        ),
     ] {
         d.submit(op, cmd);
     }
     let events = d.count(20);
     recorded(&events);
-    assert_eq!(events.len(), 4);
-    for (event, op) in events[1..].iter().zip(["clear", "append", "commit"]) {
+    assert_eq!(events.len(), 5);
+    for (event, op) in events[1..]
+        .iter()
+        .zip(["clear", "append", "commit", "queued"])
+    {
         assert_eq!(error(std::slice::from_ref(event)).1, "stt");
         assert_eq!(event.request.as_deref(), Some(op));
     }
+    assert_eq!(
+        error(&d.send(Command::Commit {
+            after: Some(initial)
+        }))
+        .1,
+        "stt"
+    );
     let (_, prompt) = d.begin(json!({}));
     assert_eq!(contents(&prompt), ["question"]);
 }
