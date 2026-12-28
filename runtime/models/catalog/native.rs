@@ -288,8 +288,8 @@ pub struct Reference {
 
 use crate::profiles::Reader;
 const BASE: Reference = Reference {
-    model: super::CLONER,
-    backend: super::CLONER_BACKEND,
+    model: "qwen3-tts:0.6b-base",
+    backend: "candle",
     reader: Reader::Qwen,
     files: readers::QWEN_BASE_SMALL,
     peak: 9 << 30,
@@ -303,21 +303,22 @@ const REFERENCES: &[Reference] = &[
         ..BASE
     },
     Reference {
-        model: crate::profiles::VOXCPM,
+        model: "voxcpm2:2b",
         reader: Reader::VoxCpm,
         files: readers::VOXCPM,
         peak: 16 << 30,
         ..BASE
     },
     Reference {
-        model: crate::profiles::OMNIVOICE,
+        model: "omnivoice:clone",
         reader: Reader::OmniVoice,
         files: readers::OMNI.files,
         peak: readers::OMNI.peak,
         ..BASE
     },
 ];
-pub const QWEN_BASE: &Reference = &REFERENCES[0];
+#[cfg(test)]
+pub(crate) const QWEN_BASE: &Reference = &REFERENCES[0];
 
 impl Reference {
     pub fn languages(&self) -> impl Iterator<Item = &'static str> {

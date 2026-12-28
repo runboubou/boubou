@@ -25,7 +25,6 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-subtle = "2.6"
 unicode-segmentation = "1"
 socket2.workspace = true
 
@@ -35,7 +34,6 @@ jsonschema.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-zip.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.6"

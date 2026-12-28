@@ -14,36 +14,25 @@ type Operation = (&'static str, &'static str);
 const CAPABILITIES: Operation = ("get", "/capabilities");
 const MODELS: Operation = ("get", "/models");
 const VOICES: Operation = ("get", "/audio/voices");
-const REGISTER: Operation = ("post", "/audio/voices");
-const REVOKE: Operation = ("delete", "/audio/voices/{id}");
 const DETECTIONS: Operation = ("post", "/audio/detections");
 const SPEECH: Operation = ("post", "/audio/speech");
 const TRANSCRIPTIONS: Operation = ("post", "/audio/transcriptions");
 const REALTIME: Operation = ("get", "/realtime");
 
-const SELECTABLE: &[Operation] = &[
-    VOICES,
-    REGISTER,
-    DETECTIONS,
-    SPEECH,
-    TRANSCRIPTIONS,
-    REALTIME,
-];
+const SELECTABLE: &[Operation] = &[VOICES, DETECTIONS, SPEECH, TRANSCRIPTIONS, REALTIME];
 
 /// What `requests` sends besides refusals when each request selects its models.
 const LOCAL: &[(u16, &str, &[Operation])] = &[
     (400, "unsupported_model", SELECTABLE),
     (400, "unsupported_backend", SELECTABLE),
-    (400, "invalid_audio", &[TRANSCRIPTIONS, DETECTIONS]),
-    (400, "invalid_voice", &[REGISTER]),
-    (400, "consent_required", &[REGISTER]),
+    (400, "invalid_audio", &[SPEECH, TRANSCRIPTIONS, DETECTIONS]),
     (
         503,
         "insufficient_capacity",
         &[SPEECH, TRANSCRIPTIONS, DETECTIONS, REALTIME],
     ),
     (503, "missing_files", &[SPEECH, TRANSCRIPTIONS, DETECTIONS]),
-    (413, "file_too_large", &[TRANSCRIPTIONS]),
+    (413, "file_too_large", &[SPEECH, TRANSCRIPTIONS]),
     (
         500,
         "inference_failed",
@@ -59,8 +48,6 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         CAPABILITIES,
         MODELS,
         VOICES,
-        REGISTER,
-        REVOKE,
         DETECTIONS,
         SPEECH,
         TRANSCRIPTIONS,
@@ -78,34 +65,32 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::InvalidKey
         | Refusal::AmbiguousCredentials
         | Refusal::ShuttingDown => ALL,
-        Refusal::NotFound => &[REVOKE, DETECTIONS],
-        Refusal::VoiceAccessDenied => &[REGISTER, REVOKE, SPEECH],
+        Refusal::NotFound => &[DETECTIONS],
         Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
-        Refusal::Framing | Refusal::BodyTooLarge | Refusal::UploadTimeout => {
-            &[REGISTER, DETECTIONS, SPEECH, TRANSCRIPTIONS]
-        }
-        Refusal::VoiceUnavailable => &[SPEECH],
+        Refusal::Framing
+        | Refusal::ContentType
+        | Refusal::BodyTooLarge
+        | Refusal::UploadTimeout => &[DETECTIONS, SPEECH, TRANSCRIPTIONS],
         Refusal::Busy | Refusal::RunnerUnavailable => &[SPEECH, TRANSCRIPTIONS, DETECTIONS],
     }
 }
 
-fn refusals() -> [Refusal; 19] {
+fn refusals() -> [Refusal; 18] {
     [
         Refusal::NotFound,
         Refusal::NoPrefix,
         Refusal::Method("GET"),
         Refusal::Upgrade,
         Refusal::Framing,
+        Refusal::ContentType,
         Refusal::LongHead,
         Refusal::TlsRequired,
         Refusal::LocalOnly,
-        Refusal::VoiceAccessDenied,
         Refusal::KeyInUrl,
         Refusal::InvalidKey,
         Refusal::AmbiguousCredentials,
         Refusal::NotSelected,
         Refusal::Busy,
-        Refusal::VoiceUnavailable,
         Refusal::BodyTooLarge,
         Refusal::UploadTimeout,
         Refusal::RunnerUnavailable,
@@ -159,6 +144,7 @@ fn documented(spec: &Value) -> Vec<(String, String, u16, String)> {
 #[test]
 fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
     let spec = spec();
+    assert_eq!(spec["info"]["version"], "2");
     assert_eq!(spec["openapi"], "3.1.0");
     assert_eq!(spec["servers"][0]["url"], "http://127.0.0.1:2682/v1");
     let paths = spec["paths"].as_object().unwrap();
@@ -166,15 +152,11 @@ fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
     let door = offline(&cache);
     let link = &door.links.here;
     for (path, item) in paths {
-        if path == "/audio/voices/{id}" && !requests::registration() {
-            continue;
-        }
-        let target = path.replace("{id}", "example");
         let ask = |method: &str| {
             request(
                 link,
                 &format!(
-                    "{method} /v1{target} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                    "{method} /v1{path} HTTP/1.1\r\nHost: {}\r\n\r\n",
                     address(link)
                 ),
             )
@@ -189,13 +171,18 @@ fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
         let preflight = resolve(&spec, &item["options"]["responses"]["204"]);
         let methods = &preflight["headers"]["Access-Control-Allow-Methods"]["schema"];
         conforms(&spec, methods, &allow.into());
-        assert!(ask("OPTIONS").contains(&format!("\r\nAccess-Control-Allow-Methods: {allow}\r\n")));
+        let options = ask("OPTIONS");
+        assert!(options.contains(&format!("\r\nAccess-Control-Allow-Methods: {allow}\r\n")));
+        let headers = preflight["headers"]["Access-Control-Allow-Headers"]["schema"]["const"]
+            .as_str()
+            .unwrap();
+        assert!(!headers.contains("Boubou-Voice-Key"));
+        assert!(options.contains(&format!("\r\nAccess-Control-Allow-Headers: {headers}\r\n")));
         let mut operations: Vec<_> = item
             .as_object()
             .unwrap()
             .keys()
             .filter(|name| *name != "parameters")
-            .filter(|name| *name != "post" || path != "/audio/voices" || requests::registration())
             .cloned()
             .collect();
         operations.sort();

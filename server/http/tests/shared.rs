@@ -56,7 +56,7 @@ fn the_gateway_answers_the_shared_requests() {
                 let mut seen = std::collections::HashSet::new();
                 let offered = Model::supported()
                     .filter(|m| match m {
-                        Model::Speech(_) => files.speech,
+                        Model::Speech(_) | Model::Reference(_) => files.speech,
                         Model::Recognition(_) => files.transcription,
                         _ => false,
                     })

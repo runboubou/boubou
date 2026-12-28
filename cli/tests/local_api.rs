@@ -29,15 +29,13 @@ impl Server {
         let home =
             std::env::temp_dir().join(format!("boubou-local-api-{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
-        // Enrolled voices live in the service's temporary folder, so keep them in this home.
-        fs::create_dir_all(home.join("tmp")).unwrap();
+        fs::create_dir_all(&home).unwrap();
         let log = home.join("serve.log");
         let mut command = Command::new(env!("CARGO_BIN_EXE_boubou"));
         #[cfg(unix)]
         command.env_clear();
         let child = command
             .env("HOME", &home)
-            .env("TMPDIR", home.join("tmp"))
             .arg("--cache-dir")
             .arg(home.join("cache"))
             .args(["serve", "--port", "0", "--offline"])
@@ -362,28 +360,49 @@ fn speech_refuses_invalid_fields_before_preparation() {
 }
 
 #[test]
-fn a_private_model_needs_a_supported_backend_and_grant() {
-    let server = Server::start("private-reader");
+fn speech_checks_model_kind_before_backend_and_never_registers_a_voice() {
+    let server = Server::start("reference");
     let auth = server.bearer();
     refused(
         server.post(
             "/v1/audio/speech",
             &auth,
             "application/json",
-            br#"{"model":"qwen3-tts:0.6b-base","backend":"other","voice":"private","input":"Read."}"#,
+            br#"{"model":"qwen3-tts:0.6b-base","backend":"other","input":"Read."}"#,
         ),
         400,
-        "unsupported_backend",
+        "unsupported_model",
+    );
+    for (model, code) in [
+        ("pocket-tts:english_2026-10", "unsupported_model"),
+        ("unknown", "unsupported_model"),
+        ("qwen3-tts:0.6b-base", "unsupported_backend"),
+    ] {
+        let data = form(
+            b"RIFF",
+            &[
+                ("model", model),
+                ("backend", "other"),
+                ("input", "Read."),
+                ("reference_text", "Hello."),
+                ("language", "en"),
+            ],
+        );
+        refused(
+            server.post("/v1/audio/speech", &auth, FORM, &data),
+            400,
+            code,
+        );
+    }
+    refused(
+        server.post("/v1/audio/voices", "", FORM, b""),
+        405,
+        "method_not_allowed",
     );
     refused(
-        server.post(
-            "/v1/audio/speech",
-            &auth,
-            "application/json",
-            br#"{"model":"qwen3-tts:0.6b-base","voice":"private","input":"Read."}"#,
-        ),
-        403,
-        "voice_access_denied",
+        server.send("DELETE /v1/audio/voices/old", "", b""),
+        404,
+        "not_found",
     );
     assert!(!server.cache().join("qwen").exists());
 }
@@ -417,10 +436,5 @@ fn windows_requires_the_listener_key_and_origin() {
     let (status, details) = server.send("GET /v1/capabilities", &auth, b"");
     assert_eq!(status, 200);
     assert!(details["realtime"].is_object());
-    assert_eq!(details["voice_registration"], true);
-    refused(
-        server.post("/v1/audio/voices", "", FORM, b""),
-        401,
-        "invalid_api_key",
-    );
+    assert_eq!(details["api_version"], 2);
 }

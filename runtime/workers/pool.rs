@@ -49,7 +49,7 @@ impl std::error::Error for Unavailable {}
 
 pub struct Lease<'a> {
     pool: &'a Pool,
-    model: Model,
+    pub(super) model: Model,
     worker: Option<Server>,
     pub(super) fresh: bool,
 }
@@ -513,22 +513,6 @@ mod tests {
         pool.acquire(SPEECH, 1, test_support::loaded_reader)?
             .release();
         assert_eq!(pool.entries.lock().unwrap().len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn even_a_clean_reset_retires_private_voice_state() -> Result<()> {
-        use crate::{test_support, workers::native::Job};
-        if test_support::responding_to_speech()? {
-            return Ok(());
-        }
-        let pool = Pool::new(4);
-        let lease = pool.acquire(OTHER, 4, test_support::loaded_reader)?;
-        let mut job = Job::begin(lease, b"clean", &|| Ok(()))?;
-        let mut frame = [0; 2];
-        assert_eq!(job.next(&mut frame, false, &|| Ok(()))?, Some(2));
-        assert!(job.next(&mut frame, true, &|| Ok(()))?.is_none());
-        assert!(!pool.loaded(OTHER));
         Ok(())
     }
 

@@ -64,8 +64,37 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
         assert_eq!(listed("whisper-base"), transcription || realtime);
         assert_eq!(listed("silero-vad:5"), detection || realtime);
         assert_eq!(listed("Qwen3.5-4B-Q4_K_M"), realtime);
-        assert!(!listed("omnivoice:clone"));
-        assert_eq!(details["voice_registration"], false);
+        for model in boubou_runtime::models::catalog::Model::supported() {
+            let boubou_runtime::models::catalog::Model::Reference(binding) = model else {
+                continue;
+            };
+            let entry = models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == model.id());
+            assert_eq!(entry.is_some(), speech);
+            if let Some(entry) = entry {
+                let backends = entry["operations"]["speech"]["backends"]
+                    .as_array()
+                    .unwrap();
+                let backend = backends
+                    .iter()
+                    .find(|b| b["id"] == binding.backend)
+                    .unwrap();
+                let codes: Vec<_> = binding.languages().collect();
+                assert!(!codes.is_empty());
+                assert_eq!(
+                    backend["reference_language_codes"],
+                    serde_json::json!(codes)
+                );
+                for name in ["voices", "default_voice", "voice_registration"] {
+                    assert!(backend.get(name).is_none());
+                }
+            }
+        }
+        assert_eq!(details["api_version"], 2);
+        assert!(details.get("voice_registration").is_none());
         assert!(ask("GET /").starts_with("HTTP/1.1 404 "));
         let detect = ask("POST /v1/audio/detections");
         assert!(detect.starts_with(if detection {
@@ -85,6 +114,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
         assert_eq!(reply.contains("--apis"), !realtime);
         assert_eq!(reply.contains("selection"), realtime);
         assert!(ask("POST /v1/audio/voices").starts_with("HTTP/1.1 405 "));
+        api_refusal(&ask("DELETE /v1/audio/voices/old"), 404, "not_found");
         if speech || realtime {
             let voices = get("/v1/audio/voices?model=pocket-tts:english_2026-10");
             let first = &voices["voices"][0];

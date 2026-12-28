@@ -85,7 +85,7 @@ fn running(port: u16) -> bool {
     serde_json::from_reader::<_, serde_json::Value>(reply.take(65536)).is_ok_and(|v| {
         v["service"] == "boubou"
             && v["selection"] == "request"
-            && v["voice_registration"] == true
+            && v["api_version"] == 2
             && ["speech", "transcription", "detection", "realtime"]
                 .into_iter()
                 .all(|operation| v[operation].is_object())
@@ -98,7 +98,9 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
         Ok(door) => door,
         #[cfg(unix)]
         Err(error)
-            if options.apis.is_none()
+            if options
+                .apis
+                .is_none_or(|apis| apis == crate::http::Apis::ALL)
                 && options.port == DEFAULT_PORT
                 && !options.require_key
                 && !options.lan
@@ -198,7 +200,10 @@ mod tests {
                 ..Options::loopback(0)
             };
             let door = Door::open(&options, &cache, runtime.clone()).unwrap();
-            assert_eq!(running(port(&door)), apis.is_none());
+            assert_eq!(
+                running(port(&door)),
+                apis.is_none_or(|apis| apis == Apis::ALL)
+            );
         }
         assert!(!cache.join("qwen").exists());
         std::fs::remove_dir_all(cache).unwrap();

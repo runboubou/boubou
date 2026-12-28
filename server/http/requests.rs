@@ -1,7 +1,5 @@
 //! Credentials end at the gateway. Only resolved choices and operation inputs reach Runtime.
 mod discovery;
-#[cfg(unix)]
-pub(super) mod editor;
 mod native;
 mod realtime;
 mod speech;
@@ -22,7 +20,6 @@ pub(super) struct Request<'a, 'h> {
     pub parsed: &'a httparse::Request<'h, 'h>,
     pub early: &'a [u8],
     pub cors: &'static str,
-    pub access: Access,
 }
 
 struct Working<'a>(&'a AtomicUsize);
@@ -31,10 +28,6 @@ impl Drop for Working<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-pub(super) fn registration() -> bool {
-    Model::supported().any(|model| matches!(model, Model::Reference(_)))
 }
 
 /// The model and backend that a form names. An error is the field to correct.
@@ -122,66 +115,34 @@ impl Request<'_, '_> {
             Route::Realtime => return self.realtime(client, query),
             Route::Transcriptions | Route::Detections | Route::Speech => {}
         }
-        if let Some(id) = path.strip_prefix("/v1/audio/voices/") {
-            let voice_key = self.field("Boubou-Voice-Key").unwrap_or("");
-            if self.access != Access::Key || !self.desk.runtime.voices.revoke(id, voice_key) {
-                return Refusal::VoiceAccessDenied.send(&mut client, self.cors, false);
-            }
-            return self.send(&mut client, "200 OK", json!({"id":id,"deleted":true}));
-        }
-        if path == "/v1/audio/voices" && self.access != Access::Key {
-            Refusal::VoiceAccessDenied.send(&mut client, self.cors, false)?;
-            let _ = finish_refused_upload(self.socket);
-            return Ok(());
-        }
-        let kind = self.field("Content-Type").unwrap_or("");
-        let Some(body) = self.upload(path, &mut client)? else {
-            return Ok(());
-        };
-        if path == "/v1/audio/speech" {
-            return self.speech(client, kind, &body);
-        }
-        self.recording(client, path, kind, &body)
-    }
-
-    fn upload(&self, path: &str, client: &mut impl Stream) -> Result<Option<Vec<u8>>> {
-        let body = match upload::collect(
+        let (kind, body) = match upload::collect(
             path,
             self.parsed,
-            client,
+            &mut client,
             self.socket,
             self.early,
             &self.desk.closing,
         ) {
             Ok(body) => body,
-            Err(end) => {
-                let refusal = match end {
-                    upload::End::BadFraming => Refusal::Framing,
-                    upload::End::TooLarge => Refusal::BodyTooLarge,
-                    upload::End::UploadTimeout => Refusal::UploadTimeout,
-                    upload::End::ShuttingDown => Refusal::ShuttingDown,
-                };
-                refusal.send(client, self.cors, false)?;
+            Err(refusal) => {
+                refusal.send(&mut client, self.cors, false)?;
                 let _ = finish_refused_upload(self.socket);
-                return Ok(None);
+                return Ok(());
             }
         };
-        Ok(Some(body))
-    }
-
-    fn recording(
-        &self,
-        mut client: impl Stream,
-        path: &str,
-        kind: &str,
-        body: &[u8],
-    ) -> Result<()> {
-        let Some(form) = form::parse(kind, body) else {
-            return self.bad(
-                &mut client,
-                "file",
-                "Send one multipart file and each option once.",
-            );
+        let boundary = match kind {
+            form::Content::Json => return self.speech(client, &body),
+            form::Content::Multipart(boundary) => boundary,
+        };
+        let form = match form::parse(boundary, &body) {
+            Ok(form) => form,
+            Err(name) => {
+                return self.bad(
+                    &mut client,
+                    name,
+                    "Send one multipart file and each UTF-8 option once.",
+                );
+            }
         };
         let (model, backend) = match choice(&form) {
             Ok(choice) => choice,
@@ -191,7 +152,7 @@ impl Request<'_, '_> {
             if let Some(name) = form
                 .fields
                 .keys()
-                .find(|k| !matches!(k.as_str(), "model" | "backend"))
+                .find(|&&k| !matches!(k, "model" | "backend"))
             {
                 return self.bad(&mut client, name, "Unsupported detection option.");
             }
@@ -231,61 +192,21 @@ impl Request<'_, '_> {
                 &body.to_string(),
             );
         }
-        if path == "/v1/audio/voices" {
+        if form.file.len() > boubou_runtime::audio::MAX_INPUT_BYTES {
+            let error = json!({"type": "invalid_request_error", "code": "file_too_large",
+                "param": "file", "message": "Send a recording of at most 25 MiB."});
+            return self.send(
+                &mut client,
+                "413 Content Too Large",
+                json!({"error": error}),
+            );
+        }
+        if path == "/v1/audio/speech" {
             let binding = match catalog::reference(model, backend) {
                 Ok(binding) => binding,
                 Err(error) => return self.unsupported(&mut client, error),
             };
-            if let Some(name) = form.fields.keys().find(|k| {
-                !matches!(
-                    k.as_str(),
-                    "model" | "backend" | "text" | "language" | "consent"
-                )
-            }) {
-                return self.bad(&mut client, name, "Unsupported registration option.");
-            }
-            let (Some(text), Some(lang)) = (form.fields.get("text"), form.fields.get("language"))
-            else {
-                return self.option_error(
-                    &mut client,
-                    "file",
-                    "invalid_voice",
-                    "Provide a reference recording, text and language.",
-                );
-            };
-            if form.fields.get("consent") != Some(&"true") {
-                return self.option_error(
-                    &mut client,
-                    "consent",
-                    "consent_required",
-                    "Confirm permission to use this voice.",
-                );
-            }
-            let Ok(reg) = self
-                .desk
-                .runtime
-                .voices
-                .enroll(binding, form.file, text, lang)
-            else {
-                return self.option_error(
-                    &mut client,
-                    "file",
-                    "invalid_voice",
-                    "Check the recording, words and language or revoke unused voices.",
-                );
-            };
-            let reply = json!({"id":reg.id,"model":model,"voice_key":reg.token});
-            let result = respond(
-                &mut client,
-                "201 Created",
-                "application/json",
-                &format!("{}Boubou-Backend: {}\r\n", self.cors, binding.backend),
-                Some(&reply.to_string()),
-            );
-            if result.is_err() {
-                self.desk.runtime.voices.revoke(&reg.id, &reg.token);
-            }
-            return result;
+            return self.reference_speech(client, binding, &form);
         }
         let binding = match catalog::recognition(model, backend) {
             Ok(binding) => binding,

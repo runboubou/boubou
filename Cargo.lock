@@ -417,7 +417,6 @@ dependencies = [
  "dirs",
  "hound",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -547,13 +546,11 @@ dependencies = [
  "sha2",
  "shlex 2.0.1",
  "socket2",
- "subtle",
  "symphonia",
  "tempfile",
  "unicode-segmentation",
  "windows",
  "windows-sys 0.61.2",
- "zip 9.9.0",
 ]
 
 [[package]]

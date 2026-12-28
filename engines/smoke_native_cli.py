@@ -206,10 +206,10 @@ def main():
         root = verify(args.archive, work, platform, version, source)
         if platform == "linux-x64":
             require(linux_receipt(root) == args.linux_sha256, "producer inventory mismatch")
-        cwd, home, cache, voices = (work / name for name in ("cwd", "home", "cache", "voices"))
-        for path in (cwd, home, voices):
+        cwd, home, cache = (work / name for name in ("cwd", "home", "cache"))
+        for path in (cwd, home):
             path.mkdir()
-        env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(cache), "BOUBOU_VOICES_DIR": str(voices)}
+        env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(cache)}
         if not args.cold_linux_pocket:
             cache.mkdir()
         else:

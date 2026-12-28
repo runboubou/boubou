@@ -37,34 +37,134 @@ fn refused(response: &str, param: &str, code: &str) {
 }
 
 #[test]
-fn registration_checks_the_selected_reader_and_reference_rate() {
+fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
     let cache = cache();
     let door = offline(&cache);
-    let register = |model, language, hz, seconds| {
-        upload(
-            &door.links.here,
-            "voices",
-            &[
-                ("model", model),
-                ("language", language),
-                ("consent", "true"),
-                ("text", "Hello."),
-            ],
-            &silence(hz, seconds),
+    let send =
+        |fields: &[(&str, &str)], wav: &[u8]| upload(&door.links.here, "speech", fields, wav);
+    let full = "語".repeat(4096);
+    let words = format!(" {} ", "語".repeat(500));
+    let fields = [
+        ("input", full.as_str()),
+        ("model", "qwen3-tts:0.6b-base"),
+        ("language", "en"),
+        ("reference_text", words.as_str()),
+    ];
+    let wav = silence(16_000, 3);
+    for i in 0..fields.len() {
+        let mut missing = fields.to_vec();
+        let field = missing.remove(i);
+        refused(&send(&missing, &wav), field.0, "invalid_request");
+        let mut repeated = fields.to_vec();
+        repeated.push(field);
+        refused(&send(&repeated, &wav), field.0, "invalid_request");
+    }
+    for (name, value) in [
+        ("voice", "alba"),
+        ("consent", "true"),
+        ("text", "Hello."),
+        ("language", "EN"),
+        ("language", "th"),
+        ("input", " "),
+        ("input", &(full.clone() + " ")),
+        ("reference_text", "  "),
+        ("reference_text", &(words.clone() + "x")),
+        ("stream", "1"),
+        ("speed", "1.2"),
+        ("instructions", "fast"),
+        ("stream_format", "sse"),
+        ("response_format", "mp3"),
+    ] {
+        let mut invalid = fields.to_vec();
+        invalid.retain(|(key, _)| *key != name);
+        invalid.push((name, value));
+        refused(&send(&invalid, &wav), name, "invalid_request");
+    }
+    let invalid = |wav: &[u8]| refused(&send(&fields, wav), "file", "invalid_audio");
+    for (rate, seconds) in [(192_001, 3), (16_000, 2), (1, 31)] {
+        invalid(&silence(rate, seconds));
+    }
+    invalid(&wav[..wav.len() - 2]);
+    let append = |chunk: &[u8]| {
+        let mut bytes = wav.clone();
+        bytes.extend_from_slice(chunk);
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    };
+    invalid(&append(b"LIST\x04\x00\x00\x00IN"));
+    invalid(&append(&wav[36..]));
+    // Two channels at half the rate still give three seconds, but need four bytes per frame.
+    let mut wrong = wav.clone();
+    wrong[22..24].copy_from_slice(&2_u16.to_le_bytes());
+    wrong[24..28].copy_from_slice(&8000_u32.to_le_bytes());
+    wrong[28..32].copy_from_slice(&40000_u32.to_le_bytes());
+    wrong[32..34].copy_from_slice(&5_u16.to_le_bytes());
+    invalid(&wrong);
+    assert!(!cache.join("qwen").exists());
+
+    // Only a valid request reaches the empty offline cache.
+    for (model, code, wav) in [
+        (
+            "qwen3-tts:0.6b-base",
+            "en",
+            append(b"LIST\x04\x00\x00\x00INFO"),
+        ),
+        ("voxcpm2:2b", "th", silence(192_000, 3)),
+        ("omnivoice:clone", "yue", silence(1, 30)),
+    ] {
+        let mut valid = fields.to_vec();
+        valid[1].1 = model;
+        valid[2].1 = code;
+        valid.extend([
+            ("stream", "false"),
+            ("speed", "1.0"),
+            ("instructions", " "),
+            ("stream_format", "audio"),
+            ("response_format", "pcm"),
+        ]);
+        let reply = send(&valid, &wav);
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+    }
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn speech_checks_framing_then_content_type_then_size_before_continue() {
+    let cache = cache();
+    let door = offline(&cache);
+    let link = &door.links.here;
+    let check = |kind: &str, length: &str| {
+        request(
+            link,
+            &format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Expect: 100-continue\r\n{kind}Content-Length: {length}\r\n\r\n",
+                address(link),
+                key(link)
+            ),
         )
     };
-    for (model, code, hz) in [
-        ("qwen3-tts:0.6b-base", "en", 192_000),
-        ("voxcpm2:2b", "th", 8_000),
-        ("omnivoice:clone", "yue", 44_100),
+    for kind in [
+        "",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: multipart/form-data\r\n",
+        "Content-Type: application/json\r\nContent-Type: application/json\r\n",
+        "Content-Type: multipart/form-data; boundary=\"bad \"\r\n",
+        "Content-Type: multipart/form-data; boundary=x@y\r\n",
     ] {
-        assert!(register(model, code, hz, 3).starts_with("HTTP/1.1 201 "));
+        refused(&check(kind, "99999999"), "Content-Type", "invalid_request");
     }
-    for (code, rate, seconds) in [("la", 24_000, 3), ("en", 192_001, 3), ("en", 1, 31)] {
-        refused(
-            &register("omnivoice:clone", code, rate, seconds),
-            "file",
-            "invalid_voice",
+    assert_eq!(body(&check("", "bad"))["error"]["param"], Value::Null);
+    for (kind, n) in [
+        ("application/json", 65537),
+        ("multipart/form-data; boundary=x", 26 * 1024 * 1024 + 1),
+    ] {
+        api_refusal(
+            &check(&format!("Content-Type: {kind}\r\n"), &n.to_string()),
+            413,
+            "body_too_large",
         );
     }
     drop(door);
@@ -158,6 +258,7 @@ fn a_conversation_selects_its_stages_before_the_upgrade() {
             "invalid_request",
         ),
         ("?tts_backend=xn".into(), "tts_backend", "invalid_request"),
+        ("?tts=omnivoice:clone".into(), "tts", "unsupported_model"),
         ("?voice=marius".into(), "voice", "invalid_request"),
         (format!("?tts={POCKET}&voice="), "voice", "invalid_request"),
         (
@@ -352,12 +453,7 @@ fn detection_and_discovery_name_their_backends() {
         ),
     );
     assert!(
-        reply.starts_with("HTTP/1.1 405 ")
-            && reply.contains(if requests::registration() {
-                "Allow: GET, POST"
-            } else {
-                "Allow: GET\r\n"
-            }),
+        reply.starts_with("HTTP/1.1 405 ") && reply.contains("Allow: GET\r\n"),
         "{reply}"
     );
 
@@ -371,6 +467,18 @@ fn detection_and_discovery_name_their_backends() {
             ),
         ))
     };
+    refused(
+        &request(
+            link,
+            &format!(
+                "GET /v1/audio/voices?model=omnivoice:clone&backend=other HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+                address(link),
+                key(link)
+            ),
+        ),
+        "model",
+        "unsupported_model",
+    );
     let models = get("/v1/models");
     for path in ["/v1/models?backend=other", "/v1/capabilities?backend=other"] {
         let response = get(path);

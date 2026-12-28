@@ -1,4 +1,4 @@
-//! One verified native reader per process. A private request gets a fresh worker.
+//! One verified native reader per process. A reference request gets a fresh worker.
 #[path = "../frames.rs"]
 mod frames;
 mod omni;
@@ -68,54 +68,47 @@ struct Input<'a> {
     text: String,
     language: String,
     reference: Option<(&'a [u8], String)>,
-    seed: Option<u64>,
 }
 
 impl<'a> Input<'a> {
-    fn parse(bytes: &'a [u8], private: bool) -> Result<Self> {
+    fn parse(bytes: &'a [u8], with_reference: bool) -> Result<Self> {
         let index = bytes
             .iter()
             .position(|&b| b == 0)
             .context("Missing speech input")?;
         let head = &bytes[..index];
         let body = &bytes[index + 1..];
-        if private {
-            let (text, language, transcript, seed): (String, String, String, Option<u64>) =
+        if with_reference {
+            let (text, language, transcript): (String, String, String) =
                 serde_json::from_slice(head)?;
             ensure!(!transcript.trim().is_empty() && !body.is_empty());
             Ok(Self {
                 text,
                 language,
                 reference: Some((body, transcript)),
-                seed,
             })
         } else {
             Ok(Self {
                 text: std::str::from_utf8(body)?.into(),
                 language: std::str::from_utf8(head)?.into(),
                 reference: None,
-                seed: None,
             })
         }
     }
+}
 
-    fn random_seed(&self) -> u64 {
-        self.seed.unwrap_or_else(|| RandomState::new().hash_one(()))
-    }
+fn random_seed() -> u64 {
+    RandomState::new().hash_one(())
 }
 
 fn serve(
     ready: &[u8],
-    private: bool,
+    with_reference: bool,
     mut read: impl FnMut(Input<'_>, &Arc<Job>) -> Result<()>,
 ) -> Result<()> {
-    let max = if private {
-        (64 << 20) + 128 * 1024
-    } else {
-        32 * 1024
-    };
+    let max = if with_reference { 26 << 20 } else { 32 * 1024 };
     worker::serve(ready, max, |bytes, job| {
-        let input = Input::parse(bytes, private)?;
+        let input = Input::parse(bytes, with_reference)?;
         ensure!(!input.text.trim().is_empty() && input.text.chars().count() <= 4096);
         read(input, job)
     })
@@ -207,7 +200,7 @@ fn qwen(
             let mut options = SynthesisOptions {
                 // The unseeded 0.5.0 sampler draws only the bottom 6% of
                 // the cumulative distribution, often missing the stop token.
-                seed: Some(input.random_seed()),
+                seed: Some(random_seed()),
                 top_p: 1.0,
                 chunk_frames: 4,
                 ..Default::default()
@@ -250,7 +243,7 @@ fn voxcpm([config, model, tokenizer, vae]: [PathBuf; 4]) -> Result<()> {
     )?;
     serve(protocol::VOX, true, |input, job| {
         let options = vox::Options {
-            seed: input.random_seed(),
+            seed: random_seed(),
             // The decoder also bounds each passage by its actual token count.
             max_frames: 1024,
             ..Default::default()

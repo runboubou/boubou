@@ -1,7 +1,9 @@
 use super::*;
-pub(super) enum Voice {
-    BuiltIn(&'static catalog::Speech),
-    Private(Arc<boubou_runtime::voices::registry::Registered>),
+use boubou_runtime::tts::Sample;
+
+pub(super) enum Voice<'a> {
+    BuiltIn(&'static catalog::Speech, Option<&'a str>),
+    Reference(Sample<'a>),
 }
 
 impl Request<'_, '_> {
@@ -76,18 +78,69 @@ impl Request<'_, '_> {
         )
     }
 
-    pub(super) fn speech(&self, mut client: impl Stream, kind: &str, body: &[u8]) -> Result<()> {
-        if !kind
-            .split(';')
-            .next()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
-        {
+    pub(super) fn reference_speech(
+        &self,
+        mut client: impl Stream,
+        binding: &'static catalog::Reference,
+        form: &form::Form<'_>,
+    ) -> Result<()> {
+        let fields = &form.fields;
+        for (&name, &value) in fields {
+            let valid = match name {
+                "model" | "backend" | "input" | "language" | "reference_text" => true,
+                "stream" => matches!(value, "true" | "false"),
+                "response_format" => matches!(value, "wav" | "pcm"),
+                "stream_format" => value == "audio",
+                "speed" => value.parse::<f64>() == Ok(catalog::Speech::SPEED.into()),
+                "instructions" => value.trim().is_empty(),
+                _ => false,
+            };
+            if !valid {
+                return self.bad(&mut client, name, "Unsupported speech option or value.");
+            }
+        }
+        let field = |name: &str| fields.get(name).copied().unwrap_or_default();
+        let input = field("input");
+        if input.trim().is_empty() || input.chars().count() > MAX_INPUT_CHARS {
             return self.bad(
                 &mut client,
-                "Content-Type",
-                "Use application/json for speech.",
+                "input",
+                "Send 1 to 4096 characters of nonblank text.",
             );
         }
+        let sample = match Sample::new(
+            binding,
+            form.file,
+            field("reference_text"),
+            field("language"),
+        ) {
+            Ok(sample) => sample,
+            Err("file") => {
+                return self.option_error(
+                    &mut client,
+                    "file",
+                    "invalid_audio",
+                    "Send one complete WAV recording of 3 to 30 seconds.",
+                );
+            }
+            Err(name) => {
+                return self.bad(
+                    &mut client,
+                    name,
+                    "Send 1 to 500 reference characters and an exact supported language code.",
+                );
+            }
+        };
+        self.native_speech(
+            &mut client,
+            Voice::Reference(sample),
+            input,
+            field("response_format") != "pcm",
+            field("stream") == "true",
+        )
+    }
+
+    pub(super) fn speech(&self, mut client: impl Stream, body: &[u8]) -> Result<()> {
         let data = match parse_json(body) {
             Ok((data, None)) if data.is_object() => data,
             Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
@@ -113,33 +166,15 @@ impl Request<'_, '_> {
         }
         let backend = data["backend"].as_str();
         let named = data["voice"].as_str();
-        let voice =
+        let binding =
             match catalog::speech(model, backend).and_then(|binding| binding.with_voice(named)) {
-                Ok(binding) => Voice::BuiltIn(binding),
-                Err(Unsupported::Model) if self.desk.apis.is_none() => {
-                    let binding = match catalog::reference(model, backend) {
-                        Ok(binding) => binding,
-                        Err(error) => return self.unsupported(&mut client, error),
-                    };
-                    let grant = named.filter(|_| self.access == Access::Key).and_then(|id| {
-                        self.desk
-                            .runtime
-                            .voices
-                            .get(id, self.field("Boubou-Voice-Key")?)
-                    });
-                    let Some(grant) = grant.filter(|voice| voice.binding == binding) else {
-                        return Refusal::VoiceAccessDenied.send(&mut client, self.cors, false);
-                    };
-                    Voice::Private(grant)
-                }
+                Ok(binding) => binding,
                 Err(error) => return self.unsupported(&mut client, error),
             };
         for (key, value) in data.as_object().unwrap() {
             let valid = match key.as_str() {
                 "model" | "backend" | "input" | "voice" => true,
-                "language" => {
-                    matches!(&voice, Voice::BuiltIn(b) if b.languages().any(|code| code == value))
-                }
+                "language" => binding.languages().any(|code| code == value),
                 "stream" => value.is_boolean(),
                 "response_format" => matches!(value.as_str(), Some("wav" | "pcm")),
                 "stream_format" => value == "audio",
@@ -153,9 +188,8 @@ impl Request<'_, '_> {
         }
         self.native_speech(
             &mut client,
-            voice,
+            Voice::BuiltIn(binding, data["language"].as_str()),
             text,
-            data["language"].as_str(),
             data["response_format"] != "pcm",
             data["stream"] == true,
         )
