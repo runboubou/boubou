@@ -150,6 +150,10 @@ pub(in crate::host) trait Talk: Holds {
     /// The key went down. Stops the current reply before any audio of the hold. `false`
     /// refuses the press, which then records nothing.
     fn press(&mut self) -> Result<bool>;
+    /// End of the most recent device playback, including a cut by this press.
+    fn last_sound(&self) -> Option<Instant> {
+        None
+    }
     /// The accepted press opens the microphone now, which can block for long.
     fn opening(&mut self) {}
     fn capture_limit(&mut self) {}
@@ -212,6 +216,10 @@ impl<H: Host> Talk for Talker<'_, H> {
 
     fn press(&mut self) -> Result<bool> {
         self.game.accept_press(self.host)
+    }
+
+    fn last_sound(&self) -> Option<Instant> {
+        self.game.last_sound()
     }
 
     fn opening(&mut self) {

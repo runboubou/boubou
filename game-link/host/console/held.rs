@@ -380,12 +380,27 @@ impl<H: Hands> Held<H> {
         dropped.is_some()
     }
 
+    /// A warm mic may still have the previous reply in its ring. Skip that
+    /// overlap without moving the deadline away from the physical press.
+    fn interval(
+        &self,
+        at: Instant,
+        last_sound: Option<Instant>,
+    ) -> Option<(StreamInstant, StreamInstant)> {
+        let (mut start, ceiling) = self.hands.interval(at)?;
+        if let Some(end) = last_sound.filter(|&end| end > at) {
+            start = self.hands.interval(end)?.0;
+            ceiling.checked_duration_since(start)?;
+        }
+        Some((start, ceiling))
+    }
+
     /// Starts the hold of a press that the talker has accepted.
     pub(super) fn accept(&mut self, talk: &mut impl Talk, at: Instant) -> Result<()> {
         self.muted = true;
         self.released = None;
         log::released(None);
-        let Some((start, ceiling)) = self.hands.interval(at) else {
+        let Some((start, ceiling)) = self.interval(at, talk.last_sound()) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.trace_open("Superseded");
             trace_unsent("NoClockOrMicrophone", self.hands.losses());

@@ -667,6 +667,7 @@ fn a_matching_report_cannot_override_a_queued_loss() {
 #[derive(Default)]
 struct Seen {
     seen: Vec<Instant>,
+    last_sound: Option<Instant>,
     requirements: Vec<(Instant, Instant)>,
     /// Every press it was asked about, with the one before it.
     asked: Vec<(Instant, Option<Instant>)>,
@@ -711,6 +712,10 @@ impl Talk for Seen {
 
     fn press(&mut self) -> Result<bool> {
         self.script.press()
+    }
+
+    fn last_sound(&self) -> Option<Instant> {
+        self.last_sound
     }
 
     fn release(&mut self) {
@@ -793,6 +798,34 @@ fn a_press_that_waits_does_nothing_until_it_may_talk_and_keeps_its_start() {
             talk.script.recordings,
             [pcm[samples(ms(100))..samples(ms(400))].to_vec()]
         );
+    }
+}
+
+#[test]
+fn a_warm_microphone_excludes_playback_without_extending_the_hold() {
+    for (end, release) in [(60, 400), (175, 400), (420, 400), (175, 30_100)] {
+        let mut rig = rig();
+        let mut talk = Seen {
+            seen: vec![rig.base + ms(100)],
+            last_sound: Some(rig.base + ms(end)),
+            ..Seen::default()
+        };
+        let pcm = speech(samples(ms(release + 100)));
+        rig.capture(0, &pcm);
+        rig.press(100);
+        if release < 30_100 {
+            rig.release(release);
+        }
+        rig.tick_with(&mut talk, end.max(200));
+        rig.tick_with(&mut talk, release.max(end));
+        if end >= release {
+            assert!(talk.script.recordings.is_empty());
+        } else {
+            let expected = &pcm[samples(ms(end.max(100)))..samples(ms(release))];
+            assert_eq!(talk.script.recordings.len(), 1);
+            assert_eq!(talk.script.recordings[0].len(), expected.len());
+            assert_eq!(talk.script.recordings[0], expected);
+        }
     }
 }
 
