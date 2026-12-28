@@ -362,6 +362,7 @@ impl State {
                     r.playback.unfinished();
                 }
                 if stopped || r.heard.is_some() {
+                    r.playback.reported = r.heard.is_some();
                     if r.playback.until == Some(self.queued_until) {
                         self.queued_until = Instant::now();
                     }

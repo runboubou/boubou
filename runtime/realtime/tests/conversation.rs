@@ -416,6 +416,53 @@ fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
 }
 
 #[test]
+fn committed_context_cannot_hide_a_deliberate_stop_of_queued_audio() {
+    for role in ["user", "system"] {
+        let d = Driver::new(Mode::Public, all());
+        d.insert("old");
+        let (g, _) = d.begin(json!({}));
+        let (voice, item) = d.read(&g, "Unheard.");
+        d.finish(&voice, ResultPart::Pcm(vec![8; 24000]));
+        done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        let mut update = user("context");
+        update["item"]["role"] = role.into();
+        d.send(update);
+        find(&d.count(20), "conversation.item.created");
+        d.cancel();
+        heard(&d, &item, 0);
+        if role == "system" {
+            d.insert("next");
+        }
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert!(messages[messages.len() - 2].contains("cancelled"), "{role}");
+    }
+}
+
+#[test]
+fn a_global_stop_accounts_for_each_unheard_reply_in_the_player_queue() {
+    let d = Driver::new(Mode::Public, all());
+    let mut items = vec![];
+    for question in ["first", "second"] {
+        d.insert(question);
+        let (g, _) = d.begin(json!({}));
+        let (voice, item) = d.read(&g, "Unheard.");
+        d.finish(&voice, ResultPart::Pcm(vec![8; 48000]));
+        done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        items.push(item);
+    }
+    d.cancel();
+    for item in &items {
+        heard(&d, item, 0);
+    }
+    d.insert("third");
+    let (_, p) = d.begin(json!({}));
+    let messages = contents(&p);
+    assert_eq!(messages.len(), 5);
+    assert!(messages[1].contains("cancelled") && messages[3].contains("cancelled"));
+}
+
+#[test]
 fn stopping_a_paused_reply_recounts_the_next_question_but_keeps_retries() {
     use crate::audio::gaps::cancel;
     for retry in [false, true] {
@@ -429,9 +476,10 @@ fn stopping_a_paused_reply_recounts_the_next_question_but_keeps_retries() {
         if !retry {
             d.send(user("next"));
         }
+        let pending = (!retry).then(|| d.job().0);
         d.send(cancel(true));
-        if !retry {
-            assert!(d.count(20).is_empty());
+        if let Some(old) = pending {
+            assert!(old.load(Ordering::Acquire));
             find(&d.count(30), "conversation.item.created");
         }
         let (fresh, p) = d.begin(json!({}));

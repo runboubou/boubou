@@ -151,7 +151,7 @@ fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply
     let d = Driver::new(Mode::Public, all());
     let mut s = d.session.0.borrow_mut();
     s.commit(vec![1; 512], true).unwrap();
-    s.interrupt().unwrap();
+    s.interrupt(false).unwrap();
     s.commit(vec![2; 768], true).unwrap();
     drop(s);
     d.take();
@@ -466,6 +466,11 @@ fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
     d.idle();
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["still valid"]);
+    // A subsequent deliberate stop belongs to the retried question.
+    done(&d.send(crate::audio::gaps::cancel(true)), "cancelled");
+    d.insert("next");
+    let (_, p) = d.begin(json!({}));
+    assert!(contents(&p)[1].contains("cancelled"));
 }
 
 #[test]

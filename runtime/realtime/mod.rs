@@ -461,14 +461,13 @@ impl State {
                             return Ok(());
                         }
                     };
-                    let targeted = v.get("response_id").is_some();
                     if stopped {
-                        self.mark_stopped(targeted);
+                        self.mark_stopped();
                     }
-                    if targeted {
+                    if v.get("response_id").is_some() {
                         self.cancel_reply();
                     } else {
-                        self.interrupt()?;
+                        self.interrupt(stopped)?;
                     }
                     return Ok(());
                 }
@@ -479,10 +478,10 @@ impl State {
                             self.error(v, "invalid_request", "stt");
                         } else {
                             // After response.done a press can be the only stop signal.
-                            self.mark_stopped(false);
+                            self.mark_stopped();
                             self.hold = v["event_id"].as_str().map(str::to_owned);
                         }
-                        self.interrupt()?;
+                        self.interrupt(self.hold.is_some())?;
                     }
                     return Ok(());
                 }
@@ -594,28 +593,19 @@ impl State {
         }
     }
 
-    fn mark_stopped(&mut self, targeted: bool) {
-        let turn = match &self.reply {
-            Some(r) if r.uses_history && r.settings.audio => r.turn,
-            // Cancelling a background response by ID leaves playback alone.
-            _ if !targeted => self.history.stop_queued(),
-            _ => None,
-        };
-        if let Some(turn) = turn {
+    fn mark_stopped(&mut self) {
+        if let Some(reply) = &self.reply
+            && reply.uses_history
+            && reply.settings.audio
+            && let Some(turn) = reply.turn
+        {
             self.history.stop_request(turn);
-            // Even a paused reply with an already empty transcript can gain
-            // a cancellation note before the question being counted.
-            if let Some(p) = &mut self.preparing
-                && matches!(p.change, Change::Insert(_))
-            {
-                p.stale = true;
-            }
         }
     }
 
-    fn interrupt(&mut self) -> Result<()> {
+    fn interrupt(&mut self, stopped: bool) -> Result<()> {
         self.queued_until = Instant::now();
-        let changed = self.history.stop_audio(self.queued_until);
+        let changed = self.history.stop_audio(self.queued_until, stopped);
         let mut cancelled = Vec::new();
         self.waiting.retain_mut(|input| match input {
             Input::Auto => false,
@@ -999,7 +989,7 @@ impl State {
                     self.emit(json!({"type":"input_audio_buffer.speech_started","item_id":item,"audio_start_ms":at}));
                     self.speech = Some(item);
                     if self.settings.detect.as_ref().unwrap().interrupt_response {
-                        self.interrupt()?;
+                        self.interrupt(false)?;
                     }
                 }
                 Boundary::End(at, samples) => {

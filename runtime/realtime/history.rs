@@ -110,7 +110,8 @@ impl History {
             .items
             .iter_mut()
             .rev()
-            .find(|i| i.turn == turn && i.value["role"] == "user")
+            // A direct retry has its own response turn but no new question.
+            .find(|i| i.turn <= turn && i.value["role"] == "user")
         {
             request.stopped = true;
         }
@@ -168,21 +169,14 @@ impl History {
         (!outstanding).then_some(end)
     }
 
-    /// A completed reply can still be playing when a cancellation arrives.
-    pub fn stop_queued(&mut self) -> Option<u64> {
-        let last = self.items.last_mut()?;
-        let playback = last.playback.as_mut()?;
-        // A late offset can prove playback never started even if a previous
-        // interruption (such as an ask timeout) cleared the estimate.
-        playback.explicit_stop = true;
-        let queued = playback.until.is_some_and(|end| end > Instant::now());
-        (queued || text(&last.value).is_empty()).then_some(last.turn)
-    }
-
     /// A late client position still takes precedence over this estimate.
-    pub fn stop_audio(&mut self, now: Instant) -> bool {
+    pub fn stop_audio(&mut self, now: Instant, stopped: bool) -> bool {
         let mut changed = false;
-        for item in &mut self.items {
+        let mut latest = true;
+        let mut unheard = false;
+        // Match each queued answer to its preceding question. Newer inputs
+        // and system messages may already be in history when the player stops.
+        for item in self.items.iter_mut().rev() {
             if let Some(playback) = &mut item.playback {
                 if playback.until.is_some_and(|t| t > now) {
                     let heard = playback.heard(playback.elapsed(now));
@@ -190,7 +184,21 @@ impl History {
                     changed |= *transcript != heard;
                     *transcript = heard.into();
                 }
+                // An earlier pause or ask timeout can clear the latest clock
+                // before the player supplies the actual offset.
+                if stopped && !playback.reported && (latest || playback.until.is_some()) {
+                    playback.explicit_stop = true;
+                    unheard |= text(&item.value).is_empty();
+                }
                 playback.until = None;
+                latest = false;
+            } else if unheard && item.value["role"] == "user" {
+                changed |= !item.stopped;
+                item.stopped = true;
+                unheard = false;
+            } else if !matches!(item.value["role"].as_str(), Some("user" | "system")) {
+                latest = false;
+                unheard = false;
             }
         }
         changed
@@ -213,6 +221,7 @@ impl History {
         if until == Some(*queued_until) {
             *queued_until = Instant::now();
         }
+        playback.reported = true;
         let heard = playback.heard(ms);
         let transcript = &mut item.value["content"][0]["transcript"];
         let changed = *transcript != heard;
@@ -233,6 +242,8 @@ impl History {
 pub(super) struct Playback {
     pub rate: u32,
     pub until: Option<Instant>,
+    // A later cancel must not reinterpret an offset the player already sent.
+    pub reported: bool,
     explicit_stop: bool,
     pub samples: usize,
     pub sentences: Vec<(String, usize)>,
@@ -243,6 +254,7 @@ impl Playback {
         Self {
             rate,
             until: None,
+            reported: false,
             explicit_stop: false,
             samples: 0,
             sentences: Vec::new(),
