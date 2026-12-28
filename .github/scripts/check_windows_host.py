@@ -159,7 +159,7 @@ def main():
             shutil.copytree(args.workers, exe.parent)
             shutil.copyfile(args.exe, exe)
             with service(exe, cache, "speech", offline=True) as (port, key):
-                api.file_models(port, key, speech=speech.POCKET, stt=None, installed=False)
+                speech.check_catalog(port, key, installed=False)
             with service(exe, cache, None, offline=True) as (port, key):
                 models = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
                 readers = [(model["id"], binding) for model in models
