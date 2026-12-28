@@ -201,6 +201,9 @@ impl State {
         if let Some(turn) = turn {
             self.history.turn = turn;
         }
+        if draft.target.is_some() {
+            self.history.clear_pause();
+        }
         let mut reply = Reply::new(self, request, draft.item, settings, turn, draft.metadata);
         reply.uses_history = draft.input.is_none();
         reply.playback.target = draft.target;

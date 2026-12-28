@@ -58,27 +58,16 @@ static bool verified(NSRunningApplication *app, NSString *identifier, const char
 
 // Even a short interruption between two polls invalidates the entire hold.
 static _Atomic uint32_t changes;
-static _Atomic bool denied;
-
-static void checkAccess(void) {
-    AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-    denied = access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted;
-}
 
 static bool observeChanges(void) {
     static dispatch_once_t once;
     static bool listening;
     dispatch_once(&once, ^{
-        checkAccess();
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         for (NSString *name in @[NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceWillSleepNotification,
                                 NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification]) {
             [workspace addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *__unused note) { changes++; }];
         }
-        [workspace addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil
-            usingBlock:^(NSNotification *__unused note) {
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ checkAccess(); });
-            }];
         [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"com.apple.screenIsLocked"
             object:nil queue:nil usingBlock:^(NSNotification *__unused note) { changes++; }];
         AudioObjectPropertyListenerBlock changed =
@@ -94,7 +83,9 @@ static bool observeChanges(void) {
 
 bool bou_input_available(const char *bundle, const char *program) {
     @autoreleasepool {
-        if (!observeChanges() || denied || defaultInput() == kAudioObjectUnknown) return false;
+        if (!observeChanges() || defaultInput() == kAudioObjectUnknown) return false;
+        AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted) return false;
         NSString *id = [NSString stringWithUTF8String:bundle];
         for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:id]) {
             if (verified(app, id, program)) return true;
@@ -244,16 +235,15 @@ bool bou_mic_authorized(void) {
         AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
         if (access == AVAuthorizationStatusNotDetermined && [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
             // Resolving the dialog does not authorize this old press. Wait for a new one.
-            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { denied = !granted; }];
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL __unused granted) {}];
         }
-        denied = access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted;
         return access == AVAuthorizationStatusAuthorized;
     }
 }
 
 void *bou_mic_new(size_t limit, uint64_t owner, uint64_t pressed) {
     @autoreleasepool {
-        if (denied) return NULL;
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return NULL;
         BouCapture *mic = [BouCapture new];
         mic->began = mic->through = mach_absolute_time();
         mic->deadline = pressed + [AVAudioTime hostTimeForSeconds:(double)limit / 16000];

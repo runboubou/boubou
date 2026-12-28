@@ -18,15 +18,23 @@ pub(super) struct Pending {
 impl Pending {
     // Preserve the input barrier in queue order. A press that was already
     // stale cannot invalidate an unrelated question.
-    fn cancel(&mut self, current: Option<u64>) -> bool {
-        match self.action {
+    fn cancel(&mut self, current: Option<u64>, at: Instant) -> bool {
+        let result = match self.action {
             Ok(Request::Reply {
                 source: Some(n), ..
-            }) if self.user_seq.is_some() => self.user_seq = (current == Some(n)).then_some(n),
-            Ok(Request::Reply { .. } | Request::Press { .. }) => {}
+            }) if self.user_seq.is_some() => {
+                self.user_seq = (current == Some(n)).then_some(n);
+                cancelled()
+            }
+            Ok(Request::Reply {
+                background: true,
+                timeout_ms,
+                ..
+            }) => Deadline::new(self.since, timeout_ms).cancellation(at),
+            Ok(Request::Reply { .. } | Request::Press { .. }) => cancelled(),
             _ => return false,
-        }
-        self.action = Err(cancelled());
+        };
+        self.action = Err(result);
         true
     }
 
@@ -79,6 +87,21 @@ struct Deadline {
 }
 
 impl Deadline {
+    fn new(since: Instant, timeout_ms: Option<u64>) -> Self {
+        Self {
+            since,
+            limit: timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis),
+        }
+    }
+
+    fn cancellation(self, at: Instant) -> Value {
+        if self.expired(at) {
+            refusal("timeout", "timeout_ms")
+        } else {
+            cancelled()
+        }
+    }
+
     fn expired(self, now: Instant) -> bool {
         now.duration_since(self.since) >= self.limit
     }
@@ -143,12 +166,12 @@ impl Requests {
         Ok(())
     }
 
-    fn cancel(&mut self, session: &Session, seq: u64) -> Result<bool> {
+    fn cancel(&mut self, session: &Session, seq: u64, at: Instant) -> Result<bool> {
         if let Some(flight) = self.active.get_mut(&seq)
             && flight.cancelled_at.is_none()
             && !matches!(flight.kind, Kind::Record)
         {
-            flight.cancelled_at = Some(Instant::now());
+            flight.cancelled_at = Some(at);
             session.send(
                 None,
                 Command::Cancel {
@@ -163,7 +186,7 @@ impl Requests {
 
     fn yield_background(&mut self, session: &Session) -> Result<()> {
         if let Some(id) = self.background_id() {
-            self.cancel(session, id)?;
+            self.cancel(session, id, Instant::now())?;
         }
         Ok(())
     }
@@ -234,21 +257,23 @@ impl Binding {
                 continue;
             };
             let before = self.pending[index].seq;
+            // Compare the control's receipt time, even if delivery was blocked.
+            let at = self.pending[index].since;
             let accepted = if request <= self.cut || request >= before {
                 false
             } else if let Some(previous) = request.checked_sub(self.pending[0].seq)
                 && let Some(target) = self.pending.get_mut(previous as usize)
-                && target.cancel(self.voice.current())
+                && target.cancel(self.voice.current(), at)
             {
                 true
-            } else if let Some(at) = self
+            } else if let Some(i) = self
                 .requests
                 .background
                 .iter()
                 .position(|job| job.seq == request)
             {
-                self.requests.background.remove(at);
-                self.cancelled(request, now);
+                let job = self.requests.background.remove(i).unwrap();
+                self.queue(request, job.deadline.cancellation(at), now);
                 true
             } else if self.cancel_press(request, now) {
                 true
@@ -260,7 +285,7 @@ impl Binding {
                     self.caption = None;
                     self.dirty = true;
                 }
-                self.requests.cancel(host.session(), request)?
+                self.requests.cancel(host.session(), request, at)?
             };
             self.pending[index].action = Err(if accepted {
                 json!({"type":"done","status":"completed","admitted":true})
@@ -311,9 +336,9 @@ impl Binding {
         if std::mem::take(&mut self.stop) {
             let source = self.voice.current();
             self.cancel_presses(self.cut, now);
-            self.interrupt(host, Interrupt::Stop, now)?;
+            self.interrupt(host, Interrupt::Stop, self.heard)?;
             for pending in self.pending.iter_mut().take_while(|p| p.seq <= self.cut) {
-                pending.cancel(source);
+                pending.cancel(source, self.heard);
             }
         }
         self.cancellations(host, now)?;
@@ -404,7 +429,7 @@ impl Binding {
         if let Some(seq) = self.requests.background_id()
             && self.requests.active[&seq].expired(now)
         {
-            self.requests.cancel(session, seq)?;
+            self.requests.cancel(session, seq, now)?;
         }
         Ok(())
     }
@@ -427,7 +452,7 @@ impl Binding {
             .get(&self.foreground)
             .is_some_and(|f| matches!(f.kind, Kind::Clip { .. }))
         {
-            self.requests.cancel(host.session(), self.foreground)?;
+            self.requests.cancel(host.session(), self.foreground, now)?;
         }
         self.requests.yield_background(host.session())
     }
@@ -451,7 +476,7 @@ impl Binding {
         }
         if stopped {
             while let Some(job) = self.requests.background.pop_front() {
-                self.cancelled(job.seq, now);
+                self.queue(job.seq, job.deadline.cancellation(now), now);
             }
         }
         host.session().interrupt(cause)
@@ -567,9 +592,8 @@ impl Binding {
                     if !private {
                         return reject(self, refusal("invalid_request", "background"));
                     }
-                    let limit = timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis);
-                    let deadline = Deadline { since, limit };
-                    if deadline.expired(now) {
+                    let deadline = Deadline::new(since, timeout_ms);
+                    if deadline.expired(Instant::now()) {
                         self.queue(seq, refusal("timeout", "timeout_ms"), now);
                     } else if self.requests.background.len()
                         >= HOST_BYTES / protocol::failure_bytes()
@@ -597,7 +621,7 @@ impl Binding {
                 }
                 self.submitted(seq, user, source);
                 if response.starts_turn() {
-                    self.new_input(host, seq, Interrupt::Cancel, now)?;
+                    self.new_input(host, seq, Interrupt::Cancel, Instant::now())?;
                     self.foreground = seq;
                 } else {
                     self.requests.yield_background(host.session())?;

@@ -374,7 +374,16 @@ impl State {
                         .waiting
                         .iter()
                         .take(at)
-                        .take_while(|i| !matches!(i.command(), Some(Command::Reply(_))))
+                        .take_while(|i| {
+                            !matches!(
+                                i.command(),
+                                Some(
+                                    Command::Reply(_)
+                                        | Command::Record { .. }
+                                        | Command::Commit { .. }
+                                )
+                            )
+                        })
                         .position(|i| i.targets_committed_item(&self.history))
                     {
                         return edit;
@@ -492,10 +501,18 @@ impl State {
         self.stop_speech(at);
     }
 
-    pub(super) fn manual(&mut self, request: Option<String>, at: usize, prior: Option<&Settings>) {
+    pub(super) fn manual(
+        &mut self,
+        request: Option<String>,
+        at: usize,
+        prior: Option<&Settings>,
+        bytes: usize,
+    ) {
         match self.audio.commit() {
             Ok(pcm) => {
-                let capture = self.capture(pcm, ReplyMode::Manual, request, prior);
+                let mut capture = self.capture(pcm, ReplyMode::Manual, request, prior);
+                // The commit carries its own request ID in addition to the buffered audio.
+                capture.bytes += bytes;
                 if at == 0 {
                     self.recognize(capture);
                 } else {

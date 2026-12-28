@@ -7,6 +7,8 @@ pub(super) struct History {
     pub items: Vec<Entry>,
     pub turn: u64,
     pub unanswered: Option<u64>,
+    // A correction can cancel an answer before it has a playback item.
+    pub paused_before_output: Option<u64>,
     // A player can still report an offset after the reply's terminal.
     // Speech-only sessions need these sources but retain no dialogue items.
     pub playback: HashMap<String, Playback>,
@@ -73,13 +75,18 @@ impl History {
         cost + bytes <= crate::generation::MAX_PROMPT
     }
 
+    pub fn clear_pause(&mut self) {
+        self.paused_before_output = None;
+        for p in self.playback.values_mut() {
+            p.paused = false;
+        }
+    }
+
     pub fn insert(&mut self, item: Item, turn: u64, bytes: usize) {
         self.turn = self.turn.max(turn);
         if item.is_user() {
             self.unanswered = Some(turn);
-            for p in self.playback.values_mut() {
-                p.paused = false;
-            }
+            self.clear_pause();
         }
         // Non-interrupting recognition can finish before the prior answer.
         let at = self.items.partition_point(|i| i.turn <= turn);
@@ -188,6 +195,9 @@ impl History {
     pub fn stop_audio(&mut self, now: Instant, stopped: bool) -> bool {
         let mut changed = false;
         let mut mark = Vec::new();
+        if stopped {
+            mark.extend(self.paused_before_output.take());
+        }
         for entry in &mut self.items {
             let Some(playback) = self.playback.get_mut(&entry.item.id) else {
                 continue;
@@ -201,7 +211,9 @@ impl History {
         // An announced reply can be paused before its first sample, when
         // there is no dialogue item yet. It still owns the original target.
         for playback in self.playback.values_mut() {
-            let pending = playback.until.take().is_some() || playback.paused;
+            let pending = playback.until.take().is_some_and(|end| end > now)
+                || playback.queued
+                || playback.paused;
             playback.explicit_stop |= stopped && pending;
             if stopped
                 && pending

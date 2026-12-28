@@ -167,3 +167,82 @@ fn a_lookup_during_a_hold_does_not_retire_the_question() {
     c.send(json!({"seq":3,"type":"reply","source":1,"response":{"user_text":"Hello."}}));
     record(&c.count(), 3, "input");
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_mac_owner_change_precedes_released_audio_and_a_returned_transcript() {
+    let owner = 77;
+    for next in [None, Some((1 << 32) | owner), Some(owner)] {
+        for returned in [false, true] {
+            let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+            let mut input = crate::macos::Input::default();
+            c.arm();
+            input.observe_release(&mut c.game, &mut c.player, Some(owner));
+            c.hold(1, 30);
+            if returned {
+                c.transcribe("Hello.");
+                c.write(&[
+                    json!({"seq":2,"type":"reply","source":1,"response":{"user_text":"Hello."}}),
+                ]);
+            } else {
+                // The session just regained room for a previously released hold.
+                let voice = &mut c.game.binding.as_mut().unwrap().voice;
+                voice.clip = Some((voice.held.take().unwrap(), vec![1; 8_000]));
+            }
+            input.observe_release(&mut c.game, &mut c.player, next);
+            assert_eq!(c.player.jobs.next().is_some(), next == Some(owner));
+            if next != Some(owner) {
+                let mail = read(&c.game);
+                if returned {
+                    assert_eq!(record(&mail, 2, "done")["code"], "stale_source");
+                } else {
+                    assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_non_interrupting_press_must_start_after_playback() {
+    // The speaker drained at 60 ms, before the first native down at 70.
+    // Either observer can establish that the key was still up after drain.
+    for (native_up, game_up, accepted) in [(50, 40, false), (65, 40, true), (50, 65, true)] {
+        let mut c = Client::open(json!({"stt":STT,"tts":TTS,"interrupt_response":false}));
+        c.arm();
+        let at = |ms| c.sample.unwrap().before + Duration::from_millis(ms);
+        let (end, lo, hi) = (at(60), at(native_up), at(70));
+        c.game.binding.as_mut().unwrap().voice.last_sound = Some(end);
+        c.send(c.report(1, game_up, 110));
+        c.game.claim_talk_key(Some(lo), hi, None).unwrap();
+        assert_eq!(c.game.accept_press(&mut c.player).unwrap(), accepted);
+        if !accepted {
+            let result = record(&c.step(), 1, "done");
+            assert_eq!(result["code"], "busy");
+            assert_eq!(result["field"], "playback");
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_short_mac_capture_at_the_limit_notifies_without_submitting() {
+    use boubou_runtime::audio::MIN_TURN_SAMPLES;
+    for samples in [0, MIN_TURN_SAMPLES - 1, MIN_TURN_SAMPLES] {
+        let mut c = Client::open(json!({"stt":STT}));
+        c.arm();
+        c.hold(1, 30);
+        if let Some(pcm) = crate::macos::Input::limited(&mut c.game, samples) {
+            c.game.commit(c.player.session(), pcm).unwrap();
+        }
+        let mail = c.step();
+        let records = mail["records"].as_array().unwrap();
+        assert_eq!(records[0]["type"] == "capture_limit", samples > 0);
+        if samples < MIN_TURN_SAMPLES {
+            assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
+            assert!(c.player.jobs.next().is_none());
+        } else {
+            assert!(matches!(c.player.job().1, Work::Recognize(..)));
+        }
+    }
+}

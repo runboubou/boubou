@@ -157,27 +157,37 @@ fn a_tool_update_respects_deletes_without_pulling_the_next_utterance_forward() {
 
 #[test]
 fn a_later_delete_does_not_jump_a_queued_explicit_request() {
-    let (d, stt) = pending_automatic_reply();
-    let recognized = d.finish(&stt, ResultPart::Transcript("first".into(), None));
-    let id = &transcript(&recognized);
-    let (old, Work::Count(_)) = d.job() else {
-        panic!()
-    };
-    d.submit("other", reply(json!({})));
-    d.send(Command::Delete {
-        item_id: id.clone(),
-        after: None,
-    });
-    assert!(
-        d.send(update(json!({"tools":[],"tool_choice":"none"})))
-            .is_empty()
-    );
-    assert!(old.cancelled());
-    updated(&d.count(15));
-    let (_, prompt) = d.generate();
-    assert_eq!(contents(&prompt), ["first"]);
-    assert!(prompt.tools.is_empty());
-    assert_eq!(&deleted(&d.cancel()), id);
+    for other in [reply(json!({})), record("second")] {
+        let (d, stt) = pending_automatic_reply();
+        let recognized = d.finish(&stt, ResultPart::Transcript("first".into(), None));
+        let id = &transcript(&recognized);
+        let (old, Work::Count(_)) = d.job() else {
+            panic!()
+        };
+        let write = matches!(other, Command::Record { .. });
+        d.submit("other", other);
+        d.send(Command::Delete {
+            item_id: id.clone(),
+            after: write.then(|| d.session.position()),
+        });
+        assert!(
+            d.send(update(json!({"tools":[],"tool_choice":"none"})))
+                .is_empty()
+        );
+        assert!(old.cancelled());
+        updated(&d.count(15));
+        let (auto, prompt) = d.generate();
+        assert_eq!(contents(&prompt), ["first"]);
+        assert!(prompt.tools.is_empty());
+        let events = d.finish(&auto, ResultPart::Failed);
+        if write {
+            let events = d.count(10);
+            recorded(&events);
+            assert_eq!(error(&events), ("stale_position", "after"));
+        } else {
+            assert_eq!(&deleted(&events), id);
+        }
+    }
 }
 
 #[test]
@@ -562,4 +572,66 @@ fn a_stale_commit_cannot_block_an_earlier_automatic_reply_on_recount() {
     let (_, prompt) = d.generate();
     assert_eq!(contents(&prompt), ["first"]);
     assert!(prompt.tools.is_empty());
+}
+
+#[test]
+fn withdrawing_tools_does_not_let_a_later_delete_discard_a_guarded_clip() {
+    let (d, first) = pending_automatic_reply();
+    let item_id = transcript(&d.finish(&first, ResultPart::Transcript("first".into(), None)));
+    let (old, _) = d.job();
+    d.append(vec![7; WINDOW * 2]);
+    check(&d, VAD.1);
+    d.send(Command::Commit {
+        after: Some(d.session.position()),
+    });
+    d.send(Command::Delete {
+        item_id,
+        after: None,
+    });
+    assert!(
+        d.send(update(json!({"tools":[],"tool_choice":"none"})))
+            .is_empty()
+    );
+    assert!(old.cancelled());
+    updated(&d.count(10));
+    committed(&d.count(20));
+}
+
+#[test]
+fn a_queued_manual_capture_charges_both_the_commit_and_the_samples() {
+    let (d, first) = pending_automatic_reply();
+    d.finish(&first, ResultPart::Transcript("first".into(), None));
+    let (old, _) = d.job();
+    d.append(vec![7; WINDOW * 2]);
+    check(&d, VAD.1);
+    let bytes = MAX_QUEUED_BYTES / 2;
+    d.session
+        .send_sized(
+            Some("x".repeat(bytes - 64)),
+            Command::Commit { after: None },
+            bytes,
+        )
+        .unwrap();
+
+    let check_room = |remaining| {
+        assert!(d.session.can_queue(remaining));
+        assert!(!d.session.can_queue(remaining + 1));
+    };
+    check_room(MAX_QUEUED_BYTES - bytes);
+
+    // A format change takes the samples before the earlier automatic reply runs.
+    let events = d.send(update(json!({"tools":[],"tool_choice":"none",
+        "audio":{"input":{"format":{"rate":24000}}}})));
+    committed(&events);
+    assert!(old.cancelled());
+    let remaining = MAX_QUEUED_BYTES - bytes - WINDOW * 2 * size_of::<i16>();
+    check_room(remaining);
+    updated(&d.count(10));
+    d.generate();
+    let (next, Work::Recognize(..)) = d.job() else {
+        panic!()
+    };
+    check_room(remaining);
+    transcript(&d.finish(&next, ResultPart::Transcript("second".into(), None)));
+    check_room(MAX_QUEUED_BYTES);
 }

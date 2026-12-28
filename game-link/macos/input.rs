@@ -157,7 +157,7 @@ impl Input {
         }) == Some(true)
     }
 
-    pub(crate) fn held(&self) -> bool {
+    fn held(&self) -> bool {
         self.mic.is_some()
     }
 
@@ -166,19 +166,28 @@ impl Input {
             game.show_mic(None);
             game.unspoken();
         }
-        *self = Self::default();
+        // A refused press can leave the previous transcript eligible.
+        // Keep its owner until the grant itself ends.
+        *self = Self {
+            grant: self.grant.filter(|_| game.takes_speech()),
+            ..Self::default()
+        };
     }
 
     fn finish(&mut self, game: &mut Game, limited: bool) -> Option<Vec<i16>> {
         let mic = self.mic.take()?;
         game.show_mic(None);
-        let pcm = mic.release();
+        Self::captured(game, mic.release(), limited)
+    }
+
+    fn captured(game: &mut Game, pcm: Vec<i16>, limited: bool) -> Option<Vec<i16>> {
+        // Zero also signals a failed close. A valid short clip still reached the limit.
+        if limited && !pcm.is_empty() {
+            game.capture_limit();
+        }
         if pcm.len() < MIN_TURN_SAMPLES {
             game.unspoken();
             return None;
-        }
-        if limited {
-            game.capture_limit();
         }
         Some(pcm)
     }
@@ -192,36 +201,47 @@ impl Input {
         if let Some((_, _, until)) = self.grant {
             game.fence_expired_key(now, Some(until));
         }
-        game.check_desktop_key_clock();
-        if game.take_key_reset() || !game.takes_speech() {
-            self.discard(game);
-            return Ok(None);
-        }
         let mut down = false;
         let mut instant = 0;
         let observed = game.talk_until().and_then(|(app, button, until)| {
-            if !game.direct_input() {
-                return None;
-            }
             let key = quartz(button)?;
             let owner = identity(app, |id, program| {
                 // SAFETY: synchronous check with borrowed strings and writable output fields.
                 unsafe { bou_button(id, program, key, &mut down, &mut instant) }
             })?;
-            (owner != 0 && Instant::now() < until).then_some((owner, button, until))
+            (owner != 0 && Instant::now() < until).then_some((owner, button, down, instant))
         });
-        let Some((owner, button, until)) = observed else {
-            if self.grant.is_some() {
-                game.revoke_key();
-            }
+        self.tick(game, host, observed, now)
+    }
+
+    fn tick(
+        &mut self,
+        game: &mut Game,
+        host: &mut impl Host,
+        observed: Option<(u64, Button, bool, u64)>,
+        now: Instant,
+    ) -> Result<Option<Vec<i16>>> {
+        let sampled = Instant::now();
+        // Revoke before a waiting clip or a returned transcript can enter Session.
+        // Only act on the sample after reading pause, key changes and Stop.
+        if let Some((app, key, _)) = self.grant
+            && observed.is_none_or(|(owner, button, ..)| app != owner || key != button)
+        {
+            game.revoke_key();
+        }
+        game.tick_with(host, self.held())?;
+        game.check_desktop_key_clock();
+        let reset = game.take_key_reset();
+        let (Some((owner, button, down, instant)), Some((_, _, until))) =
+            (observed, game.talk_until())
+        else {
             self.discard(game);
             return Ok(None);
         };
-        if self
-            .grant
-            .is_some_and(|(app, key, _)| app != owner || key != button)
-        {
+        if !game.direct_input() {
             game.revoke_key();
+        }
+        if reset || !game.takes_speech() {
             self.discard(game);
             return Ok(None);
         }
@@ -235,7 +255,7 @@ impl Input {
             return Ok(self.finish(game, false));
         }
         let Some(up) = self.up else { return Ok(None) };
-        let (press, started) = *self.down.get_or_insert_with(|| (Instant::now(), instant));
+        let (press, started) = *self.down.get_or_insert((sampled, instant));
         if let Some(mic) = &self.mic {
             // SAFETY: the handle lives through this call on the sole polling thread.
             let state = unsafe { bou_mic_poll(mic.0.as_ptr(), instant) };
@@ -278,5 +298,22 @@ impl Input {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+impl Input {
+    pub(crate) fn limited(game: &mut Game, samples: usize) -> Option<Vec<i16>> {
+        Self::captured(game, vec![1; samples], true)
+    }
+
+    pub(crate) fn observe_release(
+        &mut self,
+        game: &mut Game,
+        host: &mut impl Host,
+        owner: Option<u64>,
+    ) {
+        let observed = owner.map(|owner| (owner, game.talk_until().unwrap().1, false, 0));
+        self.tick(game, host, observed, Instant::now()).unwrap();
     }
 }

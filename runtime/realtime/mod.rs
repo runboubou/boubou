@@ -409,7 +409,7 @@ impl State {
                 self.clear_audio();
                 self.emit(id, Output::Cleared);
             }
-            Command::Commit { .. } => self.manual(id, at, prior),
+            Command::Commit { .. } => self.manual(id, at, prior, bytes),
             Command::Transcribe(pcm) => {
                 let defaults = prior.unwrap_or(&self.settings);
                 match audio::clip(pcm, defaults.input_rate) {

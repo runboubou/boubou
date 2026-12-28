@@ -347,6 +347,32 @@ fn leading_symbols_survive_a_full_drain_without_invalidating_dependent_work() {
 }
 
 #[test]
+fn a_late_stop_on_one_item_does_not_mark_the_reply_it_invalidates() {
+    for (announced, retry) in [(false, false), (false, true), (true, true)] {
+        let d = Driver::with_stop_note();
+        let first = played(&d, 48_000);
+        let (job, _) = d.begin(json!({"user_text":"second"}));
+        if announced {
+            d.read(&job, "Not heard.");
+        }
+        d.send(Command::Playback {
+            item_id: first,
+            heard: Heard::Millis(0),
+            stopped: Some(true),
+        });
+        if !announced {
+            assert!(job.cancelled());
+        }
+        if retry {
+            d.begin(json!({"output_modalities":["text"]}));
+            done(&d.send(stop(true)), Status::Cancelled);
+        }
+        let (_, prompt) = d.begin(json!({"user_text":"next"}));
+        assert_eq!(contents(&prompt), ["question", STOP_NOTE, "second", "next"]);
+    }
+}
+
+#[test]
 fn cutting_an_old_answer_preserves_a_stop_on_the_current_question() {
     for stopped in [true, false] {
         let d = Driver::with_stop_note();
@@ -366,6 +392,50 @@ fn cutting_an_old_answer_preserves_a_stop_on_the_current_question() {
         assert_eq!(messages[2], "second");
         assert_eq!(messages[3] == STOP_NOTE, stopped);
         assert_eq!(messages.last(), Some(&"next"));
+    }
+}
+
+#[test]
+fn a_later_stop_skips_drained_audio_but_reaches_the_device_queue() {
+    for mode in ["completed", "failed", "queued"] {
+        let d = Driver::with_stop_note();
+        let (generation, _) = d.begin(json!({"user_text":"first"}));
+        let (voice, item) = d.read(&generation, "Unfinished.");
+        d.finish(&voice, ResultPart::Pcm(vec![1; 2400]));
+        if mode == "failed" {
+            let result = d.finish(&voice, ResultPart::Failed);
+            assert_eq!(done(&result, Status::SpeechFailed("inference_failed")), "");
+        } else {
+            done(&d.finish(&voice, ResultPart::Spoken), Status::Completed);
+        }
+        if mode == "queued" {
+            d.send(report(&item, Heard::Queued));
+        }
+        d.session
+            .0
+            .borrow_mut()
+            .history
+            .playback
+            .get_mut(&item)
+            .unwrap()
+            .until = Some(Instant::now());
+
+        let (job, _) = d.begin(json!({"user_text":"second"}));
+        d.read(&job, "Never heard.");
+        if mode == "failed" {
+            d.send(stop(false));
+        }
+        d.send(stop(true));
+        if mode != "failed" {
+            d.send(report(&item, Heard::Millis(0)));
+        }
+        let (_, prompt) = d.begin(json!({"user_text":"next"}));
+        let mut expected = vec!["first"];
+        if mode == "queued" {
+            expected.push(STOP_NOTE);
+        }
+        expected.extend(["second", STOP_NOTE, "next"]);
+        assert_eq!(contents(&prompt), expected, "{mode}");
     }
 }
 

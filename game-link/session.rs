@@ -97,10 +97,7 @@ impl Live {
     fn poll(&mut self, game: &mut Game, input: &mut Input) -> Result<()> {
         let direct = game.direct_input();
         game.offer_desktop_voice(|app| direct && Input::available(app));
-        game.tick_with(self, input.held())?;
-        if game.linked()
-            && let Some(pcm) = input.poll(game, self)?
-        {
+        if let Some(pcm) = input.poll(game, self)? {
             game.commit(&self.session, pcm)?;
         }
         Ok(())

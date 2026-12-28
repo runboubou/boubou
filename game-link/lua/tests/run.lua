@@ -368,6 +368,30 @@ local function announcement()
     assert(line.conversation == "none" and not line.after)
 end
 
+local function inheritedOptions()
+    local b = mailbox()
+    local config = setmetatable({ game = "projectzomboid", llm = "test" },
+        { __index = { interrupt_response = false } })
+    local link = BouBou.open(config)
+    b.step = link.tick
+    assert(b:start().interrupt_response == false)
+    local private = { conversation = "none", output_modalities = { "text" } }
+    local input = { { type = "message", role = "user", content = { { type = "input_text", text = "ask" } } } }
+    assert(link.reply(setmetatable({ input = input }, { __index = private })))
+    assert(link.say("private", setmetatable({}, { __index = private })))
+    local guarded = { __index = { after = "old" } }
+    assert(link.reply(setmetatable({ user_text = "delayed" }, guarded)))
+    assert(link.say("delayed", setmetatable({}, guarded)))
+    local stale, err = link.say("stale", setmetatable({}, { __index = { source = {} } }))
+    assert(not stale and err == "stale_source")
+    local records = b:app().records
+    for i = 1, 2 do
+        local r = records[i].response
+        assert(r.conversation == "none" and not r.after and r.output_modalities[1] == "text")
+        assert(records[i + 2].response.after == "old")
+    end
+end
+
 local function batchedPositions()
     local b, link = session()
     local first = assert(link.record({ user_text = "first" }))
@@ -409,6 +433,7 @@ local function committedBeforeStop()
     for _, options in ipairs({
         { user_text = "private", conversation = "none" },
         setmetatable({ user_text = "private" }, { __index = { conversation = "none" } }),
+        setmetatable({ user_text = "private" }, { __index = { background = true } }),
         { user_text = "private", type = "reply" }
     }) do
         options.source = press
@@ -659,6 +684,7 @@ invalidButton()
 shortInterval()
 foreground()
 announcement()
+inheritedOptions()
 batchedPositions()
 committedBeforeStop()
 stalePress()

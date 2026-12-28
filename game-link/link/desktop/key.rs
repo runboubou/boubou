@@ -115,7 +115,7 @@ pub(crate) struct Matcher {
     last: Option<Sample>,
     cutoff: Option<Instant>,
     reports: VecDeque<Report>,
-    /// Keep the native edge time even if the game reports the press later.
+    /// Earliest possible press for the playback overlap check.
     claimed: Option<(u64, Instant)>,
     invalidated: bool,
     /// Two reports matched one press since the last `arm`, for the trace.
@@ -168,7 +168,7 @@ impl Matcher {
         }
     }
 
-    /// The report sequence and the start used by the native recorder.
+    /// The report sequence and earliest possible press.
     #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(crate) fn take_claimed(&mut self) -> Option<(u64, Instant)> {
         self.claimed.take()
@@ -297,7 +297,9 @@ impl Matcher {
             }
         }
         let report = self.reports.remove(found?)?;
-        self.claimed = Some((report.s, hi));
+        // Either up observation can rule out overlap with earlier sound.
+        // The recorder still starts at the first confirmed down.
+        self.claimed = Some((report.s, lo.max(report.up.0)));
         Some(report.at.1.max(hi))
     }
 

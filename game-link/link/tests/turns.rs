@@ -816,3 +816,49 @@ fn refusing_an_impossible_token_limit_keeps_the_current_answer_and_returns_its_r
     assert_eq!(answer["text"], "Partial.");
     assert!(answer.get("calls").is_none());
 }
+
+#[test]
+fn background_timeout_races_cancellation_in_both_queues_and_during_count() {
+    for stop in [false, true] {
+        for delay in [999, 1000] {
+            let mut c = Client::open(json!({"llm":LLM}));
+            let job = |seq| {
+                json!({"seq":seq,"type":"reply","background":true,"timeout_ms":1000,
+                "response":{"conversation":"none","input":[{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":"Check."}]}]}})
+            };
+            // One running count, one waiting behind it, one still in the file queue.
+            let start = Instant::now();
+            c.write(&[job(1), job(2)]);
+            c.game.receive(start).unwrap();
+            c.step();
+            let (count, Work::Count(_)) = c.player.job() else {
+                panic!()
+            };
+            c.write(&[job(3)]);
+            c.game.receive(start).unwrap();
+            let mut records = vec![job(3)];
+            if stop {
+                c.cut = 3;
+            } else {
+                records.extend((1..=3).map(|n| json!({"seq":n+3,"type":"cancel","request":n})));
+            }
+            c.write(&records);
+            c.game
+                .receive(start + Duration::from_millis(delay))
+                .unwrap();
+            let mail = c.step();
+            assert!(count.cancelled());
+            for seq in 1..=3 {
+                let result = record(&mail, seq, "done");
+                if delay == 999 {
+                    assert_eq!(result["status"], "cancelled");
+                } else {
+                    assert_eq!(result["code"], "timeout");
+                    assert_eq!(result["field"], "timeout_ms");
+                }
+            }
+            assert!(c.player.jobs.next().is_none());
+        }
+    }
+}

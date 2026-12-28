@@ -339,8 +339,30 @@ local function check(frame, last, sent)
     end
 end
 
+-- pairs skips defaults supplied by __index. Resolve the public options once
+-- so the client and host see the same guards, isolation and output settings.
+local function resolve(t, fields)
+    if getmetatable(t) == nil then return t end
+    local copy = {}
+    for k, v in pairs(t) do copy[k] = v end
+    for _, k in ipairs(fields) do copy[k] = t[k] end
+    return copy
+end
+
+local openFields = {
+    "game", "llm", "tts", "stt", "llm_backend", "tts_backend", "stt_backend", "voice",
+    "language", "interrupt_response", "instructions", "stop_note", "context_budget",
+    "max_output_tokens", "temperature", "top_p", "reply_language", "truncation", "output_modalities"
+}
+local requestFields = {
+    "source", "background", "timeout_ms", "after", "conversation", "user_text", "item", "input",
+    "context", "say", "metadata", "tools", "tool_choice", "instructions", "max_output_tokens",
+    "temperature", "top_p", "reply_language", "output_modalities", "audio"
+}
+
 function BouBou.open(config, folder)
     local read, writer = files(folder)
+    config = resolve(config, openFields)
     local queueReplies = config.interrupt_response == false
     local setup, voice = ',"config":' .. json.encode(config), config.stt ~= nil
     local link = { state = { ready = false, status = "setup" } }
@@ -420,40 +442,45 @@ function BouBou.open(config, folder)
         return request
     end
 
-    function link.reply(options, memo)
-        if type(options) ~= "table" then return nil, "invalid_request" end
+    local function reply(t, memo, text)
+        if type(t) ~= "table" then return nil, "invalid_request" end
+        local opts = resolve(t, requestFields)
         local response = {}
-        for k, v in pairs(options) do
+        for k, v in pairs(opts) do
             if k == "tools" or k == "context" then v = list(v) end
             if k ~= "source" and k ~= "background" and k ~= "timeout_ms" then response[k] = v end
         end
+        if text then
+            response.say = text
+            if response.after == nil and response.conversation ~= "none" then
+                if opts.source ~= nil then
+                    if not s or opts.source ~= s.source then return nil, "stale_source" end
+                    response.after = opts.source.position
+                else
+                    response.after = (s and s.callbackPosition) or link.state.position
+                end
+                if not response.after then return nil, "no_position" end
+            end
+        end
         return submit({
             type = "reply", response = response,
-            background = options.background, timeout_ms = options.timeout_ms
-        }, options.source, memo)
+            background = opts.background, timeout_ms = opts.timeout_ms
+        }, opts.source, memo)
     end
 
-    function link.say(text, options, memo)
-        if type(text) ~= "string" or (options ~= nil and type(options) ~= "table") then
-            return nil, "invalid_request"
-        end
-        local response = {}
-        for k, v in pairs(options or {}) do response[k] = v end
-        response.say = text
-        if response.after == nil and response.conversation ~= "none" then
-            if response.source ~= nil then
-                if not s or response.source ~= s.source then return nil, "stale_source" end
-                response.after = response.source.position
-            else
-                response.after = (s and s.callbackPosition) or link.state.position
-            end
-            if not response.after then return nil, "no_position" end
-        end
-        return link.reply(response, memo)
+    function link.reply(opts, memo)
+        return reply(opts, memo)
+    end
+
+    function link.say(text, opts, memo)
+        if type(text) ~= "string" then return nil, "invalid_request" end
+        if opts == nil then opts = {} end
+        return reply(opts, memo, text)
     end
 
     function link.record(options, memo)
-        if type(options) ~= "table" or options.conversation ~= nil then return nil, "invalid_request" end
+        if type(options) ~= "table" then return nil, "invalid_request" end
+        options = resolve(options, requestFields)
         local command = { item = options.item, user_text = options.user_text, after = options.after }
         for k in pairs(options) do
             if k ~= "source" and command[k] == nil then return nil, "invalid_request" end

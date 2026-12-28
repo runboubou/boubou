@@ -220,8 +220,13 @@ impl State {
             self.history.truncate(&item_id, heard, stopped)
         {
             if changed {
-                if self.reply.as_ref().is_some_and(|r| r.uses_history) {
-                    self.cancel_reply(stopped);
+                if let Some(r) = self.reply.as_ref().filter(|r| r.uses_history) {
+                    // Only the corrected item was stopped. A separate global
+                    // Stop can still reach the invalidated, unheard answer.
+                    if r.settings.audio && r.text.is_empty() && r.turn == self.history.unanswered {
+                        self.history.paused_before_output = r.playback.target;
+                    }
+                    self.cancel_reply(false);
                 } else {
                     self.advance();
                 }
