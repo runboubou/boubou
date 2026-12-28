@@ -271,7 +271,11 @@ prefix separately from what the recognizer and the next answer say.
 ## Game Link
 
 On macOS and Windows, use [mailbox v2](../game-link/link/protocol.rs). Append one JSON
-message per line to `to_boubou.txt`. Put the same stage and optional backend
+message per line to `to_boubou.txt`. When compacting the file, keep all unacknowledged
+messages. On Windows, keep the file in place. `ReplaceFileW` can briefly change the
+path seen by the microphone permission check and interrupt a hold.
+
+Put the same stage and optional backend
 fields in `hello`. A ready `welcome` in `to_game.json`
 confirms the selection for that epoch. Start a new epoch to change it.
 Omit `voices` or send an empty object to use the model's default voice.
@@ -296,6 +300,8 @@ For held speech, select `stt` and either an LLM or app replies. Request
 `talk_key` and `named_key` in `hello`. Wait for `welcome.voice` to be true,
 name the button in `status.talk_key` and report presses with `key`. Release
 submits the audio. After a focus or device change, press again.
+If a reply begins without a speaker, it stays text-only. Playback can resume
+on the next reply. Losing the device during playback cuts the unheard audio.
 
 The game must have focus and the player must allow microphone access.
 On macOS, for a shared mailbox at `~/.boubou/apps/<id>`, the signed app bundle must

@@ -596,7 +596,7 @@ impl State {
     fn mark_stopped(&mut self) {
         let turn = match &self.reply {
             Some(r) if r.uses_history && r.settings.audio => r.turn,
-            None => self.history.queued_turn(),
+            None => self.history.stop_queued(),
             _ => None,
         };
         if let Some(turn) = turn {
@@ -1296,6 +1296,9 @@ impl State {
                             .waiting
                             .iter()
                             .take(at)
+                            .take_while(
+                                |i| !matches!(i, Input::Event(v) if v["type"] == "response.create"),
+                            )
                             .position(|i| i.targets_committed_item(&self.history))
                         {
                             return edit;

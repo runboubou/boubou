@@ -103,6 +103,9 @@ impl Reply {
     }
 }
 
+#[path = "../../engines/sentence.rs"]
+mod sentence;
+
 // A delta can end just before the whitespace that completes a sentence.
 // Keep that last character for the next scan, even across UTF-8 boundaries.
 #[derive(Default)]
@@ -116,9 +119,9 @@ impl Sentence {
         let mut rest = text[self.bytes..].chars().peekable();
         while let Some(c) = rest.next() {
             let end = self.bytes + c.len_utf8();
-            if matches!(c, '!' | '?' | '.' | '\n' | '。' | '！' | '？')
-                && let Some(next) = rest.peek()
-                && (next.is_whitespace() || matches!(c, '\n' | '。' | '！' | '？'))
+            if let Some(next) = rest.peek()
+                && (matches!(c, '\n' | '。' | '！' | '？')
+                    || next.is_whitespace() && sentence::ends_sentence(&text[..end]))
                 && !text[..self.bytes].trim().is_empty()
             {
                 return Some(end);

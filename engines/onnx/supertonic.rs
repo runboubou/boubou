@@ -37,11 +37,6 @@ const STYLE_TTL: [usize; 3] = [1, 50, 256];
 const STYLE_DP: [usize; 3] = [1, 8, 16];
 /// The 31 trained languages, then `na` for any other.
 use crate::protocol::SUPERTONIC_LANGUAGES as LANGUAGES;
-/// No sentence ends after these, as in the SDK's chunker.
-const ABBREVIATIONS: [&str; 19] = [
-    "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "Ph.D.", "etc.", "e.g.", "i.e.", "vs.",
-    "Inc.", "Ltd.", "Co.", "Corp.", "St.", "Ave.", "Blvd.",
-];
 /// Text ending in none of these gets a period.
 const ENDINGS: [char; 20] = [
     '.', '!', '?', ';', ':', ',', '\'', '"', ')', ']', '}', '…', '。', '」', '』', '】', '〉',
@@ -344,14 +339,7 @@ fn sentences(paragraph: &str) -> impl Iterator<Item = &str> {
     let mut start = 0;
     let mut sentences = Vec::new();
     for space in SPACE.find_iter(paragraph) {
-        let before = &paragraph[..space.start()];
-        let mut tail = before.chars().rev();
-        let initial = matches!((tail.next(), tail.next()), (Some('.'), Some('A'..='Z')))
-            && !tail.next().is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if before.ends_with(['.', '!', '?'])
-            && !initial
-            && !ABBREVIATIONS.iter().any(|&a| before.ends_with(a))
-        {
+        if crate::speech::sentence::ends_sentence(&paragraph[start..space.start()]) {
             sentences.push(&paragraph[start..space.start()]);
             start = space.end();
         }

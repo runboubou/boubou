@@ -162,6 +162,34 @@ fn a_tool_update_respects_deletes_without_pulling_the_next_utterance_forward() {
 }
 
 #[test]
+fn a_later_delete_does_not_jump_a_queued_explicit_request() {
+    let (d, stt) = pending_automatic_reply();
+    let recognized = d.finish(&stt, ResultPart::Transcript("first".into()));
+    let id = &find(
+        &recognized,
+        "conversation.item.input_audio_transcription.completed",
+    )["item_id"];
+    let (old, Work::Count(_)) = d.job() else {
+        panic!()
+    };
+    d.send(json!({"type":"response.create","event_id":"other"}));
+    d.send(json!({"type":"conversation.item.delete","item_id":id}));
+    assert!(
+        d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}))
+            .is_empty()
+    );
+    assert!(old.load(Ordering::Acquire));
+    find(&d.count(15), "session.updated");
+    let (_, prompt) = d.generate();
+    assert_eq!(contents(&prompt), ["first"]);
+    assert!(prompt.tools.is_empty());
+    assert_eq!(
+        &find(&d.cancel(), "conversation.item.deleted")["item_id"],
+        id
+    );
+}
+
+#[test]
 fn resending_unchanged_offers_does_not_restart_an_automatic_count() {
     let (d, stt) = pending_automatic_reply();
     d.finish(&stt, ResultPart::Transcript("first".into()));

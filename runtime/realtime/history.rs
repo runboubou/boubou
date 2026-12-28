@@ -169,9 +169,12 @@ impl History {
     }
 
     /// A completed reply can still be playing when a cancellation arrives.
-    pub fn queued_turn(&self) -> Option<u64> {
-        let last = self.items.last()?;
-        let end = last.playback.as_ref()?.until?;
+    pub fn stop_queued(&mut self) -> Option<u64> {
+        let last = self.items.last_mut()?;
+        let playback = last.playback.as_mut()?;
+        let end = playback.until?;
+        // A late zero offset can still prove the client never started playback.
+        playback.explicit_stop = true;
         (end > Instant::now()).then_some(last.turn)
     }
 
@@ -215,7 +218,7 @@ impl History {
         let unplayed = heard.is_empty();
         *transcript = heard.into();
         // A fast worker can finish the reply before playback even starts.
-        if stopped && latest && unplayed && until.is_some() {
+        if latest && unplayed && (playback.explicit_stop || (stopped && until.is_some())) {
             let turn = item.turn;
             self.stop_request(turn);
         }
@@ -228,6 +231,7 @@ impl History {
 pub(super) struct Playback {
     pub rate: u32,
     pub until: Option<Instant>,
+    explicit_stop: bool,
     pub samples: usize,
     pub sentences: Vec<(String, usize)>,
 }
@@ -237,6 +241,7 @@ impl Playback {
         Self {
             rate,
             until: None,
+            explicit_stop: false,
             samples: 0,
             sentences: Vec::new(),
         }

@@ -2,6 +2,8 @@
 //! continuous across decoder callbacks, including the final resampler tail.
 use crate::{resample, worker::Job};
 use anyhow::{Result, ensure};
+#[path = "sentence.rs"]
+pub(crate) mod sentence;
 
 pub fn pcm(job: &Job, samples: &[i16]) -> Result<()> {
     for frame in samples.chunks(1920) {
@@ -55,8 +57,14 @@ pub fn pieces(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
             .find_map(|(i, c)| {
                 let after = i + c.len_utf8();
                 ("。！？".contains(c)
-                    || ".!?".contains(c) && text[after..].starts_with(char::is_whitespace))
+                    || text[after..].starts_with(char::is_whitespace)
+                        && sentence::ends_sentence(&head[..after]))
                 .then_some(after)
+            })
+            .or_else(|| {
+                (head.ends_with(char::is_alphanumeric)
+                    && text[end..].starts_with(char::is_whitespace))
+                .then_some(end)
             })
             .or_else(|| {
                 head.char_indices().rev().find_map(|(i, c)| {
@@ -73,6 +81,18 @@ pub fn pieces(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bounded_passage_keeps_titles_and_list_markers_with_their_words() {
+        assert_eq!(
+            pieces("1. Ask Dr. J. Smith for help.", 19).collect::<Vec<_>>(),
+            ["1. Ask Dr. J. Smith", "for help."]
+        );
+        assert_eq!(
+            pieces("It was 5. Try again later.", 17).collect::<Vec<_>>(),
+            ["It was 5.", "Try again later."]
+        );
+    }
 
     #[test]
     fn bounded_passages_keep_every_word_and_the_final_syllable() {

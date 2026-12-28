@@ -51,15 +51,29 @@ impl Audio {
         if pcm.is_empty() {
             return;
         }
-        if let Some(item) = item {
-            self.items.push(item, pcm.len());
-        }
-        if !self.replying {
-            self.status = Some(DeliveryStatus::Completed);
-        }
-        if self.status != Some(DeliveryStatus::Failed) && self.speaker.is_none() {
+        if !self.replying && self.speaker.is_none() {
             // SAFETY: ownership of a non-null graph passes to Speaker.
             self.speaker = NonNull::new(unsafe { bou_speaker_new() }).map(Speaker);
+        }
+        self.schedule(&pcm, item);
+    }
+
+    fn schedule(&mut self, pcm: &[i16], item: Option<&str>) {
+        if !self.replying {
+            self.status = Some(if self.speaker.is_some() {
+                DeliveryStatus::Completed
+            } else {
+                DeliveryStatus::TextOnly
+            });
+        }
+        // If no speaker opened, the subtitle is the reply. Never start halfway
+        // through it or truncate its text as though playback had been cut.
+        if self.status == Some(DeliveryStatus::TextOnly) {
+            self.replying = true;
+            return;
+        }
+        if let Some(item) = item {
+            self.items.push(item, pcm.len());
         }
         let gap = self.speaker.as_ref().map_or(-1, |speaker| {
             // SAFETY: the graph owns its copy of the samples when this returns.
@@ -123,6 +137,19 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_without_a_speaker_keeps_its_caption_and_never_starts_midway() {
+        let mut audio = Audio::default();
+        audio.schedule(&[1; 480], Some("a"));
+        audio.play(vec![0; 480], Some("a"));
+        assert!(audio.speaker.is_none());
+        audio.finish();
+        assert!(!audio.playing());
+        assert!(audio.check().is_empty());
+        assert_eq!(audio.outcome(), DeliveryStatus::TextOnly);
+        assert!(audio.silence().unwrap().is_empty());
+    }
 
     #[test]
     fn route_loss_discards_the_tail_and_corrects_both_items_once() {

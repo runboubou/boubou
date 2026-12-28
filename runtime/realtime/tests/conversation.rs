@@ -121,6 +121,22 @@ fn heard(d: &Driver, item: &Value, ms: u64) {
 }
 
 #[test]
+fn a_list_marker_or_title_is_not_a_separate_speech_job() {
+    let d = Driver::new(Mode::Public, all());
+    let (generate, _) = d.begin(json!({}));
+    for delta in ["1.", " Ask Dr.", " J.", " Smith about 3.14.", " Next"] {
+        d.finish(&generate, ResultPart::Text(delta.into()));
+        if delta != " Next" {
+            d.idle();
+        }
+    }
+    let (_, Work::Speak(_, _, line)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(line, "1. Ask Dr. J. Smith about 3.14.");
+}
+
+#[test]
 fn a_sentence_can_play_before_generation_and_synthesis_end_without_replaying_a_tail() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}}}));
@@ -373,6 +389,12 @@ fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
         let (voice, item) = d.read(&g, "Not played.");
         d.finish(&voice, ResultPart::Pcm(vec![12; 24000]));
         done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        // A buffered client can be behind the estimated end of playback.
+        d.session.0.borrow_mut().history.items[1]
+            .playback
+            .as_mut()
+            .unwrap()
+            .until = Some(Instant::now());
         if let Some(event) = cancel {
             assert!(d.send(event).is_empty());
         }
