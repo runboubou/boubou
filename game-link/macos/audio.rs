@@ -51,9 +51,16 @@ impl Audio {
         if pcm.is_empty() {
             return;
         }
-        if !self.replying && self.speaker.is_none() {
-            // SAFETY: ownership of a non-null graph passes to Speaker.
-            self.speaker = NonNull::new(unsafe { bou_speaker_new() }).map(Speaker);
+        if !self.replying {
+            // The previous graph can disappear after the last poll. Only
+            // reopen once the previous reply has no pending corrections.
+            if self.pending() < 0 {
+                self.lost(0);
+            }
+            if self.speaker.is_none() && self.discarded == 0 {
+                // SAFETY: ownership of a non-null graph passes to Speaker.
+                self.speaker = NonNull::new(unsafe { bou_speaker_new() }).map(Speaker);
+            }
         }
         self.schedule(&pcm, item);
     }
@@ -106,8 +113,10 @@ impl Audio {
     }
 
     fn lost(&mut self, rejected: usize) {
-        self.status = Some(DeliveryStatus::Failed);
         self.discarded += rejected + self.clear();
+        if self.discarded != 0 {
+            self.status = Some(DeliveryStatus::Failed);
+        }
         self.speaker = None;
     }
 
@@ -149,6 +158,17 @@ mod tests {
         assert!(audio.check().is_empty());
         assert_eq!(audio.outcome(), DeliveryStatus::TextOnly);
         assert!(audio.silence().unwrap().is_empty());
+    }
+
+    #[test]
+    fn losing_an_idle_device_cannot_undo_a_completed_delivery() {
+        let mut audio = Audio {
+            status: Some(DeliveryStatus::Completed),
+            ..Audio::default()
+        };
+        audio.lost(0);
+        assert_eq!(audio.outcome(), DeliveryStatus::Completed);
+        assert!(audio.check().is_empty());
     }
 
     #[test]

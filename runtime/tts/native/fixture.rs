@@ -48,6 +48,12 @@ pub fn responding() -> Result<bool> {
             pipe.write_all(&header(job, IDLE))?;
             continue;
         }
+        if input == b"failed cancelled" {
+            pipe.read_exact(&mut request)?;
+            ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
+            pipe.write_all(&header(job, FAILED))?;
+            continue;
+        }
         if input.starts_with(b"reject") {
             pipe.write_all(&header(job, INVALID_INPUT))?;
             if input == b"reject cancelled" {

@@ -92,6 +92,12 @@ mod tests {
             pieces("It was 5. Try again later.", 17).collect::<Vec<_>>(),
             ["It was 5.", "Try again later."]
         );
+        assert_eq!(
+            pieces("1. First item.\n2. Second item and more.", 24).collect::<Vec<_>>(),
+            ["1. First item.", "2. Second item and more."]
+        );
+        assert!(sentence::ends_sentence("Call the devs."));
+        assert!(!sentence::ends_sentence("Red vs."));
     }
 
     #[test]

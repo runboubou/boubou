@@ -118,5 +118,10 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
     let mut dirty = Reading::begin(lease()?, b"reject dirty", &|| Ok(()))?;
     assert!(dirty.next_pcm(&|| Ok(())).is_err());
     assert!(!pool.loaded(model));
+
+    let mut failed = Reading::begin(lease()?, b"failed cancelled", &|| Ok(()))?;
+    let result = failed.next_pcm(&|| Err(crate::Cancelled.into()));
+    assert!(result.unwrap_err().is::<crate::Cancelled>());
+    assert!(!pool.loaded(model));
     Ok(())
 }

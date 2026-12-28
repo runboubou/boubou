@@ -172,6 +172,18 @@ fn audio_is_base64_only_on_the_wire_and_invalid_options_are_refused() {
                     "type",
                 ),
                 (
+                    r#"{"type":"response.create","event_id":"mine","session":{"tool_choice":"none"}}"#,
+                    "session",
+                ),
+                (
+                    r#"{"type":"response.create","tool_choice":"none"}"#,
+                    "tool_choice",
+                ),
+                (
+                    r#"{"type":"session.update","session":{"instructions":"new"},"tts_backend":"bad"}"#,
+                    "tts_backend",
+                ),
+                (
                     r#"{"type":"session.update","event_id":"mine","session":{"temperature":1,"temperature":0}}"#,
                     "session.temperature",
                 ),

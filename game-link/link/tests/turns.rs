@@ -246,6 +246,27 @@ fn only_a_deliberate_stop_cancels_the_unheard_request() {
 }
 
 #[test]
+fn cancelling_queued_playback_after_the_reply_reports_an_intentional_stop() {
+    let mut game = Game::new(vec![Reply {
+        tools: ALL,
+        text: "On my way.",
+        calls: &[],
+    }]);
+    game.turn("g1", 1, "Come here.");
+    game.step(0);
+    assert!(game.link.epoch.as_ref().unwrap().response.is_none());
+    game.append(json!({"t":"cancel","gen":2}));
+    game.link.read(&game.file, game.now);
+    let out = &mut game.link.out;
+    assert!(out.silence);
+    out.heard(vec![
+        json!({"type":"conversation.item.truncate","item_id":"a","audio_end_ms":0}),
+    ]);
+    assert_eq!(out.runner[0], gaps::cancel(true));
+    assert_eq!(out.runner[1]["type"], "conversation.item.truncate");
+}
+
+#[test]
 fn a_missing_cancel_acknowledgement_ends_the_link_without_another_request() {
     let mut game = Game::new(vec![text_reply("Discard.")]);
     game.ask("a");

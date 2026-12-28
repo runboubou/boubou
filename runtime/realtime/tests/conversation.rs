@@ -726,6 +726,33 @@ fn repeated_cancels_keep_only_the_latest_job_while_a_worker_is_busy() {
 }
 
 #[test]
+fn a_game_press_keeps_a_finished_caption_until_the_device_reports_a_cut() {
+    for cut in [false, true] {
+        let d = Driver::new(Mode::Game, all());
+        d.insert("question");
+        let (g, _) = d.begin(json!({}));
+        let (voice, item) = d.read(&g, "Alpha beta gamma delta.");
+        d.finish(&voice, ResultPart::Pcm(vec![88; 48000]));
+        done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        assert!(
+            d.send(json!({"type":"boubou.link.hold","event_id":"press"}))
+                .is_empty()
+        );
+        if cut {
+            heard(&d, &item, 1000);
+        }
+        d.insert("next");
+        let (_, p) = d.begin(json!({}));
+        let expected = if cut {
+            "Alpha beta"
+        } else {
+            "Alpha beta gamma delta."
+        };
+        assert_eq!(contents(&p), ["question", expected, "next"]);
+    }
+}
+
+#[test]
 fn an_app_line_queues_without_shortening_the_reply_still_playing() {
     let d = Driver::new(Mode::Game, all());
     let (g, _) = d.begin(json!({}));
@@ -736,6 +763,7 @@ fn an_app_line_queues_without_shortening_the_reply_still_playing() {
     let (voice, _) = d.job();
     d.finish(&voice, ResultPart::Pcm(vec![39; 24000]));
     done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    assert!(d.session.0.borrow().queued_until <= Instant::now());
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["Still playing."]);
 }

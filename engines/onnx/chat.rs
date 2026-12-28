@@ -355,15 +355,16 @@ fn han(c: char) -> bool {
 }
 
 /// Keep short clauses together so a one-word opener has enough context.
-/// The 256-byte limit only bounds grouping. It never truncates a sentence.
+/// Bound each normalized group so long paragraphs also get fresh decode budgets.
 fn sentences(text: &str, chinese: bool, homophones: &HashMap<char, char>) -> Result<Vec<String>> {
+    const GROUP_BYTES: usize = 256;
     let mut sentences = Vec::new();
     for line in text.lines() {
         let mut group = String::new();
         let mut period = false;
         for part in line.split_inclusive(|c: char| {
-            let end = c == '。' || period && c.is_whitespace();
-            period = c == '.';
+            let end = matches!(c, '。' | '！' | '？') || period && c.is_whitespace();
+            period = matches!(c, '.' | '!' | '?');
             end
         }) {
             let zh = chinese || part.contains(han);
@@ -376,10 +377,20 @@ fn sentences(text: &str, chinese: bool, homophones: &HashMap<char, char>) -> Res
             if !part.contains(char::is_alphabetic) {
                 continue;
             }
-            if !group.is_empty() && group.len() + part.len() > 256 {
+            if !group.is_empty() && group.len() + part.len() > GROUP_BYTES {
                 sentences.push(std::mem::take(&mut group));
             }
-            group.push_str(&part);
+            if part.len() <= GROUP_BYTES {
+                group.push_str(&part);
+            } else {
+                // clean() admits only ASCII and three-byte characters.
+                let width = if part.is_ascii() { 1 } else { 3 };
+                for piece in crate::speech::pieces(&part, GROUP_BYTES / width) {
+                    if piece.contains(char::is_alphabetic) {
+                        sentences.push(piece.to_owned());
+                    }
+                }
+            }
         }
         if !group.is_empty() {
             sentences.push(group);
@@ -597,6 +608,12 @@ mod tests {
             ["你好，世界。请说 Hello。"]
         );
         assert_eq!(
+            sentences("It is -5 degrees.")?[0]
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["it", "is", "minus", "five", "degrees."]
+        );
+        assert_eq!(
             sentences("2026年，下午3点15分，-5度，密码0142，折扣10.5%。")?,
             ["二零二六年，下午三点十五分，负五度，密码零一四二，折扣百分之十点五。"]
         );
@@ -604,6 +621,38 @@ mod tests {
         let parts = sentences(&long)?;
         assert!(parts.len() > 1);
         assert_eq!(parts.concat(), long);
+        Ok(())
+    }
+
+    #[test]
+    fn long_passages_keep_all_words_in_bounded_groups() -> Result<()> {
+        for (source, normalized) in [
+            ("Are you ready to go? ", "are you ready to go "),
+            ("Turn left! ", "turn left. "),
+            ("请往左边走！", "请往左边走。"),
+            ("Go ahead, then stop, ", "go ahead, then stop, "),
+            ("红色，蓝色，", "红色，蓝色，"),
+            ("a ", "a "),
+        ] {
+            let n = 4096 / source.chars().count();
+            let parts = sentences(&source.repeat(n), false, &HashMap::new())?;
+            assert!(parts.len() > 1, "{source}");
+            assert!(
+                parts
+                    .iter()
+                    .all(|s| s.len() <= 256 && s.contains(char::is_alphabetic))
+            );
+            if source.is_ascii() {
+                assert!(
+                    parts
+                        .join(" ")
+                        .split_whitespace()
+                        .eq(normalized.repeat(n).split_whitespace())
+                );
+            } else {
+                assert_eq!(parts.concat(), normalized.repeat(n));
+            }
+        }
         Ok(())
     }
 
@@ -718,10 +767,16 @@ mod tests {
         ]
         .into_iter();
         let mut tts = Synthesizer::load(|| Ok(std::fs::read(dir.join(names.next().unwrap()))?))?;
-        let error = tts
-            .synthesize(&"a ".repeat(2048), "en", || false)
-            .unwrap_err();
-        assert!(error.is::<InvalidInput>());
+        // A full-size reading can now be split. It must still be cancellable.
+        assert!(
+            tts.synthesize(&"a ".repeat(2048), "en", || true)?
+                .is_empty()
+        );
+        assert!(
+            tts.synthesize(&"a".repeat(4096), "en", || false)
+                .unwrap_err()
+                .is::<InvalidInput>()
+        );
         for (line, language) in [
             ("Hello, world.", "en-US"),
             ("请在下午3点15分到达车站。", "zh"),

@@ -299,7 +299,9 @@ An older status generation cannot restore a withdrawn offer or talk key.
 For held speech, select `stt` and either an LLM or app replies. Request
 `talk_key` and `named_key` in `hello`. Wait for `welcome.voice` to be true,
 name the button in `status.talk_key` and report presses with `key`. Release
-submits the audio. After a focus or device change, press again.
+to submit the audio. If the key is still down at 30 seconds, Windows submits
+the bounded recording and macOS discards it. Release before starting another
+turn. After a focus or device change, press again.
 If a reply begins without a speaker, it stays text-only. Playback can resume
 on the next reply. Losing the device during playback cuts the unheard audio.
 

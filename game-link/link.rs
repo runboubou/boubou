@@ -1810,6 +1810,10 @@ impl Epoch {
             }
             self.r#gen = r#gen;
             out.silence = true;
+            // An explicit stop can still cut queued playback after response.done.
+            if stopped && self.response.is_none() {
+                out.runner.push(gaps::cancel(true));
+            }
             self.cancel(stopped, out, now);
         }
     }

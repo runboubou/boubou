@@ -332,6 +332,24 @@ fn parse(text: &str, accepts_audio: bool) -> Result<Input, Value> {
     let Some(kind) = event["type"].as_str() else {
         return Err(invalid(&event, "type", "Send a JSON object with a type."));
     };
+    // An option outside the payload must not silently leave old tools or
+    // model settings in effect for a request the caller meant to restrict.
+    if matches!(kind, "session.update" | "response.create") {
+        let payload = if kind == "session.update" {
+            "session"
+        } else {
+            "response"
+        };
+        for key in event.as_object().unwrap().keys() {
+            if key != "type" && key != "event_id" && key != payload {
+                return Err(invalid(
+                    &event,
+                    key,
+                    "Put options inside the event payload.",
+                ));
+            }
+        }
+    }
     if kind != "input_audio_buffer.append" {
         return Ok(Input::Event(event));
     }

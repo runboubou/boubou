@@ -160,6 +160,7 @@ pub(super) fn prompts(tokenizer: &dyn Tokenizer, input: &str, lang: &str) -> Res
             })
             .collect()
     };
+    anyhow::ensure!(!text.trim().is_empty(), crate::worker::InvalidInput);
     let mut pending = vec![text];
     let mut chunks = Vec::new();
     while let Some(mut text) = pending.pop() {
@@ -276,6 +277,20 @@ mod tests {
             "the river is up, again, but the sheep have stayed on the hill beside the bridge."
         );
         assert_eq!(phonon(&tok, &"é".repeat(55))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_input_that_disappears_during_normalization() -> Result<()> {
+        let tok = tokenizer();
+        for (text, language) in [("()", "fr"), ("« »", "de"), ("¡¿", "es")] {
+            assert!(
+                prompts(&tok, text, language)
+                    .unwrap_err()
+                    .is::<crate::worker::InvalidInput>()
+            );
+        }
+        assert!(!prompts(&tok, "« Bonjour »", "fr")?[0].tokens.is_empty());
         Ok(())
     }
 

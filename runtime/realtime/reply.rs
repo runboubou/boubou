@@ -370,6 +370,14 @@ impl State {
                             .unwrap_or_else(|| r.playback.elapsed(Instant::now())),
                     );
                     r.playback.until = None;
+                } else if self.mode == Mode::Game
+                    && let Some(end) = &mut r.playback.until
+                {
+                    // After handoff the game host reports any unheard suffix.
+                    // A later press must not cut a finished caption or inherit
+                    // a playback estimate from a scripted line.
+                    self.queued_until = Instant::now();
+                    *end = self.queued_until;
                 }
                 self.emit(r.part("output_audio.done"));
                 let mut done = r.part("output_audio_transcript.done");

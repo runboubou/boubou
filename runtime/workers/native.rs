@@ -499,7 +499,13 @@ impl<'a> Job<'a> {
                     }
                     return Ok(None);
                 }
-                FAILED => bail!(InferenceError::Failed),
+                FAILED => {
+                    // A decoder can report failure while unwinding a cancellation.
+                    // Retire it either way, but preserve the caller's stop reason.
+                    return Err(
+                        cancelled.map_or_else(|| InferenceError::Failed.into(), |(error, _)| error)
+                    );
+                }
                 PROGRESS => continue,
                 size => {
                     let n = size as usize;

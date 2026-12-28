@@ -45,7 +45,7 @@ const SPOKEN: &str = "&and %percent +plus −minus =equals @at °degrees $dollar
 /// Currency, a whole number with optional thousands separators, decimals and
 /// an ordinal suffix.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([$€£])?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]+))?(?:(st|nd|rd|th)\b)?")
+    Regex::new(r"-?([$€£])?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]+))?(?:(st|nd|rd|th)\b)?")
         .unwrap()
 });
 
@@ -67,10 +67,9 @@ pub fn normalize(text: &str) -> String {
 /// Speaks one NUMBER match. `text` is the whole input, to tell a minus sign
 /// from a hyphen between words or numbers.
 fn number(text: &str, c: &Captures) -> String {
-    let before = &text[..c.get(0).unwrap().start()];
-    let minus = before
-        .strip_suffix('-')
-        .is_some_and(|b| !b.ends_with(char::is_alphanumeric));
+    let matched = c.get(0).unwrap();
+    let minus = matched.as_str().starts_with('-')
+        && !text[..matched.start()].ends_with(char::is_alphanumeric);
     let digits = c[2].replace(',', "");
     let mut words = match digits.parse() {
         Ok(n) if digits.len() == 1 || !digits.starts_with('0') => cardinal(n),
