@@ -1,6 +1,6 @@
 //! The gateway and the worker must decode the same reference samples.
 use anyhow::{Context, Result, ensure};
-use std::io::Read;
+use std::io::{Cursor, Read};
 
 pub(super) fn reader(wav: &[u8]) -> Result<hound::WavReader<impl Read + '_>> {
     const INVALID: &str = "Invalid reference WAV";
@@ -22,10 +22,24 @@ pub(super) fn reader(wav: &[u8]) -> Result<hound::WavReader<impl Read + '_>> {
         let chunk = &rest[..8 + size];
         match kind {
             b"fmt " => {
-                ensure!(format.is_none() && size >= 16, INVALID);
+                ensure!(format.is_none() && (16..=40).contains(&size), INVALID);
                 let frame = u16::from_le_bytes([payload[12], payload[13]]);
-                format = Some((chunk, frame));
+                let mut header = chunk.to_vec();
+                if payload.starts_with(&0xfffe_u16.to_le_bytes()) {
+                    ensure!(size == 40, INVALID);
+                    let bits = u16::from_le_bytes([payload[14], payload[15]]);
+                    let valid = u16::from_le_bytes([payload[18], payload[19]]);
+                    ensure!(valid <= bits, INVALID);
+                    // Extensible PCM is left-aligned. Have Hound read and scale
+                    // the full container instead of keeping its low bits.
+                    if payload[24..26] == 1_u16.to_le_bytes() {
+                        header[8 + 18..8 + 20].copy_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                format = Some((Cursor::new(header), frame));
             }
+            // A fact chunk must contain the sample count even if we do not use it.
+            b"fact" => ensure!(size >= 4, INVALID),
             b"data" => {
                 ensure!(format.is_some() && data.is_none(), INVALID);
                 data = Some(chunk);

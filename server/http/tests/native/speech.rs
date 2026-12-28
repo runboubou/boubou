@@ -67,6 +67,7 @@ fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
     invalid(&insert(wav.len(), b"LIST\x04\x00\x00\x00IN"));
     invalid(&insert(wav.len(), &wav[36..]));
     invalid(&insert(36, b"JUNK\x03\0\0\0ABC"));
+    invalid(&insert(36, b"fact\0\0\0\0"));
     // Two channels at half the rate still give three seconds, but need four bytes per frame.
     let mut wrong = wav.clone();
     wrong[22..24].copy_from_slice(&2_u16.to_le_bytes());
