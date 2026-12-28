@@ -18,7 +18,9 @@ use app::{App, Button};
 use boubou_runtime::platform::random_hex as token;
 use boubou_runtime::{
     models::catalog::Selection,
-    realtime::{Command, Event, Heard, Item, Output, Response, Session, Status, Target, Update},
+    realtime::{
+        Command, Event, Heard, Interrupt, Item, Output, Response, Session, Status, Target, Update,
+    },
 };
 use desktop::{Setup, Waiting};
 use finder::MailboxKind;

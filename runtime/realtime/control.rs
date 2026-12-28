@@ -1,6 +1,15 @@
 //! Control does not wait for recognition, prompt counts or a slow player.
 use super::*;
 
+impl Session {
+    pub fn interrupt(&self, cause: Interrupt) -> Result<()> {
+        let mut state = self.0.borrow_mut();
+        state.check_reader()?;
+        state.interrupt(Some(cause));
+        Ok(())
+    }
+}
+
 impl State {
     pub(super) fn cancel(
         &mut self,
@@ -9,7 +18,11 @@ impl State {
         stopped: bool,
     ) {
         let Some(target) = target else {
-            return self.interrupt(Some(stopped));
+            return self.interrupt(Some(if stopped {
+                Interrupt::Stop
+            } else {
+                Interrupt::Cancel
+            }));
         };
         if self.reply.as_ref().is_some_and(|r| match target {
             Target::Response(id) => r.info.id == *id,
@@ -82,11 +95,9 @@ impl State {
 
     /// Only an explicit command can cancel an independent clip. A speech
     /// start interrupts replies, regardless of what else is being transcribed.
-    pub(super) fn interrupt(&mut self, command: Option<bool>) {
-        let stopped = command == Some(true);
-        // An explicit interruption supersedes a prior turn even after
-        // playback drained. Idle detector activity leaves it alone.
-        let mut superseded = command.is_some() && self.history.turn != 0
+    pub(super) fn interrupt(&mut self, command: Option<Interrupt>) {
+        let stopped = command == Some(Interrupt::Stop);
+        let mut superseded = command == Some(Interrupt::NewInput) && self.history.turn != 0
             || self
                 .preparing
                 .as_ref()

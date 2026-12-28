@@ -289,7 +289,7 @@ impl Binding {
         let now = Instant::now();
         if std::mem::take(&mut self.stop) {
             self.cancel_presses(self.cut, now);
-            self.interrupt(host, true, now)?;
+            self.interrupt(host, Interrupt::Stop, now)?;
         }
         self.refresh_key(now)?;
         self.cancellations(host, now)?;
@@ -387,9 +387,10 @@ impl Binding {
     pub(super) fn interrupt(
         &mut self,
         host: &mut impl Host,
-        stopped: bool,
+        cause: Interrupt,
         now: Instant,
     ) -> Result<()> {
+        let stopped = cause == Interrupt::Stop;
         self.cut_playback(host, None, stopped)?;
         self.caption = None;
         self.dirty = true;
@@ -403,13 +404,7 @@ impl Binding {
                 self.cancelled(job.seq, now);
             }
         }
-        host.session().send(
-            None,
-            Command::Cancel {
-                target: None,
-                stopped: Some(stopped),
-            },
-        )
+        host.session().interrupt(cause)
     }
 
     fn valid_source(&self, source: Option<u64>) -> bool {
@@ -592,17 +587,7 @@ impl Binding {
                 }
                 if unguarded {
                     self.cancel_presses(seq - 1, now);
-                    // An idle question can still fail its token count. Only
-                    // interrupt when there is actual work to supersede.
-                    if !self.requests.audio.is_empty()
-                        || self
-                            .requests
-                            .active
-                            .values()
-                            .any(|f| !matches!(f.kind, Kind::Record))
-                    {
-                        self.interrupt(host, false, now)?;
-                    }
+                    self.interrupt(host, Interrupt::Cancel, now)?;
                     self.foreground = seq;
                 } else {
                     self.requests.yield_background(host.session())?;

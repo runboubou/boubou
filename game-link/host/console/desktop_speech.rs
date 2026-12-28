@@ -127,7 +127,10 @@ impl<S> Speech<S> {
     }
 
     pub(super) fn take_loss(&self) -> bool {
-        self.lost.swap(false, Ordering::Acquire) || self.grant.withdrawn()
+        // Discarding a single hold can itself make the key thread report
+        // Away. Only an active native grant can lose focus.
+        self.lost.swap(false, Ordering::Acquire) && self.grant.until().is_some()
+            || self.grant.withdrawn()
     }
 
     pub(super) fn tick(&mut self, talk: &mut impl Talk, now: Instant) -> Result<()> {

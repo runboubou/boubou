@@ -308,7 +308,7 @@ impl Game {
         // A newly matched physical press supersedes the old hold on the same grant.
         b.end_hold(now);
         b.cancel_presses(seq - 1, now);
-        b.interrupt(host, false, now)?;
+        b.interrupt(host, Interrupt::NewInput, now)?;
         if !b.usable(Instant::now()) || !b.voice.armed() {
             b.cancelled(seq, Instant::now());
             return Ok(false);

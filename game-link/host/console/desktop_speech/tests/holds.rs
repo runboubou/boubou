@@ -299,6 +299,14 @@ fn a_stray_second_press_preserves_the_grant_until_focus_is_lost() {
 }
 
 #[test]
+fn withdrawing_the_native_key_on_discard_is_not_a_focus_change() {
+    let mut rig = pressed(&[(100, 400)], &ALWAYS, 110);
+    rig.speech.discard(rig.base + ms(160));
+    rig.keyboard.borrow_mut().read_until(200);
+    assert!(!rig.speech.take_loss());
+}
+
+#[test]
 fn device_loss_reaches_the_mailbox_even_with_the_key_up() {
     let mut rig = pressed(&[(100, 400)], &ALWAYS, 110);
     rig.record(110, 410);
@@ -306,7 +314,7 @@ fn device_loss_reaches_the_mailbox_even_with_the_key_up() {
     let link = rig.keyboard.borrow().started.clone().unwrap().0;
     for (up, pending) in [(Up::Loss, None), (Up::Unknown, Some(true))] {
         let at = rig.base + ms(420);
-        let mut sample = Some(Sample {
+        let sample = Sample {
             eligible: pending.is_none(),
             away: false,
             down: false,
@@ -316,8 +324,20 @@ fn device_loss_reaches_the_mailbox_even_with_the_key_up() {
             up,
             before: at,
             after: at,
-        });
-        watch(|| sample.take(), |_| {}, &link);
+        };
+        // Windows announces existing devices on registration. The same
+        // evidence after the first eligible up sample is a real loss.
+        let mut first = Some(sample);
+        watch(|| first.take(), |_| {}, &link);
+        assert!(!rig.speech.take_loss());
+        let up = Sample {
+            eligible: true,
+            pending: None,
+            up: Up::Clean(at),
+            ..sample
+        };
+        let mut reads = [up, sample].into_iter();
+        watch(|| reads.next(), |_| {}, &link);
         assert!(rig.speech.take_loss());
         assert!(!rig.speech.take_loss());
     }

@@ -69,6 +69,17 @@ pub enum Target {
     Response(String),
 }
 
+/// Why a local client is ending prior output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// Yield to other work. Cancelling private work preserves the dialogue.
+    Cancel,
+    /// Confirmed new input supersedes a previous turn before words arrive.
+    NewInput,
+    /// An explicit stop can mark an unheard answer in history.
+    Stop,
+}
+
 /// Absolute position in the item's delivered audio, or a player that
 /// switched to captions before accepting its first frame.
 #[derive(Debug, Clone, Copy)]

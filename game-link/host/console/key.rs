@@ -331,9 +331,11 @@ pub(in crate::host) fn watch(
     let mut previous = None;
     while !link.gone.load(Ordering::Relaxed) {
         let Some(sample) = read() else { return };
-        // A device change may precede the end of a raw scan. A normal
-        // recovery barrier or an unmatched press has no such evidence.
-        if sample.up == Up::Loss || sample.pending == Some(true) {
+        // Raw registration announces existing devices. Count loss only
+        // after this key has been eligible, including a scan still in progress.
+        if !matches!(gate, Gate::Initial | Gate::Blocked { owes: false })
+            && (sample.up == Up::Loss || sample.pending == Some(true))
+        {
             link.lost.store(true, Ordering::Release);
         }
         if !gate.step(sample, previous, &mut |key| link.send(key)) {
