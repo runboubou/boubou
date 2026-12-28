@@ -16,18 +16,28 @@ import smoke_transcription_api as shared
 class SpeechSmoke(unittest.TestCase):
     def test_catalog_checks_the_default_voice_before_and_after_pull(self):
         for installed in (False, True):
-            binding = {"id": "xn", "default_voice": "alba", "voices": ["alba"],
+            binding = {"id": "xn", "default_voice": "alba", "voices": ["alba", "marius"],
                        "installed": installed, "loaded": False}
             offer = {"default_backend": "xn", "backends": [binding]}
             models = {smoke.POCKET: {"operations": {"speech": offer}}}
             alba = {"id": "alba", "name": "Alba", "installed": installed,
                     "languages": [{"code": "en", "title": "English"}]}
+            other = dict(alba, id="marius", name="Marius")
             with self.subTest(installed=installed), patch.object(shared, "file_models", return_value=models), \
-                 patch.object(shared, "json_response", return_value={"voices": [alba]}):
+                 patch.object(shared, "json_response", return_value={"voices": [alba, other]}):
                 smoke.check_catalog(1234, "key", installed=installed)
-                alba["installed"] = not installed
-                with self.assertRaises(smoke.SmokeError):
+                with patch.dict(alba, installed=not installed), self.assertRaises(smoke.SmokeError):
                     smoke.check_catalog(1234, "key", installed=installed)
+                with patch.dict(alba, extra=True), self.assertRaises(smoke.SmokeError):
+                    smoke.check_catalog(1234, "key", installed=installed)
+                with patch.dict(other, installed=0), self.assertRaises(smoke.SmokeError):
+                    smoke.check_catalog(1234, "key", installed=installed)
+                other["installed"] = not installed
+                if installed:
+                    smoke.check_catalog(1234, "key", installed=True)
+                else:
+                    with self.assertRaises(smoke.SmokeError):
+                        smoke.check_catalog(1234, "key", installed=False)
 
     def test_speech_lifecycle_checks_native_files_and_warm_restart(self):
         events = []

@@ -68,10 +68,11 @@ def check_catalog(port, key, *, installed, stt=None, explicit=False):
             "unexpected Pocket binding or initial state")
     query = f"model={POCKET}" + (f"&backend={backend}" if explicit else "")
     voices = shared.json_response(port, "GET", f"/v1/audio/voices?{query}", 200, key, backend=backend)["voices"]
-    require([v["id"] for v in voices] == bindings[0]["voices"], "unexpected voice catalog")
-    alba = next(v for v in voices if v["id"] == "alba")
-    require(alba.get("name") == "Alba" and alba.get("installed") is installed
-            and alba.get("languages") == [{"code": "en", "title": "English"}],
+    require([v["id"] for v in voices] == bindings[0]["voices"]
+            and all(type(v.get("installed")) is bool for v in voices)
+            and any(v["installed"] for v in voices) is installed, "unexpected voice catalog")
+    require({"id": "alba", "name": "Alba", "installed": installed,
+             "languages": [{"code": "en", "title": "English"}]} in voices,
             "unexpected Alba metadata or installation state")
     return backend
 
