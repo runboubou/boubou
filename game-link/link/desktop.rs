@@ -47,16 +47,18 @@ impl Setup {
         }
         let models =
             Selection::resolve(stages).map_err(|e| json!({"code":e.code,"field":e.field}))?;
-        if models.stt.is_some() {
-            settings["audio"]["input"] =
-                json!({"turn_detection":null,"format":{"type":"audio/pcm","rate":16000}});
-            if let Some(language) = language {
-                settings["audio"]["input"]["transcription"]["language"] = language;
-            }
-        } else if language.is_some() {
+        if models.stt.is_none() && language.is_some() {
             return Err(invalid("language"));
         }
-        let update = Update::try_from(settings).map_err(invalid)?;
+        let language = match language {
+            None | Some(Value::Null) => None,
+            Some(Value::String(code)) => Some(code),
+            _ => return Err(invalid("audio.input.transcription.language")),
+        };
+        let mut update = Update::try_from(settings).map_err(invalid)?;
+        if models.stt.is_some() {
+            update.set_manual_input_16khz(language);
+        }
         let models = Session::validate(models, &update).map_err(|e| {
             let field = match e.field {
                 "audio.input.transcription.language" => "language",

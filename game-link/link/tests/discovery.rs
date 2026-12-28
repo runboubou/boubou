@@ -258,6 +258,14 @@ fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loadi
             "language",
         ),
         (
+            json!({"game":"reader","stt":STT,"language":7,"instructions":false}),
+            "audio.input.transcription.language",
+        ),
+        (
+            json!({"game":"reader","stt":STT,"language":"zz","max_output_tokens":1}),
+            "language",
+        ),
+        (
             json!({"game":"reader","stt":STT,"max_output_tokens":1}),
             "llm",
         ),

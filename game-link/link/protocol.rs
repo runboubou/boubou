@@ -1,5 +1,6 @@
 //! One single-line snapshot per direction. Only a new, coherent publication renews a lease.
 use super::app::Button;
+use boubou_runtime::realtime::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, ser::CharEscape};
 use std::{
@@ -67,6 +68,35 @@ pub(super) enum Request {
         request: u64,
     },
     Report(super::report::Report),
+}
+
+/// The file envelope rejects an ineligible background request before reporting
+/// errors inside the response, even when both are malformed.
+pub(super) fn reply(
+    raw: Value,
+    source: Option<u64>,
+    background: bool,
+    timeout_ms: Option<u64>,
+) -> Result<Response, &'static str> {
+    if background
+        && (source.is_some()
+            || raw["conversation"] != "none"
+            || raw
+                .get("tools")
+                .is_some_and(|v| v.as_array().is_none_or(|t| !t.is_empty()))
+            || raw
+                .get("tool_choice")
+                .is_some_and(|v| v != "none" && v != "auto")
+            || raw
+                .get("output_modalities")
+                .is_some_and(|v| *v != json!(["text"])))
+    {
+        return Err("background");
+    }
+    if timeout_ms.is_some_and(|ms| !background || !(1..=MAX).contains(&ms)) {
+        return Err("timeout_ms");
+    }
+    Response::try_from(raw)
 }
 
 fn open(path: &Path) -> io::Result<File> {

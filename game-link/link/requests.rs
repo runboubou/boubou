@@ -460,16 +460,12 @@ impl Binding {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
-                let raw = match (user_text, item) {
-                    (Some(text), None) => {
-                        json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
-                    }
-                    (None, Some(item)) => item,
-                    _ => {
-                        return reject(self, refusal("invalid_request", "item"));
-                    }
+                let item = match (user_text, item) {
+                    (Some(text), None) => Item::user_text(text),
+                    (None, Some(item)) => Item::try_from(item),
+                    _ => Err("item"),
                 };
-                let item = match Item::try_from(raw) {
+                let item = match item {
                     Ok(item) => item,
                     Err(field) => {
                         return reject(self, refusal("invalid_request", field));
@@ -504,27 +500,7 @@ impl Binding {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
-                let isolated = response["conversation"] == "none";
-                let unguarded = user && response.get("after").is_none();
-                if background
-                    && (!isolated
-                        || source.is_some()
-                        || response
-                            .get("tools")
-                            .is_some_and(|v| v.as_array().is_none_or(|t| !t.is_empty()))
-                        || response
-                            .get("tool_choice")
-                            .is_some_and(|choice| choice != "none" && choice != "auto")
-                        || response
-                            .get("output_modalities")
-                            .is_some_and(|m| *m != json!(["text"])))
-                {
-                    return reject(self, refusal("invalid_request", "background"));
-                }
-                if timeout_ms.is_some_and(|ms| !background || !(1..=MAX).contains(&ms)) {
-                    return reject(self, refusal("invalid_request", "timeout_ms"));
-                }
-                let response = match Response::try_from(response) {
+                let response = match protocol::reply(response, source, background, timeout_ms) {
                     Ok(response) => response,
                     Err(field) => {
                         return reject(self, refusal("invalid_request", field));
@@ -539,7 +515,7 @@ impl Binding {
                             refusal("unsupported_setting", "audio.output.format.rate"),
                         );
                     }
-                    Ok(rate) => isolated && rate.is_none(),
+                    Ok(rate) => response.is_isolated() && rate.is_none(),
                     Err(error) => {
                         return reject(
                             self,
@@ -579,13 +555,13 @@ impl Binding {
                     }
                     return Ok(());
                 }
-                if self.voice.held.is_some() && !unguarded && !private {
+                if self.voice.held.is_some() && !response.starts_turn() && !private {
                     return reject(self, refusal("busy", "response"));
                 }
                 if source.is_some() || user {
                     self.voice.source = None;
                 }
-                if unguarded {
+                if response.starts_turn() {
                     self.cancel_presses(seq - 1, now);
                     self.interrupt(host, Interrupt::Cancel, now)?;
                     self.foreground = seq;

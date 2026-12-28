@@ -9,12 +9,38 @@ fn all_stage_subsets_select_only_the_requested_models() {
                 config[name] = model.into();
             }
         }
+        if mask == 7 {
+            config["instructions"] = "Keep this out of the mailbox.".into();
+            config["language"] = "en".into();
+        }
         let mut c = Client::open(config.clone());
         let state = &c.step()["state"];
         for name in ["stt", "llm", "tts"] {
             assert_eq!(state["session"].get(name), config.get(name));
         }
-        assert!(state["session"].get("vad").is_none());
+        let session = state["session"].as_object().unwrap();
+        for key in session.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "stt"
+                        | "stt_backend"
+                        | "llm"
+                        | "llm_backend"
+                        | "tts"
+                        | "tts_backend"
+                        | "audio"
+                        | "context_budget"
+                        | "max_output_tokens"
+                        | "output_modalities"
+                        | "reply_language"
+                        | "temperature"
+                        | "top_p"
+                        | "truncation"
+                ),
+                "{key}"
+            );
+        }
         assert_eq!(state["voice"], mask & 1 != 0);
         assert_eq!(
             state["playback"],
@@ -22,8 +48,11 @@ fn all_stage_subsets_select_only_the_requested_models() {
         );
         if mask & 1 != 0 {
             let input = &state["session"]["audio"]["input"];
-            assert_eq!(input["format"]["rate"], 16000);
-            assert!(input["turn_detection"].is_null());
+            assert_eq!(
+                input,
+                &json!({"format":{"type":"audio/pcm","rate":16000},
+                "turn_detection":null,"transcription":{"language":config["language"]}})
+            );
         }
         if mask & 2 != 0 {
             assert_eq!(state["session"]["context_budget"]["total_tokens"], 8192);
@@ -377,6 +406,24 @@ fn a_refusal_cannot_consume_a_source_or_cut_independent_output() {
 }
 
 #[test]
+fn background_restrictions_and_timeout_precede_response_errors() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    for (seq, tools, timeout, field) in [
+        (1, json!([{}]), 0, "background"),
+        (2, json!([]), 0, "timeout_ms"),
+        (3, json!([]), 1000, "input"),
+    ] {
+        let mail = c.send(
+            json!({"seq":seq,"type":"reply","background":true,"timeout_ms":timeout,
+            "response":{"conversation":"none","input":[],"tools":tools}}),
+        );
+        let error = record(&mail, seq, "done");
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["field"], field);
+    }
+}
+
+#[test]
 fn a_foreground_record_preempts_an_isolated_job_and_explicit_audio_stays_private() {
     let mut c = Client::open(json!({"llm":LLM,"tts":TTS}));
     let isolated = json!({"conversation":"none","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Private."}]}],
@@ -647,6 +694,8 @@ fn a_file_refusal_blocks_a_bare_reply_even_if_the_older_record_finishes_later() 
     for new in [
         json!({"seq":2,"type":"record","user_text":"new","item":{"type":"function_exchange"}}),
         json!({"seq":2,"type":"record","user_text":"new","after":"stale"}),
+        json!({"seq":2,"type":"record","user_text":" "}),
+        json!({"seq":2,"type":"reply","response":{"user_text":null}}),
         json!({"seq":2,"type":"reply","response":{"user_text":" "}}),
         json!({"seq":2,"type":"reply","response":{"user_text":"new","audio":{"output":{"voice":"bad"}}}}),
     ] {

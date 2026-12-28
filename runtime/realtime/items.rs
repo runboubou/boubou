@@ -83,8 +83,17 @@ impl TryFrom<Value> for Item {
             _ => return Err("item.id"),
         };
         let body: Body = serde_json::from_value(raw).map_err(|_| "item")?;
-        let item = Self { id, body };
-        match &item.body {
+        Self { id, body }.checked()
+    }
+}
+
+impl Item {
+    pub fn user_text(text: String) -> Result<Self, &'static str> {
+        Self::user(id("item"), text, false).checked()
+    }
+
+    fn checked(self) -> Result<Self, &'static str> {
+        match &self.body {
             Body::Message { content, .. } if content[0].text().trim().is_empty() => {
                 return Err("item.content");
             }
@@ -102,16 +111,14 @@ impl TryFrom<Value> for Item {
                     return Err("item.items");
                 }
                 let mut messages = Vec::new();
-                item.render(&mut messages);
+                self.render(&mut messages);
                 crate::generation::validate_messages(&messages).map_err(|_| "item.items")?;
             }
             _ => (),
         }
-        Ok(item)
+        Ok(self)
     }
-}
 
-impl Item {
     /// Classify a rejected write before decoding. An ambiguous message may
     /// be a new question. A rejected tool result cannot be one.
     pub fn may_be_user_input(raw: &Value) -> bool {
@@ -253,6 +260,14 @@ pub struct Response {
 }
 
 impl Response {
+    pub fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    pub fn starts_turn(&self) -> bool {
+        self.user_text.is_some() && self.after.is_none()
+    }
+
     pub(super) fn needs_input(&self) -> bool {
         self.input.is_none()
             && self.user_text.is_none()

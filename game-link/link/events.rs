@@ -137,20 +137,9 @@ impl Binding {
                 if description.models.tts.is_some() {
                     self.playback = "idle";
                 }
-                let mut session = serde_json::to_value(description)?;
-                let fields = session.as_object_mut().unwrap();
-                for key in [
-                    "instructions",
-                    "tools",
-                    "tool_choice",
-                    "id",
-                    "type",
-                    "position",
-                    "vad",
-                    "vad_backend",
-                ] {
-                    fields.remove(key);
-                }
+                // Only the original selection excludes the implicit detector.
+                let mut session = self.setup.as_ref().unwrap().models.fields();
+                description.write_parameters(&mut session);
                 self.ready = Some(session);
                 self.out.configure(&self.load, &self.host, self.state());
                 self.dirty = true;

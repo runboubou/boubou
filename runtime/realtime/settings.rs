@@ -188,6 +188,19 @@ impl TryFrom<Value> for Update {
 }
 
 impl Update {
+    /// Use complete 16 kHz clips with no automatic turn detection.
+    pub fn set_manual_input_16khz(&mut self, language: Option<String>) {
+        self.0.retain(|edit| !matches!(edit, Setting::Input(_)));
+        self.0.insert(
+            0,
+            Setting::Input(InputEdit {
+                rate: Some(16_000),
+                language: Some(language),
+                detection: Some(None),
+            }),
+        );
+    }
+
     pub(super) fn parse(fields: Map<String, Value>, once: bool) -> Checked<Self> {
         let mut edits = Vec::new();
         for (key, value) in fields {
@@ -557,17 +570,11 @@ pub struct Description {
     pub(super) settings: Arc<Settings>,
 }
 
-impl Serialize for Description {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut session = self.models.fields();
+impl Description {
+    /// Effective generation and audio parameters, without identity, prompts or offers.
+    pub fn write_parameters(&self, session: &mut Value) {
         let s = &self.settings;
-        session["id"] = self.id.clone().into();
-        session["position"] = self.position.clone().into();
-        session["type"] = "realtime".into();
         if self.models.llm.is_some() {
-            session["instructions"] = s.instructions.as_ref().into();
-            session["tools"] = json!(s.tools.as_ref());
-            session["tool_choice"] = s.choice.clone();
             session["max_output_tokens"] =
                 s.budget.output.map_or_else(|| json!("inf"), Value::from);
             session["context_budget"] = json!({"total_tokens":s.budget.total});
@@ -588,6 +595,21 @@ impl Serialize for Description {
         }
         if let Some(voice) = s.voice {
             session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":s.output_rate},"voice":voice.voice,"speed":Speech::SPEED});
+        }
+    }
+}
+
+impl Serialize for Description {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut session = self.models.fields();
+        self.write_parameters(&mut session);
+        session["id"] = self.id.clone().into();
+        session["position"] = self.position.clone().into();
+        session["type"] = "realtime".into();
+        if self.models.llm.is_some() {
+            session["instructions"] = self.settings.instructions.as_ref().into();
+            session["tools"] = json!(self.settings.tools.as_ref());
+            session["tool_choice"] = self.settings.choice.clone();
         }
         session.serialize(serializer)
     }
