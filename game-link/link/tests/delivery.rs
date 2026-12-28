@@ -469,6 +469,13 @@ fn a_refused_playback_correction_retires_only_its_own_report() {
     assert!(record(&c.step(), 1, "input")["position"].is_string());
 }
 
+fn count_queued_record(c: &mut Client) -> Value {
+    // The previous tick may have spent its poll budget delivering Recorded.
+    // Give the session a turn to dispatch the next count.
+    c.step();
+    c.count()
+}
+
 #[test]
 fn a_full_session_keeps_the_suffix_and_a_targeted_cancel_still_passes() {
     let mut c = Client::open(json!({"llm":LLM}));
@@ -489,7 +496,7 @@ fn a_full_session_keeps_the_suffix_and_a_targeted_cancel_still_passes() {
     c.step();
     assert!(count.cancelled());
     for _ in 2..=90 {
-        mail = c.count();
+        mail = count_queued_record(&mut c);
     }
     assert_eq!(mail["through"], 91);
     assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
@@ -765,7 +772,7 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
             assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
         }
         for _ in 0..n {
-            c.count();
+            count_queued_record(&mut c);
         }
         c.step();
         if !cancel && !revoke {
