@@ -15,13 +15,16 @@ static void waitFor(double seconds) {
 
 // Feed the callback directly. The third packet starts after release
 // when a 40 ms gap separates it from the first two 20 ms packets.
-static void releaseAfterGap(bool gap) {
+static void releaseAfterGap(bool gap, size_t limit) {
     BouCapture *mic = [BouCapture new];
     mic->stopping = true; // No live queue to re-enqueue on.
-    mic->limit = 960;
+    mic->limit = limit;
     mic->samples = calloc(mic->limit, sizeof(int16_t));
     mic->began = mach_absolute_time() - [AVAudioTime hostTimeForSeconds:0.1];
-    mic->through = mic->began + [AVAudioTime hostTimeForSeconds:0.06];
+    mic->deadline = mic->began + [AVAudioTime hostTimeForSeconds:0.06];
+    require(!confirmDown(mic, mic->deadline - 1), "ended capture early");
+    require(confirmDown(mic, mic->deadline), "missed exact deadline");
+    require(confirmDown(mic, mach_absolute_time()) && mic->through == mic->deadline, "extended capture");
     for (int i = 0; i < 3; i++) {
         bool late = gap && i == 2;
         int16_t data[320];
@@ -33,7 +36,7 @@ static void releaseAfterGap(bool gap) {
     }
     int16_t output[960];
     size_t count = heldSamples(mic, output);
-    require(!mic->failed && count > 0 && (gap || count == 960), "lost a continuous hold");
+    require(!mic->failed && count > 0 && (gap || count == limit), "lost a continuous hold");
     for (size_t i = 0; i < count; i++) require(output[i] == 1, "captured post-release speech");
     require(mic->packet != 0, "missing capture progress");
     mic->packet -= [AVAudioTime hostTimeForSeconds:0.3];
@@ -42,8 +45,9 @@ static void releaseAfterGap(bool gap) {
 
 int main(void) {
     @autoreleasepool {
-        releaseAfterGap(false);
-        releaseAfterGap(true);
+        releaseAfterGap(false, 960);
+        releaseAfterGap(true, 960);
+        releaseAfterGap(false, 500); // The second packet crosses the cap. The third is too late.
         void *handle = bou_speaker_new();
         require(handle != NULL, "could not start the speaker");
         int16_t silence[480] = {0};

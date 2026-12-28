@@ -152,7 +152,7 @@ uint64_t bou_button(const char *bundle, const char *program, int key, bool *down
     uint32_t generation;
     int16_t *samples;
     size_t count, limit;
-    uint64_t earliest, latest, began;
+    uint64_t earliest, latest, began, deadline;
     _Atomic uint64_t through, packet;
     _Atomic bool failed, stopping;
 }
@@ -166,13 +166,13 @@ static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buff
                     UInt32 __unused packets, const AudioStreamPacketDescription *__unused descriptions) {
     BouCapture *mic = (__bridge BouCapture *)context;
     size_t count = buffer->mAudioDataByteSize / sizeof(int16_t);
-    if (!count || mic->failed) return;
+    if (!count || mic->failed || mic->count == mic->limit) return;
     uint64_t now = mach_absolute_time();
     uint64_t last = mic->through;
     uint64_t offset = [AVAudioTime hostTimeForSeconds:(double)mic->count / 16000];
     if (mic->generation != changes || stale(now, last) ||
         !(stamp->mFlags & kAudioTimeStampHostTimeValid) || stamp->mHostTime <= offset ||
-        buffer->mAudioDataByteSize % sizeof(int16_t) || count > mic->limit - mic->count) {
+        buffer->mAudioDataByteSize % sizeof(int16_t)) {
         mic->failed = true;
         if (!mic->stopping) AudioQueueStop(queue, false);
         return;
@@ -183,10 +183,13 @@ static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buff
     uint64_t origin = stamp->mHostTime - offset;
     if (!mic->count || origin < mic->earliest) mic->earliest = origin;
     if (origin > mic->latest) mic->latest = origin;
-    memcpy(mic->samples + mic->count, buffer->mAudioData, buffer->mAudioDataByteSize);
+    // The last packet can straddle the cap. Keep its prefix and the earlier audio.
+    count = MIN(count, mic->limit - mic->count);
+    memcpy(mic->samples + mic->count, buffer->mAudioData, count * sizeof(int16_t));
     mic->count += count;
     mic->packet = now;
-    if (!mic->stopping && AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr && !mic->stopping) {
+    if (mic->count < mic->limit && !mic->stopping &&
+        AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr && !mic->stopping) {
         mic->failed = true;
     }
 }
@@ -248,11 +251,12 @@ bool bou_mic_authorized(void) {
     }
 }
 
-void *bou_mic_new(size_t limit, uint64_t owner) {
+void *bou_mic_new(size_t limit, uint64_t owner, uint64_t pressed) {
     @autoreleasepool {
         if (denied) return NULL;
         BouCapture *mic = [BouCapture new];
         mic->began = mic->through = mach_absolute_time();
+        mic->deadline = pressed + [AVAudioTime hostTimeForSeconds:(double)limit / 16000];
         mic->device = defaultInput();
         mic->generation = owner >> 32;
         if (mic->generation != changes || mic->device == kAudioObjectUnknown) return NULL;
@@ -267,15 +271,21 @@ void *bou_mic_new(size_t limit, uint64_t owner) {
     }
 }
 
-// Called only for confirmed down observations. Trim the release buffer to the last one.
+// Called only for confirmed down observations. A late poll cannot extend the press.
+static bool confirmDown(BouCapture *mic, uint64_t instant) {
+    mic->through = MIN(instant, mic->deadline);
+    return instant >= mic->deadline;
+}
+
 int bou_mic_poll(void *handle, uint64_t instant) {
     @autoreleasepool {
         BouCapture *mic = (__bridge BouCapture *)handle;
         if (mic->failed || mic->generation != changes || mic->device != defaultInput() ||
             [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return -1;
-        mic->through = instant;
-        if (!mic->packet) return 0;
-        return receiving(mic) ? 1 : -1;
+        bool limit = confirmDown(mic, instant);
+        if (!mic->packet) return limit ? -1 : 0;
+        if (!receiving(mic)) return -1;
+        return limit ? 2 : 1;
     }
 }
 

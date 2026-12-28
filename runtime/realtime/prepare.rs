@@ -63,7 +63,15 @@ impl Plan {
         }
     }
 
-    fn prompt(&self, history: &History, skip: usize) -> Prompt {
+    fn trim_to(&self, history: &History, skip: usize) -> Option<usize> {
+        if !self.uses_history() || !self.settings.trim || matches!(self.change, Change::Update(_)) {
+            return None;
+        }
+        let protected = (!self.extra().is_some_and(Item::is_user)).then(|| history.answer_turn());
+        history.trim_to(skip, protected)
+    }
+
+    fn prompt(&self, history: &History, skip: usize) -> Option<Prompt> {
         let messages = if let Change::Reply(d) = &self.change
             && let Some(input) = &d.input
         {
@@ -77,7 +85,12 @@ impl Plan {
                 Change::Reply(d) => d.context.as_slice(),
                 _ => &[],
             };
-            history.messages(skip, context, self.extra())
+            history.messages(
+                skip,
+                context,
+                self.extra(),
+                self.settings.stop_note.as_deref(),
+            )?
         };
         let mut prompt = self.settings.prompt(messages);
         // A record asks for storage, not a generation. The worker's smallest
@@ -85,7 +98,7 @@ impl Plan {
         if matches!(self.change, Change::Record(_)) {
             prompt.max_tokens = 1;
         }
-        prompt
+        Some(prompt)
     }
 }
 
@@ -314,12 +327,21 @@ impl State {
         )
     }
 
-    fn prepare(&mut self, plan: Plan, skip: usize) {
+    fn prepare(&mut self, plan: Plan, mut skip: usize) {
         if self.stale(plan.after.as_deref()) {
             self.refuse(plan.request, "stale_position", "after");
             return;
         }
-        let prompt = plan.prompt(&self.history, skip);
+        let prompt = loop {
+            if let Some(prompt) = plan.prompt(&self.history, skip) {
+                break prompt;
+            }
+            let Some(next) = plan.trim_to(&self.history, skip) else {
+                let field = plan.field();
+                return self.refuse(plan.request, "input_too_long", field);
+            };
+            skip = next;
+        };
         match self.jobs.submit(Work::Count(prompt.clone())) {
             Ok(ticket) => {
                 self.preparing = Some(Preparation {
@@ -383,13 +405,7 @@ impl State {
             }
         }
         if !fits || (bytes > 0 && !self.history.fits(skip, bytes)) {
-            let protected =
-                (!plan.extra().is_some_and(Item::is_user)).then(|| self.history.answer_turn());
-            if plan.uses_history()
-                && plan.settings.trim
-                && !matches!(plan.change, Change::Update(_))
-                && let Some(next) = self.history.trim_to(skip, protected)
-            {
+            if let Some(next) = plan.trim_to(&self.history, skip) {
                 self.prepare(plan, next);
                 return Ok(());
             }

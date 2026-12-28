@@ -86,7 +86,7 @@ fn unsent(outcome: &Outcome) -> Option<String> {
         Outcome::Pending => return None,
         Outcome::Recording(recording) if recording.samples() >= TAP => return None,
         Outcome::Recording(_) => "Tap".into(),
-        Outcome::Empty(_) => "Silence".into(),
+        Outcome::Empty(..) => "Silence".into(),
         Outcome::Discarded(_, None) => "Cancelled".into(),
         Outcome::Discarded(_, Some(error)) => format!("{error:?}"),
     })
@@ -484,10 +484,11 @@ impl<H: Hands> Held<H> {
         if let Some(reason) = unsent(&outcome) {
             trace_unsent(&reason, self.hands.losses());
         }
-        // The hold finishes without a release only at the limit. The key must
-        // then go up before the next press.
-        let limited =
-            matches!(self.state, State::Holding(_)) && !matches!(outcome, Outcome::Discarded(..));
+        // A key-up stamped at or after the limit can already be in the queue.
+        let limited = outcome.reached_limit();
+        if limited && !permit.revoked() {
+            talk.capture_limit();
+        }
         if let Outcome::Recording(recording) = outcome
             && recording.samples() >= TAP
         {
@@ -502,7 +503,7 @@ impl<H: Hands> Held<H> {
             // A tap, digital silence, lost input or invalid timing sends nothing.
             permit.revoke();
         }
-        self.state = if limited {
+        self.state = if limited && matches!(self.state, State::Holding(_)) {
             State::Limited(press)
         } else {
             State::Idle

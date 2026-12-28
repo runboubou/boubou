@@ -270,6 +270,17 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
             value["request_id"] = id.as_str().into();
         }
         let mut frame = message(&mut value);
+        // A large request ID and previously accepted prompt can each fit
+        // separately. Confirm the update even if their echoes cannot coexist.
+        if frame.len() + 10 > MAX_UNSENT && value["type"] == "session.updated" {
+            value["session"].as_object_mut().unwrap().retain(|key, _| {
+                !matches!(
+                    key.as_str(),
+                    "instructions" | "stop_note" | "tools" | "tool_choice"
+                )
+            });
+            frame = Message::Text(value.to_string().into());
+        }
         // The terminal includes all final text and calls. Escaping can also
         // overflow the preceding copies of that text. Replace the whole batch.
         if frame.len() + 10 > MAX_UNSENT && value["type"] == "response.done" {

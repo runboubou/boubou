@@ -13,6 +13,9 @@ local now, paused, down, events, requests
 local function receive(event)
     events[#events + 1] = event
 end
+function link.onCaptureLimit(press)
+    receive({ type = "capture_limit", request = press.id })
+end
 function link.onTranscript(press, words, language)
     receive({ type = "transcript", request = press.id, text = words, language = language })
     if mode == "all" and link.current(press) then assert(link.reply({ source = press, user_text = words })) end

@@ -338,7 +338,7 @@ impl State {
             if event.request.is_some() || !matches!(event.kind, Output::Deleted { .. }) {
                 count += 1;
             }
-            bytes += event.feedback_bytes();
+            bytes += event.feedback_bytes(&self.settings);
             ensure!(
                 count < 256 && bytes < MAX_QUEUED_BYTES,
                 "Client stopped reading"
@@ -447,14 +447,7 @@ impl State {
                 item_id,
                 heard,
                 stopped,
-            } => {
-                self.playback(
-                    id,
-                    item_id,
-                    heard,
-                    stopped.or_else(|| self.speech.is_some().then_some(false)),
-                );
-            }
+            } => self.playback(id, item_id, heard, stopped.unwrap_or(false)),
             Command::Invalid { field, input } => {
                 if self.models.stt.is_some()
                     && matches!(input, InvalidInput::Append | InvalidInput::Commit)
@@ -504,11 +497,16 @@ impl State {
 impl Event {
     // A blocked reader can keep sending commands. Bound its correlated
     // feedback, including copied item contents and repeated request IDs.
-    fn feedback_bytes(&self) -> usize {
+    fn feedback_bytes(&self, current: &Arc<Settings>) -> usize {
         self.request.as_ref().map_or(0, String::len)
             + match &self.kind {
                 Output::Refused { field, .. } => field.len(),
                 Output::Recorded { item, .. } | Output::Retrieved(item) => item.bytes(),
+                // The active settings already belong to the session. Only a
+                // superseded snapshot keeps extra prompt data alive.
+                Output::Opened(s) | Output::Updated(s) if Arc::ptr_eq(&s.settings, current) => {
+                    s.id.len() + s.position.len()
+                }
                 Output::Opened(s) | Output::Updated(s) => serde_json::to_vec(s).unwrap().len(),
                 Output::Truncated { item_id, text, .. } => item_id.len() + text.len(),
                 Output::Transcript {

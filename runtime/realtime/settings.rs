@@ -53,6 +53,7 @@ impl Detection {
 #[derive(Debug)]
 enum Setting {
     Instructions(Arc<str>),
+    StopNote(Option<Arc<str>>),
     Tools(Arc<[Value]>),
     Choice(Value),
     Context(Option<u32>),
@@ -209,6 +210,12 @@ impl Update {
                 "instructions" => {
                     Setting::Instructions(value.as_str().ok_or("instructions")?.into())
                 }
+                "stop_note" if once => return Err("stop_note"),
+                "stop_note" => Setting::StopNote(match value {
+                    Value::Null => None,
+                    Value::String(s) => (!s.trim().is_empty()).then(|| s.into()),
+                    _ => return Err("stop_note"),
+                }),
                 "tools" => {
                     let Value::Array(tools) = value else {
                         return Err("tools");
@@ -401,6 +408,7 @@ fn rate(v: &Value) -> Option<Option<u32>> {
 #[derive(Clone, Debug)]
 pub(super) struct Settings {
     pub instructions: Arc<str>,
+    pub stop_note: Option<Arc<str>>,
     pub tools: Arc<[Value]>,
     pub choice: Value,
     pub budget: TokenBudget,
@@ -421,6 +429,7 @@ impl Settings {
         let (temperature, top_p) = models.llm.map(|b| b.default_sampling()).unwrap_or_default();
         Self {
             instructions: Arc::default(),
+            stop_note: None,
             tools: Arc::default(),
             choice: json!("auto"),
             budget: models.budget,
@@ -498,6 +507,7 @@ impl Settings {
                 }
                 _ if models.llm.is_none() => return Err("llm"),
                 Setting::Instructions(text) => self.instructions.clone_from(text),
+                Setting::StopNote(note) => self.stop_note.clone_from(note),
                 Setting::Tools(tools) => self.tools.clone_from(tools),
                 Setting::Choice(choice) => self.choice.clone_from(choice),
                 Setting::Limit(limit) => self.budget.output = *limit,
@@ -608,6 +618,7 @@ impl Serialize for Description {
         session["type"] = "realtime".into();
         if self.models.llm.is_some() {
             session["instructions"] = self.settings.instructions.as_ref().into();
+            session["stop_note"] = json!(self.settings.stop_note.as_deref());
             session["tools"] = json!(self.settings.tools.as_ref());
             session["tool_choice"] = self.settings.choice.clone();
         }

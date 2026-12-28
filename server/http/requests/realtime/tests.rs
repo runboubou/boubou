@@ -255,6 +255,14 @@ fn audio_is_base64_only_on_the_wire_and_invalid_options_are_refused() {
                 ),
                 (r#"{"type":"response.cancel","stopped":"yes"}"#, "stopped"),
                 (
+                    r#"{"type":"session.update","session":{"stop_note":true}}"#,
+                    "session.stop_note",
+                ),
+                (
+                    r#"{"type":"response.create","response":{"stop_note":"once"}}"#,
+                    "response.stop_note",
+                ),
+                (
                     r#"{"type":"conversation.item.truncate","item_id":"a","content_index":1,"audio_end_ms":0}"#,
                     "content_index",
                 ),
@@ -434,6 +442,92 @@ fn job(jobs: &Controller) -> (Job, Work) {
         assert!(Instant::now() < until, "missing worker request");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn a_large_id_and_a_prior_stop_note_cannot_overflow_the_update_receipt() {
+    session([("llm", "Qwen3.5-4B-Q4_K_M")], |client, jobs, opened| {
+        let large = "x".repeat(MAX_READY_MESSAGE - 64);
+        let edit = json!({"type":"session.update","session":{"stop_note":large}}).to_string();
+        assert!(edit.len() <= MAX_READY_MESSAGE);
+        say(client, &edit);
+        let (count, Work::Count(_)) = job(jobs) else {
+            panic!()
+        };
+        count.send(ResultPart::Count(Some(10)));
+        assert_eq!(
+            hear(client)["session"]["stop_note"].as_str(),
+            Some(large.as_str())
+        );
+        let next = json!({"type":"session.update","event_id":large,"session":{}}).to_string();
+        assert!(next.len() <= MAX_READY_MESSAGE);
+        say(client, &next);
+        let event = hear(client);
+        assert_eq!(event["type"], "session.updated");
+        assert_eq!(event["request_id"].as_str(), Some(large.as_str()));
+        assert_eq!(event["session"]["position"], opened["position"]);
+        assert!(event["session"].get("stop_note").is_none());
+        say(client, r#"{"type":"session.update","session":{}}"#);
+        assert_eq!(
+            hear(client)["session"]["stop_note"].as_str(),
+            Some(large.as_str())
+        );
+    });
+}
+
+#[test]
+fn a_stop_note_is_optional_session_text_and_only_affects_the_prompt() {
+    session(
+        [
+            ("llm", "Qwen3.5-4B-Q4_K_M"),
+            ("tts", "pocket-tts:english_2026-10"),
+        ],
+        |client, jobs, opened| {
+            assert!(opened["stop_note"].is_null());
+            for (question, note, expected) in [
+                ("one", json!("skipped"), vec!["one"]),
+                ("two", json!("replaced"), vec!["one", "replaced", "two"]),
+                ("three", Value::Null, vec!["one", "two", "three"]),
+            ] {
+                say(
+                    client,
+                    &json!({"type":"session.update","session":{"stop_note":note}}).to_string(),
+                );
+                let (count, Work::Count(_)) = job(jobs) else {
+                    panic!()
+                };
+                count.send(ResultPart::Count(Some(10)));
+                let event = hear(client);
+                assert_eq!(event["type"], "session.updated");
+                assert_eq!(event["session"]["stop_note"], note);
+                say(
+                    client,
+                    &json!({"type":"response.create","response":{"user_text":question}})
+                        .to_string(),
+                );
+                let (count, Work::Count(prompt)) = job(jobs) else {
+                    panic!()
+                };
+                assert_eq!(
+                    prompt.messages,
+                    expected
+                        .iter()
+                        .map(|s| json!({"role":"user","content":s}))
+                        .collect::<Vec<_>>()
+                );
+                count.send(ResultPart::Count(Some(10)));
+                let (generate, Work::Generate(actual)) = job(jobs) else {
+                    panic!()
+                };
+                assert_eq!(actual.messages, prompt.messages);
+                assert_eq!(hear(client)["type"], "conversation.item.created");
+                assert_eq!(hear(client)["type"], "response.created");
+                say(client, r#"{"type":"response.cancel","stopped":true}"#);
+                assert_eq!(hear(client)["response"]["status"], "cancelled");
+                assert!(generate.cancelled());
+            }
+        },
+    );
 }
 
 #[test]

@@ -748,11 +748,15 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
         }
         let samples = 320_000;
         assert!(!c.player.session.can_queue(samples * 2));
+        c.game.capture_limit();
         c.game
             .commit(c.player.session(), vec![10; samples])
             .unwrap();
         c.game.unspoken();
-        assert_eq!(c.step()["records"], json!([]));
+        let mail = c.step();
+        assert_eq!(mail["records"].as_array().unwrap().len(), 1);
+        assert_eq!(mail["records"][0]["type"], "capture_limit");
+        assert_eq!(mail["records"][0]["request"], 1);
         if revoke {
             c.game.revoke_key();
             assert_eq!(record(&c.step(), 1, "done")["status"], "cancelled");

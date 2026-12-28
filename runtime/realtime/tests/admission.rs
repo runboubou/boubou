@@ -238,7 +238,7 @@ fn cancelling_a_queued_request_and_duplicate_ids_never_target_the_running_genera
 
 #[test]
 fn cancelling_after_dispatch_keeps_the_record_and_announces_admission_exactly_once() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.submit("request", reply(json!({"user_text":"question"})));
     let (count, _) = d.job();
     count.send(ResultPart::Count(Some(20)));
@@ -271,7 +271,7 @@ fn cancelling_after_dispatch_keeps_the_record_and_announces_admission_exactly_on
     );
     d.insert("next");
     let (_, p) = d.begin(json!({}));
-    assert!(contents(&p)[1].contains("cancelled"));
+    assert_eq!(contents(&p)[1], STOP_NOTE);
 }
 
 #[test]
@@ -364,6 +364,20 @@ fn repeated_targeted_cancellations_replace_work_without_stale_output() {
         &d.finish(&g, ResultPart::Finished(Finish::Stop)),
         Status::Completed,
     );
+}
+
+#[test]
+fn a_pending_update_receipt_shares_current_settings_and_allows_control() {
+    let d = Driver::new(all());
+    let large = "x".repeat(MAX_QUEUED_BYTES / 2 - 64);
+    d.update(json!({"stop_note":large}));
+    d.session.send(Some(large), update(json!({}))).unwrap();
+    assert!(d.session.poll(false).unwrap().is_none());
+    d.session.send(None, stop(true)).unwrap();
+    assert!(matches!(
+        d.session.read().unwrap().unwrap().kind,
+        Output::Updated(_)
+    ));
 }
 
 #[test]
@@ -487,6 +501,25 @@ fn committed_deletions_and_new_words_report_the_same_resulting_position() {
 }
 
 #[test]
+fn repeated_stop_notes_cannot_expand_an_update_past_the_prompt_budget() {
+    let d = Driver::with_stop_note();
+    for question in ["first", "second"] {
+        d.begin(json!({"user_text":question}));
+        done(&d.send(stop(true)), Status::Cancelled);
+    }
+    d.insert("third");
+    let too_long = "x".repeat(crate::generation::MAX_PROMPT / 2 + 1);
+    let events = d.send(update(json!({"stop_note":too_long})));
+    assert_eq!(error(&events), ("input_too_long", "session.context_budget"));
+    d.idle();
+    let (_, prompt) = d.continuation();
+    assert_eq!(
+        contents(&prompt),
+        ["first", STOP_NOTE, "second", STOP_NOTE, "third"]
+    );
+}
+
+#[test]
 fn a_stop_during_count_marks_only_a_spoken_answer_to_the_pending_question() {
     for (options, stopped, marked) in [
         (json!({}), true, true),
@@ -500,7 +533,7 @@ fn a_stop_during_count_marks_only_a_spoken_answer_to_the_pending_question() {
             false,
         ),
     ] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         d.insert("first");
         d.submit("pending", reply(options));
         let (count, Work::Count(_)) = d.job() else {
@@ -517,7 +550,7 @@ fn a_stop_during_count_marks_only_a_spoken_answer_to_the_pending_question() {
         let (_, p) = d.begin(json!({"user_text":"next"}));
         let mut messages = contents(&p);
         if marked {
-            assert!(messages.remove(1).contains("cancelled"));
+            assert_eq!(messages.remove(1), STOP_NOTE);
         }
         assert_eq!(messages, ["first", "next"]);
     }

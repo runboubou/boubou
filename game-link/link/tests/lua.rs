@@ -229,11 +229,21 @@ fn held_speech_is_standalone_until_the_app_returns_an_eligible_source() {
             let mail = lua.host(&mut player);
             assert_ne!(mail["state"]["grant"], opening["state"]["grant"]);
             assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
+            lua.game.capture_limit();
             lua.game.commit(player.session(), vec![3; 16000]).unwrap();
             assert!(player.jobs.next().is_none());
             assert_eq!(lua.tick(300)["events"][0]["status"], "cancelled");
             assert_eq!(lua.app()["through"], 1);
             continue;
+        }
+        if mode == "stt" {
+            lua.game.capture_limit();
+            lua.host(&mut player);
+            assert_eq!(
+                lua.tick(275)["events"],
+                json!([{"type":"capture_limit","request":1}])
+            );
+            assert_eq!(lua.tick(280)["events"], json!([]));
         }
         lua.command("up");
         lua.game.commit(player.session(), vec![3; 16000]).unwrap();
@@ -246,7 +256,7 @@ fn held_speech_is_standalone_until_the_app_returns_an_eligible_source() {
         let app = lua.tick(300);
         assert_eq!(app["events"][0]["text"], "Hello.");
         assert_eq!(app["events"][0]["language"], "en");
-        assert_eq!(lua.app()["through"], 1);
+        assert_eq!(lua.app()["through"], if mode == "stt" { 2 } else { 1 });
         assert!(player.jobs.next().is_none());
         if mode == "stt" {
             assert_eq!(lua.app()["records"], json!([]));

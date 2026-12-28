@@ -179,7 +179,7 @@ impl State {
         request: Option<String>,
         item_id: String,
         heard: Heard,
-        stopped: Option<bool>,
+        stopped: bool,
     ) {
         let live = self
             .reply
@@ -206,7 +206,7 @@ impl State {
                     }
                     let (frames, ms) = r.playback.offset(heard).unwrap();
                     r.heard = Some((heard, frames));
-                    r.playback.explicit_stop |= stopped.unwrap_or(true);
+                    r.playback.explicit_stop |= stopped;
                     r.playback.queued = false;
                     (r.playback.heard(frames), ms, r.turn.is_none())
                 }
@@ -221,7 +221,7 @@ impl State {
         {
             if changed {
                 if self.reply.as_ref().is_some_and(|r| r.uses_history) {
-                    self.cancel_reply(stopped == Some(true));
+                    self.cancel_reply(stopped);
                 } else {
                     self.advance();
                 }

@@ -349,7 +349,7 @@ fn leading_symbols_survive_a_full_drain_without_invalidating_dependent_work() {
 #[test]
 fn cutting_an_old_answer_preserves_a_stop_on_the_current_question() {
     for stopped in [true, false] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         let first = played(&d, 48_000);
         d.send(report(&first, Heard::Queued));
         d.insert("second");
@@ -364,15 +364,29 @@ fn cutting_an_old_answer_preserves_a_stop_on_the_current_question() {
         let (_, prompt) = d.begin(json!({"user_text":"next"}));
         let messages = contents(&prompt);
         assert_eq!(messages[2], "second");
-        assert_eq!(messages[3].contains("cancelled"), stopped);
+        assert_eq!(messages[3] == STOP_NOTE, stopped);
         assert_eq!(messages.last(), Some(&"next"));
     }
 }
 
 #[test]
+fn correcting_the_offset_of_an_explicit_stop_preserves_its_intent() {
+    let d = Driver::with_stop_note();
+    let item_id = played(&d, 48000);
+    d.send(Command::Playback {
+        item_id: item_id.clone(),
+        heard: Heard::Millis(1000),
+        stopped: Some(true),
+    });
+    d.send(report(&item_id, Heard::Millis(0)));
+    let (_, prompt) = d.begin(json!({"user_text":"next"}));
+    assert_eq!(contents(&prompt), ["question", STOP_NOTE, "next"]);
+}
+
+#[test]
 fn stopping_before_or_after_final_device_offsets_marks_only_the_unheard_question() {
     for report_first in [true, false] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         let first = played(&d, 48000);
         d.send(report(&first, Heard::Queued));
         let second = d.send(reply(
@@ -400,7 +414,7 @@ fn stopping_before_or_after_final_device_offsets_marks_only_the_unheard_question
         d.insert("next");
         let (_, p) = d.begin(json!({}));
         assert_eq!(p.messages.len(), 3);
-        assert!(contents(&p)[1].contains("cancelled"));
+        assert_eq!(contents(&p)[1], STOP_NOTE);
     }
 }
 
@@ -434,7 +448,7 @@ fn cancelling_or_correcting_the_last_item_keeps_the_prior_playback_clock() {
 #[test]
 fn an_explicit_stop_after_a_detection_pause_before_pcm_marks_only_the_unheard_answer() {
     for (stop_all, mark) in [(true, true), (false, true), (false, false)] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         let (g, _) = d.begin(json!({"user_text":"first"}));
         let (_, item) = d.read(&g, "Not yet heard.");
         d.session.0.borrow_mut().interrupt(None);
@@ -450,7 +464,7 @@ fn an_explicit_stop_after_a_detection_pause_before_pcm_marks_only_the_unheard_an
         }
         let (_, prompt) = d.begin(json!({"user_text":"next"}));
         let words = contents(&prompt);
-        assert_eq!(words[1].contains("cancelled"), mark);
+        assert_eq!(words[1] == STOP_NOTE, mark);
         assert_eq!(words.last(), Some(&"next"));
     }
 }

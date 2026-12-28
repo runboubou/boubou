@@ -206,6 +206,10 @@ a reply and report playback. A larger message closes the connection with
 code 1009. Check `realtime.max_message_bytes` and `max_queued_bytes` in
 `GET /v1/capabilities`.
 
+If a `session.updated` reply would exceed the 4 MiB write buffer, it still
+confirms the update and its position. It omits the copies of `instructions`,
+`stop_note`, `tools` and `tool_choice`. The settings remain in effect.
+
 With `stt`, choose the activity detector and turn completion model
 independently. Add `vad=silero-vad:5&vad_backend=onnxruntime` to replace
 the built-in Earshot detector. Add `turn=smart-turn:3.2&turn_backend=onnxruntime`
@@ -319,18 +323,23 @@ characters.
   `conversation.item.truncate` with `item_id`, `content_index: 0` and the
   actual `audio_end_ms`, including zero for unplayed items. Use the delta's
   `sample_rate_hz`. Round partial milliseconds down and a full drain up.
-  A correction
-  can follow cancellation. Once another item has arrived, a playback position
-  alone updates the heard prefix without marking the request cancelled.
+  A correction can follow cancellation. A playback position alone updates
+  the heard prefix. Set `stopped: true` on the correction if it also
+  reports an explicit stop.
   Without a report BouBou estimates playback time. Within a sentence,
   the last whole word is an estimate. Committed user
-  input survives cancellation. Once a spoken reply is being prepared,
-  stopping it before hearing a word adds an English user-role note to the
-  prompt before the next question. The note is not a recorded message.
-  A direct retry skips the note. A stop while input is still
+  input survives cancellation. A stop while input is still
   being recognized prevents a reply without marking that input cancelled.
   Use `stopped: false` to cancel without marking the request. This is the
   default while the user is speaking.
+- **Optional stop wording.** BouBou adds no text by default. With an LLM,
+  set `session.stop_note` to the exact text you want before the next question
+  after an explicit stop of a spoken reply before any words were heard.
+  This user-role note appears only in the model prompt. It counts toward
+  the budget. A direct retry, a passive interruption, a text reply and a
+  reply with a heard prefix skip it. Each request uses its session setting
+  for all retained turns. Omit the field to keep it. Send `null` or a blank
+  string to clear it.
 - **Use tools.** Supply function definitions in `session.tools` or with one
   response. Set `tool_choice` to `"auto"`, `"none"`, `"required"` or a named
   function. Read completed `function_call` items only in `response.output`
@@ -443,7 +452,7 @@ at a time. Others report `busy`.
 
 Select any nonempty combination of `stt`, `llm` and `tts`. Each works alone.
 Optional fields are the matching `*_backend`, `voice`, `language` for
-recognition, `instructions`, `context_budget`, `max_output_tokens`,
+recognition, `instructions`, `stop_note`, `context_budget`, `max_output_tokens`,
 `temperature`, `top_p`, `truncation`, `reply_language` and
 `output_modalities`, with the same meanings as in Realtime.
 
@@ -515,9 +524,12 @@ it or, while `link.current(press)` holds, pass it once as `source` to `reply`,
 `say` or `record` within five seconds. A newer question retires an older
 source even with `after`. Recording a tool exchange alone leaves it intact.
 
-If the key is still down at 30 seconds, Windows submits
-the bounded recording and macOS discards it. Release before starting another
-turn. After a pause, focus or device change, press again.
+At 30 seconds of confirmed hold, macOS and Windows end capture and submit
+the valid clip once. The optional `onCaptureLimit(press)` callback runs
+before the transcript or failure, even if recognition must wait. Release
+before pressing again. Losing focus, access, timing or the device during
+capture discards the clip.
+
 If a reply begins without a speaker, it stays text-only. Playback can resume
 on the next reply. Losing the device during playback cuts the unheard audio.
 
@@ -548,7 +560,9 @@ line of ASCII JSON ending in a newline. Start it with `v`, `load`, `pub` and
    until the peer's `through` reaches it. Set your `through` to the last
    record received without a gap. This confirms receipt only. Results name
    your record in `request`. Send `reply`, `record`, `cancel`, `press` or
-   `report`. Expect `input`, `transcript`, `recorded`, `done` and `playback`.
+   `report`. Expect `input`, `capture_limit`, `transcript`, `recorded`, `done`
+   and `playback`. A `capture_limit` names the original press in `request`.
+   Keep waiting for its `transcript` or `done`.
 4. **Stop.** Raise `cut` to the last published `seq`. Never lower it.
 5. **Arm the key.** With `stt`, set `state.key` and increase `state.input`
    from 0 at first and after every pause or key change. Echo `state.grant`

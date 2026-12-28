@@ -43,10 +43,9 @@ impl Setup {
                 "interrupt_response" => {
                     interrupt_response = value.as_bool().ok_or_else(|| invalid(&name))?
                 }
-                "instructions" | "context_budget" | "max_output_tokens" | "temperature"
-                | "top_p" | "reply_language" | "truncation" | "output_modalities" => {
-                    settings[name] = value
-                }
+                "instructions" | "stop_note" | "context_budget" | "max_output_tokens"
+                | "temperature" | "top_p" | "reply_language" | "truncation"
+                | "output_modalities" => settings[name] = value,
                 _ => return Err(invalid("config")),
             }
         }

@@ -189,7 +189,7 @@ fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply
 
 #[test]
 fn a_new_transcript_ends_the_previous_pause_before_the_next_stop() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     manual(&d);
     d.insert("first");
     let (g, _) = d.begin(json!({}));
@@ -208,7 +208,7 @@ fn a_new_transcript_ends_the_previous_pause_before_the_next_stop() {
     let (_, p) = d.begin(json!({}));
     let messages = contents(&p);
     assert_eq!(&messages[..2], ["first", "second"]);
-    assert!(messages[2].contains("cancelled"));
+    assert_eq!(messages[2], STOP_NOTE);
     assert_eq!(messages[3], "third");
 }
 
@@ -359,7 +359,7 @@ fn failed_automatic_detection_does_not_block_a_committed_question_or_isolated_wo
 
 #[test]
 fn cancelling_one_response_keeps_the_next_non_interrupting_utterance() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.update(json!({"audio":{"input":{"turn_detection":{"type":"server_vad","interrupt_response":false}}}}));
     d.insert("first");
     d.begin(json!({}));
@@ -378,7 +378,7 @@ fn cancelling_one_response_keeps_the_next_non_interrupting_utterance() {
     let messages = contents(&p);
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[0], "first");
-    assert!(messages[1].contains("cancelled"));
+    assert_eq!(messages[1], STOP_NOTE);
     assert_eq!(messages[2], "next");
 }
 
@@ -445,7 +445,7 @@ fn utterance(d: &Driver, samples: usize) -> Vec<Event> {
 #[test]
 fn a_client_cancelling_during_speech_can_distinguish_a_stop_from_a_continuation() {
     for stopped in [false, true] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.0,"interrupt_response":false,"create_response":false}}}}));
         d.insert("first");
         d.begin(json!({}));
@@ -471,7 +471,7 @@ fn a_client_cancelling_during_speech_can_distinguish_a_stop_from_a_continuation(
 
 #[test]
 fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.5,"interrupt_response":true,"create_response":true}}}}));
     d.insert("still valid");
     d.begin(json!({}));
@@ -488,7 +488,7 @@ fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
     done(&d.send(stop(true)), Status::Cancelled);
     d.insert("next");
     let (_, p) = d.begin(json!({}));
-    assert!(contents(&p)[1].contains("cancelled"));
+    assert_eq!(contents(&p)[1], STOP_NOTE);
 }
 
 #[test]
@@ -889,7 +889,7 @@ fn automatic_generation_and_interruption_are_independent() {
 
 #[test]
 fn explicit_stop_marks_a_committed_automatic_question_waiting_on_new_offers() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.session.0.borrow_mut().commit(vec![1; 512], true).unwrap();
     let stt = recognition(&d, 512);
     d.finish(&stt, ResultPart::Transcript("question".into(), None));
@@ -902,7 +902,7 @@ fn explicit_stop_marks_a_committed_automatic_question_waiting_on_new_offers() {
     updated(&d.count(12));
     d.insert("next");
     let (_, p) = d.begin(json!({}));
-    assert!(contents(&p)[1].contains("cancelled"));
+    assert_eq!(contents(&p)[1], STOP_NOTE);
 }
 
 #[test]

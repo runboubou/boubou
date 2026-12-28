@@ -127,13 +127,28 @@ impl History {
         !std::mem::replace(&mut request.stopped, true)
     }
 
-    pub fn messages(&self, skip: usize, context: &[Item], extra: Option<&Item>) -> Vec<Value> {
+    pub fn messages(
+        &self,
+        skip: usize,
+        context: &[Item],
+        extra: Option<&Item>,
+        stop_note: Option<&str>,
+    ) -> Option<Vec<Value>> {
         let mut messages = Vec::new();
         let mut stopped = false;
-        let marker = || json!({"role":"user","content":"[The user cancelled this request before hearing a reply.]"});
+        // A settings change can repeat one long note across many old turns.
+        // Bound copies before the worker checks the exact encoded prompt.
+        let mut room = crate::generation::MAX_PROMPT;
+        let mut marker = |note: &str| {
+            room = room.checked_sub(note.len())?;
+            Some(json!({"role":"user","content":note}))
+        };
         for entry in &self.items[skip..] {
-            if stopped && entry.item.is_user() {
-                messages.push(marker());
+            if stopped
+                && entry.item.is_user()
+                && let Some(note) = stop_note
+            {
+                messages.push(marker(note)?);
             }
             entry.item.render(&mut messages);
             // Only dialogue can answer a question. A saved lookup and
@@ -142,13 +157,16 @@ impl History {
                 stopped = entry.stopped;
             }
         }
-        if stopped && extra.is_some_and(Item::is_user) {
-            messages.push(marker());
+        if stopped
+            && extra.is_some_and(Item::is_user)
+            && let Some(note) = stop_note
+        {
+            messages.push(marker(note)?);
         }
         for item in context.iter().chain(extra) {
             item.render(&mut messages);
         }
-        messages
+        Some(messages)
     }
 
     // Do not trim the question an operation is bound to, any part of its
@@ -204,7 +222,7 @@ impl History {
         &mut self,
         item_id: &str,
         heard: Heard,
-        stopped: Option<bool>,
+        stopped: bool,
     ) -> Option<(bool, String, u64, bool)> {
         let source = self.playback.get_mut(item_id)?;
         if source.samples == 0 && !matches!(heard, Heard::Samples(0) | Heard::Millis(0)) {
@@ -222,11 +240,10 @@ impl History {
             let (frames, ms) = source.offset(heard)?;
             (source.heard(frames), ms)
         };
-        let until = source.until.take();
+        source.until = None;
         source.paused = false;
         source.queued = false;
-        let last = self.items.last().is_some_and(|i| i.item.id == item_id);
-        let mark = source.explicit_stop || stopped.unwrap_or(last && until.is_some());
+        source.explicit_stop |= stopped;
         let target = source.target;
         let private = source.private;
         // A speech-only session has no dialogue copy. Its correction is
@@ -237,7 +254,7 @@ impl History {
             changed = entry.item.set_transcript(text.clone());
         }
         if !captions
-            && mark
+            && source.explicit_stop
             && text.is_empty()
             && let Some(turn) = target
         {

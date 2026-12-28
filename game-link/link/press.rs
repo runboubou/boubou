@@ -370,6 +370,15 @@ impl Game {
         }
     }
 
+    pub(crate) fn capture_limit(&mut self) {
+        if self.talk_until().is_some()
+            && let Some(b) = &mut self.binding
+            && let Some(seq) = b.voice.held
+        {
+            b.queue(seq, json!({"type":"capture_limit"}), Instant::now());
+        }
+    }
+
     pub(crate) fn commit(&mut self, session: &Session, pcm: Vec<i16>) -> Result<()> {
         if self.talk_until().is_none() {
             self.unspoken();

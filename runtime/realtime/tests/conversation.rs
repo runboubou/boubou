@@ -269,7 +269,7 @@ fn stopping_playback_rechecks_a_refused_settings_count_after_the_resize_settles(
 
 #[test]
 fn cancelling_after_playback_does_not_mark_a_heard_answer_as_unheard() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.insert("question");
     let (generate, _) = d.continuation();
     let (voice, item) = d.read(&generate, "Heard.");
@@ -321,8 +321,29 @@ fn queued_audio_corrections_invalidate_a_pending_count_and_rebuild_the_exact_nex
 }
 
 #[test]
-fn stopping_queued_speech_recounts_an_incoming_message_before_trimming_history() {
+fn a_stop_keeps_the_question_without_inventing_a_user_message() {
     let d = Driver::new(all());
+    d.begin(json!({"user_text":"first"}));
+    done(&d.send(stop(true)), Status::Cancelled);
+    let (_, prompt) = d.begin(json!({"user_text":"second"}));
+    assert_eq!(contents(&prompt), ["first", "second"]);
+}
+
+#[test]
+fn a_zero_playback_offset_alone_is_not_an_explicit_stop() {
+    let d = Driver::with_stop_note();
+    let (g, _) = d.begin(json!({"user_text":"first"}));
+    let (voice, item) = d.read(&g, "Not played.");
+    d.finish(&voice, ResultPart::Pcm(vec![1; 48000]));
+    done(&d.finish(&voice, ResultPart::Spoken), Status::Completed);
+    heard(&d, &item, 0);
+    let (_, prompt) = d.begin(json!({"user_text":"second"}));
+    assert_eq!(contents(&prompt), ["first", "second"]);
+}
+
+#[test]
+fn stopping_queued_speech_recounts_an_incoming_message_before_trimming_history() {
+    let d = Driver::with_stop_note();
     d.insert("original question");
     let (generate, _) = d.continuation();
     let (voice, _) = d.read(&generate, "Unheard.");
@@ -338,13 +359,13 @@ fn stopping_queued_speech_recounts_an_incoming_message_before_trimming_history()
     };
     let messages = contents(&prompt);
     assert_eq!(messages[0], "original question");
-    assert!(messages[1].contains("cancelled"));
+    assert_eq!(messages[1], STOP_NOTE);
     assert_eq!(messages[2], "next");
 }
 
 #[test]
 fn an_explicit_retry_after_a_stop_answers_the_original_request() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.insert("retry");
     d.continuation();
     done(&d.cancel(), Status::Cancelled);
@@ -363,7 +384,7 @@ fn an_explicit_retry_after_a_stop_answers_the_original_request() {
 #[test]
 fn a_later_stop_does_not_cancel_the_question_before_a_pause() {
     for (audio, counting) in [(false, false), (true, false), (false, true)] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         d.insert("first");
         let (g, _) = d.continuation();
         let (voice, _) = d.read(&g, "Unheard.");
@@ -387,14 +408,14 @@ fn a_later_stop_does_not_cancel_the_question_before_a_pause() {
         let messages = contents(&p);
         assert_eq!(&messages[..expected.len()], expected);
         assert_eq!(messages.len(), expected.len() + 1 + usize::from(audio));
-        assert_eq!(messages[expected.len()].contains("cancelled"), audio);
+        assert_eq!(messages[expected.len()] == STOP_NOTE, audio);
     }
 }
 
 #[test]
 fn a_global_stop_accounts_for_each_unheard_reply_in_the_player_queue() {
     for pause in [false, true] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         let mut items = vec![];
         for question in ["first", "second"] {
             d.insert(question);
@@ -414,15 +435,14 @@ fn a_global_stop_accounts_for_each_unheard_reply_in_the_player_queue() {
         d.insert("third");
         let (_, p) = d.continuation();
         let messages = contents(&p);
-        assert_eq!(messages.len(), 5);
-        assert!(messages[1].contains("cancelled") && messages[3].contains("cancelled"));
+        assert_eq!(messages, ["first", STOP_NOTE, "second", STOP_NOTE, "third"]);
     }
 }
 
 #[test]
 fn stopping_a_paused_reply_recounts_the_next_question_but_keeps_retries() {
     for retry in [false, true] {
-        let d = Driver::new(all());
+        let d = Driver::with_stop_note();
         d.insert("first");
         let (g, _) = d.continuation();
         let (voice, item) = d.read(&g, "Unheard.");
@@ -444,7 +464,7 @@ fn stopping_a_paused_reply_recounts_the_next_question_but_keeps_retries() {
             assert_eq!(messages, ["first"]);
         } else {
             assert_eq!(messages.len(), 3);
-            assert!(messages[1].contains("cancelled"));
+            assert_eq!(messages[1], STOP_NOTE);
         }
         for _ in 0..2 {
             heard(&d, &item, 0);
@@ -455,7 +475,7 @@ fn stopping_a_paused_reply_recounts_the_next_question_but_keeps_retries() {
 
 #[test]
 fn late_offset_after_cancellation_can_replace_the_estimate_but_never_add_unsent_text() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.insert("committed");
     let (generate, _) = d.continuation();
     let events = d.finish(
@@ -468,13 +488,12 @@ fn late_offset_after_cancellation_can_replace_the_estimate_but_never_add_unsent_
     d.finish(&voice, ResultPart::Spoken);
     done(&d.cancel(), Status::Cancelled);
     heard(&d, item, 0);
-    d.insert("follow-up");
-    assert!(
-        d.session.0.borrow().history.messages(0, &[], None)[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("cancelled")
-    );
+    d.send(record("follow-up"));
+    let (count, Work::Count(prompt)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(contents(&prompt), ["committed", STOP_NOTE, "follow-up"]);
+    recorded(&d.finish(&count, ResultPart::Count(Some(20))));
     heard(&d, item, 1000);
     let (_, p) = d.continuation();
     assert_eq!(contents(&p), ["committed", "First line.", "follow-up"]);

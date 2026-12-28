@@ -11,6 +11,7 @@ mod request;
 mod tools;
 
 const CONTEXT: u32 = 8192;
+const STOP_NOTE: &str = "前一个请求已取消。";
 
 macro_rules! one {
     ($events:expr, $pattern:pat => $value:expr) => {{
@@ -129,6 +130,12 @@ struct Driver {
 }
 
 impl Driver {
+    fn with_stop_note() -> Self {
+        let d = Self::new(all());
+        d.update(json!({"stop_note":STOP_NOTE}));
+        d
+    }
+
     fn new(selection: Selection) -> Self {
         let (session, controller) = test_support::controlled(selection);
         let driver = Self {

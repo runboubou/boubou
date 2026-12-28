@@ -322,7 +322,7 @@ local function check(frame, last, sent)
         valid(counter(event.request) and event.request > 0 and event.request <= sent)
         local kind = event.type
         valid(kind == "input" or kind == "done" or kind == "recorded"
-            or kind == "transcript" or kind == "playback")
+            or kind == "transcript" or kind == "playback" or kind == "capture_limit")
         if kind == "transcript" then
             valid(type(event.text) == "string" and (event.language == nil or type(event.language) == "string"))
         end
@@ -524,6 +524,11 @@ function BouBou.open(config, folder)
         if not request then return end
         if event.type == "input" then
             if link.onInput then link.onInput(request, event) end
+            return
+        elseif event.type == "capture_limit" then
+            if request.kind == "press" and link.current(request) and link.onCaptureLimit then
+                link.onCaptureLimit(request)
+            end
             return
         end
         -- Retire the entire proposal before app code can act, stop or throw.

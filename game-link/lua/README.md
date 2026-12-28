@@ -55,6 +55,10 @@ for a different model selection. Retire the old writer first.
   when ineligible. Report every change, including pauses
   between polls. After `state.armed`, a fresh up-to-down transition calls
   `remember()` once. Keep its result in the app as `press.state`.
+- At 30 seconds of confirmed hold, macOS and Windows submit the valid clip
+  once. Use `link.onCaptureLimit(press)` to show that recording ended.
+  Wait for the transcript or failure. Release the key before pressing again.
+  A lost grant or device still invalidates capture.
 - In `link.onTranscript(press, words, language)`, ignore the words or return them once
   with `source = press` to `link.record`, `link.reply` or `link.say`. The client
   checks the handle's binding and sends the original press number. A source
@@ -138,6 +142,10 @@ completion. Use it to check freshness. Stop cannot undo an effect.
   Stop and supersession suppress the old callback. A background job preempted
   by the host can still report `cancelled` through `onDone`. `link.stop()`
   cuts playback even after synthesis. Pause revokes capture separately.
+  BouBou adds no words to the prompt by default. Set `stop_note` in
+  `BouBou.open` to include your own text before the next question if the
+  player explicitly stopped a spoken reply before hearing a word. A direct
+  retry skips the note.
   Use `link.report()` only on an explicit request for a local report.
 - Submission returns a handle or `nil, reason`. An unpublished handle waits
   for room and gains `id` on first publication. `full` means the local queue

@@ -11,7 +11,7 @@ use std::{
     ffi::{CString, c_char, c_void},
     ptr::{self, NonNull},
     sync::LazyLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 unsafe extern "C" {
@@ -23,7 +23,7 @@ unsafe extern "C" {
         down: *mut bool,
         instant: *mut u64,
     ) -> u64;
-    fn bou_mic_new(limit: usize, owner: u64) -> *mut c_void;
+    fn bou_mic_new(limit: usize, owner: u64, pressed: u64) -> *mut c_void;
     fn bou_mic_authorized() -> bool;
     fn bou_mic_poll(mic: *mut c_void, instant: u64) -> i32;
     fn bou_mic_end(mic: *mut c_void, output: *mut i16) -> usize;
@@ -144,7 +144,7 @@ pub(crate) struct Input {
     grant: Option<(u64, Button, Instant)>,
     previous: Option<Instant>,
     up: Option<Instant>,
-    down: Option<Instant>,
+    down: Option<(Instant, u64)>,
     through: Option<Instant>,
     mic: Option<Microphone>,
 }
@@ -167,6 +167,20 @@ impl Input {
             game.unspoken();
         }
         *self = Self::default();
+    }
+
+    fn finish(&mut self, game: &mut Game, limited: bool) -> Option<Vec<i16>> {
+        let mic = self.mic.take()?;
+        game.show_mic(None);
+        let pcm = mic.release();
+        if pcm.len() < MIN_TURN_SAMPLES {
+            game.unspoken();
+            return None;
+        }
+        if limited {
+            game.capture_limit();
+        }
+        Some(pcm)
     }
 
     pub(crate) fn poll(
@@ -215,28 +229,24 @@ impl Input {
         if !down {
             self.up = Some(now);
             self.through = None;
-            if let Some(press) = self.down.take() {
+            if let Some((press, _)) = self.down.take() {
                 self.previous = Some(press);
             }
-            if let Some(mic) = self.mic.take() {
-                game.show_mic(None);
-                let pcm = mic.release();
-                if pcm.len() >= MIN_TURN_SAMPLES {
-                    return Ok(Some(pcm));
-                }
-                game.unspoken();
-            }
-            return Ok(None);
+            return Ok(self.finish(game, false));
         }
         let Some(up) = self.up else { return Ok(None) };
-        let press = *self.down.get_or_insert_with(Instant::now);
+        let (press, started) = *self.down.get_or_insert_with(|| (Instant::now(), instant));
         if let Some(mic) = &self.mic {
             // SAFETY: the handle lives through this call on the sole polling thread.
             let state = unsafe { bou_mic_poll(mic.0.as_ptr(), instant) };
-            let limit = Duration::from_millis(MAX_TURN_SAMPLES as u64 / 16);
-            if state < 0 || now.saturating_duration_since(press) >= limit {
+            if state < 0 {
                 game.revoke_key();
                 self.discard(game);
+            } else if state == 2 {
+                // Finish once. Only an observed key-up can arm a new press.
+                self.up = None;
+                self.through = None;
+                return Ok(self.finish(game, true));
             } else {
                 game.show_mic(Some(state > 0));
             }
@@ -258,7 +268,7 @@ impl Input {
                 }
                 game.mic_opening();
                 // SAFETY: returns either a newly retained queue or null, including on denial.
-                let handle = unsafe { bou_mic_new(MAX_TURN_SAMPLES, owner) };
+                let handle = unsafe { bou_mic_new(MAX_TURN_SAMPLES, owner, started) };
                 let Some(mic) = NonNull::new(handle) else {
                     game.revoke_key();
                     self.discard(game);

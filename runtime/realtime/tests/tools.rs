@@ -365,7 +365,7 @@ fn no_synthetic_speech_or_events_for_a_tool_only_completion() {
 
 #[test]
 fn a_complete_lookup_does_not_hide_a_deliberately_stopped_question() {
-    let d = Driver::new(all());
+    let d = Driver::with_stop_note();
     d.insert("question");
     d.begin(json!({}));
     d.cancel();
@@ -377,5 +377,5 @@ fn a_complete_lookup_does_not_hide_a_deliberately_stopped_question() {
     d.insert("next");
     let (_, p) = d.begin(json!({}));
     let messages = contents(&p);
-    assert!(messages[messages.len() - 2].contains("cancelled"));
+    assert_eq!(messages[messages.len() - 2], STOP_NOTE);
 }

@@ -152,6 +152,7 @@ pub(in crate::host) trait Talk: Holds {
     fn press(&mut self) -> Result<bool>;
     /// The accepted press opens the microphone now, which can block for long.
     fn opening(&mut self) {}
+    fn capture_limit(&mut self) {}
     /// The microphone closed because it stopped or the key stopped counting. The next press
     /// needs a new grant.
     fn revoke(&mut self) {}
@@ -215,6 +216,10 @@ impl<H: Host> Talk for Talker<'_, H> {
 
     fn opening(&mut self) {
         self.game.mic_opening();
+    }
+
+    fn capture_limit(&mut self) {
+        self.game.capture_limit();
     }
 
     fn revoke(&mut self) {
@@ -342,6 +347,9 @@ impl Talk for Script {
         }
         self.log.push(if self.refuses { "refuse" } else { "press" });
         Ok(!self.refuses)
+    }
+    fn capture_limit(&mut self) {
+        self.log.push("limit");
     }
     fn revoke(&mut self) {
         self.log.push("revoke");

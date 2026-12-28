@@ -184,6 +184,15 @@ local function held()
     local record = b:app().records[1]
     assert(record.type == "press" and record.up == up and record.at == b.now and record.key.key == 20)
     assert(record.grant == b.ready.grant and press.state == original)
+    local limits = 0
+    function link.onCaptureLimit(p)
+        assert(p == press and link.current(p) and not link.reply({ source = p, user_text = "early" }))
+        limits = limits + 1
+    end
+    local notice = { seq = 1, type = "capture_limit", request = press.id }
+    b:send(b.ready, { notice }, 1)
+    b:send(b.ready, { notice }, 1)
+    assert(limits == 1)
     b.down = false
     local count = 0
     function link.onTranscript(p, words)
@@ -195,11 +204,11 @@ local function held()
         assert(link.reply({ source = p, user_text = words, tools = {}, context = {} }))
         assert(not link.record({ source = p, user_text = words }))
     end
-    local transcript = { seq = 1, type = "transcript", request = press.id, text = "one", position = "p2" }
+    local transcript = { seq = 2, type = "transcript", request = press.id, text = "one", position = "p2" }
     b.ready.source = press.id
     b:send(b.ready, { transcript }, 1)
     local response = b:app()
-    assert(response.through == 1 and response.records[1].source == 1)
+    assert(response.through == 2 and response.records[1].source == 1)
     assert(response.records[1].response.user_text == "one")
     assert(json.encode(response.records[1].response.tools) == "[]")
     assert(json.encode(response.records[1].response.context) == "[]")

@@ -11,6 +11,7 @@ fn all_stage_subsets_select_only_the_requested_models() {
         }
         if mask == 7 {
             config["instructions"] = "Keep this out of the mailbox.".into();
+            config["stop_note"] = "Private reminder.".into();
             config["language"] = "en".into();
         }
         let mut c = Client::open(config.clone());
@@ -727,7 +728,7 @@ fn only_effective_audio_uses_the_native_playback_rate() {
 
 #[test]
 fn stopping_an_unheard_reply_and_a_queued_line_marks_only_the_actual_question() {
-    let mut c = Client::open(json!({"llm":LLM,"tts":TTS}));
+    let mut c = Client::open(json!({"llm":LLM,"tts":TTS,"stop_note":"Stopped here."}));
     c.send(json!({"seq":1,"type":"reply","response":{"user_text":"Which?"}}));
     c.count();
     let (answer, Work::Generate(_)) = c.player.job() else {
@@ -750,11 +751,9 @@ fn stopping_an_unheard_reply_and_a_queued_line_marks_only_the_actual_question() 
     };
     assert_eq!(prompt.messages.len(), 3);
     assert_eq!(prompt.messages[0]["content"], "Which?");
-    assert!(
-        prompt.messages[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("cancelled")
+    assert_eq!(
+        prompt.messages[1],
+        json!({"role":"user","content":"Stopped here."})
     );
     assert_eq!(prompt.messages[2]["content"], "Next?");
 }

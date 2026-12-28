@@ -1,5 +1,6 @@
 use super::super::super::turn::{Holds, Script};
 use super::*;
+use crate::host::capture::hold::EndReason;
 use crate::trace;
 use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
 use std::cell::Cell;
@@ -157,6 +158,7 @@ fn the_limit_sends_the_hold_and_the_next_press_needs_its_release() {
     }
     rig.tick(30_000);
     assert_eq!(rig.runner.recordings, [pcm]);
+    assert_eq!(rig.runner.log, ["press", "limit", "sent", "end"]);
     assert!(!rig.held.busy());
 
     // The key is still down. A press before the release is refused, and the release
@@ -171,6 +173,28 @@ fn the_limit_sends_the_hold_and_the_next_press_needs_its_release() {
     rig.press(30_300);
     rig.tick(30_300);
     assert!(rig.held.busy());
+}
+
+#[test]
+fn a_delayed_poll_reports_the_limit_only_when_the_key_was_held_that_long() {
+    for (up, silent) in [(29_999, false), (30_000, false), (30_001, true)] {
+        let mut rig = rig();
+        rig.press(0);
+        rig.tick(0);
+        let mut pcm = speech(samples(ms(30_000)));
+        if silent {
+            pcm.fill(0);
+        }
+        rig.capture(0, &pcm);
+        rig.release(up);
+        for at in (1_000..30_000).step_by(1_000) {
+            rig.tick(at);
+        }
+        rig.tick(30_001);
+        rig.tick(30_010);
+        assert_eq!(rig.runner.log.contains(&"limit"), up >= 30_000);
+        assert_eq!(rig.runner.recordings.len(), usize::from(!silent));
+    }
 }
 
 #[test]
@@ -208,7 +232,7 @@ fn lost_input_after_the_limit_retires_the_stream() {
     rig.lose();
     rig.tick(30_100);
     assert!(rig.held.refused() && !rig.held.busy());
-    assert_eq!(rig.runner.log, ["press", "sent", "end", "end"]);
+    assert_eq!(rig.runner.log, ["press", "limit", "sent", "end", "end"]);
 }
 
 #[test]
@@ -478,7 +502,7 @@ fn every_press_ends_whether_or_not_its_recording_is_sent() {
         rig.capture(0, &speech(samples(ms(30_000))));
         rig.release(30_100);
     };
-    assert_eq!(run(limit, 30_200), ["press", "sent", "end", "end"]);
+    assert_eq!(run(limit, 30_200), ["press", "limit", "sent", "end", "end"]);
 }
 
 #[test]
@@ -501,7 +525,7 @@ fn the_trace_names_why_a_hold_sent_nothing() {
     let press = Press::issue(1, 1).unwrap();
     for (outcome, reason) in [
         (Outcome::Pending, None),
-        (Outcome::Empty(press), Some("Silence")),
+        (Outcome::Empty(press, EndReason::Released), Some("Silence")),
         (Outcome::Discarded(press, None), Some("Cancelled")),
         (
             Outcome::Discarded(press, Some(CaptureError::Discontinuity)),
