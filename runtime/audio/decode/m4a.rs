@@ -19,7 +19,8 @@ pub(super) struct Timing {
     timescale: u32,
     edit: Option<(u64, u64)>,
     default_duration: u32,
-    pub(super) fragment_frames: u64,
+    initial_frames: u64,
+    fragment_frames: u64,
 }
 
 impl Timing {
@@ -70,12 +71,22 @@ impl Timing {
                     }
                     continue;
                 }
-                b"stco" | b"co64" | b"stts" | b"stsc" => {
+                b"stts" => {
+                    body.ignore_bytes(4)?;
+                    for _ in 0..body.read_be_u32()? {
+                        let count = u64::from(body.read_be_u32()?);
+                        let duration = u64::from(body.read_be_u32()?);
+                        self.initial_frames = self.initial_frames.saturating_add(count * duration);
+                        ensure!(self.initial_frames <= MAX_FRAMES, "Long AAC recording");
+                    }
+                    continue;
+                }
+                b"stco" | b"co64" | b"stsc" => {
                     body.ignore_bytes(4)?;
                     let n = u64::from(body.read_be_u32()?);
                     let width = match &kind {
                         b"stsc" => 12,
-                        b"co64" | b"stts" => 8,
+                        b"co64" => 8,
                         _ => 4,
                     };
                     ensure!(
@@ -143,6 +154,19 @@ impl Timing {
             self.check(body.read_buf_bytes_available_ref(), &kind, depth + 1)?;
         }
         Ok(())
+    }
+
+    pub(super) fn frames(&self, declared: u64) -> Result<u64> {
+        // A fragmented track header can describe just the initial samples,
+        // the finalized track, or an unknown duration. Count each packet once.
+        let total = self.initial_frames + self.fragment_frames;
+        ensure!(
+            declared == total
+                || (self.fragment_frames > 0
+                    && (declared == self.initial_frames || matches!(declared, 0 | u64::MAX))),
+            "Inconsistent AAC duration"
+        );
+        Ok(total)
     }
 
     pub(super) fn trim(self, format: &mut dyn FormatReader, frames: u64) -> Result<(u64, u64)> {
@@ -241,6 +265,19 @@ fn check_size(size: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_duration_counts_initial_audio_only_once() {
+        let track = Timing {
+            initial_frames: 1024,
+            fragment_frames: 2560,
+            ..Timing::default()
+        };
+        for declared in [0, u64::MAX, 1024, 3584] {
+            assert_eq!(track.frames(declared).unwrap(), 3584);
+        }
+        assert!(track.frames(4096).is_err());
+    }
 
     #[test]
     fn fragmented_audio_uses_run_durations_and_checks_each_sample() {

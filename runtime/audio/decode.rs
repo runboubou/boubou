@@ -165,11 +165,9 @@ fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i1
             .context("Unsupported audio codec")?
     };
     let (skip, padding) = if let Some(edits) = timing {
-        expected_n_frames = expected_n_frames.and_then(|n| n.checked_add(edits.fragment_frames));
-        edits.trim(
-            format.as_mut(),
-            expected_n_frames.context("Missing AAC duration")?,
-        )?
+        let frames = edits.frames(expected_n_frames.context("Missing AAC duration")?)?;
+        expected_n_frames = Some(frames);
+        edits.trim(format.as_mut(), frames)?
     } else if reference {
         let delay = u64::from(params.delay.unwrap_or(0));
         // When all audio is on the last page the overlap is at the end.
