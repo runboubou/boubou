@@ -220,6 +220,28 @@ fn queued_audio_corrections_invalidate_a_pending_count_and_rebuild_the_exact_nex
 }
 
 #[test]
+fn stopping_queued_speech_recounts_an_incoming_message_before_trimming_history() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("original question");
+    let (generate, _) = d.begin(json!({}));
+    let (voice, _) = d.read(&generate, "Unheard.");
+    d.finish(&voice, ResultPart::Pcm(vec![200; 48000]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+
+    d.send(user("next"));
+    let (old, _) = d.job();
+    d.cancel();
+    assert!(d.finish(&old, ResultPart::Count(None)).is_empty());
+    let (_, Work::Count(prompt)) = d.job() else {
+        panic!("expected a revised count")
+    };
+    let messages = contents(&prompt);
+    assert_eq!(messages[0], "original question");
+    assert!(messages[1].contains("cancelled"));
+    assert_eq!(messages[2], "next");
+}
+
+#[test]
 fn only_a_deliberate_stop_marks_an_unheard_request_in_the_next_prompt() {
     for (mode, stopped) in [
         (Mode::Public, true),

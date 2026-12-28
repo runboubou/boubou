@@ -118,7 +118,6 @@ impl Queue {
     pub(in crate::host) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Value>> {
         self.skip_begun();
         let waiting = self.drop_waiting();
-        self.scheduled = 0;
         let items = std::mem::take(&mut self.items);
         let unheard = self.unheard.take();
         (self.open, self.cut) = (false, false);
@@ -138,6 +137,7 @@ impl Queue {
     fn drop_waiting(&mut self) -> usize {
         let waiting = self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset;
         self.chunks.clear();
+        self.scheduled = 0;
         self.hold = Hold::default();
         (self.offset, self.begun) = (0, false);
         waiting

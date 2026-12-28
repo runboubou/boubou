@@ -88,7 +88,7 @@ unsupported voice or a busy worker never changes the selection.
 | Speech | `supertonic:3` | `onnxruntime` | Multilingual speech, default `M1` |
 | Speech | `kokoro:82m` | `onnxruntime` | Each voice lists its own languages |
 | Speech | `kitten-tts:mini-0.8` and other listed Kitten checkpoints | `onnxruntime` | English speech |
-| Speech | `chattts:en` | `onnxruntime` | English and Mandarin Chinese, including mixed text, voice `314` |
+| Speech | `chattts:en` | `onnxruntime` | English and Mandarin Chinese, voice `314`. Mixed passages can lose English words. |
 | Speech | `qwen3-tts:0.6b-customvoice` and `qwen3-tts:1.7b-customvoice` | `candle` | Incremental speech with a stock voice |
 | Speech | `omnivoice:0.6b` | `candle` | Stock voice |
 | Private speech | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech using a temporary grant |
@@ -106,7 +106,9 @@ at most 600 seconds of audio. The default is a buffered WAV.
 For raw mono 24 kHz signed little-endian PCM16, set
 `"response_format":"pcm"`. Use `"stream":true` for chunked delivery.
 When `incremental` is true, playback can begin during inference. Other
-bindings finish synthesis first. Live WAV sizes are `0xffffffff`.
+bindings finish synthesis first. CustomVoice can produce audio more slowly
+than it plays. Buffer the response if uninterrupted playback matters.
+Live WAV sizes are `0xffffffff`.
 Require the final HTTP chunk
 before treating a stream as complete.
 
@@ -148,6 +150,10 @@ totaling up to 64 KiB. Overflow closes the connection with code 1009.
 If a model fails to load, the service sends an `error` event and closes
 with code 1011. For example, missing offline weights give `missing_files`
 and the affected stage in `error.param`. No session starts in that case.
+
+During a reply, wait for acknowledgements before queuing more conversation
+edits. The session holds up to 64 pending commands. Overflow closes the
+connection with code 1011. You can still interrupt a reply while edits wait.
 
 With `stt`, choose the activity detector and turn completion model
 independently. Add `vad=silero-vad:5&vad_backend=onnxruntime` to replace

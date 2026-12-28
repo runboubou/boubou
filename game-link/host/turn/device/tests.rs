@@ -96,9 +96,11 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
         let mut rig = rig().on();
         // More than the speaker takes at once.
         rig.say("a", 7_000);
+        assert!(rig.queue.full());
         rig.sink.device().pending -= 700 * MS;
         rig.lose();
         assert!(!rig.sink.available());
+        assert!(!rig.queue.full(), "keep reading while the device reopens");
         if early {
             rig.find(Ok(FakeSink::default()));
         }

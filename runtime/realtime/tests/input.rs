@@ -151,7 +151,7 @@ fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply
     let d = Driver::new(Mode::Public, all());
     let mut s = d.session.0.borrow_mut();
     s.commit(vec![1; 512], true).unwrap();
-    s.interrupt();
+    s.interrupt().unwrap();
     s.commit(vec![2; 768], true).unwrap();
     drop(s);
     d.take();

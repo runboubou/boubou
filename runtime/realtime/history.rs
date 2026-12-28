@@ -175,16 +175,20 @@ impl History {
     }
 
     /// A late client position still takes precedence over this estimate.
-    pub fn stop_audio(&mut self, now: Instant) {
+    pub fn stop_audio(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         for item in &mut self.items {
             if let Some(playback) = &mut item.playback {
                 if playback.until.is_some_and(|t| t > now) {
-                    item.value["content"][0]["transcript"] =
-                        playback.heard(playback.elapsed(now)).into();
+                    let heard = playback.heard(playback.elapsed(now));
+                    let transcript = &mut item.value["content"][0]["transcript"];
+                    changed |= *transcript != heard;
+                    *transcript = heard.into();
                 }
                 playback.until = None;
             }
         }
+        changed
     }
 
     pub fn truncate(

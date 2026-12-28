@@ -8,6 +8,7 @@ use crate::gaps::Stats;
 use crate::link::app::{App, Button};
 use crate::trace::Refusal;
 use anyhow::{Result, anyhow};
+use boubou_runtime::audio::MAX_TURN_SAMPLES;
 use cpal::StreamInstant;
 use serde_json::Value;
 use std::time::Instant;
@@ -125,7 +126,8 @@ pub(in crate::host) trait Holds: Runner {
         if current() != Some(press) || permit.revoked() {
             return Ok(Delivery::Discarded);
         }
-        self.commit(samples.to_vec())?;
+        // A fast microphone clock can yield slightly more than 30 seconds of PCM.
+        self.commit(samples[..samples.len().min(MAX_TURN_SAMPLES)].to_vec())?;
         Ok(Delivery::Written)
     }
 }

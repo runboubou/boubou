@@ -461,14 +461,14 @@ impl State {
                     if v.get("response_id").is_some() {
                         self.cancel_reply();
                     } else {
-                        self.interrupt();
+                        self.interrupt()?;
                     }
                     return Ok(());
                 }
                 Some("boubou.link.discard" | "boubou.link.hold") if self.mode == Mode::Game => {
                     self.discard();
                     if v["type"] == "boubou.link.hold" {
-                        self.interrupt();
+                        self.interrupt()?;
                         if self.models.stt.is_none() || !v["event_id"].is_string() {
                             self.error(v, "invalid_request", "stt");
                         } else {
@@ -585,9 +585,9 @@ impl State {
         }
     }
 
-    fn interrupt(&mut self) {
+    fn interrupt(&mut self) -> Result<()> {
         self.queued_until = Instant::now();
-        self.history.stop_audio(self.queued_until);
+        let changed = self.history.stop_audio(self.queued_until);
         let mut cancelled = Vec::new();
         self.waiting.retain_mut(|input| match input {
             Input::Auto => false,
@@ -620,6 +620,23 @@ impl State {
             self.error(&prep.event, "response_cancelled", "response");
         }
         self.cancel_reply();
+        if changed {
+            self.recount()?;
+        }
+        Ok(())
+    }
+
+    // Playback can shorten the prompt while the next input is being counted.
+    // A settings change may have resized the decoder and must settle first.
+    fn recount(&mut self) -> Result<()> {
+        if let Some(p) = self
+            .preparing
+            .take_if(|p| !matches!(p.change, Change::Settings))
+        {
+            drop(p.ticket);
+            self.prepare(p.event, p.change, 0)?;
+        }
+        Ok(())
     }
 
     fn cancel_reply(&mut self) {
@@ -953,7 +970,7 @@ impl State {
                     self.emit(json!({"type":"input_audio_buffer.speech_started","item_id":item,"audio_start_ms":at}));
                     self.speech = Some(item);
                     if self.settings.detect.as_ref().unwrap().interrupt_response {
-                        self.interrupt();
+                        self.interrupt()?;
                     }
                 }
                 Boundary::End(at, samples) => {
@@ -1382,9 +1399,8 @@ impl State {
             if changed && self.reply.as_ref().is_some_and(|r| r.uses_history) {
                 self.cancel_reply();
             }
-            if changed && let Some(p) = self.preparing.take() {
-                drop(p.ticket);
-                self.prepare(p.event, p.change, 0)?;
+            if changed {
+                self.recount()?;
             }
         } else {
             self.error(event, "item_not_found", "item_id");
