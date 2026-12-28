@@ -596,8 +596,9 @@ impl State {
     fn mark_stopped(&mut self) {
         let turn = match &self.reply {
             Some(r) if r.uses_history && r.settings.audio => r.turn,
-            None => self.history.stop_queued(),
-            _ => None,
+            // A background game ask can run while the last answer plays.
+            Some(r) if self.mode != Mode::Game || r.turn.is_some() => None,
+            _ => self.history.stop_queued(),
         };
         if let Some(turn) = turn {
             self.history.stop_request(turn);

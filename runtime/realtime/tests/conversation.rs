@@ -753,6 +753,33 @@ fn a_game_press_keeps_a_finished_caption_until_the_device_reports_a_cut() {
 }
 
 #[test]
+fn stopping_queued_game_audio_during_a_background_ask_marks_the_spoken_request() {
+    for cancel in [
+        crate::audio::gaps::cancel(true),
+        json!({"type":"boubou.link.hold","event_id":"press"}),
+    ] {
+        let d = Driver::new(Mode::Game, all());
+        d.insert("old");
+        let (g, _) = d.begin(json!({}));
+        let (voice, item) = d.read(&g, "Queued.");
+        d.finish(&voice, ResultPart::Pcm(vec![8; 24000]));
+        done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        let (ask, _) = d.begin(json!({
+            "conversation":"none","input":[user("aside")["item"]],
+            "output_modalities":["text"],"tools":[],"tool_choice":"none"
+        }));
+        done(&d.send(cancel), "cancelled");
+        assert!(ask.load(Ordering::Acquire));
+        heard(&d, &item, 0);
+        d.insert("next");
+        let (_, prompt) = d.begin(json!({}));
+        let messages = contents(&prompt);
+        assert_eq!(messages.len(), 3);
+        assert!(messages[1].contains("cancelled"));
+    }
+}
+
+#[test]
 fn an_app_line_queues_without_shortening_the_reply_still_playing() {
     let d = Driver::new(Mode::Game, all());
     let (g, _) = d.begin(json!({}));
