@@ -348,10 +348,11 @@ fn leading_symbols_survive_a_full_drain_without_invalidating_dependent_work() {
 
 #[test]
 fn a_late_stop_on_one_item_does_not_mark_the_reply_it_invalidates() {
-    for (announced, retry) in [(false, false), (false, true), (true, true)] {
+    for next in ["question", "retry", "announcement", "line"] {
         let d = Driver::with_stop_note();
         let first = played(&d, 48_000);
         let (job, _) = d.begin(json!({"user_text":"second"}));
+        let announced = next == "retry" || next == "line";
         if announced {
             d.read(&job, "Not heard.");
         }
@@ -363,8 +364,17 @@ fn a_late_stop_on_one_item_does_not_mark_the_reply_it_invalidates() {
         if !announced {
             assert!(job.cancelled());
         }
-        if retry {
+        if next == "retry" {
             d.begin(json!({"output_modalities":["text"]}));
+            done(&d.send(stop(true)), Status::Cancelled);
+        } else if next != "question" {
+            let line = if next == "line" {
+                json!({"after":d.session.position(),"say":"Inventory full."})
+            } else {
+                json!({"conversation":"none","say":"Inventory full."})
+            };
+            created(&d.send(reply(line)));
+            assert!(matches!(d.job().1, Work::Speak(..)));
             done(&d.send(stop(true)), Status::Cancelled);
         }
         let (_, prompt) = d.begin(json!({"user_text":"next"}));

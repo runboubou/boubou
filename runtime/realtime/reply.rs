@@ -198,17 +198,11 @@ impl State {
     ) {
         let turn =
             (!draft.isolated).then(|| draft.target.unwrap_or_else(|| self.history.answer_turn()));
-        if let Some(turn) = turn {
-            self.history.turn = turn;
-        }
-        if draft.target.is_some() {
-            self.history.clear_pause();
-        }
         let mut reply = Reply::new(self, request, draft.item, settings, turn, draft.metadata);
         reply.uses_history = draft.input.is_none();
         reply.playback.target = draft.target;
         reply.generation = Some(ticket);
-        self.emit(reply.request.clone(), Output::Created(reply.info.clone()));
+        self.created(&reply);
         self.reply = Some(reply);
     }
 
@@ -268,12 +262,21 @@ impl State {
         if skip > 0 {
             self.advance_history(skip);
         }
+        self.created(&reply);
+        self.delta(&mut reply, text);
+        self.reply = Some(reply);
+    }
+
+    fn created(&mut self, reply: &Reply) {
         if let Some(turn) = reply.turn {
             self.history.turn = turn;
         }
+        // A later Stop belongs to the new reply. Silent private work
+        // leaves the player's interrupted answer alone.
+        if reply.turn.is_some() || reply.settings.audio {
+            self.history.clear_pause();
+        }
         self.emit(reply.request.clone(), Output::Created(reply.info.clone()));
-        self.delta(&mut reply, text);
-        self.reply = Some(reply);
     }
 
     fn delta(&mut self, r: &mut Reply, text: String) {
