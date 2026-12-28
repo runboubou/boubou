@@ -107,17 +107,14 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
         || Some(Ok(())),
         Instant::now,
     );
-    let (mut runner, mut sink) = (Script::default(), FakeSink::default());
     let until = Instant::now() + ms(60_000);
     let mut game = Linked {
-        app: None,
         until: Some(until),
-        open: false,
-        reports: None,
+        ..Linked::default()
     };
     while !session.capturing.load(Ordering::SeqCst) {
         assert!(Instant::now() < until, "the microphone never opened");
-        speech.tick(&mut game, &mut runner, &mut sink, Instant::now())?;
+        speech.tick(&mut game, Instant::now())?;
         thread::sleep(ms(1));
     }
     end()

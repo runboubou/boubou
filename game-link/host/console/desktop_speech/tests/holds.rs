@@ -1,9 +1,25 @@
 use super::*;
+#[cfg(windows)]
+use crate::{host::turn::Talker, link::DesktopKeyFixture};
+
+/// One pass at `at` for a game in a real mailbox.
+#[cfg(windows)]
+fn pass(rig: &mut Rig, fixture: &mut DesktopKeyFixture, permit: &mut Option<PressPermit>, at: u64) {
+    rig.keyboard.borrow_mut().read_until(at);
+    let (game, host) = fixture.parts();
+    let mut talker = Talker {
+        game,
+        host,
+        id: 1,
+        permit,
+    };
+    rig.speech.tick(&mut talker, rig.base + ms(at)).unwrap();
+}
 
 #[test]
-fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
+fn a_stalled_press_cannot_revive_a_grant_or_reopen() {
     for observed in [false, true] {
-        for clear_at in [1960, 1999, 2000, 2040] {
+        for stalled in [1960, 1999, 2000, 2040] {
             let mut r = rig(&[(1900, 2200), (2300, 2700)], &ALWAYS, |_| Ok(()));
             in_front(&mut r.speech);
             r.status(0);
@@ -11,43 +27,33 @@ fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
             if observed {
                 r.game.reports = Some(VecDeque::from([r.base + ms(1936)]));
             }
-            r.sink.pending = 100;
-            r.sink.clear_at = Some(r.base + ms(clear_at));
+            let (clock, at) = (Rc::clone(&r.clock), r.base + ms(stalled));
+            r.game.script.on_press = Some(Box::new(move || clock.set(at)));
             r.tick(1960);
-            assert_eq!(r.sink.pending, 0);
+            assert_eq!(r.game.script.log, ["press"]);
             let grant = Arc::clone(&r.speech.grant);
-            if clear_at < 2000 {
+            if stalled < 2000 {
                 assert_eq!(r.opens.get(), 1);
                 assert!(r.speech.busy());
-                assert!(r.runner.expected.is_some());
-                assert!(grant.allows(r.base + ms(clear_at) + OPENING - ms(1), || Some(&*PROGRAM)));
-                assert!(!grant.allows(r.base + ms(clear_at) + OPENING, || Some(&*PROGRAM)));
+                assert!(r.game.script.expected.is_some());
+                assert!(grant.allows(r.base + ms(stalled) + OPENING - ms(1), || Some(&*PROGRAM)));
+                assert!(!grant.allows(r.base + ms(stalled) + OPENING, || Some(&*PROGRAM)));
                 continue;
             }
             assert_eq!(r.opens.get(), 0);
             assert!(r.over());
-            assert!(r.runner.expected.is_none());
+            assert!(r.game.script.expected.is_none());
             assert_eq!(r.sent(), 0);
             assert!(!r.speech.stopped());
             assert_eq!(says(r.menu), None);
             assert!(r.speech.offers(GAME));
-            assert!(!grant.allows(r.base + ms(clear_at), || Some(&*PROGRAM)));
+            assert!(!grant.allows(r.base + ms(stalled), || Some(&*PROGRAM)));
 
             r.status(2044);
             r.clock.set(r.base + ms(2044));
-            assert_eq!(
-                r.speech
-                    .tick(&mut r.game, &mut r.runner, &mut r.sink, r.clock.get())
-                    .unwrap(),
-                None
-            );
+            r.speech.tick(&mut r.game, r.clock.get()).unwrap();
             r.keyboard.borrow_mut().read_at(2044);
-            assert_eq!(
-                r.speech
-                    .tick(&mut r.game, &mut r.runner, &mut r.sink, r.clock.get())
-                    .unwrap(),
-                None
-            );
+            r.speech.tick(&mut r.game, r.clock.get()).unwrap();
             assert_eq!(r.opens.get(), 0);
             r.tick(2200);
             if observed {
@@ -69,137 +75,86 @@ fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
 #[cfg(windows)]
 #[test]
 fn stalled_mailbox_report_does_not_open_a_microphone() {
-    use crate::link::DesktopKeyFixture;
-
     let mut fixture = DesktopKeyFixture::new();
-    let base = fixture.base();
-    let mut r = rig_at(base, Arc::default(), &[(100, 480)], &ALWAYS, |_| Ok(()));
+    let mut permit = None;
+    let mut r = rig_at(
+        fixture.base(),
+        Arc::default(),
+        &[(100, 480)],
+        &ALWAYS,
+        |_| Ok(()),
+    );
     in_front(&mut r.speech);
-    r.speech
-        .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base)
-        .unwrap();
-    r.keyboard.borrow_mut().read_until(112);
-    r.clock.set(base + ms(112));
-    r.speech
-        .tick(
-            &mut fixture.game,
-            &mut r.runner,
-            &mut r.sink,
-            base + ms(112),
-        )
-        .unwrap();
+    pass(&mut r, &mut fixture, &mut permit, 0);
+    pass(&mut r, &mut fixture, &mut permit, 112);
     fixture.key(32, 164);
-    r.sink.pending = 4500;
-    r.sink.clear_at = Some(fixture.game.talk_until().unwrap().2 + ms(40));
-    r.keyboard.borrow_mut().read_until(200);
-    r.clock.set(base + ms(200));
-    r.speech
-        .tick(
-            &mut fixture.game,
-            &mut r.runner,
-            &mut r.sink,
-            base + ms(200),
-        )
-        .unwrap();
-    assert_eq!(r.sink.pending, 0);
+    // The game's status has run out by the time the microphone would open.
+    r.clock.set(fixture.game.talk_until().unwrap().2 + ms(40));
+    pass(&mut r, &mut fixture, &mut permit, 200);
     assert_eq!(r.opens.get(), 0);
-    assert!(r.runner.expected.is_none());
-    assert!(r.runner.recordings.is_empty());
-    assert!(!r.speech.stopped());
+    assert!(permit.is_none() && !r.speech.busy() && !r.speech.stopped());
 }
 
 #[cfg(windows)]
 #[test]
 fn desktop_mailbox_report_admits_only_the_matching_press() {
-    use crate::link::DesktopKeyFixture;
-
     for (down, report, polls, accepted) in [
-        (&[(100, 480)][..], true, &[112, 200, 500][..], true),
-        (&[(100, 480)][..], false, &[112, 200, 500][..], false),
+        (&[(100, 480)][..], Some(164), [112, 200, 500], true),
+        (&[(100, 480)][..], None, [112, 200, 500], false),
         (
             &[(92, 124), (200, 632)][..],
-            true,
-            &[104, 384, 652][..],
+            Some(348),
+            [104, 384, 652],
             false,
         ),
     ] {
         let mut fixture = DesktopKeyFixture::new();
-        let base = fixture.base();
-        let mut r = rig_at(base, Arc::default(), down, &ALWAYS, |_| Ok(()));
-        r.sink.pending = 4500;
+        let mut permit = None;
+        let mut r = rig_at(fixture.base(), Arc::default(), down, &ALWAYS, |_| Ok(()));
         in_front(&mut r.speech);
-        r.speech
-            .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base)
-            .unwrap();
+        pass(&mut r, &mut fixture, &mut permit, 0);
 
-        for (index, &at) in polls.iter().enumerate() {
-            if index == 1 && report {
-                if accepted {
-                    fixture.key(32, 164);
-                } else {
-                    fixture.key(32, 348);
-                }
+        for (index, at) in polls.into_iter().enumerate() {
+            if index == 1
+                && let Some(seen) = report
+            {
+                fixture.key(32, seen);
             }
             if index == 2 && accepted {
                 r.record(210, 500);
             }
-            r.keyboard.borrow_mut().read_until(at);
-            r.clock.set(base + ms(at));
-            r.speech
-                .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base + ms(at))
-                .unwrap();
+            r.clock.set(r.base + ms(at));
+            pass(&mut r, &mut fixture, &mut permit, at);
             if index == 1 && accepted {
                 // Told before the open, without another pass of the link.
-                fixture.reads_mic(serde_json::json!({"key": 5, "state": "preparing"}));
+                fixture.reads_mic(serde_json::json!({"request": 1, "status": "preparing"}));
             }
-            assert_eq!(
-                r.speech.mic(base),
-                (accepted && index == 1).then_some(false)
-            );
-            let count = |kind: &str| r.runner.sent.iter().filter(|e| e["type"] == kind).count();
-            let admitted = accepted && index >= 1;
-            assert_eq!(count("response.cancel"), usize::from(admitted));
-            assert_eq!(count("boubou.link.hold"), usize::from(admitted));
-            assert_eq!(r.opens.get(), usize::from(admitted));
-            assert_eq!(r.sink.pending, if admitted { 0 } else { 4500 });
-            assert_eq!(r.runner.expected.is_some(), admitted && index < 2);
-            assert_eq!(
-                r.runner.recordings.len(),
-                usize::from(admitted && index == 2)
-            );
+            let held = accepted && index == 1;
+            assert_eq!(r.speech.mic(r.base), held.then_some(false));
+            assert_eq!(r.opens.get(), usize::from(accepted && index >= 1));
+            // Only a delivered recording takes the permit.
+            assert_eq!(permit.is_some(), held);
         }
-        r.speech
-            .tick(
-                &mut fixture.game,
-                &mut r.runner,
-                &mut r.sink,
-                base + ms(*polls.last().unwrap()),
-            )
-            .unwrap();
-        if accepted {
-            assert_eq!(r.runner.recordings[0].len(), 4239);
-            assert_eq!(r.runner.recordings.len(), 1);
-            assert!(r.runner.expected.is_none());
-        }
+        assert!(!r.speech.busy());
     }
 }
 
 #[cfg(windows)]
 #[test]
 fn a_press_without_a_game_report_says_so_in_the_trace() {
-    use crate::link::DesktopKeyFixture;
-
     let mut fixture = DesktopKeyFixture::new();
-    let base = fixture.base();
-    let mut r = rig_at(base, Arc::default(), &[(100, 480)], &ALWAYS, |_| Ok(()));
+    let mut permit = None;
+    let mut r = rig_at(
+        fixture.base(),
+        Arc::default(),
+        &[(100, 480)],
+        &ALWAYS,
+        |_| Ok(()),
+    );
     in_front(&mut r.speech);
     let lines = crate::trace::traced(|| {
         for at in [0, 112, 500] {
-            r.keyboard.borrow_mut().read_until(at);
-            r.clock.set(base + ms(at));
-            r.speech
-                .tick(&mut fixture.game, &mut r.runner, &mut r.sink, base + ms(at))
-                .unwrap();
+            pass(&mut r, &mut fixture, &mut permit, at);
         }
     });
     let missed = lines.iter().filter(|line| line.starts_with("key.missed"));
@@ -274,6 +229,10 @@ fn raw_disagreement_requires_a_fresh_desktop_press() {
         let sample = Sample {
             before: now,
             after: now,
+            up: match sample.up {
+                Up::Clean(_) => Up::Clean(now),
+                other => other,
+            },
             ..sample
         };
         assert!(gate.step(sample, previous, &mut |key| link.send(key)));
@@ -286,43 +245,24 @@ fn raw_disagreement_requires_a_fresh_desktop_press() {
     read(104, None);
     held.set(false);
     read(108, None);
-    rig.speech
-        .tick(
-            &mut rig.game,
-            &mut rig.runner,
-            &mut rig.sink,
-            rig.base + ms(108),
-        )
-        .unwrap();
+    rig.speech.tick(&mut rig.game, rig.base + ms(108)).unwrap();
     assert_eq!(rig.opens.get(), 0);
     assert!(!rig.game.open);
     held.set(true);
     read(112, None);
-    rig.speech
-        .tick(
-            &mut rig.game,
-            &mut rig.runner,
-            &mut rig.sink,
-            rig.base + ms(112),
-        )
-        .unwrap();
+    rig.speech.tick(&mut rig.game, rig.base + ms(112)).unwrap();
     assert_eq!(rig.opens.get(), 0);
     assert!(!rig.game.open);
     held.set(false);
     read(116, Some(Report::Up));
+    read(118, None); // The first clean up after the disagreement.
     held.set(true);
     read(120, Some(Report::Down));
     rig.clock.set(rig.base + ms(120));
-    rig.speech
-        .tick(
-            &mut rig.game,
-            &mut rig.runner,
-            &mut rig.sink,
-            rig.base + ms(120),
-        )
-        .unwrap();
+    rig.speech.tick(&mut rig.game, rig.base + ms(120)).unwrap();
     assert_eq!(rig.opens.get(), 1);
     assert!(rig.game.open);
+    assert_eq!(rig.speech.mic(rig.base + ms(120)), Some(false));
 }
 
 #[test]

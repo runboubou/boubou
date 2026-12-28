@@ -1,23 +1,30 @@
-//! Inspect the jobs at the operation boundary. Keep old senders so a
-//! worker can deliver late results even after cancellation.
+//! Inspect the jobs at the operation boundary, including late results after cancellation.
 use super::*;
-use crate::generation::Decoded as Finish;
-const CONTEXT: u32 = 8192;
-use std::sync::{Arc, atomic::AtomicBool, mpsc};
+use test_support::{Controller, Decoded as Finish, Job};
 
+mod admission;
 mod conversation;
 mod detection;
 mod input;
+mod playback;
+mod request;
 mod tools;
 
-type Job = Arc<AtomicBool>;
+const CONTEXT: u32 = 8192;
 
-struct Driver {
-    session: Session,
-    work: mpsc::Receiver<jobs::Slot>,
-    updates: mpsc::Sender<Update>,
-    scores: mpsc::Sender<Update>,
+macro_rules! one {
+    ($events:expr, $pattern:pat => $value:expr) => {{
+        let mut found = None;
+        for event in ($events).iter() {
+            if let $pattern = &event.kind {
+                assert!(found.is_none(), "duplicate {}", stringify!($pattern));
+                found = Some($value);
+            }
+        }
+        found.expect(concat!("missing ", stringify!($pattern)))
+    }};
 }
+use one;
 
 fn all() -> Selection {
     Selection::resolve([
@@ -29,22 +36,83 @@ fn all() -> Selection {
 }
 
 fn user(text: &str) -> Value {
-    json!({"type":"conversation.item.create","item":{
-        "type":"message","role":"user","content":[{"type":"input_text","text":text}]
-    }})
+    json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
 }
 
-fn find<'a>(events: &'a [Event], kind: &str) -> &'a Value {
-    let mut found = events.iter().filter(|e| e.event["type"] == kind);
-    let event = found.next().unwrap_or_else(|| panic!("missing {kind}"));
-    assert!(found.next().is_none(), "duplicate {kind}");
-    &event.event
+fn record(text: &str) -> Command {
+    Command::Record {
+        item: Item::try_from(user(text)).unwrap(),
+        after: None,
+    }
 }
 
-fn done(events: &[Event], status: &str) -> Value {
-    let response = &find(events, "response.done")["response"];
-    assert_eq!(response["status"], status);
-    response["output"].clone()
+fn reply(options: Value) -> Command {
+    Command::Reply(Response::try_from(options).unwrap())
+}
+
+fn update(settings: Value) -> Command {
+    Command::Update(Update::try_from(settings).unwrap())
+}
+
+fn stop(stopped: bool) -> Command {
+    Command::Cancel {
+        target: None,
+        stopped: Some(stopped),
+    }
+}
+
+fn error(events: &[Event]) -> (&'static str, &str) {
+    one!(events, Output::Refused { code, field, .. } => (*code, field.as_str()))
+}
+
+fn done(events: &[Event], expected: Status) -> String {
+    one!(events, Output::Done { status, text, calls, .. } => {
+        assert_eq!(*status, expected);
+        if *status != Status::Completed {
+            assert!(calls.is_empty());
+        }
+        text.clone()
+    })
+}
+
+fn started(events: &[Event]) -> (String, u64) {
+    one!(events, Output::Started{item_id,at_ms} => (item_id.clone(),*at_ms))
+}
+
+fn stopped(events: &[Event]) -> (String, u64) {
+    one!(events, Output::Stopped{item_id,at_ms} => (item_id.clone(),*at_ms))
+}
+
+fn cleared(events: &[Event]) {
+    one!(events, Output::Cleared => ())
+}
+
+fn transcription_failed(events: &[Event]) -> &'static str {
+    one!(events, Output::TranscriptionFailed{code,..} => *code)
+}
+
+fn deleted(events: &[Event]) -> String {
+    one!(events, Output::Deleted{item_id,..} => item_id.clone())
+}
+
+fn recorded(events: &[Event]) -> String {
+    one!(events, Output::Recorded { item, .. } => item.id.clone())
+}
+
+fn committed(events: &[Event]) -> String {
+    one!(events, Output::Committed { item_id, .. } => item_id.clone())
+}
+
+fn transcript(events: &[Event]) -> String {
+    one!(events, Output::Transcript { item_id, .. } => item_id.clone())
+}
+
+fn updated(events: &[Event]) -> Value {
+    one!(events, Output::Updated(settings) => json!(settings))
+}
+
+fn created(events: &[Event]) -> String {
+    one!(events, Output::Created(info) => info.id.clone())
 }
 
 fn contents(prompt: &Prompt) -> Vec<&str> {
@@ -55,29 +123,26 @@ fn contents(prompt: &Prompt) -> Vec<&str> {
         .collect()
 }
 
+struct Driver {
+    session: Session,
+    controller: Controller,
+}
+
 impl Driver {
-    fn new(mode: Mode, selection: Selection) -> Self {
-        let (scores, detections) = mpsc::channel();
-        let (jobs, work, updates) = jobs::controlled(detections);
-        let session = Session::new(selection, mode, jobs);
+    fn new(selection: Selection) -> Self {
+        let (session, controller) = test_support::controlled(selection);
         let driver = Self {
             session,
-            work,
-            updates,
-            scores,
+            controller,
         };
-        let created = driver.take();
-        let session = &find(&created, "session.created")["session"];
+        let current = one!(driver.take(), Output::Opened(s) => json!(s));
+        assert_eq!(current["position"], driver.session.position());
         for (key, value) in selection.fields().as_object().unwrap() {
-            assert_eq!(session[key], *value);
+            assert_eq!(current[key], *value);
         }
-        if selection.vad.is_none() {
-            if mode == Mode::Public && selection.stt.is_some() {
-                assert_eq!(session["vad"], crate::models::DETECTOR);
-                assert_eq!(session["vad_backend"], "earshot");
-            } else {
-                assert!(session.get("vad").is_none());
-            }
+        if selection.vad.is_none() && selection.stt.is_some() {
+            assert_eq!(current["vad"], crate::models::DETECTOR);
+            assert_eq!(current["vad_backend"], "earshot");
         }
         driver
     }
@@ -86,33 +151,31 @@ impl Driver {
         std::iter::from_fn(|| self.session.read().unwrap()).collect()
     }
 
-    fn send(&self, event: Value) -> Vec<Event> {
-        self.session.send(event).unwrap();
+    fn send(&self, command: Command) -> Vec<Event> {
+        self.session.send(None, command).unwrap();
         self.take()
     }
 
+    fn submit(&self, id: &str, command: Command) -> Vec<Event> {
+        self.session.send(Some(id.into()), command).unwrap();
+        self.take()
+    }
+
+    fn append(&self, pcm: Vec<i16>) {
+        self.session.send(None, Command::Append(pcm)).unwrap();
+    }
+
     fn finish(&self, id: &Job, part: ResultPart) -> Vec<Event> {
-        let sender = if matches!(part, ResultPart::Scores(..)) {
-            &self.scores
-        } else {
-            &self.updates
-        };
-        sender.send((id.clone(), part)).unwrap();
+        id.send(part);
         self.take()
     }
 
     fn job(&self) -> (Job, Work) {
-        self.work
-            .try_recv()
-            .expect("expected a model job")
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
+        self.controller.next().expect("expected a model job")
     }
 
     fn idle(&self) {
-        assert!(self.work.try_recv().is_err(), "unexpected model job");
+        assert!(self.controller.next().is_none(), "unexpected model job");
     }
 
     fn count(&self, n: usize) -> Vec<Event> {
@@ -122,32 +185,31 @@ impl Driver {
         self.finish(&id, ResultPart::Count(Some(n)))
     }
 
-    fn update(&self, session: Value) -> Value {
-        let mut events = self.send(json!({"type":"session.update","session":session}));
+    fn update(&self, settings: Value) -> Value {
+        let mut events = self.send(update(settings));
         if events.is_empty() {
             events = self.count(12);
         }
-        find(&events, "session.updated")["session"].clone()
+        updated(&events)
     }
 
     fn insert(&self, text: &str) -> String {
-        assert!(self.send(user(text)).is_empty());
-        find(&self.count(20), "conversation.item.created")["item"]["id"]
-            .as_str()
-            .unwrap()
-            .into()
+        assert!(self.send(record(text)).is_empty());
+        recorded(&self.count(20))
     }
 
-    fn begin(&self, response: Value) -> (Job, Prompt) {
-        assert!(
-            self.send(json!({"type":"response.create","response":response}))
-                .is_empty()
-        );
+    fn begin(&self, options: Value) -> (Job, Prompt) {
+        let events = self.send(reply(options));
+        assert!(events.is_empty(), "{events:?}");
         self.generate()
     }
 
+    fn continuation(&self) -> (Job, Prompt) {
+        self.begin(json!({"after":self.session.position()}))
+    }
+
     fn generate(&self) -> (Job, Prompt) {
-        find(&self.count(80), "response.created");
+        created(&self.count(80));
         let (job, Work::Generate(prompt)) = self.job() else {
             panic!("expected generation")
         };
@@ -155,12 +217,15 @@ impl Driver {
     }
 
     fn cancel(&self) -> Vec<Event> {
-        self.send(json!({"type":"response.cancel"}))
+        self.send(Command::Cancel {
+            target: None,
+            stopped: None,
+        })
     }
 
-    fn read(&self, generate: &Job, line: &str) -> (Job, Value) {
+    fn read(&self, generate: &Job, line: &str) -> (Job, String) {
         let events = self.finish(generate, ResultPart::Text(line.into()));
-        let item = find(&events, "response.output_item.added")["item"]["id"].clone();
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
         self.finish(generate, ResultPart::Finished(Finish::Stop));
         let (voice, Work::Speak(_, _, text)) = self.job() else {
             panic!("expected speech")

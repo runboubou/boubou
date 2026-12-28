@@ -1,10 +1,9 @@
-use super::super::{
-    FakeSink,
-    queue::{Outcome, Queue},
-};
+use super::super::{FakeSink, queue::Queue};
 use super::*;
-use crate::gaps::HEARD;
-use serde_json::{Value, json};
+use crate::link::{
+    DeliveryStatus::{self, *},
+    Playback,
+};
 use std::sync::{Arc, Mutex, mpsc};
 
 /// Samples per millisecond.
@@ -14,7 +13,7 @@ const MS: usize = 24;
 struct Rig<O> {
     queue: Queue,
     sink: DefaultDevice<FakeSink, O>,
-    sent: Vec<Value>,
+    sent: Vec<Playback>,
     now: Instant,
     /// What each look for a device finds. A look waits until the test has sent it.
     found: mpsc::Sender<Result<FakeSink, PlaybackError>>,
@@ -44,7 +43,7 @@ impl<O: Fn() -> Result<FakeSink, PlaybackError> + Clone + Send + 'static> Rig<O>
     }
 
     fn say(&mut self, item: &str, milliseconds: usize) {
-        self.queue.push(vec![1; milliseconds * MS], Some(item));
+        self.queue.push(item, vec![1; milliseconds * MS]);
         self.pass();
     }
 
@@ -78,15 +77,18 @@ impl<O: Fn() -> Result<FakeSink, PlaybackError> + Clone + Send + 'static> Rig<O>
         self.pass();
     }
 
-    fn outcome(&self) -> Outcome {
+    fn idle(&self) {
         assert!(self.queue.idle(&self.sink).unwrap());
-        self.queue.outcome()
     }
 }
 
-fn heard(id: &str, ms: usize) -> Value {
-    json!({"type":"conversation.item.truncate","event_id":HEARD,"item_id":id,
-        "content_index":0,"audio_end_ms":ms})
+fn heard(id: &str, ms: usize, status: DeliveryStatus) -> Playback {
+    Playback {
+        item: id.into(),
+        samples: (ms * MS) as u64,
+        rate: 24_000,
+        status,
+    }
 }
 
 #[test]
@@ -107,8 +109,8 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
         rig.say("a", 1_000);
         assert!(rig.sent.is_empty());
         rig.done();
-        assert_eq!(rig.sent, [heard("a", 700)], "{early}");
-        assert_eq!(rig.outcome(), Outcome::Cut);
+        assert_eq!(rig.sent, [heard("a", 700, Failed)], "{early}");
+        rig.idle();
         if !early {
             rig.find(Ok(FakeSink::default()));
         }
@@ -117,8 +119,12 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
         rig.whole("b", 500);
         assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
         rig.sink.device().pending = 0;
-        assert_eq!(rig.outcome(), Outcome::Played);
-        assert_eq!(rig.sent.len(), 1, "it is told once");
+        rig.pass();
+        rig.idle();
+        assert_eq!(
+            rig.sent,
+            [heard("a", 700, Failed), heard("b", 500, Completed)]
+        );
     }
 }
 
@@ -128,8 +134,8 @@ fn a_loss_after_the_end_of_a_reply_tells_at_once_what_was_heard() {
     rig.whole("a", 2_000);
     rig.sink.device().pending -= 700 * MS;
     rig.lose();
-    assert_eq!(rig.sent, [heard("a", 700)]);
-    assert_eq!(rig.outcome(), Outcome::Cut);
+    assert_eq!(rig.sent, [heard("a", 700, Failed)]);
+    rig.idle();
 }
 
 #[test]
@@ -138,13 +144,13 @@ fn a_loss_while_idle_costs_nothing_even_if_a_reply_comes_before_the_new_device()
     rig.whole("a", 500);
     rig.sink.device().pending = 0;
     rig.lose();
-    assert_eq!(rig.outcome(), Outcome::Played);
+    rig.idle();
     // It waits here for the device that opens.
     rig.whole("b", 500);
     assert!(!rig.queue.idle(&rig.sink).unwrap());
     rig.find(Ok(FakeSink::default()));
     assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
-    assert!(rig.sent.is_empty());
+    assert_eq!(rig.sent, [heard("a", 500, Completed)]);
 }
 
 #[test]
@@ -154,7 +160,8 @@ fn without_any_device_text_goes_on_and_a_look_starts_only_from_time_to_time() {
     for _ in 0..3 {
         rig.find(Err(PlaybackError::OutputUnavailable));
         rig.whole("a", 500);
-        assert_eq!(rig.outcome(), Outcome::TextOnly);
+        rig.idle();
+        assert_eq!(rig.sent.pop(), Some(heard("a", 0, TextOnly)));
         rig.now += LOOK - Duration::from_millis(1);
         rig.pass();
         assert!(rig.sink.opening.is_none(), "too early");
@@ -166,8 +173,8 @@ fn without_any_device_text_goes_on_and_a_look_starts_only_from_time_to_time() {
     assert!(!rig.queue.idle(&rig.sink).unwrap());
     rig.now += LOOK;
     rig.pass();
-    assert_eq!(rig.outcome(), Outcome::TextOnly);
-    assert!(rig.sent.is_empty());
+    rig.idle();
+    assert_eq!(rig.sent, [heard("b", 0, TextOnly)]);
     // It still counts once it answers.
     rig.find(Ok(FakeSink::default()));
     rig.whole("c", 500);
@@ -215,11 +222,10 @@ fn a_reply_that_began_without_a_device_never_starts_in_the_middle() {
     rig.pass();
     rig.find(Ok(FakeSink::default()));
     rig.whole("a", 500);
-    assert_eq!(rig.outcome(), Outcome::TextOnly);
+    rig.idle();
     rig.whole("b", 500);
     assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
-    // Nobody expected to hear the first one, so there is nothing to tell.
-    assert!(rig.sent.is_empty());
+    assert_eq!(rig.sent, [heard("a", 0, TextOnly)]);
 }
 
 #[test]
@@ -234,13 +240,17 @@ fn a_stop_while_opening_reports_only_speech_waiting_to_play() {
             rig.say("text", 50);
             rig.now += LOOK;
             rig.done();
+            assert_eq!(rig.sent.pop(), Some(heard("text", 0, TextOnly)));
         }
         rig.whole("a", 500);
         rig.say("b", 50);
         assert!(rig.sink.opening());
         let stopped = rig.queue.clear(&mut rig.sink).unwrap();
         rig.find(Ok(FakeSink::default()));
-        assert_eq!(stopped, [heard("a", 0), heard("b", 0)]);
+        assert_eq!(
+            stopped,
+            [heard("a", 0, Interrupted), heard("b", 0, Interrupted)]
+        );
         assert!(rig.sink.device().played.is_empty());
         assert!(rig.sent.is_empty());
         assert!(rig.queue.clear(&mut rig.sink).unwrap().is_empty());
@@ -254,7 +264,10 @@ fn a_press_after_a_loss_reports_the_played_prefix_once() {
     rig.sink.device().pending -= 700 * MS;
     rig.lose();
     rig.say("a", 1_000);
-    assert_eq!(rig.queue.clear(&mut rig.sink).unwrap(), [heard("a", 700)]);
+    assert_eq!(
+        rig.queue.clear(&mut rig.sink).unwrap(),
+        [heard("a", 700, Failed)]
+    );
     rig.done();
     assert!(rig.sent.is_empty());
 }
@@ -304,11 +317,10 @@ fn a_device_that_is_lost_between_two_looks_at_it_loses_no_speech_unnoticed() {
 
     let mut sink = Failing(FakeSink::default());
     let mut queue = Queue::default();
-    queue.push(vec![1; 500 * MS], Some("a"));
+    queue.push("a", vec![1; 500 * MS]);
     queue.finish();
     for _ in 0..2 {
         queue.refill(&mut sink, Instant::now()).unwrap();
     }
-    assert_eq!(queue.take_due(), [heard("a", 0)]);
-    assert_eq!(queue.outcome(), Outcome::Cut);
+    assert_eq!(queue.take_due(), [heard("a", 0, Failed)]);
 }

@@ -106,9 +106,23 @@ mod menu {
         unsafe { bou_update(state.as_ptr(), detail.as_ptr(), done, total) };
     }
 
+    fn retry(actions: &mpsc::Receiver<Action>) -> bool {
+        // Claiming the mailbox can fail before the host reads a saved Pause.
+        // Keep the local API and the menu alive until Retry or Quit.
+        matches!(
+            actions
+                .iter()
+                .find(|a| matches!(a, Action::Start | Action::Quit)),
+            Some(Action::Start)
+        )
+    }
+
     #[unsafe(no_mangle)]
-    extern "C" fn bou_start() {
+    extern "C" fn bou_start(paused: bool) {
         let (send, receive) = mpsc::channel();
+        if paused {
+            let _ = send.send(Action::Pause);
+        }
         if EVENTS.set(send).is_err() {
             return;
         }
@@ -136,7 +150,7 @@ mod menu {
                             Ok(action) => break matches!(action, Action::Remove),
                             Err(error) => show(Status::Attention(error.to_string())),
                         }
-                        if !matches!(receive.recv(), Ok(Action::Start)) {
+                        if !retry(&receive) {
                             break false;
                         }
                     };
@@ -153,7 +167,7 @@ mod menu {
                     }
                     Err(error) => show(Status::Attention(error.to_string())),
                 }
-                if !matches!(receive.recv(), Ok(Action::Start)) {
+                if !retry(&receive) {
                     break;
                 }
                 stopped.store(false, Ordering::Release);
@@ -166,6 +180,18 @@ mod menu {
         // SAFETY: called once, on the process's main thread.
         unsafe { bou_run() };
         ExitCode::SUCCESS
+    }
+
+    #[test]
+    fn an_unread_pause_does_not_disable_retry_or_quit() {
+        let (tx, rx) = mpsc::channel();
+        for action in [Action::Pause, Action::Start, Action::Pause, Action::Quit] {
+            tx.send(action).unwrap();
+        }
+        drop(tx);
+        assert!(retry(&rx));
+        assert!(!retry(&rx));
+        assert!(!retry(&rx));
     }
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

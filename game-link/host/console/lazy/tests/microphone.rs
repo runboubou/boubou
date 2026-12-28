@@ -28,19 +28,15 @@ fn input_lost_while_the_microphone_opens_drops_the_hold() {
 #[test]
 fn a_microphone_that_does_not_open_says_why() {
     let mut rig = rig(|_, _| Err(MicError::NoDevice));
-    rig.reply();
     rig.press(100);
-    // The reply was cut before the open was tried.
-    assert_eq!(rig.tick(100), Some(Output::Interrupted));
-    assert!(rig.mic.cut_first.get());
+    rig.tick(100);
     assert!(rig.voice.stopped() && !rig.voice.busy());
     // Nothing opens again while held speech is off.
     rig.press(300);
-    assert_eq!(rig.tick(300), None);
+    rig.tick(300);
     assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
     assert_eq!(rig.mic.opens.get(), 1);
-    assert_eq!(rig.runner.sent, [crate::gaps::cancel(true)]);
-    assert!(!rig.talk.replying);
+    assert_eq!(rig.runner.log, ["press", "end"]);
 }
 
 #[test]
@@ -136,7 +132,6 @@ fn a_stopped_microphone_is_closed_only_after_the_open_press() {
     rig.release(300);
     rig.tick(300);
     assert!(!rig.voice.busy() && rig.mic.closed.get());
-    assert!(rig.runner.sent.is_empty());
 }
 
 #[test]
@@ -218,6 +213,8 @@ fn the_microphone_closes_once_the_key_stops_counting() {
     rig.send(Key::Away);
     rig.tick(420);
     assert!(rig.mic.closed.get() && !rig.voice.stopped());
+    // The next press needs a new grant.
+    assert_eq!(rig.runner.log, ["press", "sent", "end", "revoke"]);
     // Back in the game. Nothing opens until a press, even if the player leaves again.
     rig.send(Key::Away);
     rig.tick(430);
@@ -290,6 +287,7 @@ fn a_new_default_microphone_waits_for_a_fresh_press() {
     rig.through(410);
     rig.tick(410);
     assert!(rig.mic.closed.get() && !rig.voice.busy() && !rig.voice.stopped());
+    assert_eq!(rig.runner.log, ["press", "end", "revoke"]);
     assert_eq!(rig.voice.trouble(), None);
     // The key is still down, and its release opens nothing.
     rig.through(500);

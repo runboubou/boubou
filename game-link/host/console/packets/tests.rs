@@ -529,32 +529,14 @@ fn a_hole_where_the_closing_packet_belongs_loses_the_hold() {
     );
 }
 
-/// A hold whose press opened the stream.
-fn begin_and_open(start: u64) -> Take {
-    let mut take = begin(start);
-    take.feeder.opened_by_press = true;
-    take
-}
-
 #[test]
 fn a_press_that_opened_the_stream_starts_at_its_first_packet() {
-    let capture = Capture::new(RATE, 1).unwrap();
-    record(&capture, 520, 1_500, false);
-    let mut take = begin_and_open(300);
-    take.release(1_400);
-    take.feed(&capture, Upto::Any, 1_450);
-    assert_eq!(take.poll(1_450), Some(pcm(8_320, 14_080)));
-
-    // A stream that was open before the press has lost that audio.
     let capture = Capture::new(RATE, 1).unwrap();
     record(&capture, 520, 1_500, false);
     let mut take = begin(300);
     take.release(1_400);
     take.feed(&capture, Upto::Any, 1_450);
-    assert_eq!(
-        take.hold.poll(take.base + ms(1_450)),
-        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
-    );
+    assert_eq!(take.poll(1_450), Some(pcm(8_320, 14_080)));
 }
 
 #[test]
@@ -572,7 +554,7 @@ fn a_gap_while_the_stream_opens_does_not_lose_the_press_that_opened_it() {
             record(&capture, 1_200, 1_220, false);
         }
         record(&capture, 1_220, 1_500, false);
-        let mut take = begin_and_open(900);
+        let mut take = begin(900);
         take.release(1_400);
         take.feed(&capture, Upto::Any, 1_450);
         let taken = take.poll(1_450).expect("the hold goes on");
@@ -588,7 +570,7 @@ fn a_gap_while_the_stream_opens_does_not_lose_the_press_that_opened_it() {
 fn a_second_press_while_the_stream_opens_goes_on_after_a_gap_too() {
     let capture = Capture::new(RATE, 1).unwrap();
     record(&capture, 1_000, 1_200, false);
-    let mut first = begin_and_open(900);
+    let mut first = begin(900);
     first.release(1_180);
     first.feed(&capture, Upto::Any, 1_200);
     assert_eq!(first.poll(1_200), Some(pcm(16_000, 180 * 16)));
@@ -607,7 +589,7 @@ fn a_time_that_jumps_back_while_the_stream_opens_does_not_lose_the_press() {
     // The first packet is stamped 200 ms late.
     capture.write(&pcm(0, PACKET), stamp(at(1_200_000_000), PACKET));
     record(&capture, 1_020, 1_500, false);
-    let mut take = begin_and_open(900);
+    let mut take = begin(900);
     take.feed(&capture, Upto::Gate(at(1_300_000_000)), 1_310);
     take.release(1_400);
     take.feed(&capture, Upto::Any, 1_450);
@@ -618,7 +600,7 @@ fn a_time_that_jumps_back_while_the_stream_opens_does_not_lose_the_press() {
 fn a_gap_after_the_release_was_applied_keeps_the_release() {
     let capture = Capture::new(RATE, 1).unwrap();
     record(&capture, 1_000, 1_100, false);
-    let mut take = begin_and_open(900);
+    let mut take = begin(900);
     take.release(1_290);
     take.feed(&capture, Upto::Any, 1_295);
     capture.gap();
@@ -640,7 +622,7 @@ fn a_later_gap_still_loses_the_press_that_opened_the_stream() {
         record(&capture, 1_000, gap, false);
         capture.gap();
         record(&capture, gap + 20, 2_000, false);
-        let mut take = begin_and_open(900);
+        let mut take = begin(900);
         take.release(1_900);
         take.feed(&capture, Upto::Any, 1_950);
         if kept {
@@ -655,22 +637,10 @@ fn a_later_gap_still_loses_the_press_that_opened_the_stream() {
     record(&capture, 1_000, 1_100, false);
     capture.gap();
     record(&capture, 1_920, 2_000, false);
-    let mut take = begin_and_open(900);
+    let mut take = begin(900);
     take.release(1_900);
     take.feed(&capture, Upto::Any, 1_950);
     lost(&mut take);
-    // A stream that was already open gets no such grace.
-    let capture = Capture::new(RATE, 1).unwrap();
-    record(&capture, 0, 100, false);
-    capture.gap();
-    record(&capture, 120, 400, false);
-    let mut take = begin(50);
-    take.release(300);
-    take.feed(&capture, Upto::Any, 320);
-    assert_eq!(
-        take.hold.poll(take.base + ms(320)),
-        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
-    );
 }
 
 #[test]
@@ -680,13 +650,13 @@ fn only_the_first_packet_kept_may_start_after_the_press() {
     capture.gap();
     capture.write(&[0.5_f32, f32::NAN], stamp(at(500_000_000), 2));
     record(&capture, 520, 1_500, false);
-    let mut take = begin_and_open(300);
+    let mut take = begin(300);
     take.release(1_400);
     take.feed(&capture, Upto::Any, 1_450);
     assert_eq!(take.poll(1_450), Some(pcm(8_320, 14_080)));
 
     let lost = |capture: &Capture, start: u64| {
-        let mut take = begin_and_open(start);
+        let mut take = begin(start);
         take.release(1_400);
         take.feed(capture, Upto::Any, 1_450);
         assert_eq!(

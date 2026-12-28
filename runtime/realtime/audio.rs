@@ -13,6 +13,22 @@ pub(super) fn frame_size(selection: Selection) -> usize {
     selection.vad.unwrap_or(&EARSHOT).window_samples
 }
 
+/// A clip has its own converter. Sharing the stream's filter would leak
+/// samples across two independent recordings.
+pub(super) fn clip(pcm: Vec<i16>, rate: u32) -> Result<Vec<i16>, &'static str> {
+    let frames = |samples| samples * rate as usize / 16_000;
+    if pcm.len() < frames(MIN_TURN_SAMPLES) {
+        return Err("input_audio_buffer_commit_empty");
+    }
+    if pcm.len() > frames(MAX_TURN_SAMPLES) {
+        return Err("audio_too_long");
+    }
+    let mut converter = Downsample::default();
+    let mut samples = converter.push(pcm, rate == 24_000);
+    samples.extend(converter.finish());
+    Ok(samples)
+}
+
 #[derive(Default)]
 pub(super) struct Downsample(Option<Resampler>);
 impl Downsample {
@@ -26,6 +42,14 @@ impl Downsample {
             .get_or_insert_with(|| Resampler::new(24000))
             .push(&floats, &mut out);
         out
+    }
+
+    // The converter retains lookahead between sentences. The next
+    // sentence starts after those frames, even though they have not left yet.
+    pub fn boundary(&self, delivered: usize) -> usize {
+        self.0
+            .as_ref()
+            .map_or(delivered, |r| r.target_len() as usize)
     }
 
     pub fn finish(&mut self) -> Vec<i16> {

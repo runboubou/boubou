@@ -179,8 +179,13 @@ fn folder() -> Result<PathBuf> {
 }
 
 /// Keep another process from reading an in-progress rollback or shrink.
-pub(super) fn shrink(record: &File, bytes: u64, active: &dyn Fn() -> Result<()>) -> Result<()> {
-    let _guard = lock(&folder()?, active)?;
+pub(super) fn shrink(record: &File, bytes: u64) -> Result<()> {
+    // The worker is idle. On contention it is safe to keep the larger charge
+    // until the next resize, but never publish a partial record.
+    let _guard = match lock(&folder()?, &|| Ok(())) {
+        Err(e) if matches!(e.downcast_ref(), Some(Unavailable::Busy)) => return Ok(()),
+        other => other?,
+    };
     write_peak(record, bytes)
 }
 

@@ -3,13 +3,13 @@ use super::*;
 
 fn pending_automatic_reply() -> (Driver, Job) {
     let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
-    let d = Driver::new(Mode::Public, models);
+    let d = Driver::new(models);
     d.update(
         json!({"tools":[{"type":"function","name":"move"}],"tool_choice":"required",
         "audio":{"input":{"format":{"rate":16000},"transcription":{"language":"en"},
         "turn_detection":{"silence_duration_ms":32,"interrupt_response":false}}}}),
     );
-    d.session.append(vec![1; WINDOW * 2]).unwrap();
+    d.append(vec![1; WINDOW * 2]);
     let (utterance, _) = check(&d, VAD.1);
     d.finish(
         &utterance,
@@ -23,30 +23,31 @@ fn pending_automatic_reply() -> (Driver, Job) {
 
 #[test]
 fn a_damaged_utterance_is_discarded_until_a_pause_then_detection_recovers() {
-    let d = Driver::new(Mode::Public, Selection::resolve([STT, VAD]).unwrap());
+    let d = Driver::new(Selection::resolve([STT, VAD]).unwrap());
     d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"silence_duration_ms":32}}}}));
-    d.session.append(vec![1; WINDOW]).unwrap();
+    d.append(vec![1; WINDOW]);
     let (vad, _) = check(&d, VAD.1);
     let start = d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1.]));
-    let id = &find(&start, "input_audio_buffer.speech_started")["item_id"];
+    let id = &started(&start).0;
     d.session
-        .reject_input(json!({"type":"input_audio_buffer.append"}), "audio".into())
+        .send(
+            None,
+            Command::Invalid {
+                field: "audio".into(),
+                input: InvalidInput::Append,
+            },
+        )
         .unwrap();
     let rejected = d.take();
-    find(&rejected, "error");
-    d.session
-        .append([[2; WINDOW * 2], [3; WINDOW * 2]].concat())
-        .unwrap();
+    error(&rejected);
+    d.append([[2; WINDOW * 2], [3; WINDOW * 2]].concat());
     let (vad, _) = check(&d, VAD.1);
     let events = d.finish(
         &vad,
         ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0., 1., 0.]),
     );
-    assert_eq!(
-        &find(&rejected, "input_audio_buffer.speech_stopped")["item_id"],
-        id
-    );
-    let committed = &find(&events, "input_audio_buffer.committed")["item_id"];
+    assert_eq!(&stopped(&rejected).0, id);
+    let committed = &committed(&events);
     assert_ne!(id, committed);
     let (_, Work::Recognize(pcm, _)) = d.job() else {
         panic!()
@@ -61,14 +62,20 @@ fn a_bad_chunk_cannot_cancel_an_earlier_completed_utterance() {
     d.cancel();
     d.finish(&first, ResultPart::Transcript("first".into()));
     d.update(json!({"audio":{"input":{"turn_detection":{"create_response":false}}}}));
-    d.session.append(vec![2; WINDOW * 2]).unwrap();
+    d.append(vec![2; WINDOW * 2]);
     let (vad, _) = check(&d, VAD.1);
-    d.send(json!({"type":"response.create"}));
+    d.send(reply(json!({})));
     d.session
-        .reject_input(json!({"type":"input_audio_buffer.append"}), "audio".into())
+        .send(
+            None,
+            Command::Invalid {
+                field: "audio".into(),
+                input: InvalidInput::Append,
+            },
+        )
         .unwrap();
     let events = d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]));
-    find(&events, "input_audio_buffer.committed");
+    committed(&events);
     let (stt, Work::Recognize(pcm, _)) = d.job() else {
         panic!()
     };
@@ -81,82 +88,69 @@ fn a_bad_chunk_cannot_cancel_an_earlier_completed_utterance() {
 #[test]
 fn an_automatic_recount_applies_the_delete_before_the_new_budget_and_offers() {
     let (d, stt) = pending_automatic_reply();
-    let id = find(
-        &d.finish(&stt, ResultPart::Transcript("first".into())),
-        "conversation.item.input_audio_transcription.completed",
-    )["item_id"]
-        .clone();
+    let id = transcript(&d.finish(&stt, ResultPart::Transcript("first".into()))).clone();
     let (_, Work::Count(_)) = d.job() else {
         panic!()
     };
-    d.send(json!({"type":"conversation.item.delete","item_id":id}));
-    let events = d.send(
-        json!({"type":"session.update","session":{"tools":[],"tool_choice":"none",
-        "context_budget":{"total_tokens":512},"max_output_tokens":64}}),
-    );
-    find(&events, "conversation.item.deleted");
+    d.send(Command::Delete {
+        item_id: id.clone(),
+        after: None,
+    });
+    let events = d.send(update(json!({"tools":[],"tool_choice":"none",
+        "context_budget":{"total_tokens":512},"max_output_tokens":64})));
+    deleted(&events);
     let (job, Work::Count(p)) = d.job() else {
         panic!()
     };
     assert!(contents(&p).is_empty());
-    find(
-        &d.finish(&job, ResultPart::Count(Some(20))),
-        "session.updated",
-    );
-    let (_, p) = d.generate();
-    assert!(p.tools.is_empty());
-    assert!(contents(&p).is_empty());
+    updated(&d.finish(&job, ResultPart::Count(Some(20))));
+    // Deleting the target also retires its pending automatic request.
+    d.idle();
 }
 
 #[test]
 fn a_tool_update_respects_deletes_without_pulling_the_next_utterance_forward() {
     for delete_next in [false, true] {
         let (d, first) = pending_automatic_reply();
-        d.session.append(vec![2; WINDOW * 2]).unwrap();
+        d.append(vec![2; WINDOW * 2]);
         let (vad, _) = check(&d, VAD.1);
-        let committed = d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]));
-        let next = &find(&committed, "input_audio_buffer.committed")["item_id"];
+        let commits = d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]));
+        let next = &committed(&commits);
         let recognized = d.finish(&first, ResultPart::Transcript("first".into()));
-        let current = &find(
-            &recognized,
-            "conversation.item.input_audio_transcription.completed",
-        )["item_id"];
+        let current = &transcript(&recognized);
         let (old, Work::Count(_)) = d.job() else {
             panic!()
         };
         let id = if delete_next { next } else { current };
-        d.send(json!({"type":"conversation.item.delete","item_id":id}));
-        let events = d.send(
-            json!({"type":"session.update","session":{"tools":[],"tool_choice":"none",
-            "context_budget":{"total_tokens":512},"max_output_tokens":64}}),
-        );
-        assert!(old.load(Ordering::Acquire));
+        d.send(Command::Delete {
+            item_id: id.clone(),
+            after: None,
+        });
+        let events = d.send(update(json!({"tools":[],"tool_choice":"none",
+            "context_budget":{"total_tokens":512},"max_output_tokens":64})));
+        assert!(old.cancelled());
         if delete_next {
             assert!(events.is_empty());
         } else {
-            assert_eq!(
-                &find(&events, "conversation.item.deleted")["item_id"],
-                current
-            );
+            assert_eq!(&deleted(&events), current);
         }
         let (count, Work::Count(p)) = d.job() else {
             panic!()
         };
         assert_eq!(contents(&p).contains(&"first"), delete_next);
-        find(
-            &d.finish(&count, ResultPart::Count(Some(20))),
-            "session.updated",
-        );
-        let (_, p) = d.generate();
-        assert!(p.tools.is_empty());
-        assert_eq!(contents(&p).contains(&"first"), delete_next);
+        updated(&d.finish(&count, ResultPart::Count(Some(20))));
+        if delete_next {
+            let (_, p) = d.generate();
+            assert!(p.tools.is_empty());
+            assert_eq!(contents(&p), ["first"]);
+        }
         let (second, Work::Recognize(..)) = d.job() else {
             panic!()
         };
         d.finish(&second, ResultPart::Transcript("second".into()));
         let events = d.cancel();
         if delete_next {
-            assert_eq!(&find(&events, "conversation.item.deleted")["item_id"], next);
+            assert_eq!(&deleted(&events), next);
         }
     }
 }
@@ -165,28 +159,25 @@ fn a_tool_update_respects_deletes_without_pulling_the_next_utterance_forward() {
 fn a_later_delete_does_not_jump_a_queued_explicit_request() {
     let (d, stt) = pending_automatic_reply();
     let recognized = d.finish(&stt, ResultPart::Transcript("first".into()));
-    let id = &find(
-        &recognized,
-        "conversation.item.input_audio_transcription.completed",
-    )["item_id"];
+    let id = &transcript(&recognized);
     let (old, Work::Count(_)) = d.job() else {
         panic!()
     };
-    d.send(json!({"type":"response.create","event_id":"other"}));
-    d.send(json!({"type":"conversation.item.delete","item_id":id}));
+    d.submit("other", reply(json!({})));
+    d.send(Command::Delete {
+        item_id: id.clone(),
+        after: None,
+    });
     assert!(
-        d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}))
+        d.send(update(json!({"tools":[],"tool_choice":"none"})))
             .is_empty()
     );
-    assert!(old.load(Ordering::Acquire));
-    find(&d.count(15), "session.updated");
+    assert!(old.cancelled());
+    updated(&d.count(15));
     let (_, prompt) = d.generate();
     assert_eq!(contents(&prompt), ["first"]);
     assert!(prompt.tools.is_empty());
-    assert_eq!(
-        &find(&d.cancel(), "conversation.item.deleted")["item_id"],
-        id
-    );
+    assert_eq!(&deleted(&d.cancel()), id);
 }
 
 #[test]
@@ -196,30 +187,23 @@ fn resending_unchanged_offers_does_not_restart_an_automatic_count() {
     let (count, Work::Count(p)) = d.job() else {
         panic!()
     };
-    d.send(
-        json!({"type":"session.update","session":{"tools":p.tools,"tool_choice":p.tool_choice}}),
-    );
-    find(
-        &d.finish(&count, ResultPart::Count(Some(30))),
-        "response.created",
-    );
+    d.send(update(json!({"tools":p.tools,"tool_choice":p.tool_choice})));
+    created(&d.finish(&count, ResultPart::Count(Some(30))));
 }
 
 #[test]
 fn an_audio_update_waits_for_detector_scores_before_changing_the_input() {
     for rate in [16000, 24000] {
         let (d, first) = pending_automatic_reply();
-        d.session.append(vec![2; WINDOW * 2]).unwrap();
+        d.append(vec![2; WINDOW * 2]);
         let (vad, _) = check(&d, VAD.1);
-        d.send(
-            json!({"type":"session.update","session":{"tools":[],"tool_choice":"none",
-            "audio":{"input":{"format":{"rate":rate},"transcription":{"language":"fr"}}}}}),
-        );
+        d.send(update(json!({"tools":[],"tool_choice":"none",
+            "audio":{"input":{"format":{"rate":rate},"transcription":{"language":"fr"}}}})));
         d.finish(&first, ResultPart::Transcript("first".into()));
         d.idle();
         let events = d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]));
-        find(&events, "input_audio_buffer.committed");
-        find(&d.count(12), "session.updated");
+        committed(&events);
+        updated(&d.count(12));
         let (_, p) = d.generate();
         assert!(p.tools.is_empty());
         let (_, Work::Recognize(pcm, hint)) = d.job() else {
@@ -232,28 +216,23 @@ fn an_audio_update_waits_for_detector_scores_before_changing_the_input() {
 
 #[test]
 fn later_audio_cannot_hide_withdrawn_tools_from_an_automatic_reply() {
-    for (speech, committed) in [(false, false), (true, false), (true, true)] {
+    for (speech, captured) in [(false, false), (true, false), (true, true)] {
         let (d, stt) = pending_automatic_reply();
-        d.session.append(vec![0; WINDOW * 2]).unwrap();
+        d.append(vec![0; WINDOW * 2]);
         let (pending, _) = check(&d, VAD.1);
         let scores =
             || ResultPart::Scores(vec![0; STATE_BYTES], vec![if speech { 1. } else { 0. }, 0.]);
-        if committed {
-            find(
-                &d.finish(&pending, scores()),
-                "input_audio_buffer.committed",
-            );
-            d.send(user("after the second turn"));
+        if captured {
+            committed(&d.finish(&pending, scores()));
+            d.send(record("after the second turn"));
         }
-        d.send(
-            json!({"type":"session.update","session":{"tools":[],"tool_choice":"none",
-            "audio":{"input":{"transcription":{"language":"fr"}}}}}),
-        );
+        d.send(update(json!({"tools":[],"tool_choice":"none",
+            "audio":{"input":{"transcription":{"language":"fr"}}}})));
         d.finish(&stt, ResultPart::Transcript("next".into()));
-        if !committed {
+        if !captured {
             d.finish(&pending, scores());
         }
-        find(&d.count(13), "session.updated");
+        updated(&d.count(13));
         let (_, p) = d.generate();
         assert!(p.tools.is_empty());
         assert_eq!(p.tool_choice, "none");
@@ -273,19 +252,17 @@ fn an_update_changes_the_offers_but_preserves_prior_manual_commits() {
     for manual in [false, true] {
         let (d, first) = pending_automatic_reply();
         if manual {
-            d.send(json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":null}}}}));
+            d.send(update(json!({"audio":{"input":{"turn_detection":null}}})));
         }
-        d.session.append(vec![7; WINDOW * 2]).unwrap();
+        d.append(vec![7; WINDOW * 2]);
         if !manual {
             check(&d, VAD.1);
         }
-        d.send(json!({"type":"input_audio_buffer.commit"}));
-        d.send(
-            json!({"type":"session.update","session":{"tools":[],"tool_choice":"none",
-            "audio":{"input":{"format":{"rate":24000},"transcription":{"language":"fr"}}}}}),
-        );
+        d.send(Command::Commit { after: None });
+        d.send(update(json!({"tools":[],"tool_choice":"none",
+            "audio":{"input":{"format":{"rate":24000},"transcription":{"language":"fr"}}}})));
         d.finish(&first, ResultPart::Transcript("first".into()));
-        find(&d.count(10), "session.updated");
+        updated(&d.count(10));
         let (_, p) = d.generate();
         assert_eq!(contents(&p), ["first"]);
         assert!(p.tools.is_empty());
@@ -299,23 +276,34 @@ fn an_update_changes_the_offers_but_preserves_prior_manual_commits() {
 
 #[test]
 fn a_broken_capture_refuses_replies_on_both_sides_of_the_wire_error() {
-    for kind in ["input_audio_buffer.append", "input_audio_buffer.commit"] {
+    for kind in [InvalidInput::Append, InvalidInput::Commit] {
         let (d, first) = pending_automatic_reply();
         d.cancel();
         d.finish(&first, ResultPart::Transcript("first".into()));
-        d.session.append(vec![1; WINDOW]).unwrap();
+        d.append(vec![1; WINDOW]);
         let (vad, _) = check(&d, VAD.1);
-        d.send(user("earlier"));
-        d.session.append(vec![2; WINDOW]).unwrap();
-        d.send(json!({"type":"response.create","event_id":"before"}));
+        d.send(record("earlier"));
+        d.append(vec![2; WINDOW]);
+        d.submit("before", reply(json!({})));
         d.session
-            .reject_input(json!({"type":kind,"event_id":"bad"}), "audio".into())
+            .send(
+                Some("bad".into()),
+                Command::Invalid {
+                    field: "audio".into(),
+                    input: kind,
+                },
+            )
             .unwrap();
-        assert!(vad.load(Ordering::Acquire));
-        let mut events = d.send(json!({"type":"response.create","event_id":"after"}));
+        assert!(vad.cancelled());
+        let mut events = d.submit("after", reply(json!({})));
         events.extend(d.count(12));
         for id in ["before", "bad", "after"] {
-            assert!(events.iter().any(|e| e.event["error"]["event_id"] == id));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e.kind, Output::Refused { .. })
+                        && e.request.as_deref() == Some(id))
+            );
         }
         d.idle();
     }
@@ -325,23 +313,23 @@ fn a_broken_capture_refuses_replies_on_both_sides_of_the_wire_error() {
 fn manual_control_owns_the_samples_buffered_behind_a_format_change() {
     for action in ["clear", "commit", "append"] {
         let models = Selection::resolve([STT, VAD, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
-        let d = Driver::new(Mode::Public, models);
-        d.send(
-            json!({"type":"session.update","session":{"tools":[{"type":"function","name":"move"}],
-            "tool_choice":"required","audio":{"input":{"format":{"rate":16000}}}}}),
-        );
-        d.session.append(vec![7; WINDOW * 2]).unwrap();
-        let event = json!({"type":format!("input_audio_buffer.{action}")});
-        if action == "append" {
-            d.session.reject_input(event, "audio".into()).unwrap();
-        } else {
-            d.send(event);
-        }
+        let d = Driver::new(models);
+        d.send(update(json!({"tools":[{"type":"function","name":"move"}],
+            "tool_choice":"required","audio":{"input":{"format":{"rate":16000}}}})));
+        d.append(vec![7; WINDOW * 2]);
+        d.send(match action {
+            "clear" => Command::Clear,
+            "commit" => Command::Commit { after: None },
+            _ => Command::Invalid {
+                field: "audio".into(),
+                input: InvalidInput::Append,
+            },
+        });
         let events = d.count(18);
-        find(&events, "session.updated");
+        updated(&events);
         match action {
             "commit" => {
-                find(&events, "input_audio_buffer.committed");
+                committed(&events);
                 let (job, Work::Recognize(pcm, _)) = d.job() else {
                     panic!()
                 };
@@ -349,10 +337,10 @@ fn manual_control_owns_the_samples_buffered_behind_a_format_change() {
                 d.finish(&job, ResultPart::Transcript("manual".into()));
             }
             "clear" => {
-                find(&events, "input_audio_buffer.cleared");
+                cleared(&events);
             }
             _ => {
-                find(&events, "error");
+                error(&events);
             }
         }
         d.idle();
@@ -368,36 +356,32 @@ fn only_an_automatic_reply_yields_to_withdrawn_tools_during_its_count() {
         }
         d.finish(&first, ResultPart::Transcript("first".into()));
         if !automatic {
-            d.send(json!({"type":"response.create"}));
+            d.send(reply(json!({})));
         }
         let (old, Work::Count(p)) = d.job() else {
             panic!()
         };
         assert_eq!(p.tool_choice, "required");
         if queued {
-            d.send(json!({"type":"response.create","event_id":"another"}));
+            d.submit("another", reply(json!({})));
         }
-        d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}));
-        assert_eq!(old.load(Ordering::Acquire), automatic);
+        d.send(update(json!({"tools":[],"tool_choice":"none"})));
+        assert_eq!(old.cancelled(), automatic);
         if automatic {
             assert!(d.finish(&old, ResultPart::Count(Some(15))).is_empty());
-            find(&d.count(10), "session.updated");
+            updated(&d.count(10));
             let events = d.count(12);
-            find(&events, "response.created");
+            created(&events);
             if queued {
-                let error = &find(&events, "error")["error"];
-                assert_eq!(error["event_id"], "another");
-                assert_eq!(error["code"], "conversation_already_has_active_response");
+                assert_eq!(events.last().unwrap().request.as_deref(), Some("another"));
+                assert_eq!(error(&events).0, "conversation_already_has_active_response");
             }
             let (_, Work::Generate(p)) = d.job() else {
                 panic!()
             };
             assert!(p.tools.is_empty());
         } else {
-            find(
-                &d.finish(&old, ResultPart::Count(Some(15))),
-                "response.created",
-            );
+            created(&d.finish(&old, ResultPart::Count(Some(15))));
             let (_, Work::Generate(p)) = d.job() else {
                 panic!()
             };
@@ -410,12 +394,154 @@ fn only_an_automatic_reply_yields_to_withdrawn_tools_during_its_count() {
 fn a_wire_refusal_does_not_hide_an_offer_withdrawal() {
     let (d, first) = pending_automatic_reply();
     d.session
-        .reject_input(json!({"type":"input_audio_buffer.append"}), "audio".into())
+        .send(
+            None,
+            Command::Invalid {
+                field: "audio".into(),
+                input: InvalidInput::Append,
+            },
+        )
         .unwrap();
-    d.send(json!({"type":"session.update","session":{"tools":[],"tool_choice":"none"}}));
+    d.send(update(json!({"tools":[],"tool_choice":"none"})));
     d.finish(&first, ResultPart::Transcript("first".into()));
-    find(&d.count(10), "session.updated");
+    updated(&d.count(10));
     let (_, p) = d.generate();
     assert!(p.tools.is_empty());
     assert_eq!(contents(&p), ["first"]);
+}
+
+#[test]
+fn an_automatic_recount_keeps_each_explicit_requests_defaults() {
+    let (d, stt) = pending_automatic_reply();
+    d.finish(&stt, ResultPart::Transcript("first".into()));
+    let (old, Work::Count(_)) = d.job() else {
+        panic!()
+    };
+    d.send(reply(json!({"user_text":"second"})));
+    d.send(update(
+        json!({"tools":[],"tool_choice":"none","instructions":"middle",
+        "context_budget":{"total_tokens":512},"max_output_tokens":32}),
+    ));
+    d.send(record("third"));
+    d.send(reply(json!({})));
+    d.send(update(
+        json!({"tools":[{"type":"function","name":"scan"}],"tool_choice":"auto",
+        "instructions":"last","context_budget":{"total_tokens":1024}}),
+    ));
+    assert!(old.cancelled());
+    updated(&d.count(10));
+    updated(&d.count(10));
+    let (auto, p) = d.generate();
+    assert_eq!(contents(&p), ["last", "first"]);
+    assert_eq!(p.tools[0]["name"], "scan");
+    d.finish(&auto, ResultPart::Failed);
+    let (second, p) = d.generate();
+    assert_eq!(contents(&p), ["first", "second"]);
+    assert_eq!(p.tools[0]["name"], "move");
+    assert_eq!(p.tool_choice, "required");
+    d.finish(&second, ResultPart::Failed);
+    let (record, Work::Count(p)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(p.context_tokens, 512);
+    assert_eq!(contents(&p), ["middle", "first", "second", "third"]);
+    recorded(&d.finish(&record, ResultPart::Count(Some(10))));
+    let (_, p) = d.generate();
+    assert!(p.tools.is_empty());
+    assert_eq!(p.tool_choice, "none");
+    assert_eq!(p.context_tokens, 512);
+    assert_eq!(p.max_tokens, 32);
+}
+
+#[test]
+fn an_automatic_recount_keeps_earlier_clips_and_manual_replies_on_their_settings() {
+    for clip in [true, false] {
+        let (d, stt) = pending_automatic_reply();
+        d.finish(&stt, ResultPart::Transcript("first".into()));
+        let (_, Work::Count(_)) = d.job() else {
+            panic!()
+        };
+        let pcm = vec![5; WINDOW * 2];
+        if clip {
+            d.send(Command::Transcribe(pcm.clone()));
+        } else {
+            d.append(pcm.clone());
+            check(&d, VAD.1);
+            d.send(Command::Commit { after: None });
+            d.send(reply(json!({})));
+        }
+        d.send(update(json!({"tools":[],"tool_choice":"none",
+            "audio":{"input":{"format":{"rate":24000},"transcription":{"language":"fr"}}}})));
+        updated(&d.count(10));
+        let (auto, p) = d.generate();
+        assert!(p.tools.is_empty());
+        let (next, Work::Recognize(samples, hint)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(hint.as_deref(), Some("en"));
+        assert_eq!(samples, pcm);
+        d.finish(&next, ResultPart::Transcript("second".into()));
+        d.finish(&auto, ResultPart::Failed);
+        if !clip {
+            let (_, p) = d.generate();
+            assert_eq!(contents(&p), ["first", "second"]);
+            assert_eq!(p.tool_choice, "required");
+        }
+        d.idle();
+    }
+}
+
+#[test]
+fn queued_speech_and_text_preserve_their_truncation_policy() {
+    for manual in [false, true] {
+        let (d, stt) = pending_automatic_reply();
+        d.finish(&stt, ResultPart::Transcript("first".into()));
+        let (_, Work::Count(_)) = d.job() else {
+            panic!()
+        };
+        if manual {
+            d.append(vec![2; WINDOW * 2]);
+            check(&d, VAD.1);
+            d.send(Command::Commit { after: None });
+        } else {
+            d.send(reply(
+                json!({"user_text":"second","tools":[],"tool_choice":"none"}),
+            ));
+        }
+        d.send(update(
+            json!({"tools":[],"tool_choice":"none","truncation":"disabled"}),
+        ));
+        updated(&d.count(10));
+        let (job, _) = d.generate();
+        d.finish(
+            &job,
+            ResultPart::Text("a".repeat(crate::generation::MAX_PROMPT - 1200)),
+        );
+        done(
+            &d.finish(&job, ResultPart::Finished(Finish::Stop)),
+            Status::Completed,
+        );
+        let words = "b".repeat(2048);
+        let events = if manual {
+            let (next, Work::Recognize(..)) = d.job() else {
+                panic!()
+            };
+            let events = d.finish(&next, ResultPart::Transcript(words));
+            transcript(&events);
+            events
+        } else {
+            let (next, _) = d.generate();
+            d.finish(&next, ResultPart::Text(words));
+            let events = d.finish(&next, ResultPart::Finished(Finish::Stop));
+            done(&events, Status::Completed);
+            events
+        };
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, Output::Deleted { .. }))
+                .count(),
+            2
+        );
+    }
 }

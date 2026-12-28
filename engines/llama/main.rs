@@ -26,7 +26,7 @@ fn main() -> std::process::ExitCode {
                 let (count, prompt): (bool, Prompt) = serde_json::from_slice(request)?;
                 let send = |output| job.send(&serde_json::to_vec(&output)?);
                 if count {
-                    return send(Output::Count(generator.count(&prompt)?));
+                    return send(Output::Count(generator.count(&prompt, || job.cancelled())?));
                 }
                 let finish = generator.generate(
                     &prompt,

@@ -9,16 +9,16 @@ fn a_closed_microphone_opens_only_once_the_press_may_talk() {
     for at in [100, 500, 1_099] {
         rig.tick_with(&mut talk, at);
         assert_eq!(rig.mic.opens.get(), 0);
-        assert!(!rig.mic.cleared.get() && !rig.voice.busy() && talk.presses == 0);
+        assert!(!rig.voice.busy() && talk.presses == 0);
     }
     talk.seen.push(rig.at(100));
     rig.tick_with(&mut talk, 1_099);
     assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
-    assert!(rig.mic.cut_first.get() && rig.voice.busy());
+    assert!(rig.voice.busy());
     rig.record(1_200, 1_510);
     rig.release(1_500);
     rig.tick_with(&mut talk, 1_510);
-    assert_eq!(rig.runner.recordings.len(), 1);
+    assert_eq!(talk.script.recordings.len(), 1);
     assert_eq!(talk.presses, 1);
 }
 
@@ -121,23 +121,23 @@ fn a_missed_press_traces_once_why_while_the_microphone_is_closed() {
 
 #[test]
 fn a_press_that_opens_no_microphone_traces_one_reason() {
-    fn clearing(rig: &Rig, end: fn(&Link, Instant)) {
+    fn accepting(rig: &mut Rig, end: fn(&Link, Instant)) {
         let (link, at) = (Rc::clone(&rig.link), rig.at(100));
-        *rig.mic.on_clear.borrow_mut() = Some(Box::new(move || end(&link, at)));
+        rig.runner.on_press = Some(Box::new(move || end(&link, at)));
     }
     type End = fn(&mut Rig);
     let ends: [(End, &str); 6] = [
         // The key goes up, or its release is being checked, before the microphone opens.
         (
             |rig| {
-                clearing(rig, |link, at| {
+                accepting(rig, |link, at| {
                     assert!(link.send(Key::Edge(Edge::Release(at))))
                 })
             },
             "Ended",
         ),
         (
-            |rig| clearing(rig, |link, at| assert!(link.send(Key::CheckingRelease(at)))),
+            |rig| accepting(rig, |link, at| assert!(link.send(Key::CheckingRelease(at)))),
             "Unconfirmed",
         ),
         (|rig| rig.voice.open = Box::new(|| Ok(None)), "Withdrawn"),
@@ -181,7 +181,7 @@ fn a_press_that_opens_no_microphone_traces_one_reason() {
 }
 
 #[test]
-fn a_late_answer_opens_the_microphone_only_for_a_press_that_never_waited() {
+fn an_expired_press_cannot_open_even_on_the_first_lookup() {
     for waited in [true, false] {
         let mut rig = plain();
         let mut talk = Reports::default();
@@ -191,10 +191,9 @@ fn a_late_answer_opens_the_microphone_only_for_a_press_that_never_waited() {
         }
         talk.seen.push(rig.at(100));
         rig.tick_with(&mut talk, 1_100);
-        assert_eq!(rig.mic.opens.get(), usize::from(!waited));
-        assert_eq!(rig.mic.cleared.get(), !waited);
+        assert_eq!(rig.mic.opens.get(), 0);
         rig.tick_with(&mut talk, 1_110);
-        assert_eq!(talk.presses, usize::from(!waited));
+        assert_eq!(talk.presses, 0);
     }
 }
 
@@ -250,7 +249,7 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
         rig.record(110, 1_900);
         rig.release(400);
         rig.tick_with(&mut talk, 410);
-        assert!(!rig.voice.busy() && rig.runner.recordings.len() == 1);
+        assert!(!rig.voice.busy() && talk.script.recordings.len() == 1);
         (rig, talk)
     };
     let (mut rig, mut talk) = open();
@@ -260,7 +259,7 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
     assert!(!rig.mic.closed.get() && !rig.voice.busy());
     rig.tick_with(&mut talk, 1_600);
     assert!(rig.mic.closed.get() && !rig.voice.stopped());
-    assert_eq!((talk.presses, rig.runner.recordings.len()), (1, 1));
+    assert_eq!((talk.presses, talk.script.recordings.len()), (1, 1));
     // The key is still down. A fresh press opens it again.
     rig.tick_with(&mut talk, 1_620);
     rig.release(1_700);
@@ -277,8 +276,14 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
     rig.press(700);
     rig.tick_with(&mut talk, 710);
     assert!(rig.mic.closed.get());
-    rig.send(Key::Edge(Edge::Lost));
+    // A late answer for the old key cannot confirm the parked press.
+    talk.seen.push(rig.at(600));
     rig.tick_with(&mut talk, 720);
+    assert_eq!(talk.presses, 1);
+    talk.seen.push(rig.at(700));
+    rig.tick_with(&mut talk, 730);
+    assert_eq!((rig.mic.opens.get(), talk.presses), (2, 2));
+    assert_eq!(talk.asked.last(), Some(&(rig.at(700), Some(rig.at(600)))));
 
     // Leaving invalidates a press that has not yet been admitted.
     for seen in [true, false] {
@@ -292,7 +297,7 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
             talk.seen.push(rig.at(600));
         }
         rig.tick_with(&mut talk, 950);
-        assert_eq!(rig.runner.recordings.len(), 1);
+        assert_eq!(talk.script.recordings.len(), 1);
         rig.tick_with(&mut talk, 1_000);
         assert!(rig.mic.closed.get());
     }

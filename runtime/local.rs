@@ -97,12 +97,9 @@ impl Runtime {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return (true, true);
         }
-        let loaded = self.ops.pool.loaded(model);
-        let loaded = loaded
-            || self
-                .sessions
-                .lock()
-                .unwrap()
+        let sessions = self.sessions.lock().unwrap().clone();
+        let loaded = self.ops.pool.loaded(model)
+            || sessions
                 .iter()
                 .filter_map(Weak::upgrade)
                 .any(|ops| ops.pool.loaded(model));

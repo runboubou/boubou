@@ -144,7 +144,7 @@ fn documented(spec: &Value) -> Vec<(String, String, u16, String)> {
 #[test]
 fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
     let spec = spec();
-    assert_eq!(spec["info"]["version"], "2");
+    assert_eq!(spec["info"]["version"], "3");
     assert_eq!(spec["openapi"], "3.1.0");
     assert_eq!(spec["servers"][0]["url"], "http://127.0.0.1:2682/v1");
     let paths = spec["paths"].as_object().unwrap();

@@ -22,7 +22,7 @@ const RETRY: Duration = Duration::from_millis(500);
 /// `boubou serve`, apps keep using that one and the desktop takes over once it closes.
 pub fn desktop(cache: &Path, runtime: Arc<Runtime>, stopped: &AtomicBool) -> Result<()> {
     let pause = || thread::sleep(RETRY);
-    match claim(cache, &runtime, DEFAULT_PORT, stopped, pause)? {
+    match claim(cache, &runtime, DEFAULT_PORT, stopped, pause) {
         Some(door) => attend(&door, &runtime, stopped),
         None => Ok(()),
     }
@@ -35,16 +35,22 @@ fn claim(
     port: u16,
     stopped: &AtomicBool,
     mut pause: impl FnMut(),
-) -> Result<Option<Door>> {
+) -> Option<Door> {
+    let mut reported = false;
     while !stopped.load(Ordering::SeqCst) {
         match Door::open(&Options::loopback(port), cache, runtime.clone()) {
-            // Game Link can own sessions before Desktop owns the API port.
-            Err(error) if taken(&error) => runtime.expire(Instant::now()),
-            door => return door.map(Some),
+            Ok(door) => return Some(door),
+            Err(error) if !reported && !taken(&error) => {
+                boubou_runtime::trace::trace("local_server_failed", format_args!(""));
+                reported = true;
+            }
+            Err(_) => {}
         }
+        // Game Link can own sessions even when the local API cannot start.
+        runtime.expire(Instant::now());
         pause();
     }
-    Ok(None)
+    None
 }
 
 /// Binding alone cannot tell: macOS lets a loopback listener take local traffic from one on every
@@ -85,7 +91,7 @@ fn running(port: u16) -> bool {
     serde_json::from_reader::<_, serde_json::Value>(reply.take(65536)).is_ok_and(|v| {
         v["service"] == "boubou"
             && v["selection"] == "request"
-            && v["api_version"] == 2
+            && v["api_version"] == 3
             && ["speech", "transcription", "detection", "realtime"]
                 .into_iter()
                 .all(|operation| v[operation].is_object())
@@ -150,11 +156,25 @@ mod tests {
             #[cfg(unix)]
             assert!(running(port));
             drop(other.take().expect("the port is free after one wait"));
-        })
-        .unwrap();
+        });
         assert!(other.is_none(), "the desktop did not wait");
         #[cfg(unix)]
         assert!(running(port));
+        drop(door);
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn the_desktop_retries_after_a_local_setup_failure() {
+        let cache = std::env::temp_dir().join(format!("boubou-unready-{}", std::process::id()));
+        let runtime = Arc::new(Runtime::new(&cache, true));
+        std::fs::write(&cache, []).unwrap();
+        let door = claim(&cache, &runtime, 0, &AtomicBool::new(false), || {
+            std::fs::remove_file(&cache).expect("only one failed start");
+        })
+        .unwrap();
+        #[cfg(unix)]
+        assert!(running(port(&door)));
         drop(door);
         std::fs::remove_dir_all(cache).unwrap();
     }
@@ -168,8 +188,7 @@ mod tests {
         let stopped = AtomicBool::new(false);
         let door = claim(&cache, &runtime, port, &stopped, || {
             stopped.store(true, Ordering::SeqCst);
-        })
-        .unwrap();
+        });
         assert!(door.is_none());
         #[cfg(unix)]
         assert!(!vacant(port));

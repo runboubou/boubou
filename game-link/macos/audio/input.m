@@ -77,7 +77,7 @@ static bool observeChanges(void) {
         }
         [workspace addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil
             usingBlock:^(NSNotification *__unused note) {
-                if (denied) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ checkAccess(); });
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ checkAccess(); });
             }];
         [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"com.apple.screenIsLocked"
             object:nil queue:nil usingBlock:^(NSNotification *__unused note) { changes++; }];
@@ -153,10 +153,14 @@ uint64_t bou_button(const char *bundle, const char *program, int key, bool *down
     int16_t *samples;
     size_t count, limit;
     uint64_t earliest, latest, began;
-    _Atomic uint64_t through;
-    _Atomic bool ready, failed, stopping;
+    _Atomic uint64_t through, packet;
+    _Atomic bool failed, stopping;
 }
 @end
+
+static bool stale(uint64_t now, uint64_t last) {
+    return now > last && [AVAudioTime secondsForHostTime:now - last] > 0.25;
+}
 
 static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *stamp,
                     UInt32 __unused packets, const AudioStreamPacketDescription *__unused descriptions) {
@@ -166,7 +170,7 @@ static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buff
     uint64_t now = mach_absolute_time();
     uint64_t last = mic->through;
     uint64_t offset = [AVAudioTime hostTimeForSeconds:(double)mic->count / 16000];
-    if (mic->generation != changes || (now > last && [AVAudioTime secondsForHostTime:now - last] > 0.25) ||
+    if (mic->generation != changes || stale(now, last) ||
         !(stamp->mFlags & kAudioTimeStampHostTimeValid) || stamp->mHostTime <= offset ||
         buffer->mAudioDataByteSize % sizeof(int16_t) || count > mic->limit - mic->count) {
         mic->failed = true;
@@ -181,13 +185,15 @@ static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buff
     if (origin > mic->latest) mic->latest = origin;
     memcpy(mic->samples + mic->count, buffer->mAudioData, buffer->mAudioDataByteSize);
     mic->count += count;
-    mic->ready = true;
+    mic->packet = now;
     if (!mic->stopping && AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr && !mic->stopping) {
         mic->failed = true;
     }
 }
 
 static bool receiving(BouCapture *mic) {
+    // Some drivers keep reporting a running queue after packets have stopped.
+    if (!mic->packet || stale(mach_absolute_time(), mic->packet)) return false;
     UInt32 running = 0;
     UInt32 size = sizeof running;
     return AudioQueueGetProperty(mic->queue, kAudioQueueProperty_IsRunning, &running, &size) == noErr && running;
@@ -207,7 +213,15 @@ static bool receiving(BouCapture *mic) {
         if (AudioQueueAllocateBuffer(queue, 320 * sizeof(int16_t), &buffer) != noErr ||
             AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr) return NO;
     }
-    return !stopping && generation == changes && device == defaultInput() && AudioQueueStart(queue, NULL) == noErr;
+    if (stopping || generation != changes || device != defaultInput() ||
+        AudioQueueStart(queue, NULL) != noErr) return NO;
+    // A focus or device change can finish while Core Audio is opening.
+    if (stopping || generation != changes || device != defaultInput() ||
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+        AudioQueueStop(queue, false);
+        return NO;
+    }
+    return YES;
 }
 
 - (void)close {
@@ -222,7 +236,7 @@ static bool receiving(BouCapture *mic) {
 }
 @end
 
-void *bou_mic_new(size_t limit, uint64_t owner) {
+bool bou_mic_authorized(void) {
     @autoreleasepool {
         AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
         if (access == AVAuthorizationStatusNotDetermined && [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
@@ -230,7 +244,13 @@ void *bou_mic_new(size_t limit, uint64_t owner) {
             [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { denied = !granted; }];
         }
         denied = access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted;
-        if (access != AVAuthorizationStatusAuthorized) return NULL;
+        return access == AVAuthorizationStatusAuthorized;
+    }
+}
+
+void *bou_mic_new(size_t limit, uint64_t owner) {
+    @autoreleasepool {
+        if (denied) return NULL;
         BouCapture *mic = [BouCapture new];
         mic->began = mic->through = mach_absolute_time();
         mic->device = defaultInput();
@@ -251,9 +271,10 @@ void *bou_mic_new(size_t limit, uint64_t owner) {
 int bou_mic_poll(void *handle, uint64_t instant) {
     @autoreleasepool {
         BouCapture *mic = (__bridge BouCapture *)handle;
-        if (mic->failed || mic->generation != changes || mic->device != defaultInput()) return -1;
+        if (mic->failed || mic->generation != changes || mic->device != defaultInput() ||
+            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return -1;
         mic->through = instant;
-        if (!mic->ready) return 0;
+        if (!mic->packet) return 0;
         return receiving(mic) ? 1 : -1;
     }
 }
@@ -274,7 +295,7 @@ size_t bou_mic_end(void *handle, int16_t *output) {
     @autoreleasepool {
         BouCapture *mic = CFBridgingRelease(handle);
         mic->stopping = true;
-        if (!output || !mic->ready || mic->failed || !receiving(mic)) {
+        if (!output || mic->failed || !receiving(mic)) {
             mic->failed = true;
             dispatch_async(mic->opening, ^{ [mic close]; });
             return 0;

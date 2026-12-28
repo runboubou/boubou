@@ -24,6 +24,7 @@ unsafe extern "C" {
         instant: *mut u64,
     ) -> u64;
     fn bou_mic_new(limit: usize, owner: u64) -> *mut c_void;
+    fn bou_mic_authorized() -> bool;
     fn bou_mic_poll(mic: *mut c_void, instant: u64) -> i32;
     fn bou_mic_end(mic: *mut c_void, output: *mut i16) -> usize;
 }
@@ -196,6 +197,9 @@ impl Input {
             (owner != 0 && Instant::now() < until).then_some((owner, button, until))
         });
         let Some((owner, button, until)) = observed else {
+            if self.grant.is_some() {
+                game.revoke_key();
+            }
             self.discard(game);
             return Ok(None);
         };
@@ -203,7 +207,9 @@ impl Input {
             .grant
             .is_some_and(|(app, key, _)| app != owner || key != button)
         {
+            game.revoke_key();
             self.discard(game);
+            return Ok(None);
         }
         self.grant = Some((owner, button, until));
         if !down {
@@ -229,6 +235,7 @@ impl Input {
             let state = unsafe { bou_mic_poll(mic.0.as_ptr(), instant) };
             let limit = Duration::from_millis(MAX_TURN_SAMPLES as u64 / 16);
             if state < 0 || now.saturating_duration_since(press) >= limit {
+                game.revoke_key();
                 self.discard(game);
             } else {
                 game.show_mic(Some(state > 0));
@@ -238,17 +245,23 @@ impl Input {
                 self.through = game.claim_talk_key(Some(up), press, self.previous);
             }
             if self.through.is_some_and(|end| now >= end) {
-                // Stop playback before opening the device or asking macOS for permission.
-                game.key_accepted();
-                game.speech_with(Instant::now(), |event| host.send_event(event))?;
-                game.silence(host)?;
+                // SAFETY: checks OS permission without opening a device. A
+                // permission prompt consumes this press, leaving speech alone.
+                if !unsafe { bou_mic_authorized() } {
+                    game.revoke_key();
+                    self.discard(game);
+                    return Ok(None);
+                }
+                if !game.accept_press(host)? {
+                    self.discard(game);
+                    return Ok(None);
+                }
                 game.mic_opening();
                 // SAFETY: returns either a newly retained queue or null, including on denial.
                 let handle = unsafe { bou_mic_new(MAX_TURN_SAMPLES, owner) };
                 let Some(mic) = NonNull::new(handle) else {
-                    game.show_mic(None);
-                    game.unspoken();
-                    *self = Self::default();
+                    game.revoke_key();
+                    self.discard(game);
                     return Ok(None);
                 };
                 self.mic = Some(Microphone(mic));

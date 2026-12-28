@@ -45,6 +45,19 @@ pub(super) enum MailboxKind {
     },
 }
 
+impl MailboxKind {
+    // Discovery hands each worker the resolved folder. A later redirect
+    // cannot move its input, replies or authority to a different folder.
+    pub(super) fn owns(&self, folder: &Path) -> bool {
+        let real = folder.canonicalize().ok();
+        match self {
+            Self::Mod { .. } => still_a_mod(folder, real.as_deref()),
+            Self::Fixed if real.is_none() => folder.is_dir(),
+            _ => real.as_deref() == Some(folder),
+        }
+    }
+}
+
 struct Mailbox {
     folder: PathBuf,
     real: Option<PathBuf>,
@@ -165,77 +178,10 @@ impl Mailboxes {
 }
 
 impl Mailboxes {
-    pub(super) fn one(folder: PathBuf, origin: MailboxKind) -> Self {
-        let mut one = Self::from(vec![folder]);
-        one.watched[0].origin = origin;
-        one
-    }
-
-    pub(super) fn is_mod(&self) -> bool {
-        matches!(&self.watched[..], [m] if matches!(m.origin, MailboxKind::Mod { .. }))
-    }
-
-    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
-    pub(super) fn is_one(&self, folder: &Path, origin: &MailboxKind) -> bool {
-        matches!(&self.watched[..], [one] if one.folder == folder && &one.origin == origin)
-    }
-
-    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(super) fn found(&self) -> impl Iterator<Item = (&Path, &MailboxKind)> {
         self.watched
             .iter()
             .filter_map(|mailbox| Some((mailbox.real.as_deref()?, &mailbox.origin)))
-    }
-
-    pub fn folders(&self) -> impl Iterator<Item = &Path> {
-        self.watched.iter().map(|mailbox| mailbox.folder.as_path())
-    }
-
-    /// A desktop discovery pass already chose this game and rechecks its location.
-    pub(super) fn bound(&self) -> bool {
-        self.roots.is_empty() && self.watched.len() == 1
-    }
-
-    pub(super) fn newest(&self) -> Option<PathBuf> {
-        self.folders()
-            .filter_map(|folder| {
-                let changed = fs::metadata(folder.join("to_boubou.txt"))
-                    .ok()?
-                    .modified()
-                    .ok()?;
-                Some((changed, folder))
-            })
-            .max()
-            .map(|(_, folder)| folder.to_owned())
-    }
-
-    pub fn places(&self) -> Vec<String> {
-        let roots = self.roots.iter().map(|r| {
-            r.path.join(if r.game.is_some() {
-                "<mod ID>"
-            } else {
-                "<app ID>"
-            })
-        });
-        self.folders()
-            .map(Path::to_owned)
-            .chain(roots)
-            .map(|p| p.display().to_string())
-            .collect()
-    }
-
-    /// A given folder may have appeared in the shared directory since the last listing.
-    pub(super) fn origin(&mut self, folder: &Path, notes: &mut Vec<String>) -> Option<MailboxKind> {
-        let kind = |watched: &[Mailbox]| {
-            let mailbox = watched.iter().find(|m| m.folder == folder)?;
-            Some(mailbox.origin.clone())
-        };
-        let origin = kind(&self.watched)?;
-        if matches!(origin, MailboxKind::Fixed) && !self.roots.is_empty() {
-            notes.extend(self.list());
-            return kind(&self.watched);
-        }
-        Some(origin)
     }
 
     pub fn due(&self, now: Instant) -> bool {

@@ -1,0 +1,593 @@
+-- Run from the repository root with lua5.1 game-link/lua/tests/run.lua.
+local root = "game-link/lua/"
+local BouBou = dofile(root .. "BouBou.lua")
+local json = BouBou.json
+local APP, HOST = 4194304, 131072
+
+local function codec()
+    local emoji = pcall(string.char, 256) and string.char(55357, 56835) or string.char(240, 159, 152, 131)
+    local raw = '["\\u0000\\n\\t\\u4e2d\\ud83d\\ude03",false,null,[],{},9007199254740991,-12.5e-1]'
+    local prefix = string.rep("a", 4096)
+    assert(json.encode(prefix .. '"\\' .. emoji) == '"' .. prefix .. '\\"\\\\\\ud83d\\ude03"')
+    local t = json.decode(raw)
+    assert(t[1]:sub(-#emoji) == emoji and t[6] == 9007199254740991 and t[7] == -1.25)
+    assert(json.encode(t) == '["\\u0000\\u000a\\u0009\\u4e2d\\ud83d\\ude03",false,null,[],{},9007199254740991,-1.25]')
+    for _, bad in ipairs({ '"\\ud800"', '"\\udc00"', '"\\x00"', '"\n"', '{"x":1,"x":2}',
+        '[true,]', '[01]', '1e', '1.2.3', 'false true', '[]{}' }) do
+        assert(not pcall(json.decode, bad))
+    end
+    assert(not pcall(json.encode, { [1] = 1, [3] = 3 }))
+    local caption = string.rep(emoji, 9000)
+    local encoded = json.encode(caption)
+    assert(#encoded == 108002 and json.decode(encoded) == caption)
+    return caption
+end
+
+-- Exercise the same mod-storage calls and event handlers used in the game.
+local storage, generation = nil, 0
+function getModStorage() return storage end
+function getRandomUUID()
+    generation = generation + 1
+    return "load-" .. generation
+end
+
+local function mailbox()
+    local b = { now = 1700000000000, pub = 0, host = "H", cut = 0, ack = 0, reads = 0, writes = 0 }
+    function b:reader(name)
+        self.reads = self.reads + 1
+        assert(name == "to_game.json")
+        if not self.incoming then return end
+        local text, offset = self.incoming .. (self.torn and "" or "\n"), 0
+        self.reading = true
+        return {
+            mark = function() end,
+            reset = function() offset = 0 end,
+            skip = function(_, count)
+                local moved = math.min(count, #text - offset)
+                offset = offset + moved
+                return moved
+            end,
+            read = function() return text:byte(offset + 1) end,
+            readLine = function()
+                if offset >= #text then return end
+                local endAt = text:find("\n", offset + 1, true) or #text + 1
+                local result = text:sub(offset + 1, endAt - 1)
+                offset = endAt
+                return result
+            end,
+            close = function() self.reading = false end
+        }
+    end
+    function b:writer(name)
+        self.writes = self.writes + 1
+        assert(name == "to_boubou.txt" and not self.reading)
+        if self.blocked then return end
+        return {
+            write = function(_, text) self.written = text end,
+            close = function() self.outgoing = self.written end
+        }
+    end
+    function b:app()
+        local text = self.outgoing
+        assert(#text <= APP and text:sub(-1) == "\n")
+        assert(text:sub(1, 256):find('^{"v":3,"load":"[%w_-]+","pub":%d+,"host":"[%w_-]*",'))
+        return json.decode(text)
+    end
+    function b:tick(ms)
+        self.now = self.now + (ms or 120)
+        return self.step(self.now, self.paused, self.key, self.down, self.remember)
+    end
+    function b:send(state, events, ack)
+        self.pub = self.pub + 1
+        self.ack = ack or self.ack
+        self.incoming = string.format(
+            '{"v":3,"load":"%s","pub":%d,"host":"%s","through":%d,"cut":%d,"state":%s,"records":%s}',
+            self.load, self.pub, self.host, self.ack, self.cut, json.encode(state), json.encode(events or json.array()))
+        self:tick()
+    end
+    function b:start(initial)
+        self:tick()
+        local first = self:app()
+        self.load = first.load
+        assert(first.host == "" and first.config and #first.records == 0)
+        self:send({ ready = false, status = "setup" })
+        local echo = self:app()
+        assert(echo.host == self.host and not echo.config and echo.pub > first.pub)
+        self.ready = { ready = true, status = "ready", position = "p1" }
+        self:send(initial or self.ready)
+        return first.config
+    end
+    function b:arm()
+        self.ready.input = self:app().state.input
+        self.ready.grant = "grant-" .. self.ready.input
+        self.ready.armed = false
+        self:send(self.ready)
+        assert(self:app().state.grant == self.ready.grant)
+        self.ready.armed = true
+        self:send(self.ready)
+    end
+    storage = b
+    return b
+end
+
+local function session(voice, initial)
+    local b = mailbox()
+    if voice then b.key = { key = 20 } end
+    local link = BouBou.open({ game = "projectzomboid", llm = "test", stt = voice and "speech" })
+    b.step = link.tick
+    b:start(initial)
+    return b, link
+end
+
+local function timing()
+    local b, link = session(true, { ready = false, status = "loading", voice = true })
+    b.ready.voice = false
+    local function readsInTwelveFrames()
+        local before = b.reads
+        for _ = 1, 12 do b:tick(17) end
+        return b.reads - before
+    end
+    assert(readsInTwelveFrames() <= 3)
+    b:send(b.ready)
+    assert(readsInTwelveFrames() <= 3)
+    local q = assert(link.reply({ user_text = "wait" }))
+    b:send(b.ready, nil, q.id)
+    assert(readsInTwelveFrames() == 12)
+    b.ready.caption = { request = q.id, text = "first words" }
+    b:send(b.ready)
+    assert(readsInTwelveFrames() <= 3)
+    b.blocked = true
+    link.stop()
+    local writes = b.writes
+    b:tick(17)
+    assert(b.writes == writes)
+    b.blocked = false
+    b:tick(100)
+    assert(b:app().cut == q.id)
+end
+
+local function staleGrant()
+    local b, link = session(true)
+    b:arm()
+    local original = b:app().state.input
+    b:tick(2050)
+    assert(not link.state.armed and not b:app().state.grant)
+    b:arm()
+    assert(link.state.armed and b:app().state.input == original + 1)
+    b.down = true
+    assert(b:tick(17))
+end
+
+local function held()
+    local b, link = session(true)
+    local original = {}
+    b.remember = function() return original end
+    b.down = true
+    b:arm()
+    assert(#b:app().records == 0)
+    b.down = false
+    b:tick()
+    local old = b:app().state.input
+    b.paused = true
+    b:tick(1)
+    b.paused, b.down = false, true
+    b:tick(1)
+    local renewed = b:app().state
+    assert(renewed.input == old + 2 and not renewed.grant)
+    b:send(b.ready)
+    assert(#b:app().records == 0)
+    b.down = false
+    b:arm()
+    local up = b.now
+    b.down = true
+    local press = assert(b:tick(17))
+    local record = b:app().records[1]
+    assert(record.type == "press" and record.up == up and record.at == b.now and record.key.key == 20)
+    assert(record.grant == b.ready.grant and press.state == original)
+    b.down = false
+    local count = 0
+    function link.onTranscript(p, words)
+        count = count + 1
+        assert(p == press and p.position == "p2" and words == "one")
+        local bad, err = link.reply({ source = p, user_text = words, tools = { function() end } })
+        assert(not bad and err == "invalid_value")
+        assert(not link.say(nil, { source = p }))
+        assert(link.reply({ source = p, user_text = words, tools = {}, context = {} }))
+        assert(not link.record({ source = p, user_text = words }))
+    end
+    local transcript = { seq = 1, type = "transcript", request = press.id, text = "one", position = "p2" }
+    b:send(b.ready, { transcript }, 1)
+    local response = b:app()
+    assert(response.through == 1 and response.records[1].source == 1)
+    assert(response.records[1].response.user_text == "one")
+    assert(json.encode(response.records[1].response.tools) == "[]")
+    assert(json.encode(response.records[1].response.context) == "[]")
+    b:send(b.ready, { transcript })
+    assert(count == 1)
+    for _ = 1, 5 do assert(link.reply({ user_text = "next" })) end
+    link.stop()
+    assert(b:app().cut == 7)
+    b:tick(17)
+    b.down = true
+    local fresh = assert(b:tick(17))
+    assert(fresh.id == 8 and not link.reply({ source = press, user_text = "late" }))
+    assert(link.current(fresh) and #b:app().records == 7)
+end
+
+local function callbacks(caption)
+    local b, link = session()
+    local request = assert(link.reply({ user_text = "where", tools = json.array() }))
+    local seen, played, inputs = 0, 0, 0
+    function link.onInput(r, result)
+        assert(r == request and result.position == "p2")
+        inputs = inputs + 1
+    end
+    function link.onDone(r, result)
+        assert(r == request and result.completed and #result.calls == 2)
+        seen = seen + 1
+        assert(result.calls[1].call_id == "a" and link.say("Here"))
+    end
+    function link.onPlayback(e)
+        assert(e.item_id == "i2" and e.text == "")
+        played = played + 1
+    end
+    local calls = {
+        { call_id = "a", name = "observe", arguments = "{}" },
+        { call_id = "a", name = "move", arguments = "{}" }
+    }
+    local batch = {
+        { seq = 1, request = 1, type = "input", position = "p2" },
+        { seq = 2, request = 1, type = "done", status = "completed", admitted = true, position = "p3", calls = calls }
+    }
+    b.ready.position = "p4"
+    b:send(b.ready, batch, 1)
+    assert(seen == 0 and inputs == 0 and b:app().through == 0)
+    calls[2].call_id = "b"
+    b:send(b.ready, batch)
+    assert(b:app().through == 2 and b:app().records[1].response.after == "p3")
+    b:send(b.ready, batch)
+    assert(seen == 1 and inputs == 1)
+    local keep = assert(link.record({ user_text = "keep" }))
+    link.stop()
+    local late = assert(link.say("never"))
+    link.stop()
+    assert(b:app().cut == late.id)
+    local recorded
+    function link.onRecorded(r) recorded = r end
+    b:send(b.ready, {
+        { seq = 3, type = "done", request = 2, status = "completed", admitted = true, calls = calls },
+        { seq = 4, type = "recorded", request = keep.id, position = "p5" },
+        { seq = 5, type = "playback", request = 2, item_id = "i2", status = "interrupted", text = "" },
+        { seq = 6, type = "done", request = late.id, status = "completed", admitted = true }
+    }, late.id)
+    assert(recorded == keep and played == 1 and seen == 1)
+    local last = assert(link.reply({ user_text = "last" }))
+    function link.onDone(r, e)
+        assert(r == last and e.text == caption and not e.completed and not e.calls)
+        seen = seen + 1
+    end
+    b:send(b.ready, { { seq = 7, type = "done", request = last.id, status = "incomplete",
+        admitted = true, text = caption, calls = calls } }, last.id)
+    assert(seen == 2 and b:app().through == 7)
+end
+
+local function invalidButton()
+    local b, link = session(true)
+    b:arm()
+    for _, key in ipairs({ { key = 20, mouse = 1 }, { key = 128 }, { key = 256 }, { mouse = 6 },
+        { mouse = 0 }, { key = 1.5 }, { key = string.rep("x", APP) }, 20 }) do
+        b.key, b.down = key, true
+        local press, err = b:tick()
+        assert(not press and err == "invalid_key")
+        local state = b:app().state
+        assert(not state.key and not state.grant and not link.state.armed)
+    end
+    b.key, b.down = { mouse = 5 }, false
+    b:tick()
+    b:arm()
+    b.down = true
+    assert(b:tick(17) and b:app().records[1].key.mouse == 5)
+end
+
+local function shortInterval()
+    local b, link = session(true)
+    b:arm()
+    local first, called, up = {}, 0, b.now
+    b.remember = function() called = called + 1 return first end
+    b.down = true
+    assert(not b:tick(0))
+    local original = first
+    first = {}
+    local press = assert(b:tick(1))
+    local record = b:app().records[1]
+    assert(called == 1 and press.state == original and record.up == up and record.at == up + 1)
+    assert(not b:tick(1) and link.current(press))
+end
+
+local function foreground()
+    local b, link = session(true)
+    b:arm()
+    local first = assert(link.reply({ user_text = "question" }))
+    b.ready.foreground = first.id
+    b.ready.caption = { request = first.id, text = "working" }
+    b:send(b.ready, nil, first.id)
+    local decision = { conversation = "none", input = { { type = "message", role = "user",
+        content = { { type = "input_text", text = "private" } } } } }
+    local private = assert(link.reply(decision))
+    local line = assert(link.say("old", { after = "stale" }))
+    b.down = true
+    local missed = assert(b:tick(17))
+    local completed = {}
+    function link.onDone(r, e)
+        completed[r] = e.status
+        if r == private then assert(link.say("guarded")) end
+    end
+    local function done(seq, request, status)
+        return { seq = seq, request = request.id, type = "done", status = status, admitted = status == "completed" }
+    end
+    b:send(b.ready, { done(1, line, "refused"), done(2, missed, "refused") }, missed.id)
+    assert(link.current(first) and link.state.caption.text == "working")
+    b.ready.caption, b.ready.position = nil, "changed"
+    b:send(b.ready, { done(3, private, "completed"), done(4, first, "completed") })
+    assert(completed[first] == "completed" and completed[private] == "completed")
+    assert(b:app().records[1].response.after == "p1")
+    local prior = assert(link.reply(decision))
+    b.down = false
+    b:tick()
+    b.down = true
+    local accepted = assert(b:tick(17))
+    -- The microphone statuses can be missed between two reads.
+    b.ready.foreground, b.ready.position = accepted.id, "newer"
+    function link.onTranscript(p)
+        assert(p == accepted)
+        assert(link.say("spoken", { source = p }))
+    end
+    b:send(b.ready, { done(5, prior, "completed"),
+        { seq = 6, type = "transcript", request = accepted.id, text = "ask", position = "after-cut" } }, accepted.id)
+    assert(not completed[prior] and not link.current(prior))
+    assert(b:app().records[1].response.after == "after-cut")
+end
+
+local function announcement()
+    local b, link = session()
+    local marker = {}
+    local message = assert(link.say("Inventory full.", { conversation = "none" }, marker))
+    local line = b:app().records[1].response
+    assert(message.state == marker and line.say == "Inventory full.")
+    assert(line.conversation == "none" and not line.after)
+end
+
+local function committedBeforeStop()
+    local b, link = session(true)
+    b:arm()
+    b.down = true
+    local press = assert(b:tick(17))
+    b:send(b.ready, { { type = "transcript", request = 1, seq = 1, text = "keep", position = "p1" } }, 1)
+    local stored = assert(link.record({ source = press, user_text = "keep" }))
+    local result
+    function link.onRecorded(_, event) result = event end
+    link.stop()
+    b:send(b.ready, { { type = "recorded", seq = 2, request = stored.id, position = "p2" } }, stored.id)
+    assert(result and result.position == "p2" and not link.current(stored))
+end
+
+local function paused()
+    local b, link = session(true)
+    local source
+    function link.onTranscript(press) source = press end
+    b:arm()
+    b.down = true
+    local first = assert(b:tick(17))
+    b.down = false
+    b.ready.position = "p3"
+    b:send(b.ready, { { type = "transcript", request = 1, seq = 1, text = "one", position = "p2" } }, 1)
+    assert(source == first)
+    for _ = 1, 5 do
+        b.now = b.now + 880
+        b:send(b.ready)
+    end
+    assert(not link.current(first) and not link.say("late", { source = first }))
+    b.down = true
+    local second = assert(b:tick(17))
+    b.down = false
+    b:send(b.ready, { { type = "transcript", request = 2, seq = 2, text = "two", position = "p4" } }, 2)
+    assert(source == second)
+    b.paused = true
+    b:tick(1)
+    local _, err = link.reply({ source = source, user_text = "late" })
+    assert(err == "stale_source")
+    assert(link.record({ user_text = "keep" }))
+    assert(link.say("still ready"))
+    assert(link.reply({ user_text = "typed" }))
+    local frame = b:app()
+    assert(frame.state.paused and not frame.state.key and not frame.state.grant and frame.cut == 0)
+    assert(#frame.records == 3 and frame.records[2].response.after == "p3")
+end
+
+local function stopDuringCallback()
+    local b, link = session()
+    local order = assert(link.reply({ user_text = "two effects" }))
+    local attempts, corrections = 0, 0
+    function link.onDone(request, result)
+        for _ = 1, #result.calls do
+            if not link.current(request) then return end
+            attempts = attempts + 1
+            link.stop()
+        end
+    end
+    function link.onPlayback() corrections = corrections + 1 end
+    local calls = {
+        { call_id = "a", name = "first", arguments = "{}" },
+        { call_id = "b", name = "second", arguments = "{}" }
+    }
+    local terminal = { seq = 1, type = "done", request = 1, status = "completed", admitted = true, calls = calls }
+    b:send(b.ready, { terminal }, 1)
+    assert(attempts == 1 and not link.current(order) and b:app().cut == 1)
+    local nextOrder = assert(link.reply({ user_text = "new" }))
+    function link.onDone(r)
+        assert(r == nextOrder)
+        attempts = attempts + 1
+        error("unknown effect")
+    end
+    terminal.seq, terminal.request = 2, 2
+    local correction = { seq = 3, type = "playback", request = 1, item_id = "i1", text = "" }
+    assert(not pcall(b.send, b, b.ready, { terminal, correction }, 2))
+    b:tick()
+    assert(attempts == 2 and corrections == 1 and b:app().through == 3)
+end
+
+local function recovery()
+    local b, link = session()
+    local req = assert(link.reply({ user_text = "unknown" }))
+    local lost, reason
+    function link.onLost(code, requests) reason, lost = code, requests end
+    local ok = b.incoming
+    b.incoming = ok:sub(1, -3)
+    b:tick()
+    b.incoming = ok:gsub("p1", "p2")
+    b:tick()
+    assert(link.state.position == "p1")
+    b.incoming = ok:gsub("load", "dead")
+    b:tick()
+    assert(link.current(req))
+    b.host = "new"
+    b:send({ status = "setup", ready = false })
+    local nextLoad = b:app()
+    assert(reason == "host_changed" and lost[1] == req and not link.current(req))
+    assert(nextLoad.load ~= b.load and nextLoad.host == "" and nextLoad.config and #nextLoad.records == 0)
+    b.incoming = ok
+    b:tick()
+    assert(not link.state.ready and b:app().host == "")
+    b:start()
+    assert(link.reply({ user_text = "new" }))
+    for _ = 1, 10 do
+        b.now = b.now + 880
+        b:send(b.ready)
+    end
+    assert(reason == "delivery_stalled" and b:app().config)
+    b:start()
+    local load = b.load
+    for _ = 1, 5 do b:tick(1000) end
+    assert(reason == "disconnected" and b:app().load ~= load)
+end
+
+local function pressure()
+    local b, link = session()
+    b.blocked = true
+    local blocked = assert(link.reply({ user_text = "unsent" }))
+    link.stop()
+    assert(not blocked.id and not link.current(blocked))
+    b.blocked = false
+    b:tick()
+    assert(b:app().cut == 0)
+    local big = string.rep("x", APP / 2)
+    local first = assert(link.reply({ user_text = big }))
+    local queued = assert(link.record({ user_text = big }))
+    assert(first.id and not queued.id and #b.outgoing <= APP)
+    local cancel = assert(link.cancel(first))
+    assert(cancel.id == 2 and not link.current(first))
+    link.stop()
+    assert(not queued.id and not queued.cancelled)
+    b:send(b.ready, nil, 2)
+    assert(queued.id == 3 and b.outgoing:find('"seq":3,', 1, true))
+    b:send(b.ready, nil, 3)
+    -- Leave room for the longest counters and a targeted cancellation.
+    local max = 9007199254740991
+    local overhead = #json.encode({
+        v = 3, load = b.load, host = b.host, pub = max, cut = max, through = max, state = { paused = false },
+        records = {
+            { seq = max, type = "reply", response = { user_text = "" } },
+            { seq = max, type = "cancel", request = max }
+        }
+    }) + 1
+    local exact = string.rep("x", APP - overhead)
+    local _, err = link.reply({ user_text = exact .. "x" })
+    assert(err == "too_large")
+    local limit = assert(link.reply({ user_text = exact }))
+    assert(limit.id == 4 and #b.outgoing <= APP)
+    b:send(b.ready, nil, 4)
+    local pending = assert(link.reply({ user_text = "limit" }))
+    local result
+    function link.onDone(_, e) result = e end
+    local frame = { { type = "done", request = pending.id, seq = 1, admitted = true,
+        status = "completed", text = "" } }
+    b:send(b.ready, frame, pending.id)
+    local base = b.incoming
+    local other = assert(link.reply({ user_text = "bound" }))
+    frame[1].request, frame[1].seq = other.id, 2
+    frame[1].text = string.rep("x", HOST - #base)
+    b:send(b.ready, frame, other.id)
+    assert(#b.incoming == HOST and result.request == pending.id)
+    b.incoming = b.incoming:gsub('x"', '"', 1)
+    b.torn = true
+    b:tick()
+    assert(#b.incoming == HOST - 1 and result.request == pending.id)
+    b.torn = false
+    b:tick()
+    assert(result.request == other.id)
+end
+
+local function examples()
+    Keyboard = { KEY_F7 = 65, KEY_F8 = 66 }
+    local demo
+    function require(name)
+        if name == "BouBouDemo/BouBou" then return BouBou end
+        assert(name == "BouBouDemo/Demo")
+        return demo
+    end
+    demo = dofile(root .. "examples/Demo.lua")
+    for _, mode in ipairs({ "stt", "tts", "llm", "all" }) do
+        local b, player = mailbox(), {}
+        function getPlayer() return player end
+        function player:isDead() return false end
+        function player:setHaloNote(text) self.note = text end
+        function getTimestampMs() return b.now end
+        function isGamePaused() return b.paused or false end
+        function isKeyDown(code) return code == Keyboard.KEY_F8 and b.down or code == Keyboard.KEY_F7 and b.stop end
+        Events = { OnTickEvenPaused = { Add = function(f) b.step = f end } }
+        dofile(root .. "examples/" .. mode .. ".lua")
+        local config = b:start()
+        assert((config.stt ~= nil) == (mode == "stt" or mode == "all"))
+        assert((config.tts ~= nil) == (mode == "tts" or mode == "all"))
+        assert((config.llm ~= nil) == (mode == "llm" or mode == "all"))
+        if config.stt then b:arm() else assert(not b:app().state.key) end
+        b.down = true
+        b:tick()
+        b.down = false
+        local first = b:app().records[1]
+        if config.stt then
+            assert(first.type == "press" and first.key.key == Keyboard.KEY_F8)
+            b.ready.mic = { request = first.seq, status = "ready" }
+            b:send(b.ready, nil, first.seq)
+            assert(player.note == "Microphone ready")
+            b.ready.mic = nil
+            b:send(b.ready, { { seq = 1, request = 1, type = "transcript", text = "test", position = "p1" } }, 1)
+            local records = b:app().records
+            if mode == "stt" then assert(#records == 0 and player.note == "test")
+            else assert(records[1].source == first.seq and records[1].response.user_text == "test") end
+        elseif mode == "tts" then
+            assert(first.response.say and first.response.after == "p1" and not first.response.user_text)
+        else
+            assert(first.response.user_text and not first.response.say)
+        end
+        b.stop = true
+        b:tick()
+        assert(b:app().cut == (mode == "all" and 2 or 1))
+    end
+end
+
+callbacks(codec())
+timing()
+staleGrant()
+held()
+invalidButton()
+shortInterval()
+foreground()
+announcement()
+committedBeforeStop()
+paused()
+stopDuringCallback()
+recovery()
+pressure()
+examples()
+print("Game Link Lua tests passed")

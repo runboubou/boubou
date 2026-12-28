@@ -19,7 +19,6 @@ pub(in crate::host) struct Live {
     /// The microphone failed. Edges still reach the console, so a press still
     /// cuts a reply and a release lets replies play, but no hold opens.
     lost: bool,
-    close_on_loss: bool,
 }
 
 impl Live {
@@ -27,25 +26,17 @@ impl Live {
     pub(in crate::host) fn new(
         anchor: Anchor,
         capture: Arc<Capture>,
-        keys: Keys,
+        mut keys: Keys,
         feeder: Feeder,
     ) -> Self {
+        keys.stop_when_away();
         Self {
             anchor,
             capture,
             keys,
             feeder,
             lost: false,
-            close_on_loss: false,
         }
-    }
-
-    /// A press opened the microphone, so the hold of that press starts at the
-    /// first captured packet instead of being lost for want of earlier audio.
-    pub(in crate::host) fn opened_by_press(mut self) -> Self {
-        self.feeder.opened_by_press = true;
-        self.close_on_loss = true;
-        self
     }
 
     /// The talk key has stopped counting, see `Keys::stop_when_away`.
@@ -81,15 +72,11 @@ impl Hands for Live {
     }
 
     fn ready(&mut self) -> bool {
-        self.keys.ready(self.close_on_loss)
+        self.keys.ready()
     }
 
     fn disconnected(&self) -> bool {
         self.keys.disconnected()
-    }
-
-    fn close_on_loss(&self) -> bool {
-        self.close_on_loss
     }
 
     fn away(&self) -> bool {

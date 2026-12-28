@@ -35,6 +35,9 @@ static void releaseAfterGap(bool gap) {
     size_t count = heldSamples(mic, output);
     require(!mic->failed && count > 0 && (gap || count == 960), "lost a continuous hold");
     for (size_t i = 0; i < count; i++) require(output[i] == 1, "captured post-release speech");
+    require(mic->packet != 0, "missing capture progress");
+    mic->packet -= [AVAudioTime hostTimeForSeconds:0.3];
+    require(!receiving(mic), "stalled input remained active");
 }
 
 int main(void) {

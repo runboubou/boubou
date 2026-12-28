@@ -386,9 +386,6 @@ pub(in crate::host) struct Feeder {
     press: Option<Press>,
     /// The last packet taken for this press.
     last: Option<u64>,
-    /// A press opened the stream, so a hold may begin before the first packet.
-    /// Its audio then starts with that packet.
-    pub(in crate::host) opened_by_press: bool,
 }
 
 impl Feeder {
@@ -399,14 +396,13 @@ impl Feeder {
             scratch,
             press: None,
             last: None,
-            opened_by_press: false,
         })
     }
 
     /// Pushes the ready packets of `capture` into the open hold of `press`,
     /// oldest first. Packets that end by the hold's start are dropped. A packet
     /// that ends past `upto` waits. Audio missing inside the hold discards it
-    /// as lost input, unless a press opened the stream and it is still `OPENING`.
+    /// as lost input, unless the stream is still `OPENING`.
     /// Then the hold goes on with the audio after the gap. A packet that reaches
     /// past the hold's end stays for the next press, which may begin inside it.
     /// Returns true when it stopped for want of a packet.
@@ -456,7 +452,7 @@ impl Feeder {
             let follows = self.last.and_then(|last| last.checked_add(1)) == Some(slot.seq);
             // Nothing was captured before the stream's first packet, so a press
             // that opened the stream misses nothing there.
-            let opens = self.opened_by_press && ring.first == Some(slot.seq);
+            let opens = ring.first == Some(slot.seq);
             if let Upto::Gate(gate) = upto
                 && finish > gate
             {
@@ -470,7 +466,7 @@ impl Feeder {
             self.last = Some(slot.seq);
             if !follows && !opens {
                 // A gap that reaches the hold's end leaves nothing to go on with.
-                if self.opened_by_press && slot.opening && slot.stamp.capture < end {
+                if slot.opening && slot.stamp.capture < end {
                     hold.restart(press);
                     let Losses {
                         xruns,

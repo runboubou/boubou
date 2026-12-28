@@ -1,4 +1,8 @@
 use super::*;
+use boubou_runtime::realtime::{
+    InvalidInput, Output,
+    test_support::{Controller, Decoded, Job, ResultPart, Work, controlled},
+};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -30,18 +34,22 @@ fn startup_answers_pings_and_bounds_both_count_and_payload() -> Result<()> {
     Ok(())
 }
 
+fn sockets() -> (Client, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    near.set_read_timeout(Some(WAIT)).unwrap();
+    let far = listener.accept().unwrap().0;
+    far.set_nonblocking(true).unwrap();
+    (WebSocket::from_raw_socket(near, Role::Client, None), far)
+}
+
 /// Runs `visit` as the client of an exchange that sends what `next` returns. Returns the close
 /// code, and what the session was asked meanwhile.
 fn conversation(
     next: impl FnMut(bool) -> Result<Option<Event>> + Send,
     visit: impl FnOnce(&mut Client, &Receiver<Input>, &AtomicBool),
 ) -> Option<CloseCode> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    near.set_read_timeout(Some(WAIT)).unwrap();
-    let far = listener.accept().unwrap().0;
-    far.set_nonblocking(true).unwrap();
-    let mut client = WebSocket::from_raw_socket(near, Role::Client, None);
+    let (mut client, far) = sockets();
     let closing = AtomicBool::new(false);
     let (asked, inputs) = mpsc::channel();
     thread::scope(|scope| {
@@ -80,24 +88,28 @@ fn closed(client: &mut Client) -> CloseCode {
 #[test]
 fn duplicate_item_fields_report_an_ordered_refusal_to_the_session() {
     let line = r#"{"type":"conversation.item.create","event_id":"a","item":{"type":"message","role":"user","content":[{"text":"one","text":"two"}]}}"#;
-    let Input::Rejected(event, field) = parse(line, true).unwrap() else {
-        panic!("expected an item refusal");
-    };
-    assert_eq!(field, "item.content.0.text");
-    assert_eq!(event["event_id"], "a");
-    assert_eq!(event["item"]["role"], "user");
-    assert!(event["item"].get("content").is_none());
+    let input = parse(line, true).unwrap();
+    assert_eq!(input.request.as_deref(), Some("a"));
+    assert!(
+        matches!(input.command, Command::Invalid{input: InvalidInput::User,field} if field=="item.content.0.text")
+    );
+}
+
+#[test]
+fn rejected_tool_members_are_not_failed_questions() {
+    for kind in ["function_exchange", "function_call", "function_call_output"] {
+        let sent = json!({"type":"conversation.item.create","item":{"type":kind}});
+        assert!(parse(&sent.to_string(), true).is_err());
+    }
 }
 
 #[test]
 fn an_unavailable_audio_input_keeps_only_the_event_identity() {
     let sent = r#"{"type":"input_audio_buffer.append","event_id":"part","audio":"AAA="}"#;
-    assert_eq!(
-        parse(sent, false).unwrap(),
-        Input::Rejected(
-            json!({"type":"input_audio_buffer.append","event_id":"part"}),
-            "stt".into()
-        )
+    let input = parse(sent, false).unwrap();
+    assert_eq!(input.request.as_deref(), Some("part"));
+    assert!(
+        matches!(input.command,Command::Invalid{input: InvalidInput::Append,field} if field=="stt")
     );
 }
 
@@ -126,42 +138,126 @@ fn malformed_audio_is_an_ordered_refusal_without_samples() {
             "type",
         ),
     ] {
-        let Input::Rejected(event, field) = parse(sent, true).unwrap() else {
+        let Command::Invalid {
+            input: source,
+            field,
+        } = parse(sent, true).unwrap().command
+        else {
             panic!("{sent}")
         };
         assert_eq!(field, param);
-        assert!(event.get("audio").is_none());
-        assert!(
-            event["type"]
-                .as_str()
-                .unwrap()
-                .starts_with("input_audio_buffer.")
-        );
+        assert!(matches!(
+            source,
+            InvalidInput::Append | InvalidInput::Commit
+        ));
+    }
+}
+
+fn audio(pcm: Vec<i16>) -> Event {
+    Event {
+        request: None,
+        kind: Output::Audio {
+            response_id: "r".into(),
+            item_id: "i".into(),
+            rate: 24000,
+            pcm,
+        },
     }
 }
 
 #[test]
+fn a_combined_speech_heading_streams_in_order_across_utf8_boundaries() {
+    let text = "\t".repeat(MAX_UNSENT / 8 - 1) + "🌍" + &"\t".repeat(3 * MAX_UNSENT / 8 - 4);
+    let kind = Output::Delta {
+        response_id: "r".into(),
+        item_id: "i".into(),
+        audio: true,
+        text: text.clone(),
+    };
+    let mut messages = VecDeque::new();
+    encode(
+        Event {
+            request: None,
+            kind,
+        },
+        &mut messages,
+    );
+    let mut received = String::new();
+    for frame in messages {
+        assert!(frame.len() + 10 <= MAX_UNSENT);
+        let part: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(part["type"], "response.output_audio_transcript.delta");
+        received.push_str(part["delta"].as_str().unwrap());
+    }
+    assert_eq!(received, text);
+}
+
+#[test]
+fn a_wire_error_cannot_split_a_session_event() {
+    let (start, go) = mpsc::channel();
+    let (sent, written) = mpsc::channel();
+    let mut event = Some(Event {
+        request: None,
+        kind: Output::Announced {
+            response_id: "r".into(),
+            item_id: "i".into(),
+            audio: false,
+        },
+    });
+    conversation(
+        move |ready| {
+            if ready && event.is_some() {
+                start.send(()).unwrap();
+                written.recv_timeout(WAIT).unwrap();
+                return Ok(event.take());
+            }
+            Ok(None)
+        },
+        |client, _, _| {
+            go.recv_timeout(WAIT).unwrap();
+            say(client, "invalid");
+            sent.send(()).unwrap();
+            for kind in [
+                "response.output_item.added",
+                "response.content_part.added",
+                "error",
+            ] {
+                assert_eq!(hear(client)["type"], kind);
+            }
+        },
+    );
+}
+
+#[test]
 fn audio_is_base64_only_on_the_wire_and_invalid_options_are_refused() {
-    let mut events = vec![
-        Event {
-            event: json!({"type": "response.output_audio.delta"}),
-            pcm: Some(vec![1, -2]),
-        },
-        Event {
-            event: json!({"type": "session.created"}),
-            pcm: None,
-        },
-    ];
+    let mut event = Some(audio(vec![1, -2]));
     let code = conversation(
-        move |ready| Ok(if ready { events.pop() } else { None }),
+        move |ready| Ok(if ready { event.take() } else { None }),
         |client, inputs, closing| {
-            assert_eq!(hear(client), json!({"type": "session.created"}));
-            assert_eq!(
-                hear(client),
-                json!({"type": "response.output_audio.delta", "delta": "AQD+/w=="})
-            );
+            let chunk = hear(client);
+            assert_eq!(chunk["type"], "response.output_audio.delta");
+            assert_eq!(chunk["item_id"], "i");
+            assert_eq!(chunk["sample_rate_hz"], 24000);
+            assert_eq!(chunk["delta"], "AQD+/w==");
             for (sent, param) in [
                 ("no JSON", "type"),
+                (
+                    r#"{"type":"response.cancel","request_id":"a","response_id":"b"}"#,
+                    "response_id",
+                ),
+                (
+                    r#"{"type":"response.cancel","request_id":null}"#,
+                    "request_id",
+                ),
+                (
+                    r#"{"type":"response.cancel","response_id":""}"#,
+                    "response_id",
+                ),
+                (r#"{"type":"response.cancel","stopped":"yes"}"#, "stopped"),
+                (
+                    r#"{"type":"conversation.item.truncate","item_id":"a","content_index":1,"audio_end_ms":0}"#,
+                    "content_index",
+                ),
                 ("[]", "type"),
                 (
                     r#"{"type":"session.update","session":{"context_budget":{"total_tokens":512,"total_tokens":4096}}}"#,
@@ -219,14 +315,13 @@ fn audio_is_base64_only_on_the_wire_and_invalid_options_are_refused() {
                 r#"{"type":"input_audio_buffer.append","audio":"AQD+/w=="}"#,
             );
             say(client, r#"{"type":"input_audio_buffer.commit"}"#);
-            assert_eq!(
-                inputs.recv_timeout(WAIT).unwrap(),
-                Input::Audio(vec![1, -2])
+            assert!(
+                matches!(inputs.recv_timeout(WAIT).unwrap().command, Command::Append(samples) if samples==[1,-2])
             );
-            assert_eq!(
-                inputs.recv_timeout(WAIT).unwrap(),
-                Input::Event(json!({"type": "input_audio_buffer.commit"}))
-            );
+            assert!(matches!(
+                inputs.recv_timeout(WAIT).unwrap().command,
+                Command::Commit { after: None }
+            ));
             let here = b"here".to_vec();
             client.send(Message::Ping(here.clone().into())).unwrap();
             assert_eq!(client.read().unwrap(), Message::Pong(here.into()));
@@ -258,7 +353,7 @@ fn a_conversation_ends_with_its_client_its_session_or_an_oversized_event() {
         |_| Ok(None),
         |client, inputs, _| {
             // One byte over the limit, whatever the event is.
-            say(client, &" ".repeat(MAX_MESSAGE + 1));
+            say(client, &" ".repeat(MAX_READY_MESSAGE + 1));
             assert_eq!(closed(client), CloseCode::Size);
             assert!(inputs.try_recv().is_err());
         },
@@ -277,26 +372,430 @@ fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
             return Ok(None);
         }
         blocked = 0;
-        Ok(Some(Event {
-            event: json!({"type": "response.output_audio.delta"}),
-            pcm: Some(vec![0; 24_000]),
-        }))
+        Ok(Some(audio(vec![0; 24_000])))
     };
     let code = conversation(speaking, |client, inputs, _| {
         // Wait for a blocked flush. TCP may still make room after a delayed ACK.
         stalled.recv_timeout(WAIT).unwrap();
         say(client, r#"{"type":"response.cancel"}"#);
-        assert_eq!(
-            inputs.recv_timeout(STALLED).unwrap(),
-            Input::Event(json!({"type": "response.cancel"}))
-        );
-        // The channel closes when the exchange gives up.
-        assert_eq!(
+        assert!(matches!(
+            inputs.recv_timeout(STALLED).unwrap().command,
+            Command::Cancel {
+                target: None,
+                stopped: None
+            }
+        ));
+        assert!(matches!(
             inputs.recv_timeout(WAIT),
             Err(mpsc::RecvTimeoutError::Disconnected)
-        );
+        ));
     });
     // The session stays responsive without delivering more during the final stall.
     assert!(blocked > 1);
     assert_eq!(code, None);
+}
+
+/// Real WebSocket and Session. Only inference is controlled.
+fn session<const N: usize>(
+    models: [(&str, &str); N],
+    visit: impl FnOnce(&mut Client, &Controller, Value),
+) {
+    let (mut client, far) = sockets();
+    let models = Selection::resolve(models).unwrap();
+    let accepts_audio = models.stt.is_some();
+    let (session, jobs) = controlled(models);
+    thread::scope(|scope| {
+        let serve = scope.spawn(move || {
+            let mut page = page(far, Vec::new());
+            exchange(
+                &mut page,
+                VecDeque::new(),
+                accepts_audio,
+                &AtomicBool::new(false),
+                |input| session.send_sized(input.request, input.command, input.bytes),
+                |ready| session.poll(ready),
+            )
+        });
+        let opened = hear(&mut client);
+        assert_eq!(opened["type"], "session.created");
+        visit(&mut client, &jobs, opened["session"].clone());
+        client.close(None).unwrap();
+        drop(client);
+        assert_eq!(serve.join().unwrap(), None);
+    });
+}
+
+fn job(jobs: &Controller) -> (Job, Work) {
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(work) = jobs.next() {
+            return work;
+        }
+        assert!(Instant::now() < until, "missing worker request");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn transcription_alone_accepts_the_next_clip_without_creating_a_dialogue_item() {
+    session([("stt", "whisper-base")], |client, jobs, opened| {
+        say(
+            client,
+            r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":null}}}}"#,
+        );
+        let updated = hear(client);
+        assert_eq!(updated["type"], "session.updated");
+        assert_eq!(updated["session"]["position"], opened["position"]);
+        let audio = STANDARD.encode([0u8; 4800]);
+        let mut last = Value::Null;
+        for words in ["first", "second"] {
+            say(
+                client,
+                &json!({"type":"input_audio_buffer.append","audio":audio}).to_string(),
+            );
+            say(client, r#"{"type":"input_audio_buffer.commit"}"#);
+            let committed = hear(client);
+            assert_eq!(committed["type"], "input_audio_buffer.committed");
+            assert_ne!(committed["item_id"], last);
+            last = committed["item_id"].clone();
+            let (recognize, Work::Recognize(_, _)) = job(jobs) else {
+                panic!()
+            };
+            recognize.send(ResultPart::Transcript(words.into()));
+            let event = hear(client);
+            assert_eq!(
+                event["type"],
+                "conversation.item.input_audio_transcription.completed"
+            );
+            assert_eq!(event["item_id"], last);
+            assert_eq!(event["transcript"], words);
+            assert!(event["position"].is_null());
+        }
+        say(client, r#"{"type":"session.update","session":{}}"#);
+        assert_eq!(hear(client)["session"]["position"], opened["position"]);
+        assert!(jobs.next().is_none());
+    });
+}
+
+#[test]
+fn independent_clips_preserve_a_buffered_turn_on_an_all_stage_socket() {
+    let stages = [
+        ("stt", "whisper-base"),
+        ("llm", "Qwen3.5-4B-Q4_K_M"),
+        ("tts", "pocket-tts:english_2026-10"),
+    ];
+    session(stages, |client, jobs, opened| {
+        say(
+            client,
+            r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":null}}}}"#,
+        );
+        assert_eq!(hear(client)["type"], "session.updated");
+        say(
+            client,
+            &json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;4800])})
+                .to_string(),
+        );
+        for id in ["skip", "fail", "cancel", "next"] {
+            say(client, &json!({"type":"input_audio.transcribe","event_id":id,"audio":STANDARD.encode([1u8;2400])}).to_string());
+            let (clip, Work::Recognize(pcm, _)) = job(jobs) else {
+                panic!()
+            };
+            assert_eq!(pcm.len(), 800);
+            if id == "cancel" {
+                say(
+                    client,
+                    r#"{"type":"response.cancel","request_id":"cancel"}"#,
+                );
+                let refusal = hear(client);
+                assert_eq!(refusal["error"]["code"], "transcription_cancelled");
+                assert_eq!(refusal["error"]["event_id"], id);
+                assert!(clip.cancelled());
+                continue;
+            }
+            let failed = id == "fail";
+            clip.send(if failed {
+                ResultPart::Failed
+            } else {
+                ResultPart::Transcript(id.into())
+            });
+            let event = hear(client);
+            assert_eq!(event["request_id"], id);
+            assert!(event["position"].is_null());
+            if failed {
+                assert_eq!(
+                    event["type"],
+                    "conversation.item.input_audio_transcription.failed"
+                );
+            } else {
+                assert_eq!(event["transcript"], id);
+            }
+        }
+        say(
+            client,
+            &json!({"type":"input_audio_buffer.commit","after":opened["position"]}).to_string(),
+        );
+        assert_eq!(hear(client)["type"], "input_audio_buffer.committed");
+        assert_eq!(hear(client)["type"], "conversation.item.created");
+        let (recognize, Work::Recognize(pcm, _)) = job(jobs) else {
+            panic!()
+        };
+        assert_eq!(pcm, vec![0; 1600]);
+        recognize.send(ResultPart::Transcript("kept".into()));
+        assert_eq!(hear(client)["transcript"], "kept");
+        say(client, r#"{"type":"response.create"}"#);
+        let (_, Work::Count(prompt)) = job(jobs) else {
+            panic!()
+        };
+        assert_eq!(prompt.messages, [json!({"role":"user","content":"kept"})]);
+    });
+}
+
+#[test]
+fn a_full_input_queue_still_allows_targeted_cancellation_during_count() {
+    use tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    session([("llm", "Qwen3.5-4B-Q4_K_M")], |client, jobs, _| {
+        let padded = |id| {
+            let request =
+                json!({"type":"response.create","event_id":id,"response":{"user_text":"first"}})
+                    .to_string();
+            let padding = MAX_READY_MESSAGE - request.len();
+            request + &" ".repeat(padding)
+        };
+        let first = padded("a");
+        let (start, end) = first.split_at(MAX_READY_MESSAGE / 2);
+        for (data, kind, last) in [(start, Data::Text, false), (end, Data::Continue, true)] {
+            client
+                .send(Message::Frame(Frame::message(
+                    data.to_owned(),
+                    OpCode::Data(kind),
+                    last,
+                )))
+                .unwrap();
+        }
+        let (count, Work::Count(_)) = job(jobs) else {
+            panic!("not counting")
+        };
+        say(client, &padded("b"));
+        say(
+            client,
+            r#"{"type":"response.create","event_id":"c","response":{"user_text":"extra"}}"#,
+        );
+        let error = hear(client);
+        assert_eq!(error["error"]["event_id"], "c");
+        assert_eq!(error["error"]["code"], "input_too_long");
+        for id in ["b", "a"] {
+            say(
+                client,
+                &json!({"type":"response.cancel","request_id":id}).to_string(),
+            );
+            let cancelled = hear(client);
+            assert_eq!(cancelled["error"]["event_id"], id);
+            assert_eq!(cancelled["error"]["code"], "response_cancelled");
+            assert_eq!(count.cancelled(), id == "a");
+        }
+    });
+}
+
+#[test]
+fn two_proposals_arrive_once_only_in_the_completed_response() {
+    session([("llm", "Qwen3.5-4B-Q4_K_M")], |client, jobs, _| {
+        let tool = json!({"type":"function","name":"last_available","parameters":{
+            "type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer"}}}});
+        for (id, last) in [("a", json!({"id":"2"})), ("b", json!({}))] {
+            let request = json!({"type":"response.create","event_id":id,"response":{"user_text":"Do it.","tools":[tool],"tool_choice":"required"}});
+            say(client, &request.to_string());
+            let (count, Work::Count(prompt)) = job(jobs) else {
+                panic!("missing count")
+            };
+            let history = if id == "a" { 1 } else { 2 };
+            assert_eq!(
+                prompt.messages,
+                vec![json!({"role":"user","content":"Do it."}); history]
+            );
+            assert_eq!(prompt.tools, std::slice::from_ref(&tool));
+            count.send(ResultPart::Count(Some(10)));
+            let (generate, Work::Generate(actual)) = job(jobs) else {
+                panic!("missing generation")
+            };
+            assert_eq!(actual.messages, prompt.messages);
+            assert_eq!(actual.tools, prompt.tools);
+            let item = hear(client);
+            assert_eq!(item["type"], "conversation.item.created");
+            assert_eq!(item["request_id"], id);
+            let created = hear(client);
+            assert_eq!(created["type"], "response.created");
+            assert_eq!(created["request_id"], id);
+            generate.send(ResultPart::Finished(Decoded::Calls(vec![
+                ("last_available".into(), json!({"id":"1"})),
+                ("last_available".into(), last),
+            ])));
+            let done = hear(client);
+            assert_eq!(done["type"], "response.done");
+            assert_eq!(done["request_id"], id);
+            assert_eq!(done["response"]["id"], created["response"]["id"]);
+            let calls = done["response"]["output"].as_array().unwrap();
+            if id == "a" {
+                assert_eq!(done["response"]["status"], "completed");
+                assert_eq!(calls.len(), 2);
+                assert_ne!(calls[0]["call_id"], calls[1]["call_id"]);
+                assert_eq!(calls[0]["arguments"], r#"{"id":1}"#);
+                assert_eq!(calls[1]["arguments"], r#"{"id":2}"#);
+            } else {
+                assert_eq!(done["response"]["status"], "failed");
+                assert!(calls.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn an_oversized_text_or_call_batch_returns_one_compact_terminal() {
+    use boubou_runtime::realtime::Call;
+    let calls = (1..=2)
+        .map(|i| Call {
+            id: i.to_string(),
+            call_id: format!("c{i}"),
+            name: "last_available".into(),
+            arguments: "\"".repeat(MAX_UNSENT / 4),
+        })
+        .collect();
+    compact_failure(String::new(), calls);
+    // Each delta can fit, yet the combined text fills the frame after escaping.
+    compact_failure("\n".repeat(MAX_UNSENT / 2), vec![]);
+}
+
+fn compact_failure(text: String, calls: Vec<boubou_runtime::realtime::Call>) {
+    use boubou_runtime::realtime::{ReplyInfo, Status};
+    let response = ReplyInfo {
+        id: "resp".into(),
+        conversation_id: Some("live".into()),
+        metadata: Value::Null,
+        audio: false,
+    };
+    let mut messages = VecDeque::new();
+    let kind = Output::Done {
+        response,
+        item_id: (!text.is_empty()).then(|| "item".into()),
+        status: Status::Completed,
+        text,
+        calls,
+        position: Some("p".into()),
+    };
+    encode(
+        Event {
+            request: Some("ask".into()),
+            kind,
+        },
+        &mut messages,
+    );
+    assert_eq!(messages.len(), 1);
+    let result: Value = serde_json::from_str(messages[0].to_text().unwrap()).unwrap();
+    assert_eq!(result["type"], "response.done");
+    assert_eq!(result["request_id"], "ask");
+    assert_eq!(result["response"]["status"], "failed");
+    assert_eq!(
+        result["response"]["status_details"]["error"]["code"],
+        "result_too_large"
+    );
+    assert_eq!(result["response"]["position"], "p");
+    assert_eq!(result["response"]["output"], json!([]));
+}
+
+#[test]
+fn supplied_lines_can_be_corrected_after_both_responses_finish() {
+    session(
+        [("tts", "pocket-tts:english_2026-10")],
+        |client, jobs, opened| {
+            let mut position = opened["position"].clone();
+            let mut items = Vec::new();
+            for text in ["First sentence.", "Second sentence."] {
+                say(
+                    client,
+                    &json!({"type":"response.create","response":{"after":position,"say":text}})
+                        .to_string(),
+                );
+                let (voice, Work::Speak(_, _, line)) = job(jobs) else {
+                    panic!("expected speech only")
+                };
+                assert_eq!(line, text);
+                assert_eq!(hear(client)["type"], "response.created");
+                voice.send(ResultPart::Pcm(vec![1; 48_000]));
+                voice.send(ResultPart::Spoken);
+                let mut samples = 0;
+                loop {
+                    let event = hear(client);
+                    match event["type"].as_str().unwrap() {
+                        "response.output_audio.delta" => {
+                            assert_eq!(event["sample_rate_hz"], 24000);
+                            samples += STANDARD
+                                .decode(event["delta"].as_str().unwrap())
+                                .unwrap()
+                                .len()
+                                / 2;
+                        }
+                        "response.done" => {
+                            let response = &event["response"];
+                            assert_eq!(response["status"], "completed");
+                            assert_ne!(position, response["position"]);
+                            position = response["position"].clone();
+                            items.push(response["output"][0]["id"].clone());
+                            break;
+                        }
+                        "error" => panic!("speech failed: {event}"),
+                        _ => (),
+                    }
+                }
+                assert_eq!(samples, 48_000);
+            }
+            for (index, ms) in [(0, 1000), (1, 0), (0, 2000)] {
+                say(client,&json!({"type":"conversation.item.truncate","item_id":items[index],"audio_end_ms":ms,"stopped":false}).to_string());
+                let update = hear(client);
+                assert_eq!(update["type"], "conversation.item.truncated");
+                assert_eq!(update["item_id"], items[index]);
+                assert_eq!(update["audio_end_ms"], ms);
+                if ms == 0 {
+                    assert_eq!(update["transcript"], "");
+                }
+                if ms == 2000 {
+                    assert_eq!(update["transcript"], "First sentence.");
+                }
+            }
+            say(
+                client,
+                &json!({"type":"response.create","response":{"after":position,"say":"Late."}})
+                    .to_string(),
+            );
+            assert_eq!(hear(client)["error"]["code"], "stale_position");
+            assert!(jobs.next().is_none());
+        },
+    );
+}
+
+#[test]
+fn metadata_must_fit_the_reply_together_with_the_escaped_request_id() {
+    // Four input bytes become eighteen when serde_json writes the number.
+    let values = "1e15,".repeat(210_000);
+    let request = |id: &str| {
+        format!(
+            r#"{{"type":"response.create","event_id":"{id}","response":{{"user_text":"q","metadata":{{"v":[{values}0]}}}}}}"#
+        )
+    };
+    // 3,990,009 metadata bytes plus 203,796 encoded ID bytes leave exactly
+    // the 499-byte compact envelope (including the request_id field name).
+    let mut id = "\\n".repeat(101_897);
+    let full = request(&id);
+    assert!(full.len() + 1 < MAX_READY_MESSAGE);
+    assert!(matches!(
+        parse(&full, false).unwrap().command,
+        Command::Reply(_)
+    ));
+    id.push('x');
+    let too_big = parse(&request(&id), false).unwrap();
+    assert!(matches!(
+        too_big.command,
+        Command::Invalid { field, input: InvalidInput::User } if field == "response.metadata"
+    ));
 }

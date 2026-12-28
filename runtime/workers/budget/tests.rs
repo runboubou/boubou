@@ -185,10 +185,10 @@ fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> 
     assert_eq!(grow(&record, SPEECH, 40, &|| Ok(()))?, 80);
     assert_eq!(read_peak(&record)?, 80);
     let admission = lock(&folder()?, &|| Ok(()))?;
-    assert!(shrink(&record, 40, &|| Err(crate::Cancelled.into())).is_err());
+    shrink(&record, 40)?;
     assert_eq!(read_peak(&record)?, 80);
     drop(admission);
-    shrink(&record, 40, &|| Ok(()))?;
+    shrink(&record, 40)?;
     assert_eq!(read_peak(&record)?, 40);
     Ok(())
 }

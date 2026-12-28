@@ -1,73 +1,26 @@
 use super::*;
+use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(super) struct History {
-    pub items: Vec<Item>,
+    pub items: Vec<Entry>,
     pub turn: u64,
-    // An announced item cancelled before its first frame has no transcript to store.
-    pub unplayed: Option<String>,
+    pub unanswered: Option<u64>,
+    // A player can still report an offset after the reply's terminal.
+    // Speech-only sessions need these sources but retain no dialogue items.
+    pub playback: HashMap<String, Playback>,
 }
 
-pub(super) struct Item {
-    pub id: String,
+pub(super) struct Entry {
+    pub item: Item,
     pub turn: u64,
-    pub value: Value,
-    // A later playback correction can restore a truncated transcript.
+    // Reserve the entire original transcript even after a correction.
     pub bytes: usize,
-    // A Game Link insertion is tentative until the app commits the turn.
-    pub trim_before: u64,
-    pub playback: Option<Playback>,
-    pub stopped: bool,
-}
-
-impl Item {
-    pub fn new(value: Value, turn: u64) -> Self {
-        Self {
-            id: value["id"].as_str().unwrap().to_owned(),
-            turn,
-            bytes: Self::cost(&value),
-            value,
-            trim_before: 0,
-            playback: None,
-            stopped: false,
-        }
-    }
-
-    pub fn cost(value: &Value) -> usize {
-        // Keep room for a compact result even if other inputs arrive first.
-        // Include the Game Link epoch, two u64 IDs and an escaped status with a short reason.
-        const RECEIPT: usize = 256;
-        let bytes = value.to_string().len();
-        match value["type"].as_str() {
-            Some("function_call") => bytes + RECEIPT,
-            Some("function_call_output") => bytes.saturating_sub(RECEIPT),
-            _ => bytes,
-        }
-    }
-}
-
-pub(super) fn text(value: &Value) -> &str {
-    let part = &value["content"][0];
-    part["text"]
-        .as_str()
-        .or_else(|| part["transcript"].as_str())
-        .unwrap_or("")
+    stopped: bool,
 }
 
 impl History {
-    pub fn staged_trim(&self) -> usize {
-        let Some(last) = self.items.last().filter(|item| item.turn == self.turn) else {
-            return 0;
-        };
-        self.items.partition_point(|i| i.turn < last.trim_before)
-    }
-
-    pub fn commit_script(&mut self) {
-        self.items.drain(..self.staged_trim());
-        self.turn += 1;
-    }
-
     pub fn item_id(&self) -> String {
         loop {
             let candidate = id("item");
@@ -78,181 +31,235 @@ impl History {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.items.iter().any(|item| item.id == id)
+        self.items.iter().any(|entry| entry.item.id == id) || self.playback.contains_key(id)
     }
 
-    // Manual audio may be committed indefinitely without requesting a
-    // reply. Count the whole item, including fields outside the template.
-    pub fn fits(&self, skip: usize, bytes: usize) -> bool {
-        self.items[skip..].iter().map(|i| i.bytes).sum::<usize>() + bytes
-            <= crate::generation::MAX_PROMPT
-    }
-
-    pub fn insert(&mut self, mut item: Item) {
-        self.unplayed.take_if(|id| *id == item.id);
-        // Non-interrupting speech can finish recognition before the
-        // previous reply. Keep that reply beside its original input.
-        let at = self.items.partition_point(|i| i.turn <= item.turn);
-        // A new question ends the previous pause, even when both inputs
-        // belong to the same turn. Still queued audio remains interruptible.
-        if item.value["role"] == "user" {
-            for p in self.items.iter_mut().filter_map(|i| i.playback.as_mut()) {
-                p.paused = false;
-            }
-        } else if let Some(p) = &mut item.playback
-            && self.items[at..].iter().any(|i| i.value["role"] == "user")
-        {
-            p.paused = false;
-        }
-        self.items.insert(at, item);
-    }
-
-    pub fn pending(&self, call: &Value) -> Option<u64> {
-        let mut calls = self
+    // Keep a question and its answers together through tool continuations.
+    // A standalone event has no question to protect.
+    pub fn answer_turn(&self) -> u64 {
+        if self
             .items
             .iter()
-            .filter(|i| i.value["type"] != "message" && i.value["call_id"] == *call);
-        let first = calls.next()?;
-        (first.value["type"] == "function_call" && calls.next().is_none()).then_some(first.turn)
-    }
-
-    pub fn stop_request(&mut self, turn: u64) {
-        if let Some(request) = self
-            .items
-            .iter_mut()
             .rev()
-            // A direct retry has its own response turn but no new question.
-            .find(|i| i.turn <= turn && i.value["role"] == "user")
+            .take_while(|e| e.turn == self.turn)
+            .any(|e| e.item.is_user())
         {
-            request.stopped = true;
+            self.turn
+        } else {
+            self.turn + 1
         }
     }
 
-    pub fn messages(&self, skip: usize, extra: Option<&Item>) -> Vec<Value> {
-        let mut messages: Vec<Value> = Vec::new();
-        let mut assistant_turn = None;
+    pub fn answered(&mut self, turn: u64, has_calls: bool) {
+        if self.unanswered == Some(turn) {
+            self.unanswered = None;
+        }
+        // A later event can evict a finished turn. A new question may
+        // already have arrived while its predecessor was speaking.
+        if !has_calls && self.turn == turn {
+            self.turn += 1;
+        }
+    }
+
+    pub fn queued_until(&self) -> Option<Instant> {
+        self.playback.values().filter_map(|p| p.until).max()
+    }
+
+    pub fn fits(&self, skip: usize, bytes: usize) -> bool {
+        let cost: usize = self.items[skip..]
+            .iter()
+            .map(|entry| entry.bytes + self.playback.get(&entry.item.id).map_or(0, Playback::bytes))
+            .sum();
+        cost + bytes <= crate::generation::MAX_PROMPT
+    }
+
+    pub fn insert(&mut self, item: Item, turn: u64, bytes: usize) {
+        self.turn = self.turn.max(turn);
+        if item.is_user() {
+            self.unanswered = Some(turn);
+            for p in self.playback.values_mut() {
+                p.paused = false;
+            }
+        }
+        // Non-interrupting recognition can finish before the prior answer.
+        let at = self.items.partition_point(|i| i.turn <= turn);
+        self.items.insert(
+            at,
+            Entry {
+                item,
+                turn,
+                bytes,
+                stopped: false,
+            },
+        );
+    }
+
+    pub fn remove(&mut self, at: usize) -> String {
+        let entry = self.items.remove(at);
+        self.playback.remove(&entry.item.id);
+        if entry.item.is_user() && self.unanswered == Some(entry.turn) {
+            self.unanswered = None;
+        }
+        entry.item.id
+    }
+
+    pub fn drain(&mut self, skip: usize) -> Vec<String> {
+        self.items
+            .drain(..skip)
+            .map(|entry| {
+                self.playback.remove(&entry.item.id);
+                if entry.item.is_user() && self.unanswered == Some(entry.turn) {
+                    self.unanswered = None;
+                }
+                entry.item.id
+            })
+            .collect()
+    }
+
+    pub fn stop_request(&mut self, turn: u64) -> bool {
+        let Some(request) = self
+            .items
+            .iter_mut()
+            .find(|i| i.turn == turn && i.item.is_user())
+        else {
+            return false;
+        };
+        !std::mem::replace(&mut request.stopped, true)
+    }
+
+    pub fn messages(&self, skip: usize, context: &[Item], extra: Option<&Item>) -> Vec<Value> {
+        let mut messages = Vec::new();
         let mut stopped = false;
-        for item in self.items[skip..].iter().chain(extra) {
-            let v = &item.value;
-            match v["type"].as_str() {
-                Some("function_call") => {
-                    let call = json!({"type":"function","id":v["call_id"],"function":{"name":v["name"],"arguments":v["arguments"]}});
-                    if assistant_turn != Some(item.turn) {
-                        messages.push(json!({"role":"assistant","content":""}));
-                    }
-                    let calls = &mut messages.last_mut().unwrap()["tool_calls"];
-                    if calls.is_null() {
-                        *calls = json!([]);
-                    }
-                    calls.as_array_mut().unwrap().push(call);
-                }
-                Some("function_call_output") => messages
-                    .push(json!({"role":"tool","tool_call_id":v["call_id"],"content":v["output"]})),
-                _ if !text(v).is_empty() => {
-                    // Only a new question needs this note. A retry, a heard
-                    // prefix or a tool call already resolves the ambiguity.
-                    if stopped && v["role"] == "user" {
-                        messages.push(json!({"role":"user","content":"[The user cancelled this request before hearing a reply.]"}));
-                    }
-                    messages.push(json!({"role":v["role"],"content":text(v)}));
-                }
-                _ => continue,
+        let marker = || json!({"role":"user","content":"[The user cancelled this request before hearing a reply.]"});
+        for entry in &self.items[skip..] {
+            if stopped && entry.item.is_user() {
+                messages.push(marker());
             }
-            if v["role"] != "system" {
-                stopped = item.stopped;
+            entry.item.render(&mut messages);
+            // Only dialogue can answer a question. A saved lookup and
+            // temporary observations must not hide an unheard request.
+            if !entry.item.text().is_empty() {
+                stopped = entry.stopped;
             }
-            assistant_turn =
-                (messages.last().is_some_and(|m| m["role"] == "assistant")).then_some(item.turn);
+        }
+        if stopped && extra.is_some_and(Item::is_user) {
+            messages.push(marker());
+        }
+        for item in context.iter().chain(extra) {
+            item.render(&mut messages);
         }
         messages
     }
 
-    /// Only complete old turns may leave, and a call stays with its result.
-    pub fn trim_to(&self, from: usize) -> Option<usize> {
+    // Do not trim the question an operation is bound to, any part of its
+    // answer, or audio for which the player still owes a final position.
+    pub fn trim_to(&self, from: usize, protected: Option<u64>) -> Option<usize> {
         let turn = self.items.get(from)?.turn;
-        if turn == self.turn {
+        if Some(turn) == protected {
             return None;
         }
         let end = self.items.partition_point(|i| i.turn <= turn);
-        let outstanding = self.items[from..end].iter().any(|i| {
-            i.value["type"] == "function_call" && self.pending(&i.value["call_id"]).is_some()
-        });
-        (!outstanding).then_some(end)
+        (!self.items[from..end].iter().any(|entry| {
+            self.playback
+                .get(&entry.item.id)
+                .is_some_and(Playback::pending)
+        }))
+        .then_some(end)
     }
 
-    /// A late client position still takes precedence over this estimate.
     pub fn stop_audio(&mut self, now: Instant, stopped: bool) -> bool {
         let mut changed = false;
-        let mut unheard = false;
-        // Match each queued answer to its preceding question. Newer inputs
-        // and system messages may already be in history when the player stops.
-        for item in self.items.iter_mut().rev() {
-            if let Some(playback) = &mut item.playback {
-                if playback.until.is_some_and(|t| t > now) {
-                    let heard = playback.heard(playback.elapsed(now));
-                    let transcript = &mut item.value["content"][0]["transcript"];
-                    changed |= *transcript != heard;
-                    *transcript = heard.into();
-                }
-                // A pause can become a deliberate stop until the next question
-                // or a client position settles which audio was interrupted.
-                let pending = playback.until.is_some() || playback.paused;
-                let deliberate = stopped && pending;
-                playback.explicit_stop |= deliberate;
-                unheard = (unheard || deliberate) && text(&item.value).is_empty();
-                playback.paused = pending && !stopped;
-                playback.until = None;
-            } else if unheard && item.value["role"] == "user" {
-                changed |= !item.stopped;
-                item.stopped = true;
-                unheard = false;
-            } else if !matches!(item.value["role"].as_str(), Some("user" | "system")) {
-                unheard = false;
+        let mut mark = Vec::new();
+        for entry in &mut self.items {
+            let Some(playback) = self.playback.get_mut(&entry.item.id) else {
+                continue;
+            };
+            if playback.until.is_some_and(|t| t > now) {
+                let prefix = playback.heard(playback.elapsed(now));
+                playback.prefix = prefix.len();
+                changed |= entry.item.set_transcript(prefix);
             }
+        }
+        // An announced reply can be paused before its first sample, when
+        // there is no dialogue item yet. It still owns the original target.
+        for playback in self.playback.values_mut() {
+            let pending = playback.until.take().is_some() || playback.paused;
+            playback.explicit_stop |= stopped && pending;
+            if stopped
+                && pending
+                && playback.prefix == 0
+                && let Some(target) = playback.target
+            {
+                mark.push(target);
+            }
+            playback.paused = pending && !stopped;
+        }
+        for turn in mark {
+            changed |= self.stop_request(turn);
         }
         changed
     }
 
     pub fn truncate(
         &mut self,
-        id: &str,
-        ms: u64,
-        queued_until: &mut Instant,
-        stopped: bool,
-    ) -> Option<bool> {
-        if ms == 0 && self.unplayed.as_deref() == Some(id) {
-            return Some(false);
+        item_id: &str,
+        heard: Heard,
+        stopped: Option<bool>,
+    ) -> Option<(bool, String, u64, bool)> {
+        let source = self.playback.get_mut(item_id)?;
+        if source.samples == 0 && !matches!(heard, Heard::Samples(0) | Heard::Millis(0)) {
+            return None;
         }
-        let latest = self.items.last().is_some_and(|item| item.id == id);
-        let item = self.items.iter_mut().find(|item| item.id == id)?;
-        let playback = item.playback.as_mut()?;
-        let until = playback.until.take();
-        if until == Some(*queued_until) {
-            *queued_until = Instant::now();
+        let captions = matches!(heard, Heard::TextOnly);
+        let (text, ms) = if captions {
+            let text = if source.completed {
+                source.sentences.iter().map(|(s, _)| s.as_str()).collect()
+            } else {
+                String::new()
+            };
+            (text, 0)
+        } else {
+            let (frames, ms) = source.offset(heard)?;
+            (source.heard(frames), ms)
+        };
+        let until = source.until.take();
+        source.paused = false;
+        source.queued = false;
+        let last = self.items.last().is_some_and(|i| i.item.id == item_id);
+        let mark = source.explicit_stop || stopped.unwrap_or(last && until.is_some());
+        let target = source.target;
+        let private = source.private;
+        // A speech-only session has no dialogue copy. Its correction is
+        // still stale when the prefix of this same source gets shorter.
+        let mut changed = source.prefix != text.len();
+        source.prefix = text.len();
+        if let Some(entry) = self.items.iter_mut().find(|i| i.item.id == item_id) {
+            changed = entry.item.set_transcript(text.clone());
         }
-        playback.paused = false;
-        let heard = playback.heard(ms);
-        let transcript = &mut item.value["content"][0]["transcript"];
-        let changed = *transcript != heard;
-        let unplayed = heard.is_empty();
-        *transcript = heard.into();
-        // A deliberate stop belongs to this item even if a new input
-        // arrived before its offset. Infer a stop only for the latest reply.
-        if unplayed && (playback.explicit_stop || (latest && stopped && until.is_some())) {
-            let turn = item.turn;
-            self.stop_request(turn);
+        if !captions
+            && mark
+            && text.is_empty()
+            && let Some(turn) = target
+        {
+            changed |= self.stop_request(turn);
         }
-        Some(changed)
+        if matches!(heard, Heard::Samples(_) | Heard::TextOnly) {
+            self.playback.remove(item_id);
+        }
+        Some((changed && !private, text, ms, private))
     }
 }
 
-/// Sentence boundaries are measured in samples. Estimate the position
-/// inside one sentence conservatively, stopping at a whole word.
 pub(super) struct Playback {
     pub rate: u32,
     pub until: Option<Instant>,
     pub paused: bool,
-    explicit_stop: bool,
+    pub explicit_stop: bool,
+    pub target: Option<u64>,
+    pub queued: bool,
+    pub completed: bool,
+    pub private: bool,
+    pub prefix: usize,
     pub samples: usize,
     pub sentences: Vec<(String, usize)>,
 }
@@ -264,29 +271,60 @@ impl Playback {
             until: None,
             paused: false,
             explicit_stop: false,
+            target: None,
+            queued: false,
+            completed: false,
+            private: false,
+            prefix: 0,
             samples: 0,
             sentences: Vec::new(),
         }
     }
 
-    pub fn queued(&mut self, start: Instant, samples: usize) -> Instant {
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .sentences
+                .iter()
+                .map(|s| std::mem::size_of_val(s) + s.0.len())
+                .sum::<usize>()
+    }
+
+    pub fn pending(&self) -> bool {
+        self.queued || self.until.is_some_and(|t| t > Instant::now())
+    }
+
+    pub fn append(&mut self, start: Instant, samples: usize) {
         self.samples += samples;
         let end = start + Duration::from_secs_f64(samples as f64 / self.rate as f64);
         self.until = Some(end);
-        end
     }
 
-    pub fn elapsed(&self, now: Instant) -> u64 {
-        let sent = self.samples as u64 * 1000 / u64::from(self.rate);
+    pub fn elapsed(&self, now: Instant) -> usize {
         let remaining = self.until.map_or(0, |end| {
-            end.saturating_duration_since(now).as_millis() as u64
+            (end.saturating_duration_since(now).as_secs_f64() * self.rate as f64).ceil() as usize
         });
-        sent.saturating_sub(remaining)
+        self.samples.saturating_sub(remaining)
+    }
+
+    pub fn offset(&self, heard: Heard) -> Option<(usize, u64)> {
+        let rate = u64::from(self.rate);
+        let requested = match heard {
+            Heard::Samples(n) => n,
+            Heard::Millis(ms) => ms.saturating_mul(rate) / 1000,
+            _ => return None,
+        };
+        let frames = requested.min(self.samples as u64);
+        let ms = if frames == self.samples as u64 {
+            (frames * 1000).div_ceil(rate)
+        } else {
+            frames * 1000 / rate
+        };
+        Some((frames as usize, ms))
     }
 
     /// A cancelled synthesis has no final sample count. Bound the speaking
-    /// rate in both characters and words so compact scripts do not inherit
-    /// the timing of an English sentence of the same length.
+    /// rate in both characters and words for compact scripts.
     pub fn unfinished(&mut self) {
         let before = self.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
         if let Some((text, end)) = self.sentences.last_mut() {
@@ -297,18 +335,22 @@ impl Playback {
         }
     }
 
-    pub fn heard(&self, ms: u64) -> String {
-        let heard = (ms.saturating_mul(u64::from(self.rate)) / 1000).min(self.samples as u64);
+    /// Estimate a whole-word boundary inside the last audible sentence.
+    pub fn heard(&self, frames: usize) -> String {
+        let heard = frames.min(self.samples);
+        if self.completed && heard == self.samples {
+            return self.sentences.iter().map(|(s, _)| s.as_str()).collect();
+        }
         let mut out = String::new();
         let mut start = 0;
         for (sentence, end) in &self.sentences {
-            if heard <= start as u64 {
+            if heard <= start {
                 break;
             }
-            if heard >= *end as u64 {
+            if heard >= *end {
                 out.push_str(sentence);
             } else {
-                let mut left = sentence.chars().count() * (heard as usize - start) / (*end - start);
+                let mut left = sentence.chars().count() * (heard - start) / (*end - start);
                 for part in sentence.split_word_bounds() {
                     let Some(remaining) = left.checked_sub(part.chars().count()) else {
                         break;

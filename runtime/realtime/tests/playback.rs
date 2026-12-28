@@ -1,0 +1,476 @@
+use super::*;
+
+fn report(item: &str, heard: Heard) -> Command {
+    Command::Playback {
+        item_id: item.into(),
+        heard,
+        stopped: Some(false),
+    }
+}
+
+fn played(d: &Driver, frames: usize) -> String {
+    let (g, _) = d.begin(json!({"user_text":"question"}));
+    let (v, item) = d.read(&g, "Alpha beta gamma delta.");
+    d.finish(&v, ResultPart::Pcm(vec![3; frames]));
+    done(&d.finish(&v, ResultPart::Spoken), Status::Completed);
+    item
+}
+
+#[test]
+fn full_drain_rounds_up_partial_reports_round_down_and_unchanged_drain_keeps_the_guard() {
+    for (heard, ms, full) in [
+        (Heard::Millis(1000), 1000, false),
+        (Heard::Millis(1001), 1001, true),
+        (Heard::Millis(u64::MAX), 1001, true),
+        (Heard::Samples(23999), 999, false),
+        (Heard::Samples(24001), 1001, true),
+    ] {
+        let d = Driver::new(all());
+        let item = played(&d, 24001);
+        let before = d.session.position();
+        let events = d.submit("heard", report(&item, heard));
+        assert_eq!(events[0].request.as_deref(), Some("heard"));
+        one!(events,Output::Truncated{text,audio_end_ms,position:Some(position),..}=>{
+            assert_eq!(*audio_end_ms,ms);
+            assert_eq!(*position==before,full);
+            assert_eq!(text== "Alpha beta gamma delta.",full);
+        });
+    }
+}
+
+#[test]
+fn cut_during_count_rejects_a_guard_and_preserves_the_original_wording_for_recorrection() {
+    let d = Driver::new(all());
+    let item = played(&d, 48000);
+    let after = d.session.position();
+    d.submit(
+        "delayed",
+        reply(json!({"after":after,"context":[user("temporary")]})),
+    );
+    let (count, _) = d.job();
+    let events = d.submit("progress", report(&item, Heard::Millis(1000)));
+    assert!(count.cancelled());
+    assert_eq!(error(&events), ("stale_position", "after"));
+    assert!(events.iter().any(
+        |e| e.request.as_deref() == Some("delayed") && matches!(e.kind, Output::Refused { .. })
+    ));
+    assert_eq!(
+        one!(events,Output::Truncated{text,..}=>text.as_str()),
+        "Alpha beta"
+    );
+    assert!(d.finish(&count, ResultPart::Count(Some(3))).is_empty());
+    d.idle();
+    let events = d.send(report(&item, Heard::Millis(2000)));
+    assert_eq!(
+        one!(events,Output::Truncated{text,..}=>text.as_str()),
+        "Alpha beta gamma delta."
+    );
+    assert_ne!(after, d.session.position());
+    assert_eq!(
+        error(&d.send(reply(json!({"say":"late","after":after})))).0,
+        "stale_position"
+    );
+}
+
+#[test]
+fn only_a_live_generation_that_used_the_old_prefix_is_cancelled() {
+    for mode in ["dependent", "private", "replace"] {
+        let d = Driver::new(all());
+        let item = played(&d, 48000);
+        let (g, _) = d.begin(match mode {
+            "private" => json!({"conversation":"none","input":[user("internal")]}),
+            "replace" => json!({"input":[user("complete")],"output_modalities":["text"]}),
+            _ => json!({"user_text":"new"}),
+        });
+        let events = d.send(report(&item, Heard::Millis(1000)));
+        assert_eq!(g.cancelled(), mode == "dependent");
+        if mode == "dependent" {
+            done(&events, Status::Cancelled);
+            assert!(d.finish(&g, ResultPart::Text("late".into())).is_empty());
+        } else {
+            d.finish(&g, ResultPart::Text("visible".into()));
+            done(
+                &d.finish(&g, ResultPart::Finished(Finish::Stop)),
+                Status::Completed,
+            );
+        }
+        let (_, p) = d.continuation();
+        assert_eq!(&contents(&p)[..2], ["question", "Alpha beta"]);
+    }
+}
+
+#[test]
+fn a_queued_device_item_survives_the_estimate_until_its_final_report() {
+    let d = Driver::new(all());
+    let item = played(&d, 48000);
+    assert!(d.send(report(&item, Heard::Queued)).is_empty());
+    d.session
+        .0
+        .borrow_mut()
+        .history
+        .playback
+        .get_mut(&item)
+        .unwrap()
+        .until = Some(Instant::now());
+    d.send(reply(json!({"user_text":"next"})));
+    assert_eq!(error(&d.count(CONTEXT as usize)).0, "input_too_long");
+    d.idle();
+    let heard = d.send(report(&item, Heard::Samples(24000)));
+    assert_eq!(
+        one!(heard,Output::Truncated{text,..}=>text.as_str()),
+        "Alpha beta"
+    );
+    assert!(!d.session.0.borrow().history.playback.contains_key(&item));
+    d.send(reply(json!({"user_text":"replacement"})));
+    assert!(d.count(CONTEXT as usize).is_empty());
+    let (_, p) = d.generate();
+    assert_eq!(contents(&p), ["replacement"]);
+}
+
+#[test]
+fn a_speaker_unavailable_at_first_output_retains_only_completed_visible_text() {
+    for (late, success) in [(false, true), (true, true), (true, false)] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"question"}));
+        let (voice, item) = d.read(&g, "Visible.");
+        d.finish(&voice, ResultPart::Pcm(vec![1; 48000]));
+        d.send(report(&item, Heard::Queued));
+        if late {
+            let terminal = d.finish(
+                &voice,
+                if success {
+                    ResultPart::Spoken
+                } else {
+                    ResultPart::Failed
+                },
+            );
+            done(
+                &terminal,
+                if success {
+                    Status::Completed
+                } else {
+                    Status::Failed("inference_failed")
+                },
+            );
+        }
+        let events = d.send(report(&item, Heard::TextOnly));
+        assert_eq!(
+            one!(events,Output::Truncated{text,..}=>text.as_str()),
+            if success { "Visible." } else { "" }
+        );
+        if !late {
+            done(&events, Status::Completed);
+            assert!(voice.cancelled());
+        }
+        assert!(!d.session.0.borrow().history.playback.contains_key(&item));
+        let (_, p) = d.continuation();
+        let expected = if success {
+            vec!["question", "Visible."]
+        } else {
+            vec!["question"]
+        };
+        assert_eq!(contents(&p), expected);
+    }
+}
+
+#[test]
+fn token_limit_or_failure_after_audio_keeps_only_words_that_reached_the_player() {
+    for (part, status) in [
+        (ResultPart::Finished(Finish::Length), Status::Incomplete),
+        (ResultPart::Failed, Status::Failed("inference_failed")),
+    ] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"question"}));
+        let events = d.finish(&g, ResultPart::Text("First. Never sent".into()));
+        let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
+        let (voice, _) = d.job();
+        d.finish(&voice, ResultPart::Pcm(vec![1; 24000]));
+        d.finish(&voice, ResultPart::Spoken);
+        let events = d.finish(&g, part);
+        assert_eq!(done(&events, status), "First.");
+        assert!(d.session.0.borrow().history.playback[&item].pending());
+        let after = d.session.position();
+        let (live, p) = d.continuation();
+        assert_eq!(contents(&p), ["question", "First."]);
+        d.send(report(&item, Heard::Millis(1000)));
+        assert_eq!(after, d.session.position());
+        assert!(!live.cancelled());
+    }
+}
+
+#[test]
+fn a_failed_synthesis_drains_its_partial_sentence_unless_the_player_cuts_it() {
+    for cut in [false, true] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"question"}));
+        let (voice, item) = d.read(&g, "Alpha beta gamma delta.");
+        d.finish(&voice, ResultPart::Pcm(vec![1; 12000]));
+        d.send(report(&item, Heard::Queued));
+        let events = d.finish(&voice, ResultPart::Failed);
+        assert_eq!(done(&events, Status::Failed("inference_failed")), "Alpha");
+        let after = d.session.position();
+        d.send(reply(json!({"after":after})));
+        let (count, Work::Count(p)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(contents(&p), ["question", "Alpha"]);
+        let events = d.send(report(&item, Heard::Samples(if cut { 0 } else { 12000 })));
+        assert_eq!(count.cancelled(), cut);
+        assert_eq!(after != d.session.position(), cut);
+        if cut {
+            assert_eq!(error(&events), ("stale_position", "after"));
+        }
+    }
+}
+
+#[test]
+fn private_target_cancellation_preserves_queued_playback_and_the_saved_position() {
+    let d = Driver::new(all());
+    let item = played(&d, 48000);
+    let before = d.session.position();
+    let end = d.session.0.borrow().history.queued_until();
+    d.submit(
+        "aside",
+        reply(json!({"conversation":"none","input":[user("secret")]})),
+    );
+    let (job, _) = d.generate();
+    let events = d.send(Command::Cancel {
+        target: Some(Target::Request("aside".into())),
+        stopped: Some(true),
+    });
+    done(&events, Status::Cancelled);
+    assert!(job.cancelled());
+    assert_eq!(before, d.session.position());
+    assert_eq!(end, d.session.0.borrow().history.queued_until());
+    d.send(report(&item, Heard::Samples(48000)));
+    d.insert("next");
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(
+        contents(&p),
+        ["question", "Alpha beta gamma delta.", "next"]
+    );
+}
+
+#[test]
+fn a_supplied_line_is_guarded_and_its_cut_never_marks_an_earlier_user() {
+    for frames in [0, 24000] {
+        let d = Driver::new(all());
+        d.insert("recorded");
+        let after = d.session.position();
+        let events = d.send(reply(
+            json!({"say":"Alpha beta gamma delta.","after":after}),
+        ));
+        let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
+        let (v, Work::Speak(..)) = d.job() else {
+            panic!()
+        };
+        d.finish(&v, ResultPart::Pcm(vec![1; 48000]));
+        done(&d.finish(&v, ResultPart::Spoken), Status::Completed);
+        d.cancel();
+        d.send(report(&item, Heard::Samples(frames)));
+        d.insert("next");
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(
+            contents(&p),
+            if frames == 0 {
+                vec!["recorded", "next"]
+            } else {
+                vec!["recorded", "Alpha beta", "next"]
+            }
+        );
+    }
+}
+
+#[test]
+fn leading_symbols_survive_a_full_drain_without_invalidating_dependent_work() {
+    let d = Driver::new(all());
+    let (g, _) = d.begin(json!({"user_text":"question"}));
+    let text = "😊\n\nHello.";
+    let events = d.finish(&g, ResultPart::Text(text.into()));
+    let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
+    d.finish(&g, ResultPart::Finished(Finish::Stop));
+    let (voice, Work::Speak(_, _, speech)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(speech, "Hello.");
+    d.finish(&voice, ResultPart::Pcm(vec![4; 24001]));
+    assert_eq!(
+        done(&d.finish(&voice, ResultPart::Spoken), Status::Completed),
+        text
+    );
+    let before = d.session.position();
+    let (dependent, _) = d.continuation();
+    let events = d.send(report(&item, Heard::Samples(24001)));
+    assert_eq!(one!(events,Output::Truncated{text,..}=>text.as_str()), text);
+    assert_eq!(before, d.session.position());
+    assert!(!dependent.cancelled());
+}
+
+#[test]
+fn cutting_an_old_answer_preserves_a_stop_on_the_current_question() {
+    for stopped in [true, false] {
+        let d = Driver::new(all());
+        let first = played(&d, 48_000);
+        d.send(report(&first, Heard::Queued));
+        d.insert("second");
+        let (job, _) = d.begin(json!({}));
+        d.send(Command::Playback {
+            item_id: first,
+            heard: Heard::Samples(24_000),
+            stopped: Some(stopped),
+        });
+        assert!(job.cancelled());
+        d.send(stop(stopped));
+        let (_, prompt) = d.begin(json!({"user_text":"next"}));
+        let messages = contents(&prompt);
+        assert_eq!(messages[2], "second");
+        assert_eq!(messages[3].contains("cancelled"), stopped);
+        assert_eq!(messages.last(), Some(&"next"));
+    }
+}
+
+#[test]
+fn stopping_before_or_after_final_device_offsets_marks_only_the_unheard_question() {
+    for report_first in [true, false] {
+        let d = Driver::new(all());
+        let first = played(&d, 48000);
+        d.send(report(&first, Heard::Queued));
+        let second = d.send(reply(
+            json!({"say":"an announcement","after":d.session.position()}),
+        ));
+        let line = one!(second,Output::Delta{item_id,..}=>item_id.clone());
+        let (voice, _) = d.job();
+        d.finish(&voice, ResultPart::Pcm(vec![1; 24000]));
+        d.send(report(&line, Heard::Queued));
+        done(&d.finish(&voice, ResultPart::Spoken), Status::Completed);
+        if !report_first {
+            d.cancel();
+        }
+        for item_id in [first, line] {
+            let events = d.send(Command::Playback {
+                item_id,
+                heard: Heard::Samples(0),
+                stopped: Some(true),
+            });
+            one!(events,Output::Truncated{text,..}=>assert!(text.is_empty()));
+        }
+        if report_first {
+            d.cancel();
+        }
+        d.insert("next");
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(p.messages.len(), 3);
+        assert!(contents(&p)[1].contains("cancelled"));
+    }
+}
+
+#[test]
+fn cancelling_or_correcting_the_last_item_keeps_the_prior_playback_clock() {
+    for live in [true, false] {
+        let d = Driver::new(all());
+        let first = played(&d, 96000);
+        let end = d.session.0.borrow().history.playback[&first].until.unwrap();
+        d.submit("private",reply(json!({"conversation":"none","input":[user("private")],"output_modalities":["audio"]})));
+        let (g, _) = d.generate();
+        let (voice, item) = d.read(&g, "aside");
+        d.finish(&voice, ResultPart::Pcm(vec![1; 24000]));
+        if live {
+            d.send(Command::Cancel {
+                target: Some(Target::Request("private".into())),
+                stopped: Some(false),
+            });
+        } else {
+            done(&d.finish(&voice, ResultPart::Spoken), Status::Completed);
+            d.send(report(&item, Heard::Samples(0)));
+        }
+        let last = played(&d, 24000);
+        assert_eq!(
+            d.session.0.borrow().history.playback[&last].until,
+            Some(end + Duration::from_secs(1))
+        );
+    }
+}
+
+#[test]
+fn an_explicit_stop_after_a_detection_pause_before_pcm_marks_only_the_unheard_answer() {
+    for (stop_all, mark) in [(true, true), (false, true), (false, false)] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"first"}));
+        let (_, item) = d.read(&g, "Not yet heard.");
+        d.session.0.borrow_mut().interrupt(None);
+        done(&d.take(), Status::Cancelled);
+        if stop_all {
+            d.send(stop(true));
+        } else {
+            d.send(Command::Playback {
+                item_id: item,
+                heard: Heard::Millis(0),
+                stopped: Some(mark),
+            });
+        }
+        let (_, prompt) = d.begin(json!({"user_text":"next"}));
+        let words = contents(&prompt);
+        assert_eq!(words[1].contains("cancelled"), mark);
+        assert_eq!(words.last(), Some(&"next"));
+    }
+}
+
+#[test]
+fn every_announced_unplayed_item_accepts_its_own_late_zero() {
+    let d = Driver::new(all());
+    let mut items = Vec::new();
+    for private in [false, true] {
+        let (g, _) = d.begin(if private {
+            json!({"conversation":"none","input":[user("aside")],"output_modalities":["audio"]})
+        } else {
+            json!({"user_text":"q"})
+        });
+        let (_, item) = d.read(&g, "cancel before sound");
+        done(&d.cancel(), Status::Cancelled);
+        items.push((item, private));
+    }
+    for (item, private) in items {
+        assert_eq!(
+            error(&d.send(report(&item, Heard::Millis(1)))).0,
+            "item_not_found"
+        );
+        let events = d.send(report(&item, Heard::Millis(0)));
+        one!(events,Output::Truncated{position,text,..}=> {
+            assert_eq!(position.is_none(),private);
+            assert!(text.is_empty());
+        });
+    }
+}
+
+#[test]
+fn sixteen_khz_sentence_boundaries_include_the_resampler_lookahead() {
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let (g, _) = d.begin(json!({"user_text":"question"}));
+    let events = d.finish(&g, ResultPart::Text("First. Second.".into()));
+    let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
+    d.finish(&g, ResultPart::Finished(Finish::Stop));
+    let mut total = 0;
+    for expected in ["First.", "Second."] {
+        let (voice, Work::Speak(_, _, text)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(text, expected);
+        let mut frames = d.finish(&voice, ResultPart::Pcm(vec![2; 24000]));
+        frames.extend(d.finish(&voice, ResultPart::Spoken));
+        for event in frames {
+            if let Output::Audio { rate, pcm, .. } = event.kind {
+                assert_eq!(rate, 16000);
+                total += pcm.len();
+            }
+        }
+    }
+    assert_eq!(total, 32000);
+    for (ms, expected) in [(999, "First"), (1000, "First."), (2000, "First. Second.")] {
+        let events = d.send(report(&item, Heard::Millis(ms)));
+        assert_eq!(
+            one!(events,Output::Truncated{text,..}=>text.as_str()),
+            expected
+        );
+    }
+}

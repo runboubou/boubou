@@ -517,9 +517,9 @@ impl Keys {
     }
 
     /// Consume current-press marks without crossing the next edge.
-    pub(in crate::host) fn ready(&mut self, strict: bool) -> bool {
+    pub(in crate::host) fn ready(&mut self) -> bool {
         if self.pending.is_some() {
-            return !strict && !self.checking_release;
+            return false;
         }
         loop {
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
@@ -527,11 +527,11 @@ impl Keys {
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
                 Ok(boundary) => {
                     self.read = Some(boundary);
-                    return !strict && !self.checking_release;
+                    return false;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.disconnected = true;
-                    return !strict && !self.checking_release;
+                    return false;
                 }
                 Err(TryRecvError::Empty) => break,
             }

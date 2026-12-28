@@ -2,6 +2,7 @@
 //! component serializes its own jobs, so cancellation can race a fresh turn.
 use super::*;
 use crate::{generation::Decoded, local::Operations, models::catalog::Model};
+use anyhow::Context;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -9,7 +10,8 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 
-pub(super) enum Work {
+#[derive(Debug)]
+pub enum Work {
     Detect(&'static crate::models::catalog::Detector, Vec<u8>),
     Recognize(Vec<i16>, Option<String>),
     Count(Prompt),
@@ -22,7 +24,7 @@ pub(super) enum Work {
 }
 
 #[derive(Debug)]
-pub(super) enum ResultPart {
+pub enum ResultPart {
     Scores(Vec<u8>, Vec<f32>),
     Transcript(String),
     Count(Option<usize>),
@@ -31,6 +33,8 @@ pub(super) enum ResultPart {
     Pcm(Vec<i16>),
     Spoken,
     Capacity,
+    Busy,
+    MissingFiles,
     Failed,
 }
 
@@ -181,7 +185,12 @@ impl Jobs {
                                 send(ResultPart::Finished(finish))
                             }
                             (Model::Speech(_), Work::Speak(b, language, text)) => {
-                                let mut reading = ops.speak(b, &text, language, &check)?;
+                                // Changing voices may require a download. File transfers
+                                // and locks have their own deadlines before inference.
+                                let mut reading = ops.speak(b, &text, language, &|| {
+                                    crate::check_cancel(&cancelled)
+                                })?;
+                                progress.set(Instant::now());
                                 while let Some(frame) = reading.next_pcm(&check)? {
                                     let pcm = frame
                                         .as_chunks::<2>()
@@ -200,16 +209,19 @@ impl Jobs {
                     if let Err(error) = run()
                         && !cancelled.load(Ordering::Acquire)
                     {
-                        let _ = send(
-                            if matches!(
+                        use crate::workers::{InferenceError, pool::Unavailable};
+                        let _ = send(match error.downcast_ref() {
+                            Some(Unavailable::Capacity) => ResultPart::Capacity,
+                            Some(Unavailable::Busy) => ResultPart::Busy,
+                            None if matches!(
                                 error.downcast_ref(),
-                                Some(crate::workers::pool::Unavailable::Capacity)
-                            ) {
-                                ResultPart::Capacity
-                            } else {
-                                ResultPart::Failed
-                            },
-                        );
+                                Some(InferenceError::MissingFiles)
+                            ) =>
+                            {
+                                ResultPart::MissingFiles
+                            }
+                            None => ResultPart::Failed,
+                        });
                     }
                 }
             })?;
@@ -243,7 +255,7 @@ impl Jobs {
 
     pub(super) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
         self.ops.as_ref().is_some_and(|ops| {
-            ops.files.offline && !ops.files.installed(Model::Speech(voice), false)
+            ops.files.offline && !ops.files.can_prepare_offline(Model::Speech(voice))
         })
     }
 
@@ -263,7 +275,7 @@ impl Jobs {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn controlled(
     detections: Receiver<Update>,
 ) -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {

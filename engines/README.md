@@ -3,8 +3,8 @@
 `boubou serve` exposes the same local API on Windows, macOS and Linux.
 Desktop starts it on Windows and macOS.
 [Server](../server/http.rs) and [Game Link](../game-link/link.rs) both call
-[Rust Runtime](../runtime/realtime/mod.rs). Each connection owns its
-conversation. The app chooses the models, instructions, tools and memory policy.
+[Rust Runtime](../runtime/realtime/mod.rs). Each connection or active mod
+owns its session. The app chooses the models, instructions, tools and memory policy.
 The native workers below run without Python.
 
 ## Start a local server
@@ -39,7 +39,7 @@ Use `--apis` with any comma-separated selection of `speech`, `transcription`,
 Realtime with all its stages and separate file transcription. Use
 `--apis speech` for both speech inputs. A full list and an omitted list
 enable the same operations. Default service reuse requires all four
-operations and `api_version` 2.
+operations and `api_version` 3.
 
 On macOS and Linux, `--headless --lan` allows authenticated
 HTTPS and WSS on a private network. Use `--require-key` to require the key
@@ -198,9 +198,13 @@ If a model fails to load, the service sends an `error` event and closes
 with code 1011. For example, missing offline weights give `missing_files`
 and the affected stage in `error.param`. No session starts in that case.
 
-During a reply, wait for acknowledgements before queuing more conversation
-edits. The session holds up to 64 pending commands. Overflow closes the
-connection with code 1011. You can still interrupt a reply while edits wait.
+After `session.created`, each message can hold up to 2 MiB. Conversation
+edits and new questions sent during a reply wait for it to end. A session
+queues up to 64 requests totaling 4 MiB and refuses more with
+`input_too_long` and `error.param` set to `request`. You can still interrupt
+a reply and report playback. A larger message closes the connection with
+code 1009. Check `realtime.max_message_bytes` and `max_queued_bytes` in
+`GET /v1/capabilities`.
 
 With `stt`, choose the activity detector and turn completion model
 independently. Add `vad=silero-vad:5&vad_backend=onnxruntime` to replace
@@ -220,15 +224,63 @@ the first turn. An invalid update leaves the previous settings in effect.
 
 ```jsonl
 {"type":"session.update","session":{"instructions":"Answer in one short English sentence.","audio":{"output":{"voice":"alba"}}}}
-{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"When do leaves turn yellow?"}]}}
-{"type":"response.create"}
+{"type":"response.create","event_id":"q1","response":{"user_text":"When do leaves turn yellow?"}}
 ```
 
+### Compose a reply
+
+Put everything one reply needs in `response.create`.
+
+| `response` | Result |
+| --- | --- |
+| `{"user_text":"Where are we?","context":[…],"tools":[…]}` | Add the question and answer it. The optional `context` items inform this reply without entering history. |
+| `{}` or no `response` | Answer the latest unanswered input, including a manual commit still being recognized. You can add `context` and `tools` now. |
+| `{"after":"p_7","context":[…]}` | Continue from that position without a new question. |
+| `{"after":"p_7","say":"We arrived."}` | Deliver the line as speech or text. Skip generation. With an LLM the conversation keeps the delivered words. |
+| `{"conversation":"none","say":"Inventory full."}` | Use the selected output without adding to the conversation or changing its position. |
+| `{"input":[…]}` | Replace history for one generation. Its answer stays in the conversation. |
+| `{"conversation":"none","input":[…]}` | Generate with no dialogue, inherited instructions, reply language or tools. Keep the sampling defaults, token budget and selected voice. Output defaults to text. |
+
+Use ordered message items in `context` and `input`, for example
+`{"type":"message","role":"user","content":[{"type":"input_text","text":"The door is open."}]}`.
+Use one content part per message. A system message can only lead a complete
+`input`. Record a message with `conversation.item.create` or `link.record`.
+An isolated request omits `after`. Give `say` a nonblank line and any output
+options. Synthesis accepts up to 4,096 characters.
+
+- **Continue from a position.** `session.position` identifies the state of
+  the conversation at opening. Recorded input, conversational replies and
+  corrections return the next `position`. Send the saved value as `after`
+  for delayed work. If the conversation has changed since, the request is
+  refused with `stale_position`. Unchanged playback and private replies leave
+  the position alone.
+- **Follow a request.** Give each outstanding reply a distinct `event_id`.
+  `response.created` and `response.done` return it as `request_id`. Streamed
+  parts carry the `response_id`. A refusal has that original ID in `error.event_id` and
+  leaves history unchanged. An admitted reply ends in one `response.done`.
+  Check `response.status` and `response.status_details`. If the encoded
+  result cannot fit the 4 MiB write buffer, expect `result_too_large`
+  with no calls. Earlier input can still be committed.
+- **Handle a busy session.** A question in `user_text` or a complete `input`
+  waits its turn. While a reply is being generated or synthesized, a supplied
+  line or a continuation can be refused with `conversation_already_has_active_response`.
+  Queued playback does not block them. After a failed or refused question,
+  send new words. A bare `response.create` never falls back to an older question.
+  Queued requests keep their settings. An automatic reply rechecks the
+  latest tool choices before generation.
+
+### Speech, tools and history
+
+- **Transcribe a single clip.** Send `input_audio.transcribe` with an `event_id`
+  and `audio` containing 32 ms to 30 seconds of base64 mono PCM16, little-endian
+  at the session input rate. Expect `conversation.item.input_audio_transcription.completed`
+  with `transcript` and the matching `request_id`, or a failure. This skips
+  turn detection and leaves a buffered turn and the conversation untouched.
+  Even with all three models loaded, the app decides whether to reply.
 - **Listen continuously.** Send `input_audio_buffer.append` events with
   base64 little-endian PCM16 in `audio`. Use mono 24 kHz by default. Set
   either direction to 16 kHz in its `audio/pcm` format if needed. Limit
-  each encoded message to 64 KiB and each turn to 30 seconds. If pending
-  audio exceeds the same duration while detection is busy, the service
+  each turn to 30 seconds. If pending audio exceeds that duration during detection, BouBou
   reports `audio_too_long`. Send `input_audio_buffer.clear` before resuming.
   A malformed chunk invalidates the current capture. Automatic detection
   resumes after a pause. In manual mode, clear the buffer or wait for the
@@ -245,36 +297,46 @@ the first turn. An invalid update leaves the previous settings in effect.
   at the cost of a longer wait.
 - **Commit manually.** Set `session.audio.input.turn_detection` to `null`.
   Append at least 32 ms of audio and send `input_audio_buffer.commit`.
-  Send `response.create` for a reply. It waits for recognition. A failed
-  transcription cannot stand in for a new instruction.
+  With an LLM, the commit records the words. Send `response.create` for a
+  reply. It waits for recognition. With STT alone, the transcript is final.
 - **Play and interrupt.** Decode each `response.output_audio.delta` as
   base64 PCM16. Pocket can start on a sentence while Qwen continues. On
   `input_audio_buffer.speech_started` with interruption enabled, stop the
   player and discard its queue. For an explicit stop, clear the player
-  and send `response.cancel` with `stopped: true` and no `response_id`.
-  Do this even after `response.done` if audio is still queued. Specifying
-  a response ID cancels only that response. For each stopped item, send
+  and send `response.cancel` with `stopped: true` and no ID.
+  Do this even after `response.done` if audio is still queued. Add a
+  `request_id` to cancel one pending clip or reply, or `response_id` for a
+  created reply. For each stopped item, send
   `conversation.item.truncate` with `item_id`, `content_index: 0` and the
-  actual `audio_end_ms`, including zero for unplayed items. A correction
-  can follow cancellation. Once another item has arrived, a position
+  actual `audio_end_ms`, including zero for unplayed items. Use the delta's
+  `sample_rate_hz`. Round partial milliseconds down and a full drain up.
+  A correction
+  can follow cancellation. Once another item has arrived, a playback position
   alone updates the heard prefix without marking the request cancelled.
-  Within a sentence, the last whole word is an estimate. Committed user
+  Without a report BouBou estimates playback time. Within a sentence,
+  the last whole word is an estimate. Committed user
   input survives cancellation. Once a spoken reply is being prepared,
   stopping it before hearing a word adds a cancellation note to the next
   question. A direct retry skips the note. A stop while input is still
   being recognized prevents a reply without marking that input cancelled.
   Use `stopped: false` to cancel without marking the request. This is the
   default while the user is speaking.
-- **Use tools.** Supply function definitions in `session.tools` alongside
-  instructions and voice. Set `tool_choice` to `"auto"`, `"none"`,
-  `"required"` or a named function. Act only on calls from a completed
-  `response.done`. The app authorizes each effect. Send one
-  `function_call_output` item per `call_id` through
-  `conversation.item.create` with the result string in `output`. A result
-  settles the call once. Request a continuation with `response.create`.
-  The model checks the resulting prompt at that point. A refused
-  continuation leaves the result settled. If a user item or a pending
-  result is rejected, correct it before requesting a reply from history.
+- **Use tools.** Supply function definitions in `session.tools` or with one
+  response. Set `tool_choice` to `"auto"`, `"none"`, `"required"` or a named
+  function. Calls arrive once, together, in `response.output` of a completed
+  `response.done`. They are proposals. Check each one against the current
+  state before acting. BouBou needs no result and starts no follow-up.
+  To share an outcome, put the whole exchange in `context` or `input`, or
+  record it with `conversation.item.create`. List every call, then one output
+  per `call_id`. History keeps, trims and deletes the exchange as one item.
+
+  ```json
+  {"type":"function_exchange","items":[
+    {"type":"function_call","call_id":"call_1","name":"look","arguments":"{\"room\":\"kitchen\"}"},
+    {"type":"function_call_output","call_id":"call_1","output":"The key is under the blue cup."}
+  ]}
+  ```
+
 - **Choose the reply.** Set `temperature` and `top_p` on the session or
   one response. Qwen defaults to greedy decoding at temperature zero.
   Use a positive temperature to sample with `top_p` (default 1).
@@ -283,13 +345,15 @@ the first turn. An invalid update leaves the previous settings in effect.
   Spoken replies must also suit the selected voice. Pocket English
   accepts `"en"`. Set `reply_language` to null to clear the instruction.
 - **Manage history.** Automatic truncation removes whole old turns and
-  reports deletions. Set
-  `session.truncation` to `"disabled"` to reject overflow instead. Use
-  `"conversation":"none"` in `response` for an isolated request. Its calls
-  still require results. Neither enters dialogue history. Supplying
-  `response.input` alone replaces the input for one generation and
-  keeps its output in the conversation. A full history can reject
-  a whole batch with `input_too_long` before any calls are announced.
+  reports deletions. Set `session.truncation` to `"disabled"` to reject
+  overflow instead. To add input without a reply, use
+  `conversation.item.create` with an optional `after`.
+
+**Breaking changes in API revision 3.** Function calls no longer have their
+own events. Replace separate `function_call_output` items with a complete
+`function_exchange`. A request with `"conversation":"none"` requires `input`
+or `say`. To hear isolated generation, select TTS and request `"output_modalities":["audio"]`.
+Read the confirmed budget from `session.context_budget`.
 
 ### Choose a context budget
 
@@ -303,16 +367,16 @@ For a different budget, send both limits in a single update.
 {"type":"session.update","session":{"context_budget":{"total_tokens":33002},"max_output_tokens":512}}
 ```
 
-Wait for `session.updated`. Its top-level `context_budget_confirmed` gives
-the exact `total_tokens` and the binding's `maximum_tokens`. Omit the
+Wait for `session.updated` and check `session.context_budget`. Omit the
 budget to keep it or send `"context_budget":{}` to reset it. A response
-can override `max_output_tokens`. A null session reply limit restores the
-model default. In public Realtime, `"inf"` allows the
-reply to use the remaining tokens after counting the prompt.
+can override `max_output_tokens`. In either scope a null limit restores the
+model default. `"inf"` allows the reply to use the remaining tokens after
+counting the prompt.
 
 An invalid range, a prompt that cannot fit or insufficient memory rejects
 the update without changing the session. Look for `invalid_value`,
-`input_too_long` or `insufficient_capacity`. Reducing the budget can
+`input_too_long` or `insufficient_capacity`. For an invalid range, the error
+includes `minimum` and `maximum`. Reducing the budget can
 release memory. Internal cache alignment gives the app no extra tokens.
 
 See the [HTTP and handshake contract](../server/http/openapi.json) and
@@ -321,38 +385,109 @@ prefix separately from what the recognizer and the next answer say.
 
 ## Game Link
 
-On macOS and Windows, use [mailbox v2](../game-link/link/protocol.rs). Append one JSON
-message per line to `to_boubou.txt`. When compacting the file, keep all unacknowledged
-messages. On Windows, keep the file in place. `ReplaceFileW` can briefly change the
-path seen by the microphone permission check and interrupt a hold.
+On macOS and Windows, a mod exchanges two local files with the desktop app.
+Start with the [Lua client and four runnable examples](../game-link/lua/README.md).
+The client handles files, timing, cancellation and recovery.
 
-Put the same stage and optional backend
-fields in `hello`. A ready `welcome` in `to_game.json`
-confirms the selection for that epoch. Start a new epoch to change it.
-Omit `voices` or send an empty object to use the model's default voice.
-Otherwise, name a voice under the part of the selected `tts` before the
-colon, for example `"voices":{"pocket-tts":"alba"}`. A nonempty map
-without a matching entry is refused.
-Set `context_budget` and a positive integer `max_output_tokens` in
-`hello` to request the same limits. With a budget, check the confirmed
-`welcome.context_budget`. A game waiting for memory keeps its selection.
-The native `hello` also accepts Whisper's `language` hint and the same
-`reply_language`, `temperature` and `top_p` as Realtime. Check the ready
-`welcome` for each requested value.
-Keep acknowledging messages in `status` while the game runs.
-The app sends typed input in `turn`, offers actions and decides whether to
-execute each `act`. Report the outcome with `result`.
-Request `rejections` in `hello` to receive field errors. If the result
-does not fit, send a shorter `reason` for the same call in a new message.
-Never repeat the effect. Send speech offers after the ready welcome.
-An older status generation cannot restore a withdrawn offer or talk key.
+In this sketch, `app` stands for your own checks and effects.
 
-For held speech, select `stt` and either an LLM or app replies. Request
-`talk_key` and `named_key` in `hello`. Wait for `welcome.voice` to be true,
-name the button in `status.talk_key` and report presses with `key`. Release
-to submit the audio. If the key is still down at 30 seconds, Windows submits
+```lua
+local BouBou = require("BouBouDemo/BouBou")
+local link = BouBou.open({
+    game = "projectzomboid",
+    stt = "whisper-base", llm = "Qwen3.5-4B-Q4_K_M",
+    tts = "pocket-tts:english_2026-10", voice = "alba"
+})
+
+function link.onTranscript(press, words)
+    if app.valid(press.state) then
+        link.reply({ source = press, user_text = words, tools = app.tools(press.state) }, press.state)
+    end
+end
+
+function link.onDone(request, result)
+    if not result.completed then return end
+    for _, call in ipairs(result.calls or {}) do
+        if link.current(request) and app.allows(request.state, call) then
+            app.run(call.name, BouBou.json.decode(call.arguments))
+        end
+    end
+end
+
+-- Call every frame, including while paused. Scan code 66 is F8.
+link.tick(unixMilliseconds, paused, { key = 66 }, keyIsDown, app.snapshot)
+```
+
+In Project Zomboid, the client uses mod storage and BouBou finds every mod.
+For another app, create `~/.boubou/apps/<id>`, pass that folder as the second
+argument to `BouBou.open` and set `game` to the same ID. Use up to 64 lowercase
+ASCII letters and digits in groups separated by `.`, `_` or `-`. One app is active
+at a time. Others report `busy`.
+
+### Set up a game session
+
+Select any nonempty combination of `stt`, `llm` and `tts`. Each works alone.
+Optional fields are the matching `*_backend`, `voice`, `language` for
+recognition, `instructions`, `context_budget`, `max_output_tokens`,
+`temperature`, `top_p`, `truncation`, `reply_language` and
+`output_modalities`, with the same meanings as in Realtime.
+
+Wait for `link.state.ready`. `state.session` then confirms the selection and
+settings. Until then, `state.status` reports `setup`, `loading`, `busy`,
+`waiting_for_memory`, `missing_files`, `paused` or `failed`. A refused
+configuration has a `code` and `field`. To change the selection, replace
+the link with a new one.
+
+`state.voice` reports input availability. During a hold, `state.mic` gives
+its `request` and `status`. Check `state.playback` separately. A provisional
+`state.caption` provides the current `request` and `text`.
+
+### Send requests
+
+| Call | Effect |
+| --- | --- |
+| `link.reply(options, state)` | Request a reply with the [Realtime response fields](#compose-a-reply). Offer `tools` each time. The default is none. Your `state` returns in `request.state`. |
+| `link.say(line, options, state)` | Speak or caption a line. Use `{ conversation = "none" }` for an announcement outside dialogue. |
+| `link.record(options, state)` | Add `user_text` or an `item` to the conversation without a reply. Requires an LLM. |
+| `link.cancel(request)` | Cancel one press or reply. |
+| `link.stop()` | Silence output and cancel earlier presses and replies. Recorded input stays. |
+
+`reply`, `say` and `record` return a request, or `nil` and an error code.
+Use `BouBou.json.array()` for an empty list in a schema. An accepted press or a question
+without `after` interrupts the current reply.
+
+- `onDone(request, result)` reports how a request ended, including refusals
+  and presses without words. Use `calls` only if `result.completed` is true.
+  Otherwise check `status`, `code` and `field`. Stopped and superseded
+  requests do not call it.
+- `onPlayback(event)` gives the final `status` and the `text` heard, even
+  after a stop. `onInput` and `onRecorded` confirm conversation input.
+- `onLost(reason, requests)` means the outcome of those requests is unknown.
+  Check the game state. The client starts a new session and never repeats them.
+
+Act only after rechecking the target, permissions and current state. Stop
+cannot undo an action. No result is owed to BouBou. Include fresh facts or a
+[complete exchange](#speech-tools-and-history) in the next request if useful.
+
+For a private decision, send `conversation = "none"` with `input`. Add
+`background = true` for text without tools that can wait until the session is
+idle. It has 30 seconds including the wait, or `timeout_ms`. Once it is
+running, a press or foreground request cancels it without a retry.
+
+### Hold to talk
+
+Select `stt`. Pass the key to `link.tick` only while the player may talk,
+as `{ key = scanCode }` or `{ mouse = 1 }` to `{ mouse = 5 }`. Add 128 to the
+scan code of an extended key. Wait for `state.armed`. The last argument to
+`tick` runs at the press and its result becomes `press.state`.
+
+Release to submit the audio. The transcript stays out of the conversation and
+authorizes nothing. Ignore it, or pass the press once as `source` to `reply`,
+`say` or `record` within five seconds.
+
+If the key is still down at 30 seconds, Windows submits
 the bounded recording and macOS discards it. Release before starting another
-turn. After a focus or device change, press again.
+turn. After a pause, focus or device change, press again.
 If a reply begins without a speaker, it stays text-only. Playback can resume
 on the next reply. Losing the device during playback cuts the unheard audio.
 
@@ -362,11 +497,37 @@ have the same ID and set `BouBouGameLink` to true in its `Info.plist` to
 use the microphone. [Known games](../game-link/link/mailboxes.json)
 use their registered executable identity.
 
-With `app_reply` and `decision_turns` enabled, acknowledge the `say` carrying
-`heard` and include the matching `review.turn` in `status` within five seconds.
-Omit `review.reply` for the model to answer. An app-supplied reply, a
-superseding input or a missed review keeps the pending utterance out of
-model history. See the [mailbox tests](../game-link/link/tests/native.rs).
+### Write another client
+
+The app writes `to_boubou.txt` and reads `to_game.json`. Each file is one
+line of ASCII JSON ending in a newline. Start it with `v`, `load`, `pub` and
+`host` in that order, without spaces. This opens a session:
+
+```json
+{"v":3,"load":"L1","pub":1,"host":"","through":0,"cut":0,"state":{"paused":false},"records":[],"config":{"game":"org.example.game","llm":"Qwen3.5-4B-Q4_K_M"}}
+```
+
+1. **Bind.** Use a fresh `load` of up to 64 letters, digits, `-` or `_`. Copy
+   `host` from the answer with the same `load`, omit `config` from then on and
+   wait for `state.ready`. If the host changes or `state.status` is `reset`,
+   open again with a new `load`. Never resend old requests.
+2. **Publish.** Rewrite the file in place with a higher `pub` at least once a
+   second. After two seconds without an update the talk key is revoked. After
+   five the session ends. On Windows, replacing the file can interrupt a hold.
+3. **Exchange records.** Number them from 1 in `seq` and repeat each unchanged
+   until the peer's `through` reaches it. Set your `through` to the last
+   record received without a gap. This confirms receipt only. Results name
+   your record in `request`. Send `reply`, `record`, `cancel`, `press` or
+   `report`. Expect `input`, `transcript`, `recorded`, `done` and `playback`.
+4. **Stop.** Raise `cut` to the last published `seq`. Never lower it.
+5. **Arm the key.** With `stt`, set `state.key` and increase `state.input`
+   from 0 at first and after every pause or key change. Echo `state.grant`
+   and wait for `state.armed`. A `press` carries `key`, `grant` and the times of
+   the last frame up (`up`) and first frame down (`at`) in Unix milliseconds.
+
+The app file can hold 4 MiB and the host file 128 KiB. A result too large
+for the host file fails with `result_too_large` and no calls. See the
+[Lua client](../game-link/lua/BouBou.lua) and [file format](../game-link/link/protocol.rs).
 
 ## Verify or extend a native model
 
@@ -407,7 +568,7 @@ Insufficient capacity or missing offline assets return 503. Worker reads
 have a 30-second deadline. Decoder progress counts during long prompt
 processing, before the first visible token. Audio jobs in Realtime also
 time out after 120 seconds without output, excluding output backpressure.
-Game Link also enforces the app's deadline for each ask. After cancellation,
+Game Link also applies `timeout_ms` to background requests. After cancellation,
 Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.
 A broken connection never causes automatic replay.
