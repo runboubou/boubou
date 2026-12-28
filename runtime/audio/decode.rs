@@ -30,6 +30,8 @@ use symphonia::{
 const TARGET_RATE: u32 = 16_000;
 const MAX_RATE: u32 = 192_000;
 const MAX_CHANNELS: usize = 8;
+const MAX_REFERENCE_SECONDS: u64 = 30;
+const MAX_TRIM_FRAMES: u64 = 16_384;
 pub const MAX_SECONDS: u64 = 600;
 pub const MAX_INPUT_BYTES: usize = 25 * 1024 * 1024;
 
@@ -74,7 +76,11 @@ fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i1
         "Audio input exceeds the {MAX_INPUT_BYTES}-byte limit"
     );
 
-    let max_seconds = if reference { 30 } else { MAX_SECONDS };
+    let max_seconds = if reference {
+        MAX_REFERENCE_SECONDS
+    } else {
+        MAX_SECONDS
+    };
     let m4a = reference && file.get(4..8) == Some(b"ftyp");
     let mp3 = reference
         && (file.starts_with(b"ID3") || matches!(file, [0xff, b, ..] if b & 0xe6 == 0xe2));
@@ -130,7 +136,7 @@ fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i1
     if codec == CODEC_TYPE_OPUS {
         return decode_opus::<RATE>(file, params.start_ts, max_seconds, reference);
     }
-    let expected_n_frames = params.n_frames;
+    let mut expected_n_frames = params.n_frames;
 
     if let Some(rate) = params.sample_rate {
         validate_rate(rate)?;
@@ -159,6 +165,7 @@ fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i1
             .context("Unsupported audio codec")?
     };
     let (skip, padding) = if let Some(edits) = timing {
+        expected_n_frames = expected_n_frames.and_then(|n| n.checked_add(edits.fragment_frames));
         edits.trim(
             format.as_mut(),
             expected_n_frames.context("Missing AAC duration")?,
@@ -284,7 +291,8 @@ fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i1
 
         let previous = total_frames;
         // A playback edit cannot turn a long source into unbounded decode work.
-        let max_source_frames = max_seconds * u64::from(rate) + (skip + padding).min(16_384);
+        let max_source_frames =
+            max_seconds * u64::from(rate) + (skip + padding).min(MAX_TRIM_FRAMES);
         total_frames = total_frames
             .checked_add(packet_frames)
             .filter(|&frames| frames <= max_source_frames)
@@ -312,7 +320,7 @@ fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i1
     if reference {
         let (rate, _) = stream_spec.context("Missing audio")?;
         ensure!(
-            total_frames >= 3 * u64::from(rate) + skip + padding,
+            total_frames.saturating_sub(skip + padding) >= 3 * u64::from(rate),
             "Short reference"
         );
     }

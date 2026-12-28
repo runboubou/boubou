@@ -18,6 +18,8 @@ pub(super) fn aac_lc(config: &[u8]) -> bool {
 pub(super) struct Timing {
     timescale: u32,
     edit: Option<(u64, u64)>,
+    default_duration: u32,
+    pub(super) fragment_frames: u64,
 }
 
 impl Timing {
@@ -33,6 +35,7 @@ impl Timing {
     fn check(&mut self, data: &[u8], parent: &[u8; 4], depth: u8) -> Result<()> {
         ensure!(depth <= 10, "Invalid MP4 nesting");
         let mut boxes = BufReader::new(data);
+        let mut duration = self.default_duration;
         while boxes.bytes_available() > 0 {
             let size = boxes.read_be_u32()?;
             let kind = boxes.read_quad_bytes()?;
@@ -46,7 +49,8 @@ impl Timing {
             let payload = boxes.read_buf_bytes_ref(len as usize)?;
             let mut body = BufReader::new(payload);
             match &kind {
-                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" | b"ilst" => (),
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" | b"ilst"
+                | b"moof" | b"mvex" | b"traf" => (),
                 _ if parent == b"ilst" => (),
                 // The movie may also carry QuickTime metadata without version flags.
                 b"meta" if matches!(parent, b"root" | b"udta") => body.ignore_bytes(4)?,
@@ -61,10 +65,8 @@ impl Timing {
                         } else {
                             fixed
                         };
-                        ensure!(
-                            (1..=crate::audio::MAX_INPUT_BYTES).contains(&(size as usize)),
-                            "Invalid AAC sample size"
-                        );
+                        ensure!(size != 0, "Missing AAC sample");
+                        check_size(size)?;
                     }
                     continue;
                 }
@@ -105,7 +107,37 @@ impl Timing {
                     );
                     continue;
                 }
-                b"moof" | b"mvex" => bail!("Expected a complete M4A recording"),
+                // A fragmented recording stores duration and size in the runs.
+                // Each run can override its track and fragment defaults.
+                b"trex" => {
+                    body.ignore_bytes(12)?;
+                    self.default_duration = body.read_be_u32()?;
+                    check_size(body.read_be_u32()?)?;
+                    continue;
+                }
+                b"tfhd" => {
+                    let flags = body.read_be_u32()?;
+                    // Track ID, optional base data offset and sample description index.
+                    body.ignore_bytes(4)?;
+                    if flags & 1 != 0 {
+                        body.ignore_bytes(8)?;
+                    }
+                    if flags & 2 != 0 {
+                        body.ignore_bytes(4)?;
+                    }
+                    if flags & 8 != 0 {
+                        duration = body.read_be_u32()?;
+                    }
+                    if flags & 16 != 0 {
+                        check_size(body.read_be_u32()?)?;
+                    }
+                    continue;
+                }
+                b"trun" => {
+                    self.fragment_frames += run_frames(body, duration)?;
+                    ensure!(self.fragment_frames <= MAX_FRAMES, "Long AAC recording");
+                    continue;
+                }
                 _ => continue,
             }
             self.check(body.read_buf_bytes_available_ref(), &kind, depth + 1)?;
@@ -142,6 +174,9 @@ impl Timing {
         let Some((duration, start)) = self.edit else {
             return Ok((0, 0));
         };
+        if duration == 0 && self.fragment_frames != 0 {
+            return Ok((start, 0));
+        }
         let rate = u64::from(
             format.tracks()[0]
                 .codec_params
@@ -161,5 +196,64 @@ impl Timing {
             "Truncated AAC edit"
         );
         Ok((start, available.saturating_sub(length)))
+    }
+}
+
+const MAX_FRAMES: u64 =
+    super::MAX_REFERENCE_SECONDS * super::MAX_RATE as u64 + super::MAX_TRIM_FRAMES;
+
+fn run_frames(mut body: BufReader<'_>, duration: u32) -> Result<u64> {
+    let flags = body.read_be_u32()?;
+    let count = body.read_be_u32()?;
+    // AAC-LC produces 1024 frames per packet except for the final one.
+    ensure!(
+        u64::from(count) <= MAX_FRAMES.div_ceil(1024),
+        "Long AAC run"
+    );
+    // Optional data offset and first sample flags.
+    body.ignore_bytes(4 * u64::from((flags & 5).count_ones()))?;
+    let mut total = 0;
+    for _ in 0..count {
+        let frames = if flags & 0x100 != 0 {
+            body.read_be_u32()?
+        } else {
+            duration
+        };
+        ensure!((1..=1024).contains(&frames), "Invalid AAC frame count");
+        total += u64::from(frames);
+        if flags & 0x200 != 0 {
+            check_size(body.read_be_u32()?)?;
+        }
+        // Optional sample flags and composition time offset.
+        body.ignore_bytes(4 * u64::from((flags & 0xc00).count_ones()))?;
+    }
+    Ok(total)
+}
+
+fn check_size(size: u32) -> Result<()> {
+    ensure!(
+        size as usize <= crate::audio::MAX_INPUT_BYTES,
+        "Oversized AAC sample"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_audio_uses_run_durations_and_checks_each_sample() {
+        let frames = |words: &[u32]| {
+            let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_be_bytes).collect();
+            run_frames(BufReader::new(&bytes), 1024)
+        };
+        // Only packet sizes are present. Both packets use the fragment default.
+        assert_eq!(frames(&[0x200, 2, 42, 30]).unwrap(), 2048);
+        // Data offset, then a duration and size per packet. The last one is short.
+        let run = [0x301, 2, 100, 1024, 42, 256, 30];
+        assert_eq!(frames(&run).unwrap(), 1280);
+        assert!(frames(&run[..6]).is_err());
+        assert!(frames(&[0x200, 1, u32::MAX]).is_err());
     }
 }
