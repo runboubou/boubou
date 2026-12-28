@@ -125,7 +125,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
 
 const ENDS: [fn() -> Result<()>; 3] = [
     || Ok(()),
-    || bail!("The T1 runner stopped."),
+    || bail!("The session stopped."),
     || panic!("a bug"),
 ];
 

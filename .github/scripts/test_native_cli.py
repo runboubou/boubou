@@ -1,4 +1,4 @@
-"""Native candidate archive regressions, without real runners or weights."""
+"""Native candidate archive regressions, without real workers or weights."""
 
 import hashlib
 import io
@@ -22,6 +22,7 @@ import smoke_native_cli as smoke
 BUILDER = smoke.BUILD["main"].__globals__
 MAC = "darwin-arm64"
 LINUX = "linux-x64"
+MODELS = [smoke.pocket.POCKET, "whisper-base"]
 SOURCE = "a" * 40
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 LICENSE_TEXT = b"A fixture upstream license\n"
@@ -35,15 +36,20 @@ def contents(archive):
 
 
 class ColdLinux(unittest.TestCase):
+    def test_worker_licenses_follow_normal_and_build_dependencies(self):
+        packages = [dict(id=name, name=name, version="1.2.3") for name in ("app", "worker", "lib", "dev")]
+        metadata = json.dumps({"packages": packages, "workspace_members": ["app", "worker"]})
+        tree = "app v1.2.3\nlib v1.2.3\n\nworker v1.2.3\nlib v1.2.3 (*)"
+        with patch.dict(BUILDER, output=lambda *args: metadata if "metadata" in args else tree):
+            self.assertEqual(BUILDER["reachable_packages"]("x86_64-unknown-linux-gnu"), [packages[2]])
+
     def test_cold_mode_rejects_host_locks_archive_and_incompatible_options(self):
         digest = "a" * 64
         base = ["smoke", "/unused", "--cold-linux-pocket"]
         cases = [
-            (base, "linux-x64", "requires manifest"),
-            (base + ["--manifest-sha256", digest, digest, "--archive-sha256", digest,
-                     "--binary-sha256", digest], "darwin-arm64", "Linux x86-64"),
-            (base + ["--manifest-sha256", digest, digest, "--archive-sha256", digest,
-                     "--binary-sha256", digest], "linux-x64", "producer archive"),
+            (base, "linux-x64", "requires archive"),
+            (base + ["--archive-sha256", digest, "--linux-sha256", digest], "darwin-arm64", "Linux x86-64"),
+            (base + ["--archive-sha256", digest, "--linux-sha256", digest], "linux-x64", "producer archive"),
         ]
         for argv, host, message in cases:
             with self.subTest(message=message), patch.object(sys, "argv", argv), \
@@ -56,67 +62,32 @@ class ColdLinux(unittest.TestCase):
              self.assertRaises(SystemExit):
             smoke.main()
 
-    def test_cold_mode_rejects_wrong_binary_before_execution(self):
+    def test_cold_mode_rejects_wrong_worker_inventory_before_execution(self):
         digest = "a" * 64
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "boubou").write_bytes(b"binary")
-            args = ["smoke", "/archive", "--cold-linux-pocket", "--manifest-sha256", digest, digest,
-                    "--archive-sha256", digest, "--binary-sha256", digest]
-            with patch.object(sys, "argv", args), \
-                 patch.object(smoke.pocket, "candidate_platform", return_value="linux-x64"), \
-                 patch.object(smoke, "sha256", side_effect=[digest, "b" * 64]), \
-                 patch.object(smoke, "verify", return_value=root), \
-                 patch.dict(smoke.BUILD, output=lambda *args: SOURCE), \
-                 patch.object(smoke, "check_cli") as cli, \
-                 self.assertRaisesRegex(smoke.SmokeError, "producer binary"):
-                smoke.main()
-            cli.assert_not_called()
+        args = ["smoke", "/archive", "--cold-linux-pocket", "--archive-sha256", digest, "--linux-sha256", digest]
+        with patch.object(sys, "argv", args), \
+             patch.object(smoke.pocket, "candidate_platform", return_value="linux-x64"), \
+             patch.object(smoke, "sha256", return_value=digest), \
+             patch.object(smoke, "verify"), patch.object(smoke, "linux_receipt", return_value="b" * 64), \
+             patch.dict(smoke.BUILD, output=lambda *args: SOURCE), \
+             patch.object(smoke, "check_cli") as cli, \
+             self.assertRaisesRegex(smoke.SmokeError, "producer inventory"):
+            smoke.main()
+        cli.assert_not_called()
 
     def test_cache_rejects_residue_and_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cache = root / "cache"
-            cache.mkdir(mode=0o700)
-            smoke.check_cold_cache(cache)
+            smoke.cold_cache(cache)
             (cache / "residue").mkdir()
             with self.assertRaises(smoke.SmokeError):
-                smoke.check_cold_cache(cache)
+                smoke.cold_cache(cache)
             (cache / "residue").rmdir()
             link = root / "link"
             link.symlink_to(cache)
             with self.assertRaises(smoke.SmokeError):
-                smoke.check_cold_cache(link)
-
-    def test_runner_digest_covers_files_modes_and_links_and_rejects_residue(self):
-        with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory)
-            runtime = {"sha256": "a" * 64}
-            installed = cache / "qwen/runtimes" / runtime["sha256"] / "installed"
-            (installed / "bin").mkdir(parents=True)
-            interpreter = installed / "bin/python3"
-            interpreter.write_bytes(b"python")
-            link = installed / "link"
-            link.symlink_to("bin/python3")
-            runtime["tree_sha256"] = smoke.tree_digest(installed)
-            smoke.check_installed_runner(cache, runtime)
-            interpreter.write_bytes(b"changed")
-            with self.assertRaises(smoke.SmokeError):
-                smoke.check_installed_runner(cache, runtime)
-            interpreter.write_bytes(b"python")
-            interpreter.chmod(0o755)
-            with self.assertRaises(smoke.SmokeError):
-                smoke.check_installed_runner(cache, runtime)
-            interpreter.chmod(0o644)
-            link.unlink()
-            link.symlink_to("bin/other")
-            with self.assertRaises(smoke.SmokeError):
-                smoke.check_installed_runner(cache, runtime)
-            link.unlink()
-            link.symlink_to("bin/python3")
-            (installed.parent / "runner.tar.gz").touch()
-            with self.assertRaises(smoke.SmokeError):
-                smoke.check_installed_runner(cache, runtime)
+                smoke.cold_cache(link)
 
 
 class Candidate(unittest.TestCase):
@@ -128,20 +99,9 @@ class Candidate(unittest.TestCase):
         (self.root / "packaging").mkdir(parents=True)
         for name in ("LICENSE", "Cargo.toml", "Cargo.lock", "README.md"):
             shutil.copyfile(ROOT / name, self.root / name)
-        self.qwen = self.work / "qwen"
-        self.qwen.mkdir()
-        runner = self.qwen / "runner.tar.gz"
-        runner.write_bytes(b"not a shipped artifact")
-        self.runtime = {
-            "min_macos": "15.0", "size": runner.stat().st_size, "sha256": smoke.sha256(runner),
-            "url": "https://example.test/runner.tar.gz", "sources_sha256": "1" * 64, "tree_sha256": "2" * 64,
-            "entries": [{"path": "BUILD.json"}],
-        }
-        (self.qwen / "runtime.json").write_text(json.dumps(self.runtime))
-        (self.qwen / "models.json").write_text('[{"profiles": ["private/owner", "another-private-owner"]}]\n')
         self.binary = self.root / "target/aarch64-apple-darwin/release/boubou"
         self.binary.parent.mkdir(parents=True)
-        models = " ".join(smoke.catalog(MAC))
+        models = " ".join(MODELS)
         self.binary.write_text(f'''#!/bin/sh
 case "$1" in
   --version) echo 'boubou {VERSION}';;
@@ -151,13 +111,14 @@ case "$1" in
 esac
 ''')
         self.binary.chmod(0o755)
-        for name in ("boubou-pocket", "boubou-llama", "boubou-whisper"):
+        for name in BUILDER["WORKERS"]:
             self.binary.with_name(name).write_text(name)
         self.linux = self.work / "linux"
-        (self.linux / "qwen").mkdir(parents=True)
-        (self.linux / "boubou").write_bytes(b"\x7fELF\x02" + b"\x00" * 13 + b"\x3e\x00")
-        shutil.copyfile(smoke.HERE / "runner-linux-x64.json", self.linux / "qwen/runtime.json")
-        shutil.copyfile(self.qwen / "models.json", self.linux / "qwen/models.json")
+        self.linux.mkdir()
+        for name in ("boubou", *BUILDER["WORKERS"]):
+            (self.linux / name).write_bytes(b"\x7fELF\x02" + b"\x00" * 13 + b"\x3e\x00" + name.encode())
+        (self.linux / "models.txt").write_text("\n".join(MODELS) + "\n")
+        BUILDER["checksums"](self.linux)
         self.dep = self.work / "crate"
         self.dep.mkdir()
         (self.dep / "LICENSE-MIT").write_text("Fixture dependency notice\n")
@@ -170,7 +131,7 @@ esac
         real_output = BUILDER["output"]
 
         def run(argv, *args, **kwargs):
-            if argv[0] in {"lipo", "codesign", "cargo"}:
+            if argv[0] in {"lipo", "codesign"}:
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
@@ -192,20 +153,21 @@ esac
 
         packages = [{"manifest_path": str(self.dep / "Cargo.toml"), "name": "fixture", "version": "1.0.0", "license": "MIT"}]
         with patch.dict(BUILDER, ROOT=self.root, LICENSES=LICENSES, output=output, fetch_license=fetch,
+                        build_workers=lambda command, env: None,
                         reachable_packages=lambda target: packages), patch.object(sys, "platform", host[0]), \
              patch.object(sys, "argv", ["build-macos.py", *args]), patch.object(BUILDER["platform"], "machine", return_value=host[1]), \
              patch.object(subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()):
             BUILDER["main"]()
 
     def native(self):
-        self.build("--qwen", str(self.qwen))
+        self.build()
         staging = self.work / "staging"
         staging.mkdir()
         return self.verify(staging)
 
-    def verify(self, staging, manifest_digests=None):
+    def verify(self, staging):
         with patch.dict(smoke.BUILD, LICENSES=LICENSES):
-            return smoke.verify(self.archive, staging, MAC, VERSION, SOURCE, manifest_digests)
+            return smoke.verify(self.archive, staging, MAC, VERSION, SOURCE)
 
     def repack(self, tree, *, rebuild=True, extra=None):
         if rebuild:
@@ -219,72 +181,40 @@ esac
         self.archive.with_name(self.archive.name + ".sha256").write_text(
             f"{smoke.sha256(self.archive)}  {self.archive.name}\n")
 
-    def rejects(self, message, manifest_digests=None):
+    def rejects(self, message):
         with tempfile.TemporaryDirectory(dir=self.work) as destination, self.assertRaisesRegex(smoke.SmokeError, message):
-            self.verify(Path(destination), manifest_digests)
+            self.verify(Path(destination))
 
-    def test_prepare_requires_verified_manifests_runner_and_fresh_destination(self):
-        root = self.native()
-        locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
-        runner = self.qwen / "runner.tar.gz"
+    def test_prepare_requires_producer_digest_and_fresh_destination(self):
+        self.native()
         dest = self.work / "prepared"
-        def prepare(digests=locks, platform=MAC, source=SOURCE):
+        digest = smoke.sha256(self.archive)
+
+        def prepare(expected=digest, platform=MAC, source=SOURCE):
             with patch.dict(smoke.BUILD, LICENSES=LICENSES), patch.dict(os.environ, {"PATH": ""}):
-                smoke.prepare(self.archive, dest, runner, platform, VERSION, source, digests)
-        for digests, platform, source in ((None, MAC, SOURCE), (["0" * 64, locks[1]], MAC, SOURCE),
-                                          (locks, LINUX, SOURCE), (locks, MAC, "b" * 40)):
-            with self.subTest(digests=digests, platform=platform, source=source), self.assertRaises(smoke.SmokeError):
-                prepare(digests, platform, source)
+                smoke.prepare(self.archive, dest, platform, VERSION, source, expected)
+
+        for expected, platform, source in ((None, MAC, SOURCE), ("0" * 64, MAC, SOURCE),
+                                           (digest, LINUX, SOURCE), (digest, MAC, "b" * 40)):
+            with self.subTest(expected=expected, platform=platform, source=source), self.assertRaises(smoke.SmokeError):
+                prepare(expected, platform, source)
             self.assertFalse(dest.exists())
-        original = runner.read_bytes()
-        for data in (b"", b"x" * len(original)):
-            runner.write_bytes(data)
-            with self.assertRaises(smoke.SmokeError):
-                prepare()
-            self.assertFalse(dest.exists())
-        runner.unlink()
-        with self.assertRaises(smoke.SmokeError):
-            prepare()
-        runner.write_bytes(original)
         prepare()
         self.assertTrue(os.access(dest / "boubou", os.X_OK))
         receipt = json.loads((dest / "BUILD.json").read_text())
-        for name in ("pocket", "llama", "whisper"):
-            worker = dest / f"boubou-{name}"
+        for name, field in BUILDER["WORKERS"].items():
+            worker = dest / name
             self.assertTrue(os.access(worker, os.X_OK), name)
-            self.assertEqual(receipt[f"{name}_sha256"], smoke.sha256(worker))
-        self.assertTrue((dest / "qwen/models.json").is_file())
+            self.assertEqual(receipt[field], smoke.sha256(worker))
+        self.assertFalse((dest / "qwen").exists())
         with self.assertRaises(smoke.SmokeError):
             prepare()
 
-    def test_prepare_rejects_altered_manifests_and_missing_script(self):
-        root = self.native()
-        locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
-        dest = self.work / "prepared"
-        for relative in ("qwen/runtime.json", "qwen/models.json", "qwen/mac.py"):
-            with self.subTest(relative=relative):
-                file = root / relative
-                original = file.read_bytes()
-                if relative.endswith(".json"):
-                    file.write_bytes(original + b"\n")
-                else:
-                    file.unlink()
-                self.repack(root)
-                with patch.dict(smoke.BUILD, LICENSES=LICENSES), self.assertRaises(smoke.SmokeError):
-                    smoke.prepare(self.archive, dest, self.qwen / "runner.tar.gz", MAC, VERSION, SOURCE, locks)
-                self.assertFalse(dest.exists())
-                file.write_bytes(original)
-
     def test_prepare_and_offline_are_incompatible(self):
         with patch.object(sys, "argv", ["smoke_native_cli.py", "archive", "--offline-cache", "cache",
-                                       "--prepare-for-inference", "dest", "runner"]), \
+                                       "--prepare-for-inference", "dest"]), \
              patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
             smoke.main()
-
-    def test_a_mac_build_requires_qwen(self):
-        with patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit):
-            self.build()
-        self.assertIn("requires --qwen", stderr.getvalue())
 
     def test_the_unpacked_cli_runs_anywhere(self):
         root = self.native()
@@ -292,13 +222,13 @@ esac
         cwd.mkdir()
         home.mkdir()
         env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(home / "cache"), "BOUBOU_VOICES_DIR": str(home / "voices")}
-        smoke.check_cli(root / "boubou", cwd, env, VERSION, smoke.catalog(MAC))
+        smoke.check_cli(root / "boubou", cwd, env, VERSION, MODELS)
         moved = root.rename(self.work / "BouBou déplacé 原生")
-        smoke.check_cli(moved / "boubou", cwd, env, VERSION, smoke.catalog(MAC))
+        smoke.check_cli(moved / "boubou", cwd, env, VERSION, MODELS)
 
     def test_linux_builds_the_same_archive_as_a_mac(self):
         linux = ("--linux", str(self.linux))
-        self.build(*linux, "--qwen", str(self.qwen))
+        self.build(*linux)
         names = {key: f"{BUILDER['native_name'](VERSION, key)}.tar.gz" for key in (MAC, LINUX)}
         self.assertEqual({p.name for p in self.dest.iterdir()},
                          {name + suffix for name in names.values() for suffix in ("", ".sha256")})
@@ -308,12 +238,14 @@ esac
         self.assertEqual({p.name for p in self.dest.iterdir()}, {names[LINUX], f"{names[LINUX]}.sha256"})
         self.assertEqual(contents(self.dest / names[LINUX]), contents(from_mac / names[LINUX]))
         with patch.dict(smoke.BUILD, LICENSES=LICENSES):
-            smoke.verify(self.dest / names[LINUX], self.work, LINUX, VERSION, SOURCE)
+            extracted = smoke.verify(self.dest / names[LINUX], self.work, LINUX, VERSION, SOURCE)
+        self.assertFalse((extracted / "qwen").exists())
+        self.assertEqual(smoke.linux_receipt(extracted), smoke.sha256(self.linux / "SHA256SUMS"))
         with self.assertRaisesRegex(SystemExit, "Apple Silicon"):
-            self.build(*linux, "--qwen", str(self.qwen), host=("linux", "x86_64"))
+            self.build(host=("linux", "x86_64"))
 
     def test_a_failed_build_leaves_nothing_and_a_finished_one_is_kept(self):
-        args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
+        args = ("--linux", str(self.linux))
         pack = BUILDER["pack_native"]
 
         def fail_linux(folder, *rest):
@@ -334,7 +266,7 @@ esac
         root = self.native()
         receipt = json.loads((root / "BUILD.json").read_text())
         self.assertEqual(receipt["dependencies"][0]["included_license_files"], ["LICENSE-MIT", "license"])
-        for relative, error in (("qwen/mac.py", "missing required files"),
+        for relative, error in (("LICENSE", "missing required files"),
                                 ("licenses/dependencies/fixture-1.0.0/LICENSE-MIT", "missing license texts")):
             with self.subTest(relative=relative):
                 file = root / relative
@@ -377,10 +309,8 @@ esac
         for relative, data, rebuild, error in (
             ("boubou", b"replaced", False, "checksum mismatch: boubou"),
             ("boubou", b"replaced", True, "BUILD receipt mismatch"),
-            ("boubou-pocket", b"replaced", True, "BUILD receipt mismatch"),
-            ("boubou-llama", b"replaced", True, "BUILD receipt mismatch"),
-            ("boubou-whisper", b"replaced", True, "BUILD receipt mismatch"),
-            ("qwen/mac.py", b"replaced", True, "source file mismatch: qwen/mac.py"),
+            *((name, b"replaced", True, "BUILD receipt mismatch") for name in BUILDER["WORKERS"]),
+            ("LICENSE", b"replaced", True, "source file mismatch: LICENSE"),
             ("extra.json", b"{}", False, "checksum membership mismatch"),
             ("extra.json", b"{}", True, "unexpected archive files"),
         ):
@@ -413,13 +343,11 @@ esac
         with self.assertRaisesRegex(SystemExit, "the limit is"):
             BUILDER["finish_archive"](self.archive, self.work)
 
-    def test_manifest_markers_and_receipt_must_match(self):
+    def test_provenance_and_inventory_must_match(self):
         root = self.native()
-        runtime = root / "qwen/runtime.json"
         build = root / "BUILD.json"
-        models = root / "qwen/models.json"
         for path, key, value, error in (
-            (runtime, "min_glibc", "2.39", "platform markers mismatch"),
+            (build, "models", ["different"], "invalid model inventory"),
             (build, "target", "x86_64-unknown-linux-gnu", "BUILD receipt mismatch"),
             (build, "source_commit", "b" * 40, "BUILD receipt mismatch"),
             (build, "version", "other", "BUILD receipt mismatch"),
@@ -430,10 +358,6 @@ esac
                 self.repack(root)
                 self.rejects(error)
                 path.write_bytes(original)
-        recorded = (smoke.sha256(runtime), smoke.sha256(models))
-        models.write_text('[{"profile":"different"}]')
-        self.repack(root)
-        self.rejects("locked manifest mismatch: models.json", recorded)
 
 
 if __name__ == "__main__":

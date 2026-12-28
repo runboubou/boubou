@@ -1,111 +1,39 @@
-import hashlib
-import unittest
+"""The API smoke checks the native cache without following links."""
+
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+import unittest
 
 import smoke_transcription_api as smoke
 
 
-class LinuxParakeet(unittest.TestCase):
-    def record(self):
-        return {"path": smoke.PARAKEET, "profiles": [smoke.LINUX_PROFILE],
-                "components": ["stt"], "size": smoke.PARAKEET_SIZE,
-                "sha256": smoke.PARAKEET_SHA256}
-
-    def test_selects_only_exact_pinned_owned_receipt(self):
-        record = self.record()
-        unrelated = [
-            {**record, "path": smoke.PARAKEET.replace("parakeet-tdt-0.6b-v3.nemo", "README.md")},
-            {**record, "path": "hub/tts", "components": ["tts"]},
-            {**record, "path": "hub/llm", "components": ["llm"]},
-        ]
-        self.assertEqual(smoke.linux_selected_models([record, *unrelated]),
-                         {smoke.PARAKEET: (smoke.PARAKEET_SIZE, smoke.PARAKEET_SHA256)})
-        for records in (
-            [],
-            [record, record],
-            [{**record, "path": smoke.PARAKEET.replace("541d1f99", "00000000")}],
-            [{**record, "profiles": ["other"]}],
-            [{**record, "profiles": []}],
-            [{**record, "components": ["stt", "tts"]}],
-            [{**record, "components": None}],
-            [{**record, "size": 1}],
-            [{**record, "sha256": "a" * 64}],
-        ):
-            with self.subTest(records=records), self.assertRaises(smoke.SmokeError):
-                smoke.linux_selected_models(records)
-
-    def test_inventory_checks_exact_files_identity_and_digest(self):
+class NativeFiles(unittest.TestCase):
+    def test_inventory_checks_file_identity_and_digest(self):
         with TemporaryDirectory() as directory:
             cache = Path(directory)
-            path = cache / "qwen" / smoke.PARAKEET
-            path.parent.mkdir(parents=True)
-            data = b"synthetic model"
-            path.write_bytes(data)
-            expected = {smoke.PARAKEET: (len(data), hashlib.sha256(data).hexdigest())}
-            first = smoke.inventory(cache, expected)
-            self.assertEqual(smoke.inventory(cache, expected), first)
-            path.write_bytes(b"x" * len(data))
+            folder = cache / "qwen/hub"
+            folder.mkdir(parents=True)
+            file = folder / "model"
+            file.write_bytes(b"first")
+            initial = smoke.inventory(cache)
+            stamp = file.stat().st_mtime_ns
+            file.write_bytes(b"other")
+            os.utime(file, ns=(stamp, stamp))
+            self.assertNotEqual(smoke.inventory(cache), initial)
+            file.write_bytes(b"first")
+            os.utime(file, ns=(stamp, stamp))
+            self.assertEqual(smoke.inventory(cache), initial)
+            other = cache / "copy"
+            file.rename(other)
+            file.symlink_to(other)
             with self.assertRaises(smoke.SmokeError):
-                smoke.inventory(cache, expected)
-            path.write_bytes(data)
-            (path.parent / "extra").write_bytes(b"extra")
+                smoke.inventory(cache)
+            file.unlink()
+            other.rename(file)
+            (cache / "qwen/runtimes").mkdir()
             with self.assertRaises(smoke.SmokeError):
-                smoke.inventory(cache, expected)
-
-    def test_linux_exercise_requires_parakeet_capability(self):
-        capability = {"profile_id": smoke.LINUX_PROFILE,
-                      "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": None, "tts": None},
-                      "speech": None, "realtime": None, "transcription": {"ready": True}}
-        def response(port, method, path, status, *args, **kwargs):
-            if status == 401:
-                return {}
-            if path == "/v1/capabilities":
-                return capability
-            if path == "/v1/models":
-                return {"data": [{"id": "boubou"}]}
-            return {"error": {"code": "unsupported_profile"}}
-        with patch.object(smoke, "json_response", side_effect=response), \
-                patch.object(smoke, "http", return_value=(404, b"")), \
-                patch.object(smoke, "transcribe") as transcribe:
-            smoke.exercise(1, "key", b"wav", profile=smoke.LINUX_PROFILE, stt="parakeet-tdt-0.6b-v3")
-            transcribe.assert_called_once_with(1, "key", b"wav")
-            capability["components"]["stt"] = "whisper-large-v3-turbo"
-            with self.assertRaises(smoke.SmokeError):
-                smoke.exercise(1, "key", b"wav", profile=smoke.LINUX_PROFILE, stt="parakeet-tdt-0.6b-v3")
-
-
-class CandidatePlatform(unittest.TestCase):
-    def test_cold_cache_requires_matching_platform_and_verified_archive(self):
-        data = b"synthetic archive"
-        digest = hashlib.sha256(data).hexdigest()
-        mac = {"sha256": digest, "size": len(data), "min_macos": "15.0"}
-        linux = {"sha256": digest, "size": len(data), "min_glibc": "2.39"}
-        with TemporaryDirectory() as directory:
-            cache = Path(directory).resolve()
-            self.assertEqual(smoke.cold_cache(cache), cache)
-            self.assertEqual(smoke.cold_cache(cache, linux, platform="linux-x64"), cache)
-            for runtime, platform in [(mac, "linux-x64"),
-                                      ({**linux, "min_glibc": None}, "linux-x64"),
-                                      ({**linux, "min_macos": "15"}, "linux-x64")]:
-                with self.subTest(runtime=runtime, platform=platform), self.assertRaises(smoke.SmokeError):
-                    smoke.cold_cache(cache, runtime, platform=platform)
-            archive = cache / "qwen" / "runtimes" / digest / "runner.tar.gz"
-            archive.parent.mkdir(parents=True)
-            archive.write_bytes(data)
-            with self.assertRaises(smoke.SmokeError):
-                smoke.cold_cache(cache)
-            self.assertEqual(smoke.cold_cache(cache, linux, platform="linux-x64"), cache)
-            archive.write_bytes(b"x" * len(data))
-            with self.assertRaises(smoke.SmokeError):
-                smoke.cold_cache(cache, linux, platform="linux-x64")
-            archive.write_bytes(data)
-            model = cache / "qwen" / "hub" / "unexpected"
-            model.parent.mkdir()
-            model.write_bytes(b"model")
-            with self.assertRaises(smoke.SmokeError):
-                smoke.cold_cache(cache, linux, platform="linux-x64")
+                smoke.inventory(cache)
 
 
 if __name__ == "__main__":

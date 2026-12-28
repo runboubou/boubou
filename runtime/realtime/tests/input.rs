@@ -36,6 +36,41 @@ fn manual_limits_apply_to_one_turn_and_failed_audio_cannot_authorize_a_reply() {
 }
 
 #[test]
+fn broken_wire_audio_cannot_use_the_previous_transcript_or_a_partial_turn() {
+    for kind in ["input_audio_buffer.append", "input_audio_buffer.commit"] {
+        let d = Driver::new(Mode::Public, all());
+        manual(&d);
+        commit(&d, 512);
+        let first = recognition(&d, 512);
+        d.session.append(vec![7; 512]).unwrap();
+        d.session
+            .reject_input(json!({"type":kind,"event_id":"bad"}), "audio".into())
+            .unwrap();
+        if kind.ends_with("append") {
+            commit(&d, 512);
+        }
+        d.send(json!({"type":"response.create"}));
+        let events = d.finish(&first, ResultPart::Transcript("earlier".into()));
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|e| e.event["type"] == "error")
+            .map(|e| &e.event["error"])
+            .collect();
+        assert_eq!(errors[0]["event_id"], "bad");
+        assert_eq!(
+            errors.last().unwrap()["code"],
+            "input_audio_transcription_failed"
+        );
+        d.idle();
+        find(&commit(&d, 512), "input_audio_buffer.committed");
+        let fresh = recognition(&d, 512);
+        d.finish(&fresh, ResultPart::Transcript("fresh".into()));
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(contents(&p), ["earlier", "fresh"]);
+    }
+}
+
+#[test]
 fn cancel_before_recognition_preserves_public_input_but_starts_no_reply() {
     let d = Driver::new(Mode::Public, all());
     manual(&d);
@@ -115,9 +150,9 @@ fn only_the_game_transcript_approved_for_this_hold_reaches_the_model() {
 fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply() {
     let d = Driver::new(Mode::Public, all());
     let mut s = d.session.0.borrow_mut();
-    s.commit(vec![1; 512], Some(true)).unwrap();
-    s.interrupt();
-    s.commit(vec![2; 768], Some(true)).unwrap();
+    s.commit(vec![1; 512], true).unwrap();
+    s.interrupt(false).unwrap();
+    s.commit(vec![2; 768], true).unwrap();
     drop(s);
     d.take();
     let first = recognition(&d, 512);
@@ -130,23 +165,44 @@ fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply
 }
 
 #[test]
+fn a_new_transcript_ends_the_previous_pause_before_the_next_stop() {
+    let d = Driver::new(Mode::Public, all());
+    manual(&d);
+    d.insert("first");
+    let (g, _) = d.begin(json!({}));
+    let (voice, _) = d.read(&g, "Paused.");
+    d.finish(&voice, ResultPart::Pcm(vec![7; 48000]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    d.send(crate::audio::gaps::cancel(false));
+    commit(&d, 512);
+    d.finish(
+        &recognition(&d, 512),
+        ResultPart::Transcript("second".into()),
+    );
+    d.begin(json!({}));
+    done(&d.cancel(), "cancelled");
+    d.insert("third");
+    let (_, p) = d.begin(json!({}));
+    let messages = contents(&p);
+    assert_eq!(&messages[..2], ["first", "second"]);
+    assert!(messages[2].contains("cancelled"));
+    assert_eq!(messages[3], "third");
+}
+
+#[test]
 fn non_interrupting_endpoint_waits_for_old_reply_instead_of_losing_the_new_turn() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"output_modalities":["text"],"audio":{"input":{"turn_detection":{"type":"server_vad","interrupt_response":false,"create_response":true}}}}));
     d.insert("first");
     let (old, _) = d.begin(json!({}));
-    d.session
-        .0
-        .borrow_mut()
-        .commit(vec![0; 512], Some(true))
-        .unwrap();
+    d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
     d.take();
     let id = recognition(&d, 512);
     d.finish(&id, ResultPart::Transcript("second".into()));
     d.session
         .0
         .borrow_mut()
-        .commit(vec![0; 1024], Some(true))
+        .commit(vec![0; 1024], true)
         .unwrap();
     d.take();
     d.idle();
@@ -235,14 +291,35 @@ fn manual_chunks_waiting_for_a_mode_change_are_limited_by_duration() {
 }
 
 #[test]
+fn a_pending_mode_change_cannot_hide_overflow_or_commit_part_of_a_turn() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(
+        json!({"type":"session.update","session":{"instructions":"next",
+        "audio":{"input":{"format":{"rate":24000},"turn_detection":null}}}}),
+    );
+    for _ in 0..100 {
+        d.session.append(vec![0; 9600]).unwrap();
+    }
+    d.send(json!({"type":"input_audio_buffer.commit"}));
+    let events = d.count(40);
+    find(&events, "session.updated");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event["error"]["code"] == "audio_too_long")
+            .count(),
+        2
+    );
+    d.idle();
+    find(&commit(&d, 24000), "input_audio_buffer.committed");
+    recognition(&d, 16000);
+}
+
+#[test]
 fn failed_automatic_detection_does_not_block_a_committed_question_or_isolated_work() {
     let d = Driver::new(Mode::Public, all());
     d.insert("typed");
-    d.session
-        .0
-        .borrow_mut()
-        .commit(vec![0; 512], Some(true))
-        .unwrap();
+    d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
     let id = recognition(&d, 512);
     find(
         &d.finish(&id, ResultPart::Transcript(String::new())),
@@ -294,11 +371,7 @@ fn cancelling_one_response_keeps_the_next_non_interrupting_utterance() {
     d.insert("first");
     d.begin(json!({}));
     let rid = d.session.0.borrow().reply.as_ref().unwrap().id.clone();
-    d.session
-        .0
-        .borrow_mut()
-        .commit(vec![0; 512], Some(true))
-        .unwrap();
+    d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
     let id = recognition(&d, 512);
     d.finish(&id, ResultPart::Transcript("next".into()));
     done(
@@ -306,7 +379,11 @@ fn cancelling_one_response_keeps_the_next_non_interrupting_utterance() {
         "cancelled",
     );
     let (_, p) = d.generate();
-    assert_eq!(contents(&p), ["first", "next"]);
+    let messages = contents(&p);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0], "first");
+    assert!(messages[1].contains("cancelled"));
+    assert_eq!(messages[2], "next");
 }
 
 #[test]
@@ -373,11 +450,89 @@ fn utterance(d: &Driver, samples: usize) -> Vec<Event> {
 }
 
 #[test]
+fn a_client_cancelling_during_speech_can_distinguish_a_stop_from_a_continuation() {
+    for stopped in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.0,"interrupt_response":false,"create_response":false}}}}));
+        d.insert("first");
+        d.begin(json!({}));
+        d.session.append(vec![12; 512]).unwrap();
+        find(&d.take(), "input_audio_buffer.speech_started");
+        let invalid = d.send(json!({"type":"response.cancel","stopped":"true"}));
+        assert_eq!(find(&invalid, "error")["error"]["param"], "stopped");
+        let mut cancel = json!({"type":"response.cancel"});
+        if stopped {
+            cancel["stopped"] = true.into();
+        }
+        done(&d.send(cancel), "cancelled");
+        d.send(json!({"type":"input_audio_buffer.commit"}));
+        let id = recognition(&d, 512);
+        d.finish(&id, ResultPart::Transcript("second".into()));
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(messages.len(), if stopped { 3 } else { 2 });
+        assert_eq!(messages.first(), Some(&"first"));
+        assert_eq!(messages.last(), Some(&"second"));
+    }
+}
+
+#[test]
+fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
+    let d = Driver::new(Mode::Public, all());
+    d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.5,"interrupt_response":true,"create_response":true}}}}));
+    d.insert("still valid");
+    d.begin(json!({}));
+    done(&utterance(&d, 11200), "cancelled");
+    let (id, Work::Recognize(_, _)) = d.job() else {
+        panic!()
+    };
+    d.cancel();
+    d.finish(&id, ResultPart::Transcript(String::new()));
+    d.idle();
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["still valid"]);
+    // A subsequent deliberate stop belongs to the retried question.
+    done(&d.send(crate::audio::gaps::cancel(true)), "cancelled");
+    d.insert("next");
+    let (_, p) = d.begin(json!({}));
+    assert!(contents(&p)[1].contains("cancelled"));
+}
+
+#[test]
+fn a_queued_reply_cannot_reuse_the_previous_question_when_vad_transcription_fails() {
+    for create in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.5,"create_response":create}}}}));
+        d.insert("previous");
+        find(&utterance(&d, 11200), "input_audio_buffer.committed");
+        let (id, Work::Recognize(_, _)) = d.job() else {
+            panic!()
+        };
+        d.send(json!({"type":"response.create"}));
+        let events = d.finish(&id, ResultPart::Transcript(String::new()));
+        find(
+            &events,
+            "conversation.item.input_audio_transcription.failed",
+        );
+        assert_eq!(
+            find(&events, "error")["error"]["code"],
+            "input_audio_transcription_failed"
+        );
+        d.idle();
+        d.insert("new question");
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(contents(&p), ["previous", "new question"]);
+    }
+}
+
+#[test]
 fn passive_speech_cannot_authorize_a_pending_reply_to_refused_text() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"turn_detection":{"type":"server_vad","threshold":0.5,"interrupt_response":false,"create_response":false}}}}));
     let overflow = utterance(&d, MAX_TURN_SAMPLES + 16000);
     assert_eq!(find(&overflow, "error")["error"]["code"], "audio_too_long");
+    let refused = d.send(json!({"type":"response.create"}));
+    assert_eq!(find(&refused, "error")["error"]["code"], "audio_too_long");
     d.idle();
     d.send(user("too long"));
     d.send(json!({"type":"response.create"}));
@@ -436,12 +591,16 @@ fn a_full_conversation_makes_room_for_speech_only_by_dropping_complete_turns() {
     let (job, _) = d.begin(json!({"output_modalities":["text"]}));
     d.finish(
         &job,
-        ResultPart::Text("a".repeat(crate::generation::MAX_PROMPT)),
+        ResultPart::Text("a".repeat(crate::generation::MAX_PROMPT - 512)),
     );
-    d.finish(&job, ResultPart::Finished(Finish::Stop));
+    done(
+        &d.finish(&job, ResultPart::Finished(Finish::Stop)),
+        "completed",
+    );
+    let next = "n".repeat(512);
     let hear = || {
         commit(&d, 512);
-        d.finish(&recognition(&d, 512), ResultPart::Transcript("next".into()))
+        d.finish(&recognition(&d, 512), ResultPart::Transcript(next.clone()))
     };
     let events = hear();
     find(
@@ -463,7 +622,7 @@ fn a_full_conversation_makes_room_for_speech_only_by_dropping_complete_turns() {
         2
     );
     let (_, p) = d.begin(json!({}));
-    assert_eq!(contents(&p), ["next"]);
+    assert_eq!(contents(&p), [next]);
 }
 
 #[test]
@@ -484,11 +643,7 @@ fn live_vad_controls_keep_the_active_turn_and_all_its_samples() {
 fn rejecting_a_whole_spoken_turn_allows_the_next_short_utterance() {
     let d = Driver::new(Mode::Public, all());
     let hear = |text: &str| {
-        d.session
-            .0
-            .borrow_mut()
-            .commit(vec![0; 512], Some(true))
-            .unwrap();
+        d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
         d.finish(&recognition(&d, 512), ResultPart::Transcript(text.into()));
     };
     hear("oversized");
@@ -559,4 +714,81 @@ fn detection_resets_respect_the_selected_stages_and_turn_capacity() {
         find(&configure(invalid), "error");
     }
     d.idle();
+}
+
+#[test]
+fn replayed_held_audio_still_interrupts_pending_replies() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(json!({"type":"session.update","session":{"instructions":"new","audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.}}}}}));
+    d.session.append(vec![0; 1024]).unwrap();
+    d.send(json!({"type":"response.create"}));
+    let events = d.count(12);
+    find(&events, "input_audio_buffer.speech_started");
+    d.idle();
+}
+
+#[test]
+fn automatic_response_includes_edits_received_before_the_final_transcript() {
+    let d = Driver::new(Mode::Public, all());
+    d.session.0.borrow_mut().commit(vec![1; 512], true).unwrap();
+    d.take();
+    let stt = recognition(&d, 512);
+    d.send(json!({"type":"session.update","session":{"instructions":"latest"}}));
+    d.finish(&stt, ResultPart::Transcript("question".into()));
+    find(&d.count(17), "session.updated");
+    let (_, prompt) = d.generate();
+    assert_eq!(contents(&prompt), ["latest", "question"]);
+}
+
+#[test]
+fn pending_transcription_reserves_its_announced_item_id() {
+    let d = Driver::new(Mode::Public, all());
+    d.send(json!({"type":"session.update","session":{"instructions":"new"}}));
+    let mut item = user("duplicate");
+    item["item"]["id"] = "spoken".into();
+    d.send(item);
+    let mut state = d.session.0.borrow_mut();
+    state.speech = Some("spoken".into());
+    state.commit(vec![2; 512], false).unwrap();
+    drop(state);
+    let result = d.count(13);
+    assert_eq!(
+        find(&result, "error")["error"]["code"],
+        "invalid_conversation_item"
+    );
+    let job = recognition(&d, 512);
+    d.finish(&job, ResultPart::Transcript("heard".into()));
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["new", "heard"]);
+}
+
+#[test]
+fn missing_recognition_rejects_buffer_commands_without_invalidating_text() {
+    let d = Driver::new(
+        Mode::Public,
+        Selection::resolve([("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap(),
+    );
+    assert!(d.send(user("question")).is_empty());
+    d.session
+        .send(json!({"type":"input_audio_buffer.clear","event_id":"clear"}))
+        .unwrap();
+    d.session
+        .reject_input(
+            json!({"type":"input_audio_buffer.append","event_id":"append"}),
+            "stt".into(),
+        )
+        .unwrap();
+    d.session
+        .send(json!({"type":"input_audio_buffer.commit","event_id":"commit"}))
+        .unwrap();
+    let events = d.count(20);
+    assert_eq!(events[0].event["type"], "conversation.item.created");
+    assert_eq!(events.len(), 4);
+    for (event, op) in events[1..].iter().zip(["clear", "append", "commit"]) {
+        let error = &event.event["error"];
+        assert_eq!(error["param"], "stt");
+        assert_eq!(error["event_id"], op);
+    }
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(contents(&prompt), ["question"]);
 }

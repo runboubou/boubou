@@ -11,7 +11,7 @@ fn rejecting(replies: Vec<Reply>, asked: bool) -> Game {
     if asked {
         hello["rejections"] = json!(true);
     }
-    let mut game = Game::with_hello(talk(), replies, hello);
+    let mut game = Game::with_hello(replies, hello);
     let welcome = &game.mail()[0];
     assert_eq!(welcome.get("rejections"), asked.then_some(&json!(true)));
     assert!(welcome.get("context_budget").is_none(), "nobody asked");
@@ -25,7 +25,7 @@ impl Game {
         let mut mail = self.mail();
         mail.retain(|m| m["t"] == "rejected");
         for message in &mut mail {
-            Message::parse_for(&message.to_string(), 2).unwrap();
+            Message::parse(&message.to_string()).unwrap();
             let fields = message.as_object_mut().unwrap();
             for key in ["t", "s", "v", "e", "rule"] {
                 fields.remove(key).unwrap();
@@ -90,6 +90,7 @@ fn each_dropped_message_gets_one_rejection_that_never_quotes_it() {
         ),
         // One value breaks a rule.
         (with(&turn, "input", json!("")), Some("input")),
+        (with(&turn, "input", json!(" \t ")), Some("input")),
         (with(&turn, "state", json!({PRIVATE:[]})), Some("state")),
         (with(&event, "kind", json!(PRIVATE)), Some("kind")),
         (with(&event, "facts", json!({PRIVATE:null})), Some("facts")),
@@ -200,7 +201,7 @@ fn an_unconfirmed_capability_is_named() {
         (read, "reply"),
         (brief, "max_output_tokens"),
     ] {
-        let mut game = Game::with_hello(talk(), vec![], hello.clone());
+        let mut game = Game::with_hello(vec![], hello.clone());
         game.send(message);
         assert_eq!(game.rejected(), [json!({"message": 2, "field": field})]);
     }
@@ -210,7 +211,7 @@ fn an_unconfirmed_capability_is_named() {
 fn an_event_that_cannot_offer_tools_now_is_rejected() {
     let mut hello = decision_hello();
     hello["rejections"] = json!(true);
-    let mut game = Game::with_hello(talk(), vec![], hello);
+    let mut game = Game::with_hello(vec![], hello);
     game.status(0, false);
     let event = |r#gen| json!({"t":"event","id":"g1","gen":r#gen,"kind":"bell","facts":{},"offered":["wait"]});
     game.send(event(1));
@@ -244,6 +245,33 @@ fn a_rejected_result_leaves_its_call_open_for_a_corrected_one() {
     // Settled already.
     game.send(result("c1", "Coming."));
     assert_eq!(game.rejected(), expected);
+}
+
+#[test]
+fn a_result_that_does_not_fit_can_be_shortened_without_repeating_the_action() {
+    let mut game = rejecting(vec![FOLLOW_CALL], true);
+    game.turn("g1", 1, "Follow me.");
+    game.step(0);
+    let result = |reason, line| json!({"t":"result","call":"c1","status":"done","reason":reason,"reply":line});
+    game.append(result("Too long here.", "Wrong line."));
+    game.append(result("Duplicate.", "Wrong line."));
+    game.link.read(&game.file, game.now);
+    let [write] = game.link.out.runner.as_slice() else {
+        panic!("one pending result")
+    };
+    let error =
+        json!({"type":"error","error":{"code":"input_too_long","event_id":write["event_id"]}});
+    game.link.out.runner.clear();
+    game.link.runner_event(&error, game.now);
+    game.step(0);
+    assert_eq!(game.rejected(), [json!({"message":4,"field":"reason"})]);
+    assert!(game.says().is_empty() && game.runner.readings.is_empty());
+    game.send(result("OK", "Coming."));
+    game.step(0);
+    game.send(result("Duplicate.", "Wrong line."));
+    assert_eq!(game.says(), ["Coming."]);
+    assert_eq!(game.runner.outputs, [("c1".into(), "done: OK".into())]);
+    assert_eq!(game.runner.responses, 1);
 }
 
 #[test]

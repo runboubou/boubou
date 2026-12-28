@@ -1,5 +1,7 @@
 use super::super::tests::{SOURCE, at, callback, collect, config, packet_time};
 use super::*;
+use crate::host::turn::{Holds, Script};
+use boubou_runtime::audio::MAX_TURN_SAMPLES;
 
 const PRESS: Press = Press {
     owner: 1,
@@ -949,6 +951,15 @@ fn thirty_second_limit_preserves_converter_output_under_bounded_drift() {
                     .copied()
                     .eq(expected.iter().map(|(time, _)| *time))
             );
+
+            let mut runner = Script {
+                expected: Some(PressPermit::new(PRESS)),
+                ..Script::default()
+            };
+            let prefix = &recording.samples[..count.min(MAX_TURN_SAMPLES)];
+            runner.send_recording(recording, || Some(PRESS)).unwrap();
+            assert_eq!(runner.recordings[0].len(), prefix.len());
+            assert!(runner.recordings[0] == prefix);
         }
     }
 }

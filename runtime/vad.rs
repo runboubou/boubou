@@ -1,4 +1,4 @@
-//! Standalone voice activity detection over bounded mono PCM16 16 kHz WAV input.
+//! Standalone and streaming detection over mono PCM16 at 16 kHz.
 
 use anyhow::{Context, Result, ensure};
 use earshot::Detector;
@@ -6,8 +6,7 @@ use serde::Serialize;
 
 const SAMPLE_RATE: u32 = 16_000;
 const SAMPLES_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
-const FRAME_SAMPLES: usize = 256;
-const FRAME_MS: u64 = FRAME_SAMPLES as u64 / SAMPLES_PER_MS;
+const FRAME_SAMPLES: usize = crate::models::catalog::EARSHOT.window_samples;
 const THRESHOLD: f32 = 0.5;
 pub const MAX_SECONDS: u64 = 600;
 const MAX_WAV_BYTES: usize = 25 * 1024 * 1024;
@@ -20,21 +19,134 @@ pub struct Segment {
     pub end_ms: u64,
 }
 
-/// Detects speech segments in a bounded mono 16-bit PCM 16 kHz WAV buffer.
+use crate::{
+    models::catalog::{Detector as Binding, Model, onnx},
+    workers::{InferenceError, native::Job},
+};
+
+#[derive(Debug)]
+pub enum Detection {
+    Speech(Vec<Segment>),
+    Turn(f32),
+}
+
+impl crate::Runtime {
+    /// A detector scores speech frames or the completion of one utterance.
+    /// Each file starts with fresh recurrent state.
+    pub fn detect(
+        &self,
+        binding: &'static Binding,
+        wav: &[u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Detection> {
+        check()?;
+        if binding.embedded() {
+            let result = detect(wav).map_err(|_| InferenceError::InvalidInput)?;
+            check()?;
+            return Ok(Detection::Speech(result));
+        }
+        let mut audio = reader(wav).map_err(|_| InferenceError::InvalidInput)?;
+        let samples = audio.duration() as usize;
+        if samples == 0 {
+            ensure!(!binding.turn_completion, InferenceError::InvalidInput);
+            return Ok(Detection::Speech(vec![]));
+        }
+        let start = if binding.turn_completion {
+            samples.saturating_sub(binding.window_samples)
+        } else {
+            0
+        };
+        let mut pcm = vec![0; binding.state_bytes()];
+        pcm.reserve(2 * (samples - start));
+        for (i, sample) in audio.samples::<i16>().enumerate() {
+            let sample = sample.map_err(|_| InferenceError::InvalidInput)?;
+            if i >= start {
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let scores = self.ops.detect(binding, &mut pcm, check)?;
+        if binding.turn_completion {
+            Ok(Detection::Turn(scores[0]))
+        } else {
+            Ok(Detection::Speech(segments(
+                samples,
+                binding.window_samples,
+                scores.into_iter().map(|p| p >= THRESHOLD),
+            )))
+        }
+    }
+}
+
+impl Binding {
+    pub(crate) fn state_bytes(&self) -> usize {
+        if self.turn_completion || self.embedded() {
+            0
+        } else {
+            onnx::STATE_BYTES
+        }
+    }
+}
+
+impl crate::local::Operations {
+    /// Both files and streams send the state with the samples. Retain only
+    /// verified state for the next call, never in the pooled process.
+    pub(crate) fn detect(
+        &self,
+        binding: &'static Binding,
+        input: &mut Vec<u8>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<f32>> {
+        let prefix = binding.state_bytes();
+        ensure!(
+            input.len() > prefix && input.len().is_multiple_of(2),
+            InferenceError::InvalidInput
+        );
+        let count = if binding.turn_completion {
+            1
+        } else {
+            ((input.len() - prefix) / 2).div_ceil(binding.window_samples)
+        };
+        let mut job = Job::begin(self.lease(Model::Detector(binding), check)?, input, check)?;
+        input.resize(prefix + 4 * count, 0);
+        ensure!(
+            job.next(input, false, check)? == Some(input.len()),
+            InferenceError::Failed
+        );
+        let floats = |word: &[u8; 4]| f32::from_le_bytes(*word);
+        let scores: Vec<_> = input[prefix..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(floats)
+            .collect();
+        input.truncate(prefix);
+        ensure!(
+            input
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(floats)
+                .all(f32::is_finite)
+                && scores.iter().all(|p| (0.0..=1.0).contains(p))
+                && job.next(&mut [], true, check)?.is_none(),
+            InferenceError::Failed
+        );
+        Ok(scores)
+    }
+}
+
+/// Detect speech in memory with the embedded Earshot binding.
 pub fn detect(wav: &[u8]) -> Result<Vec<Segment>> {
     let mut detector = Detector::default();
     detect_with(wav, |frame| detector.predict_i16(frame) >= THRESHOLD)
 }
 
-fn detect_with(
-    wav: &[u8],
-    mut is_speech: impl FnMut(&[i16; FRAME_SAMPLES]) -> bool,
-) -> Result<Vec<Segment>> {
+fn reader(wav: &[u8]) -> Result<hound::WavReader<&[u8]>> {
     ensure!(
         wav.len() <= MAX_WAV_BYTES,
         "WAV input exceeds the {MAX_WAV_BYTES}-byte limit"
     );
-    let mut reader = hound::WavReader::new(wav).context("Invalid WAV input")?;
+    let reader = hound::WavReader::new(wav).context("Invalid WAV input")?;
     let spec = reader.spec();
     ensure!(
         spec.channels == 1,
@@ -58,47 +170,48 @@ fn detect_with(
         "WAV input exceeds the {MAX_SECONDS}-second limit"
     );
 
-    let duration_ms = total_samples / SAMPLES_PER_MS;
-    let mut segments = Vec::new();
-    let mut open_start_ms = None;
-    let mut frame_index = 0u64;
-    let mut push_frame = |frame: &[i16; FRAME_SAMPLES]| {
-        let frame_start_ms = frame_index * FRAME_MS;
-        if is_speech(frame) {
-            if open_start_ms.is_none() && frame_start_ms < duration_ms {
-                open_start_ms = Some(frame_start_ms);
-            }
-        } else if let Some(start_ms) = open_start_ms.take() {
-            let end_ms = frame_start_ms.min(duration_ms);
-            if end_ms > start_ms {
-                segments.push(Segment { start_ms, end_ms });
-            }
-        }
-        frame_index += 1;
-    };
+    Ok(reader)
+}
 
+fn detect_with(
+    wav: &[u8],
+    mut is_speech: impl FnMut(&[i16; FRAME_SAMPLES]) -> bool,
+) -> Result<Vec<Segment>> {
+    let mut reader = reader(wav)?;
+    let samples = reader.duration() as usize;
+    let mut frames = Vec::with_capacity(samples.div_ceil(FRAME_SAMPLES));
     let mut frame = [0i16; FRAME_SAMPLES];
-    let mut frame_len = 0usize;
-    for sample in reader.samples::<i16>() {
-        frame[frame_len] = sample.context("Incomplete or invalid WAV audio data")?;
-        frame_len += 1;
-        if frame_len == FRAME_SAMPLES {
-            push_frame(&frame);
-            frame_len = 0;
+    for (i, sample) in reader.samples::<i16>().enumerate() {
+        frame[i % FRAME_SAMPLES] = sample.context("Incomplete or invalid WAV audio data")?;
+        if i % FRAME_SAMPLES == FRAME_SAMPLES - 1 {
+            frames.push(is_speech(&frame));
         }
     }
-    if frame_len > 0 {
-        frame[frame_len..].fill(0);
-        push_frame(&frame);
+    let tail = samples % FRAME_SAMPLES;
+    if tail != 0 {
+        frame[tail..].fill(0);
+        frames.push(is_speech(&frame));
     }
-    if let Some(start_ms) = open_start_ms {
-        let end_ms = (frame_index * FRAME_MS).min(duration_ms);
-        if end_ms > start_ms {
-            segments.push(Segment { start_ms, end_ms });
-        }
-    }
+    Ok(segments(samples, FRAME_SAMPLES, frames))
+}
 
-    Ok(segments)
+fn segments(samples: usize, frame: usize, scores: impl IntoIterator<Item = bool>) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut start = None;
+    for (i, voiced) in scores.into_iter().chain([false]).enumerate() {
+        let ms = (i * frame).min(samples) as u64 / SAMPLES_PER_MS;
+        if voiced {
+            start.get_or_insert(ms);
+        } else if let Some(start_ms) = start.take()
+            && ms > start_ms
+        {
+            segments.push(Segment {
+                start_ms,
+                end_ms: ms,
+            });
+        }
+    }
+    segments
 }
 
 #[cfg(test)]

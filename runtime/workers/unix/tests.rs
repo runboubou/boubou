@@ -1,321 +1,84 @@
 use super::*;
-use std::io::ErrorKind;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    sync::{Arc, atomic::Ordering},
+};
 
-#[test]
-fn transcription_probe_accepts_only_authenticated_media_refusal() {
-    for (status, expected) in [
-        ("HTTP/1.1 415 Unsupported Media Type\r\n", true),
-        ("HTTP/1.0 415 Unsupported Media Type\r\n", true),
-        ("HTTP/1.1 403 Forbidden\r\n", false),
-        ("HTTP/1.1 4150 Wrong\r\n", false),
-        ("HTTP/2 415 Wrong\r\n", false),
-    ] {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let peer = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                request.push(byte[0]);
-            }
-            assert_eq!(
-                    request,
-                    b"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nBoubou-Runner-Key: test-key\r\n\r\n"
-                );
-            stream.write_all(status.as_bytes()).unwrap();
-        });
-        let stream = TcpStream::connect(address).unwrap();
-        assert_eq!(
-            private_ready(
-                stream,
-                "test-key",
-                Instant::now() + Duration::from_secs(1),
-                PrivateApi::Transcription
-            ),
-            expected
-        );
-        peer.join().unwrap();
+fn wait_for_exit(worker: &Server) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !worker.finished() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
 #[test]
-fn speech_probe_checks_path_key_and_refuses_wrong_status() {
-    for (status, expected) in [
-        ("HTTP/1.1 415 Unsupported Media Type\r\n", true),
-        ("HTTP/1.1 403 Forbidden\r\n", false),
-        ("HTTP/1.1 404 Not Found\r\n", false),
-    ] {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let peer = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                request.push(byte[0]);
-            }
-            assert_eq!(
-                    request,
-                    b"POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nBoubou-Runner-Key: test-key\r\n\r\n"
-                );
-            stream.write_all(status.as_bytes()).unwrap();
-        });
-        let stream = TcpStream::connect(address).unwrap();
-        assert_eq!(
-            private_ready(
-                stream,
-                "test-key",
-                Instant::now() + Duration::from_secs(1),
-                PrivateApi::Speech
-            ),
-            expected
-        );
-        peer.join().unwrap();
-    }
-}
-
-#[test]
-fn speech_start_uses_inherited_channel_without_address_arguments() {
-    let mut command = Server::command("python3");
-    command.args([
-        "-I",
-        "-B",
-        "-c",
-        r#"
-import os, socket, sys, time
-assert len(sys.argv) == 1
-with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
-    key = pipe.read()
-listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
-listener.listen()
-while True:
-    with listener.accept()[0] as peer:
-        request = b""
-        while not request.endswith(b"\r\n\r\n") and (part := peer.recv(1024)):
-            request += part
-        assert request.startswith(b"POST /v1/audio/speech HTTP/1.1\r\n")
-        assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
-        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-"#,
-    ]);
-    let server =
-        Server::start_speech(command, Duration::from_secs(5), &AtomicBool::new(false)).unwrap();
-    drop(server);
-}
-
-#[test]
-fn transcription_probe_limits_stalled_and_trickled_status_lines() {
-    for trickle in [false, true] {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let peer = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            if trickle {
-                for byte in b"HTTP/1.1 415 Unsupported Media Type\r\n" {
-                    if stream.write_all(&[*byte]).is_err() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(30));
-                }
-            } else {
-                thread::sleep(Duration::from_millis(300));
-            }
-        });
-        let stream = TcpStream::connect(address).unwrap();
-        let began = Instant::now();
-        assert!(!private_ready(
-            stream,
-            "test-key",
-            began + Duration::from_millis(120),
-            PrivateApi::Transcription,
-        ));
-        assert!(began.elapsed() < Duration::from_millis(600));
-        peer.join().unwrap();
-    }
-}
-
-#[test]
-fn transcription_start_uses_inherited_channel_without_address_arguments() {
-    let mut command = Server::command("python3");
-    command.args([
-        "-I",
-        "-B",
-        "-c",
-        r#"
-import os, socket, sys, time
-assert len(sys.argv) == 1
-with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
-    key = pipe.read()
-listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
-listener.listen()
-while True:
-    with listener.accept()[0] as peer:
-        request = b""
-        while not request.endswith(b"\r\n\r\n") and (part := peer.recv(1024)):
-            request += part
-        assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
-        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-"#,
-    ]);
-    let server =
-        Server::start_transcription(command, Duration::from_secs(5), &AtomicBool::new(false))
-            .unwrap();
-    drop(server);
-}
-
-#[test]
-fn transcription_start_rejects_tcp_and_wrong_status_until_deadline() {
-    let mut command = Server::command("python3");
-    command.args([
-        "-I",
-        "-B",
-        "-c",
-        r#"
-import os, socket
-os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
-listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
-listener.listen()
-while True:
-    with listener.accept()[0] as peer:
-        request = b""
-        while not request.endswith(b"\r\n\r\n"):
-            part = peer.recv(256)
-            if not part:
-                break
-            request += part
-        peer.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-"#,
-    ]);
-    let began = Instant::now();
-    let error =
-        Server::start_transcription(command, Duration::from_millis(600), &AtomicBool::new(false))
-            .err()
-            .expect("wrong status must not be ready");
-    assert!(error.to_string().contains("did not become ready"));
-    assert!(!error.to_string().contains("HTTP/"));
-    assert!(began.elapsed() < Duration::from_secs(3));
-}
-
-#[test]
-fn transcription_start_honors_cancellation_while_probe_stalls() {
-    let stopped = Arc::new(AtomicBool::new(false));
-    let signal = stopped.clone();
-    let cancel = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        signal.store(true, Ordering::SeqCst);
-    });
-    let mut command = Server::command("python3");
-    command.args([
-        "-I",
-        "-B",
-        "-c",
-        r#"
-import os, socket, time
-os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
-listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
-listener.listen()
-with listener.accept()[0]:
-    time.sleep(10)
-"#,
-    ]);
-    let began = Instant::now();
-    let error = Server::start_transcription(command, Duration::from_secs(5), &stopped)
-        .err()
-        .expect("cancelled startup must fail");
-    cancel.join().unwrap();
-    assert!(error.is::<crate::Cancelled>());
-    assert!(began.elapsed() < Duration::from_secs(3));
-}
-
-#[test]
-fn failed_runner_does_not_leave_its_native_child_running() {
-    let mut child = Command::new("sh")
-        .args(["-c", "sleep 60 & echo $!; exit 7"])
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+fn a_dead_leader_does_not_leave_its_children_running() -> Result<()> {
+    let mut command = Server::command("/bin/sh");
+    command.args(["-c", "(trap '' TERM; sleep 60) & echo ready >&4; exit 7"]);
+    let mut worker = Server::native(command, File::open("/dev/null")?)?;
+    let group = worker.child.id() as libc::pid_t;
     let mut line = String::new();
-    let mut pipe = BufReader::new(child.stdout.take().unwrap());
-    pipe.read_line(&mut line).unwrap();
-    let descendant: libc::pid_t = line.trim().parse().unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(7));
-    drop(Server {
-        transport: None,
-        child,
-        output: Arc::default(),
-        readers: Vec::new(),
-        stopped: false,
-        stuck: Arc::default(),
-    });
-    // EOF proves the descendant stopped running even under a PID 1 that never reaps it.
-    let (send, receive) = std::sync::mpsc::channel();
-    let reader = thread::spawn(move || {
-        send.send(pipe.read(&mut [0])).unwrap();
-    });
-    let result = receive.recv_timeout(Duration::from_secs(3));
-    if result.is_err() {
-        unsafe { libc::kill(descendant, libc::SIGKILL) };
-    }
-    assert_eq!(result.unwrap().unwrap(), 0);
-    reader.join().unwrap();
+    worker
+        .stream()
+        .set_read_timeout(Some(Duration::from_secs(5)))?;
+    BufReader::new(worker.stream()).read_line(&mut line)?;
+    assert_eq!(line, "ready\n");
+    let _lifetime = worker.child.stdin.take().unwrap();
+    wait_for_exit(&worker);
+    assert!(
+        worker
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("exit status: 7")
+    );
+    assert!(!group_gone(group));
+    worker.stop()?;
+    assert!(group_gone(group));
+    Ok(())
 }
 
 #[test]
-fn stopping_a_runner_confirms_that_every_process_is_gone() {
-    let mut command = Server::command("python3");
-    // Takes a second to stop, and leaves a process that ignores SIGTERM.
-    command.args([
-            "-I",
-            "-B",
-            "-c",
-            r#"
-import os, signal, socket, subprocess, sys, time
-os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
-listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
-left = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True); time.sleep(60)"
-child = subprocess.Popen([sys.executable, "-I", "-c", left], stdout=subprocess.PIPE)
-child.stdout.readline()
-def stop(*_):
-    time.sleep(1)
-    os._exit(0)
-signal.signal(signal.SIGTERM, stop)
-listener.listen()
-while True:
-    with listener.accept()[0] as peer:
-        peer.recv(1024)
-        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-"#,
-        ]);
-    let mut server =
-        Server::start_transcription(command, Duration::from_secs(5), &AtomicBool::new(false))
-            .unwrap();
-    let reservation = Arc::downgrade(&server.channel().unwrap().socket);
-    let group = server.child.id() as libc::pid_t;
-    assert!(!group_gone(group));
-    let stopping = thread::spawn(move || {
-        server.stop().unwrap();
-        server
-    });
-    // The gateway knows at once, while the runner still has time to finish.
-    let deadline = Instant::now() + Duration::from_millis(700);
-    while reservation.strong_count() > 0 {
-        assert!(Instant::now() < deadline, "still reserved");
-        thread::sleep(Duration::from_millis(5));
+fn worker_lifetime_follows_its_host() -> Result<()> {
+    const HOST: &str = "BOUBOU_TEST_WORKER_HOST";
+    if std::env::var_os(HOST).is_some() {
+        let mut command = Server::command("/bin/sh");
+        command.args(["-c", "trap '' TERM; sleep 60 & echo ready >&4; wait"]);
+        let worker = Server::native(command, File::open("/dev/null")?)?;
+        worker
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut line = String::new();
+        BufReader::new(worker.stream()).read_line(&mut line)?;
+        assert_eq!(line, "ready\n");
+        writeln!(std::io::stdout(), "group={}", worker.child.id())?;
+        std::io::stdin().read_exact(&mut [0])?;
+        return Ok(());
     }
-    assert!(!group_gone(group) && !stopping.is_finished());
-    let server = stopping.join().unwrap();
-    assert!(group_gone(group) && server.stopped);
+
+    let mut host = Command::new(std::env::current_exe()?)
+        .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+        .env(HOST, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let group = BufReader::new(host.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.rsplit_once("group=")?.1.parse::<libc::pid_t>().ok())
+        .context("Worker did not start")?;
+    host.kill()?;
+    host.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !group_gone(group) {
+        if Instant::now() >= deadline {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            panic!("Worker survived host death");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -379,438 +142,21 @@ fn a_process_stays_gone_while_it_is_collected() {
 }
 
 #[test]
-fn runner_lifetime_follows_its_rust_parent() {
-    const MODE: &str = "BOUBOU_TEST_RUNNER_LIFETIME";
-    const OBSERVER: &str = "BOUBOU_TEST_RUNNER_OBSERVER";
-    const TIMEOUT: Duration = Duration::from_secs(5);
-
-    if let Ok(mode) = std::env::var(MODE) {
-        let mut command = Server::command("python3");
-        command.args([
-            "-I",
-            "-B",
-            "-c",
-            r#"
-import os, runpy, signal, socket, subprocess, sys, time
-
-entry, observer, mode, _, host, _, port = sys.argv[1:]
-listener, key = runpy.run_path(entry)["private_channel"]()
-assert listener.getsockname() == (host, int(port))
-assert not listener.get_inheritable()
-assert all(key.decode() not in value for value in [*sys.argv, *os.environ.values()])
-assert "BOUBOU_RUNNER_FD" not in os.environ and "BOUBOU_RUNNER_SOCKET" not in os.environ
-address, observer_port = observer.split(":")
-observer = (address, int(observer_port))
-assert sys.stdin.read() == ""  # The runner itself should still see /dev/null.
-runner = socket.create_connection(observer)
-def terminate(*_):
-    runner.sendall(b"term")
-    if mode != "dropping":
-        sys.exit(0)
-
-signal.signal(signal.SIGTERM, terminate)
-runner.sendall(f"{os.getpid()}\n".encode())
-with socket.create_connection(observer) as descendant:
-    fd = descendant.fileno()
-    subprocess.Popen([sys.executable, "-c", """
-import os, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-os.write(int(sys.argv[1]), b"child")
-time.sleep(20)
-""", str(fd)], pass_fds=(fd,))
-if mode != "loading":
-    listener.listen()
-time.sleep(20)
-"#,
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../engines/voice.py"),
-            &std::env::var(OBSERVER).unwrap(),
-            &mode,
-        ]);
-        let channel = Channel::new(&mut command).unwrap();
-        let (_server, _probe) = Server::spawn(
-            command,
-            Some(channel),
-            LaunchMode::PositionalAddress,
-            TIMEOUT * 2,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let _ready = TcpStream::connect(std::env::var(OBSERVER).unwrap()).unwrap();
-        // Release the parent explicitly when testing orderly shutdown or interruption of it.
-        std::io::stdin().read_exact(&mut [0]).unwrap();
-        return;
-    }
-
-    struct Parent {
-        child: Child,
-        group: Option<libc::pid_t>,
-    }
-    impl Drop for Parent {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if let Some(group) = self.group {
-                unsafe { libc::kill(group, libc::SIGKILL) };
-            }
-        }
-    }
-
-    for mode in ["loading", "ready", "orderly", "dropping"] {
-        let observer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        observer.set_nonblocking(true).unwrap();
-        let mut parent = Parent {
-            child: Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "workers::unix::tests::runner_lifetime_follows_its_rust_parent",
-                ])
-                .env(MODE, mode)
-                .env(OBSERVER, observer.local_addr().unwrap().to_string())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
-            group: None,
-        };
-        let accept = || {
-            let deadline = Instant::now() + TIMEOUT;
-            loop {
-                match observer.accept() {
-                    Ok((socket, _)) => {
-                        socket.set_nonblocking(false).unwrap();
-                        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-                        return socket;
-                    }
-                    Err(error)
-                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("{mode}: no connection from runner fixture: {error}"),
-                }
-            }
-        };
-        let mut runner = BufReader::new(accept());
-        let mut pid = String::new();
-        runner.read_line(&mut pid).unwrap();
-        parent.group = Some(-pid.trim().parse::<libc::pid_t>().unwrap());
-        let mut descendant = accept();
-        let mut marker = [0; 5];
-        descendant.read_exact(&mut marker).unwrap();
-        assert_eq!(&marker, b"child");
-        if mode != "loading" {
-            let _ready = accept();
-        }
-        if matches!(mode, "orderly" | "dropping") {
-            use std::io::Write;
-            let stdin = parent.child.stdin.as_mut().unwrap();
-            stdin.write_all(b"x").unwrap();
-            let mut marker = [0; 4];
-            runner.read_exact(&mut marker).unwrap();
-            assert_eq!(&marker, b"term");
-        }
-        if mode != "orderly" {
-            parent.child.kill().unwrap();
-        }
-        assert_eq!(runner.read(&mut [0]).unwrap(), 0, "{mode}: Python survived");
-        assert_eq!(
-            descendant.read(&mut [0]).unwrap(),
-            0,
-            "{mode}: child survived"
-        );
-        let status = parent.child.wait().unwrap();
-        parent.group = None;
-        if mode == "orderly" {
-            assert!(status.success(), "{status}");
-        } else {
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(status.signal(), Some(libc::SIGKILL));
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn the_packaged_language_model_is_private_to_its_linux_runner() {
-    let output = Command::new("python3")
-        .args([
-            "-I",
-            "-B",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../engines/test_cuda.py"),
-            "Launch",
-        ])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    assert!(
-        !stderr.contains("PRIVATE"),
-        "Model stderr reached the runner"
-    );
-}
-
-#[test]
-fn public_voice_overrides_never_reach_realtime_dispatch() {
-    let output = Command::new("python3")
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                r#"
-import asyncio, runpy, sys
-from unittest.mock import AsyncMock, Mock
-guard = runpy.run_path(sys.argv[1])["keep_startup_voice"]
-
-async def check(kind, field):
-    dispatch, unit, transport = AsyncMock(), Mock(), AsyncMock()
-    route = guard(dispatch)
-    for value in ("Luna", {"id": "custom"}, "", False, [], {}):
-        for body in ({"voice": value}, {"audio": {"output": {"voice": value}}}):
-            await route(unit, "visit", {"type": kind, field: body}, transport)
-            transport.send_events.assert_awaited_once()
-            transport.reset_mock()
-    dispatch.assert_not_awaited()
-
-    # Name a malformed container, and leave unrelated settings to the normal parser.
-    for body, param in (({"audio": "pcm"}, ".audio"), ({"audio": {"output": []}}, ".audio.output")):
-        await route(unit, "visit", {"type": kind, field: body}, transport)
-        (event,), = transport.send_events.await_args.args
-        assert event.error.param == field + param, event.error.param
-        transport.reset_mock()
-    dispatch.assert_not_awaited()
-    for body in (None, [],
-                 {"voice": None, "audio": {"output": {"voice": None}}}, {"metadata": {"voice": "data"}}):
-        raw = {"type": kind, field: body}
-        await route(unit, "visit", raw, transport)
-        dispatch.assert_awaited_once_with(unit, "visit", raw, transport, transport_kind="websocket")
-        dispatch.reset_mock()
-    transport.send_events.assert_not_awaited()
-
-asyncio.run(check("session.update", "session"))
-asyncio.run(check("response.create", "response"))
-"#,
-                concat!(env!("CARGO_MANIFEST_DIR"), "/../engines/voice.py"),
-            ])
-            .output()
-            .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn a_missing_or_invalid_private_channel_stops_before_model_loading() {
-    let output = Command::new("python3")
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            r#"
-import os, runpy, socket, sys
-run = runpy.run_path(sys.argv[1])["run"]
-for key in (None, 2**31, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
-    with socket.socket() as listener:
-        if isinstance(key, int):
-            os.environ["BOUBOU_RUNNER_FD"] = str(key)
-        elif key is not None:
-            reader, writer = os.pipe()
-            with os.fdopen(writer, "wb") as stream:
-                stream.write(key)
-            os.environ["BOUBOU_RUNNER_FD"] = str(reader)
-            if key != b"a"*64:
-                listener.bind(("127.0.0.1", 0))
-                os.environ["BOUBOU_RUNNER_SOCKET"] = str(listener.detach())
-        try:
-            run("serve", "model", "unused", "missing", prepare=None)
-        except RuntimeError as error:
-            assert "private voice channel" in str(error)
-        else:
-            raise AssertionError("The runner started without its private channel")
-"#,
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../engines/voice.py"),
-        ])
-        .env_remove("BOUBOU_RUNNER_FD")
-        .env_remove("BOUBOU_RUNNER_SOCKET")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn the_startup_probe_uses_the_bound_port_and_a_new_key_each_launch() {
-    if crate::test_support::passed_alone() {
-        return;
-    }
-    let mut previous = String::new();
-    for _ in 0..2 {
-        let mut command = Server::command("python3");
-        command.args([
-            "-I",
-            "-B",
-            "-c",
-            r#"
-import runpy, socket, sys
-from http.client import parse_headers
-entry, _, host, _, port = sys.argv[1:]
-listener, key = runpy.run_path(entry)["private_channel"]()
-with socket.socket() as other:
-    try:
-        other.bind((host, int(port)))
-    except OSError:
-        pass
-    else:
-        raise AssertionError("Another process could take the port before startup")
-listener.listen()
-with listener.accept()[0] as probe, probe.makefile("rb") as request:
-    assert request.readline() == b"GET /v1/realtime HTTP/1.1\r\n"
-    assert parse_headers(request).get_all("Boubou-Runner-Key") == [key.decode()]
-    probe.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-"#,
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../engines/voice.py"),
-        ]);
-        let channel = Channel::new(&mut command).unwrap();
-        assert!(channel.key != previous);
-        previous.clone_from(&channel.key);
-        let stopped = AtomicBool::new(false);
-        let (server, stream) = Server::spawn(
-            command,
-            Some(channel),
-            LaunchMode::PositionalAddress,
-            Duration::from_secs(10),
-            &stopped,
-        )
-        .unwrap();
-        let error = crate::workers::connection::Connection::connect(
-            stream,
-            server.address().unwrap(),
-            &server.channel().unwrap().key,
-            None,
-            None,
-            || crate::check_cancel(&stopped),
-        )
-        .err()
-        .expect("The runner refused the probe");
-        let error = format!("{error:#}");
-        assert!(error.contains("403") && !error.contains(&previous));
-    }
-}
-
-#[test]
-fn a_runner_that_stops_after_startup_keeps_the_conversation_private() {
-    if crate::test_support::passed_alone() {
-        return;
-    }
-    let mut command = Server::command("python3");
-    command.args([
-        "-I",
-        "-B",
-        "-c",
-        r#"
-import socket, sys
-_, host, _, port = sys.argv[1:]
-with socket.create_server((host, int(port))) as listener:
-    with listener.accept()[0] as probe:
-        probe.settimeout(5)
-        probe.recv(1)
-print("spoken reply")
-print("heard speech", file=sys.stderr)
-sys.exit(1)
-"#,
-    ]);
-    let (mut server, probe) =
-        Server::editor(command, Duration::from_secs(10), &AtomicBool::new(false)).unwrap();
-    drop(probe);
-    // Child::wait closes stdin. Keep the runner's lifetime pipe open until it exits.
-    let _lifetime = server.child.stdin.take().unwrap();
-    assert_eq!(server.child.wait().unwrap().code(), Some(1));
-    let error = server.check().unwrap_err().to_string();
+fn a_failed_worker_does_not_disclose_its_output() -> Result<()> {
+    let mut command = Server::command("/bin/sh");
+    command.args(["-c", "echo reply; echo transcript >&2; exit 1"]);
+    let mut worker = Server::native(command, File::open("/dev/null")?)?;
+    let _lifetime = worker.child.stdin.take().unwrap();
+    wait_for_exit(&worker);
+    let error = worker.check().unwrap_err().to_string();
     assert!(error.contains("exit status: 1"));
-    assert!(!error.contains("spoken reply") && !error.contains("heard speech"));
+    assert!(!error.contains("reply") && !error.contains("transcript"));
+    Ok(())
 }
 
 #[test]
-fn only_a_runner_that_was_ready_reports_a_stopped_model() {
-    if crate::test_support::passed_alone() {
-        return;
-    }
-    for ready in [true, false] {
-        let mut command = Server::command("python3");
-        command.args([
-            "-I",
-            "-B",
-            "-c",
-            r#"
-import socket, sys
-ready, _, host, _, port = sys.argv[1:]
-print("loading", flush=True)
-if ready == "true":
-    with socket.create_server((host, int(port))) as listener:
-        listener.accept()[0].recv(1)
-sys.exit(71)
-"#,
-            &ready.to_string(),
-        ]);
-        let stopped = AtomicBool::new(false);
-        let started = Server::editor(command, Duration::from_secs(10), &stopped);
-        if ready {
-            let (mut server, probe) = started.unwrap();
-            drop(probe);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let error = loop {
-                if let Err(error) = server.check() {
-                    break error;
-                }
-                assert!(Instant::now() < deadline, "The runner did not exit");
-                thread::sleep(Duration::from_millis(20));
-            };
-            assert_eq!(error.to_string(), "The local model stopped.");
-        } else {
-            let error = started.err().expect("a failed start").to_string();
-            assert!(error.contains("exit status: 71") && error.contains("loading"));
-        }
-    }
-}
-
-#[test]
-fn startup_reports_a_runner_that_exits_before_it_is_ready() {
-    let mut command = Server::command("python3");
-    command.args([
-        "-I",
-        "-B",
-        "-c",
-        r#"
-import os, sys
-with os.fdopen(int(os.environ["BOUBOU_RUNNER_FD"])) as pipe:
-    key = pipe.read()
-assert len(key) == 64
-print("loading", key, "你好 \x1b[1mbright\u009b text\rhere")
-print("missing weights", key, "é", file=sys.stderr)
-sys.exit(3)
-"#,
-    ]);
-    let error = Server::launch(command, Duration::from_secs(30), &AtomicBool::new(false))
-        .err()
-        .expect("startup must fail");
-    let message = format!("{error:#}");
-    assert!(message.contains("exit status: 3"), "{message}");
-    assert!(message.contains("Last runner output:\n"));
-    assert!(message.contains("loading [redacted] 你好  [1mbright  text here"));
-    assert!(message.contains("missing weights [redacted] é"));
-    assert!(message.contains("here\nmissing") || message.contains("é\nloading"));
-    assert!(!message.contains('\x1b'));
-    assert!(!message.contains('\u{9b}'));
-    assert!(!message.contains('\r'));
-}
-
-#[test]
-fn startup_cancellation_stops_a_runner_that_never_becomes_ready() {
-    let stopped = Arc::new(AtomicBool::new(false));
+fn startup_cancellation_stops_a_worker_that_never_becomes_ready() -> Result<()> {
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = stopped.clone();
     let cancel = thread::spawn(move || {
         thread::sleep(Duration::from_millis(200));
@@ -819,10 +165,12 @@ fn startup_cancellation_stops_a_runner_that_never_becomes_ready() {
     let mut command = Server::command("/bin/sh");
     command.args(["-c", "exec sleep 30"]);
     let began = Instant::now();
-    let error = Server::launch(command, Duration::from_secs(30), &stopped)
-        .err()
-        .unwrap();
+    let worker = Server::native(command, File::open("/dev/null")?)?;
+    let error = crate::workers::native::ready_reader(&worker, &|| crate::check_cancel(&stopped))
+        .unwrap_err();
+    drop(worker);
     cancel.join().unwrap();
     assert!(error.is::<crate::Cancelled>(), "{error:#}");
     assert!(began.elapsed() < Duration::from_secs(5));
+    Ok(())
 }

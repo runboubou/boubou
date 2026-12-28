@@ -1,6 +1,9 @@
-//! Run this same test executable as the peer on a real private worker socket.
+//! Run this test executable as the peer on a real private worker channel.
 use super::*;
-use std::{env, fs::OpenOptions, thread};
+use crate::workers::native::frames::{CANCEL, INVALID_INPUT};
+#[cfg(unix)]
+use std::os::{fd::FromRawFd, unix::net::UnixStream};
+use std::{env, thread};
 
 const CHILD: &str = "BOUBOU_TEST_READER";
 
@@ -9,7 +12,7 @@ pub(super) fn start() -> Result<Server> {
     command
         .args(["--exact", thread::current().name().unwrap()])
         .env(CHILD, "1");
-    Server::native(command, std::fs::File::open("/dev/null")?)
+    crate::workers::native::test_worker(command)
 }
 
 pub fn loaded() -> Result<Server> {
@@ -22,15 +25,22 @@ pub fn responding() -> Result<bool> {
     if env::var_os(CHILD).is_none() {
         return Ok(false);
     }
-    let mut pipe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fd/4")?;
+    #[cfg(unix)]
+    // SAFETY: the parent passes one connected socket on descriptor four.
+    let mut pipe = unsafe { UnixStream::from_raw_fd(4) };
+    #[cfg(windows)]
+    let mut pipe = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(std::io::stdin().as_handle().try_clone_to_owned()?)
+    };
     pipe.write_all(READY)?;
     loop {
         let mut request = [0; 8];
         pipe.read_exact(&mut request)?;
         let (job, size) = parse(request);
+        if size == CANCEL {
+            continue;
+        }
         let mut input = vec![0; size as usize];
         pipe.read_exact(&mut input)?;
         if input == b"no audio" {
@@ -38,13 +48,41 @@ pub fn responding() -> Result<bool> {
             pipe.write_all(&header(job, IDLE))?;
             continue;
         }
+        if input == b"failed cancelled" {
+            pipe.read_exact(&mut request)?;
+            ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
+            pipe.write_all(&header(job, FAILED))?;
+            continue;
+        }
+        if input.starts_with(b"reject") {
+            pipe.write_all(&header(job, INVALID_INPUT))?;
+            if input == b"reject cancelled" {
+                pipe.read_exact(&mut request)?;
+                ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
+            }
+            let reset = if input == b"reject dirty" { END } else { IDLE };
+            pipe.write_all(&header(job, reset))?;
+            continue;
+        }
         pipe.write_all(&header(job, 2))?;
         pipe.write_all(&[1, 2])?;
         match input.as_slice() {
             b"exit" => return Ok(true),
+            b"cooperate" => {
+                pipe.read_exact(&mut request)?;
+                ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
+                pipe.write_all(&header(job, 2))?;
+                pipe.write_all(&[3, 4])?;
+                pipe.write_all(&header(job, END))?;
+                pipe.write_all(&header(job, IDLE))?;
+            }
             b"blocked" => thread::park(),
             b"wrong job" => pipe.write_all(&header(job + 1, END))?,
             b"failed" => pipe.write_all(&header(job, FAILED))?,
+            b"late rejection" => {
+                pipe.write_all(&header(job, INVALID_INPUT))?;
+                pipe.write_all(&header(job, IDLE))?;
+            }
             b"oversize" => pipe.write_all(&header(job, FRAME_BYTES as u32 + 2))?,
             b"odd" => {
                 pipe.write_all(&header(job, 1))?;

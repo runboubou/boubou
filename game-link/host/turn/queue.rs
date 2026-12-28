@@ -62,6 +62,12 @@ pub(in crate::host) struct Queue {
 }
 
 impl Queue {
+    /// Stop draining the model stream until the device has room again.
+    pub(in crate::host) fn full(&self) -> bool {
+        self.scheduled + self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset
+            >= AHEAD
+    }
+
     /// `item` is the conversation item that the speech belongs to.
     pub(in crate::host) fn push(&mut self, pcm: Vec<i16>, item: Option<&str>) {
         self.open = true;
@@ -108,15 +114,17 @@ impl Queue {
     }
 
     /// Drops everything that has not played. Returns what the runner has to know about it, once it
-    /// knows of the cancel: how much was heard. No events without an output device.
+    /// knows of the cancel: how much was heard. Text-only replies need no correction.
     pub(in crate::host) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Value>> {
+        self.skip_begun();
         let waiting = self.drop_waiting();
         let items = std::mem::take(&mut self.items);
         let unheard = self.unheard.take();
         (self.open, self.cut) = (false, false);
         sink.clear().map_err(playback)?;
-        // Also what the talk key has cleared just before this.
-        let dropped = sink.take_dropped();
+        // Include what the talk key just cleared. While opening, the device has
+        // taken no samples, but the speech waiting here was still due to play.
+        let dropped = sink.take_dropped().or_else(|| sink.opening().then_some(0));
         report(sink, Instant::now());
         let mut due = self.take_due();
         if let Some(unheard) = unheard.or(dropped.map(|dropped| waiting + dropped)) {
@@ -129,6 +137,7 @@ impl Queue {
     fn drop_waiting(&mut self) -> usize {
         let waiting = self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset;
         self.chunks.clear();
+        self.scheduled = 0;
         self.hold = Hold::default();
         (self.offset, self.begun) = (0, false);
         waiting
@@ -152,7 +161,7 @@ impl Queue {
         }
     }
 
-    /// A device has come. A reply that began without one goes on as text only.
+    /// A reply that began without a device stays text only, even on a new device.
     fn skip_begun(&mut self) {
         if !std::mem::take(&mut self.begun) {
             return;

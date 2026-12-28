@@ -8,12 +8,28 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 #[path = "../engines/llama/protocol.rs"]
 mod protocol;
-pub use protocol::MAX_PROMPT;
+use jsonschema::paths::Location;
 use protocol::Output;
-pub(crate) use protocol::READY;
-pub use protocol::{Finish, Prompt};
-use serde_json::Value;
+pub(crate) use protocol::{Decoded, ready};
+pub use protocol::{MAX_PROMPT, Prompt};
+
+use serde_json::{Value, json};
 use std::collections::HashSet;
+
+/// A completed generation contains only schema-checked function calls.
+pub type Finish = protocol::Finish<Value>;
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+/// Check that the argument schema can be compiled locally before offering a tool.
+pub fn valid_parameters(schema: &Value) -> bool {
+    schema.is_object() && jsonschema::validator_for(schema).is_ok()
+}
 
 pub(crate) fn validate_tools(
     tools: &[Value],
@@ -23,15 +39,10 @@ pub(crate) fn validate_tools(
     for tool in tools {
         let name = tool["name"].as_str().ok_or("tools")?;
         if tool["type"] != "function"
-            || !(1..=64).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || !valid_name(name)
             || !names.insert(name)
             || tool.get("description").is_some_and(|d| !d.is_string())
-            || tool
-                .get("parameters")
-                .is_some_and(|s| !s.is_object() || jsonschema::validator_for(s).is_err())
+            || tool.get("parameters").is_some_and(|s| !valid_parameters(s))
         {
             return Err("tools");
         }
@@ -51,29 +62,199 @@ pub(crate) fn validate_tools(
     }
 }
 
-pub(crate) fn valid_calls(tools: &[Value], choice: &Value, calls: &[Value]) -> bool {
-    if choice == "none" || calls.is_empty() {
-        return false;
-    }
-    calls.iter().all(|call| {
-        let function = &call["function"];
-        if choice.is_object() && choice["name"] != function["name"] {
-            return false;
+fn arguments(value: &Value) -> Option<Value> {
+    let (args, duplicate) = crate::parse_json(value.as_str()?.as_bytes()).ok()?;
+    (args.is_object() && duplicate.is_none()).then_some(args)
+}
+
+#[derive(Default)]
+struct Fields {
+    declared: HashSet<Location>,
+    selectors: HashSet<Location>,
+    conditional: bool,
+}
+
+fn field(key: &str) -> Location {
+    Location::new().join(key)
+}
+
+impl Fields {
+    // Only matching declarations determine a parameter's representation.
+    // An if can select a specific value, but a type test alone cannot.
+    fn visit(&mut self, unit: jsonschema::OutputUnit<'_>, guard: bool) {
+        let path = unit.instance_location();
+        if !path.is_empty() && !unit.valid() {
+            return;
         }
-        let Some(tool) = tools.iter().find(|t| t["name"] == function["name"]) else {
-            return false;
+        for child in unit.children() {
+            if path == child.instance_location() {
+                match child.evaluation_path().as_str().rsplit('/').next() {
+                    Some("if") => {
+                        self.conditional = true;
+                        self.visit(child, true);
+                        continue;
+                    }
+                    Some("not") => continue,
+                    Some("type") if guard => continue,
+                    Some("anyOf" | "oneOf") if !child.valid() => continue,
+                    Some("type" | "const" | "enum") if !path.is_empty() && child.valid() => {
+                        self.declared.insert(path.clone());
+                        continue;
+                    }
+                    _ => (),
+                }
+            } else if guard {
+                self.selectors.insert(child.instance_location().clone());
+            }
+            self.visit(child, guard);
+        }
+    }
+}
+
+fn parameter(literal: &Value, boolean: bool) -> Option<Value> {
+    let text = literal.as_str()?;
+    if boolean && matches!(text, "True" | "False") {
+        return Some(Value::Bool(text == "True"));
+    }
+    match crate::parse_json(text.as_bytes()) {
+        Ok((_, Some(_))) => None,
+        Ok((arg, None)) if !arg.is_string() => Some(arg),
+        _ => Some(literal.clone()),
+    }
+}
+
+// Resolve conditions before changing any of their dependent parameters.
+fn select_parameters(schema: &jsonschema::Validator, raw: &Value) -> Option<Value> {
+    let mut fields = Fields::default();
+    fields.visit(schema.evaluate(raw).root(), false);
+    let mut args = raw.clone();
+    if fields.conditional {
+        for (key, arg) in args.as_object_mut()? {
+            if !fields.declared.contains(&field(key)) {
+                *arg = parameter(arg, true)?;
+            }
+        }
+        fields.visit(schema.evaluate(&args).root(), false);
+        for (key, arg) in args.as_object_mut()? {
+            if !fields.selectors.contains(&field(key)) {
+                *arg = raw[key].clone();
+            }
+        }
+    }
+    resolve_branch(schema, &mut args, &fields.selectors)?;
+    Some(args)
+}
+
+// A branch only suggests a set of fields. Let the same validator test
+// each distinct suggestion without searching combinations of fields.
+fn resolve_branch(
+    schema: &jsonschema::Validator,
+    args: &mut Value,
+    fixed: &HashSet<Location>,
+) -> Option<()> {
+    use jsonschema::error::ValidationErrorKind::{AnyOf, OneOfNotValid};
+    use std::collections::{BTreeSet, HashMap};
+    fn applied(unit: jsonschema::OutputUnit<'_>, branches: &HashSet<Location>) -> bool {
+        (unit.valid() && branches.contains(unit.evaluation_path()))
+            || unit.children().any(|child| applied(child, branches))
+    }
+    let convert = |candidate: &mut Value, field: &Location| {
+        if fixed.contains(field) {
+            return None;
+        }
+        let value = candidate.pointer_mut(field.as_str())?;
+        *value = parameter(value, true)?;
+        Some(())
+    };
+    let mut changed = HashSet::new();
+    for error in schema.iter_errors(args) {
+        if !error.instance_path().is_empty() {
+            changed.insert(error.instance_path().clone());
+            continue;
+        }
+        let (AnyOf { context } | OneOfNotValid { context }) = error.kind() else {
+            continue;
         };
-        let Some(Ok(args)) = function["arguments"]
-            .as_str()
-            .map(serde_json::from_str::<Value>)
-        else {
-            return false;
-        };
-        args.is_object()
-            && tool
-                .get("parameters")
-                .is_none_or(|s| jsonschema::validator_for(s).is_ok_and(|v| v.is_valid(&args)))
-    })
+        let mut proposals: HashMap<BTreeSet<_>, HashSet<_>> = HashMap::new();
+        for (i, branch) in context.iter().enumerate() {
+            let changes = branch
+                .iter()
+                .map(|e| e.instance_path())
+                .filter(|p| !p.is_empty())
+                .cloned()
+                .collect();
+            proposals
+                .entry(changes)
+                .or_default()
+                .insert(error.evaluation_path().join(i));
+        }
+        let one = proposals.len() == 1;
+        let mut viable = proposals.into_iter().filter_map(|(fields, branches)| {
+            if one {
+                return Some(fields);
+            }
+            let mut candidate = args.clone();
+            for path in &fields {
+                convert(&mut candidate, path)?;
+            }
+            applied(schema.evaluate(&candidate).root(), &branches).then_some(fields)
+        });
+        changed.extend(viable.next()?);
+        if viable.next().is_some() {
+            return None;
+        }
+    }
+    for field in changed {
+        convert(args, &field)?;
+    }
+    Some(())
+}
+
+fn resolve_call(tools: &[Value], choice: &Value, (name, raw): (String, Value)) -> Option<Value> {
+    if choice.is_object() && choice["name"] != name {
+        return None;
+    }
+    let tool = tools.iter().find(|t| t["name"] == name)?;
+    let schema = tool
+        .get("parameters")
+        .map(jsonschema::validator_for)
+        .transpose()
+        .ok()?;
+    let mut fields = Fields::default();
+    let mut args = if let Some(s) = &schema {
+        let args = select_parameters(s, &raw)?;
+        fields.visit(s.evaluate(&args).root(), false);
+        args
+    } else {
+        raw.clone()
+    };
+    // Qwen omits quotes even around string IDs. Without an explicit declaration,
+    // default to JSON and validate the resulting object, including its bounds.
+    for (key, arg) in args.as_object_mut()? {
+        if !fields.declared.contains(&field(key)) {
+            *arg = parameter(&raw[key], false)?;
+        }
+    }
+    if schema.is_some_and(|s| !s.is_valid(&args)) {
+        return None;
+    }
+    Some(json!({"type":"function","function":{"name":name,"arguments":args.to_string()}}))
+}
+
+impl Decoded {
+    pub(crate) fn resolve(self, tools: &[Value], choice: &Value) -> Finish {
+        match self {
+            Self::Calls(batch) if choice != "none" && !batch.is_empty() => batch
+                .into_iter()
+                .map(|call| resolve_call(tools, choice, call))
+                .collect::<Option<_>>()
+                .map_or(Finish::Invalid, Finish::Calls),
+            Self::Stop if matches!(choice.as_str(), Some("auto" | "none")) => Finish::Stop,
+            Self::Length => Finish::Length,
+            Self::Cancelled => Finish::Cancelled,
+            _ => Finish::Invalid,
+        }
+    }
 }
 
 impl Runtime {
@@ -86,26 +267,60 @@ impl Runtime {
     ) -> Result<Finish> {
         validate_tools(&prompt.tools, &prompt.tool_choice)
             .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
-        ensure!(
-            self.ops
-                .count(binding, prompt, check)?
-                .is_some_and(|n| prompt.fits(n)),
-            "Context limit exceeded"
-        );
+        prompt.validate_messages()?;
         let finish = self.ops.generate(binding, prompt, emit, check)?;
-        Ok(match &finish {
-            Finish::Calls(batch) if !valid_calls(&prompt.tools, &prompt.tool_choice, batch) => {
-                Finish::Invalid
-            }
-            Finish::Stop if !matches!(prompt.tool_choice.as_str(), Some("auto" | "none")) => {
-                Finish::Invalid
-            }
-            _ => finish,
-        })
+        Ok(finish.resolve(&prompt.tools, &prompt.tool_choice))
     }
 }
 
 impl Prompt {
+    // Direct clients supply their own history. Reject invalid roles,
+    // unmatched results and malformed arguments before acquiring a worker.
+    fn validate_messages(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut pending = HashSet::new();
+        for message in &self.messages {
+            let role = message["role"].as_str().context("Missing role")?;
+            ensure!(
+                matches!(role, "system" | "user" | "assistant" | "tool"),
+                "Invalid role"
+            );
+            if let Some(calls) = message.get("tool_calls") {
+                let calls = calls.as_array().context("Expected function calls")?;
+                ensure!(
+                    role == "assistant"
+                        && !calls.is_empty()
+                        && (message["content"].is_null() || message["content"].is_string()),
+                    "Invalid tool message"
+                );
+                for call in calls {
+                    let id = call["id"].as_str().context("Missing call ID")?;
+                    ensure!(!id.is_empty() && seen.insert(id), "Invalid call ID");
+                    pending.insert(id);
+                    let function = &call["function"];
+                    let name = function["name"].as_str().context("Missing function name")?;
+                    ensure!(valid_name(name), "Invalid function name");
+                    let args = &function["arguments"];
+                    ensure!(
+                        args.is_object() || arguments(args).is_some(),
+                        "Invalid function arguments"
+                    );
+                }
+            } else {
+                ensure!(message["content"].is_string(), "Expected text");
+            }
+            if role == "tool" {
+                ensure!(
+                    message["tool_call_id"]
+                        .as_str()
+                        .is_some_and(|id| pending.remove(id)),
+                    "Unmatched function output"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn request(&self, count: bool) -> Result<Option<Vec<u8>>> {
         let bytes = serde_json::to_vec(&(count, self))?;
         // The decode request must fit too. JSON false is one byte longer than true.
@@ -175,20 +390,28 @@ impl Operations {
         prompt: &Prompt,
         mut emit: impl FnMut(&str) -> Result<()>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Finish> {
+    ) -> Result<Decoded> {
         let mut job = self
             .language_job(binding, prompt, false, check)?
             .context("Prompt too large")?;
         let mut buf = vec![0; MAX_PROMPT];
         while let Some(n) = job.next(&mut buf, false, check)? {
             match serde_json::from_slice(&buf[..n])? {
-                Output::Text(text) => emit(&text)?,
+                Output::Text(text) => emit(&text).inspect_err(|_| job.cancel(&mut buf))?,
                 Output::Done(reason) => {
                     ensure!(
                         job.next(&mut [], true, check)?.is_none(),
                         "Data after completion"
                     );
                     return Ok(reason);
+                }
+                Output::ContextLimit => {
+                    job.refused_context();
+                    ensure!(
+                        job.next(&mut [], true, check)?.is_none(),
+                        "Data after refusal"
+                    );
+                    bail!("Context limit exceeded")
                 }
                 Output::Count(_) => bail!("Unexpected count"),
             }
@@ -197,26 +420,5 @@ impl Operations {
     }
 }
 
-#[test]
-fn counting_refuses_a_prompt_that_cannot_be_sent_for_generation() -> Result<()> {
-    let binding = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
-    let mut prompt = Prompt {
-        messages: vec![],
-        tools: vec![serde_json::json!({"type":"function","name":"unused","description":""})],
-        tool_choice: Value::from("none"),
-        context_tokens: binding.defaults.total,
-        max_tokens: 64,
-        temperature: 0.,
-        top_p: 1.,
-    };
-    let padding = MAX_PROMPT - serde_json::to_vec(&(true, &prompt))?.len();
-    prompt.tools[0]["description"] = "a".repeat(padding).into();
-    let runtime = Runtime::new(&std::env::temp_dir().join("unused-boubou-cache"), true);
-    assert_eq!(
-        runtime
-            .ops
-            .count(binding, &prompt, &|| panic!("started a worker"))?,
-        None
-    );
-    Ok(())
-}
+#[cfg(test)]
+mod tests;

@@ -1,26 +1,8 @@
 //! One gateway for the desktop and headless service.
-#[cfg(all(unix, test))]
-use boubou_runtime::test_support;
-#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
-use boubou_runtime::{Cancelled, progress};
-#[cfg(unix)]
-use boubou_runtime::{assets, check_cancel, voices as library};
-#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
-pub mod host;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use boubou_runtime::models::install as host;
-#[cfg(unix)]
 pub mod http;
-#[cfg(unix)]
 pub mod local;
-#[cfg(any(windows, test))]
-pub mod windows;
-
-mod input;
 use std::io::{self, ErrorKind, Read, Write};
-/// The fixed alias sent to an individual model server.
-const MODEL: &str = "boubou";
-/// Bound the initial request and the parts of a runner response kept for parsing.
+/// Bound the initial request.
 const MAX_HTTP_HEAD: usize = 8192;
 /// Header fields in one request head.
 const MAX_HEADERS: usize = 64;
@@ -31,7 +13,7 @@ use boubou_runtime::models::MAX_INPUT_CHARS;
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
-/// An empty slice means no data yet. EOF ends the relay.
+/// An empty slice means no data yet. EOF ends the request.
 fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
     match from.read(buffer) {
         Ok(0) => Ok(None),

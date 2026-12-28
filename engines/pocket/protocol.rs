@@ -8,3 +8,4 @@ pub const READY: &[u8] = concat!(
 .as_bytes();
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const FRAME_BYTES: usize = 1920 * 2;
+pub const PHONON: &[u8] = b"phonon/1 xn cpu f32 24000\n";

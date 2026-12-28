@@ -1,9 +1,7 @@
 name: Release
 
-# Pushing a v<version> tag (maintainers only) releases that version. It builds the archives and checks them with every
-# listed voice, then creates the GitHub release. The archives themselves stay out of it until their distribution review
-# is done (#1167). A runner that no release has published yet is attached. An archive names an identical published
-# runner instead, so that people who update do not download it again.
+# A version tag builds and verifies the native archives. Keep standalone CLI
+# assets out of releases until their distribution review is complete (#1167).
 on:
   push:
     tags: ['v*']
@@ -46,7 +44,7 @@ jobs:
       statuses: read
     uses: ./.github/workflows/qwen-macos.yml
     with:
-      all_profiles: true
+      all_recognizers: true
 
   # Leave the Mac channel closed until the signed profile is qualified.
   mac:
@@ -75,10 +73,6 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qwen-native-runner
-          path: candidate
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
           name: boubou-native-cli
           path: native-archives
       - name: Check the command-line archives
@@ -87,28 +81,6 @@ jobs:
           LINUX_ARCHIVE: ${{ needs.verify.outputs.linux-x64-sha256 }}
         run: |
           bash .github/scripts/release_archives.sh native-archives "${GITHUB_REF_NAME#v}" "$MAC_ARCHIVE" "$LINUX_ARCHIVE"
-      - name: Check the runners
-        run: |
-          set -euo pipefail
-          version=${GITHUB_REF_NAME#v}
-          runtime=candidate/runtime.json runner=candidate/runner.tar.gz
-          tar -xzOf "native-archives/boubou-$version-darwin-arm64.tar.gz" "boubou-$version-darwin-arm64/qwen/runtime.json" | cmp - "$runtime"
-          # The Linux runner is published on Hugging Face before the release; make sure the archive can fetch it.
-          linux_url=$(tar -xzOf "native-archives/boubou-$version-linux-x64.tar.gz" "boubou-$version-linux-x64/qwen/runtime.json" | jq -r .url)
-          curl -fsSL --retry 5 --retry-all-errors -r 0-0 -o /dev/null "$linux_url"
-          url=$(jq -r .url "$runtime")
-          asset=${url##*/}
-          releases="https://github.com/$GITHUB_REPOSITORY/releases/download"
-          test "${url%/*/*}" = "$releases" || { echo "Unexpected runner URL $url"; exit 1; }
-          test "$(stat -c %s "$runner")" = "$(jq -r .size "$runtime")"
-          test "$(sha256sum "$runner" | cut -d' ' -f1)" = "$(jq -r .sha256 "$runtime")"
-          # Only a runner that names this version is uploaded. Another one stays on the release that published it.
-          mkdir release
-          test "$url" != "$releases/$GITHUB_REF_NAME/$asset" || cp "$runner" "release/$asset"
-          {
-            echo "RUNNER_URL=$url"
-            echo "RUNNER_SHA=$(jq -r .sha256 "$runtime")"
-          } >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: vars.BOUBOU_MACOS_INSTALLER == 'enabled'
         with:
@@ -125,14 +97,9 @@ jobs:
             test "$(jq -r .sha256 release/macos-arm64.json)" = "$MAC_SHA"
             test -s release/BouBou.dmg.sha256
           fi
-          shopt -s nullglob  # A published runner and no installer leave release/ empty.
+          shopt -s nullglob  # The installer is optional.
           bash .github/scripts/publish_release.sh release/*
           if [[ -n "$MAC_SHA" ]]; then
             curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou.dmg" -o mac-readback.dmg
             echo "$MAC_SHA  mac-readback.dmg" | sha256sum -c -
           fi
-          curl -fsSL --retry 5 --retry-all-errors "$RUNNER_URL" -o runner-check.tar.gz
-          test "$(sha256sum runner-check.tar.gz | cut -d' ' -f1)" = "$RUNNER_SHA" || {
-            echo "The release already holds a different runner. Release a new version instead."
-            exit 1
-          }

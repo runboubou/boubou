@@ -1,6 +1,5 @@
 //! The local API of `boubou serve` without a model, through the real binary with a private
 //! cache and no models: everything here is answered before any model is prepared.
-#![cfg(unix)]
 
 use serde_json::{Value, json};
 use std::{
@@ -33,8 +32,10 @@ impl Server {
         // Enrolled voices live in the service's temporary folder, so keep them in this home.
         fs::create_dir_all(home.join("tmp")).unwrap();
         let log = home.join("serve.log");
-        let child = Command::new(env!("CARGO_BIN_EXE_boubou"))
-            .env_clear()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_boubou"));
+        #[cfg(unix)]
+        command.env_clear();
+        let child = command
             .env("HOME", &home)
             .env("TMPDIR", home.join("tmp"))
             .arg("--cache-dir")
@@ -67,7 +68,12 @@ impl Server {
             );
             thread::sleep(Duration::from_millis(20));
         };
-        let key = fs::read_to_string(server.cache().join("serve/key")).unwrap();
+        let key = fs::read_to_string(server.cache().join(if cfg!(windows) {
+            "api-key"
+        } else {
+            "serve/key"
+        }))
+        .unwrap();
         server.key = key.trim().to_owned();
         server
     }
@@ -174,12 +180,13 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         .iter()
         .map(|model| model["id"].as_str().unwrap())
         .collect();
-    let recognizer = if cfg!(target_os = "macos") {
-        "whisper-large-v3-turbo"
-    } else {
-        "parakeet-tdt-0.6b-v3"
-    };
-    for id in [DETECTOR, recognizer, "pocket-tts:english_2026-10"] {
+    for id in [
+        DETECTOR,
+        "whisper-large-v3-turbo",
+        "whisper-base",
+        "pocket-tts:english_2026-10",
+        "Qwen3.5-4B-Q4_K_M",
+    ] {
         assert!(ids.contains(&id), "{id}: {ids:?}");
     }
     let pocket = models["data"]
@@ -189,11 +196,7 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         .find(|entry| entry["id"] == "pocket-tts:english_2026-10")
         .unwrap();
     assert_eq!(pocket["installed"]["speech"], false);
-    let backend = if cfg!(target_os = "macos") {
-        "xn"
-    } else {
-        "torch"
-    };
+    let backend = "xn";
     let speech = &pocket["operations"]["speech"];
     assert_eq!(speech["default_backend"], backend);
     let binding = &speech["backends"][0];
@@ -213,19 +216,26 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         400,
         "invalid_request",
     );
-    // Apple silicon selects each stage of a conversation. Elsewhere one model holds all of it.
-    let native = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    assert!(pocket.get("realtime_voices").is_none());
+    assert!(pocket["loaded"].get("realtime").is_none());
     assert_eq!(
-        pocket["loaded"]["realtime"],
-        if native { Value::Null } else { json!(false) }
+        offered["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| &v["id"])
+            .collect::<Vec<_>>(),
+        binding["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>()
     );
-    assert_eq!(
-        pocket["realtime_voices"][0],
-        if native { Value::Null } else { json!("alba") }
+    refused(
+        server.send("GET /v1/audio/voices", &auth, b""),
+        400,
+        "invalid_request",
     );
-    for id in ["whisper-base", "Qwen3.5-4B-Q4_K_M", "qwen3-tts:0.6b-base"] {
-        assert_eq!(ids.contains(&id), native, "{id}: {ids:?}");
-    }
     assert!(!ids.contains(&"boubou"));
     assert!(
         (1..ids.len()).all(|i| !ids[..i].contains(&ids[i])),
@@ -279,13 +289,13 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
     );
     // A native conversation names its stages, never one model for all of them.
-    let whole = if native {
-        "invalid_request"
-    } else {
-        "unsupported_model"
-    };
     for (query, code) in [
-        ("model=gpt-realtime", whole),
+        ("model=gpt-realtime", "invalid_request"),
+        ("profiles=pocket-tts", "invalid_request"),
+        (
+            "llm=Qwen3.5-4B-Q4_K_M&llm_backend=unknown",
+            "unsupported_backend",
+        ),
         ("stt=unknown", "unsupported_model"),
     ] {
         refused(
@@ -300,7 +310,7 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(cache, ["serve"]);
+    assert_eq!(cache, [if cfg!(windows) { "api-key" } else { "serve" }]);
 }
 
 #[test]
@@ -316,6 +326,8 @@ fn speech_refuses_invalid_fields_before_preparation() {
         ),
         (r#""voice":"default""#, "voice", "invalid_request"),
         (r#""voice":"other""#, "voice", "invalid_request"),
+        (r#""language":"fr""#, "language", "invalid_request"),
+        (r#""language":null"#, "language", "invalid_request"),
         (
             r#""response_format":"mp3""#,
             "response_format",
@@ -349,65 +361,66 @@ fn speech_refuses_invalid_fields_before_preparation() {
     assert!(!server.cache().join("qwen").exists());
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn an_enrolled_voice_opens_only_with_its_own_key_until_it_is_revoked() {
-    const CLONER: &str = "qwen3-tts:0.6b-base";
-    let server = Server::start("voices");
+fn a_private_model_needs_a_supported_backend_and_grant() {
+    let server = Server::start("private-reader");
     let auth = server.bearer();
-    let fields = [
-        ("text", "Hello."),
-        ("language", "en"),
-        ("model", CLONER),
-        ("consent", "true"),
-    ];
-    // Refused before the body is read, so keep it small enough to arrive with the head.
     refused(
-        server.post("/v1/audio/voices", "", FORM, &form(b"", &fields)),
+        server.post(
+            "/v1/audio/speech",
+            &auth,
+            "application/json",
+            br#"{"model":"qwen3-tts:0.6b-base","backend":"other","voice":"private","input":"Read."}"#,
+        ),
+        400,
+        "unsupported_backend",
+    );
+    refused(
+        server.post(
+            "/v1/audio/speech",
+            &auth,
+            "application/json",
+            br#"{"model":"qwen3-tts:0.6b-base","voice":"private","input":"Read."}"#,
+        ),
         403,
         "voice_access_denied",
     );
-    let recordings = server.home.join("recordings");
-    let enroll = |name: &str| {
-        boubou_runtime::voices::keep(&recordings, name, "en");
-        let wav = fs::read(recordings.join(format!("{name}.wav"))).unwrap();
-        let (status, body) = server.post("/v1/audio/voices", &auth, FORM, &form(&wav, &fields));
-        assert_eq!(status, 201, "{body}");
-        let field = |name: &str| body[name].as_str().unwrap().to_owned();
-        (field("id"), field("voice_key"))
-    };
-    let (_, my_key) = enroll("mine");
-    let (theirs, their_key) = enroll("theirs");
-    assert_ne!(my_key, their_key);
+    assert!(!server.cache().join("qwen").exists());
+}
 
-    let speech = json!({"model": CLONER, "input": "Hello.", "voice": theirs}).to_string();
-    let speak = |fields: &str| {
-        server.post(
-            "/v1/audio/speech",
-            fields,
-            "application/json",
-            speech.as_bytes(),
-        )
-    };
-    let voice = |key: &str| format!("Boubou-Voice-Key: {key}\r\n");
-    let delete =
-        |fields: &str| server.send(&format!("DELETE /v1/audio/voices/{theirs}"), fields, b"");
-    for fields in [
-        auth.clone(),
-        auth.clone() + &voice(&my_key),
-        voice(&their_key),
+#[cfg(windows)]
+#[test]
+fn windows_requires_the_listener_key_and_origin() {
+    let server = Server::start("access");
+    let auth = server.bearer();
+    let models = |fields: &str| server.send("GET /v1/models", fields, b"");
+    refused(models(""), 401, "invalid_api_key");
+    for extra in [
+        "Host: 127.0.0.1:2682\r\n",
+        "Origin: null\r\n",
+        "Origin: https://app.test\r\n",
     ] {
-        refused(speak(&fields), 403, "voice_access_denied");
-        refused(delete(&fields), 403, "voice_access_denied");
+        refused(models(&format!("{auth}{extra}")), 403, "invalid_request");
     }
-    // With its own key the request gets past access, then finds no model offline.
-    let owner = auth.clone() + &voice(&their_key);
-    let (status, body) = speak(&owner);
-    refused((status, body), 503, "runner_unavailable");
-
-    let (status, body) = delete(&owner);
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body, json!({"id": theirs, "deleted": true}));
-    refused(speak(&owner), 403, "voice_access_denied");
-    refused(delete(&owner), 403, "voice_access_denied");
+    let origin = format!("Origin: http://127.0.0.1:{}\r\n", server.port);
+    assert_eq!(models(&format!("{auth}{origin}")).0, 200);
+    refused(
+        models(&format!("{auth}{origin}{origin}")),
+        403,
+        "invalid_request",
+    );
+    refused(
+        models(&format!("{auth}Boubou-Runner-Key: invalid\r\n")),
+        400,
+        "ambiguous_credentials",
+    );
+    let (status, details) = server.send("GET /v1/capabilities", &auth, b"");
+    assert_eq!(status, 200);
+    assert!(details["realtime"].is_object());
+    assert_eq!(details["voice_registration"], true);
+    refused(
+        server.post("/v1/audio/voices", "", FORM, b""),
+        401,
+        "invalid_api_key",
+    );
 }

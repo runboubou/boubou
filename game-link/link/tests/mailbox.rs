@@ -6,7 +6,7 @@ fn the_live_link_reports_runner_loss_once_even_while_an_ask_waits() {
     let folder = std::env::temp_dir().join(format!("boubou-link-loss-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     for waiting in [false, true] {
-        let mut game = Game::new(talk(), vec![text_reply("Discard.")]);
+        let mut game = Game::new(vec![text_reply("Discard.")]);
         if waiting {
             game.link.speech(game.now);
         }
@@ -17,19 +17,19 @@ fn the_live_link_reports_runner_loss_once_even_while_an_ask_waits() {
                     .runner_event(&game.runner.events.pop_front().unwrap(), game.now);
             }
         }
-        let mut live = LiveGame::new(vec![folder.clone()], talk()).unwrap();
+        let mut live = LiveGame::new(vec![folder.clone()]).unwrap();
         live.mailbox = Some((folder.clone(), None));
         live.link = game.link;
-        live.runner_failed(game.now);
+        live.finish(Some(game.now));
         let file = fs::read_to_string(folder.join("to_game.json")).unwrap();
         let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
         assert_eq!(mail.len(), 2);
         assert_eq!(
             mail[1],
-            json!({"v":1,"e":"k3h9x0qa","s":2,"t":"answer","id":"a","status":"failed","reason":"error"})
+            json!({"v":2,"e":"k3h9x0qa","s":2,"t":"answer","id":"a","status":"failed","reason":"error"})
         );
         // A restart reads the old file but never runs its earlier ask again.
-        let mut link = Link::new("nextboot".into(), talk());
+        let mut link = Link::new("nextboot".into());
         assert_eq!(link.read(&game.file, game.now), [1]);
         link.tick(game.now);
         assert!(link.out.runner.is_empty());
@@ -47,41 +47,15 @@ fn losing_the_runner_while_sending_a_reading_still_writes_the_subtitle() {
     let folder = std::env::temp_dir().join(format!("boubou-link-say-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let game = failed_turn();
-    let mut live = LiveGame::new(vec![folder.clone()], talk()).unwrap();
+    let mut live = LiveGame::new(vec![folder.clone()]).unwrap();
     live.mailbox = Some((folder.clone(), None));
     live.link = game.link;
-    live.runner_failed(game.now);
+    live.finish(Some(game.now));
     let file = fs::read_to_string(folder.join("to_game.json")).unwrap();
     fs::remove_dir_all(folder).unwrap();
     let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
     assert_eq!(mail[1]["text"], "Say that again?");
     assert_eq!(mail[1]["final"], true);
-    assert!(!file.contains(&live.runner_key));
-}
-
-#[test]
-fn losing_the_runner_right_after_assistance_also_writes_the_newest_welcome() {
-    let examples = vectors("v2.json");
-    let mut game = v2_pending(&examples, vec![text_reply("Unfinished.")]);
-    game.step(0);
-    game.send(examples["offer"].clone());
-    game.ask("a");
-    game.runner.events.clear();
-    game.runner.lose();
-    game.runner.deliver(&mut game.link, game.now);
-
-    let root = TestMailbox::new();
-    let folder = root.folder("mod_storage/someone");
-    let path = folder.join("to_game.json");
-    let mut live = watching(vec![folder.clone()]);
-    live.mailbox = Some((folder, None));
-    live.link = game.link;
-    live.runner_failed(game.now);
-    let mail = read_host_mail(&path).unwrap();
-    let mut welcome = examples["loss"].clone();
-    (welcome["s"], welcome["boubou"]) = (json!(3), mail[0]["boubou"].clone());
-    let answer = json!({"v":2,"e":"k3h9x0qa","s":4,"t":"answer","id":"a","status":"failed","reason":"error"});
-    assert_eq!(mail, json!([welcome, answer]));
 }
 
 struct Quiet {
@@ -112,7 +86,7 @@ fn live_tick(live: &mut LiveGame, fail_clear: bool) -> Result<bool> {
 }
 
 fn watching(folders: Vec<PathBuf>) -> LiveGame {
-    let mut live = LiveGame::new(folders, talk()).unwrap();
+    let mut live = LiveGame::new(folders).unwrap();
     live.beat = Instant::now() + Duration::from_secs(60);
     live
 }
@@ -138,6 +112,20 @@ fn greet(folder: &Path) {
         format!("{}\n", vectors("valid.json")[0]),
     )
     .unwrap();
+}
+
+/// Start with an explicitly selected session, before driving the writer.
+fn opened(live: &mut LiveGame, folder: &Path) {
+    greet(folder);
+    live.writer.select(folder);
+    live.mailbox = Some((folder.to_owned(), None));
+    let now = Instant::now();
+    live.link.read(
+        &fs::read_to_string(folder.join("to_boubou.txt")).unwrap(),
+        now,
+    );
+    live.activate(|_| false);
+    Runner::default().exchange(&mut live.link, now);
 }
 
 fn welcome_at(path: &Path) -> bool {
@@ -169,7 +157,7 @@ fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
     let folder = root.folder("mod_storage/someone");
     let path = folder.join("to_game.json");
     let mut live = watching(vec![folder.clone()]);
-    greet(&folder);
+    opened(&mut live, &folder);
     live.beat = Instant::now();
     live_tick(&mut live, false).unwrap();
     assert!(wait_for(|| welcome_at(&path)));
@@ -177,7 +165,7 @@ fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
     let boot = &initial[0]["b"];
     assert_eq!(
         initial[1],
-        json!({"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":boot,"mode":"idle","ack":1}),
+        json!({"v":2,"e":"k3h9x0qa","s":2,"t":"status","b":boot,"mode":"idle","ack":1}),
     );
 
     let distant = Instant::now() + Duration::from_secs(60);
@@ -186,14 +174,14 @@ fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
         &folder,
         &[
             app_status(2, 2, false, &[]),
-            json!({"v":1,"e":"k3h9x0qa","s":4,"t":"status","ack":2}),
+            json!({"v":2,"e":"k3h9x0qa","s":4,"t":"status","ack":2}),
         ],
     );
     live.tick_with(&mut Quiet { fail_clear: false }, true)
         .unwrap();
     let epoch = live.link.epoch.as_ref().unwrap();
     let expected =
-        json!([{"v":1,"e":"k3h9x0qa","s":3,"t":"status","b":boot,"mode":"listening","ack":4}]);
+        json!([{"v":2,"e":"k3h9x0qa","s":3,"t":"status","b":boot,"mode":"listening","ack":4}]);
     assert_eq!(serde_json::to_value(&epoch.sent).unwrap(), expected);
     let next_s = epoch.next_s;
     assert_eq!(next_s, 4);
@@ -219,18 +207,18 @@ fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
     assert_eq!(epoch.next_s, 5);
     assert_eq!(
         serde_json::to_value(&epoch.sent).unwrap(),
-        json!([{"v":1,"e":"k3h9x0qa","s":4,"t":"status","b":boot,"mode":"idle","ack":5}]),
+        json!([{"v":2,"e":"k3h9x0qa","s":4,"t":"status","b":boot,"mode":"idle","ack":5}]),
     );
 }
 
 #[test]
 fn each_successful_welcome_waits_for_its_own_unpaused_status() {
     let root = TestMailbox::new();
-    let folder = root.folder("Lua/Someone");
+    let folder = root.folder("apps/com.example.reader");
     let path = folder.join("to_game.json");
     let mut live = watching(vec![folder.clone()]);
     let distant = live.beat;
-    greet(&folder);
+    opened(&mut live, &folder);
     live_tick(&mut live, false).unwrap();
     assert!(wait_for(|| welcome_at(&path)));
     let epoch = live.link.epoch.as_ref().unwrap();
@@ -262,7 +250,7 @@ fn each_successful_welcome_waits_for_its_own_unpaused_status() {
     let epoch = live.link.epoch.as_ref().unwrap();
     assert_eq!(
         serde_json::to_value(&epoch.sent).unwrap(),
-        json!([{"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":boot,"mode":"idle","ack":5}]),
+        json!([{"v":2,"e":"k3h9x0qa","s":2,"t":"status","b":boot,"mode":"idle","ack":5}]),
     );
     assert_eq!(live.beat, epoch.game.as_ref().unwrap().at + HEARTBEAT);
 
@@ -288,7 +276,7 @@ fn each_successful_welcome_waits_for_its_own_unpaused_status() {
     tick_with(&mut live, &[app_status(11, 3, true, &[])], 4);
     tick_with(&mut live, &[app_status(12, 3, false, &[])], 5);
     let expected =
-        json!([{"v":1,"e":"k3h9x0qa","s":4,"t":"status","b":boot,"mode":"idle","ack":12}]);
+        json!([{"v":2,"e":"k3h9x0qa","s":4,"t":"status","b":boot,"mode":"idle","ack":12}]);
     let epoch = live.link.epoch.as_ref().unwrap();
     assert_eq!(serde_json::to_value(&epoch.sent).unwrap(), expected);
     assert!(wait_for(
@@ -312,7 +300,7 @@ fn each_successful_welcome_waits_for_its_own_unpaused_status() {
         || read_host_mail(&path).as_ref() == Some(&expected)
     ));
 
-    let Body::Welcome(mut pending) = Message::parse_for(&vectors("valid.json")[6].to_string(), 1)
+    let Body::Welcome(mut pending) = Message::parse(&vectors("v2.json")["pending"].to_string())
         .unwrap()
         .body
     else {
@@ -349,7 +337,7 @@ fn failed_mailbox_replacements_recover_without_a_heartbeat() {
     let mut unrecovered = Vec::new();
     for (layout, name) in [
         ("mod_storage/someone", "to_game.json.tmp"),
-        ("Lua/Someone", "to_game.json"),
+        ("apps/com.example.reader", "to_game.json"),
     ] {
         let root = TestMailbox::new();
         let folder = root.folder(layout);
@@ -357,7 +345,7 @@ fn failed_mailbox_replacements_recover_without_a_heartbeat() {
         let temporary = folder.join("to_game.json.tmp");
         let obstruction = folder.join(name);
         let mut live = watching(vec![folder.clone()]);
-        greet(&folder);
+        opened(&mut live, &folder);
         live_tick(&mut live, false).unwrap();
         assert!(wait_for(|| welcome_at(&path)));
         assert!(live.link.session().is_some());
@@ -444,7 +432,7 @@ fn a_blocked_mailbox_stage_yields_to_the_latest_epoch_or_folder() {
     for move_folder in [false, true] {
         let root = TestMailbox::new();
         let old = root.folder("mod_storage/someone");
-        let other = root.folder("Lua/Someone");
+        let other = root.folder("apps/com.example.reader");
         let (worker, gate) = gated_writer(1, false);
         let mut live = watching(vec![old.clone(), other.clone()]);
         live.writer = worker;
@@ -468,7 +456,7 @@ fn a_blocked_mailbox_stage_yields_to_the_latest_epoch_or_folder() {
         };
         fs::write(folder.join("to_boubou.txt"), format!("{hello}\n")).unwrap();
         live_tick(&mut live, false).unwrap();
-        assert_eq!(live.link.session(), hello["e"].as_str());
+        assert_eq!(live.link.epoch.as_ref().unwrap().e, hello["e"]);
         assert!(!old.join("to_game.json").exists());
         gate.resume.send(()).unwrap();
 
@@ -615,6 +603,7 @@ fn a_mailbox_close_survives_an_early_error() {
         greet(&folder);
         live_tick(&mut live, false).unwrap();
         assert!(wait_for(|| welcome_at(&path)));
+        live.activate(|_| false);
         live.linked = live.link.session().map(str::to_owned);
         let first = &mut live.link.epoch.as_mut().unwrap().receipts[0];
         if close == "receipt" {
@@ -635,12 +624,9 @@ fn a_mailbox_close_survives_an_early_error() {
             let error = live_tick(&mut live, true).unwrap_err();
             assert_eq!(error.to_string(), "test audio clear failed");
         }
-        assert_eq!(
-            live.link.session(),
-            (close == "new epoch").then_some("p8d2w6mf")
-        );
+        assert!(live.link.session().is_none());
         if runner_failed {
-            live.runner_failed(Instant::now());
+            live.finish(Some(Instant::now()));
             assert_eq!(fs::read_to_string(&path).unwrap(), "[]\n");
         }
         drop(live);
@@ -669,14 +655,10 @@ fn retiring_writer(initial_attempts: usize) -> (Writer, Receiver<()>) {
 
 #[test]
 fn runner_loss_delivers_numbered_terminal_mail_after_a_write_failure() {
-    let mut answer = Game::new(talk(), vec![text_reply("41")]);
+    let mut answer = Game::new(vec![text_reply("41")]);
     answer.ask("a");
     answer.step(0);
-    for (mut game, kind, voice) in [
-        (failed_turn(), "say", true),
-        (answer, "answer", true),
-        (failed_turn(), "say", false),
-    ] {
+    for (mut game, kind) in [(failed_turn(), "say"), (answer, "answer")] {
         let contents = game.link.file(game.now);
         let epoch = game.link.epoch.as_ref().unwrap();
         assert!(!epoch.waiting.iter().any(terminal));
@@ -700,18 +682,14 @@ fn runner_loss_delivers_numbered_terminal_mail_after_a_write_failure() {
             write_notices(&live) == 1
         }));
         fs::remove_dir(&temporary).unwrap();
-        if !voice {
-            // The newer welcome has no number yet when the runner fails.
-            live.voice_lost();
-        }
-        live.runner_failed(game.now);
+        live.finish(Some(game.now));
         let file = fs::read_to_string(&path).unwrap();
         let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
         assert_eq!(mail.len(), 2, "{file}");
         let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
-        assert_eq!(welcome["voice"], voice);
+        assert_eq!(welcome["voice"], false);
         assert!(mail.contains(&original));
-        assert!(!file.contains(&live.runner_key));
+
         drop(live);
         assert_eq!(fs::read_to_string(&path).unwrap(), file);
         assert!(!temporary.exists());
@@ -728,7 +706,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
             .iter()
             .find(|value| value["t"] == kind && value["s"] == s)
             .unwrap();
-        Message::parse_for(&value.to_string(), 1).unwrap().body
+        Message::parse(&value.to_string()).unwrap().body
     };
     let cases = [
         (true, false, true, true),
@@ -746,7 +724,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
         .flat_map(|case| [(case, false), (case, true)])
     {
         let root = TestMailbox::new();
-        let folder = root.folder("Lua/Someone");
+        let folder = root.folder("apps/com.example.reader");
         let path = folder.join("to_game.json");
         let (worker, staged) = retiring_writer(if published { 2 } else { 1 });
         let mut live = watching(vec![folder.clone()]);
@@ -765,6 +743,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
         }
         let contents = epoch.file(now);
         epoch.game = Some(GameStatus {
+            r#gen: 0,
             at: now,
             ack: 0,
             paused,
@@ -793,7 +772,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
                     mail,
                     [
                         serde_json::from_str::<Value>(&greeting).unwrap()[0].clone(),
-                        json!({"v":1,"e":"k3h9x0qa","s":5,"t":"answer","id":"a1","status":"done","text":"41"}),
+                        json!({"v":2,"e":"k3h9x0qa","s":5,"t":"answer","id":"a1","status":"done","text":"41"}),
                     ]
                 );
             } else {
@@ -802,7 +781,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
             assert!(!folder.join("to_game.json.tmp").exists());
         };
         if loss {
-            live.runner_failed(now);
+            live.finish(Some(now));
             check_file();
             fs::write(&path, "sentinel").unwrap();
             drop(live);
@@ -843,41 +822,6 @@ fn the_shipped_and_given_game_folders_are_each_watched_once() {
     );
     assert_eq!(
         mailboxes.folders().collect::<Vec<_>>(),
-        [
-            home.join("Zomboid/Lua/Someone"),
-            "one/Lua/Someone".into(),
-            "one".into(),
-            "two/Lua/Someone".into(),
-            "two".into(),
-        ]
+        [&PathBuf::from("one"), &PathBuf::from("two")]
     );
-}
-
-#[test]
-fn a_shipped_folder_has_its_own_mailboxes_and_a_given_one_has_them_all() {
-    let shipped = r#"[
-        {"folder": "~/Orchard", "mailboxes": ["shared", "basket"]},
-        {"folder": "~/Harbor", "mailboxes": ["anchor", "shared"]}
-    ]"#;
-    let places = |home| {
-        Mailboxes::configured(shipped, home, vec!["given".into()])
-            .folders()
-            .map(Path::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let given = ["given/shared", "given/basket", "given/anchor", "given"].map(PathBuf::from);
-    let all = places(Some("/home".into()));
-    assert_eq!(
-        all[..4],
-        [
-            "/home/Orchard/shared",
-            "/home/Orchard/basket",
-            "/home/Harbor/anchor",
-            "/home/Harbor/shared",
-        ]
-        .map(PathBuf::from)
-    );
-    assert_eq!(all[4..], given);
-    // Without a home folder, the given ones still have every path.
-    assert_eq!(places(None), given);
 }

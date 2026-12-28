@@ -48,6 +48,9 @@ class Service:
                 if not self.counting and self.faults.get("lost") != self.asked:
                     self.sound(self.faults.get("answer", "Two."))
                     self.end(self.faults.get("status", "completed"))
+            case "response.cancel" if not self.counting:
+                # Stopping queued audio cannot end a completed response twice.
+                pass
             case "response.cancel" if self.faults.get("ignore_cancel"):
                 for _ in range(100):
                     self.sound(" one")
@@ -98,7 +101,8 @@ class StoppedReply(unittest.TestCase):
 
     def test_stops_a_complete_reply_while_it_still_plays(self):
         service = self.run_check(length=5)[0]
-        self.assertEqual([event["type"] for event in service.sent].count("response.cancel"), 1)
+        cancels = [event for event in service.sent if event["type"] == "response.cancel"]
+        self.assertEqual(cancels, [{"type": "response.cancel", "stopped": True}] * 2)
         self.assertIn(self.positions(service)[0], range(30, 51))
 
     def test_the_log_shows_a_cancel_that_did_nothing(self):

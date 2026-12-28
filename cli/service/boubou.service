@@ -6,9 +6,9 @@ Description=Boubou voice API
 
 [Service]
 # %h is your home folder.
-ExecStart=%h/.local/opt/boubou/boubou serve kokoro:82m --headless --offline
+ExecStart=%h/.local/opt/boubou/boubou serve --headless --offline
 StandardInput=null
-# Signal Boubou alone, so it can finish requests before it stops its voice runner.
+# Signal Boubou alone, so it can finish requests before it stops its workers.
 KillMode=mixed
 TimeoutStopSec=20
 Restart=on-failure

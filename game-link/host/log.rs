@@ -2,7 +2,6 @@
 //! speech, text, prompt, app name, path or secret can get in. Nothing is uploaded.
 
 use super::console::{
-    desktop_assistance::ActionsOff,
     desktop_setup::Setup,
     desktop_trouble::{Trouble, VoiceOff},
 };
@@ -29,12 +28,10 @@ const QUEUED: usize = 64;
 /// How long a panic or Quit waits for the disk.
 const FLUSH: Duration = Duration::from_secs(1);
 /// The threads that a panic may name.
-const THREADS: [&str; 10] = [
+const THREADS: [&str; 8] = [
     "main",
     "game link",
     "link-writer",
-    "setup",
-    "decision files",
     "talk key",
     "microphone check",
     "sound output",
@@ -53,11 +50,6 @@ pub enum Event<'a> {
     /// Why games get no answer, the connected game has no voice, or it only chats.
     Trouble(Trouble),
     VoiceOff(VoiceOff),
-    ActionsOff(ActionsOff),
-    /// A runner starts. See `version`.
-    Loading(Option<u64>),
-    /// The runner's exit status. `None` if it had to be killed.
-    Ended(Option<u32>),
     /// From the release of the talk key to the first sound of the reply.
     FirstAudio(Duration),
     /// Only the compiler makes a `Location`, never from text of a running app.
@@ -84,13 +76,6 @@ impl fmt::Display for Event<'_> {
             Self::Phase(phase) => write!(f, "phase={phase:?}"),
             Self::Trouble(why) => write!(f, "trouble={why:?}"),
             Self::VoiceOff(why) => write!(f, "voice_off={why:?}"),
-            Self::ActionsOff(why) => write!(f, "actions_off={why:?}"),
-            Self::Loading(Some(version)) => {
-                write!(f, "runner=Loading profile=T1 version={version:016x}")
-            }
-            Self::Loading(None) => f.write_str("runner=Loading profile=T1"),
-            Self::Ended(Some(status)) => write!(f, "runner=Ended status={status}"),
-            Self::Ended(None) => f.write_str("runner=Killed"),
             Self::FirstAudio(after) => write!(f, "first_audio_ms={}", after.as_millis()),
             Self::Panic(at) => {
                 // The compiler names our own files relative to the repository, and the files of
@@ -113,11 +98,6 @@ impl fmt::Display for Event<'_> {
             Self::Quit => f.write_str("quit"),
         }
     }
-}
-
-/// The version of a runner: the first 16 digits of its index digest, as in the name of its folder.
-pub(super) fn version(pin: &str) -> Option<u64> {
-    u64::from_str_radix(pin.get(..16)?, 16).ok()
 }
 
 enum Message {
@@ -249,7 +229,7 @@ thread_local! {
 
 /// A recording was sent, and its key went up at `released`. `None` if the next reply does not answer
 /// it, because a new press begins or something else is asked.
-pub(super) fn released(released: Option<Instant>) {
+pub(crate) fn released(released: Option<Instant>) {
     RELEASED.set(released);
 }
 

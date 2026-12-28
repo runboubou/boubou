@@ -3,7 +3,6 @@
 //! Windows starts this program instead, and Velopack only removes the program at the end.
 
 use super::{
-    assistance,
     owner::{INSTALLED, Owner, RECOVERY, RUN, Taken, data_folder},
     pause,
     startup::{self, Keys, delete, delete_empty, texts, wide, write_text},
@@ -29,7 +28,7 @@ const UNINSTALL: &str = "--uninstall";
 const SILENT: &str = "--silent";
 const KEEP_MODELS: &str = "--keep-models";
 const REMOVE_MODELS: &str = "--remove-models";
-/// How long a runner that was just stopped, or a virus scan, may keep files open.
+/// How long a worker or a virus scan may keep model files open.
 const FILE_WAIT: Duration = Duration::from_secs(5);
 
 /// How it ended, except for success. The number is the exit code.
@@ -177,7 +176,7 @@ fn uninstall(request: Request) -> Result<(), Ended> {
 
 /// Removes the settings. What Windows Startup apps itself keeps about BouBou stays.
 fn forget(keys: &Keys) {
-    for name in [startup::OFFERED, assistance::NAME, pause::NAME] {
+    for name in [startup::OFFERED, pause::NAME] {
         let _ = delete(&keys.own, name);
     }
     for (app_id, _) in voice::stored(keys) {
@@ -298,7 +297,7 @@ mod tests {
         let scratch = Scratch::new("forget");
         let keys = &scratch.keys;
         for foreign in [false, true] {
-            for name in [startup::OFFERED, assistance::NAME, pause::NAME] {
+            for name in [startup::OFFERED, pause::NAME] {
                 write(&keys.own, name, REG_DWORD, &1u32.to_ne_bytes()).unwrap();
             }
             voice::store(keys, "com.example.reader", Some(Path::new("C:\\r.exe"))).unwrap();
@@ -306,7 +305,7 @@ mod tests {
                 write_text(&keys.own, "Foreign", "x").unwrap();
             }
             forget(keys);
-            for name in [startup::OFFERED, assistance::NAME, pause::NAME] {
+            for name in [startup::OFFERED, pause::NAME] {
                 assert!(read(&keys.own, name, RRF_RT_ANY).unwrap().is_none());
             }
             assert!(voice::stored(keys).is_empty());

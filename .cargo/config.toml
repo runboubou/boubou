@@ -1,3 +1,9 @@
 # A clean Windows PC has no Visual C++ runtime, and a program that needs one does not start there.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Match the Rust host's static CRT when llama.cpp builds its C++ objects.
+LLAMA_STATIC_CRT = "1"
+CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"

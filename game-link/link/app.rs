@@ -22,10 +22,16 @@ impl<'a> App<'a> {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) fn shared_input(id: &str) -> Option<std::path::PathBuf> {
     // The home directory can itself have aliases. No component below it
     // may redirect the mailbox that grants access to the microphone.
+    #[cfg(debug_assertions)]
+    if let Some(apps) = std::env::var_os("BOUBOU_TEST_APPS") {
+        let folder = std::path::PathBuf::from(apps).canonicalize().ok()?.join(id);
+        let input = folder.join("to_boubou.txt");
+        return (input.canonicalize().ok()? == input && input.is_file()).then_some(folder);
+    }
     let folder = dirs::home_dir()?
         .canonicalize()
         .ok()?
@@ -35,7 +41,7 @@ pub(crate) fn shared_input(id: &str) -> Option<std::path::PathBuf> {
     (input.canonicalize().ok()? == input && input.is_file()).then_some(folder)
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 impl super::Game {
     // A shared mailbox can follow a redirect for typing. Never let its resolved
     // destination acquire microphone authority if the named folder later changes.

@@ -1,158 +1,188 @@
-"""Exercise the Windows executable against real indexes without downloading models."""
+"""Exercise a relocated Windows CLI, with real model tests only when requested."""
 
+import argparse
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import os
+from pathlib import Path
+import queue
+import re
+import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
-import time
-from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines/windows"))
-from build_archive import write_archive
-import pocket
-from test_archive import FILES
-from check_windows_selected_speech import allocated_console, check_acl, json_response, require
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines"))
+import smoke_speech_api as speech
+import smoke_transcription_api as api
+from smoke import registration
+from smoke_transcription_api import require
+
+WHISPER = "whisper-base"
+PARAKEET = "parakeet-tdt-0.6b-v3"
 
 
-def check(exe, work):
-    private = work / "private 语音"
-    private.mkdir()
+def check_acl(path):
+    def query(function, *args):
+        size = ctypes.c_uint32()
+        function(*args, None, 0, ctypes.byref(size))
+        data = ctypes.create_string_buffer(size.value)
+        require(size.value and function(*args, data, len(data), ctypes.byref(size)),
+                "could not inspect API key permissions")
+        return data
 
-    def stage_runner(name, files, profile="T1"):
-        stage, pair = work / f"stage-{name}", private / f"{name}-pair"
-        for item, data in files.items():
-            path = stage / item
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        write_archive(stage, pair, profile=profile)
-        index = pair / "index.json"
-        pin = hashlib.sha256(index.read_bytes()).hexdigest()
-        return stage.rename(private / f"moved {name}"), index, pin
+    advapi = ctypes.windll.advapi32
+    # GetCurrentProcessToken() is the Windows SDK pseudo-handle -4. TokenUser starts with a SID pointer.
+    user = query(advapi.GetTokenInformation, ctypes.c_void_p(-4), 1)
+    sid = ctypes.c_void_p.from_buffer(user)
+    me = ctypes.string_at(sid, advapi.GetLengthSid(sid))
 
-    runner, index, pin = stage_runner("runner", FILES)
-    speech_files = {
-        "py/pythonw.exe": b"python",
-        **{f"tts/{name}": name.encode() for name in pocket.FILES},
-    }
-    speech_runner, speech_index, speech_pin = stage_runner("speech", speech_files, profile="speech")
+    # GetFileSecurityW returns a self-relative descriptor. Inspect the raw owner and protected DACL
+    # because .NET file rules can discard inheritance flags stored on a file.
+    security = query(advapi.GetFileSecurityW, str(path), 5)  # Owner and DACL
+    _, _, control, owner, _, _, dacl = struct.unpack_from("<BBHIIII", security)
+    private = "API key is not private to this user"
+    # SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT
+    require(control & 0x9004 == 0x9004 and owner and dacl and security[owner:owner + len(me)] == me, private)
+    _, _, _, count, _ = struct.unpack_from("<BBHHH", security, dacl)
+    # One ACCESS_ALLOWED_ACE, no flags, exact size, FILE_ALL_ACCESS and the process user's SID.
+    expected = struct.pack("<BBHI", 0, 0, 8 + len(me), 0x1f01ff) + me
+    require(count == 1 and security[dacl + 8:dacl + 8 + len(expected)] == expected, private)
 
-    def command(root=runner, manifest=index, digest=pin):
-        return [exe, "verify", root, manifest, "--index-sha256", digest]
 
-    def serve(root=speech_runner, manifest=speech_index, digest=speech_pin,
-              model="pocket-tts:english_2026-10", apis="speech"):
-        return [exe, "serve", model, "--apis", apis, "--headless", "--local", "--require-key",
-                "--runner", root, "--index", manifest, "--index-sha256", digest]
+@contextmanager
+def service(exe, cache, apis, offline=False):
+    command = [exe, "--cache-dir", cache, "serve", "--headless", "--require-key",
+               "--port", "0"]
+    if apis:
+        command.extend(["--apis", apis])
+    if offline:
+        command.append("--offline")
+    env = dict(os.environ, PATH="")
+    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    lines = queue.Queue()
 
-    def run(args, expected):
-        result = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
-        if b"private" in result.stdout + result.stderr:
-            raise AssertionError("The host printed a private path")
-        if result.returncode != expected:
-            raise AssertionError(f"Expected status {expected}, received {result.returncode}")
-        return result
+    def read():
+        for line in process.stderr:
+            if line.startswith(b"Ready. Serving"):
+                lines.put(line.decode("utf-8", "replace").rstrip())
+        lines.put("")
 
-    def junction(link, target):
-        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", link, target],
-                       check=True, stdout=subprocess.DEVNULL)
-        if not link.samefile(target):
-            raise AssertionError("The junction must lead to the original directory")
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        line = lines.get(timeout=60)
+        key_file = cache / "api-key"
+        match = re.fullmatch(r"Ready\. Serving local at http://127\.0\.0\.1:([0-9]+)/v1\. "
+                             r"Apps read the API key from (.+)\.", line)
+        require(match and Path(match[2]) == key_file, "invalid readiness message")
+        port = int(match[1])
+        require(0 < port <= 65535, "invalid ready port")
+        check_acl(key_file)
+        key = key_file.read_bytes()
+        require(re.fullmatch(rb"[0-9a-f]{64}\n", key), "invalid key file")
+        yield port, key[:-1].decode()
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        require(process.wait(timeout=30) == 0, "service did not stop cleanly")
+        with socket.socket() as probe:
+            # A refused connection on Windows can take just over two seconds.
+            probe.settimeout(5)
+            require(probe.connect_ex(("127.0.0.1", port)) == 10061, "listener survived shutdown")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=15)
+        reader.join(timeout=5)
+        process.stderr.close()
 
-    def refused(args, *reasons):
-        last = run(args, 1).stderr.splitlines()[-1:]
-        if last not in ([b"boubou: " + reason.encode()] for reason in reasons):
-            raise AssertionError(f"serve must refuse the installation before it starts, not say {last!r}")
 
-    run([exe, "verify", "--help"], 0)
-    run([exe, "verify"], 2)
-    run(command(), 0)
-    run(command() + ["--decision-model", private / "missing"], 1)
-    run(command(root=private / "missing"), 1)
-    run(command(manifest=private / "missing"), 1)
-    run(command() + [runner], 2)
-    run(command(digest="0" * 64), 1)
-    run(command(digest="private"), 1)
-    python = runner / "py/python.exe"
-    python.write_bytes(b"PYTHON")
-    run(command(), 1)
-    python.write_bytes(FILES["py/python.exe"])
-    run(command(), 0)
+def inventory(cache):
+    root = cache / "qwen" / "hub"
+    files = {}
+    for path in root.rglob("*"):
+        require(not path.is_symlink(), "linked model asset")
+        if path.is_file():
+            with path.open("rb") as reader:
+                files[path.relative_to(root)] = (path.stat().st_mtime_ns, hashlib.file_digest(reader, "sha256").digest())
+    return files
 
-    # Each junction leads to the correct bytes. Reject the redirection itself.
-    parent = work / "private parent"
-    junction(parent, private)
-    run(command(root=parent / runner.name), 1)
-    run(command(manifest=parent / "runner-pair/index.json"), 1)
-    alias = work / "private root"
-    junction(alias, runner)
-    run(command(root=alias), 1)
-    run(command(), 0)
 
-    # `run` is retired; both bare and help invocations must fail with usage status 2.
-    run([exe, "run"], 2)
-    run([exe, "run", "--help"], 2)
-    run([exe, "run", runner, index, "--index-sha256", pin], 2)
+def exercise(exe, cache):
+    # A Windows file API opens only previously verified local models.
+    def pull(model):
+        result = subprocess.run([exe, "--cache-dir", cache, "pull", model],
+                                capture_output=True, env=dict(os.environ, PATH=""), timeout=api.START_TIMEOUT)
+        require(result.returncode == 0, f"failed to prepare {model}")
 
-    # Discovery works before the first download. A second CLI leaves this listener alone.
-    allocated_console()
-    key_path = work / "BouBou" / "api-key"
-    with subprocess.Popen([exe, "serve"], env=dict(os.environ, LOCALAPPDATA=str(work)),
-                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as service:
-        try:
-            until = time.monotonic() + 20
-            while not key_path.is_file() or key_path.stat().st_size != 65:
-                require(service.poll() is None and time.monotonic() < until, "local API did not start")
-                time.sleep(0.05)
-            check_acl(key_path)
-            run([exe, "serve"], 1)
-            json_response(2682, "GET", "/v1/models", 401)
-            models = json_response(2682, "GET", "/v1/models", 200, key_path.read_text().strip())
-            speech = next(item for item in models["data"] if "speech" in item["capabilities"])
-            require(not speech["installed"]["speech"] and not speech["loaded"]["speech"],
-                    "discovery started or installed a model")
-            service.send_signal(signal.CTRL_BREAK_EVENT)
-            require(service.wait(timeout=30) == 0, "local API did not stop cleanly")
-        finally:
-            if service.poll() is None:
-                service.kill()
+    pull(speech.POCKET)
+    with service(exe, cache, "speech") as (port, key):
+        audio = speech.exercise(port, key, stream=False, timeout=api.START_TIMEOUT)
+    pocket = inventory(cache)
+    require(len(pocket) == 3, "unexpected files alongside Pocket")
+    pull(WHISPER)
+    pull(PARAKEET)
+    with service(exe, cache, "transcription") as (port, key):
+        api.file_models(port, key, speech=None, stt=WHISPER, installed=True)
+        api.disabled_routes(port, key)
+        api.transcribe(port, key, audio, WHISPER, timeout=api.START_TIMEOUT)
+        api.transcribe(port, key, audio, PARAKEET, backend="onnxruntime", timeout=api.START_TIMEOUT)
+    api.verify_native(exe, cache, speech.POCKET, WHISPER, PARAKEET)
+    before = inventory(cache)
+    require(pocket.items() <= before.items(), "transcription changed speech assets")
+    with service(exe, cache, "speech,transcription", offline=True) as (port, key):
+        speech.exercise(port, key, stream=True, stt=WHISPER)
+        api.transcribe(port, key, audio, WHISPER, backend="whisper.cpp")
+        api.transcribe(port, key, audio, PARAKEET, backend="onnxruntime")
+    require(inventory(cache) == before, "offline restart changed model inventory")
 
-    # The fixed profile still verifies the selected installation before starting a runner.
-    run([exe, "serve", "--help"], 0)
-    run(serve(model="private"), 2)
-    run(serve(apis="private"), 2)
-    run(serve() + ["--decision-model", private / "missing"], 2)
-    run(serve() + ["--game-folder", private / "games"], 2)
 
-    refused(serve(digest="private"), "Expected a SHA-256 index digest.")
-    refused(serve(digest="0" * 64), "The T1 index does not match the trusted digest.")
-    refused(serve(manifest=private / "missing"), "Expected a local T1 index.",
-            "Cannot open the T1 index.")
-    refused(serve(manifest=parent / "speech-pair/index.json"), "Expected a local T1 index.")
-    refused(serve(root=runner, manifest=index, digest=pin), "Invalid speech index.")
-    refused(serve(root=private / "missing"), "Expected a local T1 runner.",
-            "The installed speech runner does not match the index.")
-    speech_python = speech_runner / "py/pythonw.exe"
-    speech_python.write_bytes(b"PYTHON")
-    refused(serve(), "The installed speech runner does not match the index.")
-    speech_python.write_bytes(b"python")
-    speech_alias = work / "private speech root"
-    junction(speech_alias, speech_runner)
-    refused(serve(root=parent / speech_runner.name), "Expected a local T1 runner.",
-            "The installed speech runner does not match the index.")
-    refused(serve(root=speech_alias), "Expected a local T1 runner.",
-            "The installed speech runner does not match the index.")
-
-    original = (runner / "py").rename(work / "original")
-    junction(runner / "py", original)
-    run(command(), 1)
-
-    speech_original = (speech_runner / "py").rename(work / "speech-original")
-    junction(speech_runner / "py", speech_original)
-    refused(serve(), "The installed speech runner does not match the index.")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("workers", type=Path)
+    parser.add_argument("--models", action="store_true")
+    args = parser.parse_args()
+    kernel = ctypes.windll.kernel32
+    allocated = not kernel.GetConsoleProcessList((ctypes.c_ulong * 1)(), 1)
+    if allocated:
+        require(kernel.AllocConsole(), "cannot allocate test console")
+    try:
+        with TemporaryDirectory(prefix="relocated 语音 ") as folder:
+            base = Path(folder).resolve()
+            exe, cache = base / "private" / "boubou.exe", base / "cache"
+            shutil.copytree(args.workers, exe.parent)
+            shutil.copyfile(args.exe, exe)
+            with service(exe, cache, "speech", offline=True) as (port, key):
+                api.file_models(port, key, speech=speech.POCKET, stt=None, installed=False)
+            with service(exe, cache, None, offline=True) as (port, key):
+                models = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
+                readers = [(model["id"], binding) for model in models
+                           for binding in model["operations"].get("speech", {}).get("backends", [])
+                           if binding.get("voice_registration")]
+                require(readers, "no reference voices available")
+                registration(port, key, readers)
+                other = subprocess.run([exe, "--cache-dir", cache, "serve", "--port", str(port), "--offline"],
+                                       capture_output=True, timeout=15)
+                require(other.returncode == 1, "second server did not reject the occupied port")
+                api.json_response(port, "GET", "/v1/models", 200, key)
+            require({path.name for path in cache.iterdir()} == {"api-key"}, "discovery created model files")
+            if args.models:
+                exercise(exe, cache)
+    finally:
+        if allocated:
+            kernel.FreeConsole()
+    print("Windows service checks passed" + (" with real Pocket, Whisper and Parakeet" if args.models else ""))
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as work:
-        check(sys.argv[1], Path(work))
+    try:
+        main()
+    except Exception as error:
+        # Never print a subprocess command, key path, sample or transcript.
+        raise SystemExit(str(error) if isinstance(error, api.SmokeError) else type(error).__name__) from None

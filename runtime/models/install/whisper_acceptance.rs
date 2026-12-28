@@ -37,7 +37,8 @@ fn cold_and_offline_recognition() -> anyhow::Result<()> {
         }
         assert_eq!(runtime.state(model), (true, true));
         for other in Model::supported().filter(|&other| other != model) {
-            assert_eq!(runtime.state(other), (false, false));
+            let embedded = matches!(other, Model::Detector(d) if d.embedded());
+            assert_eq!(runtime.state(other), (embedded, embedded), "{other}");
         }
     }
     Ok(())

@@ -34,10 +34,6 @@ static AudioDeviceID defaultOutput(void) {
         ? id : kAudioObjectUnknown;
 }
 
-bool bou_output_available(void) {
-    return defaultOutput() != kAudioObjectUnknown;
-}
-
 void *bou_speaker_new(void) {
     @autoreleasepool {
         BouSpeaker *speaker = [BouSpeaker new];

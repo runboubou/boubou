@@ -3,6 +3,7 @@ import json
 from hashlib import sha256
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -14,6 +15,38 @@ import licenses
 import stage
 
 OTHERS = {name: {"missing": "why"} for name in licenses.OTHERS}
+
+
+@patch("sys.stderr", new=io.StringIO())
+class LicenseDownloadTest(unittest.TestCase):
+    def test_a_crashed_curl_restarts_once_and_discards_partial_bytes(self):
+        text = b"upstream text\r\n"
+        pin = {"url": "https://example.test/notice", "sha256": sha256(text).hexdigest()}
+        crash = subprocess.CalledProcessError(0xC0000005, "curl", output=b"partial")
+        self.addCleanup(licenses.notices.download.cache_clear)
+        with patch.object(subprocess, "check_output", side_effect=[crash, text]) as curl:
+            self.assertEqual(licenses.notices.fetch(pin), text)
+            self.assertEqual(curl.call_args_list[0], curl.call_args_list[1])
+        with patch.object(subprocess, "check_output", side_effect=[crash, b"wrong"]):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                licenses.notices.fetch(pin | {"url": "https://example.test/other"})
+
+    def test_a_second_crash_and_ordinary_curl_failures_propagate(self):
+        for code, attempts in [(0xC0000005, 2), (22, 1)]:
+            failure = subprocess.CalledProcessError(code, "curl")
+            with patch.object(subprocess, "check_output", side_effect=failure) as curl:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    licenses.NATIVE["download"]("https://example.test/crate")
+                self.assertEqual(curl.call_count, attempts)
+
+    def test_curl_can_restart_on_the_same_pinned_github_fallback(self):
+        failures = [subprocess.CalledProcessError(code, "curl") for code in (22, 0xC0000005)]
+        with patch.object(subprocess, "check_output", side_effect=[*failures, b"text"]) as curl:
+            url = "https://raw.githubusercontent.com/owner/repo/rev/LICENSE"
+            self.assertEqual(licenses.NATIVE["download"](url), b"text")
+            _, first, retry = curl.call_args_list
+            self.assertEqual(first.args[0][-1], "https://api.github.com/repos/owner/repo/contents/LICENSE?ref=rev")
+            self.assertEqual(first, retry)
 
 
 class LicensesTest(unittest.TestCase):
@@ -51,6 +84,19 @@ class LicensesTest(unittest.TestCase):
         self.assertEqual(index, OTHERS | {f"{name}-1.0.0": {"source": "registry", "license": "MIT"}
                                           for name in ("one", "two")})
 
+    def test_a_sibling_crate_supplies_only_an_exact_pinned_notice(self):
+        text = b"shared upstream text\r\n"
+        pins = [("sys-1.0.0", sha256(text).hexdigest(), "https://example.test/LICENSE", "LICENSE")]
+        crates = [self.crate("sys", {}), self.crate("wrapper", {"LICENSE": text})]
+        with patch.dict(licenses.NATIVE, pinned_notices=lambda: pins), \
+                patch.object(licenses.notices, "download", side_effect=OSError):
+            output = self.collect(crates, OTHERS)
+            self.assertEqual((output / "sys-1.0.0/NOTICE-0.txt").read_bytes(), text)
+            shutil.rmtree(output)
+            self.crate("wrapper", {"LICENSE": text.strip()})
+            with self.assertRaises(OSError):
+                self.collect(crates, OTHERS)
+
     def test_a_crate_without_a_text_must_be_on_the_list(self):
         crates = [self.crate("bare", {}), self.crate("nested", {"third_party/x/LICENSE": b"x"}),
                   self.crate("source", {"license.rs": b"mod", "src/notice.rs": b"fn"})]
@@ -80,7 +126,7 @@ class LicensesTest(unittest.TestCase):
                                "linked": ["own-1.0.0", "one-1.0.0", "bare-1.0.0"]}, "missing": "why"}
         reviewed = OTHERS | {"Velopack": velopack}
         own = self.crate("own", {"LICENSE": b"b"})
-        self.enterContext(patch.object(licenses.build_licenses, "download", sources.__getitem__))
+        self.enterContext(patch.object(licenses.notices, "download", sources.__getitem__))
         with self.assertRaisesRegex(ValueError, r"not in licenses.json: \['bare-1.0.0'\]"):
             self.collect([own], reviewed)
         shutil.rmtree(self.root / "licenses")
@@ -92,7 +138,8 @@ class LicensesTest(unittest.TestCase):
 
     def test_only_plain_texts_with_the_name_of_a_license_are_taken(self):
         for name in ("LICENSE", "license-apache-2.0", "UNLICENSE", "COPYRIGHT-library.html", "LICENSE_MIT.txt", "LICENSE.MIT",
-                     "LICENSE.BSD-3-Clause", "LICENSE-Apache-2.0_WITH_LLVM-exception"):
+                     "LICENSE.BSD-2-Clause", "LICENSE.BSD-3-Clause", "LICENSE-Apache-2.0_WITH_LLVM-exception",
+                     "LICENSE.Higgs-Audio", "LICENSE.candle-MIT", "LICENSE.candle-APACHE"):
             licenses.accept(f"one-1.0.0/{name}", b"a")
         for name in ("LICENSE.exe", "license-1.0.dll", "notice.ps1", "my-license", "Cargo.toml"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "name of a license"):

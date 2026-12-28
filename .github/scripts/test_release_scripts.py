@@ -13,7 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC, LINUX = "boubou-1.2.3-beta.4-darwin-arm64.tar.gz", "boubou-1.2.3-beta.4-linux-x64.tar.gz"
-RUNNER, INSTALLER = "boubou-qwen-runner-1.2.3-beta.4-darwin-arm64.tar.gz", "BouBou.dmg"
+RECEIPT, INSTALLER = "macos-arm64.json", "BouBou.dmg"
 # It keeps the release in release.json and lists every change in calls.
 GH = f"""#!{sys.executable}
 import hashlib, json, pathlib, sys
@@ -81,14 +81,14 @@ class Publish(unittest.TestCase):
             (self.work / folder).mkdir()
         (self.work / "bin/gh").write_text(GH)
         (self.work / "bin/gh").chmod(0o755)
-        for name in (RUNNER, INSTALLER):
+        for name in (RECEIPT, INSTALLER):
             (self.work / "release" / name).write_bytes(name.encode())
 
     def publish(self, tag="v1.2.3-beta.4"):
         """Whether it succeeded, and what it changed."""
         (self.work / "calls").write_text("")
         result = subprocess.run(
-            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{RUNNER}", f"release/{INSTALLER}"],
+            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{RECEIPT}", f"release/{INSTALLER}"],
             cwd=self.work,
             env={"PATH": f"{self.work}/bin:{os.environ['PATH']}", "GITHUB_REF_NAME": tag, "GITHUB_REPOSITORY": "o/r"},
             capture_output=True)
@@ -96,7 +96,7 @@ class Publish(unittest.TestCase):
 
     def existing(self, draft, **assets):
         (self.work / "release.json").write_text(json.dumps({"isDraft": draft, "assets": [
-            {"name": {"runner": RUNNER, "installer": INSTALLER, "mac": MAC}[key], "digest": f"sha256:{digest(data)}"}
+            {"name": {"receipt": RECEIPT, "installer": INSTALLER, "mac": MAC}[key], "digest": f"sha256:{digest(data)}"}
             for key, data in assets.items()]}))
 
     def release(self):
@@ -108,18 +108,18 @@ class Publish(unittest.TestCase):
         for flag in ("--draft", "--verify-tag", "--generate-notes", "--prerelease"):
             self.assertIn(flag, create.split())
         self.assertFalse(self.release()["isDraft"])
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
+        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RECEIPT, INSTALLER])
 
     def test_a_stable_version_is_no_prerelease(self):
         self.assertEqual(self.publish("v1.2.3"), (True, ["create", "edit"]))
         self.assertNotIn("--prerelease", (self.work / "calls").read_text())
 
     def test_a_rerun_keeps_identical_files_and_completes_only_a_draft(self):
-        self.existing(True, runner=RUNNER.encode())
+        self.existing(True, receipt=RECEIPT.encode())
         self.assertEqual(self.publish(), (True, ["upload", "edit"]))
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RUNNER, INSTALLER])
+        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RECEIPT, INSTALLER])
         self.assertEqual(self.publish(), (True, ["edit"]))
-        self.existing(False, runner=RUNNER.encode())
+        self.existing(False, receipt=RECEIPT.encode())
         self.assertEqual(self.publish(), (False, []))
 
     def test_an_old_draft_with_a_native_archive_stays_private(self):
@@ -130,7 +130,7 @@ class Publish(unittest.TestCase):
     def test_a_rerun_never_replaces_a_different_file(self):
         for draft in (True, False):
             with self.subTest(draft=draft):
-                self.existing(draft, runner=RUNNER.encode(), installer=b"other")
+                self.existing(draft, receipt=RECEIPT.encode(), installer=b"other")
                 before = self.release()
                 self.assertEqual(self.publish(), (False, []))
                 self.assertEqual(self.release(), before)
@@ -142,7 +142,7 @@ class ReleaseJob(unittest.TestCase):
         verify = re.search(r"\n  verify:\n((?:    .*\n)+)", workflow)[1]
         self.assertIn("statuses: read", verify)
 
-    def test_a_release_with_a_published_runner_checks_but_withholds_the_archives(self):
+    def test_a_release_checks_but_withholds_the_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
 
         def commands(step):
@@ -161,11 +161,9 @@ class ReleaseJob(unittest.TestCase):
                 (archives / f"{name}.sha256").write_text(f"{digest(name.encode())}  {name}\n")
             (temporary / "gh").write_text(GH)
             (temporary / "gh").chmod(0o755)
-            (temporary / "runner").write_bytes(b"runner")
             env = {"PATH": f"{temporary}:{os.environ['PATH']}", "GITHUB_REF_NAME": "v1.2.3-beta.4",
                    "GITHUB_REPOSITORY": "o/r", "MAC_ARCHIVE": digest(MAC.encode()),
-                   "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": "",
-                   "RUNNER_URL": (temporary / "runner").as_uri(), "RUNNER_SHA": digest(b"runner")}
+                   "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": ""}
             for step in ("Check the command-line archives", "Publish the checked release assets"):
                 result = subprocess.run(["bash", "-e", "-c", commands(step)], cwd=checkout, env=env,
                                         capture_output=True, text=True)

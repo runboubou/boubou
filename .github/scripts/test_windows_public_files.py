@@ -54,16 +54,14 @@ class PublicFiles(unittest.TestCase):
             {"path": name, "role": role, "sha256": digest(data)} for name, role, data in (
                 (SETUP, "setup", self.setup), (stage.SETUP, "velopack-setup", self.velopack),
                 (APP, "desktop", proof.app))]}))
-        self.runner = tarred("py/python.exe", pe_image(tag=9))
-        self.index = json.dumps({"version": 1, "sha256": digest(self.runner)}).encode()
         # The path of the address, so that a web server on `site` answers for it.
         self.site = self.root / "site"
         self.public = self.site / PATH
         self.public.mkdir(parents=True)
-        for name, data in ((SETUP, self.setup), ("runner.tar.gz", self.runner), ("index.json", self.index),
+        for name, data in ((SETUP, self.setup),
                            (f"{SETUP}.sha256", f"{digest(self.setup)}  {SETUP}\n".encode())):
             (self.public / name).write_bytes(data)
-        self.approved = {SETUP: digest(self.setup), "index.json": digest(self.index)}
+        self.approved = {SETUP: digest(self.setup)}
 
     def check(self, target=TARGET):
         return public_files.check(self.public, target, self.signatures, self.approved)
@@ -88,18 +86,17 @@ class PublicFiles(unittest.TestCase):
         self.assertEqual(digest(received), approved)
 
     def test_setup_alone_is_enough(self):
-        for name in ("runner.tar.gz", "index.json", f"{SETUP}.sha256"):
-            (self.public / name).unlink()
+        (self.public / f"{SETUP}.sha256").unlink()
         self.assertEqual(self.check(), digest(self.setup))
 
     def test_a_whole_release_may_hold_the_approved_mac_files(self):
-        image, runner = b"koly" + bytes(508), tarred("py/python", b"\xcf\xfa\xed\xfe")
-        for name, data in (("BouBou.dmg", image), ("qwen-darwin-arm64.tar.gz", runner),
+        image = b"koly" + bytes(508)
+        for name, data in (("BouBou.dmg", image),
                            ("BouBou.dmg.sha256", f"{digest(image)}  BouBou.dmg\n".encode()),
                            ("macos-arm64.json", b"{}")):
             (self.public / name).write_bytes(data)
         self.refuse("BouBou.dmg must not be public")
-        self.approved |= {"BouBou.dmg": digest(image), "qwen-darwin-arm64.tar.gz": digest(runner)}
+        self.approved |= {"BouBou.dmg": digest(image)}
         self.assertEqual(self.check(), digest(self.setup))
         (self.public / "BouBou.dmg").write_bytes(image + b"x")
         self.refuse("BouBou.dmg is not the approved one")
@@ -153,7 +150,7 @@ class PublicFiles(unittest.TestCase):
         ole = bytes.fromhex("d0cf11e0a1b11ae1") + bytes(504)
         for name, data in (
             (stage.SETUP, self.velopack), ("notes.txt", self.velopack), ("setup.json", self.velopack),
-            ("boubou-setup.exe", self.setup), (f"old/{SETUP}", self.setup), ("BouBou", pe_image()),
+            ("other-setup.exe", self.setup), (f"old/{SETUP}", self.setup), ("BouBou", pe_image()),
             ("old.sha256", pe_image(x86=True)), ("BouBou.msi", ole), ("msi.txt", ole),
             ("BouBouApp-full.nupkg", self.package), ("BouBouApp-win-Portable.zip", zipped(APP, pe_image())),
             ("portable.json", zipped(APP, pe_image())), ("BouBou.msix", zipped(APP, pe_image())),
@@ -171,17 +168,6 @@ class PublicFiles(unittest.TestCase):
         (self.public / "large.txt").write_text("x" * 1000)
         with patch.object(public_files, "TEXT_LIMIT", 999):
             self.refuse("large.txt must not be public")
-
-    def test_only_the_approved_runner_may_hold_programs(self):
-        other = tarred(stage.SETUP, self.velopack)
-        (self.public / "runner.tar.gz").write_bytes(other)
-        self.refuse("runner.tar.gz is not the approved runner")
-        (self.public / "index.json").write_text(json.dumps({"version": 1, "sha256": digest(other)}))
-        self.refuse("index.json is not the approved one")
-        del self.approved["index.json"]
-        self.refuse("index.json is not the approved one")
-        (self.public / "index.json").unlink()
-        self.refuse("runner.tar.gz is not the approved runner")
 
     def test_the_download_must_be_this_version_of_setup(self):
         for target in (

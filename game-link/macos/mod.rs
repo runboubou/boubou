@@ -1,5 +1,6 @@
-//! Game mailboxes, foreground input and playback beside the Mac menu.
+//! Foreground input and playback beside the Mac menu.
 mod audio;
-mod host;
 mod input;
-pub use host::{Action, Status, run};
+pub use crate::session::{Action, Status, run};
+pub(crate) use audio::Audio;
+pub(crate) use input::Input;

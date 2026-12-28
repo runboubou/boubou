@@ -16,6 +16,7 @@ from check_windows_installer import (APP, MODELS, OTHERS, OURS, PACKAGE, TITLE, 
                                      verify_file, verify_receipt)
 import pair
 import release
+import runtime
 
 VERSION = "1.2.3-beta.4"
 MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
@@ -145,6 +146,14 @@ class ReleaseTest(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(stage, "cargo_version", return_value=VERSION))
         self.proof = Fixture(self.root)
+        self.workers = self.root / "workers"
+        self.workers.mkdir()
+        self.enterContext(patch.object(runtime, "vendors", return_value={}))
+        for index, name in enumerate(runtime.WORKERS):
+            (self.workers / name).write_bytes(pe_image(tag=index, certificate=True))
+        (self.workers / runtime.RECEIPT).write_bytes(runtime.receipt(self.workers, cuda=False))
+        for path in self.workers.iterdir():
+            self.proof.entries[f"lib/app/{path.name}"] = path.read_bytes()
         self.proof.pack(self.proof.entries.items())
         self.proof.bundle()
         self.velopack = self.proof.setup
@@ -153,7 +162,8 @@ class ReleaseTest(unittest.TestCase):
         self.setup.write_bytes(pe_image() + self.velopack.read_bytes() + b"signature")
 
     def lay_out(self):
-        release.lay_out(self.setup, self.root / "pack", self.proof.texts, self.root / "layout", release.SIGNER)
+        release.lay_out(self.setup, self.root / "pack", self.proof.texts, self.root / "layout", release.SIGNER,
+                        self.workers, cuda=False)
 
     def test_every_signed_file_is_laid_out_with_its_role(self):
         self.lay_out()
@@ -161,10 +171,18 @@ class ReleaseTest(unittest.TestCase):
         files = json.loads((self.root / "layout/policy.json").read_text())["files"]
         self.assertEqual({name: file["role"] for name, file in files.items()}, {
             "BouBou-Setup.exe": "setup", stage.SETUP: "velopack-setup", APP: "desktop",
-            "Update.exe": "updater-uninstaller", stage.STUB: "launcher-stub"})
+            "Update.exe": "updater-uninstaller", stage.STUB: "launcher-stub",
+            **{name: "worker" for name in runtime.WORKERS}})
         self.assertEqual({path.name for path in tree.iterdir()}, files.keys())
         self.assertEqual([(tree / name).read_bytes() for name in (APP, "Update.exe", stage.STUB)],
                          [self.proof.app, self.proof.update, self.proof.stub])
+
+    def test_worker_substitution_in_the_package_is_refused(self):
+        name = next(iter(runtime.WORKERS))
+        (self.workers / name).write_bytes(pe_image(tag=90, certificate=True))
+        (self.workers / runtime.RECEIPT).write_bytes(runtime.receipt(self.workers, cuda=False))
+        with self.assertRaisesRegex(AssertionError, "Changed worker file"):
+            self.lay_out()
 
     def test_layers_that_differ_are_refused(self):
         original = self.setup.read_bytes()
@@ -622,7 +640,7 @@ class Pair(unittest.TestCase):
         lock = "version = 4\n" + "".join(
             f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n'
             for name in ("boubou", "boubou-runtime", "boubou-desktop", "boubou-game-link", "boubou-server",
-                         "boubou-pocket", "boubou-whisper", "boubou-llama", "unrelated"))
+                         *pair.licenses.NATIVE["WORKERS"], "unrelated"))
         with TemporaryDirectory() as folder:
             source = Path(folder)
             pair.set_fixture_version(source, manifest, lock, pair.VERSIONS[0])

@@ -1,4 +1,4 @@
-use super::*;
+use super::{shared_folder::welcomed, *};
 
 #[test]
 fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut() {
@@ -9,19 +9,17 @@ fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut()
             no_speaker: expected == "text_only",
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
+        let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
         let epoch = "k3h9x0qa";
         let mut greeting = hello(epoch);
         greeting.as_object_mut().unwrap().remove("fallback");
         greeting["decision_turns"] = json!(true);
-        app(&mailbox, 2, [greeting]);
+        app(&mailbox, [greeting]);
         let welcome = until(&mut game, &mut host, &mailbox, |m| {
             m["decision_turns"] == true
         });
-        assert_eq!(welcome["decision_model"], "disabled");
         app(
             &mailbox,
-            2,
             [status(epoch, 2, welcome["s"].as_u64().unwrap()), turn(3)],
         );
         let say = until(&mut game, &mut host, &mailbox, |m| {
@@ -30,14 +28,14 @@ fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut()
         assert_eq!(host.played, [1, -2]);
         let mut ack = status(epoch, 4, say["s"].as_u64().unwrap());
         ack["gen"] = json!(1);
-        app(&mailbox, 2, [ack]);
+        app(&mailbox, [ack]);
         game.beat = Instant::now();
         until(&mut game, &mut host, &mailbox, |m| {
             m["t"] == "status" && m["ack"] == 4
         });
         assert!(mailbox.host().iter().all(|m| m["t"] != "delivery"));
         if expected == "interrupted" {
-            app(&mailbox, 2, [json!({"e":epoch,"s":5,"t":"cancel","gen":2})]);
+            app(&mailbox, [json!({"e":epoch,"s":5,"t":"cancel","gen":2})]);
         } else {
             host.playing = false;
         }
@@ -60,8 +58,8 @@ fn a_reply_cut_at_its_limit_plays_to_its_end() {
             cuts: true,
             ..Scripted::default()
         };
-        let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
-        let mut greeting = v2(hello("k3h9x0qa"));
+        let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
+        let mut greeting = hello("k3h9x0qa");
         greeting.as_object_mut().unwrap().remove("fallback");
         greeting["decision_turns"] = json!(true);
         greeting["max_output_tokens"] = json!(60);
@@ -70,7 +68,7 @@ fn a_reply_cut_at_its_limit_plays_to_its_end() {
         assert_eq!(welcome.get("max_output_tokens").is_some(), confirmed);
         let silenced = host.silenced;
         mailbox.app(&[
-            v2(status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap())),
+            status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap()),
             first_turn("k3h9x0qa"),
         ]);
         let delivery = until(&mut game, &mut host, &mailbox, |m| m["t"] == "delivery");
@@ -90,13 +88,13 @@ fn a_reply_cut_at_its_limit_plays_to_its_end() {
 fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
     let cut = |item: &str| {
         json!({"type": "conversation.item.truncate", "event_id": HEARD, "item_id": item,
             "content_index": 0, "audio_end_ms": 40})
     };
     let turn = |s: u64, round: u64| {
-        json!({"v": 1, "e": "k3h9x0qa", "s": s, "t": "turn", "id": format!("g{round}"), "gen": round,
+        json!({"v": 2, "e": "k3h9x0qa", "s": s, "t": "turn", "id": format!("g{round}"), "gen": round,
             "input": "Hi.", "state": {}, "offered": []})
     };
     // The kinds that the runner got since the last look. The state is a message of its own.
@@ -114,8 +112,11 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     let input = "conversation.item.create";
 
     mailbox.app(&[hello("k3h9x0qa")]);
-    until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
-    mailbox.app(&[status("k3h9x0qa", 2, 1), turn(3, 1)]);
+    let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
+    mailbox.app(&[
+        status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap()),
+        turn(3, 1),
+    ]);
     until(&mut game, &mut host, &mailbox, |m| m["final"] == true);
     assert!(!sent(&host).contains(&truncate.to_owned()));
 
@@ -156,8 +157,8 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     let before = host.sent.len();
     host.heard = vec![cut("said")];
     mailbox.app(&[hello("m4j0y1rb")]);
-    until(&mut game, &mut host, &mailbox, |m| m["e"] == "m4j0y1rb");
-    assert_eq!(host.restarts, [true, true]);
+    let welcome = until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
+    assert_eq!(host.restarts, [true, false, true]);
     assert!(host.heard.is_empty());
     assert!(host.sent[before..].iter().all(|e| e["type"] != truncate));
 
@@ -165,7 +166,7 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     host.withheld = true;
     let mut first = turn(3, 1);
     first["e"] = json!("m4j0y1rb");
-    mailbox.app(&[status("m4j0y1rb", 2, 1), first]);
+    mailbox.app(&[status("m4j0y1rb", 2, welcome["s"].as_u64().unwrap()), first]);
     let before = host.sent.len();
     let deadline = Instant::now() + Duration::from_secs(5);
     let refused = loop {
@@ -181,8 +182,8 @@ fn a_stopped_reply_is_cut_to_what_was_heard_before_the_next_request() {
     game.tick_with(&mut host, false).unwrap();
     assert!(game.link.session().is_none() && host.heard.is_empty());
     mailbox.app(&[hello("p7w2c5td")]);
-    until(&mut game, &mut host, &mailbox, |m| m["e"] == "p7w2c5td");
-    assert_eq!(host.restarts, [true, true, true]);
+    until(&mut game, &mut host, &mailbox, welcomed("p7w2c5td"));
+    assert_eq!(host.restarts, [true, false, true, false, true]);
     assert!(host.sent[before..].iter().all(|e| e["type"] != truncate));
 }
 
@@ -193,11 +194,10 @@ fn a_reply_that_fails_while_it_plays_is_cut_on_the_next_tick() {
         hangs: true,
         ..Scripted::default()
     };
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
     mailbox.app(&[hello("k3h9x0qa")]);
     until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
-    let mut turn = first_turn("k3h9x0qa");
-    turn["v"] = json!(1);
+    let turn = first_turn("k3h9x0qa");
     mailbox.app(&[status("k3h9x0qa", 2, 1), turn]);
     let deadline = Instant::now() + Duration::from_secs(5);
     let request = loop {

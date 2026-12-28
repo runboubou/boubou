@@ -1,11 +1,9 @@
 use super::super::{
-    Conversation, FakeSink, Output, Script,
+    FakeSink,
     queue::{Outcome, Queue},
 };
 use super::*;
 use crate::gaps::HEARD;
-use crate::host::reply::Reply;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -14,9 +12,9 @@ const MS: usize = 24;
 
 /// A conversation on a device that the test opens and takes away. Its clock moves only by hand.
 struct Rig<O> {
-    talk: Conversation,
+    queue: Queue,
     sink: DefaultDevice<FakeSink, O>,
-    runner: Script,
+    sent: Vec<Value>,
     now: Instant,
     /// What each look for a device finds. A look waits until the test has sent it.
     found: mpsc::Sender<Result<FakeSink, PlaybackError>>,
@@ -28,9 +26,9 @@ fn rig() -> Rig<impl Fn() -> Result<FakeSink, PlaybackError> + Clone + Send + 's
     let finds = Arc::new(Mutex::new(finds));
     let now = Instant::now();
     Rig {
-        talk: Conversation::new(now),
+        queue: Queue::default(),
         sink: DefaultDevice::new(move || finds.lock().unwrap().recv().unwrap()),
-        runner: Script::default(),
+        sent: vec![],
         now,
         found,
     }
@@ -39,33 +37,30 @@ fn rig() -> Rig<impl Fn() -> Result<FakeSink, PlaybackError> + Clone + Send + 's
 impl<O: Fn() -> Result<FakeSink, PlaybackError> + Clone + Send + 'static> Rig<O> {
     /// Opens a device and lets it play for longer than the pause between two looks.
     fn on(mut self) -> Self {
-        self.found.send(Ok(FakeSink::default())).unwrap();
-        self.sink.reopen(self.now).unwrap();
+        self.pass();
+        self.find(Ok(FakeSink::default()));
         self.now += LOOK;
         self
     }
 
-    /// Lets the runner send these events, one per pass. Returns the text that showed.
-    fn run(&mut self, events: impl IntoIterator<Item = Value>) -> String {
-        let mut shown = String::new();
-        for event in events {
-            self.runner.events.push_back(Ok(event));
-            let output = self
-                .talk
-                .poll(&mut self.runner, &mut self.sink, self.now)
-                .unwrap();
-            if let Some(Output::Text(text)) = output {
-                shown += &text;
-            }
-        }
-        shown
+    fn say(&mut self, item: &str, milliseconds: usize) {
+        self.queue.push(vec![1; milliseconds * MS], Some(item));
+        self.pass();
     }
 
-    /// One pass without an event.
+    fn done(&mut self) {
+        self.queue.finish();
+        self.pass();
+    }
+
+    fn whole(&mut self, item: &str, milliseconds: usize) {
+        self.say(item, milliseconds);
+        self.done();
+    }
+
     fn pass(&mut self) {
-        (self.talk)
-            .poll(&mut self.runner, &mut self.sink, self.now)
-            .unwrap();
+        self.queue.refill(&mut self.sink, self.now).unwrap();
+        self.sent.extend(self.queue.take_due());
     }
 
     fn lose(&mut self) {
@@ -83,37 +78,10 @@ impl<O: Fn() -> Result<FakeSink, PlaybackError> + Clone + Send + 'static> Rig<O>
         self.pass();
     }
 
-    fn queue(&mut self) -> &mut Queue {
-        &mut self.talk.queue
+    fn outcome(&self) -> Outcome {
+        assert!(self.queue.idle(&self.sink).unwrap());
+        self.queue.outcome()
     }
-
-    fn outcome(&mut self) -> Outcome {
-        assert!(self.talk.idle(&self.sink).unwrap());
-        self.queue().outcome()
-    }
-}
-
-fn created(id: &str) -> Value {
-    json!({"type":"response.created","response":{"id":id}})
-}
-
-/// Speech of the reply. Its item has the same name.
-fn said(id: &str, ms: usize) -> Value {
-    let bytes = [1, 0].repeat(ms * MS);
-    json!({"type":"response.output_audio.delta","response_id":id,"item_id":id,
-        "delta":STANDARD.encode(bytes)})
-}
-
-fn text(id: &str, delta: &str) -> Value {
-    json!({"type":"response.output_audio_transcript.delta","response_id":id,"delta":delta})
-}
-
-fn done(id: &str) -> Value {
-    json!({"type":"response.done","response":{"id":id,"status":"completed"}})
-}
-
-fn whole(id: &str, ms: usize) -> [Value; 3] {
-    [created(id), said(id, ms), done(id)]
 }
 
 fn heard(id: &str, ms: usize) -> Value {
@@ -127,55 +95,56 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
     for early in [true, false] {
         let mut rig = rig().on();
         // More than the speaker takes at once.
-        rig.run([created("a"), said("a", 7_000), text("a", "One")]);
+        rig.say("a", 7_000);
+        assert!(rig.queue.full());
         rig.sink.device().pending -= 700 * MS;
         rig.lose();
         assert!(!rig.sink.available());
+        assert!(!rig.queue.full(), "keep reading while the device reopens");
         if early {
             rig.find(Ok(FakeSink::default()));
         }
-        // The runner still writes the item, so it would ignore a position. The text goes on.
-        let shown = rig.run([said("a", 1_000), text("a", ", two.")]);
-        assert_eq!((&*shown, rig.runner.sent.len()), (", two.", 0));
-        rig.run([done("a")]);
-        assert_eq!(rig.runner.sent, [heard("a", 700)], "{early}");
+        rig.say("a", 1_000);
+        assert!(rig.sent.is_empty());
+        rig.done();
+        assert_eq!(rig.sent, [heard("a", 700)], "{early}");
         assert_eq!(rig.outcome(), Outcome::Cut);
         if !early {
             rig.find(Ok(FakeSink::default()));
         }
         assert!(rig.sink.device().played.is_empty());
 
-        rig.run(whole("b", 500));
+        rig.whole("b", 500);
         assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
         rig.sink.device().pending = 0;
         assert_eq!(rig.outcome(), Outcome::Played);
-        assert_eq!(rig.runner.sent.len(), 1, "it is told once");
+        assert_eq!(rig.sent.len(), 1, "it is told once");
     }
 }
 
 #[test]
 fn a_loss_after_the_end_of_a_reply_tells_at_once_what_was_heard() {
     let mut rig = rig().on();
-    rig.run(whole("a", 2_000));
+    rig.whole("a", 2_000);
     rig.sink.device().pending -= 700 * MS;
     rig.lose();
-    assert_eq!(rig.runner.sent, [heard("a", 700)]);
+    assert_eq!(rig.sent, [heard("a", 700)]);
     assert_eq!(rig.outcome(), Outcome::Cut);
 }
 
 #[test]
 fn a_loss_while_idle_costs_nothing_even_if_a_reply_comes_before_the_new_device() {
     let mut rig = rig().on();
-    rig.run(whole("a", 500));
+    rig.whole("a", 500);
     rig.sink.device().pending = 0;
     rig.lose();
     assert_eq!(rig.outcome(), Outcome::Played);
     // It waits here for the device that opens.
-    rig.run(whole("b", 500));
-    assert!(!rig.talk.idle(&rig.sink).unwrap());
+    rig.whole("b", 500);
+    assert!(!rig.queue.idle(&rig.sink).unwrap());
     rig.find(Ok(FakeSink::default()));
     assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
-    assert!(rig.runner.sent.is_empty());
+    assert!(rig.sent.is_empty());
 }
 
 #[test]
@@ -184,9 +153,7 @@ fn without_any_device_text_goes_on_and_a_look_starts_only_from_time_to_time() {
     rig.lose();
     for _ in 0..3 {
         rig.find(Err(PlaybackError::OutputUnavailable));
-        let mut reply = whole("a", 500).to_vec();
-        reply.insert(1, text("a", "One."));
-        assert_eq!(rig.run(reply), "One.");
+        rig.whole("a", 500);
         assert_eq!(rig.outcome(), Outcome::TextOnly);
         rig.now += LOOK - Duration::from_millis(1);
         rig.pass();
@@ -195,15 +162,15 @@ fn without_any_device_text_goes_on_and_a_look_starts_only_from_time_to_time() {
         rig.pass();
     }
     // Windows does not answer this one. A reply waits for it only briefly.
-    rig.run(whole("b", 500));
-    assert!(!rig.talk.idle(&rig.sink).unwrap());
+    rig.whole("b", 500);
+    assert!(!rig.queue.idle(&rig.sink).unwrap());
     rig.now += LOOK;
     rig.pass();
     assert_eq!(rig.outcome(), Outcome::TextOnly);
-    assert!(rig.runner.sent.is_empty());
+    assert!(rig.sent.is_empty());
     // It still counts once it answers.
     rig.find(Ok(FakeSink::default()));
-    rig.run(whole("c", 500));
+    rig.whole("c", 500);
     assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
 }
 
@@ -234,8 +201,6 @@ fn it_is_silent_from_a_failed_look_until_one_finds_a_device() {
     rig.now += LOOK;
     rig.pass();
     assert!(rig.sink.silent());
-    rig.sink.close();
-    assert!(!rig.sink.silent(), "nobody knows while it is closed");
 }
 
 #[test]
@@ -244,29 +209,54 @@ fn a_reply_that_began_without_a_device_never_starts_in_the_middle() {
     rig.pass();
     rig.find(Err(PlaybackError::OutputUnavailable));
     // The second piece still waits for more speech when the device comes.
-    rig.run([created("a"), said("a", 500), said("a", 50)]);
+    rig.say("a", 500);
+    rig.say("a", 50);
     rig.now += LOOK;
     rig.pass();
     rig.find(Ok(FakeSink::default()));
-    rig.run([said("a", 500), done("a")]);
+    rig.whole("a", 500);
     assert_eq!(rig.outcome(), Outcome::TextOnly);
-    rig.run(whole("b", 500));
+    rig.whole("b", 500);
     assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);
     // Nobody expected to hear the first one, so there is nothing to tell.
-    assert!(rig.runner.sent.is_empty());
+    assert!(rig.sent.is_empty());
 }
 
 #[test]
-fn a_press_after_a_loss_tells_what_was_heard_after_the_cancel() {
+fn a_stop_while_opening_reports_only_speech_waiting_to_play() {
+    for retry in [false, true] {
+        let mut rig = rig();
+        rig.pass();
+        if retry {
+            rig.find(Err(PlaybackError::OutputUnavailable));
+            rig.say("text", 500);
+            // Its last piece is still in the reserve when the next look starts.
+            rig.say("text", 50);
+            rig.now += LOOK;
+            rig.done();
+        }
+        rig.whole("a", 500);
+        rig.say("b", 50);
+        assert!(rig.sink.opening());
+        let stopped = rig.queue.clear(&mut rig.sink).unwrap();
+        rig.find(Ok(FakeSink::default()));
+        assert_eq!(stopped, [heard("a", 0), heard("b", 0)]);
+        assert!(rig.sink.device().played.is_empty());
+        assert!(rig.sent.is_empty());
+        assert!(rig.queue.clear(&mut rig.sink).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_press_after_a_loss_reports_the_played_prefix_once() {
     let mut rig = rig().on();
-    rig.run([created("a"), said("a", 2_000)]);
+    rig.say("a", 2_000);
     rig.sink.device().pending -= 700 * MS;
     rig.lose();
-    rig.run([said("a", 1_000)]);
-    rig.talk.press(&mut rig.runner, &mut rig.sink).unwrap();
-    assert_eq!(rig.runner.sent, [Reply::cancel_event(), heard("a", 700)]);
-    rig.run([done("a")]);
-    assert_eq!(rig.runner.sent.len(), 2);
+    rig.say("a", 1_000);
+    assert_eq!(rig.queue.clear(&mut rig.sink).unwrap(), [heard("a", 700)]);
+    rig.done();
+    assert!(rig.sent.is_empty());
 }
 
 #[test]

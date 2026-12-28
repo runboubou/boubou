@@ -1,25 +1,18 @@
 {
-  "dasp_sample-0.11.0": {
+  "CUDA": {
     "texts": {
-      "LICENSE-APACHE": {
-        "url": "https://raw.githubusercontent.com/RustAudio/dasp/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE",
-        "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512"
-      },
-      "LICENSE-MIT": {
-        "url": "https://raw.githubusercontent.com/RustAudio/dasp/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-MIT",
-        "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0"
+      "LICENSE": {
+        "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip",
+        "member": "cuda_cudart-windows-x86_64-12.8.90-archive/LICENSE",
+        "sha256": "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07"
       }
     }
   },
-  "earshot-1.2.2": {
+  "Visual C++": {
     "texts": {
-      "LICENSE-APACHE": {
-        "url": "https://raw.githubusercontent.com/pykeio/earshot/c400f15bd232dda30a297eec90235bd09066cab7/LICENSE-APACHE",
-        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-      },
-      "LICENSE-MIT": {
-        "url": "https://raw.githubusercontent.com/pykeio/earshot/c400f15bd232dda30a297eec90235bd09066cab7/LICENSE-MIT",
-        "sha256": "e5f6595150dbac6fc41562928efd16df2786c000ee55614647249705d8746703"
+      "LICENSE.txt": {
+        "url": "https://raw.githubusercontent.com/python/cpython/26badd80b6dc7786cd8fb63c3608a31f04754219/PC/crtlicense.txt",
+        "sha256": "3c71b3ae243121f6f227374cd1ef7c59ed07b1969b330d0e947f91a3a1b3fd73"
       }
     }
   },

@@ -256,14 +256,14 @@ impl Writer {
     }
 
     /// Whether the latest snapshot has yet to reach the game.
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(super) fn pending(&self) -> bool {
         let state = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.wanted.is_some() && !state.delivered
     }
 
     /// Waits at most until `deadline` for the worker to deliver the latest snapshot.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(super) fn wait_delivered(&mut self, deadline: Instant) {
         let (lock, changed) = &*self.shared;
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);

@@ -32,7 +32,7 @@ pub(super) const SETUP: &str = "BouBou-Setup.exe";
 pub(super) const INSTALLED: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\BouBouApp";
 pub(super) const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub(super) const RECOVERY: &str = "BouBouRecovery";
-/// A desktop that quits gives its runner up to 20 seconds to stop.
+/// Give the previous desktop time to release its workers and exit.
 pub(super) const CLAIM_WAIT: Duration = Duration::from_secs(30);
 
 /// The desktop's own per-user data, outside the replaceable program folder.

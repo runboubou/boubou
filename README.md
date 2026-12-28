@@ -29,20 +29,20 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 
 ## Connect your app
 
-On Apple Silicon or Windows, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](https://runboubou.com/docs/api/#windows) for speech, transcription and detection.
+On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](engines/README.md#start-a-local-server) for every request.
 
 | Task | Local API | Result |
 | --- | --- | --- |
 | Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
 | Read text aloud | `POST /v1/audio/speech` | WAV or PCM audio |
 | Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
-| Register a private voice on Apple Silicon | `POST /v1/audio/voices` | Voice ID and key |
+| Register a private voice | `POST /v1/audio/voices` | Voice ID and key |
 | Talk in real time | `WebSocket /v1/realtime` | Live audio and events |
 
 <details>
 <summary>Try it on a Mac or Linux with curl</summary>
 
-List the models, then read one line with Pocket TTS. The [Apple silicon build](engines/README.md#start-a-local-server) runs speech, transcription and Realtime in Rust without Python.
+List the models, then read one line with Pocket TTS. The [native workers](engines/README.md#start-a-local-server) run offline once the requested files are installed.
 
 ```sh
 curl -fsS http://127.0.0.1:2682/v1/models
@@ -54,13 +54,13 @@ curl -fsS http://127.0.0.1:2682/v1/audio/speech \
 
 </details>
 
-On Apple silicon, choose the models independently for each [Realtime connection](engines/README.md#realtime). A text chat needs only `llm`. Here is a voice connection with all three stages.
+Choose the models independently for each [Realtime connection](engines/README.md#realtime). A text chat needs only `llm`. Here is a voice connection with all three stages.
 
 ```text
 ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocket-tts:english_2026-10
 ```
 
-See [Game Link](engines/README.md#game-link) for the local mailbox and the [API guide](https://runboubou.com/docs/api/) for other platforms.
+See [Game Link](engines/README.md#game-link) for the local mailbox and the [API guide](https://runboubou.com/docs/api/) for examples.
 
 ## Voice as an interface
 

@@ -26,8 +26,8 @@ impl Home {
         Mailboxes::configured(include_str!("../mailboxes.json"), home, given)
     }
 
-    fn game(&self, given: &[&Path], ready: Ready) -> Game {
-        Game::new(self.watch(given), ready).unwrap()
+    fn game(&self, given: &[&Path]) -> Game {
+        Game::new(self.watch(given)).unwrap()
     }
 }
 
@@ -58,8 +58,7 @@ fn list(game: &mut Game, host: &mut Scripted) {
 
 /// How many mailboxes of the shared folder, or linked from it, are watched.
 fn found(game: &Game) -> usize {
-    let shipped = 1;
-    game.mailboxes.folders().count() - shipped
+    game.mailboxes.folders().count()
 }
 
 #[cfg(unix)]
@@ -79,30 +78,28 @@ fn link(folder: &Path, at: &Path) {
 
 #[test]
 fn an_app_that_makes_its_folder_later_completes_a_typed_turn() {
-    for version in [1, 2] {
-        let home = Home::new();
-        let mut host = Scripted::default();
-        let mut game = home.game(&[], Ready::windows(false));
-        game.tick_with(&mut host, false).unwrap();
-        assert!(host.shown[0].contains("<app ID>"), "{:?}", host.shown);
-        // BouBou leaves the folder to the apps.
-        assert_eq!(fs::read_dir(&home.0.0).unwrap().count(), 0);
+    let home = Home::new();
+    let mut host = Scripted::default();
+    let mut game = home.game(&[]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(host.shown[0].contains("<app ID>"), "{:?}", host.shown);
+    // BouBou leaves the folder to the apps.
+    assert_eq!(fs::read_dir(&home.0.0).unwrap().count(), 0);
 
-        let reader = home.add(READER);
-        app(&reader, version, [hello_as(READER, "k3h9x0qa")]);
-        let began = Instant::now();
-        let welcome = until(&mut game, &mut host, &reader, welcomed("k3h9x0qa"));
-        assert!(began.elapsed() < 4 * HEARTBEAT);
-        let ack = welcome["s"].as_u64().unwrap();
-        app(&reader, version, [status("k3h9x0qa", 2, ack), turn(3)]);
-        let say = until(&mut game, &mut host, &reader, |m| {
-            m["t"] == "say" && m["final"] == true
-        });
-        assert_eq!(
-            (&say["text"], &say["v"]),
-            (&json!("Hello."), &json!(version))
-        );
-    }
+    let reader = home.add(READER);
+    app(&reader, [hello_as(READER, "k3h9x0qa")]);
+    let began = Instant::now();
+    let welcome = until(&mut game, &mut host, &reader, welcomed("k3h9x0qa"));
+    assert!(began.elapsed() < 4 * HEARTBEAT);
+    let ack = welcome["s"].as_u64().unwrap();
+    app(&reader, [status("k3h9x0qa", 2, ack), turn(3)]);
+    let say = until(&mut game, &mut host, &reader, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(
+        (&say["text"], &say["v"]),
+        (&json!("Hello."), &json!(VERSION))
+    );
 }
 
 #[test]
@@ -112,7 +109,7 @@ fn a_leftover_file_in_the_shared_folder_opens_nothing_until_it_changes() {
     reader.app(&[hello_as(READER, "k3h9x0qa")]);
     reader.date(-2 * SILENT.as_millis() as i64);
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::windows(false));
+    let mut game = home.game(&[]);
     for _ in 0..3 {
         list(&mut game, &mut host);
         assert!(found(&game) == 0 && game.link.epoch.is_none());
@@ -137,14 +134,11 @@ fn an_app_must_say_the_name_of_its_folder_even_while_the_runner_loads() {
             loading,
             ..Scripted::default()
         };
-        let ready = if loading {
-            Ready::waiting()
-        } else {
-            Ready::windows(false)
-        };
-        let mut game = home.game(&[], ready);
+        let mut game = home.game(&[]);
         let mut refused = |game: &mut Game, version, epoch: &'static str| {
-            app(&reader, version, [hello_as("projectzomboid", epoch)]);
+            let mut greeting = hello_as("projectzomboid", epoch);
+            greeting["v"] = json!(version);
+            reader.app(&[greeting]);
             until(game, &mut host, &reader, |m| {
                 m["t"] == "welcome" && m["e"] == epoch
             })["error"]
@@ -153,7 +147,7 @@ fn an_app_must_say_the_name_of_its_folder_even_while_the_runner_loads() {
         let error = refused(&mut game, 2, "k3h9x0qa");
         assert_eq!(
             error,
-            json!({"code": "update_mod", "fix": "Set game to com.example.reader, the name of this app's mailbox folder."})
+            json!({"code": "update_mod", "fix": "Set game to com.example.reader for this folder."})
         );
         let too_new = refused(&mut game, VERSION + 2, "m4j0y1rb");
         assert_eq!(too_new["code"], "update_boubou");
@@ -161,7 +155,7 @@ fn an_app_must_say_the_name_of_its_folder_even_while_the_runner_loads() {
 
         // The runner is up now, which opens nothing for a refused app.
         host.loading = false;
-        game.activate(Ready::windows(false));
+        game.activate(|_| false);
         reader.app(&[status("p8d2w6mf", 2, 1)]);
         game.tick_with(&mut host, false).unwrap();
         assert!(!game.linked() && host.restarts.is_empty() && host.sent.is_empty());
@@ -185,14 +179,14 @@ fn a_second_mod_in_game_storage_connects_without_registration() {
             fs::create_dir_all(&mailbox.0).unwrap();
             group.mailboxes.expire();
             let hello = hello_as("projectzomboid", epoch);
-            let ack = desktop_link(&mut group, &mut host, &mailbox, 2, hello);
+            let ack = desktop_link(&mut group, &mut host, &mailbox, hello);
             // The game can see the welcome before the writer records its delivery.
             written(&mut group);
-            app(&mailbox, 2, [status(epoch, 3, ack)]);
+            app(&mailbox, [status(epoch, 3, ack)]);
             desktop_pass(&mut group, &mut host);
             assert_eq!(group.connected(), Some(App::Named("projectzomboid")));
             assert_eq!(
-                group.selected_lease().unwrap().0,
+                selection(&mut group).unwrap().0,
                 mailbox.0.canonicalize().unwrap()
             );
             written(&mut group);
@@ -228,16 +222,15 @@ fn a_mod_with_an_old_file_clock_is_seen_among_more_than_one_page_of_leftovers() 
         desktop_pass(&mut group, &mut host);
     }
     assert_eq!(watching(&group), [true]);
-    assert_eq!(group.selected_lease(), None);
+    assert_eq!(selection(&mut group), None);
     desktop_link(
         &mut group,
         &mut host,
         live,
-        2,
         hello_as("projectzomboid", "m4j0y1rb"),
     );
     assert_eq!(
-        group.selected_lease().unwrap().0,
+        selection(&mut group).unwrap().0,
         live.0.canonicalize().unwrap()
     );
 }
@@ -264,7 +257,7 @@ fn mod_storage_only_accepts_direct_game_mailboxes() {
     desktop_pass(&mut group, &mut host);
     let welcome = desktop_until(&mut group, &mut host, &wrong, |m| m["t"] == "welcome");
     assert_eq!(welcome["error"]["code"], "update_mod");
-    assert_eq!(group.selected_lease(), None);
+    assert_eq!(selection(&mut group), None);
 }
 
 #[test]
@@ -290,7 +283,7 @@ fn a_recreated_mod_folder_does_not_inherit_a_session() {
     let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
     let mut host = Scripted::default();
     let greeting = hello_as("projectzomboid", "k3h9x0qa");
-    let ack = desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+    let ack = desktop_link(&mut group, &mut host, &mailbox, greeting);
     written(&mut group);
     // The game can replace its file without losing the live session.
     fs::remove_file(mailbox.0.join("to_boubou.txt")).unwrap();
@@ -300,11 +293,11 @@ fn a_recreated_mod_folder_does_not_inherit_a_session() {
     desktop_pass(&mut group, &mut host);
     assert_eq!(watching(&group), [false]);
     fs::create_dir(&mailbox.0).unwrap();
-    app(&mailbox, 2, [status("k3h9x0qa", 3, ack)]);
+    app(&mailbox, [status("k3h9x0qa", 3, ack)]);
     desktop_pass(&mut group, &mut host);
     assert_eq!(watching(&group), [true]);
     assert_eq!(group.games[0].reserved(), None);
-    assert_eq!(group.selected_lease(), None);
+    assert_eq!(selection(&mut group), None);
 }
 
 #[test]
@@ -319,7 +312,7 @@ fn redirecting_an_active_mod_does_not_redirect_its_session() {
     let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
     let mut host = Scripted::default();
     let greeting = hello_as("projectzomboid", "k3h9x0qa");
-    desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+    desktop_link(&mut group, &mut host, &mailbox, greeting);
     written(&mut group);
     assert_eq!(fs::read_to_string(existing).unwrap(), "unchanged");
     move_folder(&mailbox.0, &home.0.0.join("old"));
@@ -337,13 +330,17 @@ fn redirecting_an_active_mod_does_not_redirect_its_session() {
 fn a_fixed_place_still_takes_any_game() {
     let home = Home::new();
     let given = Mailbox::new();
-    let shipped = Mailbox(home.0.0.join("Zomboid/Lua/Someone"));
-    fs::create_dir_all(&shipped.0).unwrap();
+    let other = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = home.game(&[&given.0], Ready::windows(false));
+    let mut game = home.game(&[&given.0, &other.0]);
     let order: Vec<_> = game.mailboxes.folders().map(Path::to_owned).collect();
-    assert_eq!(order, home.watch(&[&given.0]).folders().collect::<Vec<_>>());
-    for (mailbox, epoch) in [(&given, "k3h9x0qa"), (&shipped, "m4j0y1rb")] {
+    assert_eq!(
+        order,
+        home.watch(&[&given.0, &other.0])
+            .folders()
+            .collect::<Vec<_>>()
+    );
+    for (mailbox, epoch) in [(&given, "k3h9x0qa"), (&other, "m4j0y1rb")] {
         mailbox.app(&[hello_as("anything", epoch)]);
         mailbox.date(1_000);
         until(&mut game, &mut host, mailbox, welcomed(epoch));
@@ -364,7 +361,7 @@ fn other_entries_of_the_shared_folder_are_not_answered() {
     fs::create_dir_all(home.apps().join("com.example.folder/to_boubou.txt")).unwrap();
 
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::windows(false));
+    let mut game = home.game(&[]);
     for _ in 0..3 {
         list(&mut game, &mut host);
         wrong.app(&[hello_as("Reader", "k3h9x0qa")]);
@@ -376,7 +373,7 @@ fn other_entries_of_the_shared_folder_are_not_answered() {
         .filter(|note| note.starts_with("Ignored"))
         .collect();
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("Reader") && notes[0].contains("64 lowercase ASCII"));
+    assert!(!notes[0].contains("Reader") && notes[0].contains("64 lowercase ASCII"));
 }
 
 #[test]
@@ -386,7 +383,7 @@ fn a_linked_folder_is_watched_once_under_its_name_in_the_shared_folder() {
     link(&elsewhere.0, &home.apps().join(READER));
     elsewhere.app(&[hello_as(READER, "k3h9x0qa")]);
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::windows(false));
+    let mut game = home.game(&[]);
     until(&mut game, &mut host, &elsewhere, welcomed("k3h9x0qa"));
 
     // Neither a second link to it nor one to a folder beside it is another app.
@@ -409,7 +406,7 @@ fn a_given_folder_keeps_its_place_but_one_in_the_shared_folder_needs_its_name() 
     link(&elsewhere.0, &home.apps().join(READER));
     elsewhere.app(&[hello("k3h9x0qa")]);
     let mut host = Scripted::default();
-    let mut game = home.game(&[&elsewhere.0], Ready::windows(false));
+    let mut game = home.game(&[&elsewhere.0]);
     let before = game.mailboxes.folders().count();
     until(&mut game, &mut host, &elsewhere, welcomed("k3h9x0qa"));
     assert_eq!(game.mailboxes.folders().count(), before);
@@ -424,7 +421,7 @@ fn a_given_folder_keeps_its_place_but_one_in_the_shared_folder_needs_its_name() 
             place.clone()
         };
         let mut host = Scripted::default();
-        let mut game = home.game(&[&given], Ready::windows(false));
+        let mut game = home.game(&[&given]);
         let before = game.mailboxes.folders().count();
         // The app comes just after a listing.
         game.tick_with(&mut host, false).unwrap();
@@ -451,7 +448,7 @@ fn a_given_folder_with_an_invalid_name_in_the_shared_folder_is_not_answered() {
         let (home, outside) = (Home::new(), Mailbox::new());
         let place = home.apps().join("Reader");
         let mut host = Scripted::default();
-        let mut game = home.game(&[&place], Ready::windows(false));
+        let mut game = home.game(&[&place]);
         if made_later {
             game.tick_with(&mut host, false).unwrap();
         }
@@ -479,7 +476,7 @@ fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
     let old = home.add("com.example.old");
     old.app(&[hello_as("com.example.old", "k3h9x0qa")]);
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::windows(false));
+    let mut game = home.game(&[]);
     until(&mut game, &mut host, &old, welcomed("k3h9x0qa"));
 
     let new = home.apps().join(READER);
@@ -497,12 +494,7 @@ fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
 fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     let home = Home::new();
     let mut host = Scripted::default();
-    let mut ready = Ready::windows(false);
-    if let Ready::Talk { offer, .. } = &mut ready {
-        offer.voices.others = ["marius", "jean"].map(|name| (name, name.into())).into();
-    }
-    let mut game = home.game(&[], ready);
-    // The third app asks for a voice that this run does not offer.
+    let mut game = home.game(&[]);
     for (id, epoch, voice, sent, speaks) in [
         (READER, "k3h9x0qa", "marius", Some("marius"), "marius"),
         (
@@ -512,7 +504,13 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
             Some("jean"),
             "jean",
         ),
-        ("com.example.guide", "p8d2w6mf", "lola", None, "alba"),
+        (
+            "com.example.guide",
+            "p8d2w6mf",
+            "lola",
+            Some("lola"),
+            "lola",
+        ),
     ] {
         let mailbox = home.add(id);
         let mut greeting = hello_as(id, epoch);
@@ -535,7 +533,7 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
         words["e"] = json!(epoch);
         words["offered"] = json!([voice]);
         let ack = welcome["s"].as_u64().unwrap();
-        app(&mailbox, 2, [status(epoch, 2, ack), words]);
+        app(&mailbox, [status(epoch, 2, ack), words]);
         until(&mut game, &mut host, &mailbox, |m| {
             m["t"] == "say" && m["final"] == true
         });
@@ -628,7 +626,7 @@ fn conversation(
         }
         let text = json!(messages).to_string();
         let text = text.replace(epoch, "EPOCH").replace(&game.link.b, "BOOT");
-        serde_json::from_str(&text.replace(&game.runner_key, "KEY")).unwrap()
+        serde_json::from_str(&text).unwrap()
     })
 }
 
@@ -642,10 +640,12 @@ fn with(mut base: Value, fields: Value) -> Value {
 }
 
 /// The complete welcome of a conversation, with what it confirms.
-fn greeted(version: u64, confirmed: Value) -> Vec<Value> {
-    let welcome = json!({"v": version, "e": "EPOCH", "t": "welcome", "b": "BOOT",
-        "boubou": env!("CARGO_PKG_VERSION"), "voice": false, "text": true, "tier": "T1",
-        "model": "Qwen3.5-4B"});
+fn greeted(confirmed: Value) -> Vec<Value> {
+    let welcome = json!({"v": VERSION, "e": "EPOCH", "t": "welcome", "b": "BOOT",
+        "boubou": env!("CARGO_PKG_VERSION"), "voice": false, "text": true,
+        "stt":"whisper-base","stt_backend":"whisper.cpp",
+        "llm":"Qwen3.5-4B-Q4_K_M","llm_backend":"llama.cpp",
+        "tts":"pocket-tts:english_2026-10","tts_backend":"xn"});
     vec![with(welcome, confirmed)]
 }
 
@@ -668,9 +668,7 @@ fn session(settings: Value) -> Value {
 }
 
 fn first_session(settings: Value) -> Value {
-    let detection = json!({"type": "server_vad", "interrupt_response": false,
-        "create_response": false, "silence_duration_ms": 30_000});
-    let audio = json!({"input": {"turn_detection": detection}});
+    let audio = json!({"input":{"turn_detection":null},"output":{"voice":"alba"}});
     session(with(json!({"tools": [], "audio": audio}), settings))
 }
 
@@ -693,7 +691,7 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         reads: true,
         ..Scripted::default()
     };
-    let mut game = home.game(&[], Ready::windows(false));
+    let mut game = home.game(&[]);
     let mut run = |epoch: &str, greeting: &Value, ask_seconds: u64, messages: &[Value]| {
         let host = (&home, &mut game, &mut host);
         conversation(host, epoch, greeting, ask_seconds, messages)
@@ -717,9 +715,9 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
     let aside = json!({"conversation": "none", "output_modalities": ["text"],
         "instructions": "Count.", "input": [item("Two.")["item"]]});
     let aside = reply(with(aside, no_tools.clone()));
-    let spoken = |text: &str| json!({"type": SPEAK, "text": text, "key": "KEY"});
-    let mail = |version: u64, messages: Vec<Value>| -> Vec<Value> {
-        let envelope = json!({"v": version, "e": "EPOCH"});
+    let spoken = |text: &str| json!({"type": SPEAK, "text": text});
+    let mail = |messages: Vec<Value>| -> Vec<Value> {
+        let envelope = json!({"v": VERSION, "e": "EPOCH"});
         messages
             .into_iter()
             .map(|m| with(m, envelope.clone()))
@@ -746,11 +744,8 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
     ];
     let rejected = |message: u64, field: &str, rule: &str| json!({"t": "rejected", "message": message, "field": field, "rule": rule});
     let guide_conversation = [
-        greeted(
-            2,
-            json!({"decision_model": "disabled", "max_output_tokens": 60, "rejections": true,
-                "context_budget": {"total_tokens": 4000, "maximum_tokens": 262_144}}),
-        ),
+        greeted(json!({"max_output_tokens": 60, "rejections": true,
+                "context_budget": {"total_tokens": 4000, "maximum_tokens": 262_144}})),
         requests(vec![
             first_session(
                 json!({"instructions": "Use short lines.", "max_output_tokens": 60,
@@ -758,28 +753,24 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
             ),
             context.clone(),
             item("Follow me."),
-            session(json!({"tools": [function("follow"), function("wait")]})),
-            reply(json!({})),
+            reply(json!({"tools": [function("follow"), function("wait")],"tool_choice":"auto"})),
             aside.clone(),
             context.clone(),
             item("Hm?"),
             reply(no_tools.clone()),
             spoken("What?"),
         ]),
-        mail(
-            2,
-            vec![
-                say(1, "Hello."),
-                answer("a"),
-                rejected(5, "timeout_ms", UNCONFIRMED),
-                rejected(6, "tool_choice", UNCONFIRMED),
-                with(
-                    rejected(7, "reply", "a reply has too many characters"),
-                    json!({"maximum": 256}),
-                ),
-                say(4, "What?"),
-            ],
-        ),
+        mail(vec![
+            say(1, "Hello."),
+            answer("a"),
+            rejected(5, "timeout_ms", UNCONFIRMED),
+            rejected(6, "tool_choice", UNCONFIRMED),
+            with(
+                rejected(7, "reply", "a reply has too many characters"),
+                json!({"maximum": 256}),
+            ),
+            say(4, "What?"),
+        ]),
     ];
 
     // Long lines, a large catalogue and no fallback. It is not told of its useless result.
@@ -804,15 +795,12 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         turn(3, "Read it.", json!({"reply": line})),
     ];
     let reader_conversation = [
-        greeted(
-            2,
-            json!({"decision_model": "disabled", "max_output_tokens": 2000,
+        greeted(json!({"max_output_tokens": 2000,
                 "context_budget": {"total_tokens": 33_002, "maximum_tokens": 262_144},
                 "exact_instructions": true, "app_reply_length": true, "turn_tool_choice": true,
                 "ask_timeout": {"default_ms": 30_000, "maximum_ms": 2_147_483_647_u64},
                 "silent_failure": true, "app_reply": true,
-                "long_reply": {"maximum_characters": 4096}}),
-        ),
+                "long_reply": {"maximum_characters": 4096}})),
         requests(vec![
             first_session(
                 json!({"instructions": "Read in full.", "max_output_tokens": 2000,
@@ -832,13 +820,15 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
             context.clone(),
             spoken(&line),
         ]),
-        mail(
-            2,
-            vec![answer("b"), say(1, "Hello."), say(2, ""), say(3, &line)],
-        ),
+        mail(vec![
+            answer("b"),
+            say(1, "Hello."),
+            say(2, ""),
+            say(3, &line),
+        ]),
     ];
 
-    // Only the fields that every version of BouBou knows.
+    // One app needs only the required settings.
     let old = with(
         hello_as("com.example.old", ""),
         json!({"tools": [tool("follow")]}),
@@ -849,20 +839,19 @@ fn an_app_gets_its_own_conversation_before_and_after_one_with_other_settings() {
         turn(2, "Hm?", json!({})),
     ];
     let old_conversation = [
-        greeted(1, json!({})),
+        greeted(json!({})),
         requests(vec![
             first_session(json!({"instructions": "Speak briefly."})),
             context.clone(),
             item("Follow me."),
-            session(json!({"tools": [function("follow")]})),
-            reply(json!({})),
+            reply(json!({"tools": [function("follow")],"tool_choice":"auto"})),
             aside,
             context,
             item("Hm?"),
             reply(no_tools),
             spoken("What?"),
         ]),
-        mail(1, vec![say(1, "Hello."), answer("a"), say(2, "What?")]),
+        mail(vec![say(1, "Hello."), answer("a"), say(2, "What?")]),
     ];
 
     assert_eq!(
@@ -892,7 +881,7 @@ fn a_mod_report_can_only_add_the_declared_game_log() {
     let mut watched = home.watch(&[]);
     watched.look(Instant::now());
     let (folder, kind) = watched.found().next().unwrap();
-    let mut session = Link::new("m2p7r4tz".into(), Ready::windows(false));
+    let mut session = Link::new("m2p7r4tz".into());
     session.origin = kind.clone();
     let bundle = |log: &str| {
         let report = json!({"note": "It broke.", "turns": [], "mods": [], "log": log});
@@ -919,7 +908,7 @@ fn a_report_from_the_shared_folder_reads_no_log_outside_the_apps_own() {
     fs::create_dir(reader.join("logs")).unwrap();
     fs::write(reader.join("logs/app.log"), "mine").unwrap();
     link(&other.0, &reader.join("other"));
-    let mut link = Link::new("m2p7r4tz".into(), Ready::windows(false));
+    let mut link = Link::new("m2p7r4tz".into());
     let bundle = |link: &Link, folder: &Path, log: &str| {
         let report = json!({"note": "It broke.", "turns": [], "mods": [], "log": log});
         link.bundle(&serde_json::from_value(report).unwrap(), folder)
@@ -1008,15 +997,14 @@ fn desktop_link(
     group: &mut DesktopGroup,
     host: &mut Scripted,
     mailbox: &Mailbox,
-    version: u64,
     greeting: Value,
 ) -> u64 {
     let epoch = greeting["e"].as_str().unwrap().to_owned();
-    app(mailbox, version, [greeting]);
+    app(mailbox, [greeting]);
     desktop_until(group, host, mailbox, |m| {
         m["e"] == epoch && m["error"]["code"] == "not_ready"
     });
-    app(mailbox, version, [status(&epoch, 2, 1)]);
+    app(mailbox, [status(&epoch, 2, 1)]);
     let ready = desktop_until(group, host, mailbox, welcomed(&epoch));
     ready["s"].as_u64().unwrap()
 }
@@ -1032,137 +1020,140 @@ fn custom(id: &str, epoch: &str, voice: &str) -> Value {
 
 #[test]
 fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
-    for version in [1, 2] {
-        let home = Home::new();
-        let mut host = Scripted::default();
-        let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
-        desktop_pass(&mut group, &mut host);
-        assert!(group.games.is_empty() && !home.apps().exists());
+    let home = Home::new();
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    desktop_pass(&mut group, &mut host);
+    assert!(group.games.is_empty() && !home.apps().exists());
 
-        let reader = home.add(READER);
-        let began = Instant::now();
-        let greeting = custom(READER, "k3h9x0qa", "alba");
-        let ack = desktop_link(&mut group, &mut host, &reader, version, greeting);
-        assert!(began.elapsed() < 4 * HEARTBEAT);
-        let folder = reader.0.canonicalize().unwrap();
-        let lease = Some((folder.as_path(), true));
-        assert_eq!(group.selected_lease(), lease);
-        app(
-            &reader,
-            version,
-            [status("k3h9x0qa", 3, ack), {
-                let mut words = turn(4);
-                words["offered"] = json!(["alba"]);
-                words
-            }],
-        );
+    let reader = home.add(READER);
+    let began = Instant::now();
+    let greeting = custom(READER, "k3h9x0qa", "alba");
+    let ack = desktop_link(&mut group, &mut host, &reader, greeting);
+    assert!(began.elapsed() < 4 * HEARTBEAT);
+    let folder = reader.0.canonicalize().unwrap();
+    let lease = Some((folder.as_path(), true));
+    assert_eq!(selection(&mut group), lease);
+    app(
+        &reader,
+        [status("k3h9x0qa", 3, ack), {
+            let mut words = turn(4);
+            words["offered"] = json!(["alba"]);
+            words
+        }],
+    );
 
-        // The reply plays while the next app makes its folder.
-        host.playing = true;
-        desktop_until(&mut group, &mut host, &reader, |m| m["t"] == "say");
-        let (silenced, sent) = (host.silenced, host.sent.len());
-        let writer = home.add("com.example.writer");
-        let greeting = custom("com.example.writer", "m4j0y1rb", "marius");
-        app(&writer, version, [greeting]);
-        desktop_pass(&mut group, &mut host);
-        app(&writer, version, [status("m4j0y1rb", 2, 0)]);
-        desktop_until(&mut group, &mut host, &writer, |m| {
-            m["error"]["code"] == "not_ready" && m["error"]["fix"] == "BouBou is in use."
-        });
-        desktop_until(&mut group, &mut host, &writer, |m| {
-            m["t"] == "status" && m["ack"] == 2
-        });
-        assert_eq!((host.silenced, host.sent.len()), (silenced, sent));
-        assert_eq!(
-            (group.selected_lease(), &host.restarts[..]),
-            (lease, &[true][..])
-        );
-        host.playing = false;
-        let say = desktop_until(&mut group, &mut host, &reader, |m| m["final"] == true);
-        assert_eq!(say["text"], "Hello.");
-        let own = |host: &Scripted, id: &str, voice: &str| {
-            let session = &host.sent[0]["session"];
-            assert_eq!(session["instructions"], format!("You are {id}."));
-            let chosen = (voice != "alba").then(|| json!({"voice": voice}));
-            assert_eq!(session["audio"].get("output"), chosen.as_ref());
-            let all = json!(host.sent).to_string();
-            let other = if voice == "alba" { "marius" } else { "alba" };
-            assert!(all.contains(voice) && !all.contains(other), "{all}");
-        };
-        own(&host, READER, "alba");
-        assert_eq!(group.connected(), Some(App::Shared(READER)));
+    // The reply plays while the next app makes its folder.
+    host.playing = true;
+    desktop_until(&mut group, &mut host, &reader, |m| m["t"] == "say");
+    let (silenced, sent) = (host.silenced, host.sent.len());
+    let writer = home.add("com.example.writer");
+    let greeting = custom("com.example.writer", "m4j0y1rb", "marius");
+    app(&writer, [greeting]);
+    desktop_pass(&mut group, &mut host);
+    app(&writer, [status("m4j0y1rb", 2, 0)]);
+    desktop_until(&mut group, &mut host, &writer, |m| {
+        m["error"]["code"] == "busy" && m["error"]["fix"] == "BouBou is in use."
+    });
+    desktop_until(&mut group, &mut host, &writer, |m| {
+        m["t"] == "status" && m["ack"] == 2
+    });
+    assert_eq!((host.silenced, host.sent.len()), (silenced, sent));
+    assert_eq!(
+        (selection(&mut group), &host.restarts[..]),
+        (lease, &[true][..])
+    );
+    host.playing = false;
+    let say = desktop_until(&mut group, &mut host, &reader, |m| m["final"] == true);
+    assert_eq!(say["text"], "Hello.");
+    let own = |host: &Scripted, id: &str, voice: &str| {
+        let session = &host.sent[0]["session"];
+        assert_eq!(session["instructions"], format!("You are {id}."));
+        let chosen = Some(json!({"voice": voice}));
+        assert_eq!(session["audio"].get("output"), chosen.as_ref());
+        let all = json!(host.sent).to_string();
+        let other = if voice == "alba" { "marius" } else { "alba" };
+        assert!(all.contains(voice) && !all.contains(other), "{all}");
+    };
+    own(&host, READER, "alba");
+    assert_eq!(group.connected(), Some(App::Shared(READER)));
 
-        // Only its silence hands the runner over.
-        host.sent.clear();
-        group_tick(&mut group, &mut host, true).unwrap();
-        assert_eq!(group.connected(), None);
-        app(&writer, version, [status("m4j0y1rb", 3, 0)]);
-        let ready = desktop_until(&mut group, &mut host, &writer, welcomed("m4j0y1rb"));
-        let mut words = turn(5);
-        (words["e"], words["offered"]) = (json!("m4j0y1rb"), json!(["marius"]));
-        let ack = ready["s"].as_u64().unwrap();
-        app(&writer, version, [status("m4j0y1rb", 4, ack), words]);
-        desktop_until(&mut group, &mut host, &writer, |m| m["final"] == true);
-        own(&host, "com.example.writer", "marius");
-        let writing = Some(App::Shared("com.example.writer"));
-        assert_eq!(group.connected(), writing);
-        assert_eq!(host.restarts, [true, false, true]);
-        let order: Vec<_> = (group.games.iter())
-            .map(|game| game.mailboxes.folders().next().unwrap().to_owned())
-            .collect();
-        assert_eq!(order, [folder, writer.0.canonicalize().unwrap()]);
-    }
+    // Only its silence hands the runner over.
+    host.sent.clear();
+    group_tick(&mut group, &mut host, true).unwrap();
+    assert_eq!(group.connected(), None);
+    app(&writer, [status("m4j0y1rb", 3, 0)]);
+    let ready = desktop_until(&mut group, &mut host, &writer, welcomed("m4j0y1rb"));
+    let mut words = turn(5);
+    (words["e"], words["offered"]) = (json!("m4j0y1rb"), json!(["marius"]));
+    let ack = ready["s"].as_u64().unwrap();
+    app(&writer, [status("m4j0y1rb", 4, ack), words]);
+    desktop_until(&mut group, &mut host, &writer, |m| m["final"] == true);
+    own(&host, "com.example.writer", "marius");
+    let writing = Some(App::Shared("com.example.writer"));
+    assert_eq!(group.connected(), writing);
+    assert_eq!(host.restarts, [true, false, true]);
+    let order: Vec<_> = (group.games.iter())
+        .map(|game| game.mailboxes.folders().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(order, [folder, writer.0.canonicalize().unwrap()]);
 }
 
 #[test]
 fn an_app_hears_why_a_desktop_has_no_runner_yet_and_then_links_in_the_same_epoch() {
-    for version in [1, 2] {
-        let home = Home::new();
-        let mut host = Scripted::default();
-        let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
-        let reader = home.add(READER);
-        app(&reader, version, [custom(READER, "k3h9x0qa", "alba")]);
-        let mut wait = |fix: Option<&str>, mailbox: &Mailbox| {
-            let told = fix.unwrap_or(GETTING_READY);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                group.mailboxes.expire();
-                group.wait(fix, Game::wait).unwrap();
-                let welcomes = mailbox.host().into_iter().filter(|m| m["t"] == "welcome");
-                if let Some(newest) = welcomes.max_by_key(|m| m["s"].as_u64())
-                    && newest["error"]["fix"] == told
-                {
-                    assert_eq!(newest["error"]["code"], "not_ready");
-                    return newest;
-                }
-                assert!(Instant::now() < deadline, "{:?}", mailbox.host());
-                std::thread::sleep(Duration::from_millis(5));
-            }
+    let home = Home::new();
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let reader = home.add(READER);
+    app(&reader, [custom(READER, "k3h9x0qa", "alba")]);
+    use desktop::Waiting;
+    let mut wait = |fix: Waiting, mailbox: &Mailbox| {
+        let told = match fix {
+            Waiting::Paused => "Open BouBou and choose Resume to finish the setup.",
+            Waiting::Busy => "BouBou is in use.",
+            _ => GETTING_READY,
         };
-        let first = wait(None, &reader);
-        app(&reader, version, [status("k3h9x0qa", 2, 1)]);
-        wait(Some("Paused."), &reader);
-        // One that comes later hears the same at once.
-        let writer = home.add("com.example.writer");
-        app(
-            &writer,
-            version,
-            [custom("com.example.writer", "m4j0y1rb", "marius")],
-        );
-        assert_eq!(wait(Some("Paused."), &writer)["s"], 1);
-        let last = wait(None, &reader);
-        // Nothing is said twice.
-        assert_eq!(wait(None, &reader)["s"], last["s"]);
-        wait(None, &writer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            group.mailboxes.expire();
+            group.poll(fix, Game::wait).unwrap();
+            let welcomes = mailbox.host().into_iter().filter(|m| m["t"] == "welcome");
+            if let Some(newest) = welcomes.max_by_key(|m| m["s"].as_u64())
+                && newest["error"]["fix"] == told
+            {
+                let code = if matches!(fix, Waiting::Busy) {
+                    "busy"
+                } else {
+                    "not_ready"
+                };
+                assert_eq!(newest["error"]["code"], code);
+                return newest;
+            }
+            assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = wait(Waiting::Loading, &reader);
+    app(&reader, [status("k3h9x0qa", 2, 1)]);
+    wait(Waiting::Paused, &reader);
+    // One that comes later hears the same at once.
+    let writer = home.add("com.example.writer");
+    app(
+        &writer,
+        [custom("com.example.writer", "m4j0y1rb", "marius")],
+    );
+    assert_eq!(wait(Waiting::Busy, &writer)["s"], 1);
+    let last = wait(Waiting::Loading, &reader);
+    // Nothing is said twice.
+    assert_eq!(wait(Waiting::Loading, &reader)["s"], last["s"]);
+    wait(Waiting::Busy, &writer);
 
-        app(
-            &reader,
-            version,
-            [status("k3h9x0qa", 3, last["s"].as_u64().unwrap())],
-        );
-        let ready = desktop_until(&mut group, &mut host, &reader, welcomed("k3h9x0qa"));
-        assert_eq!(ready["b"], first["b"]);
-    }
+    app(
+        &reader,
+        [status("k3h9x0qa", 3, last["s"].as_u64().unwrap())],
+    );
+    let ready = desktop_until(&mut group, &mut host, &reader, welcomed("k3h9x0qa"));
+    assert_eq!(ready["b"], first["b"]);
 }
 
 /// Linux cannot resolve a path beyond 4096 bytes, but short links still reach the folder.
@@ -1181,8 +1172,8 @@ fn a_desktop_links_in_a_given_folder_whose_path_cannot_be_resolved() {
     let mailbox = Mailbox(given);
     let mut host = Scripted::default();
     let mut group = DesktopGroup::new(home.watch(&[&mailbox.0]), |_| false);
-    desktop_link(&mut group, &mut host, &mailbox, 2, hello("k3h9x0qa"));
-    assert_eq!(group.selected_lease(), Some((mailbox.0.as_path(), true)));
+    desktop_link(&mut group, &mut host, &mailbox, hello("k3h9x0qa"));
+    assert_eq!(selection(&mut group), Some((mailbox.0.as_path(), true)));
     assert_eq!(group.games.len(), 1);
 }
 
@@ -1210,7 +1201,7 @@ fn a_desktop_app_without_a_fresh_running_status_starts_no_runner() {
     wrong.app(&[status("k3h9x0qd", 2, 0)]);
     for _ in 0..3 {
         desktop_pass(&mut group, &mut host);
-        assert_eq!(group.selected_lease(), None);
+        assert_eq!(selection(&mut group), None);
     }
     let refused = desktop_until(&mut group, &mut host, &wrong, |m| m["t"] == "welcome");
     assert_eq!(refused["error"]["code"], "update_mod");
@@ -1221,14 +1212,12 @@ fn a_desktop_app_without_a_fresh_running_status_starts_no_runner() {
 /// A pass that offers voice to the apps for which `known` is true.
 fn voice_pass(group: &mut DesktopGroup, host: &mut Scripted, known: impl Fn(App) -> bool) {
     group
-        .poll(|game, selected| {
-            if let Some(epoch) = selected {
-                game.activate_desktop(epoch, "test-runner-key", &known);
-                game.offer_desktop_voice(&known);
-            }
-            host.loading = selected.is_none();
+        .poll(desktop::Waiting::Loading, |game| {
+            game.activate(&known);
+            game.offer_desktop_voice(&known);
+            host.loading = false;
             game.tick_with(host, false)?;
-            Ok(None::<()>)
+            Ok(())
         })
         .unwrap();
 }
@@ -1236,21 +1225,19 @@ fn voice_pass(group: &mut DesktopGroup, host: &mut Scripted, known: impl Fn(App)
 /// As the Windows desktop does, `known` stands for the approved program in front.
 #[test]
 fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
-    // The app's folder, the `game` it says, the version, whether it asks for the talk key, and
+    // The app's folder, the `game` it says, whether it asks for the talk key, and
     // whether it gets voice.
-    for (folder, game, version, asks, voice) in [
-        (READER, READER, 2, true, Some(true)),
-        (READER, READER, 2, false, Some(false)),
-        (READER, READER, 1, true, Some(false)),
+    for (folder, game, asks, voice) in [
+        (READER, READER, true, Some(true)),
+        (READER, READER, false, Some(false)),
         (
             "com.example.writer",
             "com.example.writer",
-            2,
             true,
             Some(false),
         ),
         // Refused, so it never says anything about voice.
-        ("com.example.writer", READER, 2, true, None),
+        ("com.example.writer", READER, true, None),
     ] {
         let home = Home::new();
         let mailbox = home.add(folder);
@@ -1260,15 +1247,16 @@ fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
         let mut greeting = hello_as(game, "k3h9x0qa");
         if asks {
             greeting["talk_key"] = json!(true);
+            greeting["named_key"] = json!(true);
         }
         // Nothing reads these.
         for field in ["app_id", "program", "programs", "apps", "voice_program"] {
             greeting[field] = json!(format!("{READER}=C:\\Reader\\Reader.exe"));
         }
-        app(&mailbox, version, [greeting]);
+        app(&mailbox, [greeting]);
         voice_pass(&mut group, &mut host, known);
-        app(&mailbox, version, [status("k3h9x0qa", 2, 0)]);
-        let case = format!("{folder} {game} v{version} {asks}");
+        app(&mailbox, [status("k3h9x0qa", 2, 0)]);
+        let case = format!("{folder} {game} {asks}");
         let deadline = Instant::now() + Duration::from_secs(5);
         let welcome = loop {
             voice_pass(&mut group, &mut host, known);
@@ -1283,26 +1271,25 @@ fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
         assert_eq!(welcome["voice"].as_bool(), voice, "{case}");
         if voice.is_none() {
             assert_eq!(welcome["error"]["code"], "update_mod", "{case}");
-            assert_eq!(group.selected_lease(), None, "{case}");
+            assert_eq!(selection(&mut group), None, "{case}");
             continue;
         }
         let ack = welcome["s"].as_u64().unwrap();
-        app(&mailbox, version, [status("k3h9x0qa", 3, ack)]);
+        app(&mailbox, [status("k3h9x0qa", 3, ack)]);
         while group.connected().is_none() {
             assert!(Instant::now() < deadline, "{case}");
             voice_pass(&mut group, &mut host, known);
         }
         assert_eq!(group.connected(), Some(App::Shared(folder)), "{case}");
         // The desktop's menu has a switch for an app that asks, approved or not.
-        let switch = (version == 2 && asks).then_some(App::Shared(folder));
+        let switch = asks.then_some(App::Shared(folder));
         assert_eq!(group.asks_to_talk(), switch, "{case}");
         let talks = group.games[0].talk_until().map(|(app, ..)| app);
         let expected = (voice == Some(true)).then_some(App::Shared(READER));
         assert_eq!(talks, expected, "{case}");
-        // Its program still runs, so the runner waits for it.
         away(&mut group.games[0], SILENT.as_millis() as u64 + 1_000);
         voice_pass(&mut group, &mut host, known);
-        assert_eq!(group.selected_lease().is_some(), folder == READER, "{case}");
+        assert!(group.active().is_none(), "{case}");
         assert_eq!(group.asks_to_talk(), None, "{case}");
     }
 }
@@ -1320,9 +1307,10 @@ fn an_approval_reaches_an_app_and_leaves_it_in_the_same_conversation() {
     let mut group = DesktopGroup::new(home.watch(&[]), known.clone());
     let mut greeting = hello_as(READER, "k3h9x0qa");
     greeting["talk_key"] = json!(true);
-    app(&mailbox, 2, [greeting]);
+    greeting["named_key"] = json!(true);
+    app(&mailbox, [greeting]);
     voice_pass(&mut group, &mut host, &known);
-    app(&mailbox, 2, [status("k3h9x0qa", 2, 0)]);
+    app(&mailbox, [status("k3h9x0qa", 2, 0)]);
     let deadline = Instant::now() + Duration::from_secs(5);
     let (mut said, mut ack) = (2, 0);
     for on in [false, true, false, true] {
@@ -1340,7 +1328,7 @@ fn an_approval_reaches_an_app_and_leaves_it_in_the_same_conversation() {
             std::thread::sleep(Duration::from_millis(5));
         };
         said += 1;
-        app(&mailbox, 2, [status("k3h9x0qa", said, ack)]);
+        app(&mailbox, [status("k3h9x0qa", said, ack)]);
         while group.games[0].talk_until().is_some() != on || group.asks_to_talk().is_none() {
             assert!(Instant::now() < deadline, "{on}");
             voice_pass(&mut group, &mut host, &known);
@@ -1365,7 +1353,7 @@ fn withdrawing_an_approval_ends_no_conversation() {
         let mut group = DesktopGroup::new(home.watch(&[]), known);
         let mut host = Scripted::default();
         let greeting = hello_as(READER, "k3h9x0qa");
-        desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+        desktop_link(&mut group, &mut host, &mailbox, greeting);
         approved.store(false, Ordering::Relaxed);
         if looks_again {
             group.look_again();
@@ -1387,7 +1375,7 @@ fn an_approved_app_is_let_go_sooner_once_its_program_has_ended() {
         let mut group = DesktopGroup::new(home.watch(&[]), running);
         let mut host = Scripted::default();
         let greeting = hello_as(id, "k3h9x0qa");
-        desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+        desktop_link(&mut group, &mut host, &mailbox, greeting);
         runs.store(false, Ordering::Relaxed);
         away(&mut group.games[0], 2_500);
         group_tick(&mut group, &mut host, false).unwrap();
@@ -1397,7 +1385,7 @@ fn an_approved_app_is_let_go_sooner_once_its_program_has_ended() {
         for _ in 0..2 {
             group_tick(&mut group, &mut host, false).unwrap();
         }
-        assert_eq!(group.selected_lease(), None, "{id}");
+        assert_eq!(selection(&mut group), None, "{id}");
     }
 }
 
@@ -1409,7 +1397,7 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
         let mailbox = if shared {
             home.add(game)
         } else {
-            let shipped = Mailbox(home.0.0.join("Zomboid/Lua/Someone"));
+            let shipped = Mailbox(home.0.0.join("Zomboid/mod_storage/AnotherMod"));
             fs::create_dir_all(&shipped.0).unwrap();
             shipped
         };
@@ -1420,9 +1408,10 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
         let pass = |group: &mut _, host: &mut _| voice_pass(group, host, known);
         let mut greeting = hello_as(game, "k3h9x0qa");
         greeting["talk_key"] = json!(true);
-        app(&mailbox, 2, [greeting]);
+        greeting["named_key"] = json!(true);
+        app(&mailbox, [greeting]);
         pass(&mut group, &mut host);
-        app(&mailbox, 2, [status("k3h9x0qa", 2, 0)]);
+        app(&mailbox, [status("k3h9x0qa", 2, 0)]);
         let deadline = Instant::now() + Duration::from_secs(5);
         let welcome = loop {
             pass(&mut group, &mut host);
@@ -1435,7 +1424,7 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
         };
         assert_eq!(welcome["voice"], !shared);
         let ack = welcome["s"].as_u64().unwrap();
-        app(&mailbox, 2, [status("k3h9x0qa", 3, ack)]);
+        app(&mailbox, [status("k3h9x0qa", 3, ack)]);
         while group.connected().is_none() {
             assert!(Instant::now() < deadline);
             pass(&mut group, &mut host);
@@ -1450,10 +1439,9 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
             assert!(!mailbox.host().iter().any(|m| m["voice"] == true));
             assert!(group.games[0].talk_until().is_none());
         }
-        // The runner stays only for a game that BouBou can still see.
         away(&mut group.games[0], SILENT.as_millis() as u64 + 1_000);
         pass(&mut group, &mut host);
-        assert_eq!(group.selected_lease().is_some(), !shared);
+        assert!(group.active().is_none());
     }
 }
 
@@ -1469,7 +1457,7 @@ fn a_desktop_app_keeps_its_folder_until_it_leaves_even_if_that_was_renamed() {
     let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
     let old = home.add("com.example.old");
     let greeting = hello_as("com.example.old", "k3h9x0qa");
-    let ack = desktop_link(&mut group, &mut host, &old, 1, greeting);
+    let ack = desktop_link(&mut group, &mut host, &old, greeting);
 
     let new = Mailbox(home.apps().join(READER));
     move_folder(&old.0, &new.0);
@@ -1478,7 +1466,7 @@ fn a_desktop_app_keeps_its_folder_until_it_leaves_even_if_that_was_renamed() {
         desktop_pass(&mut group, &mut host);
     }
     assert_eq!(watching(&group), [true]);
-    app(&new, 1, [status("k3h9x0qa", 3, ack), turn(4)]);
+    app(&new, [status("k3h9x0qa", 3, ack), turn(4)]);
     desktop_until(&mut group, &mut host, &new, |m| m["final"] == true);
     assert_eq!(host.restarts, [true]);
 
@@ -1490,7 +1478,7 @@ fn a_desktop_app_keeps_its_folder_until_it_leaves_even_if_that_was_renamed() {
         desktop_pass(&mut group, &mut host);
     }
     let greeting = hello_as(READER, "m4j0y1rb");
-    desktop_link(&mut group, &mut host, &new, 1, greeting);
+    desktop_link(&mut group, &mut host, &new, greeting);
     assert_eq!(watching(&group), [false, true]);
     let boot = &group.games[1].link.b;
     assert!(
@@ -1525,7 +1513,7 @@ fn two_desktop_games_never_share_a_real_folder() {
     assert_eq!(watching(&group), [true, true]);
     // A place that was a folder of its own can become a link too.
     let greeting = hello("m4j0y1rb");
-    desktop_link(&mut group, &mut host, &app, 1, greeting);
+    desktop_link(&mut group, &mut host, &app, greeting);
     fs::remove_dir(&gone.0).unwrap();
     link(&app.0, &gone.0);
     desktop_pass(&mut group, &mut host);
@@ -1547,7 +1535,7 @@ fn a_desktop_game_given_in_the_shared_folder_needs_its_app_id() {
     let refused = desktop_until(&mut group, &mut host, &mailbox, |m| m["t"] == "welcome");
     assert_eq!(refused["error"]["code"], "update_mod");
     let greeting = hello_as("projectzomboid", "m4j0y1rb");
-    desktop_link(&mut group, &mut host, &mailbox, 1, greeting);
+    desktop_link(&mut group, &mut host, &mailbox, greeting);
     assert_eq!(watching(&group), [true]);
 }
 
@@ -1556,7 +1544,7 @@ fn a_moved_desktop_game_yields_to_the_one_in_its_place() {
     let (home, first, second) = (Home::new(), Mailbox::new(), Mailbox::new());
     let mut host = Scripted::default();
     let mut group = DesktopGroup::new(home.watch(&[&first.0, &second.0]), |_| false);
-    desktop_link(&mut group, &mut host, &first, 1, hello("k3h9x0qa"));
+    desktop_link(&mut group, &mut host, &first, hello("k3h9x0qa"));
     second.app(&[hello("m4j0y1rb")]);
     desktop_pass(&mut group, &mut host);
     second.app(&[status("m4j0y1rb", 2, 0)]);
@@ -1581,14 +1569,14 @@ fn a_desktop_game_with_a_write_on_its_way_keeps_its_folder() {
     let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
     let old = home.add("com.example.old");
     let greeting = hello_as("com.example.old", "k3h9x0qa");
-    desktop_link(&mut group, &mut host, &old, 1, greeting);
+    desktop_link(&mut group, &mut host, &old, greeting);
     // Nothing can replace a folder of this name.
     written(&mut group);
     let blocked = old.0.join("to_game.json");
     fs::remove_file(&blocked).unwrap();
     fs::create_dir(&blocked).unwrap();
     group_tick(&mut group, &mut host, true).unwrap();
-    assert_eq!(group.selected_lease(), None);
+    assert_eq!(selection(&mut group), None);
 
     let new = Mailbox(home.apps().join(READER));
     move_folder(&old.0, &new.0);
@@ -1612,9 +1600,7 @@ fn a_desktop_has_a_limited_number_of_apps_but_always_its_fixed_places() {
     for n in 0..256 {
         let place = home.0.0.join(format!("gone{n}"));
         let mailbox = Mailboxes::one(place, MailboxKind::Shared(format!("app{n}")));
-        group
-            .games
-            .push(Game::new(mailbox, Ready::waiting()).unwrap());
+        group.games.push(Game::new(mailbox).unwrap());
     }
     let reader = home.add(READER);
     reader.app(&[hello_as(READER, "k3h9x0qa")]);
@@ -1626,13 +1612,10 @@ fn a_desktop_has_a_limited_number_of_apps_but_always_its_fixed_places() {
             .is_one(&given.0.canonicalize().unwrap(), &MailboxKind::Fixed)
     );
 
-    // The first detached slot is still leased. The next one can take a new app.
-    let boot = group.games[0].link.b.clone();
-    group.kept = Some((0, Instant::now() + desktop::KEPT));
+    // An unowned slot can serve the next app without growing the list.
     desktop_pass(&mut group, &mut host);
     assert_eq!(group.games.len(), 257);
-    assert_eq!(group.games[0].link.b, boot);
-    assert!(group.games[1].mailboxes.is_one(
+    assert!(group.games[0].mailboxes.is_one(
         &reader.0.canonicalize().unwrap(),
         &MailboxKind::Shared(READER.into())
     ));

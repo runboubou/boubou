@@ -105,7 +105,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_jobs_and_shard_proof(self):
         result = check_jobs(pages())
-        self.assertEqual(result['inference'][0]['profiles'], ['qwen:one', e.POCKET])
+        self.assertEqual(result['inference'][0]['models'], ['qwen:one', e.POCKET])
         self.assertEqual(result['inference'][0]['conversations'], 'candidate archive')
         self.assertEqual(result['inference'][1]['conversations'], 'team-mac/voices on checkout SHA')
         self.assertEqual(result['relocation']['linux-x64']['id'], 5)
@@ -132,18 +132,17 @@ class AssemblyTests(unittest.TestCase):
         fixture = native.Candidate('runTest')
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.build('--qwen', str(fixture.qwen), '--linux', str(fixture.linux))
+        fixture.build('--linux', str(fixture.linux))
         version = native.VERSION
         config = {'version': version, 'tag': 'v' + version, 'shards': SHARDS,
                   'archives': str(fixture.dest),
-                  'linux_binary_sha256': native.smoke.sha256(fixture.linux / 'boubou'),
                   'artifacts': {key: {'id': i, 'digest': PRODUCER_ZIP}
-                                for i, key in enumerate(('linux', 'native', 'runner'), 20)},
+                                for i, key in enumerate(('linux', 'native'), 20)},
                   'platforms': {}}
-        for platform, source in [('darwin-arm64', fixture.qwen), ('linux-x64', fixture.linux / 'qwen')]:
+        for platform in (native.MAC, native.LINUX):
             archive = fixture.dest / f'boubou-{version}-{platform}.tar.gz'
-            config['platforms'][platform] = {'archive_sha256': native.smoke.sha256(archive),
-                'locks': ' '.join(native.smoke.sha256(source / name) for name in ('runtime.json', 'models.json'))}
+            config['platforms'][platform] = {'archive_sha256': native.smoke.sha256(archive)}
+        config['platforms'][native.LINUX]['inventory_sha256'] = native.smoke.sha256(fixture.linux / 'SHA256SUMS')
         env = {'GITHUB_REPOSITORY': 'a/b', 'GITHUB_RUN_ID': '10', 'GITHUB_RUN_ATTEMPT': '1',
                'GITHUB_SHA': SHA, 'GITHUB_REF': 'refs/heads/main'}
         run = {'id': 10, 'run_attempt': 1, 'repository': {'full_name': 'a/b', 'id': 7},
@@ -153,8 +152,7 @@ class AssemblyTests(unittest.TestCase):
                         {'total_count': 7, 'jobs': sum((p['jobs'] for p in pages()), [])},
                     'git/ref/heads/main': {'object': {'sha': TIP}},
                     f'compare/{SHA}...{TIP}': {'status': 'ahead', 'merge_base_commit': {'sha': SHA}}}
-        for key, name in [('linux', 'boubou-linux-x64'), ('native', 'boubou-native-cli'),
-                          ('runner', 'qwen-native-runner')]:
+        for key, name in [('linux', 'boubou-linux-x64'), ('native', 'boubou-native-cli')]:
             id = config['artifacts'][key]['id']
             metadata[f'actions/artifacts/{id}'] = {'id': id, 'name': name, 'digest': ZIP, 'size_in_bytes': 123,
                 'expired': False, 'expires_at': '2099-01-01T00:00:00Z',
@@ -162,22 +160,20 @@ class AssemblyTests(unittest.TestCase):
         with patch.object(e.subprocess, 'check_output', return_value=SHA + '\n'), \
              patch.dict(native.smoke.BUILD, LICENSES=native.LICENSES):
             result = e.collect(config, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
-            self.assertEqual(result['mac_runner'], {'artifact_id': 22, 'url': fixture.runtime['url'],
-                                                     'sha256': fixture.runtime['sha256'],
-                                                     'size': fixture.runtime['size']})
             text = e.summary(result)
-            for value in (fixture.runtime['url'], *config['platforms']['darwin-arm64']['locks'].split(),
-                          config['platforms']['darwin-arm64']['archive_sha256']):
-                self.assertIn(f'`{value}`', text)
-            named = dict(config, published_runner_url=fixture.runtime['url'])
-            self.assertEqual(e.collect(named, fetch=metadata.__getitem__, root=native.ROOT, environ=env), result)
-            for field, value in [('linux_binary_sha256', '0' * 64), ('version', '0.0.0'),
-                                 ('published_runner_url', 'https://example.test/other')]:
-                bad = dict(config, **{field: value})
-                with self.subTest(field=field), self.assertRaises(e.EvidenceError):
-                    e.collect(bad, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
+            for platform, details in result['platforms'].items():
+                self.assertIn(f"`{details['archive_sha256']}`", text)
+                self.assertEqual(set(details["workers"]), set(native.BUILDER["WORKERS"]))
+                for name, digest in details['workers'].items():
+                    self.assertIn(f"{platform} {name} SHA-256 | `{digest}`", text)
+            with self.assertRaises(e.EvidenceError):
+                e.collect(dict(config, version="0.0.0"), fetch=metadata.__getitem__, root=native.ROOT, environ=env)
             bad = copy.deepcopy(config)
-            bad['platforms']['darwin-arm64']['locks'] = '0' * 64 + ' ' + '1' * 64
+            bad['platforms'][native.LINUX]['inventory_sha256'] = '0' * 64
+            with self.assertRaises(e.EvidenceError):
+                e.collect(bad, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
+            bad = copy.deepcopy(config)
+            bad['platforms']['darwin-arm64']['archive_sha256'] = '0' * 64
             with self.assertRaises(e.EvidenceError):
                 e.collect(bad, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
 

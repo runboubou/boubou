@@ -1,4 +1,4 @@
-"""Sign the nested runtime, app and disk image in order. Local builds require --ad-hoc."""
+"""Sign the workers, app and disk image in order. Local builds require --ad-hoc."""
 import argparse
 import hashlib
 import json
@@ -7,10 +7,6 @@ from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
-
-MACHO = {bytes.fromhex(value) for value in (
-    "cefaedfe", "feedface", "cffaedfe", "feedfacf", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
-
 
 def run(*command):
     subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
@@ -44,7 +40,6 @@ def notarize(path, profile, output):
 
 def package(app, output, identity, profile):
     output.mkdir(parents=True)
-    runtime = app / "Contents/Helpers/BouBou Runtime.app"
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     # Local ad-hoc signatures have no Team ID for hardened library validation.
     options = ["--options", "runtime", "--timestamp"] if profile else []
@@ -55,27 +50,19 @@ def package(app, output, identity, profile):
         entitlement = ["--entitlements", Path(__file__).with_name("BouBou.entitlements")] if path == app else []
         run("codesign", "--force", *options, *entitlement, "--sign", identity, path)
 
-    binaries = []
-    for path in runtime.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        with path.open("rb") as source:
-            if source.read(4) in MACHO:
-                binaries.append(path)
-    for path in binaries:
-        if path.parent != runtime / "Contents/MacOS":
-            sign(path)
-    helpers = [app / "Contents/MacOS" / name for name in ("boubou-pocket", "boubou-llama", "boubou-whisper")]
+    # The input archive is pinned by the trusted build job. Sign exactly the workers it staged.
+    helpers = sorted((app / "Contents/MacOS").glob("boubou-*"))
+    if not helpers or any(path.is_symlink() or not path.is_file() for path in helpers):
+        raise ValueError("Missing or invalid inference workers")
     for helper in helpers:
         sign(helper)
-    for path in (runtime, app):
-        sign(path)
-        if profile:
-            notarize(path, profile, output)
-            run("spctl", "--assess", "--type", "execute", path)
-        run("codesign", "--verify", "--deep", "--strict", path)
+    sign(app)
+    if profile:
+        notarize(app, profile, output)
+        run("spctl", "--assess", "--type", "execute", app)
+    run("codesign", "--verify", "--deep", "--strict", app)
     files = {}
-    for path in sorted([*binaries, *helpers, app / "Contents/MacOS/BouBou"]):
+    for path in sorted([*helpers, app / "Contents/MacOS/BouBou"]):
         run("codesign", "--verify", "--strict", path)
         files[str(path.relative_to(app))] = digest(path)
 

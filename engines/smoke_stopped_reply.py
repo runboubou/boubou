@@ -59,6 +59,12 @@ class Reply:
         return max(0, len(self.pcm) - round(left * RATE) * 2)
 
 
+def check_capacity(error):
+    if error.get("code") == "insufficient_capacity":
+        print("Not enough capacity for this conversation", file=sys.stderr)
+        raise SystemExit(os.EX_TEMPFAIL) from None
+
+
 class Talk:
     def __init__(self, ws, deadline):
         self.ws, self.deadline = ws, deadline
@@ -79,6 +85,8 @@ class Talk:
         if event["type"] == "conversation.item.input_audio_transcription.failed":
             raise SmokeError("transcription failed")
         if event["type"] == "error":
+            if wanted == "session.created":
+                check_capacity(event["error"])
             refused = event["error"].get("event_id") == POSITION
             raise SmokeError(f"{'the position was refused' if refused else 'an error came'} instead of {wanted}: "
                              f"{event['error'].get('code')}")
@@ -136,8 +144,7 @@ class Talk:
     def stop(self, reply):
         """Stop the player and the reply, report what was heard, and return that sound."""
         heard = left = reply.played()
-        if reply.status is None:
-            self.send("response.cancel")
+        self.send("response.cancel", stopped=True)
         reported = set()
         while True:
             for item, size in reply.items.items():
@@ -209,8 +216,7 @@ def check(executable, cache, selection):
         entries = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
         models = {entry["id"]: entry["operations"] for entry in entries if "operations" in entry}
         url = f"ws://127.0.0.1:{port}/v1/realtime?{urlencode(selection)}"
-        with connect(url, proxy=None, open_timeout=SILENCE,
-                     additional_headers={"Authorization": f"Bearer {key}"}) as ws:
+        with connect(url, proxy=None, additional_headers={"Authorization": f"Bearer {key}"}) as ws:
             talk = Talk(ws, deadline)
             session = talk.until("session.created")["session"]
             for stage, operation in (("stt", "transcription"), ("llm", "generation"), ("tts", "speech")):
@@ -245,9 +251,8 @@ def main():
               {"stt": args.stt, "llm": args.llm, "tts": args.tts})
     except InvalidStatus as error:
         response = error.response
-        if response.status_code == 503 and json.loads(response.body)["error"]["code"] == "insufficient_capacity":
-            print(f"{args.stt}: not enough capacity for this conversation", file=sys.stderr)
-            raise SystemExit(os.EX_TEMPFAIL) from None
+        if response.status_code == 503:
+            check_capacity(json.loads(response.body)["error"])
         raise
 
 

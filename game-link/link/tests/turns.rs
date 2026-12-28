@@ -2,30 +2,16 @@ use super::*;
 
 #[test]
 fn a_turn_that_does_not_raise_the_generation_is_ignored() {
-    let lost =
-        json!({"type":"session.updated","session":{"id":"live","decision_model":"disabled"}});
-    for session in ["v1", "tool choice", "lost tool choice"] {
+    for session in ["plain", "tool choice"] {
         let replies = vec![FOLLOW_CALL, FOLLOW_CALL, FOLLOW_CALL];
         let mut game = match session {
-            "v1" => Game::new(talk(), replies),
+            "plain" => Game::new(replies),
             _ => choosing_game(replies, &[]),
         };
         game.turn("g1", 1, "Follow me.");
         game.step(0);
         game.send(json!({"t":"result","call":"c1","status":"started"}));
         game.step(0);
-        if session == "lost tool choice" {
-            let mut lost = lost.clone();
-            lost["session"]["audio"]["input"]["turn_detection"] = json!(game.runner.detection);
-            game.link.runner_event(&lost, game.now);
-            game.step(0);
-            let welcome = game
-                .mail()
-                .into_iter()
-                .find(|m| m["t"] == "welcome")
-                .unwrap();
-            assert!(welcome.get("tool_choice").is_none());
-        }
         let inputs = game.runner.inputs.clone();
         // Another line, then the first one again.
         for (id, input) in [("g2", "Wait."), ("g1", "Follow me.")] {
@@ -38,7 +24,7 @@ fn a_turn_that_does_not_raise_the_generation_is_ignored() {
     }
 
     // Nor does it take the words of a hold.
-    let mut game = Game::new(talk(), vec![text_reply("Hello.")]);
+    let mut game = Game::new(vec![text_reply("Hello.")]);
     game.send(json!({"t":"status","ack":0,"gen":1,"paused":false,"state":{},"offered":[]}));
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
@@ -55,19 +41,16 @@ fn a_turn_that_does_not_raise_the_generation_is_ignored() {
 }
 
 #[test]
-fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
-    for rejected in ["input", "tools", "event", "result"] {
-        let mut game = Game::new(
-            talk(),
-            vec![Reply {
-                tools: ALL,
-                text: "",
-                calls: &[("c1", "wait", "{}")],
-            }],
-        );
+fn rejected_inputs_and_results_never_prompt_a_reply() {
+    for rejected in ["input", "event", "result", "full"] {
+        let mut game = Game::new(vec![Reply {
+            tools: ALL,
+            text: "",
+            calls: &[("c1", "wait", "{}")],
+        }]);
         match rejected {
             "event" => game.append(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}})),
-            "result" => {
+            "result" | "full" => {
                 game.turn("g1", 1, "Wait.");
                 game.step(0);
                 game.append(json!({"t":"result","call":"c1","status":"done"}));
@@ -79,16 +62,15 @@ fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
         game.append(ask("a"));
         game.link.read(&game.file, game.now);
         game.link.tick(game.now);
-        if rejected == "tools" {
-            game.runner.take(&mut game.link);
-            game.runner.deliver(&mut game.link, game.now);
-            game.link.tick(game.now);
-            assert_eq!(game.link.out.runner[0]["type"], "session.update");
-        }
         let write = game.link.out.runner.pop().unwrap();
         game.runner.exchange(&mut game.link, game.now);
         assert!(game.runner.events.is_empty());
-        let error = json!({"type":"error","error":{"type":"invalid_conversation_item",
+        let code = if rejected == "full" {
+            "input_too_long"
+        } else {
+            "invalid_conversation_item"
+        };
+        let error = json!({"type":"error","error":{"type":"invalid_request_error","code":code,
             "event_id":write["event_id"],"message":"Private input."}});
         game.link.runner_event(&error, game.now);
         game.step(0);
@@ -96,7 +78,10 @@ fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
             game.link.session().is_none() && game.mail().is_empty(),
             "{rejected}"
         );
-        assert_eq!(game.runner.responses, u32::from(rejected == "result"));
+        assert_eq!(
+            game.runner.responses,
+            u32::from(matches!(rejected, "result" | "full"))
+        );
         assert!(
             game.link
                 .out
@@ -109,9 +94,10 @@ fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
 
 #[test]
 fn newer_receipts_and_heartbeats_do_not_extend_an_unacknowledged_input() {
-    let mut game = Game::new(talk(), vec![]);
+    let mut game = Game::new(vec![]);
     game.append(json!({"t":"turn","id":"g1","gen":1,"input":"Hi.","state":{},"offered":[]}));
     game.link.read(&game.file, game.now);
+    game.link.tick(game.now);
     game.runner.take(&mut game.link);
     let missing = game.runner.events.pop_back().unwrap();
     for i in 1..=10 {
@@ -172,10 +158,7 @@ fn a_typed_request_stays_after_the_result_for_the_previous_turn() {
 
 #[test]
 fn a_result_after_key_down_settles_the_call_without_retrying_it() {
-    let mut game = Game::new(
-        talk(),
-        vec![FOLLOW_CALL, text_reply("Stopping."), text_reply("23")],
-    );
+    let mut game = Game::new(vec![FOLLOW_CALL, text_reply("Stopping."), text_reply("23")]);
     game.turn("g1", 1, "Follow.");
     game.step(0);
     game.link.speech(game.now);
@@ -202,7 +185,7 @@ fn a_result_after_key_down_settles_the_call_without_retrying_it() {
 #[test]
 fn a_new_turn_can_race_response_created_without_losing_its_reply() {
     for already_created in [false, true] {
-        let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Hi.")]);
+        let mut game = Game::new(vec![text_reply("Discard."), text_reply("Hi.")]);
         game.ask("a");
         let old = game.runner.events.clone();
         if already_created {
@@ -231,16 +214,15 @@ fn a_new_turn_can_race_response_created_without_losing_its_reply() {
 }
 
 #[test]
-fn only_the_users_own_stop_is_marked_for_the_runner() {
-    let stop = [Some("boubou-stopped")];
+fn only_a_deliberate_stop_cancels_the_unheard_request() {
     for (end, expected) in [
-        ("hold", &stop[..]),
-        ("cancel", &stop),
-        ("turn", &[None]),
-        ("event", &[None]),
-        ("status", &[None]),
+        ("hold", true),
+        ("cancel", true),
+        ("turn", false),
+        ("event", false),
+        ("status", false),
     ] {
-        let mut game = Game::new(talk(), vec![FOLLOW_CALL]);
+        let mut game = Game::new(vec![FOLLOW_CALL]);
         game.turn("g1", 1, "Follow me.");
         assert_eq!(game.runner.responses, 1);
         match end {
@@ -257,15 +239,36 @@ fn only_the_users_own_stop_is_marked_for_the_runner() {
         game.link.read(&game.file, game.now);
         let cancels: Vec<_> = (game.link.out.runner.iter())
             .filter(|event| event["type"] == "response.cancel")
-            .map(|event| event["event_id"].as_str())
+            .map(|event| event["stopped"].as_bool())
             .collect();
-        assert_eq!(cancels, expected, "{end}");
+        assert_eq!(cancels, [Some(expected)], "{end}");
     }
 }
 
 #[test]
+fn cancelling_queued_playback_after_the_reply_reports_an_intentional_stop() {
+    let mut game = Game::new(vec![Reply {
+        tools: ALL,
+        text: "On my way.",
+        calls: &[],
+    }]);
+    game.turn("g1", 1, "Come here.");
+    game.step(0);
+    assert!(game.link.epoch.as_ref().unwrap().response.is_none());
+    game.append(json!({"t":"cancel","gen":2}));
+    game.link.read(&game.file, game.now);
+    let out = &mut game.link.out;
+    assert!(out.silence);
+    out.heard(vec![
+        json!({"type":"conversation.item.truncate","item_id":"a","audio_end_ms":0}),
+    ]);
+    assert_eq!(out.runner[0], gaps::cancel(true));
+    assert_eq!(out.runner[1]["type"], "conversation.item.truncate");
+}
+
+#[test]
 fn a_missing_cancel_acknowledgement_ends_the_link_without_another_request() {
-    let mut game = Game::new(talk(), vec![text_reply("Discard.")]);
+    let mut game = Game::new(vec![text_reply("Discard.")]);
     game.ask("a");
     game.before_events(json!({"t":"cancel","gen":1}));
     game.runner.events.clear();
@@ -295,14 +298,15 @@ fn a_runner_error_fails_one_turn_not_the_link() {
             calls: &[],
         },
     ];
-    let mut game = Game::new(talk(), replies);
+    let mut game = Game::new(replies);
     game.status(0, false);
     game.turn("g1", 1, "Hi");
     // The runner refuses that response.create instead of answering it.
     let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
     let error = json!({"type": "error", "error": {"message": "busy", "event_id": request}});
     (game.runner.events, game.runner.active) = Default::default();
-    game.link.runner_event(&error, game.now);
+    game.runner.events.push_back(error);
+    game.runner.deliver(&mut game.link, game.now);
     assert!(
         game.link
             .out
@@ -329,7 +333,7 @@ fn a_runner_error_for_a_cancelled_reply_says_nothing() {
         text: "Hello.",
         calls: &[],
     };
-    let mut game = Game::new(talk(), vec![reply]);
+    let mut game = Game::new(vec![reply]);
     game.status(0, false);
     game.turn("g1", 1, "Hi");
     // The player holds the key, which cancels the reply, before the runner refuses it.
@@ -351,7 +355,7 @@ fn a_reply_cancelled_before_the_runner_reports_it_is_cancelled_once() {
         text,
         calls: &[],
     };
-    let mut game = Game::new(talk(), vec![reply("Once upon a time."), reply("Coming.")]);
+    let mut game = Game::new(vec![reply("Once upon a time."), reply("Coming.")]);
     game.status(0, false);
     game.turn("g1", 1, "Tell me a story.");
     // The next turn comes before the runner's response.created for the first reply.
@@ -367,14 +371,11 @@ fn a_reply_cancelled_before_the_runner_reports_it_is_cancelled_once() {
 
 #[test]
 fn a_cancel_terminal_can_confirm_a_stalled_reply_before_its_create_receipt() {
-    let mut game = Game::new(talk(), vec![FOLLOW_CALL, text_reply("23")]);
+    let mut game = Game::new(vec![FOLLOW_CALL, text_reply("23")]);
     game.turn("g1", 1, "Follow me.");
     let late = game.runner.events.clone();
     game.runner.events.clear();
-    for _ in 0..30 {
-        game.status(1, false);
-        game.step(1_000);
-    }
+    game.send(json!({"t":"cancel","gen":2}));
     assert_eq!(game.runner.cancels, 1);
     let mut end = game.runner.events.pop_front().unwrap();
     let request = &late[0]["response"]["metadata"];
@@ -385,13 +386,13 @@ fn a_cancel_terminal_can_confirm_a_stalled_reply_before_its_create_receipt() {
     end["response"]["metadata"] = request.clone();
     game.link.runner_event(&end, game.now);
     game.step(0);
-    assert_eq!(game.runner.readings, ["Say that again?"]);
+    assert!(game.runner.readings.is_empty());
     for event in late {
         assert!(game.link.runner_event(&event, game.now).is_none());
     }
     game.step(0);
     game.step(0);
-    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert!(game.runner.played.is_empty());
     assert_eq!(game.says(), game.runner.readings);
     assert!(game.mail().iter().all(|message| message["t"] != "act"));
     assert_eq!(
@@ -402,7 +403,7 @@ fn a_cancel_terminal_can_confirm_a_stalled_reply_before_its_create_receipt() {
 
 #[test]
 fn matching_terminal_failures_without_create_receipts_release_a_waiting_ask() {
-    let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("23")]);
+    let mut game = Game::new(vec![text_reply("Discard."), text_reply("23")]);
     game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hi","state":{},"offered":[]}));
     game.before_events(ask("a"));
     // Drop response.created for both the failed reply and the failed reading.
@@ -437,7 +438,7 @@ fn a_turn_waits_for_the_result_of_an_action() {
             calls: &[],
         },
     ];
-    let mut game = Game::new(talk(), replies);
+    let mut game = Game::new(replies);
     game.status(0, false);
     game.turn("g1", 1, "Follow me.");
     game.step(100);
@@ -453,46 +454,27 @@ fn a_turn_waits_for_the_result_of_an_action() {
 }
 
 #[test]
-fn a_reply_that_stops_or_never_comes_fails_its_turn() {
-    let reply = |text| Reply {
-        tools: ALL,
-        text,
-        calls: &[],
-    };
-    let mut game = Game::new(talk(), vec![reply("Hi."), reply("Hello.")]);
-    let wait = |game: &mut Game| {
-        for _ in 0..8 {
-            game.status(1, false);
-            game.step(4_000);
-        }
-        game.status(1, false);
-    };
-    game.status(0, false);
-    game.turn("g1", 1, "Hello?");
-    // The runner starts the first reply and stops after its first words.
-    game.runner.events.truncate(2);
-    wait(&mut game);
-    assert_eq!(game.runner.readings, ["Say that again?"]);
-    game.turn("g2", 2, "Still there?");
-    // It never starts the second.
-    game.runner.events.clear();
-    wait(&mut game);
-    assert_eq!(game.says(), ["Say that again?", "Say that again?"]);
-    // The second response never acquired an ID. Do not speak over unconfirmed work.
-    assert_eq!(game.runner.readings.len(), 1);
-    assert_eq!(game.runner.played, [vec![1, -2]]);
+fn a_worker_timeout_reports_its_failure_once_with_or_without_a_create_receipt() {
+    for created in [false, true] {
+        let mut game = Game::new(vec![text_reply("Discarded.")]);
+        game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hello?","state":{},"offered":[]}));
+        game.runner.timed_out();
+        let end = game.runner.events.pop_back().unwrap();
+        game.runner.events.truncate(if created { 2 } else { 0 });
+        game.runner.events.push_back(end);
+        game.step(0);
+        assert_eq!(game.says(), ["Say that again?"]);
+        assert_eq!(game.runner.responses, 1);
+    }
 }
 
 #[test]
 fn quiet_time_never_starts_a_request() {
-    let mut game = Game::new(
-        talk(),
-        vec![Reply {
-            tools: ALL,
-            text: "Hi.",
-            calls: &[],
-        }],
-    );
+    let mut game = Game::new(vec![Reply {
+        tools: ALL,
+        text: "Hi.",
+        calls: &[],
+    }]);
     game.turn("g1", 1, "Hi.");
     for _ in 0..21 {
         game.status(1, false);

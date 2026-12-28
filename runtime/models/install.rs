@@ -1,745 +1,379 @@
-//! Verify, prepare and start the requested local models.
-use super::catalog::Model;
-#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
-use crate::workers::unix::PrivateApi;
-use crate::workers::unix::Server;
-mod incremental;
-mod local;
-use crate::models::{decision, integrity};
-pub use crate::profiles::{
-    LANGUAGES, OMNIVOICE, Reader, VOXCPM, clones, packaged, reader, release_dir,
+//! Verified model assets. Preparation never chooses a backend.
+use super::{
+    catalog::{Asset, Model},
+    integrity,
 };
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub use crate::stt::start_transcription;
-use crate::voices::selection::language;
-pub use crate::voices::selection::{CLONE, Voices, uses_packaged_llm, voices};
-use crate::{
-    assets,
-    profiles::{self, Download},
-    progress::{self, Step},
-};
+use crate::{assets, profiles::Download, workers::Server};
 use anyhow::{Context, Result, ensure};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use local::native_worker;
-pub(crate) use local::{Inventory, bundled, interpreter, prepare_model, reserve};
-pub use local::{desktop_root, reserve_conversation};
-use local::{host, prepare_bundled};
-use serde::Deserialize;
-#[cfg(test)]
-use serde_json::json;
 use std::{
+    collections::{BTreeSet, HashMap},
     env,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 
-#[derive(Deserialize)]
-struct Runner {
-    url: Option<String>,
-    size: u64,
-    sha256: String,
-    /// Digest of the installed tree, so each start checks it without re-reading the archive.
-    tree_sha256: String,
-    #[serde(default)]
-    entries: Vec<incremental::Entry>,
-    #[serde(flatten)]
-    host: Host,
+pub fn desktop_root() -> Result<PathBuf> {
+    let data = dirs::data_dir()
+        .context("Cannot locate Application Support.")?
+        .join("boubou");
+    integrity::safe_destination(&data, Path::new("desktop/qwen/install.lock"))?;
+    Ok(data.join("desktop/qwen"))
 }
 
-/// The computer a runner was built for, with the minimum versions its build recorded.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Host {
-    Mac {
-        min_macos: String,
-    },
-    /// x86-64 Linux with an NVIDIA driver that supports the runner's CUDA libraries.
-    Cuda {
-        min_nvidia_driver: String,
-        min_glibc: String,
-    },
+/// Discovery reads metadata. Dispatch verifies all selected digests.
+pub(crate) struct Inventory {
+    pub(crate) root: PathBuf,
+    pub(crate) offline: bool,
 }
 
-impl Host {
-    /// The script beside the runner manifest for this host.
-    fn entry(&self) -> &'static str {
-        match self {
-            Self::Mac { .. } => "mac.py",
-            Self::Cuda { .. } => "cuda.py",
-        }
-    }
-}
-
-impl Runner {
-    fn archive(&self) -> Download<'_> {
-        Download {
-            name: "runner.tar.gz",
-            url: self.url.as_deref().unwrap_or_default(),
-            size: self.size,
-            sha256: &self.sha256,
-        }
-    }
-}
-
-fn runner(dir: &Path) -> Result<Runner> {
-    let bytes = fs::read(dir.join("runtime.json")).context(
-        "This build does not include a modular runtime manifest. Use a Boubou package with the modular runtime.",
-    )?;
-    let runner: Runner =
-        serde_json::from_slice(&bytes).context("Invalid packaged modular runtime manifest")?;
-    let digest = |text: &str| text.len() == 64 && text.bytes().all(|c| c.is_ascii_hexdigit());
-    ensure!(
-        runner
-            .url
-            .as_ref()
-            .is_none_or(|url| url.starts_with("https://"))
-            && digest(&runner.sha256)
-            && digest(&runner.tree_sha256)
-            && runner.size > 0,
-        "Invalid packaged modular runtime manifest"
-    );
-    incremental::validate(&runner.entries, runner.size)?;
-    Ok(runner)
-}
-
-fn version(text: &str) -> Result<(u32, u32, u32)> {
-    let mut parts = text.trim().split('.');
-    let major = parts.next().context("Missing version number")?.parse()?;
-    let minor = parts.next().unwrap_or("0").parse()?;
-    let patch = parts.next().unwrap_or("0").parse()?;
-    Ok((major, minor, patch))
-}
-
-pub fn macos_version() -> Result<(u32, u32, u32)> {
-    let os = Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()?;
-    ensure!(
-        os.status.success(),
-        "Cannot determine the installed macOS version"
-    );
-    version(std::str::from_utf8(&os.stdout)?)
-}
-
-/// The loaded kernel module's version, such as 595.84 in
-/// "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.84  Release Build ...".
-fn nvidia_driver(text: &str) -> Option<&str> {
-    text.split_whitespace()
-        .find(|word| word.contains('.') && word.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
-}
-
-#[cfg(target_os = "linux")]
-fn glibc_version() -> Result<(u32, u32, u32)> {
-    let text = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
-    version(text.to_str()?)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn glibc_version() -> Result<(u32, u32, u32)> {
-    anyhow::bail!("glibc is only available on Linux")
-}
-
-/// Each card's compute capability, such as "8.6", on its own line. Empty without nvidia-smi, and
-/// when the person chose cards for CUDA, because nvidia-smi can number them differently.
-fn compute_capabilities() -> String {
-    if env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
-        return String::new();
-    }
-    Command::new("nvidia-smi")
-        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default()
-}
-
-/// llama.cpp ships ready GPU code from compute capability 8.6 (RTX 30) on. The driver compiles
-/// it for older cards, which only works from the branch of the build's CUDA version: R615 for 13.4.
-fn needed_driver<'a>(min_nvidia_driver: &'a str, capabilities: &str) -> &'a str {
-    let compiles = capabilities
-        .lines()
-        .any(|card| version(card).is_ok_and(|card| card < (8, 6, 0)));
-    if compiles { "615" } else { min_nvidia_driver }
-}
-
-// Runs before any download, so an unsupported computer does not fetch gigabytes first.
-fn check_host(runner: &Runner) -> Result<()> {
-    check_host_for(runner, Preparation::Full)
-}
-
-fn check_linux_requirements(
-    min_glibc: &str,
-    min_nvidia_driver: &str,
-    preparation: Preparation,
-    installed_glibc: (u32, u32, u32),
-    driver: impl FnOnce() -> Result<String>,
-) -> Result<()> {
-    ensure!(
-        installed_glibc >= version(min_glibc)?,
-        "This modular runtime requires glibc {min_glibc} or later, for example Ubuntu 24.04."
-    );
-    if !matches!(
-        preparation,
-        Preparation::PocketSpeech | Preparation::ParakeetOnly
-    ) {
-        let text = driver()?;
-        let driver = nvidia_driver(&text).context("Cannot read the NVIDIA driver version")?;
-        ensure!(
-            version(driver)? >= version(min_nvidia_driver)?,
-            "The modular runtime requires NVIDIA driver {min_nvidia_driver} or later, but {driver} is loaded. Update the driver and retry."
-        );
-    }
-    Ok(())
-}
-
-fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
-    check_platform(&runner.host, preparation)
-}
-
-fn check_platform(host: &Host, preparation: Preparation) -> Result<()> {
-    match host {
-        Host::Mac { min_macos } => {
-            ensure!(
-                cfg!(all(target_os = "macos", target_arch = "aarch64")),
-                "The modular runtime requires an Apple Silicon Mac."
-            );
-            ensure!(
-                macos_version()? >= version(min_macos)?,
-                "This modular runtime requires macOS {min_macos} or later."
-            );
-        }
-        Host::Cuda {
-            min_nvidia_driver,
-            min_glibc,
-        } => {
-            let driver = if matches!(
-                preparation,
-                Preparation::PocketSpeech | Preparation::ParakeetOnly
-            ) {
-                ensure!(
-                    cfg!(all(target_os = "linux", target_arch = "x86_64")),
-                    "This CPU-only modular runtime requires x86-64 Linux."
-                );
-                min_nvidia_driver
-            } else {
-                ensure!(
-                    cfg!(all(target_os = "linux", target_arch = "x86_64")),
-                    "This modular runtime requires x86-64 Linux with an NVIDIA GPU."
-                );
-                needed_driver(min_nvidia_driver, &compute_capabilities())
-            };
-            check_linux_requirements(min_glibc, driver, preparation, glibc_version()?, || {
-                fs::read_to_string("/proc/driver/nvidia/version")
-                        .context("The modular runtime on Linux requires an NVIDIA GPU, and no NVIDIA driver is loaded.")
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn runtime_dir(root: &Path, runner: &Runner) -> Result<PathBuf> {
-    let relative = Path::new("runtimes").join(&runner.sha256);
-    integrity::safe_destination(root, &relative.join("runner.tar.gz"))?;
-    Ok(root.join(relative))
-}
-
-/// The verified runner archive: downloaded into the cache, or bundled beside the binary.
-fn archive(runner: &Runner, dir: &Path, engine: &Path, offline: bool) -> Result<PathBuf> {
-    if runner.url.is_some() {
-        return assets::fetch(&runner.archive(), engine, offline);
-    }
-    let archive = dir.join("runner.tar.gz");
-    ensure!(
-        assets::verified(&archive, &runner.archive())?,
-        "The bundled Python interpreter failed verification. Reinstall the package."
-    );
-    Ok(archive)
-}
-
-/// Checks, and online completes, the model files `id` and its voices need.
-fn verified_models(
-    owners: &[String],
-    root: &Path,
-    files: &[ModelFile],
-    selected: &[&ModelFile],
-    offline: bool,
-) -> Result<()> {
-    for owner in owners {
-        require_model_profile(owner, files)?;
-        verify_selected(owner, root, files, selected.iter().copied(), Some(offline))?;
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Preparation {
-    Full,
-    PocketSpeech,
-    ParakeetOnly,
-}
-
-fn verified_model_paths(
-    owners: &[String],
-    root: &Path,
-    files: &[ModelFile],
-    selected: &[&ModelFile],
-    offline: bool,
-    preparation: Preparation,
-) -> Result<Vec<PathBuf>> {
-    verified_models(owners, root, files, selected, offline)?;
-    Ok(if preparation != Preparation::Full {
-        selected.iter().map(|file| file.path.clone()).collect()
-    } else {
-        Vec::new()
-    })
-}
-
-fn prefetch_models(selected: &[&ModelFile], root: &Path, offline: bool) -> Result<()> {
-    for f in selected {
-        integrity::safe_destination(root, &f.path)?;
-        let path = root.join(&f.path);
-        assets::prefetch(
-            &f.download()?,
-            path.parent().context("Missing asset directory")?,
+impl Inventory {
+    pub(crate) fn new(cache: &Path, offline: bool) -> Self {
+        Self {
+            root: cache.join("qwen"),
             offline,
-        )?;
-    }
-    Ok(())
-}
-
-/// Offline, a missing or damaged file needs one start that may download. `pull` is not enough:
-/// it fetches no voice other than the model's own.
-fn missing(id: &str, offline: bool, error: anyhow::Error) -> anyhow::Error {
-    if offline {
-        error.context(format!(
-            "Cannot prepare {id} offline. Run it once without --offline"
-        ))
-    } else {
-        error
-    }
-}
-
-fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
-    Ok(integrity::tree_digest(installed)?.as_deref() == Some(tree))
-}
-
-fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
-    match (host, preparation) {
-        (Host::Mac { .. }, Preparation::ParakeetOnly | Preparation::PocketSpeech) => {
-            anyhow::bail!("This preparation requires the Linux modular runtime.")
-        }
-        _ => Ok(()),
-    }
-}
-
-pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result<PathBuf> {
-    Ok(prepare_selected(id, voices, cache, offline, Preparation::Full)?.0)
-}
-
-fn prepare_selected(
-    id: &str,
-    voices: &Voices,
-    cache: &Path,
-    offline: bool,
-    preparation: Preparation,
-) -> Result<(PathBuf, Vec<PathBuf>)> {
-    let dir = release_dir()?;
-    if let Some(python) = bundled(&dir) {
-        return prepare_bundled(id, voices, cache, offline, preparation, &dir, python);
-    }
-    let runner = runner(&dir)?;
-    check_selection_host(&runner.host, preparation)?;
-    check_host_for(&runner, preparation)?;
-    let root = cache.join("qwen");
-    integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
-    let _lock = assets::preparation_lock(&root)?;
-    let engine = runtime_dir(&root, &runner)?;
-    let installed = engine.join("installed");
-    // The tree digest covers every installed file, so the archive is needed only to install.
-    let mut current = tree_matches(&installed, &runner.tree_sha256)?;
-    // Download everything first, then verify everything, so startup reads as two clear steps.
-    progress::step(Step::Download);
-    let files = model_files(id, &dir)?;
-    let owner_ids = owners(id, voices);
-    let selected = selected_model_files(&files, &owner_ids, preparation)?;
-    if !current {
-        current = incremental::install(&runner, &root, &installed, offline);
-    }
-    if !current && runner.url.is_some() {
-        assets::prefetch(&runner.archive(), &engine, offline)?;
-    }
-    prefetch_models(&selected, &root, offline)?;
-    progress::step(Step::Verify);
-    // A bundled archive comes with the package, so only a download can repair it.
-    let archive = if current {
-        None
-    } else if runner.url.is_some() {
-        Some(archive(&runner, &dir, &engine, offline).map_err(|e| missing(id, offline, e))?)
-    } else {
-        Some(archive(&runner, &dir, &engine, offline)?)
-    };
-    let paths = verified_model_paths(&owner_ids, &root, &files, &selected, offline, preparation)?;
-    progress::step(Step::Start);
-    if let Some(archive) = archive {
-        assets::install_runtime(&archive, &installed, |staging| {
-            tree_matches(staging, &runner.tree_sha256)
-        })?;
-        if runner.url.is_some() {
-            fs::remove_file(&archive)?;
         }
     }
-    // The runner starts meanwhile, and a stop request need not wait for macOS.
-    #[cfg(target_os = "macos")]
-    std::thread::spawn({
-        let installed = installed.clone();
-        move || incremental::scan_libraries(&runner, &installed)
-    });
-    Ok((installed, paths))
-}
 
-#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
-pub(crate) fn private_command(
-    installed: &Path,
-    entry: &Path,
-    cache: &Path,
-    paths: &[PathBuf],
-    api: PrivateApi,
-) -> Command {
-    let verb = match api {
-        PrivateApi::Transcription => "serve-transcription",
-        PrivateApi::Speech => "serve-speech",
-    };
-    let mut command = interpreter(installed);
-    command
-        .arg(entry)
-        .arg(verb)
-        .arg(cache.join("qwen"))
-        .args(paths)
-        .env("HF_HUB_OFFLINE", "1")
-        .env("HF_HUB_DISABLE_TELEMETRY", "1")
-        .env_remove("BOUBOU_LINK_KEY")
-        .env_remove("BOUBOU_DECISION_MODEL");
-    command
-}
-
-/// The checklist's download chips: speech-to-text, language model, voice and runner.
-pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Part>> {
-    let dir = release_dir()?;
-    let runner = runner(&dir)?;
-    let root = cache.join("qwen");
-    let mut parts =
-        ["Speech-to-text", "Language model", "Voice", "Speech engine"].map(|name| progress::Part {
-            name: name.into(),
-            files: Vec::new(),
+    // Different snapshots can pin the same bytes. Look only in known locations,
+    // starting with the requested snapshot. Never scan user directories.
+    fn copies<'a>(
+        &'a self,
+        root: &'a Path,
+        asset: &'a Asset,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        static PATHS: LazyLock<HashMap<&str, BTreeSet<&str>>> = LazyLock::new(|| {
+            let mut paths = HashMap::new();
+            for file in Model::catalogued().flat_map(Model::assets) {
+                paths
+                    .entry(file.sha256)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(file.path);
+            }
+            paths
         });
-    let engine = runtime_dir(&root, &runner)?;
-    // An installed runner has no archive left to download or verify.
-    if !engine.join("installed").is_dir() {
-        let archive = if runner.url.is_some() { &engine } else { &dir }.join("runner.tar.gz");
-        let size = incremental::estimate(&runner, &root, &engine.join("installed"));
-        parts[3].files.push((archive, size.unwrap_or(runner.size)));
+        let others = PATHS.get(asset.sha256).into_iter().flatten().copied();
+        std::iter::once(asset.path)
+            .chain(others.filter(|&path| path != asset.path))
+            .filter_map(move |relative| {
+                integrity::safe_destination(root, Path::new(relative)).ok()?;
+                let path = root.join(relative);
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || meta.len() != asset.size {
+                    return None;
+                }
+                // Unusable alternate copies must not prevent a fresh download.
+                if root != self.root || relative != asset.path {
+                    assets::open(&path).ok()?;
+                }
+                Some(path)
+            })
     }
-    for f in needed(id, voices, &dir)? {
-        let path = f.path.to_string_lossy().to_lowercase();
-        let part = if path.contains("parakeet") || path.contains("whisper") {
-            0
-        } else if path.contains("qwen3.5") || path.contains("qwen3_5") {
-            1
-        } else {
-            2
-        };
-        parts[part].files.push((root.join(&f.path), f.size));
-    }
-    Ok(parts
-        .into_iter()
-        .filter(|part| !part.files.is_empty())
-        .collect())
-}
 
-pub fn doctor(id: &str, cache: &Path) -> Result<()> {
-    let dir = release_dir()?;
-    println!(
-        "Profile: {id} · {} voice chat · speech-to-speech",
-        language(id)
-    );
-    let runner = runner(&dir)?;
-    check_host(&runner)?;
-    let root = cache.join("qwen");
-    let engine = runtime_dir(&root, &runner)?;
-    let ready = tree_matches(&engine.join("installed"), &runner.tree_sha256)?;
-    println!(
-        "Modular runtime: {}",
-        if ready {
-            "verified"
-        } else {
-            "missing or incomplete"
+    pub(crate) fn progress(&self, selection: super::catalog::Selection) -> Result<(u64, u64)> {
+        let root = &self.root;
+        selection
+            .models()
+            .flat_map(Model::assets)
+            .try_fold((0, 0), |(done, total), asset| {
+                integrity::safe_destination(root, Path::new(asset.path))?;
+                let present = if self.copies(root, asset).next().is_some() {
+                    asset.size
+                } else {
+                    root.join(format!("{}.part", asset.path))
+                        .symlink_metadata()
+                        .map_or(0, |m| m.len().min(asset.size))
+                };
+                Ok((done + present, total + asset.size))
+            })
+    }
+
+    pub(crate) fn check_space(&self, selection: super::catalog::Selection) -> Result<()> {
+        let (done, total) = self.progress(selection)?;
+        if done < total {
+            fs::create_dir_all(&self.root)?;
+            assets::check_space(&self.root, total - done)?;
         }
-    );
-    model_assets(id, &root, &dir, None)?;
-    ensure!(ready, "Run `boubou pull {id}` while online.");
-    Ok(())
-}
-
-#[derive(Deserialize)]
-pub struct ModelFile {
-    pub path: PathBuf,
-    url: String,
-    size: u64,
-    sha256: String,
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default)]
-    profiles: Vec<String>,
-    #[serde(default)]
-    components: Option<serde_json::Value>,
-}
-
-impl ModelFile {
-    pub fn download(&self) -> Result<Download<'_>> {
-        Ok(Download {
-            name: self
-                .path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("Invalid asset name")?,
-            url: &self.url,
-            size: self.size,
-            sha256: &self.sha256,
-        })
+        Ok(())
     }
 
-    fn applies_to(&self, id: &str) -> bool {
-        self.profile.as_deref().is_none_or(|profile| profile == id)
-            && (self.profiles.is_empty() || self.profiles.iter().any(|profile| profile == id))
-    }
-}
-
-/// The profiles whose files `id` reads: its own, any local clone readers,
-/// and the voice state of a Pocket TTS preset it does not start with. The
-/// runner reads one voice state per Pocket TTS profile, so each other preset has a profile of
-/// its own, `<id>/<voice>`, and only the voice chosen is downloaded.
-fn owners(id: &str, voices: &Voices) -> Vec<String> {
-    let preset = profiles::pocket(id)
-        .zip(voices.selected.as_ref())
-        .filter(|((_, own), (name, _))| own != name)
-        .map(|(_, (name, _))| format!("{id}/{name}"));
-    [id.to_owned()]
-        .into_iter()
-        .chain(voices.readers.iter().map(|profile| (*profile).to_owned()))
-        .chain(preset)
-        .collect()
-}
-
-fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
-    owner_ids.iter().any(|id| file.applies_to(id))
-}
-
-pub use super::POCKET_SPEECH_PROFILE;
-const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
-const PARAKEET_README: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md";
-
-fn selected_model_files<'a>(
-    files: &'a [ModelFile],
-    owner_ids: &[String],
-    preparation: Preparation,
-) -> Result<Vec<&'a ModelFile>> {
-    let pocket = super::catalog::POCKET.files().map(|f| f.path);
-    let (component, name, inventory): (_, _, &[&str]) = match preparation {
-        Preparation::Full => {
-            return Ok(files
-                .iter()
-                .filter(|file| applies_to_any(file, owner_ids))
-                .collect());
+    pub(crate) fn installed(&self, model: Model, any_voice: bool) -> bool {
+        if matches!(model, Model::Detector(b) if b.embedded()) {
+            return true;
         }
-        Preparation::PocketSpeech => ("tts", "Pocket speech", &pocket),
-        Preparation::ParakeetOnly => ("stt", "Parakeet", &[PARAKEET_ASSET]),
-    };
-    let owner = POCKET_SPEECH_PROFILE;
-    ensure!(
-        matches!(owner_ids, [id] if id == owner),
-        "Unsupported {name} profile"
-    );
-
-    // Match the exact manifest spelling, including separators, and retain manifest order.
-    let mut selected: Vec<&ModelFile> = Vec::with_capacity(inventory.len());
-    for file in files.iter().filter(|file| file.applies_to(owner)) {
-        let path = file.path.as_os_str();
-        let tags = file.components.as_ref().and_then(|v| v.as_array());
-        let required = inventory.iter().any(|pin| path == OsStr::new(pin));
-        // The tagged Parakeet README is permitted but never passed to the recognizer.
-        let readme =
-            preparation == Preparation::ParakeetOnly && path == OsStr::new(PARAKEET_README);
-        if !required && !readme {
-            ensure!(
-                !tags.is_some_and(|tags| tags.iter().any(|tag| tag == component)),
-                "Unexpected {name} asset"
-            );
-            continue;
+        if executable(model).is_err() {
+            return false;
         }
-        ensure!(
-            tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == component)),
-            "Invalid {name} component tags"
-        );
-        if required {
-            ensure!(
-                !selected.iter().any(|prior| prior.path.as_os_str() == path),
-                "Duplicate {name} asset"
-            );
-            selected.push(file);
-        }
-    }
-    if preparation == Preparation::ParakeetOnly {
-        ensure!(!selected.is_empty(), "Missing Parakeet asset");
-    } else {
-        ensure!(
-            selected.len() == inventory.len(),
-            "Incomplete {name} inventory"
-        );
-    }
-    Ok(selected)
-}
-
-/// The files `id` reads with `voices`.
-pub fn needed(id: &str, voices: &Voices, dir: &Path) -> Result<Vec<ModelFile>> {
-    let ids = owners(id, voices);
-    let mut files = model_files(id, dir)?;
-    files.retain(|f| applies_to_any(f, &ids));
-    Ok(files)
-}
-
-fn read_model_files(dir: &Path) -> Result<Vec<ModelFile>> {
-    Ok(serde_json::from_slice(&fs::read(dir.join("models.json"))?)?)
-}
-
-fn require_model_profile(id: &str, files: &[ModelFile]) -> Result<()> {
-    ensure!(
-        files.iter().any(|f| {
-            f.profile.as_deref() == Some(id) || f.profiles.iter().any(|profile| profile == id)
-        }),
-        "Missing modular model profile {id}"
-    );
-    Ok(())
-}
-
-fn model_files(id: &str, dir: &Path) -> Result<Vec<ModelFile>> {
-    let files = read_model_files(dir)?;
-    require_model_profile(id, &files)?;
-    Ok(files)
-}
-
-// None checks the cache in place. Some(offline) performs verified preparation.
-fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Result<()> {
-    verify_files(id, root, &model_files(id, dir)?, prepare)
-}
-
-fn verify_files(id: &str, root: &Path, files: &[ModelFile], prepare: Option<bool>) -> Result<()> {
-    verify_selected(id, root, files, files.iter(), prepare)
-}
-
-fn verify_selected<'a>(
-    id: &str,
-    root: &Path,
-    files: &[ModelFile],
-    candidates: impl Iterator<Item = &'a ModelFile>,
-    prepare: Option<bool>,
-) -> Result<()> {
-    let mut ready = true;
-    let mut selected = Vec::new();
-    let mut specs = Vec::new();
-    for f in candidates.filter(|f| f.applies_to(id)) {
-        integrity::safe_destination(root, &f.path)?;
-        selected.push(f.path.as_path());
-        specs.push((root.join(&f.path), f.download()?));
-    }
-    if let Some(offline) = prepare {
-        // Only a file that a download replaces; other damage keeps its own step.
-        assets::fetch_all(&specs, offline).map_err(|e| missing(id, offline, e))?;
-    } else {
-        for ((path, _), valid) in specs.iter().zip(assets::verified_all(&specs)?) {
-            if !valid {
-                println!("Missing or invalid: {}", path.strip_prefix(root)?.display());
-                ready = false;
+        let present = |asset: &Asset| self.copies(&self.root, asset).next().is_some();
+        match model {
+            Model::Speech(b) if any_voice => b.available(present),
+            _ => {
+                let files = model.assets();
+                !files.is_empty() && files.into_iter().all(present)
             }
         }
     }
-    ensure!(ready, "Run `boubou pull {id}` while online.");
-    let listed: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-    integrity::model_snapshots(root, &listed, &selected)
-}
 
-pub fn decision_files() -> (PathBuf, Vec<ModelFile>) {
-    let decision::Package { revision, files } = decision::package();
-    let snapshot =
-        Path::new("hub/models--runboubou--action-decider-149m/snapshots").join(&revision);
-    let files = files
-        .into_iter()
-        .map(|file| ModelFile {
-            path: snapshot.join(&file.path),
-            url: decision::url(&revision, &file.path),
-            size: file.size,
-            sha256: file.sha256,
-            profile: None,
-            profiles: Vec::new(),
-            components: None,
-        })
-        .collect();
-    (snapshot, files)
-}
-
-pub fn decision_part(cache: &Path) -> progress::Part {
-    progress::Part {
-        name: "Action decisions".into(),
-        files: decision_files()
-            .1
-            .into_iter()
-            .map(|file| (cache.join("qwen").join(file.path), file.size))
-            .collect(),
+    pub(crate) fn worker(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Command> {
+        check()?;
+        let exe = executable(model)?;
+        #[cfg(unix)]
+        if exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+        {
+            verify_signature(
+                exe.ancestors()
+                    .nth(3)
+                    .context("Missing application bundle")?,
+            )?;
+        } else {
+            let receipt = exe.with_file_name("BUILD.json");
+            if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
+                let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+                ensure!(
+                    build[format!("{}_sha256", model.worker())]
+                        == assets::sha256(fs::File::open(&exe)?)?,
+                    "The inference worker does not match this build."
+                );
+            }
+        }
+        let mut command = Server::command(exe);
+        command.env_clear();
+        if model.worker() == "candle" {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+            command
+                .env("RAYON_NUM_THREADS", threads.to_string())
+                .env("VECLIB_MAXIMUM_THREADS", threads.to_string());
+        }
+        match model {
+            Model::Speech(b) => {
+                command.arg(b.reader.family());
+                use super::catalog::Synth;
+                match b.reader {
+                    Synth::Pocket(layout) => {
+                        command.arg(layout).arg(b.languages().next().unwrap());
+                    }
+                    Synth::Kitten | Synth::Kokoro => {
+                        command.arg(b.voice);
+                    }
+                    _ => (),
+                }
+            }
+            Model::Generation(b) => {
+                command
+                    .arg(b.billions.to_string())
+                    .arg(b.context_tokens.to_string())
+                    .arg(b.defaults.total.to_string())
+                    .arg(b.cuda.to_string());
+            }
+            Model::Detector(b) => {
+                command.arg(if b.turn_completion {
+                    "smart-turn"
+                } else {
+                    "silero"
+                });
+            }
+            Model::Recognition(b) => {
+                use super::catalog::Decoder;
+                command.arg(match b.decoder {
+                    Decoder::Whisper(count) => count.to_string(),
+                    Decoder::Parakeet => "parakeet".into(),
+                });
+            }
+            Model::Reference(b) => {
+                use crate::profiles::Reader;
+                command.arg(match b.reader {
+                    Reader::Qwen => "qwen-base",
+                    Reader::VoxCpm => "voxcpm",
+                    Reader::OmniVoice => "omni",
+                });
+            }
+        }
+        Ok(command)
+    }
+    pub(crate) fn native_files(
+        &self,
+        model: Model,
+        prepare: Option<bool>,
+        lock_wait: std::time::Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<(&'static Asset, fs::File)>> {
+        let root = &self.root;
+        let desktop = desktop_root().ok();
+        let local = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
+        let from_desktop = desktop.as_ref() == Some(root);
+        let first = local.as_deref().filter(|_| from_desktop).unwrap_or(root);
+        let shared = if from_desktop {
+            local.as_deref()
+        } else if local.as_ref() == Some(root) {
+            desktop.as_deref()
+        } else {
+            None
+        };
+        let mut files = Vec::new();
+        for asset in model.assets() {
+            check()?;
+            let relative = Path::new(asset.path);
+            integrity::safe_destination(root, relative)?;
+            let (repo, object) = asset
+                .path
+                .strip_prefix("hub/models--")
+                .and_then(|p| p.split_once("/snapshots/"))
+                .context("Invalid model asset")?;
+            let (owner, name) = repo.split_once("--").context("Invalid model repository")?;
+            let url = format!("https://huggingface.co/{owner}/{name}/resolve/{object}");
+            let spec = Download {
+                name: relative
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .context("Missing model asset name")?,
+                url: &url,
+                size: asset.size,
+                sha256: asset.sha256,
+            };
+            let path = root.join(relative);
+            let open = |cache: &Path| -> Result<Option<fs::File>> {
+                for path in self.copies(cache, asset) {
+                    if let Some(file) = assets::verified(&path, &spec, check)? {
+                        return Ok(Some(file));
+                    }
+                }
+                Ok(None)
+            };
+            let file = if let Some(file) = open(root)? {
+                file
+            } else {
+                let offline = prepare.context(crate::workers::InferenceError::MissingFiles)?;
+                // Bound contention only. Downloads and worker reads have their own timeouts.
+                let waiting = std::time::Instant::now();
+                let wait = || {
+                    check()?;
+                    ensure!(
+                        waiting.elapsed() < lock_wait,
+                        crate::workers::pool::Unavailable::Busy
+                    );
+                    Ok(())
+                };
+                // Always lock the CLI cache first. Hold Desktop's removal
+                // lock from verification through copying in either direction.
+                let _lock = assets::preparation(first, spec.sha256, &wait)?;
+                let shared =
+                    shared.filter(|peer| from_desktop || self.copies(peer, asset).next().is_some());
+                let _desktop = if let Some(peer) = shared {
+                    let desktop = if from_desktop { root } else { peer };
+                    Some(assets::preparation(desktop, spec.sha256, &wait)?)
+                } else {
+                    None
+                };
+                check()?;
+                integrity::safe_destination(root, relative)?;
+                // Another waiter may have published a different snapshot.
+                if let Some(file) = open(root)? {
+                    files.push((asset, file));
+                    continue;
+                }
+                assets::fetch_observed(
+                    &spec,
+                    path.parent().unwrap(),
+                    offline,
+                    shared.map(open).transpose()?.flatten(),
+                    &|_| check(),
+                )
+                .map_err(|e| {
+                    if offline
+                        && !e.is::<crate::Cancelled>()
+                        && !e.is::<crate::workers::InferenceError>()
+                    {
+                        e.context(crate::workers::InferenceError::MissingFiles)
+                    } else {
+                        e
+                    }
+                })?
+            };
+            files.push((asset, file));
+        }
+        Ok(files)
     }
 }
 
-pub fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
+#[cfg(unix)]
+fn verify_signature(path: &Path) -> Result<()> {
+    ensure!(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--deep"])
+            .arg(path)
+            .status()?
+            .success(),
+        "The local runtime failed signature verification."
+    );
+    Ok(())
+}
+
+fn executable(model: Model) -> Result<PathBuf> {
+    let name = format!("boubou-{}{}", model.worker(), env::consts::EXE_SUFFIX);
+    let exe = env::current_exe()?;
+    #[cfg(unix)]
+    let exe = exe.canonicalize()?;
+    let exe = exe.with_file_name(&name);
+    #[cfg(windows)]
+    super::windows::local(&exe)?;
+    let meta = exe
+        .symlink_metadata()
+        .with_context(|| format!("Missing {name} worker"))?;
+    ensure!(meta.is_file(), "Invalid {name} worker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o111 != 0,
+            "Non-executable {name} worker"
+        );
+    }
+    Ok(exe)
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let root = cache.join("qwen");
-    integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
-    let _lock = assets::preparation_lock(&root)?;
-    let (snapshot, files) = decision_files();
-    progress::step(Step::Download);
-    for file in &files {
-        integrity::safe_destination(&root, &file.path)?;
-        assets::prefetch(&file.download()?, &root.join(&snapshot), offline)?;
+    let paths = Model::catalogued()
+        .flat_map(Model::assets)
+        .flat_map(|a| [a.path.to_owned(), format!("{}.part", a.path)])
+        .collect::<std::collections::BTreeSet<_>>();
+    paths.into_iter().filter_map(move |path| {
+        integrity::safe_destination(&root, Path::new(&path)).ok()?;
+        let file = root.join(path);
+        file.is_file().then_some(file)
+    })
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+pub fn installed_bytes(cache: &Path) -> u64 {
+    installed_files(cache)
+        .filter_map(|p| p.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Never remove user files, credentials, or other applications' snapshots.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub fn remove_models(cache: &Path) -> Result<()> {
+    let root = cache.join("qwen");
+    if root.exists() {
+        integrity::safe_destination(&root, Path::new("install.lock"))?;
+        let _lock = assets::preparation_lock(&root)?;
+        for path in installed_files(cache) {
+            fs::remove_file(&path)?;
+            for parent in path.ancestors().skip(1) {
+                if parent == root || fs::remove_dir(parent).is_err() {
+                    break;
+                }
+            }
+        }
     }
-    progress::step(Step::Verify);
-    verify_files("action-decider", &root, &files, Some(offline))?;
-    Ok(root.join(snapshot))
-}
-
-/// The command that serves `id`. It holds the model's memory from here on.
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub fn conversation(
-    installed: &Path,
-    dir: &Path,
-    id: &'static str,
-    cache: &Path,
-    voices: &Voices,
-    explicit_language: bool,
-    pipeline: &[String],
-) -> Result<Command> {
-    let mut command = interpreter(installed);
-    command
-        .arg(entry(dir)?)
-        .arg(id)
-        .arg(cache.join("qwen"))
-        .arg(dir.join("models.json"));
-    voices.configure(&mut command, id, explicit_language, pipeline);
-    command
-        .env("HF_HUB_OFFLINE", "1")
-        .env_remove("BOUBOU_DECISION_MODEL");
-    reserve_conversation(&mut command, id, voices, cache)?;
-    Ok(command)
-}
-
-pub fn entry(dir: &Path) -> Result<PathBuf> {
-    Ok(dir.join(host(dir)?.entry()))
+    Ok(())
 }
 
 #[cfg(test)]

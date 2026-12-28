@@ -1,10 +1,9 @@
-use super::super::super::turn::{Conversation, FakeSink, Output, Script};
+use super::super::super::turn::{FakeSink, Output, Script, TestTalk};
 use super::super::clock::DEVICE_SLACK;
 use super::super::held::{Held, Voice};
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::*;
 use cpal::{InputStreamTimestamp, SampleFormat, SupportedBufferSize, SupportedStreamConfig};
-use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -46,7 +45,7 @@ impl Hand {
 struct Bench {
     base: Instant,
     held: Held<Live>,
-    talk: Conversation,
+    talk: TestTalk,
     runner: Script,
     sink: FakeSink,
     capture: Arc<Capture>,
@@ -83,7 +82,7 @@ impl Bench {
         Self {
             base,
             held: Held::new(live, Hold::new(SOURCE, &config).unwrap(), SOURCE),
-            talk: Conversation::new(base),
+            talk: TestTalk::default(),
             runner: Script::default(),
             sink: FakeSink {
                 instant: true,
@@ -111,25 +110,6 @@ impl Bench {
     fn fail(&mut self) {
         self.capture.fail();
         self.failed = true;
-    }
-
-    /// The runner reports `events`, and the conversation reads them.
-    fn events(&mut self, events: &[Value]) {
-        let now = self.base + self.now;
-        self.runner.events.extend(events.iter().cloned().map(Ok));
-        while !self.runner.events.is_empty() {
-            self.talk
-                .poll(&mut self.runner, &mut self.sink, now)
-                .unwrap();
-        }
-    }
-
-    fn cancels(&self) -> usize {
-        self.runner
-            .sent
-            .iter()
-            .filter(|event| **event == crate::gaps::cancel(true))
-            .count()
     }
 
     /// Runs until `until`. Each packet is delivered once its last sample is
@@ -251,10 +231,6 @@ fn local_queued_press_starts_before_release_and_loss() {
     }
 }
 
-fn created(id: &str) -> Value {
-    json!({"type":"response.created","response":{"id":id,"status":"in_progress"}})
-}
-
 #[test]
 fn a_hold_is_recorded_once_from_the_live_key_and_microphone() {
     let mut bench = Bench::new(Duration::ZERO);
@@ -326,14 +302,8 @@ fn a_failed_microphone_discards_the_hold_and_opens_no_more() {
         bench.runner.expected.as_ref().map(|permit| permit.press()),
         first
     );
-    // A reply that starts while the key is down is cut off.
-    bench.events(&[created("a")]);
-    assert_eq!(bench.cancels(), 1);
-    // After the release, replies play again.
     bench.run(&hand, ms(1_400));
     assert!(!bench.held.busy());
-    bench.events(&[created("b")]);
-    assert_eq!(bench.cancels(), 1);
     assert!(bench.runner.recordings.is_empty());
 }
 

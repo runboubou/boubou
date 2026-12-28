@@ -8,7 +8,7 @@ fn decision_turns_update_the_same_tool_in_declared_enum_order() {
     };
     let mut hello = decision_hello();
     hello["tools"][4]["parameters"]["properties"]["item"]["default"] = json!("pear");
-    let mut game = Game::with_hello(talk(), vec![reply(), reply()], hello);
+    let mut game = Game::with_hello(vec![reply(), reply()], hello);
     game.status(0, false);
     game.send(
         json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
@@ -20,12 +20,12 @@ fn decision_turns_update_the_same_tool_in_declared_enum_order() {
         "offered":[{"name":"give_item","parameter":"item","values":["tea"]}]}),
     );
     game.step(0);
-    let updates = &game.runner.sessions;
+    let updates = &game.runner.requests;
     let item = |i: usize| &updates[i]["tools"][0]["parameters"]["properties"]["item"];
-    assert_eq!(item(1)["enum"], json!(["apple", "pear"]));
-    assert_eq!(item(1)["default"], "pear");
-    assert_eq!(item(2)["enum"], json!(["tea"]));
-    assert!(item(2).get("default").is_none());
+    assert_eq!(item(0)["enum"], json!(["apple", "pear"]));
+    assert_eq!(item(0)["default"], "pear");
+    assert_eq!(item(1)["enum"], json!(["tea"]));
+    assert!(item(1).get("default").is_none());
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn a_value_subset_preserves_the_schema_requiredness() {
             tools: &["give_item"],
             ..text_reply("OK.")
         };
-        let mut game = Game::with_hello(talk(), vec![reply, correction], hello);
+        let mut game = Game::with_hello(vec![reply, correction], hello);
         game.status(0, false);
         game.send(
             json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
@@ -79,7 +79,7 @@ fn decision_turns_never_widen_an_invalid_or_unconfirmed_offer() {
             hello.as_object_mut().unwrap().remove("decision_turns");
             hello["fallback"] = vectors("valid.json")[0]["fallback"].clone();
         }
-        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello);
+        let mut game = Game::with_hello(vec![text_reply("Hi.")], hello);
         game.status(0, false);
         game.send(
             json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
@@ -91,10 +91,11 @@ fn decision_turns_never_widen_an_invalid_or_unconfirmed_offer() {
 
 #[test]
 fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech() {
-    let mut link = Link::new("m2p7r4tz".into(), talk());
+    let mut link = Link::new("m2p7r4tz".into());
     let now = Instant::now();
     link.read(&format!("{}\n", decision_hello()), now);
     assert!(!link.file(now).contains("decision_turns"));
+    link.activate(|_| false, now);
     link.runner_event(
         &json!({"type":"session.updated","session":{"id":"live","decision_turns":true}}),
         now,
@@ -108,15 +109,11 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
 
     let event = json!({"t":"event","id":"g1","gen":0,"kind":"bell",
         "facts":{"boubou.context":"The ferry arrived."},"offered":ALL});
-    let mut ordinary = Game::with_hello(
-        talk(),
-        vec![FOLLOW_CALL],
-        vectors("v2/valid.json")[0].clone(),
-    );
+    let mut ordinary = Game::with_hello(vec![FOLLOW_CALL], vectors("v2/valid.json")[0].clone());
     ordinary.send(event.clone());
     assert!(ordinary.runner.inputs.is_empty());
 
-    let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL], decision_hello());
+    let mut game = Game::with_hello(vec![FOLLOW_CALL], decision_hello());
     let mut future = event.clone();
     future["gen"] = json!(1);
     game.send(future);
@@ -159,7 +156,7 @@ fn decision_turns_report_only_the_correction_still_available() {
             calls: &[("c2", "follow", "{}")],
             ..FOLLOW_CALL
         };
-        let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL, again], decision_hello());
+        let mut game = Game::with_hello(vec![FOLLOW_CALL, again], decision_hello());
         game.status(0, false);
         game.turn("g1", 1, "Follow me.");
         game.step(0);
@@ -196,7 +193,7 @@ fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
         if status != "silent" {
             replies.push(text_reply("Understood."));
         }
-        let mut game = Game::with_hello(talk(), replies, decision_hello());
+        let mut game = Game::with_hello(replies, decision_hello());
         game.status(0, false);
         game.send(
             json!({"t":"turn","id":"g1","gen":1,"input":"Follow me","state":{},"offered":ALL}),
@@ -243,7 +240,7 @@ fn decision_turns_only_unwrap_a_standalone_context() {
         (decision_hello(), &mixed, mixed.to_string()),
         (ordinary, &state, state.to_string()),
     ] {
-        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello);
+        let mut game = Game::with_hello(vec![text_reply("Hi.")], hello);
         game.status(0, false);
         game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hi","state":state,"offered":[]}));
         game.step(0);
@@ -282,12 +279,12 @@ fn reviewed_held_offers_can_only_narrow_and_do_not_use_the_next_heartbeat() {
             })
             .into_iter()
             .collect();
-        let mut game = Game::with_hello(talk(), replies, hello);
+        let mut game = Game::with_hello(replies, hello);
         assert_eq!(game.mail().last().unwrap()["review_offers"], true);
         game.send(json!({"t":"status","ack":0,"gen":1,"paused":false,"state":{},
             "offered":["follow",{"name":"give_item","parameter":"item","values":["apple","pear"]}]}));
         game.speak(Some("Fruit?"));
-        assert!(game.runner.tools.is_empty());
+        assert!(game.runner.requests.is_empty());
         let mut decision = review(&mut game);
         decision["offered"] = json!(["wait"]);
         if let Some(names) = menu {
@@ -297,7 +294,7 @@ fn reviewed_held_offers_can_only_narrow_and_do_not_use_the_next_heartbeat() {
         game.step(0);
         assert_eq!(game.runner.responses, u32::from(expected.is_some()));
         if expected.is_some_and(|tools| !tools.is_empty()) {
-            let tools = game.runner.sessions.last().unwrap()["tools"]
+            let tools = game.runner.requests.last().unwrap()["tools"]
                 .as_array()
                 .unwrap();
             let item = &tools.last().unwrap()["parameters"]["properties"]["item"];
@@ -319,7 +316,7 @@ fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
         give(&[("c1", "give_item", r#"{"item":"apple"}"#)]),
         give(&[("c2", "give_item", r#"{"item":"pear"}"#)]),
     ];
-    let mut game = Game::with_hello(talk(), replies, hello);
+    let mut game = Game::with_hello(replies, hello);
     game.send(
         json!({"t":"status","ack":0,"gen":1,"paused":false,"state":{},
         "offered":[{"name":"give_item","parameter":"item","values":["apple"]}]}),
@@ -362,7 +359,7 @@ fn decision_turns_distinguish_empty_and_missing_audio_from_text_only() {
         (true, "Incomplete stream", "failed"),
         (true, "Written answer", "text_only"),
     ] {
-        let mut game = Game::with_hello(talk(), vec![text_reply(text)], decision_hello());
+        let mut game = Game::with_hello(vec![text_reply(text)], decision_hello());
         game.runner.cut = cut;
         game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hello","state":{},"offered":[]}));
         if expected == "text_only" {

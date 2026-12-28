@@ -60,7 +60,7 @@ fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
         ),
     ];
     for (case, replies, responses) in cases {
-        let mut game = Game::new(talk(), replies);
+        let mut game = Game::new(replies);
         game.turn("g1", 1, "Hi");
         game.step(0);
         game.step(0);
@@ -98,14 +98,11 @@ fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
     assert_eq!(game.runner.outputs, [("c1".to_owned(), refused)]);
 
     // Held speech keeps what was heard.
-    let mut game = Game::new(
-        talk(),
-        vec![Reply {
-            tools: &[],
-            text: "",
-            calls: &[],
-        }],
-    );
+    let mut game = Game::new(vec![Reply {
+        tools: &[],
+        text: "",
+        calls: &[],
+    }]);
     game.speak(Some("Hello?"));
     game.step(0);
     let say = game
@@ -165,7 +162,7 @@ fn a_silent_failure_ends_a_player_turn_with_one_empty_line() {
                 ],
                 _ => vec![first("Partial.")],
             };
-            let mut game = Game::with_hello(talk(), replies, silent_hello(lines));
+            let mut game = Game::with_hello(replies, silent_hello(lines));
             assert_eq!(game.mail()[0]["silent_failure"], true);
             match case {
                 "impossible limit" => send_limited(&mut game, "typed", 0, json!([]), 100_000),
@@ -181,17 +178,10 @@ fn a_silent_failure_ends_a_player_turn_with_one_empty_line() {
                     let response = &mut game.runner.events.back_mut().unwrap()["response"];
                     response["status"] = json!("failed");
                     if case == "too long" {
-                        response["status_details"] = json!({"error":{"type":"input_too_long"}});
+                        response["status_details"] = json!({"error":{"type":"invalid_request_error","code":"input_too_long"}});
                     }
                 }
-                "stalled" => {
-                    game.runner.events.truncate(1);
-                    for _ in 0..31 {
-                        game.status(1, false);
-                        game.step(1_000);
-                    }
-                    assert_eq!(game.runner.cancels, 1);
-                }
+                "stalled" => game.runner.timed_out(),
                 _ => {}
             }
             for _ in 0..3 {
@@ -222,7 +212,7 @@ fn a_silent_failure_keeps_a_refused_proposals_line_and_the_apps_own_lines() {
         ..FOLLOW_CALL
     };
     let replies = vec![first, second, FOLLOW_CALL];
-    let mut game = Game::with_hello(talk(), replies, silent_hello(true));
+    let mut game = Game::with_hello(replies, silent_hello(true));
     game.turn("g1", 1, "Follow me.");
     game.step(0);
     game.send(json!({"t":"result","call":"c1","status":"refused","reason":"Busy."}));
@@ -263,7 +253,7 @@ fn a_silent_failure_replaces_the_line_of_the_first_refused_proposal() {
             ..FOLLOW_CALL
         };
         let replies = vec![first, second];
-        let mut game = Game::with_hello(talk(), replies, silent_hello(true));
+        let mut game = Game::with_hello(replies, silent_hello(true));
         game.turn("g1", 1, "Follow me.");
         game.step(0);
         assert_eq!(game.says(), ["Let me try."]);
@@ -295,7 +285,7 @@ fn after_an_action_the_turn_keeps_its_last_line() {
             text_reply("Partial."),
         ),
     ] {
-        let mut game = Game::new(talk(), vec![first, follow_up]);
+        let mut game = Game::new(vec![first, follow_up]);
         game.turn("g1", 1, "Follow me.");
         game.step(0);
         let before = game.says();
@@ -325,7 +315,7 @@ fn event_replies_need_their_own_confirmation_and_wait_for_the_event_receipt() {
     let line = "The ferry is at the east dock.";
     let event = json!({"t":"event","id":"g1","gen":0,"kind":"ferry_arrived",
                        "facts":{"dock":"east"},"call":"c1","reply":line});
-    for mut plain in [Game::new(talk(), vec![]), reviewed_game(vec![])] {
+    for mut plain in [Game::new(vec![]), reviewed_game(vec![])] {
         assert!(plain.mail().iter().all(|m| m.get("event_reply").is_none()));
         plain.send(event.clone());
         assert!(plain.runner.inputs.is_empty() && plain.runner.readings.is_empty());
@@ -333,9 +323,8 @@ fn event_replies_need_their_own_confirmation_and_wait_for_the_event_receipt() {
 
     let mut hello = vectors("v2/valid.json")[0].clone();
     hello["event_reply"] = json!(true);
-    let mut game = Game::with_hello(talk(), vec![text_reply("All aboard.")], hello);
+    let mut game = Game::with_hello(vec![text_reply("All aboard.")], hello);
     let welcome = &game.mail()[0];
-    assert_eq!(welcome["decision_model"], "disabled");
     assert_eq!(welcome["event_reply"], true);
     assert!(welcome.get("app_reply").is_none());
     game.append(event);
@@ -363,7 +352,7 @@ fn an_interrupted_event_receipt_cannot_start_a_reading() {
     let mut hello = vectors("v2.json")["hello"].clone();
     hello["event_reply"] = json!(true);
     for hold in [false, true] {
-        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello.clone());
+        let mut game = Game::with_hello(vec![text_reply("Hi.")], hello.clone());
         // One event awaits its receipt and another waits behind it.
         for id in ["g1", "g2"] {
             game.append(json!({"t":"event","id":id,"gen":0,"kind":"bell","facts":{},
@@ -386,7 +375,7 @@ fn an_interrupted_event_receipt_cannot_start_a_reading() {
 
 #[test]
 fn an_event_reply_with_nothing_to_say_ends_without_a_line() {
-    for case in ["empty", "only a call", "failed", "stalled"] {
+    for case in ["empty", "only a call", "failed", "cancelled", "stalled"] {
         let reply = match case {
             "only a call" => Reply {
                 tools: &[],
@@ -396,22 +385,13 @@ fn an_event_reply_with_nothing_to_say_ends_without_a_line() {
             "empty" => text_reply(""),
             _ => text_reply("Partial."),
         };
-        let mut game = Game::new(talk(), vec![reply, text_reply("23")]);
+        let mut game = Game::new(vec![reply, text_reply("23")]);
         game.send(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}}));
         match case {
-            "failed" => {
-                game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+            "failed" | "cancelled" => {
+                game.runner.events.back_mut().unwrap()["response"]["status"] = json!(case);
             }
-            "stalled" => {
-                let created = game.runner.events.pop_front().unwrap();
-                game.link.runner_event(&created, game.now);
-                game.runner.events.clear();
-                for _ in 0..31 {
-                    game.status(1, false);
-                    game.step(1_000);
-                }
-                assert_eq!(game.runner.cancels, 1);
-            }
+            "stalled" => game.runner.timed_out(),
             _ => {}
         }
         game.step(0);
@@ -436,14 +416,11 @@ fn an_event_reply_with_nothing_to_say_ends_without_a_line() {
 
 #[test]
 fn an_event_cannot_act_even_if_the_model_asks() {
-    let mut game = Game::new(
-        talk(),
-        vec![Reply {
-            tools: &[],
-            text: "Hello.",
-            calls: &[("c1", "follow", "{}")],
-        }],
-    );
+    let mut game = Game::new(vec![Reply {
+        tools: &[],
+        text: "Hello.",
+        calls: &[("c1", "follow", "{}")],
+    }]);
     game.send(json!({"t":"event", "id":"g1", "gen":0, "kind":"arrival", "facts":{}}));
     game.step(0);
     assert_eq!(game.says(), ["Hello."]);
@@ -463,7 +440,7 @@ fn events_are_marked_and_leave_tools_available_for_the_next_turn() {
         reply(&[], "Welcome home.", &[]),
         reply(ALL, "Sure.", &[]),
     ];
-    let mut game = Game::new(talk(), replies);
+    let mut game = Game::new(replies);
     game.status(0, false);
     game.turn("g1", 1, "Go to the marker.");
     game.send(json!({"t": "result", "call": "c1", "status": "started"}));
@@ -490,7 +467,7 @@ fn events_are_marked_and_leave_tools_available_for_the_next_turn() {
     assert!(game.runner.replies.is_empty());
     assert_eq!(
         game.runner.sessions.len(),
-        2,
-        "events keep the session tools"
+        1,
+        "each reply carries its own tools"
     );
 }

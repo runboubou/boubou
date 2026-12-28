@@ -18,23 +18,8 @@ fn script(name: &str) -> Script {
         "ask_and_answer.json" => (vec![reply(&[], "41", &[])], &[], &[]),
         // Neither answer comes in time.
         "ask_timeout_v2.json" => (vec![reply(&[], "41", &[]), reply(&[], "41", &[])], &[], &[]),
-        "assistance_confirmed_v2.json"
-        | "native_choice_v2.json"
-        | "ready_after_setup.json"
-        | "ready_after_setup_v2.json" => {
+        "native_choice_v2.json" | "ready_after_setup.json" => {
             (vec![reply(ALL, "I'm here.", &[])], &[], &["Are you there?"])
-        }
-        "assistance_lost_v2.json" => (
-            vec![
-                reply(ALL, "", &[("c1", "follow", "{}")]),
-                // Without the decision model, replies offer no actions.
-                reply(&[], "I'm here.", &[]),
-            ],
-            &[("c1", "cancelled: decision model unavailable")],
-            &["Follow me.", "Are you there?"],
-        ),
-        "assistance_unconfirmed_v2.json" => {
-            (vec![reply(&[], "I'm here.", &[])], &[], &["Are you there?"])
         }
         "long_reply_v2.json" => (vec![], &[], &[]),
         "max_output_tokens_v2.json" => (
@@ -148,7 +133,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 22);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -220,43 +205,27 @@ fn replay(name: &str, scenario: &Value) {
                 }
                 to_boubou += step["raw"].as_str().unwrap_or_default();
                 if name == "rewrite_past_16kb.json" && step["ms"] == 1500 {
-                    assert_eq!(
-                        to_boubou.len(),
-                        if step["rewrite"].is_array() {
-                            260
-                        } else {
-                            16_512
-                        }
-                    );
+                    if step["rewrite"].is_array() {
+                        assert!(to_boubou.len() < 1024);
+                    } else {
+                        assert!(to_boubou.len() > 16 * 1024);
+                    }
                 }
             }
             ("game", _) => {}
             (_, file) => {
                 if let Some((_, b)) = starts.iter().find(|(at, _)| *at == index) {
-                    let ready = if ready_at.is_some_and(|at| index < at) {
-                        Ready::waiting()
-                    } else {
-                        talk()
-                    };
-                    link = Some(Link::new(b.clone(), ready));
+                    link = Some(Link::new(b.clone()));
                     session = None;
                     // A new boot numbers its messages from 1 again, so it has written none yet.
                     written.clear();
                     runner.restart();
                 }
                 let link = link.as_mut().expect("BouBou has started");
-                if ready_at == Some(index) {
-                    // Promote the waiting epoch as the host's `Game::activate` does.
-                    link.ready = talk();
-                    let epoch = link.epoch.as_mut().expect("an epoch waits");
-                    epoch.promote(&link.ready, &mut link.out, now);
-                }
                 if let Some(answer) = step.get("runner") {
                     match answer.as_str().unwrap_or_default() {
                         "hold" => runner.withheld = true,
                         "release" => runner.withheld = false,
-                        "unconfirmed" => (runner.withheld, runner.unconfirmed) = (false, true),
-                        "lose" => runner.lose(),
                         "cut" => runner.cut = true,
                         "too_long" => runner.too_long = true,
                         _ => panic!("{why}: unknown runner {answer}"),
@@ -266,6 +235,9 @@ fn replay(name: &str, scenario: &Value) {
                 if file == "to_boubou.txt" {
                     let acted = link.read(&to_boubou, now);
                     assert_eq!(json!(acted), step["handle"], "{why}");
+                }
+                if ready_at.is_none_or(|at| index >= at) {
+                    link.activate(|_| false, now);
                 }
                 link.tick(now);
                 if link.session() != session.as_deref() {
@@ -321,7 +293,7 @@ fn replay(name: &str, scenario: &Value) {
         };
         assert_eq!(again, guide, "{name}");
         let oldest = json!({"type": "realtime", "instructions": "Speak briefly.", "tools": [],
-            "audio": {"input": {"turn_detection": reviewed_detection()}}});
+            "audio": {"input": {"turn_detection": null},"output":{"voice":"alba"}}});
         assert_eq!(*classic, oldest, "{name}");
     } else {
         assert!(runner.limits.iter().all(Option::is_none), "{name}");
@@ -335,20 +307,11 @@ fn replay(name: &str, scenario: &Value) {
         .filter(|input| !marked(input))
         .collect();
     assert_eq!(said, script.inputs, "{name}");
-    // Scenario-wide: BouBou may send the runner a decision_model only if some hello in the
-    // scenario requested "enabled".
-    let requested = steps.iter().any(|step| {
-        ["rewrite", "append"]
-            .into_iter()
-            .flat_map(|key| step[key].as_array().into_iter().flatten())
-            .any(|line| line["decision_model"] == "enabled")
-    });
-    let asked = runner
-        .sessions
-        .iter()
-        .any(|s| s.get("decision_model").is_some());
     assert!(
-        requested || !asked,
-        "{name}: BouBou asked the runner for a decision model the app did not request"
+        runner
+            .sessions
+            .iter()
+            .all(|s| protocol::STAGES.iter().all(|field| s.get(*field).is_none())),
+        "{name}: model choices must stay pinned for the epoch"
     );
 }

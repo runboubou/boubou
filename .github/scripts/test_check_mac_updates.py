@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 import xml.etree.ElementTree as ET
 
 import check_mac_updates as proof
@@ -76,9 +76,9 @@ class CaseTests(unittest.TestCase):
             self.case.wait(lambda: False, "nothing")
 
     def test_only_its_own_processes_are_ended(self):
-        program = ["-c", "input()"]
-        own = subprocess.Popen([str(self.case.app / "Proof"), *program], executable=sys.executable, stdin=subprocess.PIPE)
-        other = subprocess.Popen([str(self.root / "other/Proof"), *program], executable=sys.executable, stdin=subprocess.PIPE)
+        # macOS framework Python relaunches with a different argv[0]. Keep the test's path visible to ps.
+        own = subprocess.Popen([self.case.app / "Proof"], executable="/bin/cat", stdin=subprocess.PIPE)
+        other = subprocess.Popen([self.root / "other/Proof"], executable="/bin/cat", stdin=subprocess.PIPE)
         for child in own, other:
             self.addCleanup(child.communicate)
             self.addCleanup(child.kill)
@@ -137,6 +137,7 @@ class CaseTests(unittest.TestCase):
         feed = self.case.feed
         self.assertEqual(feed.server_address[0], "127.0.0.1")
         feed.before_archive = self.case.connect
+        urlopen = build_opener(ProxyHandler({})).open
         urlopen(feed.url("/appcast.xml"), timeout=10).read()
         self.assertIsNone(self.case.link)
         for _ in range(2):  # Connects only once.

@@ -1,0 +1,317 @@
+use super::*;
+use crate::{models::catalog::POCKET, test_support::passed_alone};
+use std::{path::PathBuf, thread};
+
+const SPEECH: Model = Model::Speech(&POCKET);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("boubou-budget-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn hold(&self, amounts: &[u64], free: u64) -> Result<Vec<File>> {
+        let mut commands: Vec<_> = amounts.iter().map(|_| Command::new("worker")).collect();
+        let mut claims: Vec<_> = commands
+            .iter_mut()
+            .zip(amounts.iter().map(|n| Peak::new(SPEECH, *n)))
+            .collect();
+        let peak = claims.iter().map(|(_, p)| *p).sum();
+        // The fixture specifies the worker budget after foreground headroom.
+        Ok(
+            claim(&self.0, &mut claims, peak, None, &|| Ok(()), |reserve| {
+                Some((10 + reserve, free + reserve))
+            })?
+            .1,
+        )
+    }
+
+    fn refused(&self, bytes: u64, free: u64) {
+        let error = self.hold(&[bytes], free).unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
+            "{error:#}"
+        );
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_suspended_peer_cannot_hold_admission_after_cancellation_or_timeout() -> Result<()> {
+    let budget = Scratch::new("blocked");
+    let lock = fs::File::create(budget.0.join("lock"))?;
+    lock.lock_exclusive()?;
+    let wait = |active: &dyn Fn() -> Result<()>| {
+        claim(&budget.0, &mut [], Peak::default(), None, active, |_| {
+            unreachable!("still locked")
+        })
+        .unwrap_err()
+    };
+    assert!(wait(&|| Err(crate::Cancelled.into())).is::<crate::Cancelled>());
+    assert!(matches!(
+        wait(&|| Ok(())).downcast_ref(),
+        Some(Unavailable::Busy)
+    ));
+    drop(lock);
+    drop(budget.hold(&[10], 10)?);
+    Ok(())
+}
+
+#[test]
+fn file_and_live_startups_compete_for_one_atomic_reservation() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let budget = Scratch::new("race");
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let file = scope.spawn(|| {
+            start.wait();
+            budget.hold(&[3], 10)
+        });
+        start.wait();
+        let live = budget.hold(&[2, 4, 2], 10);
+        let file = file.join().unwrap();
+        let (granted, refused, left) = match (file, live) {
+            (Ok(held), Err(e)) => (held, e, 7),
+            (Err(e), Ok(held)) => (held, e, 2),
+            outcome => panic!("Invalid admission {outcome:?}"),
+        };
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(Unavailable::Capacity)
+        ));
+        budget.refused(left + 1, 10);
+        drop(budget.hold(&[left], 10)?);
+        drop(granted);
+        drop(budget.hold(&[10], 10)?);
+        Ok(())
+    })
+}
+
+#[test]
+fn never_truncate_a_linked_file_when_reusing_a_record() -> Result<()> {
+    let budget = Scratch::new("linked");
+    let unrelated = budget.0.join("unrelated");
+    fs::write(&unrelated, b"untouched")?;
+    fs::hard_link(&unrelated, budget.0.join("0"))?;
+    assert!(budget.hold(&[1], 10).is_err());
+    assert_eq!(fs::read(unrelated)?, b"untouched");
+    Ok(())
+}
+
+#[test]
+fn windows_leaves_room_for_the_foreground_without_recharging_a_warm_session() {
+    assert_eq!(windows_reserve(1, 0, None), 2 << 30);
+    assert_eq!(windows_reserve(1, 1, None), 4 << 30);
+    let old = Peak::new(SPEECH, 1);
+    assert_eq!(windows_reserve(2, 1, Some(Credit::Resize(old))), 2 << 30);
+    assert_eq!(windows_reserve(1, 1, Some(Credit::Resize(old))), 0);
+    assert_eq!(windows_reserve(4, 1, Some(Credit::Idle(old))), 2 << 30);
+    assert_eq!(windows_reserve(4, 2, Some(Credit::Idle(old))), 4 << 30);
+    assert_eq!(windows_reserve(0, 1, None), 0);
+    let idle = Peak::new(SPEECH, 8 << 30);
+    let mut ram = Reserved::default();
+    ram.add(idle.ram, idle.ram);
+    let reserve = windows_reserve(idle.ram, ram.used, Some(Credit::Idle(idle)));
+    let replace = |available| ram.check(idle.ram, idle.ram, reserve, (16 << 30, available));
+    assert!(replace(1 << 30).is_err());
+    assert!(replace(2 << 30).is_ok());
+}
+
+#[test]
+fn check_every_record_and_current_headroom_even_when_starting_alone() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let budget = Scratch::new("hole");
+    budget.refused(11, 12);
+    budget.refused(8, 7);
+    let mut held = budget.hold(&[1, 1, 8], 10)?;
+    let _live = held.pop().unwrap();
+    drop(held);
+    fs::remove_file(budget.0.join("1"))?;
+    budget.refused(3, 10);
+    budget.refused(1, 8);
+    drop(budget.hold(&[2], 10)?);
+    Ok(())
+}
+
+#[test]
+fn replacing_an_idle_worker_can_release_more_than_the_new_job_needs() -> Result<()> {
+    let budget = Scratch::new("replace");
+    let _held = budget.hold(&[8], 10)?;
+    let idle = Peak::new(SPEECH, 8);
+    let replacement = Peak::new(SPEECH, 4);
+    claim(
+        &budget.0,
+        &mut [],
+        replacement,
+        Some(Credit::Idle(idle)),
+        &|| Ok(()),
+        |reserve| Some((10 + reserve, 4 + reserve)),
+    )?;
+    // The estimate must leave the original claim intact.
+    budget.refused(4, 10);
+    Ok(())
+}
+
+#[test]
+fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let mut worker = Command::new("worker");
+    let record = reserve_all(&mut [(&mut worker, Peak::new(SPEECH, 40))], &|| Ok(()))?
+        .pop()
+        .unwrap();
+    assert_eq!(grow(&record, SPEECH, 80, &|| Ok(()))?, 40);
+    assert_eq!(read_peak(&record)?, 80);
+    assert!(matches!(
+        grow(&record, SPEECH, u64::MAX, &|| Ok(()))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(Unavailable::Capacity)
+    ));
+    assert_eq!(grow(&record, SPEECH, 40, &|| Ok(()))?, 80);
+    assert_eq!(read_peak(&record)?, 80);
+    let admission = lock(&folder()?, &|| Ok(()))?;
+    assert!(shrink(&record, 40, &|| Err(crate::Cancelled.into())).is_err());
+    assert_eq!(read_peak(&record)?, 80);
+    drop(admission);
+    shrink(&record, 40, &|| Ok(()))?;
+    assert_eq!(read_peak(&record)?, 40);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    if passed_alone() {
+        return Ok(());
+    }
+    let budget = Scratch::new("resident");
+    let mut command = Command::new("/bin/sh");
+    let peak = Peak::new(SPEECH, 8);
+    claim(
+        &budget.0,
+        &mut [(&mut command, peak)],
+        peak,
+        None,
+        &|| Ok(()),
+        |_| Some((10, 10)),
+    )?;
+    budget.refused(0, 7);
+    let mut child = command
+        .args(["-c", "sleep 15 & echo $!; read line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    drop(command);
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
+    let descendant = line.trim().parse()?;
+    // The shell's footprint covers this tiny claim. Only the incoming job needs RAM.
+    drop(budget.hold(&[2], 2)?);
+    budget.refused(2, 1);
+    budget.refused(3, 10);
+    child.wait()?;
+    // The leader's resident credit is gone but its child still holds the claim.
+    budget.refused(2, 2);
+    budget.refused(3, 10);
+    unsafe { libc::kill(descendant, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while budget.hold(&[10], 10).is_err() {
+        assert!(Instant::now() < deadline, "still held");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_cpu_host_accounts_for_a_gpu_peers_system_memory() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let budget = Scratch::new("shared-ram");
+    let record = open(&budget.0.join("0"), true)?;
+    write_peak(&record, 8 << 30)?;
+    #[cfg(target_os = "linux")]
+    record.write_all_at(&[1; 16], ADAPTER)?;
+    #[cfg(windows)]
+    assert_eq!(record.seek_write(&1u64.to_le_bytes(), ADAPTER)?, 8);
+    let check = |free| {
+        claim(
+            &budget.0,
+            &mut [],
+            Peak::default(),
+            None,
+            &|| Ok(()),
+            |_| Some((16 << 30, free)),
+        )
+        .map(drop)
+    };
+    let host = if cfg!(windows) { 8704 << 20 } else { 2 << 30 };
+    check(host)?;
+    assert!(matches!(
+        check(host - 1).unwrap_err().downcast_ref(),
+        Some(Unavailable::Capacity)
+    ));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA 13 device with more than half of VRAM available"]
+fn a_cold_cuda_claim_pins_the_visible_gpu_before_loading() -> Result<()> {
+    let card = platform::device()?.context("No CUDA device")?;
+    let (total, free) = card.memory()?;
+    let bytes = total / 2 + 1;
+    ensure!(free >= bytes, "GPU is busy");
+    let budget = Scratch::new("cuda");
+    let model = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
+    let peak = Peak::new(Model::Generation(model), bytes);
+    let reserve = |command: &mut Command| {
+        claim(
+            &budget.0,
+            &mut [(command, peak)],
+            peak,
+            None,
+            &|| Ok(()),
+            |_| Some((u64::MAX, u64::MAX)),
+        )
+        .map(|(_, records)| records)
+    };
+    let mut first = Command::new("worker");
+    let held = reserve(&mut first)?;
+    let visible = first
+        .get_envs()
+        .find(|(name, _)| *name == "CUDA_VISIBLE_DEVICES")
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(visible, card.uuid.to_str()?);
+    assert_eq!(adapter(&held[0])?, Some(card.id));
+    let mut next = Command::new("worker");
+    assert!(matches!(
+        reserve(&mut next).unwrap_err().downcast_ref(),
+        Some(Unavailable::Capacity)
+    ));
+    drop((first, held));
+    reserve(&mut next)?;
+    Ok(())
+}

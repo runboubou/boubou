@@ -1,21 +1,17 @@
 //! Verified process launch and bounded, single-owner inference jobs.
 use super::{
-    budget,
+    Server,
+    budget::{self, Peak},
     pool::{Lease, Pool, Unavailable},
-    unix::{self, Server},
 };
 use crate::{
     local::Operations,
-    models::{
-        catalog::{Model, Selection},
-        install,
-    },
-    tts::native::protocol as pocket,
+    models::catalog::{Model, Selection},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    fs::File,
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
     process::Command,
     sync::{
         Arc,
@@ -24,9 +20,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use super::windows::Pipe as Stream;
+#[cfg(windows)]
+use crate::models::windows::worker::Guard;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(unix)]
+use std::os::{fd::AsRawFd, unix::net::UnixStream as Stream};
+
+struct Launch {
+    #[cfg(target_os = "macos")]
+    scratch: Option<tempfile::TempDir>,
+    command: Command,
+    #[cfg(windows)]
+    files: Vec<File>,
+    #[cfg(windows)]
+    guard: Option<Guard>,
+}
+
+impl Launch {
+    fn start(self, record: File) -> Result<Server> {
+        let server = Server::native(
+            self.command,
+            record,
+            #[cfg(windows)]
+            self.files,
+            #[cfg(windows)]
+            self.guard,
+        );
+        #[cfg(target_os = "macos")]
+        let server = server.map(|mut worker| {
+            worker.scratch = self.scratch;
+            worker
+        });
+        server
+    }
+}
+
 #[path = "../../engines/frames.rs"]
 pub(crate) mod frames;
-use frames::{CANCEL, END, FAILED, IDLE, PROGRESS, header, parse};
+use frames::{CANCEL, END, FAILED, IDLE, INVALID_INPUT, PROGRESS, header, parse};
 
 #[path = "../../engines/whisper/protocol.rs"]
 pub(crate) mod whisper;
@@ -42,7 +76,7 @@ pub enum InferenceError {
 impl std::fmt::Display for InferenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::InvalidInput => "Provide between 1 and 4096 characters.",
+            Self::InvalidInput => "Provide 1 to 4096 characters the selected model can read.",
             Self::MissingFiles => "Model files are missing or corrupt.",
             Self::Timeout => "The inference worker stopped making progress.",
             Self::Failed => "The selected model could not complete the request.",
@@ -52,50 +86,74 @@ impl std::fmt::Display for InferenceError {
 impl std::error::Error for InferenceError {}
 
 fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    let expected = match model {
-        Model::Speech(_) => pocket::READY,
-        Model::Recognition(_) => whisper::READY,
-        Model::Generation(_) => crate::generation::READY,
-        _ => unreachable!(),
-    };
+    let expected = model.ready();
+    // Readiness includes hashing and loading the selected weights. Allow
+    // 128 MiB/s of cold I/O on top of startup, once for the entire banner.
+    let bytes = model.assets().iter().map(|a| a.size).sum::<u64>();
+    let deadline = Instant::now() + Duration::from_secs(30 + bytes.div_ceil(128 << 20));
     // Reject a shorter worker banner at the first mismatch.
-    let socket = server.stream()?;
+    let socket = server.stream();
     for &byte in expected {
         let mut status = [0];
-        receive(socket, &mut status, check)?;
+        receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
+    }
+    #[cfg(windows)]
+    if let Some(guard) = &server.guard {
+        guard.loaded();
     }
     Ok(())
 }
 
 impl Operations {
-    fn command(
+    fn executable(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Launch> {
+        let command = self.files.worker(model, check)?;
+        Ok(Launch {
+            #[cfg(windows)]
+            guard: Guard::verify(model, &command)?,
+            command,
+            #[cfg(windows)]
+            files: Vec::new(),
+            #[cfg(target_os = "macos")]
+            scratch: None,
+        })
+    }
+
+    fn attach_files(
         &self,
         model: Model,
-        executable: std::path::PathBuf,
+        launch: &mut Launch,
+        offline: bool,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Command> {
-        let mut command = Server::command(executable);
-        command.env_clear();
+    ) -> Result<()> {
         let files =
             self.files
-                .native_files(model, Some(self.offline), Duration::from_secs(300), check)?;
+                .native_files(model, Some(offline), Duration::from_secs(300), check)?;
         for (asset, file) in files {
-            let fd = unix::inherit(&mut command, file.as_raw_fd(), None)?;
-            command
+            #[cfg(unix)]
+            let fd = super::unix::inherit(&mut launch.command, file.as_raw_fd(), None)?;
+            #[cfg(windows)]
+            let fd = {
+                let handle = file.as_raw_handle() as usize;
+                launch.files.push(file);
+                handle
+            };
+            launch
+                .command
                 .arg(fd.to_string())
                 .arg(asset.size.to_string())
                 .arg(asset.sha256);
         }
-        if let Model::Recognition(binding) = model {
-            command.arg(binding.languages.to_string());
+        #[cfg(target_os = "macos")]
+        if model.needs_scratch() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            launch.command.env("BOUBOU_MODEL_SCRATCH", dir.path());
+            launch.scratch = Some(dir);
         }
-        if let Model::Generation(binding) = model {
-            command
-                .arg(binding.context_tokens.to_string())
-                .arg(binding.defaults.total.to_string());
-        }
-        Ok(command)
+        Ok(())
     }
 
     /// A live caller has to remain interruptible even when a file request
@@ -103,61 +161,74 @@ impl Operations {
     pub(crate) fn session(
         &self,
         choices: Selection,
+        offline: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let peak = choices.required_memory();
         check()?;
-        ensure!(choices.fits(), Unavailable::Capacity);
-        self.with_capacity(|| budget::check(peak, check))?;
-        // Check the whole build before downloading any of the selection.
-        let executables = choices
+        ensure!(choices.check_capacity().is_ok(), Unavailable::Capacity);
+        let cost = |model: Model| Peak::new(model, model.peak_for(choices.context_tokens()));
+        let needed: Peak = choices.models().map(cost).sum();
+        budget::check(needed, self.pool.reclaimable()?, check)?;
+        // Pin every executable and its libraries before preparing any assets.
+        let mut commands = choices
             .models()
-            .map(|m| Ok((m, install::native_worker(m).context(m)?)))
+            .map(|m| Ok((m, self.executable(m, check).context(m)?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut commands = executables
-            .into_iter()
-            .map(|(m, exe)| Ok((m, self.command(m, exe, check).context(m)?)))
-            .collect::<Result<Vec<_>>>()?;
+        if !offline {
+            self.files.check_space(choices)?;
+        }
+        for (model, launch) in &mut commands {
+            self.attach_files(*model, launch, offline, check)
+                .context(*model)?;
+        }
         check()?;
         let records = self.with_capacity(|| {
             let mut claims: Vec<_> = commands
                 .iter_mut()
-                .map(|(m, c)| (c, m.peak_for(choices.context_tokens())))
+                .map(|(m, c)| (&mut c.command, cost(*m)))
                 .collect();
             budget::reserve_all(&mut claims, check)
         })?;
-        let session = Self {
-            pool: Arc::new(Pool::new(peak)),
-            standalone: Some(Arc::downgrade(&self.pool)),
-            offline: self.offline,
-            files: self.files.clone(),
-        };
+        let mut pool = Pool::new(peak);
         // Start the independent model loads together. Failure drops the
         // entire private pool and every unconsumed reservation.
         let mut workers = Vec::new();
         for ((model, command), record) in commands.into_iter().zip(records) {
             check()?;
-            workers.push((model, Server::native(command, record).context(model)?));
+            if matches!(model, Model::Speech(_)) {
+                pool.voice = Some((model, record.try_clone()?));
+            }
+            workers.push((model, command.start(record).context(model)?));
         }
         for (model, worker) in workers {
-            session
-                .pool
-                .acquire_ready(
-                    model,
-                    model.peak(),
-                    || Ok(worker),
-                    |s| ready(s, model, check),
-                )
-                .context(model)?
-                .release();
+            pool.acquire_ready(
+                model,
+                model.host_peak(0),
+                || Ok(()),
+                |_| Ok(worker),
+                |s| ready(s, model, check),
+            )
+            .context(model)?
+            .release();
         }
-        self.with_capacity(|| budget::check(0, check))?;
+        self.with_capacity(|| {
+            budget::check(
+                choices.models().map(|m| Peak::new(m, 0)).sum(),
+                Peak::default(),
+                check,
+            )
+        })?;
         check()?;
         // An earlier worker can exit while a later stage is still loading.
         for model in choices.models() {
-            session.pool.loaded(model).then_some(()).context(model)?;
+            pool.loaded(model).then_some(()).context(model)?;
         }
-        Ok(session)
+        Ok(Self {
+            pool: Arc::new(pool),
+            standalone: Some(Arc::downgrade(&self.pool)),
+            files: self.files.clone(),
+        })
     }
 
     fn acquire(
@@ -167,18 +238,39 @@ impl Operations {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Lease<'_>> {
         check()?;
+        let slot = self.pool.speech_slot(model);
+        let needed = Peak::new(model, if slot.is_some() { 0 } else { peak });
         self.pool.acquire_ready(
             model,
             // The pool owns one slot per binding. Dynamic context growth
             // is charged to the worker across all sessions and processes.
-            model.peak(),
+            model.host_peak(0),
             || {
-                self.with_capacity(|| budget::check(peak, check))?;
-                let mut command = self.command(model, install::native_worker(model)?, check)?;
-                let mut records =
-                    self.with_capacity(|| budget::reserve_all(&mut [(&mut command, peak)], check))?;
+                let mut launch = self.executable(model, check)?;
+                if !self.files.offline && self.standalone.is_none() {
+                    budget::check(needed, self.pool.reclaimable()?, check)?;
+                }
+                self.attach_files(model, &mut launch, self.files.offline, check)?;
                 check()?;
-                Server::native(command, records.pop().unwrap())
+                Ok(launch)
+            },
+            |mut launch| {
+                let record = if let Some(record) = slot {
+                    // The previous process has exited. Keep its claim locked
+                    // while starting the new reader.
+                    self.with_capacity(|| budget::grow(record, model, peak, check))?;
+                    #[cfg(unix)]
+                    budget::attach(&mut launch.command, record)?;
+                    record.try_clone()?
+                } else {
+                    self.with_capacity(|| {
+                        budget::reserve_all(&mut [(&mut launch.command, needed)], check)
+                    })?
+                    .pop()
+                    .unwrap()
+                };
+                check()?;
+                launch.start(record)
             },
             |s| ready(s, model, check),
         )
@@ -187,7 +279,7 @@ impl Operations {
     pub(crate) fn lease(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
         let lease = self.acquire(model, model.peak(), check)?;
         if let Err(error) = self
-            .with_capacity(|| budget::check(0, check))
+            .with_capacity(|| budget::check(Peak::new(model, 0), Peak::default(), check))
             .and_then(|_| check())
         {
             lease.release_unused();
@@ -206,7 +298,7 @@ impl Operations {
         let peak = model.peak_for(context);
         let lease = self.acquire(model, peak, check)?;
         let record = lease.worker().reservation();
-        let previous = match self.with_capacity(|| budget::grow(record, peak, check)) {
+        let previous = match self.with_capacity(|| budget::grow(record, model, peak, check)) {
             // A cold direct request reserved the full proposed size before
             // launch. Its decoder still has only the default if counting fails.
             Ok(_) if lease.fresh => model.peak(),
@@ -226,12 +318,21 @@ impl Operations {
 }
 
 // Keep partial reads across timeouts. Invalid framing retires the lease.
-fn receive(
-    mut socket: &UnixStream,
+fn receive(socket: &Stream, bytes: &mut [u8], check: impl FnMut() -> Result<()>) -> Result<()> {
+    receive_until(
+        socket,
+        bytes,
+        Instant::now() + Duration::from_secs(30),
+        check,
+    )
+}
+
+fn receive_until(
+    mut socket: &Stream,
     mut bytes: &mut [u8],
+    deadline: Instant,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
     while !bytes.is_empty() {
         ensure!(Instant::now() < deadline, InferenceError::Timeout);
         match socket.read(bytes) {
@@ -257,6 +358,7 @@ pub(crate) struct Job<'a> {
     lease: Option<Lease<'a>>,
     id: u32,
     resize: Option<(u64, u64)>,
+    produced: bool,
 }
 
 impl<'a> Job<'a> {
@@ -270,46 +372,49 @@ impl<'a> Job<'a> {
 
     fn start(
         lease: Lease<'a>,
-        mut input: &[u8],
+        input: &[u8],
         check: &dyn Fn() -> Result<()>,
         resize: Option<(u64, u64)>,
     ) -> Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut socket = lease.worker().stream()?;
+        let mut socket = lease.worker().stream();
         if let Err(error) = check() {
             if let Some((old, new)) = resize
                 && old < new
             {
-                budget::write_peak(lease.worker().reservation(), old)?;
+                budget::shrink(lease.worker().reservation(), old, check)?;
             }
             lease.release_unused();
             return Err(error);
         }
-        socket.write_all(&header(id, input.len().try_into()?))?;
+        let message = header(id, input.len().try_into()?);
         // A stalled decoder may not have read a long recording. Retire
         // the lease on a partial write, before the stream can be reused.
         let until = Instant::now() + Duration::from_secs(30);
-        while !input.is_empty() {
-            check()?;
-            ensure!(Instant::now() < until, InferenceError::Timeout);
-            match socket.write(input) {
-                Ok(0) => bail!(InferenceError::Failed),
-                Ok(n) => input = &input[n..],
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(error) => return Err(error.into()),
+        for mut input in [message.as_slice(), input] {
+            while !input.is_empty() {
+                check()?;
+                ensure!(Instant::now() < until, InferenceError::Timeout);
+                match socket.write(input) {
+                    Ok(0) => bail!(InferenceError::Failed),
+                    Ok(n) => input = &input[n..],
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Ok(Self {
             lease: Some(lease),
             id,
             resize,
+            produced: false,
         })
     }
 
@@ -323,8 +428,14 @@ impl<'a> Job<'a> {
         self.lease = None;
     }
 
+    /// The consumer stopped at a frame boundary. Use the same bounded
+    /// cancellation and reset path as an interruption during a read.
+    pub(crate) fn cancel(&mut self, frame: &mut [u8]) {
+        let _ = self.next(frame, false, &|| Err(crate::Cancelled.into()));
+    }
+
     /// A cancelled decode may have changed recurrent state. Reuse requires
-    /// a matching END and a separate reset receipt within the grace period.
+    /// a matching terminal status and reset receipt within the grace period.
     pub(crate) fn next(
         &mut self,
         frame: &mut [u8],
@@ -334,16 +445,20 @@ impl<'a> Job<'a> {
         let Some(lease) = self.lease.take() else {
             return Ok(None);
         };
-        let socket = lease.worker().stream()?;
+        let socket = lease.worker().stream();
         let mut message = [0; 8];
         let mut cancelled = None;
         loop {
             let mut active = || {
                 if let Some((_, until)) = &cancelled {
-                    ensure!(Instant::now() < *until, crate::Cancelled);
+                    if Instant::now() >= *until {
+                        return Err(cancelled.take().unwrap().0);
+                    }
                 } else if let Err(e) = check() {
                     let mut control = socket;
-                    control.write_all(&header(self.id, CANCEL))?;
+                    if control.write_all(&header(self.id, CANCEL)).is_err() {
+                        return Err(e);
+                    }
                     cancelled = Some((e, Instant::now() + Duration::from_millis(500)));
                 }
                 Ok(())
@@ -353,10 +468,21 @@ impl<'a> Job<'a> {
             let (id, size) = parse(message);
             ensure!(id == self.id, "Unexpected inference job");
             match size {
-                END => {
+                END | INVALID_INPUT => {
                     receive(socket, &mut message, &mut active)?;
-                    ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
                     ensure!(parse(message) == (id, IDLE), "Missing worker reset");
+                    if size == INVALID_INPUT {
+                        ensure!(
+                            !self.produced && self.resize.is_none(),
+                            InferenceError::Failed
+                        );
+                        lease.release_unused();
+                        return Err(cancelled.map_or_else(
+                            || InferenceError::InvalidInput.into(),
+                            |(error, _)| error,
+                        ));
+                    }
+                    ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
                     if let Some((old, new)) = self.resize {
                         // A cancelled count may have discarded the only
                         // evidence of which size the decoder kept.
@@ -364,7 +490,7 @@ impl<'a> Job<'a> {
                             return Err(error);
                         }
                         if new < old {
-                            budget::write_peak(lease.worker().reservation(), new)?;
+                            budget::shrink(lease.worker().reservation(), new, check)?;
                         }
                     }
                     lease.release();
@@ -373,12 +499,19 @@ impl<'a> Job<'a> {
                     }
                     return Ok(None);
                 }
-                FAILED => bail!(InferenceError::Failed),
+                FAILED => {
+                    // A decoder can report failure while unwinding a cancellation.
+                    // Retire it either way, but preserve the caller's stop reason.
+                    return Err(
+                        cancelled.map_or_else(|| InferenceError::Failed.into(), |(error, _)| error)
+                    );
+                }
                 PROGRESS => continue,
                 size => {
                     let n = size as usize;
                     ensure!(n <= frame.len(), "Oversized inference frame");
                     receive(socket, &mut frame[..n], &mut active)?;
+                    self.produced = true;
                     if cancelled.is_none() {
                         self.lease = Some(lease);
                         return Ok(Some(n));
@@ -387,6 +520,33 @@ impl<'a> Job<'a> {
             }
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn test_worker(command: Command) -> Result<Server> {
+    #[cfg(unix)]
+    let record = File::open("/dev/null")?;
+    #[cfg(windows)]
+    let record = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        let name = format!("boubou-{}.test", crate::platform::random_hex::<16>()?);
+        File::options()
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(std::env::temp_dir().join(name))?
+    };
+    Launch {
+        command,
+        #[cfg(windows)]
+        files: Vec::new(),
+        #[cfg(target_os = "macos")]
+        scratch: None,
+        #[cfg(windows)]
+        guard: None,
+    }
+    .start(record)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -401,14 +561,17 @@ pub(crate) fn ready_reader(server: &Server, check: &dyn Fn() -> Result<()>) -> R
 impl crate::Runtime {
     /// Fetch and verify the selected binding. Offline inspection is read-only.
     pub fn prepare(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
-        ensure!(
-            !model.assets().is_empty(),
-            "Select a native inference model"
-        );
-        install::native_worker(model)?;
+        if matches!(model, Model::Detector(d) if d.embedded()) {
+            return check();
+        }
+        let _launch = self.ops.executable(model, check)?;
+        #[cfg(windows)]
+        if let Some(guard) = &_launch.guard {
+            guard.loaded();
+        }
         self.ops.files.native_files(
             model,
-            (!self.ops.offline).then_some(false),
+            (!self.ops.files.offline).then_some(false),
             Duration::from_secs(300),
             check,
         )?;
@@ -422,7 +585,8 @@ mod tests {
 
     #[test]
     fn cancellation_during_a_split_frame_discards_the_completed_bytes() -> Result<()> {
-        let (socket, mut peer) = UnixStream::pair()?;
+        let (socket, mut peer) = Stream::pair()?;
+        #[cfg(unix)]
         socket.set_read_timeout(Some(Duration::from_millis(40)))?;
         peer.write_all(b"a")?;
         let mut frame = [0; 2];

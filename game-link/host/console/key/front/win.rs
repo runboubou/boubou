@@ -3,8 +3,8 @@
 
 use super::approved::{self, Refused};
 use super::{App, Approvals, Approved, Grant, Image, Programs};
-use crate::host::runner::windows_folder;
 use crate::link::app::Button;
+use boubou_runtime::platform::windows_folder;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

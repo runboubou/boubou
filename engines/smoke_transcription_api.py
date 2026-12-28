@@ -12,7 +12,6 @@ import http.client as http_client
 import ipaddress
 import json
 import os
-import platform as host_platform
 from pathlib import Path
 import queue
 import re
@@ -25,12 +24,8 @@ import sys
 import threading
 
 WHISPER = "whisper-large-v3-turbo"
-LINUX_PROFILE = "pocket-tts:english_2026-10"
-PARAKEET = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo"
-PARAKEET_SIZE = 2509332480
-PARAKEET_SHA256 = "3cbdc85877e668ca7b82d0d56770eb1fac76691f55d6b97545e8d61ca588d10d"
 MAX_WAV = 25 * 1024 * 1024
-MAX_REPLY = 65536
+MAX_REPLY = 1 << 20
 START_TIMEOUT = 600
 HTTP_TIMEOUT = 180
 STOP_TIMEOUT = 20
@@ -49,112 +44,39 @@ def regular(path):
     return stat.S_ISREG(path.lstat().st_mode)
 
 
-def read_json(path):
-    require(regular(path), "manifest is not a regular file")
-    with path.open("rb") as file:
-        return json.load(file)
-
-
-def linux_selected_models(manifest):
-    require(isinstance(manifest, list), "invalid model manifest")
-    matches = [item for item in manifest if isinstance(item, dict) and item.get("path") == PARAKEET]
-    require(len(matches) == 1, "manifest must contain exactly one pinned Parakeet file")
-    item = matches[0]
-    owners = item.get("profiles", [])
-    owner = item.get("profile")
-    require(isinstance(owners, list) and all(isinstance(value, str) for value in owners), "invalid model profiles")
-    require(owner is None or isinstance(owner, str), "invalid model profile")
-    require((owner is None or owner == LINUX_PROFILE) and
-            (not owners or LINUX_PROFILE in owners) and
-            (owner == LINUX_PROFILE or LINUX_PROFILE in owners), "Parakeet profile ownership mismatch")
-    require(item.get("components") == ["stt"], "invalid STT component tags")
-    require(type(item.get("size")) is int and item["size"] == PARAKEET_SIZE and
-            item.get("sha256") == PARAKEET_SHA256, "Parakeet receipt mismatch")
-    return {PARAKEET: (PARAKEET_SIZE, PARAKEET_SHA256)}
-
-
-def walk(root):
-    """Return real files and directories without following links, relative to root."""
-    files, directories = {}, set()
-    def visit(directory):
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                path = Path(entry.path)
-                relative = path.relative_to(root).as_posix()
-                info = entry.stat(follow_symlinks=False)
-                if stat.S_ISDIR(info.st_mode):
-                    directories.add(relative)
-                    visit(path)
-                elif stat.S_ISREG(info.st_mode):
-                    files[relative] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                else:
-                    raise SmokeError("cache contains a symlink or non-regular entry")
-    visit(root)
-    return files, directories
-
-
-def cold_cache(cache, runtime=None, *, platform="darwin-arm64"):
-    require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
+def cold_cache(cache):
     require(cache.is_absolute(), "cache must be absolute")
-    if platform == "darwin-arm64":
-        cache.mkdir(mode=0o700, exist_ok=True)
-    require(cache.is_dir() and not cache.is_symlink(), "cache must be an existing absolute real directory")
+    cache.mkdir(mode=0o700, exist_ok=True)
+    require(cache.is_dir() and not cache.is_symlink() and cache.stat().st_mode & 0o777 == 0o700,
+            "cold cache must be a private real directory")
     resolved = cache.resolve(strict=True)
     defaults = [Path.home() / "Library/Caches/boubou", Path.home() / ".cache/boubou"]
     if os.environ.get("XDG_CACHE_HOME"):
         defaults.append(Path(os.environ["XDG_CACHE_HOME"]) / "boubou")
-    require(resolved != Path(resolved.anchor) and all(resolved != path.resolve() for path in defaults), "use an isolated cache, not the default cache")
-    if platform == "darwin-arm64":
-        require(not any(resolved.iterdir()), "native smoke requires an empty cache")
-        return resolved
-    digest = runtime.get("sha256")
-    size = runtime.get("size")
-    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and type(size) is int and size > 0, "invalid runner manifest")
-    glibc = runtime.get("min_glibc")
-    require(isinstance(glibc, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", glibc)
-            and "min_macos" not in runtime, "invalid Linux runner manifest")
-    files, directories = walk(resolved)
-    archive = f"qwen/runtimes/{digest}/runner.tar.gz"
-    allowed_dirs = {"qwen", "qwen/runtimes", f"qwen/runtimes/{digest}"}
-    require(directories <= allowed_dirs and set(files) <= {archive}, "cold cache contains unexpected files or directories")
-    if archive in files:
-        require(files[archive][2] == size, "staged runner archive has incorrect size")
-        checksum = hashlib.sha256()
-        with (resolved / archive).open("rb") as file:
-            for block in iter(lambda: file.read(1024 * 1024), b""):
-                checksum.update(block)
-        require(checksum.hexdigest() == digest, "staged runner archive failed verification")
+    require(resolved != Path(resolved.anchor) and all(resolved != path.resolve() for path in defaults),
+            "use an isolated cache, not the default cache")
+    require(not any(resolved.iterdir()), "native smoke requires an empty cache")
     return resolved
 
 
-def inventory(cache, expected):
+def inventory(cache):
+    """An offline restart must leave the same files with the same bytes and identities."""
     root = cache / "qwen" / "hub"
     require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(), "model cache is missing or unsafe")
-    files, _ = walk(root)
-    files = {f"hub/{path}": info for path, info in files.items()}
-    if expected is None:
-        require(files and not (cache / "qwen/runtimes").exists(), "unexpected native model cache")
-        return files
-    require(set(files) == set(expected), "model inventory differs from the expected pinned files")
+    require(not (cache / "qwen/runtimes").exists(), "unexpected Python runtime")
     result = {}
-    for path, (size, digest) in expected.items():
-        info = files[path]
-        require(info[2] == size, "model size differs from manifest")
-        fd = os.open(cache / "qwen" / path, os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            before = os.fstat(fd)
-            require(stat.S_ISREG(before.st_mode) and (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == info, "model changed while checking inventory")
-            checksum = hashlib.sha256()
-            with os.fdopen(fd, "rb", closefd=False) as file:
-                for block in iter(lambda: file.read(1024 * 1024), b""):
-                    checksum.update(block)
-            after = os.fstat(fd)
-            require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == info, "model changed while checking inventory")
-        finally:
-            os.close(fd)
-        actual = checksum.hexdigest()
-        require(actual == digest, "model digest differs from manifest")
-        result[path] = (*info, actual)
+    for path in root.rglob("*"):
+        before = path.lstat()
+        if stat.S_ISDIR(before.st_mode):
+            continue
+        require(stat.S_ISREG(before.st_mode), "cache contains a symlink or non-regular entry")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            after = os.fstat(stream.fileno())
+            require(os.path.samestat(before, after) and before.st_mtime_ns == after.st_mtime_ns
+                    and before.st_size == after.st_size, "model changed while checking inventory")
+        result[path.relative_to(root)] = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, digest)
+    require(result, "missing model files")
     return result
 
 
@@ -166,9 +88,9 @@ def verify_native(executable, cache, *models):
         require(result.returncode == 0, f"verification failed for {model}")
 
 
-def ready_port(line, cache, profile):
+def ready_port(line, cache):
     pattern = re.compile(
-        rf"Ready\. Serving {re.escape(profile)} at http://([^/:\s]+):([0-9]+)/v1\. "
+        r"Ready\. Serving local at http://([^/:\s]+):([0-9]+)/v1\. "
         r"Apps read the API key from (.+)\."
     )
     match = pattern.search(line)
@@ -237,38 +159,28 @@ def file_models(port, key, *, speech, stt, installed):
     entries = json_response(port, "GET", "/v1/models", 200, key).get("data", [])
     models = {entry["id"]: entry for entry in entries}
     require(len(models) == len(entries), "duplicate file model")
-    for operation, name in (("speech", speech), ("transcription", stt)):
+    requested = {"speech": speech, "transcription": stt}
+    for operation, name in requested.items():
+        offer = capabilities.get(operation)
         if name:
-            offer = capabilities.get(operation)
-            require(isinstance(offer, dict) and name in models and
-                    (("model" not in offer) if name == WHISPER else offer.get("model") == name),
-                    f"missing {operation} model")
+            require(isinstance(offer, dict) and "model" not in offer and name in models,
+                    f"missing {operation} model or an unexpected preset")
         else:
-            require(capabilities.get(operation, False) is None, f"unexpected {operation} capability")
-    if stt == WHISPER:
-        require("whisper-base" in models, "second Whisper checkpoint not listed")
-    for name, model in models.items():
-        operation = "speech" if name == speech else "transcription"
-        require((name in (speech, stt) or stt == WHISPER) and model.get("capabilities") == [operation]
-                and model.get("loaded", {}).get(operation) is False, f"unexpected initial {operation} state")
-        if stt == WHISPER and operation == "transcription":
-            offer = model.get("operations", {}).get(operation, {})
-            bindings = offer.get("backends") or []
-            require(offer.get("default_backend") == "whisper.cpp" and bindings
-                    and bindings[0].get("id") == "whisper.cpp" and bindings[0].get("loaded") is False
-                    and bindings[0].get("installed") is (installed and name == stt), "unexpected Whisper state")
+            require(offer is None, f"unexpected {operation} capability")
+    for model in entries:
+        ops = model["capabilities"]
+        require(len(ops) == 1 and requested.get(ops[0]), "unexpected operation in file-only server")
+        operation = ops[0]
+        offer = model["operations"][operation]
+        binding = offer["backends"][0]
+        require(offer["default_backend"] == binding["id"] and binding["loaded"] is False,
+                "unexpected binding or initial load state")
+        if model["id"] == requested[operation]:
+            require(binding["installed"] is installed, f"unexpected {operation} installation state")
+    if stt:
+        require(models[stt]["operations"]["transcription"]["default_backend"] == "whisper.cpp",
+                "unexpected Whisper backend")
     return models
-
-
-def exercise(port, key, wav, *, profile, stt):
-    json_response(port, "GET", "/v1/capabilities", 401)
-    capability = json_response(port, "GET", "/v1/capabilities", 200, key)
-    components = capability.get("components") or {}
-    require(capability.get("profile_id") == profile and components.get("stt") == stt and components.get("llm", False) is None and components.get("tts", False) is None and capability.get("speech", False) is None and capability.get("realtime", False) is None and (capability.get("transcription") or {}).get("ready") is True, "unexpected transcription capabilities")
-    models = json_response(port, "GET", "/v1/models", 200, key)
-    require(any(item.get("id") == "boubou" for item in models.get("data", []) if isinstance(item, dict)), "public model is not listed")
-    disabled_routes(port, key)
-    transcribe(port, key, wav)
 
 
 def disabled_routes(port, key):
@@ -278,43 +190,44 @@ def disabled_routes(port, key):
         ("GET", "/v1/realtime", {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}),
     ):
         error = json_response(port, method, path, 400, key, headers=headers)
-        require((error.get("error") or {}).get("code") == "unsupported_profile", "disabled route returned the wrong error")
+        require((error.get("error") or {}).get("code") == "invalid_request", "disabled route returned the wrong error")
     status, _ = http(port, "GET", "/")
     require(status == 404, "phone page is unexpectedly available")
 
 
-def transcribe(port, key, wav, stt=None, *, backend=None, timeout=HTTP_TIMEOUT):
+def transcribe(port, key, wav, stt, *, backend=None, timeout=HTTP_TIMEOUT):
     audio = (b'--fixture\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
              b'Content-Type: audio/wav\r\n\r\n' + wav + b'\r\n')
     fields = {"model": stt, "backend": backend}
+    if backend:
+        fields["response_format"] = "verbose_json"
     options = b"".join(f'--fixture\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
                        for name, value in fields.items() if value)
     payload = (audio + options if backend else options + audio) + b"--fixture--\r\n"
     result = json_response(port, "POST", "/v1/audio/transcriptions", 200, key, payload,
                            {"Content-Type": "multipart/form-data; boundary=fixture"},
-                           timeout=timeout, backend="whisper.cpp" if stt == WHISPER else backend)
+                           timeout=timeout, backend=backend or "whisper.cpp")
     text = result.get("text")
+    if backend:
+        expected = {"whisper.cpp": "en", "onnxruntime": ""}[backend]
+        require(result.get("language") == expected and result.get("duration", 0) > 0,
+                "unexpected language or duration for the English recording")
     require(isinstance(text, str) and all(word in text.lower() for word in ("hello", "dinner", "ready")),
             "synthetic transcription did not contain expected words")
 
 
 @contextlib.contextmanager
-def service(executable, cache, offline, *, profile=None, api="transcription", env=None, cwd=None, include_pid=False, on_spawn=None, start_timeout=START_TIMEOUT):
+def service(executable, cache, offline, *, api="transcription", env=None, cwd=None, start_timeout=START_TIMEOUT):
     args = [str(executable), "--cache-dir", str(cache), "serve"]
-    if profile is not None:
-        args.append(profile)
     if api is not None:
         args.extend(["--apis", api])
-    args.extend(["--headless", "--require-key", "--local", "--port", "0"])
+    args.extend(["--headless", "--require-key", "--port", "0"])
     if offline:
         args.append("--offline")
     env = (os.environ if env is None else env).copy()
     env.update(BOUBOU_HOME=str(cache))
-    if sys.platform == "darwin":
-        env["PATH"] = ""
+    env["PATH"] = ""
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
-    if on_spawn is not None:
-        on_spawn(process.pid)
     events = queue.Queue()
     finish_reading = threading.Event()
     def read_stderr():
@@ -331,7 +244,7 @@ def service(executable, cache, offline, *, profile=None, api="transcription", en
                     line, pending = pending.split(b"\n", 1)
                     if b"Ready. Serving" in line:
                         try:
-                            events.put_nowait(ready_port(line.decode("utf-8", "replace"), cache, profile or "local"))
+                            events.put_nowait(ready_port(line.decode("utf-8", "replace"), cache))
                         except SmokeError:
                             events.put_nowait(None)
                 if len(pending) > 16384:
@@ -348,7 +261,7 @@ def service(executable, cache, offline, *, profile=None, api="transcription", en
             raise SmokeError("startup timed out") from None
         require(port is not None, "service failed before a valid ready line")
         key = private_key(cache)
-        yield (port, key, process.pid) if include_pid else (port, key)
+        yield port, key
     finally:
         forced = False
         premature = process.poll() is not None
@@ -368,6 +281,7 @@ def service(executable, cache, offline, *, profile=None, api="transcription", en
                 probe.settimeout(2)
                 require(probe.connect_ex(("127.0.0.1", port)) != 0, "listener remains after shutdown")
         require(not forced, "service required SIGKILL during cleanup")
+        require(process.returncode == 0, "service did not exit cleanly")
         require(port is None or not premature, "service exited before shutdown")
         require(events.empty() or list(events.queue) == [None], "multiple ready lines were observed")
 
@@ -377,42 +291,27 @@ def main():
     parser.add_argument("--boubou", required=True, type=Path, help="absolute path of boubou in an unpacked archive")
     parser.add_argument("--cache", required=True, type=Path, help="absolute isolated cold cache directory")
     parser.add_argument("--wav", required=True, type=Path, help="absolute synthetic WAV path")
-    parser.add_argument("--platform", choices=("darwin-arm64", "linux-x64"), default="darwin-arm64")
     args = parser.parse_args()
     require(args.boubou.is_absolute() and args.wav.is_absolute(), "executable and WAV paths must be absolute")
     require(regular(args.wav), "WAV must be a regular file")
     with args.wav.open("rb") as file:
         wav = file.read(MAX_WAV + 1)
     require(0 < len(wav) <= MAX_WAV, "invalid WAV size")
-    linux = args.platform == "linux-x64"
-    if linux:
-        require(host_platform.system() == "Linux" and host_platform.machine() == "x86_64", "Linux x86-64 is required")
-        qwen = args.boubou.resolve(strict=True).parent / "qwen"
-        expected = linux_selected_models(read_json(qwen / "models.json"))
-        cache = cold_cache(args.cache, read_json(qwen / "runtime.json"), platform=args.platform)
-    else:
-        require(host_platform.system() == "Darwin" and host_platform.machine() == "arm64", "Apple silicon is required")
-        expected = None
-        cache = cold_cache(args.cache)
+    cache = cold_cache(args.cache)
     for offline in (False, True):
         print("warm offline launch" if offline else "cold launch", flush=True)
-        with service(args.boubou, cache, offline, profile=LINUX_PROFILE if linux else None) as (port, key):
+        with service(args.boubou, cache, offline) as (port, key):
             if offline:
-                require(inventory(cache, expected) == initial, "model inventory changed after warm restart")
-            if linux:
-                if not offline:
-                    initial = inventory(cache, expected)
-                exercise(port, key, wav, profile=LINUX_PROFILE, stt="parakeet-tdt-0.6b-v3")
-            else:
-                file_models(port, key, speech=None, stt=WHISPER, installed=offline)
-                disabled_routes(port, key)
-                transcribe(port, key, wav, WHISPER, backend="whisper.cpp" if offline else None, timeout=START_TIMEOUT)
-                if not offline:
-                    verify_native(args.boubou, cache, WHISPER)
-                    initial = inventory(cache, expected)
-                    require(len(initial) == 1, "unexpected files alongside Whisper")
-            require(inventory(cache, expected) == initial, "model inventory changed during requests")
-        require(inventory(cache, expected) == initial, "model inventory changed during shutdown")
+                require(inventory(cache) == initial, "model inventory changed after warm restart")
+            file_models(port, key, speech=None, stt=WHISPER, installed=offline)
+            disabled_routes(port, key)
+            transcribe(port, key, wav, WHISPER, backend="whisper.cpp" if offline else None, timeout=START_TIMEOUT)
+            if not offline:
+                verify_native(args.boubou, cache, WHISPER)
+                initial = inventory(cache)
+                require(len(initial) == 1, "unexpected files alongside Whisper")
+            require(inventory(cache) == initial, "model inventory changed during requests")
+        require(inventory(cache) == initial, "model inventory changed during shutdown")
         print("public transcription and route checks passed, listener released", flush=True)
 
 

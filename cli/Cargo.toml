@@ -13,28 +13,13 @@ path = "main.rs"
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
-
 boubou-runtime.workspace = true
 boubou-server.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-crossterm.workspace = true
+clap.workspace = true
 ctrlc.workspace = true
 dirs.workspace = true
-
-# The conversation's terminal.
-[target.'cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))'.dependencies]
-libc.workspace = true
-qrcode.workspace = true
 
 [dev-dependencies]
 hound.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true
-tar.workspace = true
-flate2.workspace = true
-boubou-runtime = { workspace = true, features = ["test-support"] }

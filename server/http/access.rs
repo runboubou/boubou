@@ -1,105 +1,99 @@
-//! Decide who may use a validated API route before looking at the model or any saved approval.
-
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-use super::{IpAddr, Robot};
-use super::{KEY_PROTOCOL, Refusal, Route, Transport, protocols, same};
-use std::borrow::Cow;
-use std::net::SocketAddr;
+//! Authenticate before model selection or preparation.
+use super::{KEY_PROTOCOL, Refusal, Transport, protocols, same};
+use std::{borrow::Cow, net::SocketAddr};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Access {
-    /// The client sent the key.
     Key,
-    /// A native app on this computer, which may omit the key.
     Keyless,
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    DeviceApproval(Robot),
 }
 
-impl Route {
-    pub(super) fn access(
-        &self,
-        headers: &[httparse::Header<'_>],
-        query: &str,
-        transport: &Transport,
-        key: &str,
-        require_key: bool,
-        _robots: bool,
-    ) -> Result<Access, Refusal> {
-        // Count even empty or malformed credentials. A valid key cannot excuse a second one.
-        let mut authorizations = headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("Authorization"))
-            .flat_map(|h| h.value.split(|&byte| byte == b','));
-        let offered = protocols(headers).filter_map(|name| name.strip_prefix(KEY_PROTOCOL));
-        let mut query_keys = form_urlencoded::parse(query.as_bytes())
-            .filter(|(name, _)| name == "key")
-            .peekable();
-        let key_in_url = query_keys.peek().is_some();
-        let mut keys = query_keys
-            .map(|(_, value)| value)
-            .chain(offered.map(Cow::Borrowed));
-        let authorization = authorizations.next();
-        let key_value = keys.next();
-        let ambiguous = authorizations.next().is_some()
-            || keys.next().is_some()
-            || authorization.is_some() && key_value.is_some();
+/// The Windows listener and the private voice editor check this even with a valid key.
+pub(super) fn local_address(headers: &[httparse::Header<'_>], transport: &Transport) -> bool {
+    let matches = |name: &str, expected: &str, optional| {
+        let mut fields = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+        match fields.next() {
+            None => optional,
+            Some(field) => field.value == expected.as_bytes() && fields.next().is_none(),
+        }
+    };
+    let address = transport.local;
+    transport.peer.is_loopback()
+        && address.ip().is_loopback()
+        && matches("Host", &address.to_string(), false)
+        && matches("Origin", &format!("http://{address}"), true)
+}
 
-        // Only a direct robot may request approval over plaintext on the LAN.
-        // An extra credential, even an empty one, rules out both exceptions.
-        let direct = !require_key
-            && !ambiguous
-            && key_value.is_none()
-            && !headers.iter().any(|h| requires_key(h.name));
-        // Only someone at the terminal can approve a robot.
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        if direct
-            && _robots
-            && matches!(self, Self::Realtime)
-            && matches!(authorization, None | Some(b"Bearer DUMMY"))
-            && let IpAddr::V4(peer) = transport.peer
-            && peer.is_private()
-            && matches!(transport.local.ip(), IpAddr::V4(ip) if ip.is_private())
-        {
-            return Ok(Access::DeviceApproval(Robot::realtime(
-                peer,
-                transport.encrypted,
-            )));
-        }
-        let loopback = transport.peer.is_loopback() && transport.local.ip().is_loopback();
-        if !loopback && !transport.encrypted {
-            return Err(Refusal::TlsRequired);
-        }
-        if ambiguous {
-            return Err(Refusal::AmbiguousCredentials);
-        }
-        if key_in_url && !transport.encrypted {
-            return Err(Refusal::KeyInUrl);
-        }
-        let bearer = authorization.and_then(|value| {
-            let (scheme, token) = str::from_utf8(value).ok()?.split_once(' ')?;
-            scheme
-                .eq_ignore_ascii_case("Bearer")
-                .then(|| token.trim_start_matches(' '))
-        });
-        if bearer
-            .or(key_value.as_deref())
-            .is_some_and(|v| same(v, key))
-        {
-            return Ok(Access::Key);
-        }
+pub(super) fn authorize(
+    headers: &[httparse::Header<'_>],
+    query: &str,
+    transport: &Transport,
+    key: &str,
+    require_key: bool,
+) -> Result<Access, Refusal> {
+    // Count even empty or malformed credentials. A valid key cannot excuse a second one.
+    let mut authorizations = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Authorization"))
+        .flat_map(|h| h.value.split(|&byte| byte == b','));
+    let offered = protocols(headers).filter_map(|name| name.strip_prefix(KEY_PROTOCOL));
+    let mut query_keys = form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == "key")
+        .peekable();
+    let key_in_url = query_keys.peek().is_some();
+    let mut keys = query_keys
+        .map(|(_, value)| value)
+        .chain(offered.map(Cow::Borrowed));
+    let authorization = authorizations.next();
+    let key_value = keys.next();
+    let ambiguous = authorizations.next().is_some()
+        || keys.next().is_some()
+        || authorization.is_some() && key_value.is_some();
 
-        // Only a Bearer header can carry a placeholder. Match the original bytes so a
-        // malformed header cannot look like a client that sent nothing.
-        if direct
-            && matches!(authorization, None | Some(b"Bearer unused"))
-            && loopback
-            && loopback_host(headers, transport.local.port())
-        {
-            return Ok(Access::Keyless);
-        }
-        Err(Refusal::InvalidKey)
+    if headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("Boubou-Runner-Key"))
+    {
+        return Err(Refusal::AmbiguousCredentials);
     }
+
+    let direct = !require_key
+        && !ambiguous
+        && key_value.is_none()
+        && !headers.iter().any(|h| requires_key(h.name));
+    let loopback = transport.peer.is_loopback() && transport.local.ip().is_loopback();
+    if !loopback && !transport.encrypted {
+        return Err(Refusal::TlsRequired);
+    }
+    if ambiguous {
+        return Err(Refusal::AmbiguousCredentials);
+    }
+    if key_in_url && !transport.encrypted {
+        return Err(Refusal::KeyInUrl);
+    }
+    let bearer = authorization.and_then(|value| {
+        let (scheme, token) = str::from_utf8(value).ok()?.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("Bearer")
+            .then(|| token.trim_start_matches(' '))
+    });
+    if bearer
+        .or(key_value.as_deref())
+        .is_some_and(|v| same(v, key))
+    {
+        return Ok(Access::Key);
+    }
+
+    // Only a Bearer header can carry a placeholder. Match the original bytes so a
+    // malformed header cannot look like a client that sent nothing.
+    if direct
+        && matches!(authorization, None | Some(b"Bearer unused"))
+        && loopback
+        && loopback_host(headers, transport.local.port())
+    {
+        return Ok(Access::Keyless);
+    }
+    Err(Refusal::InvalidKey)
 }
 
 fn requires_key(name: &str) -> bool {
@@ -153,7 +147,7 @@ mod tests {
                 local,
                 encrypted: false,
             };
-            Route::Realtime.access(&headers, "", &transport, "secret", false, true)
+            authorize(&headers, "", &transport, "secret", false)
         };
         for host in [
             "127.0.0.1:2682",
@@ -181,14 +175,6 @@ mod tests {
                 "{host}"
             );
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        assert_eq!(
-            check(lan.ip(), lan, "device:2682"),
-            Ok(Access::DeviceApproval(Robot::realtime(
-                [192, 168, 1, 20].into(),
-                false
-            )))
-        );
         for outside in ["192.0.2.1:2682", "[2001:db8::1]:2682"] {
             let other: SocketAddr = outside.parse().unwrap();
             assert_eq!(
@@ -219,7 +205,7 @@ mod tests {
                     local,
                     encrypted: true,
                 };
-                Route::Realtime.access(&headers, "", &transport, "secret", false, true)
+                authorize(&headers, "", &transport, "secret", false)
             };
             for name in [
                 "oRiGin",
@@ -246,10 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn without_robots_a_lan_realtime_upgrade_needs_the_key_over_tls() {
+    fn a_lan_upgrade_needs_the_key_over_tls() {
         let here: SocketAddr = "127.0.0.1:2682".parse().unwrap();
         let lan: SocketAddr = "192.168.1.20:2682".parse().unwrap();
-        let check = |at: SocketAddr, auth: Option<&'static [u8]>, encrypted, robots| {
+        let check = |at: SocketAddr, auth: Option<&'static [u8]>, encrypted| {
             let mut headers = vec![Header {
                 name: "Host",
                 value: b"localhost:2682",
@@ -263,25 +249,71 @@ mod tests {
                 local: at,
                 encrypted,
             };
-            Route::Realtime.access(&headers, "", &transport, "secret", false, robots)
+            authorize(&headers, "", &transport, "secret", false)
         };
         for auth in [None, Some(&b"Bearer DUMMY"[..])] {
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            assert!(matches!(
-                check(lan, auth, true, true),
-                Ok(Access::DeviceApproval(_))
-            ));
-            assert_eq!(check(lan, auth, false, false), Err(Refusal::TlsRequired));
-            assert_eq!(check(lan, auth, true, false), Err(Refusal::InvalidKey));
+            assert_eq!(check(lan, auth, false), Err(Refusal::TlsRequired));
+            assert_eq!(check(lan, auth, true), Err(Refusal::InvalidKey));
         }
         let key = Some(&b"Bearer secret"[..]);
-        assert_eq!(check(lan, key, true, false), Ok(Access::Key));
-        assert_eq!(check(lan, key, false, false), Err(Refusal::TlsRequired));
+        assert_eq!(check(lan, key, true), Ok(Access::Key));
+        assert_eq!(check(lan, key, false), Err(Refusal::TlsRequired));
         // Apps on this computer keep their access.
-        assert_eq!(check(here, None, false, false), Ok(Access::Keyless));
+        assert_eq!(check(here, None, false), Ok(Access::Keyless));
         assert_eq!(
-            check(here, Some(b"Bearer unused"), false, false),
+            check(here, Some(b"Bearer unused"), false),
             Ok(Access::Keyless)
         );
+    }
+
+    #[test]
+    fn the_windows_listener_requires_one_exact_host_and_at_most_one_matching_origin() {
+        let address: SocketAddr = "127.0.0.1:2682".parse().unwrap();
+        let transport = Transport {
+            peer: address.ip(),
+            local: address,
+            encrypted: false,
+        };
+        let host = Header {
+            name: "Host",
+            value: b"127.0.0.1:2682",
+        };
+        let origin = Header {
+            name: "Origin",
+            value: b"http://127.0.0.1:2682",
+        };
+        for accepted in [&[host][..], &[host, origin]] {
+            assert!(local_address(accepted, &transport));
+        }
+        for denied in [
+            &[][..],
+            &[origin],
+            &[host, host],
+            &[host, origin, origin],
+            &[Header {
+                value: b"localhost:2682",
+                ..host
+            }],
+            &[Header {
+                value: b"127.0.0.1:2683",
+                ..host
+            }],
+            &[
+                host,
+                Header {
+                    value: b"https://app.test",
+                    ..origin
+                },
+            ],
+            &[
+                host,
+                Header {
+                    value: b"null",
+                    ..origin
+                },
+            ],
+        ] {
+            assert!(!local_address(denied, &transport));
+        }
     }
 }

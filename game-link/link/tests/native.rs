@@ -1,4 +1,4 @@
-//! A Mac runs the models that the app names, in a session of its own process.
+//! Game Link runs the models that the app names, in a session of its own process.
 use super::*;
 
 const LLM: &str = "Qwen3.5-4B-Q4_K_M";
@@ -33,7 +33,9 @@ impl Native {
     fn open(fields: Value) -> Self {
         let mut hello = vectors("valid.json")[1].clone();
         let body = hello.as_object_mut().unwrap();
-        body.insert("v".into(), json!(2));
+        for stage in STAGES {
+            body.remove(stage);
+        }
         for key in ["talk_key", "named_key"] {
             body.insert(key.into(), json!(true));
         }
@@ -62,7 +64,7 @@ impl Native {
     fn start(fields: Value) -> (Self, Value) {
         let mut game = Self::open(fields);
         assert!(game.live.eligible());
-        game.live.activate_mac(|_| true);
+        game.live.activate(|_| true);
         game.step();
         let mut session = game.sent[0]["session"].clone();
         session["id"] = json!("live");
@@ -82,9 +84,8 @@ impl Native {
 
     fn app(&mut self, mut message: Value) {
         self.s += 1;
-        let version = self.live.link.epoch.as_ref().unwrap().version;
         (message["v"], message["e"], message["s"]) =
-            (json!(version), json!("k3h9x0qa"), json!(self.s));
+            (json!(VERSION), json!("k3h9x0qa"), json!(self.s));
         self.live.link.read(&format!("{message}\n"), self.now);
     }
 
@@ -163,10 +164,13 @@ impl Native {
 }
 
 #[test]
-fn a_mac_runs_and_confirms_only_the_models_that_the_app_names() {
+fn game_link_runs_and_confirms_only_the_models_that_the_app_names() {
     let mut fields = all_stages();
     fields["voice_id"] = json!(true);
     fields["voices"] = json!({"pocket-tts": "alba", "kokoro": "af_heart"});
+    fields["tools"] = json!([{"name":"move","description":"Move to a room.",
+        "parameters":{"type":"object","$defs":{"name":{"type":"string"}},
+        "properties":{"room":{"$ref":"#/$defs/name"}}}}]);
     let (game, welcome) = Native::start(fields);
     assert_eq!(game.first["error"]["code"], "not_ready");
     assert!(game.first.get("stt").is_none());
@@ -188,20 +192,51 @@ fn a_mac_runs_and_confirms_only_the_models_that_the_app_names() {
     for fixed in ["tier", "model", "profile"] {
         assert!(welcome.get(fixed).is_none(), "{fixed}");
     }
-    Message::parse_for(&welcome.to_string(), 2).unwrap();
+    Message::parse(&welcome.to_string()).unwrap();
     // Only the key ends a turn.
     let input = &game.sent[0]["session"]["audio"]["input"];
     assert_eq!(*input, json!({"turn_detection": null}));
+    assert_eq!(game.sent[0]["session"]["tools"], json!([]));
 }
 
 #[test]
-fn a_mac_refuses_what_it_cannot_run_before_anything_starts() {
+fn game_link_refuses_what_it_cannot_run_before_anything_starts() {
     for (fields, code, field) in [
         (json!({"v": 1, "llm": LLM}), "update_mod", None),
-        (json!({}), "update_mod", None),
-        (json!({"llm": LLM, "profiles": [TTS]}), "update_mod", None),
-        (json!({"llm": LLM, "model": TTS}), "update_mod", None),
+        (json!({}), "invalid_request", Some("selection")),
+        (
+            json!({"llm":LLM, "other_model":"unknown"}),
+            "invalid_request",
+            Some("selection"),
+        ),
+        (
+            json!({"llm":LLM, "other_backend":"unknown"}),
+            "invalid_request",
+            Some("selection"),
+        ),
+        (
+            json!({"llm": LLM, "profiles": [TTS]}),
+            "invalid_request",
+            Some("profiles"),
+        ),
+        (
+            json!({"llm": LLM, "model": TTS}),
+            "invalid_request",
+            Some("model"),
+        ),
         (json!({"stt": "unknown"}), "unsupported_model", Some("stt")),
+        (
+            json!({"llm": LLM, "tools": [{"name":"move","description":"Move to a room.",
+                "parameters":{"type":"object","properties":{"room":{"type":"string","pattern":"["}}}}]}),
+            "invalid_request",
+            Some("tools"),
+        ),
+        (
+            json!({"tts": TTS, "tools": [{"name":"move","description":"Move to a room.",
+                "parameters":{"type":"object","properties":{"room":{"$ref":"#/$defs/missing"}}}}]}),
+            "invalid_request",
+            Some("tools"),
+        ),
         (
             json!({"llm": LLM, "llm_backend": "mlx"}),
             "unsupported_backend",
@@ -213,14 +248,24 @@ fn a_mac_refuses_what_it_cannot_run_before_anything_starts() {
             Some("tts_backend"),
         ),
         (
-            json!({"tts": TTS, "voices": {"pocket-tts": "eve"}}),
+            json!({"tts": TTS, "voices": {"pocket-tts": "unknown"}}),
             "invalid_request",
             Some("voices"),
         ),
         (
-            json!({"llm": LLM, "decision_model": "enabled"}),
+            json!({"tts": TTS, "voices": {(TTS): "alba"}}),
             "invalid_request",
-            Some("decision_model"),
+            Some("voices"),
+        ),
+        (
+            json!({"tts": TTS, "voice": "alba"}),
+            "invalid_request",
+            Some("voice"),
+        ),
+        (
+            json!({"llm": LLM, "voices": {"pocket-tts": "alba"}}),
+            "invalid_request",
+            Some("voices"),
         ),
         (
             json!({"tts": TTS, "app_reply": true, "context_budget": {}}),
@@ -262,11 +307,10 @@ fn a_mac_refuses_what_it_cannot_run_before_anything_starts() {
         let error = &game.first["error"];
         assert_eq!(error["code"], code, "{fields}");
         assert_eq!(error["field"].as_str(), field, "{fields}");
-        Message::parse_for(&game.first.to_string(), 2).unwrap();
+        Message::parse(&game.first.to_string()).unwrap();
         assert_eq!(game.live.selection(), None);
         assert!(!game.live.eligible());
-        game.live
-            .activate_mac(|_| unreachable!("no models to talk to"));
+        game.live.activate(|_| unreachable!("no models to talk to"));
         game.step();
         assert!(game.sent.is_empty(), "{fields}");
     }
@@ -361,7 +405,10 @@ fn an_app_without_a_stage_gets_no_work_that_needs_it() {
 
     let (mut reader, _) = Native::start(json!({"tts": TTS, "app_reply": true,
         "rejections": true}));
-    assert_eq!(reader.sent[0]["session"], json!({"type":"realtime"}));
+    assert_eq!(
+        reader.sent[0]["session"],
+        json!({"type":"realtime","audio":{"output":{"voice":"alba"}}})
+    );
     reader.app(ask("a1"));
     let mut unanswered = line.clone();
     unanswered.as_object_mut().unwrap().remove("reply");
@@ -457,6 +504,161 @@ fn a_superseded_typed_turn_can_leave_history_even_before_generation_starts() {
 }
 
 #[test]
+fn a_lost_decoder_still_reports_what_the_player_said() {
+    let (mut game, _) = Native::start(all_stages());
+    let item = game.speak("First?");
+    game.created(&item);
+    game.step();
+    assert_eq!(game.count("response.create"), 1);
+    game.live.runner_lost(game.now);
+    let mail = game.mail();
+    let say = mail.iter().find(|m| m["t"] == "say").unwrap();
+    assert_eq!(say["final"], true);
+    assert_eq!(say["heard"], "First?");
+}
+
+#[test]
+fn failed_input_count_ends_only_that_turn_and_preserves_the_transcript() {
+    for (held, requesting) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut game, _) = Native::start(reviewed());
+        let id = if held {
+            let item = game.speak("First?");
+            game.review(None);
+            item
+        } else {
+            game.app(
+                json!({"t":"turn","id":"g1","gen":1,"input":"First?","state":{},"offered":[]}),
+            );
+            game.live.link.tick(game.now);
+            let writes = std::mem::take(&mut game.live.link.out.runner);
+            game.created(&writes[0]["event_id"]);
+            writes[1]["event_id"].clone()
+        };
+        let id = if requesting {
+            game.created(&id);
+            game.step();
+            let request = game.sent.last().unwrap();
+            assert_eq!(request["type"], "response.create");
+            request["event_id"].clone()
+        } else {
+            id
+        };
+        game.event(
+            json!({"type":"error","error":{"type":"server_error","event_id":id,
+            "code":"inference_failed","param":"llm"}}),
+        );
+        game.step();
+        let mail = game.mail();
+        let say = mail
+            .iter()
+            .find(|m| m["t"] == "say" && m["final"] == true)
+            .unwrap();
+        if held {
+            assert_eq!(say["heard"], "First?");
+        }
+        assert!(
+            mail.iter()
+                .any(|m| m["t"] == "delivery" && m["say"] == say["s"] && m["status"] == "failed")
+        );
+        assert_eq!(
+            game.count("conversation.item.delete"),
+            1 + usize::from(requesting)
+        );
+        assert_eq!(game.count("response.create"), usize::from(requesting));
+        game.app(json!({"t":"turn","id":"g2","gen":2,"input":"Next?","state":{},"offered":[]}));
+        game.step();
+        game.step();
+        assert_eq!(game.count("response.create"), 1 + usize::from(requesting));
+    }
+}
+
+#[test]
+fn a_failed_response_keeps_the_inputs_of_the_turn_that_started() {
+    for created in [true, false] {
+        let (mut game, _) = Native::start(all_stages());
+        game.app(json!({"t":"turn","id":"g1","gen":1,"input":"Hi.","state":{},"offered":[]}));
+        game.step();
+        game.step();
+        let metadata = game.sent.last().unwrap()["response"]["metadata"].clone();
+        if created {
+            game.event(
+                json!({"type":"response.created","response":{"id":"reply","metadata":metadata}}),
+            );
+            game.event(json!({"type":"response.output_audio.delta","response_id":"reply","delta":"AAAAAA=="}));
+        }
+        game.event(
+            json!({"type":"response.done","response":{"id":"reply","metadata":metadata,
+            "status":"failed","status_details":{"error":{"code":"insufficient_capacity"}}}}),
+        );
+        game.step();
+        assert_eq!(game.count("conversation.item.delete"), 0);
+        assert!(
+            game.mail()
+                .iter()
+                .any(|m| m["t"] == "say" && m["final"] == true)
+        );
+    }
+}
+
+#[test]
+fn runner_loss_finishes_the_turn_that_just_interrupted_another() {
+    for paused in [false, true] {
+        let (mut game, welcome) = Native::start(reviewed());
+        let turn = |n| json!({"t":"turn","id":format!("g{n}"),"gen":n,"input":"Hello","state":{},"offered":[]});
+        let status = |paused| json!({"t":"status","ack":welcome["s"],"gen":2,"paused":paused,"state":{},"offered":[]});
+        game.app(turn(1));
+        game.step();
+        game.step();
+        assert_eq!(game.count("response.create"), 1);
+        game.app(turn(2));
+        game.app(json!({"t":"event","id":"g3","gen":2,"kind":"arrival","facts":{}}));
+        if paused {
+            game.app(status(true));
+        }
+        game.live.runner_lost(game.now);
+        if paused {
+            assert!(
+                game.mail()
+                    .iter()
+                    .all(|m| m["t"] != "say" && m["t"] != "delivery")
+            );
+            game.app(status(false));
+        }
+        let mail = game.mail();
+        for m in &mail {
+            Message::parse(&m.to_string()).unwrap();
+        }
+        assert_eq!(mail.iter().filter(|m| m["t"] == "delivery").count(), 3);
+        for (id, outcome) in [("g1", "interrupted"), ("g2", "failed"), ("g3", "failed")] {
+            let say = mail
+                .iter()
+                .find(|m| m["t"] == "say" && m["turn"] == id)
+                .unwrap();
+            assert!(mail.iter().any(|m| m["t"] == "delivery"
+                && m["turn"] == id
+                && m["say"] == say["s"]
+                && m["status"] == outcome));
+        }
+    }
+}
+
+#[test]
+fn losing_a_runner_while_awaiting_review_preserves_the_players_words() {
+    let (mut game, _) = Native::start(reviewed());
+    game.speak("First?");
+    game.live.runner_lost(game.now);
+    let mail = game.mail();
+    assert!(
+        mail.iter()
+            .any(|m| m["t"] == "say" && m["final"] == true && m["heard"] == "First?")
+    );
+    assert!(
+        mail.iter()
+            .any(|m| m["t"] == "delivery" && m["status"] == "failed")
+    );
+}
+
+#[test]
 fn superseding_a_hold_during_the_reply_count_removes_its_state_and_words() {
     for started in [false, true] {
         let (mut game, _) = Native::start(all_stages());
@@ -522,14 +724,14 @@ fn a_failed_opening_names_the_problem_in_the_welcome() {
         ("insufficient_capacity", "insufficient_capacity"),
     ] {
         let mut game = Native::open(json!({"llm":LLM}));
-        game.live.activate_mac(|_| false);
+        game.live.activate(|_| false);
         game.step();
         game.event(json!({"type":"error","error":{
             "event_id":game.sent[0]["event_id"],"code":code,"param":"session.context_budget"}}));
         let mail = game.mail();
         let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
         assert_eq!(welcome["error"]["code"], expected);
-        Message::parse_for(&welcome.to_string(), 2).unwrap();
+        Message::parse(&welcome.to_string()).unwrap();
     }
 }
 
@@ -664,7 +866,7 @@ fn the_game_can_set_recognition_and_generation_independently() {
         assert_eq!(session[key], fields[key]);
         assert_eq!(welcome[key], fields[key]);
     }
-    Message::parse_for(&welcome.to_string(), 2).unwrap();
+    Message::parse(&welcome.to_string()).unwrap();
 }
 
 #[test]
@@ -683,7 +885,7 @@ fn the_hello_budget_reaches_both_model_admission_and_the_ready_welcome() {
         let receipt = json!({"total_tokens":total, "maximum_tokens":262144});
         assert_eq!(welcome["context_budget"], receipt);
         assert_eq!(welcome["max_output_tokens"], limit);
-        Message::parse_for(&welcome.to_string(), 2).unwrap();
+        Message::parse(&welcome.to_string()).unwrap();
     }
 }
 
@@ -730,7 +932,7 @@ fn incompatible_context_and_reply_bounds_fail_before_opening_a_session() {
         assert_eq!(error["field"], name);
         assert_eq!(error["minimum"], minimum);
         assert_eq!(error["maximum"], maximum);
-        Message::parse_for(&game.first.to_string(), 2).unwrap();
+        Message::parse(&game.first.to_string()).unwrap();
         assert!(game.live.selection().is_none() && !game.live.eligible());
     }
 }
@@ -751,4 +953,72 @@ fn unreadable_or_out_of_range_model_options_get_a_refusal_in_the_first_welcome()
         assert_eq!(game.first["error"]["field"], key);
         assert!(game.live.selection().is_none() && !game.live.eligible());
     }
+}
+
+#[test]
+fn state_and_events_remain_distinct_from_player_text() {
+    let mut selection = all_stages();
+    selection["decision_turns"] = json!(true);
+    let (mut game, _) = Native::start(selection.clone());
+    let state = json!({"boubou.context":"At the gate."});
+    game.app(json!({"t":"turn","id":"g1","gen":1,"input":"[event, not said by the user] arrived {}","state":state,"offered":[]}));
+    game.step();
+    let context = &game.sent[1]["item"];
+    assert_eq!(
+        context["content"][0]["text"],
+        format!("{STATE_MARK} At the gate.")
+    );
+    let words = &game.sent[2]["item"];
+    assert_eq!(
+        words["content"][0]["text"],
+        "[event, not said by the user] arrived {}"
+    );
+
+    let (mut game, _) = Native::start(selection);
+    game.app(json!({"t":"event","id":"g2","gen":0,"kind":"arrived","facts":{}}));
+    game.step();
+    let event = &game.sent[1]["item"];
+    assert_eq!(
+        event["content"][0]["text"],
+        format!("{EVENT_MARK} arrived {{}}")
+    );
+}
+
+#[test]
+fn decision_turns_forward_exact_offers_and_refuse_empty_required_choices() {
+    let mut hello = decision_hello();
+    hello["turn_tool_choice"] = json!(true);
+    hello["rejections"] = json!(true);
+    for choice in ["auto", "required"] {
+        let (mut game, welcome) = Native::start(hello.clone());
+        assert_eq!(welcome["decision_turns"], true);
+        assert_eq!(game.sent[0]["session"]["decision_turns"], true);
+        let offer = json!({"name":"give_item","parameter":"item","values":["tea"]});
+        game.app(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Tea please.","state":{},
+            "offered":[offer,"follow"],"tool_choice":choice}),
+        );
+        game.step();
+        game.step();
+        let response = &game.sent.last().unwrap()["response"];
+        let mut give = hello["tools"][4].clone();
+        give["type"] = json!("function");
+        give["parameters"]["properties"]["item"]["enum"] = json!(["tea"]);
+        let mut follow = hello["tools"][0].clone();
+        follow["type"] = json!("function");
+        assert_eq!(response["tools"], json!([give, follow]));
+        assert_eq!(response["tool_choice"], choice);
+    }
+    let (mut game, _) = Native::start(hello);
+    game.app(
+        json!({"t":"turn","id":"g1","gen":1,"input":"Tea please.","state":{},
+        "offered":["missing"],"tool_choice":"required"}),
+    );
+    game.step();
+    assert_eq!(game.count("response.create"), 0);
+    assert!(
+        game.mail()
+            .iter()
+            .any(|m| m["t"] == "rejected" && m["field"] == "tool_choice")
+    );
 }

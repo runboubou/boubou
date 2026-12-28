@@ -152,7 +152,7 @@ uint64_t bou_button(const char *bundle, const char *program, int key, bool *down
     uint32_t generation;
     int16_t *samples;
     size_t count, limit;
-    uint64_t first, began;
+    uint64_t earliest, latest, began;
     _Atomic uint64_t through;
     _Atomic bool ready, failed, stopping;
 }
@@ -165,14 +165,20 @@ static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buff
     if (!count || mic->failed) return;
     uint64_t now = mach_absolute_time();
     uint64_t last = mic->through;
+    uint64_t offset = [AVAudioTime hostTimeForSeconds:(double)mic->count / 16000];
     if (mic->generation != changes || (now > last && [AVAudioTime secondsForHostTime:now - last] > 0.25) ||
-        !(stamp->mFlags & kAudioTimeStampHostTimeValid) ||
-        count > mic->limit - mic->count) {
+        !(stamp->mFlags & kAudioTimeStampHostTimeValid) || stamp->mHostTime <= offset ||
+        buffer->mAudioDataByteSize % sizeof(int16_t) || count > mic->limit - mic->count) {
         mic->failed = true;
         if (!mic->stopping) AudioQueueStop(queue, false);
         return;
     }
-    if (!mic->count) mic->first = stamp->mHostTime;
+    // A dropout advances the device clock without adding PCM. Each
+    // packet gives a possible time for sample zero. Intersect the safe
+    // ranges so late packets can never fill a gap before key release.
+    uint64_t origin = stamp->mHostTime - offset;
+    if (!mic->count || origin < mic->earliest) mic->earliest = origin;
+    if (origin > mic->latest) mic->latest = origin;
     memcpy(mic->samples + mic->count, buffer->mAudioData, buffer->mAudioDataByteSize);
     mic->count += count;
     mic->ready = true;
@@ -252,6 +258,17 @@ int bou_mic_poll(void *handle, uint64_t instant) {
     }
 }
 
+static size_t heldSamples(BouCapture *mic, int16_t *output) {
+    if (mic->through <= mic->latest) return 0;
+    size_t elapsed = [AVAudioTime secondsForHostTime:mic->through - mic->latest] * 16000;
+    size_t start = mic->earliest < mic->began ?
+        (size_t)ceil([AVAudioTime secondsForHostTime:mic->began - mic->earliest] * 16000) : 0;
+    size_t end = MIN(elapsed, mic->count);
+    if (start >= end) return 0;
+    memcpy(output, mic->samples + start, (end - start) * sizeof(int16_t));
+    return end - start;
+}
+
 // Consumes one retained handle. Discarded holds never return samples, even if startup finishes late.
 size_t bou_mic_end(void *handle, int16_t *output) {
     @autoreleasepool {
@@ -264,14 +281,7 @@ size_t bou_mic_end(void *handle, int16_t *output) {
         }
         dispatch_sync(mic->opening, ^{ [mic close]; });
         if (mic->failed || mic->generation != changes || mic->device != defaultInput() ||
-            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized ||
-            mic->through <= mic->first) return 0;
-        size_t elapsed = [AVAudioTime secondsForHostTime:mic->through - mic->first] * 16000;
-        size_t start = mic->first < mic->began ?
-            (size_t)ceil([AVAudioTime secondsForHostTime:mic->began - mic->first] * 16000) : 0;
-        size_t end = MIN(elapsed, mic->count);
-        if (start >= end) return 0;
-        memcpy(output, mic->samples + start, (end - start) * sizeof(int16_t));
-        return end - start;
+            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return 0;
+        return heldSamples(mic, output);
     }
 }

@@ -135,12 +135,33 @@ fn sentence(mut text: String) -> String {
     text
 }
 
-pub(super) fn prompts(tokenizer: &dyn Tokenizer, input: &str) -> Result<Vec<Chunk>> {
+pub(super) fn prompts(tokenizer: &dyn Tokenizer, input: &str, lang: &str) -> Result<Vec<Chunk>> {
     // Kyutai keeps titles with names and avoids a sentence end at a decimal point.
     static CONTINUES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:Mr|Mrs|Ms|Dr|Prof|Rev|vs|e\.g|i\.e)\.$|\d[.,]\d+[^\w.!?…]*$").unwrap()
     });
-    let mut pending = vec![normalize(input)?];
+    // Keep English code and phone-number rules out of other languages.
+    let text = if lang == "en" {
+        normalize(input)?
+    } else {
+        input
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter_map(|c| match c {
+                '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' => None,
+                '¡' | '¿' if lang == "es" => None,
+                '’' | '‘' => Some('\''),
+                '–' | '—' => Some(','),
+                ';' if matches!(lang, "fr" | "de") => Some(','),
+                ':' if lang == "fr" => Some(','),
+                _ => Some(c),
+            })
+            .collect()
+    };
+    anyhow::ensure!(!text.trim().is_empty(), crate::worker::InvalidInput);
+    let mut pending = vec![text];
     let mut chunks = Vec::new();
     while let Some(mut text) = pending.pop() {
         if let Some(next) = pending.last_mut()
@@ -188,6 +209,31 @@ pub(super) fn prompts(tokenizer: &dyn Tokenizer, input: &str) -> Result<Vec<Chun
     Ok(chunks)
 }
 
+pub(super) fn phonon(tokenizer: &dyn Tokenizer, input: &str) -> Result<Vec<Chunk>> {
+    use ptts::{
+        plan,
+        preprocess::{Lang, Normalize},
+    };
+    let text = Normalize::for_lang(Lang::En).apply(input);
+    anyhow::ensure!(!text.trim().is_empty(), crate::worker::InvalidInput);
+    // Keep sentences separate. Lists of short commands can repeat without EOS.
+    let chunks = plan::chunks(tokenizer, &text, Normalize::OFF, 1, crate::FRAME_RATE)?;
+    // Phonon can stop mid-word around 45 seconds. Cut long sentences at
+    // clause or word boundaries, preserving individual words the model fits.
+    let mut chunks = plan::fit_with_word_limit(
+        chunks,
+        MAX_TOKENS_PER_CHUNK,
+        plan::MAX_FIT_TOKENS,
+        tokenizer,
+        crate::FRAME_RATE,
+    )?;
+    for chunk in &mut chunks {
+        // Slow voices reading lists need more than the three-token/s estimate.
+        chunk.frame_budget += chunk.frame_budget / 2;
+    }
+    Ok(chunks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,9 +251,62 @@ mod tests {
     }
 
     #[test]
+    fn phonon_separates_commands_and_keeps_words_across_clause_breaks() -> Result<()> {
+        let tok = tokenizer();
+        assert!(
+            phonon(&tok, "👋")
+                .unwrap_err()
+                .is::<crate::worker::InvalidInput>()
+        );
+        assert_eq!(phonon(&tok, "Go. Stop. Wait.")?.len(), 3);
+        let text =
+            "The river is up (again), but the sheep have stayed on the hill beside the bridge.";
+        let chunks = phonon(&tok, text)?;
+        assert!(
+            chunks.len() > 1
+                && chunks
+                    .iter()
+                    .all(|c| c.tokens.len() <= MAX_TOKENS_PER_CHUNK)
+        );
+        let words: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.text.split_whitespace())
+            .collect();
+        assert_eq!(
+            words.join(" ").to_lowercase(),
+            "the river is up, again, but the sheep have stayed on the hill beside the bridge."
+        );
+        assert_eq!(phonon(&tok, &"é".repeat(55))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_input_that_disappears_during_normalization() -> Result<()> {
+        let tok = tokenizer();
+        for (text, language) in [("()", "fr"), ("« »", "de"), ("¡¿", "es")] {
+            assert!(
+                prompts(&tok, text, language)
+                    .unwrap_err()
+                    .is::<crate::worker::InvalidInput>()
+            );
+        }
+        assert!(!prompts(&tok, "« Bonjour »", "fr")?[0].tokens.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_word_can_fill_the_chunk() {
+        let word = "a".repeat(MAX_TOKENS_PER_CHUNK - 1);
+        let chunks = prompts(&tokenizer(), &word, "en").unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].tokens.len(), MAX_TOKENS_PER_CHUNK);
+    }
+
+    #[test]
     fn prepares_english_readings_and_sets_the_tail_after_eos() {
         let tokenizer = tokenizer();
         for (input, spoken, tail) in [
+            ("yes", "Yes.", 5),
             (
                 "Call 555‑0142.",
                 "Call five five five, zero one four two.",
@@ -223,7 +322,7 @@ mod tests {
             ),
             ("“it’s ready！”\nBye", "\"It's ready!\" Bye.", 5),
         ] {
-            let parts = prompts(&tokenizer, input).unwrap();
+            let parts = prompts(&tokenizer, input, "en").unwrap();
             assert_eq!(parts.len(), 1);
             assert_eq!(tokenizer.decode(&parts[0].tokens).unwrap(), spoken);
             assert_eq!(parts[0].frames_after_eos, tail);
@@ -257,7 +356,7 @@ mod tests {
             ),
         ] {
             let mut spoken = Vec::new();
-            for part in prompts(&tokenizer, input).unwrap() {
+            for part in prompts(&tokenizer, input, "en").unwrap() {
                 assert!(part.tokens.len() <= 50);
                 let text = tokenizer.decode(&part.tokens).unwrap();
                 assert!(text.ends_with('.'), "{text}");
@@ -272,7 +371,7 @@ mod tests {
         let tokenizer = tokenizer();
         for input in ["é".repeat(50), "garden ".repeat(100) + "gate"] {
             let mut spoken = String::new();
-            for part in prompts(&tokenizer, &input).unwrap() {
+            for part in prompts(&tokenizer, &input, "en").unwrap() {
                 assert!(part.tokens.len() <= 50);
                 spoken.push_str(&tokenizer.decode(&part.tokens).unwrap());
             }

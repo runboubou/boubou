@@ -27,7 +27,7 @@ fn only_complete_offered_calls_leave_the_decoder() -> Result<()> {
         panic!("expected function calls");
     };
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["function"]["arguments"], r#"{"id":"12"}"#);
+    assert_eq!(calls[0], ("lookup".into(), json!({"id":"12"})));
     for bad in [
         format!("{call}\n<tool_call>"),
         format!("{call}\n</tool_call>"),
@@ -43,11 +43,16 @@ fn only_complete_offered_calls_leave_the_decoder() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Apple silicon and the pinned Qwen3.5-4B Q4_K_M GGUF"]
+#[ignore = "requires the pinned Qwen3.5-4B Q4_K_M GGUF"]
 fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
     use std::cell::Cell;
     let path = std::env::var_os("BOUBOU_TEST_QWEN_GGUF").expect("set BOUBOU_TEST_QWEN_GGUF");
-    let model = Model::load(Path::new(&path), 262_144)?;
+    let model = Model::load(
+        Path::new(&path),
+        262_144,
+        4,
+        std::env::var_os("BOUBOU_TEST_CUDA").is_some(),
+    )?;
     let mut generator = model.generator(8192)?;
     let mut next = request();
     next.messages.extend([
@@ -84,9 +89,9 @@ fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
     // A count must prepare the real context before the host confirms it.
     assert_eq!(generator.ctx.as_ref().unwrap().1.n_ctx(), 33_024);
     prompt.max_tokens = prompt.context_tokens - count + 1;
-    assert!(generator.generate(&prompt, |_| Ok(()), || false).is_err());
+    assert!(generator.generate(&prompt, |_| Ok(()), || false)?.is_none());
     prompt.max_tokens -= 1;
-    let Finish::Calls(expected) = generator.generate(&prompt, |_| panic!(), || false)? else {
+    let Some(Finish::Calls(expected)) = generator.generate(&prompt, |_| panic!(), || false)? else {
         panic!("expected a tool call");
     };
 
@@ -103,15 +108,15 @@ fn qwen_prompt_order_budget_and_reset_after_cancellation() -> Result<()> {
         },
         || started.get(),
     )?;
-    assert!(matches!(result, Finish::Cancelled));
-    let Finish::Calls(actual) = generator.generate(&prompt, |_| panic!(), || false)? else {
+    assert!(matches!(result, Some(Finish::Cancelled)));
+    let Some(Finish::Calls(actual)) = generator.generate(&prompt, |_| panic!(), || false)? else {
         panic!("missing tool call after cancellation");
     };
     assert_eq!(actual, expected);
 
     let mut small = request();
     small.context_tokens = 512;
-    let Finish::Calls(actual) = generator.generate(&small, |_| panic!(), || false)? else {
+    let Some(Finish::Calls(actual)) = generator.generate(&small, |_| panic!(), || false)? else {
         panic!("missing tool call after shrinking context");
     };
     assert_eq!(actual, expected);
@@ -127,4 +132,21 @@ fn token_limit_keeps_plain_comparisons_and_hides_partial_markup() {
         assert_eq!(incomplete_text(format!("x < 5{tail}").as_bytes()), "x < 5");
     }
     assert_eq!(incomplete_text(b"<3 \xf0\x9f"), "<3 ");
+}
+
+#[test]
+fn comparisons_stream_while_private_markup_stays_buffered() -> Result<()> {
+    let mut text = String::new();
+    let mut pending = Vec::new();
+    let mut emit = |s: &str| {
+        text.push_str(s);
+        Ok(())
+    };
+    for byte in "三 < 5. More <3. <tool_call>\n<function=lookup>".bytes() {
+        pending.push(byte);
+        stream_plain(&mut pending, &mut emit)?;
+    }
+    assert_eq!(text, "三 < 5. More <3. ");
+    assert_eq!(pending, b"<tool_call>\n<function=lookup>");
+    Ok(())
 }

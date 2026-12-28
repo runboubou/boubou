@@ -1,7 +1,7 @@
 //! Blocking model calls stay outside the ordered session. Each selected
 //! component serializes its own jobs, so cancellation can race a fresh turn.
 use super::*;
-use crate::{generation::Finish, local::Operations, models::catalog::Model};
+use crate::{generation::Decoded, local::Operations, models::catalog::Model};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -10,18 +10,24 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 pub(super) enum Work {
+    Detect(&'static crate::models::catalog::Detector, Vec<u8>),
     Recognize(Vec<i16>, Option<String>),
     Count(Prompt),
     Generate(Prompt),
-    Speak(String),
+    Speak(
+        &'static crate::models::catalog::Speech,
+        Option<&'static str>,
+        String,
+    ),
 }
 
 #[derive(Debug)]
 pub(super) enum ResultPart {
+    Scores(Vec<u8>, Vec<f32>),
     Transcript(String),
     Count(Option<usize>),
     Text(String),
-    Finished(Finish),
+    Finished(Decoded),
     Pcm(Vec<i16>),
     Spoken,
     Capacity,
@@ -75,9 +81,12 @@ impl Stage {
 }
 
 pub(super) struct Jobs {
+    ops: Option<Arc<Operations>>,
+    detector: Option<Stage>,
     stt: Option<Stage>,
     llm: Option<Stage>,
     tts: Option<Stage>,
+    pub(super) detections: Receiver<Update>,
     pub(super) results: Receiver<Update>,
     // Drop the channels before joining. No worker can block on a full
     // result queue or retain its model reservations beyond session exit.
@@ -98,11 +107,18 @@ impl Drop for Threads {
 impl Jobs {
     pub(super) fn start(ops: Arc<Operations>, selection: Selection) -> Result<Self> {
         let (output, results) = mpsc::sync_channel(64);
+        // A full queue of synthesized audio must not delay barge-in. Only
+        // one detector request can be active at a time.
+        let (scores, detections) = mpsc::sync_channel(1);
         let mut threads = Threads::default();
         let mut start = |model| {
             let (sender, requests) = mpsc::sync_channel::<Slot>(1);
             let ops = ops.clone();
-            let output = output.clone();
+            let output = if matches!(model, Model::Detector(_)) {
+                scores.clone()
+            } else {
+                output.clone()
+            };
             let thread = std::thread::Builder::new().spawn(move || {
                 for slot in requests {
                     let (cancelled, work) = slot.lock().unwrap().take().unwrap();
@@ -143,13 +159,14 @@ impl Jobs {
                     let run = || -> Result<()> {
                         check()?;
                         match (model, work) {
+                            (Model::Detector(_), Work::Detect(b, mut input)) => {
+                                let scores = ops.detect(b, &mut input, &check)?;
+                                send(ResultPart::Scores(input, scores))
+                            }
                             (Model::Recognition(b), Work::Recognize(pcm, lang)) => {
-                                send(ResultPart::Transcript(ops.recognize(
-                                    b,
-                                    &pcm,
-                                    lang.as_deref(),
-                                    &check,
-                                )?))
+                                send(ResultPart::Transcript(
+                                    ops.recognize(b, &pcm, lang.as_deref(), &check)?.0,
+                                ))
                             }
                             (Model::Generation(b), Work::Count(prompt)) => {
                                 send(ResultPart::Count(ops.count(b, &prompt, &check)?))
@@ -163,8 +180,8 @@ impl Jobs {
                                 )?;
                                 send(ResultPart::Finished(finish))
                             }
-                            (Model::Speech(b), Work::Speak(text)) => {
-                                let mut reading = ops.speak(b, &text, &check)?;
+                            (Model::Speech(_), Work::Speak(b, language, text)) => {
+                                let mut reading = ops.speak(b, &text, language, &check)?;
                                 while let Some(frame) = reading.next_pcm(&check)? {
                                     let pcm = frame
                                         .as_chunks::<2>()
@@ -200,6 +217,15 @@ impl Jobs {
             Ok::<_, anyhow::Error>(Stage::new(sender))
         };
         Ok(Self {
+            ops: Some(ops.clone()),
+            // VAD and endpoint checks are sequential for a given stream.
+            // They share one queue, independent of transcription.
+            detector: selection
+                .vad
+                .filter(|b| !b.embedded())
+                .or(selection.turn)
+                .map(|b| start(Model::Detector(b)))
+                .transpose()?,
             stt: selection
                 .stt
                 .map(|b| start(Model::Recognition(b)))
@@ -209,16 +235,24 @@ impl Jobs {
                 .map(|b| start(Model::Generation(b)))
                 .transpose()?,
             tts: selection.tts.map(|b| start(Model::Speech(b))).transpose()?,
+            detections,
             results,
             _threads: threads,
         })
     }
 
+    pub(super) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
+        self.ops.as_ref().is_some_and(|ops| {
+            ops.files.offline && !ops.files.installed(Model::Speech(voice), false)
+        })
+    }
+
     pub(super) fn submit(&self, work: Work) -> Result<Ticket> {
         let sender = match work {
+            Work::Detect(..) => &self.detector,
             Work::Recognize(..) => &self.stt,
             Work::Count(_) | Work::Generate(_) => &self.llm,
-            Work::Speak(_) => &self.tts,
+            Work::Speak(..) => &self.tts,
         };
         let id = Arc::new(AtomicBool::new(false));
         sender
@@ -230,14 +264,19 @@ impl Jobs {
 }
 
 #[cfg(test)]
-pub(super) fn controlled() -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {
+pub(super) fn controlled(
+    detections: Receiver<Update>,
+) -> (Jobs, Receiver<Slot>, mpsc::Sender<Update>) {
     let (sender, work) = mpsc::sync_channel(8);
     let (updates, results) = mpsc::channel();
     (
         Jobs {
+            ops: None,
+            detector: Some(Stage::new(sender.clone())),
             stt: Some(Stage::new(sender.clone())),
             llm: Some(Stage::new(sender.clone())),
             tts: Some(Stage::new(sender)),
+            detections,
             results,
             _threads: Threads::default(),
         },

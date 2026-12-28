@@ -326,3 +326,46 @@ fn inspection_rejects_partial_sync_invalid_input_and_other_actions() {
         home.rejects(args);
     }
 }
+
+#[test]
+fn choosing_a_folder_reports_source_files_separately_from_destination_problems() {
+    let home = Home::new("move-report");
+    let source = home.data().join("voices");
+    let target = home.0.join("chosen");
+    tone(&source);
+    tone(&target);
+    let existing = fs::read(target.join("sample.json")).unwrap();
+    let wav = source.join("sample.wav");
+    let sum = checksum(&fs::read(&wav).unwrap());
+    let words = json!({"text":"Corrected.", "language":"zh", "sha256":sum}).to_string();
+    fs::write(source.join("sample.json"), &words).unwrap();
+    fs::rename(wav, source.join("renamed.wav")).unwrap();
+    let manifest = json!({"sha256":sum, "track":3}).to_string();
+    fs::write(source.join("manifest.json"), &manifest).unwrap();
+    fs::write(target.join("broken.wav"), b"invalid").unwrap();
+
+    let choose = || {
+        let out = home.run(&["--folder", target.to_str().unwrap(), "--json"]);
+        assert!(out.status.success() && out.stderr.is_empty());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let report = choose();
+    assert_eq!(report["moved"], json!(["renamed"]));
+    assert_eq!(report["kept"], json!([]));
+    let skipped = report["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["file"], "manifest.json");
+    assert!(skipped[0]["why"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(report["attention"][0]["file"], "broken.wav");
+    assert_eq!(choose()["skipped"], json!([]));
+    assert_eq!(
+        fs::read_to_string(source.join("manifest.json")).unwrap(),
+        manifest
+    );
+    assert!(!target.join("manifest.json").exists());
+    assert_eq!(fs::read(target.join("sample.json")).unwrap(), existing);
+    assert_eq!(
+        fs::read_to_string(target.join("renamed.json")).unwrap(),
+        words
+    );
+}

@@ -1,10 +1,12 @@
 //! Inspect the jobs at the operation boundary. Keep old senders so a
 //! worker can deliver late results even after cancellation.
 use super::*;
+use crate::generation::Decoded as Finish;
 const CONTEXT: u32 = 8192;
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 mod conversation;
+mod detection;
 mod input;
 mod tools;
 
@@ -14,6 +16,7 @@ struct Driver {
     session: Session,
     work: mpsc::Receiver<jobs::Slot>,
     updates: mpsc::Sender<Update>,
+    scores: mpsc::Sender<Update>,
 }
 
 fn all() -> Selection {
@@ -54,17 +57,27 @@ fn contents(prompt: &Prompt) -> Vec<&str> {
 
 impl Driver {
     fn new(mode: Mode, selection: Selection) -> Self {
-        let (jobs, work, updates) = jobs::controlled();
+        let (scores, detections) = mpsc::channel();
+        let (jobs, work, updates) = jobs::controlled(detections);
         let session = Session::new(selection, mode, jobs);
         let driver = Self {
             session,
             work,
             updates,
+            scores,
         };
         let created = driver.take();
         let session = &find(&created, "session.created")["session"];
         for (key, value) in selection.fields().as_object().unwrap() {
             assert_eq!(session[key], *value);
+        }
+        if selection.vad.is_none() {
+            if mode == Mode::Public && selection.stt.is_some() {
+                assert_eq!(session["vad"], crate::models::DETECTOR);
+                assert_eq!(session["vad_backend"], "earshot");
+            } else {
+                assert!(session.get("vad").is_none());
+            }
         }
         driver
     }
@@ -79,7 +92,12 @@ impl Driver {
     }
 
     fn finish(&self, id: &Job, part: ResultPart) -> Vec<Event> {
-        self.updates.send((id.clone(), part)).unwrap();
+        let sender = if matches!(part, ResultPart::Scores(..)) {
+            &self.scores
+        } else {
+            &self.updates
+        };
+        sender.send((id.clone(), part)).unwrap();
         self.take()
     }
 
@@ -144,7 +162,7 @@ impl Driver {
         let events = self.finish(generate, ResultPart::Text(line.into()));
         let item = find(&events, "response.output_item.added")["item"]["id"].clone();
         self.finish(generate, ResultPart::Finished(Finish::Stop));
-        let (voice, Work::Speak(text)) = self.job() else {
+        let (voice, Work::Speak(_, _, text)) = self.job() else {
             panic!("expected speech")
         };
         assert_eq!(text, line.trim());

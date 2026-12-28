@@ -1,10 +1,29 @@
+use super::credentials::{DAY, HOLDING, hold, identity};
 use super::*;
+use std::time::SystemTime;
+
+#[test]
+fn a_lan_listener_keeps_loopback_exclusive() {
+    let network = credentials::network_address();
+    let listeners = listen(0, network).unwrap();
+    let here = listeners[0].local_addr().unwrap();
+    assert!(here.ip().is_loopback());
+    if let Some(network) = network {
+        assert_eq!(
+            listeners[1].local_addr().unwrap(),
+            SocketAddr::from((network, here.port()))
+        );
+    }
+    assert_eq!(
+        TcpListener::bind(here).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+}
 
 #[test]
 fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
     let cache = cache();
-    let service = local_service(&cache);
-    let door = Door::bind(0, &cache, None, service, None, false, true, Ink::default()).unwrap();
+    let door = offline(&cache);
     let links = &door.links;
     assert!(links.network.is_none());
     let link = &links.here;
@@ -25,50 +44,29 @@ fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
     waited.unwrap();
     assert_eq!(ticks, 3);
     let stored = cache.join("serve/key");
-    let ready = links.ready("kokoro:82m", None, &cache);
-    let expected = format!(
-        "Ready. Serving kokoro:82m at {}. Apps read the API key from {}.",
-        links.api_here,
-        stored.display()
+    assert!(
+        door.ready()
+            .contains(&format!("http://{}/v1", address(link)))
     );
-    assert_eq!(ready, expected);
-    assert!(!ready.contains(&key));
+    assert!(door.ready().contains(stored.to_str().unwrap()));
+    assert!(!door.ready().contains(&key));
     drop(door);
 
-    // On the network it adds the HTTPS address and the certificate that apps there trust.
     let lan = Ipv4Addr::LOCALHOST;
-    let _door = Door::bind(
-        0,
+    let door = Door::bind(
+        &Options::loopback(0),
         &cache,
-        Some(lan),
         local_service(&cache),
+        Some(lan),
         None,
-        false,
-        true,
-        Ink::default(),
     )
     .unwrap();
-    let links = &_door.links;
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    assert!(
-        !_door
-            .guide(&Ink::default(), 80, &[])
-            .join("\n")
-            .contains("DUMMY")
-    );
-    assert!(links.fallback.is_none());
     let own = cache.join(format!("serve/{lan}/certificate.der"));
     assert!(own.is_file());
-    let ready = links.ready("kokoro:82m", Some(lan), &cache);
-    let expected = format!(
-        "Ready. Serving kokoro:82m at {} and {}, with the certificate in {}. Apps read the API key from {}.",
-        links.api_here,
-        links.api_elsewhere,
-        own.display(),
-        stored.display()
-    );
-    assert_eq!(ready, expected);
-    assert!(links.api_elsewhere.starts_with("https://") && !ready.contains(&key));
+    let ready = door.ready();
+    assert!(ready.contains(&format!("https://{}/v1", address(&door.links.here))));
+    assert!(ready.contains(own.to_str().unwrap()));
+    assert!(!ready.contains(&key));
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -78,7 +76,7 @@ fn a_stalled_holder_of_the_key_folder_names_one_step() {
     let folder = cache.join("serve");
     let lock = hold(&folder).unwrap();
     let started = Instant::now();
-    let error = crate::http::key(&cache, true).unwrap_err();
+    let error = credentials::key(&cache).unwrap_err();
     assert!(started.elapsed() >= HOLDING);
     assert!(started.elapsed() < HOLDING + Duration::from_secs(1));
     assert_eq!(
@@ -88,18 +86,22 @@ fn a_stalled_holder_of_the_key_folder_names_one_step() {
             folder.display()
         )
     );
+    // A short hold, like another start writing its files, only delays the key.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(HOLDING / 4);
+        drop(lock);
+    });
+    credentials::key(&cache).unwrap();
+    release.join().unwrap();
     // The certificate's folder too, with no second step that would delete a live folder.
     let address = cache.join("serve/127.0.0.1");
     let certificate = hold(&address).unwrap();
     let error = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(Ipv4Addr::LOCALHOST),
         local_service(&cache),
+        Some(Ipv4Addr::LOCALHOST),
         None,
-        false,
-        true,
-        Ink::default(),
     )
     .err()
     .unwrap();
@@ -111,13 +113,6 @@ fn a_stalled_holder_of_the_key_folder_names_one_step() {
         "{error:#}"
     );
     drop(certificate);
-    // A short hold, like another start writing its files, only delays the key.
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(HOLDING / 4);
-        drop(lock);
-    });
-    crate::http::key(&cache, true).unwrap();
-    release.join().unwrap();
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -130,23 +125,21 @@ fn a_damaged_key_file_names_one_step() {
         "The key in {} is damaged. Delete that file and retry.",
         stored.display()
     );
-    crate::http::key(&cache, true).unwrap();
+    credentials::key(&cache).unwrap();
     let hex = "0123456789abcdef".repeat(2);
     for content in [&b"short"[..], &[b'z'; 32], &[0xff; 32]] {
         fs::write(&stored, content).unwrap();
-        for owner_only in [false, true] {
-            let error = crate::http::key(&cache, owner_only).unwrap_err();
-            assert_eq!(format!("{error:#}"), step);
-        }
+        let error = credentials::key(&cache).unwrap_err();
+        assert_eq!(format!("{error:#}"), step);
     }
     fs::write(&stored, format!("{hex}\n")).unwrap();
-    assert_eq!(crate::http::key(&cache, true).unwrap(), hex);
+    assert_eq!(credentials::key(&cache).unwrap(), hex);
     // Something that cannot be read as a file at all.
     fs::remove_file(&stored).unwrap();
     fs::create_dir(&stored).unwrap();
     fs::set_permissions(&stored, fs::Permissions::from_mode(0o700)).unwrap();
-    for owner_only in [false, true] {
-        let error = crate::http::key(&cache, owner_only).unwrap_err();
+    {
+        let error = credentials::key(&cache).unwrap_err();
         assert!(format!("{error:#}").starts_with(&step), "{error:#}");
     }
     fs::remove_dir_all(cache).unwrap();
@@ -160,11 +153,11 @@ fn a_key_file_without_read_access_is_not_called_damaged() {
         return;
     }
     let cache = cache();
-    let made = crate::http::key(&cache, true).unwrap();
+    let made = credentials::key(&cache).unwrap();
     let stored = cache.join("serve/key");
     fs::set_permissions(&stored, fs::Permissions::from_mode(0o000)).unwrap();
-    for owner_only in [false, true] {
-        let error = crate::http::key(&cache, owner_only).unwrap_err();
+    {
+        let error = credentials::key(&cache).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
@@ -178,19 +171,9 @@ fn a_key_file_without_read_access_is_not_called_damaged() {
     // Another user can own the lock beside the key, or the whole folder. The early check
     // reports both.
     let folder = cache.join("serve");
-    let options = Options {
-        port: 0,
-        local: true,
-        require_key: false,
-        self_signed: true,
-        headless: true,
-        lan: false,
-        ink: Ink::default(),
-        files: None,
-    };
     for (path, usual) in [(folder.join("lock"), 0o600), (folder.clone(), 0o700)] {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-        let error = options.check(&cache, true).unwrap_err();
+        let error = credentials::key(&cache).unwrap_err();
         fs::set_permissions(&path, fs::Permissions::from_mode(usual)).unwrap();
         assert_eq!(
             error.to_string(),
@@ -201,7 +184,7 @@ fn a_key_file_without_read_access_is_not_called_damaged() {
             )
         );
     }
-    assert_eq!(crate::http::key(&cache, true).unwrap(), made);
+    assert_eq!(credentials::key(&cache).unwrap(), made);
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -209,65 +192,44 @@ fn a_key_file_without_read_access_is_not_called_damaged() {
 fn a_service_refuses_a_key_file_that_other_users_can_read() {
     use std::os::unix::fs::PermissionsExt;
     let cache = cache();
-    let made = crate::http::key(&cache, true).unwrap();
+    let made = credentials::key(&cache).unwrap();
     let stored = cache.join("serve/key");
     assert_eq!(
         fs::metadata(&stored).unwrap().permissions().mode() & 0o777,
         0o600
     );
     fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
-    let error = crate::http::key(&cache, true).unwrap_err().to_string();
+    let error = credentials::key(&cache).unwrap_err().to_string();
     assert!(
         error.contains(&format!("chmod 600 {}", stored.display())),
         "{error}"
     );
     assert!(!error.contains(&made));
-    // An interactive start prints the key anyway, so it does not insist.
-    assert_eq!(crate::http::key(&cache, false).unwrap(), made);
+    fs::remove_file(&stored).unwrap();
+    let target = cache.join("another");
+    fs::write(&target, made).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, &stored).unwrap();
+    assert!(credentials::key(&cache).is_err());
+    fs::remove_file(&stored).unwrap();
+    fs::hard_link(&target, &stored).unwrap();
+    let original = fs::read(&target).unwrap();
+    assert!(credentials::key(&cache).is_err());
+    assert!(credentials::private(&stored).is_err());
+    assert!(credentials::read_secret(&stored).is_err());
+    assert_eq!(fs::read(&target).unwrap(), original);
     fs::remove_dir_all(cache).unwrap();
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-fn the_page_is_public_and_everything_else_is_missing() {
-    let (_door, link) = local();
-    let page = request(&link, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
-    assert!(page.contains("Cache-Control: no-store"));
-    assert!(page.ends_with(PAGE));
-    assert!(!page.contains(key(&link)), "The key stays in the link");
-    let mut picture = TcpStream::connect(address(&link)).unwrap();
-    picture
-        .write_all(b"GET /character.webp HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
-    let mut answer = Vec::new();
-    picture.read_to_end(&mut answer).unwrap();
-    let (head, body) = answer.split_at(answer.len() - CHARACTER.len());
-    let head = String::from_utf8_lossy(head);
-    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    assert!(head.contains("Content-Type: image/webp\r\n"), "{head}");
-    assert_eq!(body, CHARACTER);
-    assert!(CHARACTER.starts_with(b"RIFF") && &CHARACTER[8..12] == b"WEBP");
-    assert!(PAGE.contains("'/character.webp'"));
-    let mut icon = TcpStream::connect(address(&link)).unwrap();
-    icon.write_all(b"GET /icon.png HTTP/1.1\r\n\r\n").unwrap();
-    let mut answer = Vec::new();
-    icon.read_to_end(&mut answer).unwrap();
-    assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
-    assert!(answer.ends_with(ICON) && ICON.starts_with(b"\x89PNG"));
-    assert!(PAGE.contains(r#"<link rel="icon" href="/icon.png">"#));
-    for other in [
-        "GET /talk HTTP/1.1\r\n\r\n",
-        "POST / HTTP/1.1\r\n\r\n",
-        "GET /favicon.ico HTTP/1.1\r\n\r\n",
-    ] {
-        assert!(
-            request(&link, other).starts_with("HTTP/1.1 404 "),
-            "{other}"
-        );
-    }
-    let unfinished = format!("GET / HTTP/1.1\r\nCookie: {}", "x".repeat(9000));
-    api_refusal(&request(&link, &unfinished), 400, "invalid_request");
+fn service_keys_do_not_follow_a_replaced_folder() {
+    let cache = cache();
+    let target = cache.join("other");
+    fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, cache.join("serve")).unwrap();
+    assert!(credentials::key(&cache).is_err());
+    assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
@@ -276,14 +238,11 @@ fn the_network_connects_over_https_with_a_certificate_that_lasts() {
     // Loopback stands in for the Wi-Fi address.
     let network = Ipv4Addr::LOCALHOST;
     let door = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(network),
         local_service(&cache),
+        Some(network),
         None,
-        false,
-        true,
-        Ink::default(),
     )
     .unwrap();
     let links = &door.links;
@@ -305,14 +264,11 @@ fn the_network_connects_over_https_with_a_certificate_that_lasts() {
     // A later start presents the same certificate and key, so a browser's trust and a
     // saved link carry over.
     let later = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(network),
         local_service(&cache),
+        Some(network),
         None,
-        false,
-        true,
-        Ink::default(),
     )
     .unwrap();
     assert_eq!(fs::read(&stored).unwrap(), certificate);
@@ -324,14 +280,11 @@ fn the_network_connects_over_https_with_a_certificate_that_lasts() {
     }
     fs::write(cache.join("serve/key"), "not a key").unwrap();
     let damaged = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(network),
         local_service(&cache),
+        Some(network),
         None,
-        false,
-        true,
-        Ink::default(),
     );
     assert!(damaged.is_err());
     fs::remove_dir_all(cache).unwrap();
@@ -343,7 +296,7 @@ fn starts_at_the_same_time_agree_on_the_key_and_the_certificate() {
     let address = Ipv4Addr::LOCALHOST;
     let start = || -> Result<String> {
         identity(&cache, address, None)?;
-        crate::http::key(&cache, false)
+        credentials::key(&cache)
     };
     let keys: Vec<_> = thread::scope(|scope| {
         let starts: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
@@ -432,14 +385,11 @@ fn the_network_reaches_the_api_by_a_name_browsers_trust() {
     let (service, requests) = names_service(rcgen::Issuer::new(authority, authority_key));
 
     let door = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(network),
         local_service(&cache),
+        Some(network),
         Some(&service),
-        false,
-        true,
-        Ink::default(),
     )
     .unwrap();
     let links = &door.links;
@@ -450,8 +400,10 @@ fn the_network_reaches_the_api_by_a_name_browsers_trust() {
     assert_eq!(name, format!("127-0-0-1.{id}.{}", names::ZONE));
     let port: u16 = address(link).split(':').nth(1).unwrap().parse().unwrap();
     // Where the router will not point names at local addresses, the address still works.
-    let fallback = links.fallback.as_deref().unwrap();
-    assert_eq!(fallback, format!("https://127.0.0.1:{port}/#{}", key(link)));
+    assert!(
+        door.ready()
+            .contains(&format!("https://127.0.0.1:{port}/v1"))
+    );
 
     // A client that asks for the name gets the certificate for it.
     let stream = client(&root, name.clone().try_into().unwrap(), port);
@@ -469,14 +421,11 @@ fn the_network_reaches_the_api_by_a_name_browsers_trust() {
         .unwrap();
     let gone = format!("http://{gone}/v1/certificate");
     let later = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(network),
         local_service(&cache),
+        Some(network),
         Some(&gone),
-        false,
-        true,
-        Ink::default(),
     )
     .unwrap();
     assert!(requests.try_recv().is_err());
@@ -490,14 +439,11 @@ fn the_network_reaches_the_api_by_a_name_browsers_trust() {
     // Without a certificate, and the service gone, apps are sent to the address.
     fs::remove_file(cache.join("serve/name/certificate.json")).unwrap();
     let alone = Door::bind(
-        0,
+        &Options::loopback(0),
         &cache,
-        Some(network),
         local_service(&cache),
+        Some(network),
         Some(&gone),
-        false,
-        true,
-        Ink::default(),
     )
     .unwrap();
     assert!(
@@ -508,6 +454,6 @@ fn the_network_reaches_the_api_by_a_name_browsers_trust() {
             .unwrap()
             .starts_with("https://127.0.0.1:")
     );
-    assert!(alone.links.fallback.is_none());
+    assert!(!alone.ready().contains(names::ZONE));
     fs::remove_dir_all(cache).unwrap();
 }

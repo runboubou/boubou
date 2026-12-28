@@ -24,8 +24,6 @@ struct Scripted {
     hangs: bool,
     /// Gives the link no events yet.
     withheld: bool,
-    /// Has a decision model to enable.
-    decides: bool,
     /// The largest context budget. Like an older runner, one without it only echoes that and a token limit.
     maximum: Option<u64>,
     /// Leaves the deadlines to the host. An older runner does not.
@@ -118,11 +116,11 @@ impl Host for Scripted {
                 if session["decision_turns"] == true {
                     receipt["decision_turns_confirmed"] = json!(true);
                 }
-                if self.decides && session.get("decision_model").is_some() {
-                    receipt["decision_model_confirmed"] = json!(true);
-                }
                 self.events.push_back(receipt);
             }
+            ACCEPT => self.events.push_back(json!({
+                "type":"conversation.item.created","item":{"id":event["item_id"]}
+            })),
             "conversation.item.create" => self
                 .events
                 .push_back(json!({"type": "conversation.item.created", "item": event["item"]})),
@@ -270,14 +268,10 @@ fn move_folder(from: &Path, to: &Path) {
 }
 
 fn hello(epoch: &str) -> Value {
-    json!({"v": 1, "e": epoch, "s": 1, "t": "hello", "game": "example", "game_version": "1",
+    json!({"v": 2, "e": epoch, "s": 1, "t": "hello", "game": "example", "game_version": "1",
         "mod_version": "1", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.",
+        "stt": "whisper-base", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "pocket-tts:english_2026-10",
         "tools": [], "voices": {}, "fallback": {"no_answer": ["What?"], "refused": ["No."]}})
-}
-
-fn v2(mut line: Value) -> Value {
-    line["v"] = json!(2);
-    line
 }
 
 fn first_turn(epoch: &str) -> Value {
@@ -286,8 +280,8 @@ fn first_turn(epoch: &str) -> Value {
 }
 
 fn status(epoch: &str, s: u64, ack: u64) -> Value {
-    json!({"v": 1, "e": epoch, "s": s, "t": "status", "ack": ack, "gen": 0, "paused": false,
-        "state": {}, "offered": []})
+    json!({"v": 2, "e": epoch, "s": s, "t": "status", "ack": ack, "gen": 0, "paused": false,
+        "state": {}, "offered": [],"talk_key":{"key":157}})
 }
 
 /// Runs the loop until the game can read a message that `wanted` accepts.
@@ -299,6 +293,9 @@ fn until(
 ) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        if !host.loading && !game.linked() {
+            game.activate(|_| false);
+        }
         game.tick_with(host, false).unwrap();
         if let Some(found) = mailbox.host().into_iter().find(&wanted) {
             return found;
@@ -309,7 +306,7 @@ fn until(
 }
 
 fn waiting(mailbox: &Mailbox) -> (Game, Scripted) {
-    let game = Game::new(vec![mailbox.0.clone()], Ready::waiting()).unwrap();
+    let game = Game::new(vec![mailbox.0.clone()]).unwrap();
     let host = Scripted {
         loading: true,
         ..Scripted::default()
@@ -318,30 +315,22 @@ fn waiting(mailbox: &Mailbox) -> (Game, Scripted) {
 }
 
 fn group_tick(group: &mut desktop::DesktopGroup, host: &mut Scripted, expire: bool) -> Result<()> {
-    group.poll(|game, selected| {
-        if let Some(epoch) = selected {
-            if !game.linked() {
-                let mut waiting = Scripted {
-                    loading: true,
-                    ..Scripted::default()
-                };
-                game.tick_with(&mut waiting, false)?;
-                game.activate_desktop(epoch, "test-runner-key", |_| false);
-            }
-            if expire && let Some(epoch) = &mut game.link.epoch {
-                epoch.heard = Instant::now() - SILENT - Duration::from_secs(1);
-            }
-            game.tick_with(host, false)?;
-        } else {
-            let mut waiting = Scripted {
-                loading: true,
-                ..Scripted::default()
-            };
-            game.tick_with(&mut waiting, false)?;
+    group.poll(desktop::Waiting::Loading, |game| {
+        if !game.linked() {
+            game.wait()?;
+            game.activate(|_| false);
         }
-        Ok(None::<()>)
-    })?;
-    Ok(())
+        if expire && let Some(epoch) = &mut game.link.epoch {
+            epoch.heard = Instant::now() - SILENT - Duration::from_secs(1);
+        }
+        game.tick_with(host, false)?;
+        Ok(())
+    })
+}
+
+fn selection(group: &mut desktop::DesktopGroup) -> Option<(&Path, bool)> {
+    let game = group.active()?;
+    Some((game.mailboxes.folders().next()?, game.eligible()))
 }
 
 /// Stops the writer at the first ready welcome, before it replaces the file and again before it
@@ -364,20 +353,18 @@ impl Stage {
 }
 
 /// A desktop game whose ready welcome, which offers voice, is staged.
-fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
+fn staged(mailbox: &Mailbox) -> (Game, Scripted, Stage) {
     let mut greeting = hello("k3h9x0qa");
-    if version == 2 {
-        greeting["talk_key"] = json!(true);
-    }
-    staged_by(mailbox, version, greeting, |game, _| {
-        game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
+    greeting["talk_key"] = json!(true);
+    greeting["named_key"] = json!(true);
+    staged_by(mailbox, greeting, |game, _| {
+        game.activate(|_| true);
     })
 }
 
 /// The same after `activate` has opened the conversation for this hello.
 fn staged_by(
     mailbox: &Mailbox,
-    version: u64,
     hello: Value,
     activate: impl FnOnce(&mut Game, &mut Scripted),
 ) -> (Game, Scripted, Stage) {
@@ -402,9 +389,9 @@ fn staged_by(
         result
     })
     .unwrap();
-    app(mailbox, version, [hello]);
+    app(mailbox, [hello]);
     until(&mut game, &mut host, mailbox, |m| m["t"] == "welcome");
-    app(mailbox, version, [status("k3h9x0qa", 2, 1)]);
+    app(mailbox, [status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
     activate(&mut game, &mut host);
@@ -416,9 +403,9 @@ fn staged_by(
     (game, host, Stage { step, replaced })
 }
 
-fn app<const N: usize>(mailbox: &Mailbox, version: u64, mut lines: [Value; N]) {
+fn app<const N: usize>(mailbox: &Mailbox, mut lines: [Value; N]) {
     for line in &mut lines {
-        line["v"] = json!(version);
+        line["v"] = json!(VERSION);
     }
     mailbox.app(&lines);
 }
@@ -487,15 +474,16 @@ fn connected_game(mailbox: &Mailbox, voice: bool, name: &str) -> (Game, Scripted
 fn connected_by(mailbox: &Mailbox, voice: bool, mut greeting: Value) -> (Game, Scripted, u64) {
     let (mut game, mut host) = waiting(mailbox);
     greeting["talk_key"] = json!(true);
-    app(mailbox, 2, [greeting]);
+    greeting["named_key"] = json!(true);
+    app(mailbox, [greeting]);
     game.tick_with(&mut host, false).unwrap();
-    app(mailbox, 2, [status("k3h9x0qa", 2, 1)]);
+    app(mailbox, [status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", |_| voice);
+    game.activate(|_| voice);
     let ready = until(&mut game, &mut host, mailbox, |m| m["text"] == true);
     let s = ready["s"].as_u64().unwrap();
-    app(mailbox, 2, [status("k3h9x0qa", 3, s)]);
+    app(mailbox, [status("k3h9x0qa", 3, s)]);
     let deadline = Instant::now() + Duration::from_secs(5);
     while game.connected_app().is_none() {
         game.tick_with(&mut host, false).unwrap();
@@ -547,7 +535,7 @@ impl DesktopKeyFixture {
         }
         let (mut game, mut host, _) = connected_by(&mailbox, true, greeting);
         host.hangs = true;
-        app(&mailbox, 2, [turn(4)]);
+        app(&mailbox, [turn(4)]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !host
             .sent
@@ -578,7 +566,6 @@ impl DesktopKeyFixture {
         let stamp = |offset| (self.sample.wall + Duration::from_millis(offset)).as_millis() as u64;
         app(
             &self.mailbox,
-            2,
             [json!({"e": "k3h9x0qa", "s": self.next_s, "t": "key",
                 "up": stamp(up_ms), "at": stamp(at_ms)})],
         );
@@ -619,32 +606,18 @@ impl DesktopKeyFixture {
     }
 }
 
-/// Names models in the way of this system, and returns what the link chooses for them.
-fn name_models(hello: &mut Value) -> Choice {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        let (llm, tts) = ("Qwen3.5-4B-Q4_K_M", "pocket-tts:english_2026-10");
-        (hello["llm"], hello["tts"]) = (json!(llm), json!(tts));
-        Selection::resolve([("llm", llm), ("tts", tts)]).unwrap()
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        let profile = boubou_runtime::offered::default_profile();
-        hello["profiles"] = json!([profile]);
-        profile
-    }
+/// Open an embedded text session without requesting microphone access.
+fn name_models(hello: &mut Value) -> Selection {
+    hello.as_object_mut().unwrap().remove("stt");
+    Selection::resolve([
+        ("llm", "Qwen3.5-4B-Q4_K_M"),
+        ("tts", "pocket-tts:english_2026-10"),
+    ])
+    .unwrap()
 }
 
-/// Models that no app here names.
-fn unrelated() -> Choice {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        Selection::resolve([("stt", "whisper-base")]).unwrap()
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        "unrelated"
-    }
+fn unrelated() -> Selection {
+    Selection::resolve([("stt", "whisper-base")]).unwrap()
 }
 
 #[test]
@@ -656,7 +629,7 @@ fn samples_beside_an_event_play_once_and_never_for_another_reply() {
     let stale = json!({"type": "response.output_audio.delta", "response_id": "old",
         "item_id": "said"});
     host.events.push_back(stale);
-    app(&mailbox, 2, [turn(4)]);
+    app(&mailbox, [turn(4)]);
     until(&mut game, &mut host, &mailbox, |m| {
         m["t"] == "say" && m["final"] == true
     });
@@ -679,10 +652,11 @@ fn an_embedded_host_serves_only_its_requested_text_session() {
     let epoch = "k3h9x0qa";
     let mut greeting = hello(epoch);
     greeting["talk_key"] = json!(true);
+    greeting["named_key"] = json!(true);
     let models = name_models(&mut greeting);
-    app(&mailbox, 2, [greeting]);
+    app(&mailbox, [greeting]);
     assert_eq!(link.poll(None).unwrap(), None);
-    app(&mailbox, 2, [status(epoch, 2, 0)]);
+    app(&mailbox, [status(epoch, 2, 0)]);
     assert_eq!(link.poll(None).unwrap(), Some(models));
     assert_eq!(
         link.poll(Some((unrelated(), &mut host))).unwrap(),
@@ -704,13 +678,36 @@ fn an_embedded_host_serves_only_its_requested_text_session() {
     let ready = wait(|m| m["t"] == "welcome" && m["text"] == true);
     assert_eq!(ready["voice"], false);
     let ack = ready["s"].as_u64().unwrap();
-    app(&mailbox, 2, [status(epoch, 3, ack), turn(4)]);
+    app(&mailbox, [status(epoch, 3, ack), turn(4)]);
     let say = wait(|m| m["t"] == "say" && m["final"] == true);
     assert_eq!(say["text"], "Hello.");
     assert_eq!(host.restarts, [true]);
     assert!(host.sent.iter().all(|e| e.get("key").is_none()));
     drop(link);
     assert!(claim().is_some());
+}
+
+#[test]
+fn an_embedded_host_is_returned_when_the_next_epoch_selects_the_same_models() {
+    let (mailbox, data) = (Mailbox::new(), Mailbox::new());
+    let owner = crate::owner::MailboxWriter::claim_in(&data.0)
+        .unwrap()
+        .unwrap();
+    let mut link = crate::GameLink::with_owner(&mailbox.0, "example", owner).unwrap();
+    let mut host = Scripted::default();
+    let mut initial = hello("k3h9x0qa");
+    let models = name_models(&mut initial);
+    mailbox.app(&[initial]);
+    link.poll(None).unwrap();
+    mailbox.app(&[status("k3h9x0qa", 2, 0)]);
+    assert_eq!(link.poll(None).unwrap(), Some(models));
+    assert_eq!(link.poll(Some((models, &mut host))).unwrap(), Some(models));
+    let mut next = hello("m4j0y1rb");
+    assert_eq!(name_models(&mut next), models);
+    mailbox.app(&[next, status("m4j0y1rb", 2, 0)]);
+    assert_eq!(link.poll(Some((models, &mut host))).unwrap(), None);
+    assert_eq!(host.restarts, [true, false]);
+    assert_eq!(link.poll(None).unwrap(), Some(models));
 }
 
 #[test]
@@ -727,9 +724,9 @@ fn a_rejected_session_returns_the_embedded_host_before_choosing_another_model() 
     let epoch = "k3h9x0qa";
     let mut greeting = hello(epoch);
     let models = name_models(&mut greeting);
-    app(&mailbox, 2, [greeting]);
+    app(&mailbox, [greeting]);
     link.poll(None).unwrap();
-    app(&mailbox, 2, [status(epoch, 2, 0)]);
+    app(&mailbox, [status(epoch, 2, 0)]);
     assert_eq!(link.poll(None).unwrap(), Some(models));
     link.poll(Some((models, &mut host))).unwrap();
     let rejected = &host.sent[0]["event_id"];
@@ -747,22 +744,22 @@ fn a_rejected_session_returns_the_embedded_host_before_choosing_another_model() 
 fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::windows(false)).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()]).unwrap();
     let welcomed = |epoch: &'static str| {
         move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
     };
 
     mailbox.app(&[hello("k3h9x0qa")]);
     let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
-    assert_eq!(welcome["model"], "Qwen3.5-4B");
-    assert_eq!(welcome["tier"], "T1");
+    assert_eq!(welcome["llm"], "Qwen3.5-4B-Q4_K_M");
+    assert_eq!(welcome["tts"], "pocket-tts:english_2026-10");
     assert_eq!(welcome["voice"], false);
     assert_eq!(host.restarts, [true]);
     assert!(game.linked());
 
     mailbox.app(&[
         status("k3h9x0qa", 2, 1),
-        json!({"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
+        json!({"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
             "state": {}, "offered": []}),
     ]);
     let say = until(&mut game, &mut host, &mailbox, |m| {
@@ -789,12 +786,12 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let silenced = host.silenced;
     mailbox.app(&[hello("m4j0y1rb")]);
     until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
-    assert_eq!(host.restarts, [true, true]);
+    assert_eq!(host.restarts, [true, false, true]);
     assert!(host.silenced > silenced);
 
-    // Neither the launcher secret nor an old message reaches the next game.
+    // Old messages stay out of the next game.
     let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
-    assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
+    assert!(!file.contains("Hello."));
 }
 
 #[test]
@@ -807,12 +804,12 @@ fn an_app_in_a_given_folder_itself_is_welcomed_and_answered() {
         None,
         vec![mailbox.0.clone()],
     );
-    let mut game = Game::new(folders, Ready::windows(false)).unwrap();
+    let mut game = Game::new(folders).unwrap();
     mailbox.app(&[hello("k3h9x0qa")]);
     until(&mut game, &mut host, &mailbox, |m| {
         m["t"] == "welcome" && m["text"] == true
     });
-    app(&mailbox, 1, [status("k3h9x0qa", 2, 1), turn(3)]);
+    app(&mailbox, [status("k3h9x0qa", 2, 1), turn(3)]);
     let say = until(&mut game, &mut host, &mailbox, |m| {
         m["t"] == "say" && m["final"] == true
     });

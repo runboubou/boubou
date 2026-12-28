@@ -13,6 +13,10 @@ on:
       - 'engines/**'
       - '!engines/**/*.md'
       - 'packaging/build-macos.py'
+      - 'packaging/native-notices.lock'
+      - 'desktop/packaging/macos/notices.lock'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'runtime/**'
       - 'server/**'
       - 'game-link/**'
@@ -25,6 +29,10 @@ on:
       - 'engines/**'
       - '!engines/**/*.md'
       - 'packaging/build-macos.py'
+      - 'packaging/native-notices.lock'
+      - 'desktop/packaging/macos/notices.lock'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'runtime/**'
       - 'server/**'
       - 'game-link/**'
@@ -51,30 +59,18 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: ALSA headers
-        # Canonical's mirror names sometimes stop resolving. apt verifies the archive's signatures,
-        # so a kernel.org mirror after the runner's own list is a safe fallback.
-        run: |
-          if [ -f /etc/apt/apt-mirrors.txt ]; then
-            echo 'http://mirrors.edge.kernel.org/ubuntu/' | sudo tee -a /etc/apt/apt-mirrors.txt > /dev/null
-          fi
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
       # Runs on main save the cache, so that every pull request can read it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release
           save-if: false
-      - name: Build the Linux CLI and lock its model files
+      - name: Build the Linux CLI and native workers
         run: |
-          set -euo pipefail
-          python3 -I -B engines/test_cuda.py ModelMetadata
-          mkdir -p "$RUNNER_TEMP/linux/qwen"
-          cp engines/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
-          python3 -B engines/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json" & lock=$!
+          if ! pkg-config --exists openssl; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
+          fi
           cargo fetch --locked
-          cargo build --locked --release --bin boubou
-          cp target/release/boubou "$RUNNER_TEMP/linux/"
-          wait "$lock"
+          python3 -B packaging/build-macos.py --build-linux "$RUNNER_TEMP/linux"
       - name: Package it, and check it before and after relocation
         run: |
           set -euo pipefail
@@ -83,8 +79,8 @@ jobs:
           # The archive must not need the folder that built it.
           mv target "$RUNNER_TEMP/"
           dist="$RUNNER_TEMP/target/dist/$(git rev-parse HEAD | cut -c 1-7)"
-          read -r -a locks <<< "$(cd "$RUNNER_TEMP/linux/qwen" && sha256sum runtime.json models.json | cut -d ' ' -f 1 | paste -sd ' ' -)"
-          python3 -B engines/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
+          receipt=$(sha256sum "$RUNNER_TEMP/linux/SHA256SUMS" | cut -d ' ' -f 1)
+          python3 -B engines/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --linux-sha256 "$receipt"
 
   # Whether a hosted Mac has to run the checks.
   scope:
@@ -143,13 +139,6 @@ jobs:
         with:
           shared-key: release
           save-if: false
-      # The runner and the model list are the same in almost every pull request. Building them takes three minutes.
-      - id: kept
-        run: echo "key=$(bash .github/scripts/check_mac_packages.sh key)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: qwen-mac-${{ steps.kept.outputs.key }}
-          path: ${{ runner.temp }}/kept
       - name: Build the archive
         run: bash .github/scripts/check_mac_packages.sh build "$RUNNER_TEMP"
       - name: Check it without models

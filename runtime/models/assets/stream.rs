@@ -1,5 +1,5 @@
 //! Resume one pinned file or a range of it. The caller owns the destination and verifies the digest.
-use anyhow::{Context, Error, Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     StatusCode,
     blocking::{RequestBuilder, Response},
@@ -7,19 +7,11 @@ use reqwest::{
 };
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{Read, Write},
     ops::Range,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
 };
-
-/// Whether the connection failed, and not the drive or the server's answer. The error of an
-/// interrupted body is an `io::Error` that holds reqwest's error.
-pub fn disconnected(error: &Error) -> bool {
-    error.is::<reqwest::Error>()
-        || error
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::get_ref)
-            .is_some_and(|cause| cause.is::<reqwest::Error>())
-}
 
 /// Returns the response and where in the file its body starts. A server may ignore the range and
 /// answer 200 with the whole file.
@@ -73,23 +65,38 @@ pub fn write(
     start: u64,
     mut observe: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
+    // A stalled socket must not hold the install lock. Only this caller
+    // owns the partial file, so a cancelled reader can never append again.
+    let (send, parts) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            let part = response.read(&mut buffer).map(|n| buffer[..n].to_vec());
+            let more = part.as_ref().is_ok_and(|bytes| !bytes.is_empty());
+            if send.send(part).is_err() || !more {
+                break;
+            }
+        }
+    });
     let mut received = start;
-    let mut buffer = vec![0; 256 * 1024];
     loop {
         observe(received)?;
-        let n = response
-            .read(&mut buffer)
-            .with_context(|| format!("Download interrupted; run again to resume {}", name))?;
-        if n == 0 {
+        let part = match parts.recv_timeout(super::TICK) {
+            Err(RecvTimeoutError::Timeout) => continue,
+            result => result
+                .context("Download reader stopped")?
+                .with_context(|| format!("Download interrupted; run again to resume {}", name))?,
+        };
+        if part.is_empty() {
             break;
         }
+        received += part.len() as u64;
         ensure!(
-            received + n as u64 <= size,
+            received <= size,
             "{} exceeded its expected size; download was not installed",
             name
         );
-        file.write_all(&buffer[..n])?;
-        received += n as u64;
+        file.write_all(&part)?;
     }
     file.sync_all()?;
     Ok(())

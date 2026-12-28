@@ -16,36 +16,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTICES = ROOT / "desktop/packaging/macos/notices.lock"
-sys.path.insert(0, str(ROOT / "engines"))
-from build_runner import TARGETS, ship_app, sources_digest  # noqa: E402
-# CLI candidates carry the app, not the runner or model weights.
-MAX_PACKED = 32 * 1024 * 1024
+# Includes the pinned pronunciation dictionaries in boubou-onnx.
+MAX_PACKED = 64 * 1024 * 1024
 NATIVE_TARGETS = {"darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu"}
-MAC_WORKERS = {f"boubou-{name}": f"{name}_sha256" for name in ("pocket", "llama", "whisper")}
+# The workspace lists the inference programs. Use that same inventory to build,
+# license, hash and verify both targets, including the Mac desktop helpers.
+WORKERS = {
+    binary["name"]: binary["name"].removeprefix("boubou-") + "_sha256"
+    for member in tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
+    if member.startswith("engines/")
+    for binary in tomllib.loads((ROOT / member / "Cargo.toml").read_text()).get("bin", [])
+}
 LICENSES = [
-    (
-        "llama.cpp-MIT.txt",
-        "https://raw.githubusercontent.com/ggml-org/llama.cpp/8642541b255bfb5dc39cd351a178be09013a55d6/LICENSE",
-        "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
-    ),
-    (
-        "pocket-tts-MIT.txt",
-        "https://raw.githubusercontent.com/kyutai-labs/pocket-tts/796abfa0037a4172e9334566b3cfbf6df8eec240/LICENSE",
-        "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-    ),
+    (filename, url, digest)
+    for filename, digest, url in (
+        line.split() for line in Path(__file__).with_name("native-notices.lock").read_text().splitlines()
+    )
 ]
-# The standalone readers share the same public Pocket model, tokenizer and voice sources.
-for name, entry in json.loads((ROOT / "engines/windows/licenses.json").read_text()).items():
-    if name.startswith("Pocket TTS "):
-        for filename, source in entry["texts"].items():
-            notice = f"{name}-{filename}" if filename == "README.md" else filename
-            row = (notice, source["url"], source["sha256"])
-            if row not in LICENSES:
-                LICENSES.append(row)
 
 
 def output(*argv):
-    return subprocess.check_output(argv, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(argv, cwd=ROOT, encoding="utf-8").strip()
 
 
 def sha256(path):
@@ -56,53 +47,116 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def curl(*args):
+    command = ["curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3", "--retry-all-errors",
+               "--connect-timeout", "10", "--max-time", "120", *args]
+    try:
+        return subprocess.check_output(command)
+    except subprocess.CalledProcessError as error:
+        # A Windows access violation stops curl itself before --retry can run.
+        if error.returncode != 0xC0000005:
+            raise
+        print("curl crashed. Retrying the pinned download once.", file=sys.stderr)
+        return subprocess.check_output(command)
+
+
+def download(url):
+    try:
+        return curl(url)
+    except subprocess.CalledProcessError:
+        # GitHub's raw host sometimes returns 503 throughout the retries.
+        # Request the same file at the same revision via its Contents API.
+        prefix = "https://raw.githubusercontent.com/"
+        if not url.startswith(prefix):
+            raise
+        owner, repo, revision, path = url[len(prefix):].split("/", 3)
+        api = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={revision}"
+        return curl("-H", "Accept: application/vnd.github.raw+json", api)
+
 
 def fetch_license(path, url, expected):
-    subprocess.run(
-        ["curl", "-fsSL", "--retry", "5", "--retry-all-errors", "--connect-timeout", "10", "--max-time", "40",
-         "--output", str(path), url],
-        check=True,
-    )
-    if sha256(path) != expected:
+    data = download(url)
+    if hashlib.sha256(data).hexdigest() != expected:
         raise SystemExit(f"Upstream license checksum mismatch: {path.name}")
+    path.write_bytes(data)
 
 
-def build_macos(program):
-    """Build the app and its workers for macOS 15 without host-specific CPU tuning."""
-    target = NATIVE_TARGETS["darwin-arm64"]
-    names = (program, *MAC_WORKERS)
-    subprocess.run(
+# jpreprocess-naist-jdic embeds data fetched by its Cargo build script. Check
+# the SHA-256 list of the actual eight files, including names and ordering.
+NAIST_JDIC = "0f7f51a14668b2d482d4a42bf1edeb19b949c3ba460bb98d8b4db2b1679ba7f0"
+
+
+def build_and_hash_dictionary(command, env):
+    messages = subprocess.check_output([*command, "--message-format=json-render-diagnostics"], cwd=ROOT, env=env)
+    folders = [Path(value) for event in map(json.loads, messages.splitlines())
+               if event["reason"] == "build-script-executed"
+               for name, value in event["env"] if name == "JPREPROCESS_WORKDIR"]
+    if len(folders) != 1:
+        raise SystemExit("Expected one Japanese dictionary in the native build")
+    listing = "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(folders[0].iterdir()))
+    return hashlib.sha256(listing.encode()).hexdigest()
+
+
+def build_workers(command, env):
+    if build_and_hash_dictionary(command, env) == NAIST_JDIC:
+        return
+    # A restored OUT_DIR can prevent jpreprocess from renaming its download.
+    # Retry only that package with an empty output directory. A locally
+    # generated dictionary has different metadata and must never ship.
+    target = command[command.index("--target") + 1]
+    folder = command[command.index("--target-dir") + 1]
+    print("Japanese dictionary checksum mismatch. Rebuilding jpreprocess-naist-jdic.", file=sys.stderr)
+    subprocess.run(["cargo", "clean", "--locked", "--offline", "--target", target, "--target-dir", folder,
+                    "-p", "jpreprocess-naist-jdic", *(["--release"] if "--release" in command else [])],
+                   cwd=ROOT, env=env, check=True)
+    if build_and_hash_dictionary(command, env) != NAIST_JDIC:
+        raise SystemExit("Japanese dictionary checksum mismatch")
+
+
+def build(program, key):
+    """Build the app and every worker without tuning them for the build machine."""
+    target = NATIVE_TARGETS[key]
+    names = (program, *WORKERS)
+    build_workers(
         ["cargo", "build", "--release", "--locked", "--offline", "--target", target,
          "--target-dir", str(ROOT / "target"), *(flag for name in names for flag in ("--bin", name))],
-        cwd=ROOT, check=True,
         env={**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.0", "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
              "GGML_NATIVE": "OFF"},
     )
     release = ROOT / "target" / target / "release"
-    for name in names:
-        subprocess.run(["lipo", release / name, "-verify_arch", "arm64"], check=True)
-        subprocess.run(["codesign", "--verify", "--strict", release / name], check=True)
+    if key == "darwin-arm64":
+        for name in names:
+            subprocess.run(["lipo", release / name, "-verify_arch", "arm64"], check=True)
+            subprocess.run(["codesign", "--verify", "--strict", release / name], check=True)
     return release / program
 
 
-def reachable_packages(target, package="boubou"):
+def build_linux(folder):
+    binary = build("boubou", "linux-x64")
+    folder.mkdir()
+    for name in ("boubou", *WORKERS):
+        shutil.copy2(binary.with_name(name), folder / name)
+    # A Mac can assemble this archive too, but only a Linux host can query the CLI.
+    (folder / "models.txt").write_text(output(str(binary), "list") + "\n")
+    checksums(folder)
+
+
+def reachable_packages(target, package="boubou", *, features=()):
     """Cargo packages compiled into the binary for this target, other than Boubou itself."""
+    flags = ["--features", ",".join(features)] if features else []
+    # When assembling a Linux archive on a Mac, Cargo resolves build tools for the host.
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-                                 "--filter-platform", target))
-    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    programs = {package}
-    if target == NATIVE_TARGETS["darwin-arm64"]:
-        programs.update(MAC_WORKERS)
-    roots = [p["id"] for p in metadata["packages"] if p["name"] in programs and not p["source"]]
-    if len(roots) != len(programs):
-        raise SystemExit(f"Missing local program for {target}")
-    seen, pending = set(), roots
-    while pending:
-        node = pending.pop()
-        if node not in seen:
-            seen.add(node)
-            pending.extend(dep["pkg"] for dep in nodes[node]["deps"])
-    return [p for p in metadata["packages"] if p["id"] in seen and p["id"] not in metadata["workspace_members"]]
+                                 "--filter-platform", target, "--filter-platform", "host-tuple", *flags))
+    # Metadata also resolves feature combinations enabled only by tests.
+    # Ask Cargo for the normal and build edges of the packaged binaries.
+    programs = [arg for name in (package, *WORKERS) for arg in ("-p", name)]
+    tree = output("cargo", "tree", "--locked", "--offline", "--target", target,
+                  "--prefix", "none", "--edges", "normal,build", *programs, *flags)
+    selected = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip()}
+    packages = [p for p in metadata["packages"] if (p["name"], "v" + p["version"]) in selected]
+    if len(packages) != len(selected):
+        raise SystemExit(f"Missing or ambiguous Cargo package for {target}")
+    return [p for p in packages if p["id"] not in metadata["workspace_members"]]
 
 
 def pinned_notices():
@@ -113,6 +167,17 @@ def pinned_notices():
             yield name, expected, url, filename[0] if filename else Path(url).name
 
 
+def cargo_licenses(packages):
+    """A sibling crate can already carry the pinned text, as whisper-rs does for its sys crate."""
+    texts = {}
+    for package in packages:
+        path = Path(package["manifest_path"]).with_name("LICENSE")
+        if path.is_file():
+            data = path.read_bytes()
+            texts[hashlib.sha256(data).hexdigest()] = data
+    return texts
+
+
 def write_licenses(folder, packages):
     """Upstream and dependency license texts for one binary; returns BUILD.json's dependency list."""
     (folder / "licenses").mkdir()
@@ -120,7 +185,7 @@ def write_licenses(folder, packages):
         fetch_license(folder / "licenses" / filename, url, expected)
     dependencies = []
     notices = list(pinned_notices())
-    fetched = {}
+    fetched = cargo_licenses(packages)
     for package in packages:
         directory = Path(package["manifest_path"]).parent
         license_files = {
@@ -138,10 +203,12 @@ def write_licenses(folder, packages):
             if name == target.name:
                 text = target / filename
                 if expected in fetched:
-                    shutil.copyfile(fetched[expected], text)
+                    text.write_bytes(fetched[expected])
                 else:
                     fetch_license(text, url, expected)
-                    fetched[expected] = text
+                    fetched[expected] = text.read_bytes()
+        if not any(p.is_file() and p.stat().st_size for p in target.iterdir()):
+            raise ValueError(f"Missing offline notice for {target.name}")
         dependencies.append({
             "name": package["name"],
             "version": package["version"],
@@ -156,12 +223,14 @@ def write_licenses(folder, packages):
     return sorted(dependencies, key=lambda p: (p["name"], p["version"]))
 
 
+def inventory(files):
+    return "".join(f"{digest}  {path}\n" for path, digest in sorted(files.items())).encode()
+
+
 def checksums(folder):
     sums = folder / "SHA256SUMS"
-    files = sorted(p for p in folder.rglob("*") if p.is_file() and p != sums)
-    (folder / "SHA256SUMS").write_text(
-        "".join(f"{sha256(p)}  {p.relative_to(folder).as_posix()}\n" for p in files)
-    )
+    files = {p.relative_to(folder).as_posix(): sha256(p) for p in folder.rglob("*") if p.is_file() and p != sums}
+    sums.write_bytes(inventory(files))
 
 
 def finish_archive(path, destination):
@@ -189,29 +258,24 @@ def pack_native(folder, temporary, destination, name):
     return finish_archive(path, destination)
 
 
-def stage_platform(folder, key, executable, qwen):
+def stage_platform(folder, key, executable):
     folder.mkdir()
     target = NATIVE_TARGETS[key]
     shutil.copy2(executable, folder / "boubou")
     (folder / "boubou").chmod(0o755)
     shutil.copy2(ROOT / "LICENSE", folder / "LICENSE")
-    if qwen:
-        (folder / "qwen").mkdir()
-        for file in ["runtime.json", "models.json"]:
-            shutil.copyfile(qwen / file, folder / "qwen" / file)
-        ship_app(folder / "qwen", key)
     dependencies = write_licenses(folder, reachable_packages(target))
     (folder / "THIRD_PARTY_NOTICES.txt").write_text(
         "Third-party license texts are under licenses/. Dependency versions and declared licenses are in BUILD.json. BouBou downloads and verifies model weights on first use. Public distribution review remains pending.\n"
     )
     native = {}
-    if key == "darwin-arm64":
-        for name, field in MAC_WORKERS.items():
-            worker = folder / name
-            shutil.copy2(executable.with_name(name), worker)
-            worker.chmod(0o755)
-            native[field] = sha256(worker)
-        native["models"] = output(str(folder / "boubou"), "list").splitlines()
+    for name, field in WORKERS.items():
+        worker = folder / name
+        shutil.copy2(executable.with_name(name), worker)
+        worker.chmod(0o755)
+        native[field] = sha256(worker)
+    native["models"] = (output(str(folder / "boubou"), "list") if key == "darwin-arm64"
+                        else executable.with_name("models.txt").read_text()).splitlines()
     return {
         **native,
         "target": target,
@@ -229,27 +293,27 @@ def write_build(folder, build):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--qwen", type=Path, metavar="DIR",
-        help="include reviewed runtime.json and models.json from a Qwen candidate build",
-    )
-    parser.add_argument(
         "--linux", type=Path, metavar="DIR",
-        help="include an x86-64 Linux release build (DIR/boubou) and its Qwen manifests (DIR/qwen)",
+        help="include a Linux CLI and workers from --build-linux",
     )
+    parser.add_argument("--build-linux", type=Path, metavar="DIR",
+                        help="compile the Linux CLI and workers for packaging with --linux")
     args = parser.parse_args()
+    if args.build_linux:
+        if args.linux or (sys.platform, platform.machine()) != ("linux", "x86_64"):
+            parser.error("--build-linux requires Linux x86-64 and no other options")
+        return build_linux(args.build_linux)
     on_mac = sys.platform == "darwin" and platform.machine() == "arm64"
-    if not on_mac and (args.qwen or not args.linux):
+    if not on_mac and not args.linux:
         raise SystemExit("Build the Mac archive on an Apple Silicon Mac. Another computer takes --linux alone.")
-    if on_mac and not args.qwen:
-        parser.error("a Mac build requires --qwen")
     if output("git", "status", "--porcelain"):
         raise SystemExit(
             "Commit the reviewed packaging candidate before building its archive."
         )
     platforms = {}
     if on_mac:
-        binary = build_macos("boubou")
-        platforms["darwin-arm64"] = (binary, args.qwen)
+        binary = build("boubou", "darwin-arm64")
+        platforms["darwin-arm64"] = binary
     else:
         binary = args.linux / "boubou"
     version = output(str(binary), "--version").split()[1]
@@ -258,33 +322,17 @@ def main():
         raise SystemExit("Cargo and binary versions must match.")
     destination = ROOT / "target/dist" / source[:7]
     if args.linux:
-        platforms["linux-x64"] = (args.linux / "boubou", args.linux / "qwen")
+        platforms["linux-x64"] = args.linux / "boubou"
     if destination.exists():
         raise SystemExit(f"Candidate already exists; preserve its receipt: {destination}")
-    if args.qwen:
-        runtime = json.loads((args.qwen / "runtime.json").read_text())
-        # An archive leaves out the runner (about 650 MB); users download it on first pull.
-        if not str(runtime.get("url") or "").startswith("https://"):
-            raise SystemExit("Build the Qwen runner with --url; CLI candidates cannot carry it.")
-        runner = args.qwen / "runner.tar.gz"
-        if runner.stat().st_size != runtime["size"] or sha256(runner) != runtime["sha256"]:
-            raise SystemExit("Qwen archive does not match its release manifest")
     if args.linux:
-        with (args.linux / "boubou").open("rb") as executable:
-            header = executable.read(20)
-        # An ELF64 executable for x86-64 (e_machine 0x3E).
-        if header[:5] != b"\x7fELF\x02" or header[18:20] != b"\x3e\x00":
-            raise SystemExit("The Linux build must be an x86-64 executable.")
-        runtime = json.loads((args.linux / "qwen/runtime.json").read_text())
-        if not str(runtime.get("url") or "").startswith("https://"):
-            raise SystemExit("The Linux Qwen runner must be published at an HTTPS URL.")
-        # The Linux runner is rebuilt only when its sources change, so check it is current.
-        if runtime.get("sources_sha256") != sources_digest(TARGETS["Linux", "x86_64"]):
-            raise SystemExit(
-                "The published Linux runner is older than its sources. Rebuild and publish it "
-                "as engines/README.md describes."
-            )
-    build = {
+        for name in ("boubou", *WORKERS):
+            with (args.linux / name).open("rb") as executable:
+                header = executable.read(20)
+            # ELF64, x86-64 (e_machine 0x3E).
+            if header[:5] != b"\x7fELF\x02" or header[18:20] != b"\x3e\x00":
+                raise SystemExit(f"Expected an x86-64 Linux executable: {name}")
+    provenance = {
         "version": version,
         "channel": "development",
         "source_commit": source,
@@ -307,11 +355,11 @@ def main():
         staged = temporary / "output"
         staged.mkdir()
         packed = []
-        for key, (executable, qwen) in platforms.items():
+        for key, executable in platforms.items():
             folder = temporary / key
-            receipt = stage_platform(folder, key, executable, qwen)
+            receipt = stage_platform(folder, key, executable)
             toolchain = mac_build if key == "darwin-arm64" else cargo_lock
-            write_build(folder, {**build, **toolchain, **receipt})
+            write_build(folder, {**provenance, **toolchain, **receipt})
             packed.append(pack_native(folder, temporary, staged, native_name(version, key)))
         staged.rename(destination)
         for archive, checksum in packed:
