@@ -106,6 +106,46 @@ fn stop_precedes_every_unseen_record_and_the_original_press_cannot_be_rebound() 
 }
 
 #[test]
+fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
+    for order in ["session", "file", "stale_source"] {
+        let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+        c.arm();
+        c.hold(1, 30);
+        c.transcribe("Older.");
+        c.send(json!({"seq":2,"type":"record","user_text":"Keep this."}));
+        let mut words = json!({"seq":3,"type":"reply","response":{"user_text":"Newer."}});
+        let bare = json!({"seq":4,"type":"reply","response":{}});
+        if order == "session" {
+            c.send(words);
+            c.cut = 3;
+            c.send(bare);
+        } else {
+            if order == "stale_source" {
+                words["source"] = 1.into();
+            }
+            c.cut = 3;
+            c.write(&[words, bare]);
+            c.step();
+        }
+        let mail = c.count();
+        let saved = record(&mail, 2, "recorded");
+        assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
+        if order != "stale_source" {
+            assert!(
+                c.player.jobs.next().is_none(),
+                "{order} retargeted the old question"
+            );
+            assert_eq!(record(&mail, 4, "done")["field"], "input");
+            c.send(json!({"seq":5,"type":"reply","response":{"after":saved["position"]}}));
+        }
+        let (_, Work::Count(prompt)) = c.player.job() else {
+            panic!()
+        };
+        assert_eq!(prompt.messages[0]["content"], "Keep this.");
+    }
+}
+
+#[test]
 fn a_queued_guard_keeps_its_original_position_and_an_oversized_result_retires_once() {
     let mut c = Client::open(json!({"llm":LLM}));
     let initial = c.step()["state"]["position"].clone();

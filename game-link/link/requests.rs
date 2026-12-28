@@ -467,6 +467,11 @@ impl Binding {
             Err(error) => return reject(self, error),
         };
         if seq <= self.cut && matches!(request, Request::Press { .. } | Request::Reply { .. }) {
+            // The file may still own the new words when Stop arrives. Keep
+            // the same input barrier as Session, without reviving a cut press.
+            if user && matches!(request, Request::Reply { source: None, .. }) {
+                host.session().reject_user_input();
+            }
             self.cancelled(seq, now);
             return Ok(());
         }
