@@ -90,6 +90,10 @@ impl Recognizer {
         let mut text = Vec::new();
         let mut detected = None;
         for samples in windows {
+            // State creation and segment extraction can outlast the request.
+            if job.cancelled() {
+                return Ok((String::new(), None));
+            }
             let result = state.full(params.clone(), &samples);
             if job.cancelled() {
                 return Ok((String::new(), None));

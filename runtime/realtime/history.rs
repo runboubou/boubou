@@ -175,7 +175,8 @@ impl History {
         // A late offset can prove playback never started even if a previous
         // interruption (such as an ask timeout) cleared the estimate.
         playback.explicit_stop = true;
-        (playback.until? > Instant::now()).then_some(last.turn)
+        let queued = playback.until.is_some_and(|end| end > Instant::now());
+        (queued || text(&last.value).is_empty()).then_some(last.turn)
     }
 
     /// A late client position still takes precedence over this estimate.
@@ -217,8 +218,9 @@ impl History {
         let changed = *transcript != heard;
         let unplayed = heard.is_empty();
         *transcript = heard.into();
-        // A fast worker can finish the reply before playback even starts.
-        if latest && unplayed && (playback.explicit_stop || (stopped && until.is_some())) {
+        // A deliberate stop belongs to this item even if a new input
+        // arrived before its offset. Infer a stop only for the latest reply.
+        if unplayed && (playback.explicit_stop || (latest && stopped && until.is_some())) {
             let turn = item.turn;
             self.stop_request(turn);
         }

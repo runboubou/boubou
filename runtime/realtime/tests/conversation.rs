@@ -397,9 +397,13 @@ fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
             .until = Some(Instant::now());
         if let Some(event) = cancel {
             assert!(d.send(event).is_empty());
+            // The playback report can race the next question.
+            d.insert("next");
+            heard(&d, &item, 0);
+        } else {
+            heard(&d, &item, 0);
+            d.insert("next");
         }
-        heard(&d, &item, 0);
-        d.insert("next");
         let (_, p) = d.begin(json!({}));
         let messages = contents(&p);
         assert_eq!(messages.first(), Some(&"old"));
@@ -407,6 +411,40 @@ fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
         assert_eq!(messages.len(), if stopped { 3 } else { 2 });
         if stopped {
             assert!(messages[1].contains("cancelled"));
+        }
+    }
+}
+
+#[test]
+fn stopping_a_paused_reply_recounts_the_next_question_but_keeps_retries() {
+    use crate::audio::gaps::cancel;
+    for retry in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        d.insert("first");
+        let (g, _) = d.begin(json!({}));
+        let (voice, item) = d.read(&g, "Unheard.");
+        d.finish(&voice, ResultPart::Pcm(vec![7; 48000]));
+        done(&d.finish(&voice, ResultPart::Spoken), "completed");
+        d.send(cancel(false));
+        if !retry {
+            d.send(user("next"));
+        }
+        d.send(cancel(true));
+        if !retry {
+            assert!(d.count(20).is_empty());
+            find(&d.count(30), "conversation.item.created");
+        }
+        let (fresh, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        if retry {
+            assert_eq!(messages, ["first"]);
+        } else {
+            assert_eq!(messages.len(), 3);
+            assert!(messages[1].contains("cancelled"));
+        }
+        for _ in 0..2 {
+            heard(&d, &item, 0);
+            assert!(!fresh.load(Ordering::Acquire));
         }
     }
 }

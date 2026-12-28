@@ -603,6 +603,13 @@ impl State {
         };
         if let Some(turn) = turn {
             self.history.stop_request(turn);
+            // Even a paused reply with an already empty transcript can gain
+            // a cancellation note before the question being counted.
+            if let Some(p) = &mut self.preparing
+                && matches!(p.change, Change::Insert(_))
+            {
+                p.stale = true;
+            }
         }
     }
 
