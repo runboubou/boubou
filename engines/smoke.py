@@ -23,7 +23,9 @@ def reference(port, key, model, binding, *, valid_mp3=False):
     body += b"\r\n--voice--\r\n"
     error = json_response(port, "POST", "/v1/audio/speech", 503 if valid_mp3 else 400, key, body, headers)["error"]
     if valid_mp3:
-        require(error["code"] in ("missing_files", "runner_unavailable"), "compressed reference was not accepted")
+        # The worker pool checks host memory before looking for the offline model.
+        require(error["code"] in ("insufficient_capacity", "missing_files", "runner_unavailable"),
+                f"unexpected model preparation error for MP3: {error['code']}")
     else:
         require(error["code"] == "invalid_audio" and error["param"] == "file", "unexpected reference refusal")
 
