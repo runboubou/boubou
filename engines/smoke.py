@@ -56,6 +56,9 @@ def probe(executable):
             models = json_response(port, "GET", "/v1/models", 200, key)
             ids = [model["id"] for model in models["data"]]
             require("earshot:1.2" in ids and "whisper-base" in ids, "missing native models")
+            require(any(binding.get("reference_language_codes") for model in models["data"]
+                        for binding in model["operations"].get("speech", {}).get("backends", [])),
+                    "no reference models available")
             for model in models["data"]:
                 voices(port, key, model)
             capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)

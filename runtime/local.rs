@@ -1,6 +1,4 @@
 //! One inference host for direct calls, Server and Game Link.
-#[cfg(feature = "test-support")]
-use crate::workers::Server;
 use crate::{
     models::{catalog::Model, install},
     workers::pool::{Pool, Unavailable},
@@ -33,21 +31,6 @@ impl Runtime {
                 files: Arc::new(install::Inventory::new(cache, offline)),
             },
         }
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn with_workers(cache: &Path, workers: Vec<(Model, Server)>) -> Self {
-        let mut runtime = Self::new(cache, true);
-        runtime.ops.pool = Arc::new(Pool::new(u64::MAX));
-        for (model, worker) in workers {
-            runtime
-                .ops
-                .pool
-                .acquire(model, 0, || Ok(worker))
-                .unwrap()
-                .release();
-        }
-        runtime
     }
 
     /// Downloaded bytes are progress only. Readiness requires verified

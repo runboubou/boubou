@@ -115,7 +115,7 @@ pub(super) fn private(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn random_key() -> Result<String> {
+fn random_key() -> Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(boubou_runtime::assets::hex(&bytes))

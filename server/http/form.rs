@@ -35,12 +35,13 @@ pub(super) fn content_type(header: &str) -> Option<Content<'_>> {
 pub(super) fn parse<'a>(boundary: &str, body: &'a [u8]) -> Result<Form<'a>, &'a str> {
     let delimiter = format!("\r\n--{boundary}");
     let delimiter = delimiter.as_bytes();
-    let mut rest = body.strip_prefix(&delimiter[2..]).ok_or("file")?;
+    let mut rest = body.strip_prefix(&delimiter[2..]).ok_or("body")?;
     let (mut file, mut fields) = (None, HashMap::new());
     while let Some(part) = rest.strip_prefix(b"\r\n") {
-        let end = find(part, delimiter).ok_or("file")?;
-        rest = &part[end + delimiter.len()..];
-        let (name, content) = field(&part[..end]).ok_or("file")?;
+        let (name, data) = field(part).ok_or("body")?;
+        let end = find(data, delimiter).ok_or(name)?;
+        let content = &data[..end];
+        rest = &data[end + delimiter.len()..];
         let repeated = if name == "file" {
             file.replace(content).is_some()
         } else {
@@ -52,7 +53,7 @@ pub(super) fn parse<'a>(boundary: &str, body: &'a [u8]) -> Result<Form<'a>, &'a 
         }
     }
     if rest != b"--" && rest != b"--\r\n" {
-        return Err("file");
+        return Err("body");
     }
     Ok(Form {
         file: file.ok_or("file")?,
@@ -128,11 +129,12 @@ fn split(header: &str) -> Option<(&str, Vec<(String, &str)>)> {
             }
             None => {
                 let end = after.find(';').unwrap_or(after.len());
-                let value = after[..end].trim_end();
-                if !token(value) {
+                let param = after[..end].trim_end();
+                // Preserve clients that send an unquoted filename with spaces.
+                if !value.trim().eq_ignore_ascii_case("form-data") && !token(param) {
                     return None;
                 }
-                (value, &after[end..])
+                (param, &after[end..])
             }
         };
         if !token(&name) || params.iter().any(|(n, _)| *n == name) {
@@ -258,6 +260,10 @@ mod tests {
         ] {
             assert!(form(content_type, body.as_bytes()).is_none(), "{body:?}");
         }
+        assert_eq!(
+            parse("XyZ", format!("{file}{model}").as_bytes()).err(),
+            Some("model")
+        );
         let mut text = file.into_bytes();
         text.extend_from_slice(
             b"--XyZ\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n\xff\r\n--XyZ--",

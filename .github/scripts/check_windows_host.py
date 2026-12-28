@@ -20,7 +20,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engines"))
 import smoke_speech_api as speech
 import smoke_transcription_api as api
-from smoke import registration
+from smoke import reference
 from smoke_transcription_api import require
 
 WHISPER = "whisper-base"
@@ -164,9 +164,10 @@ def main():
                 models = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
                 readers = [(model["id"], binding) for model in models
                            for binding in model["operations"].get("speech", {}).get("backends", [])
-                           if binding.get("voice_registration")]
+                           if binding.get("reference_language_codes")]
                 require(readers, "no reference voices available")
-                registration(port, key, readers)
+                for model, binding in readers:
+                    reference(port, key, model, binding)
                 other = subprocess.run([exe, "--cache-dir", cache, "serve", "--port", str(port), "--offline"],
                                        capture_output=True, timeout=15)
                 require(other.returncode == 1, "second server did not reject the occupied port")

@@ -221,7 +221,7 @@ esac
         cwd, home = self.work / "unrelated", self.work / "home"
         cwd.mkdir()
         home.mkdir()
-        env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(home / "cache"), "BOUBOU_VOICES_DIR": str(home / "voices")}
+        env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(home / "cache")}
         smoke.check_cli(root / "boubou", cwd, env, VERSION, MODELS)
         moved = root.rename(self.work / "BouBou déplacé 原生")
         smoke.check_cli(moved / "boubou", cwd, env, VERSION, MODELS)

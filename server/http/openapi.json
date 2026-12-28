@@ -354,6 +354,11 @@
             "multipart/form-data": {
               "schema": {
                 "$ref": "#/components/schemas/ReferenceSpeechRequest"
+              },
+              "encoding": {
+                "file": {
+                  "contentType": "audio/wav"
+                }
               }
             }
           }
@@ -1453,9 +1458,8 @@
             "$ref": "#/components/schemas/SpeechRequest/properties/stream_format"
           },
           "speed": {
-            "type": "number",
-            "const": 1,
-            "default": 1,
+            "type": "string",
+            "default": "1",
             "description": "Send a number equal to 1 as UTF-8 text."
           },
           "instructions": {
@@ -2408,5 +2412,5 @@
       "name": "Realtime"
     }
   ],
-  "x-boubou-keyless": "On macOS and Linux a local native app may omit the key or send exactly Authorization: Bearer unused unless --require-key was set. The peer and socket must both be loopback, with one Host of localhost or a loopback IP at the listener port. Origin, Sec-Fetch-* or forwarding headers require a key. Private voices always require authentication."
+  "x-boubou-keyless": "On macOS and Linux a local native app may omit the key or send exactly Authorization: Bearer unused unless --require-key was set. The peer and socket must both be loopback, with one Host of localhost or a loopback IP at the listener port. Origin, Sec-Fetch-* or forwarding headers require a key."
 }

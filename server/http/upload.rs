@@ -376,6 +376,20 @@ mod tests {
                 Refusal::BodyTooLarge,
             ),
             (
+                SPEECH,
+                "Transfer-Encoding: chunked\r\n",
+                "10000\r\n",
+                false,
+                Refusal::Framing,
+            ),
+            (
+                SPEECH,
+                "Transfer-Encoding: chunked\r\n",
+                "10001\r\n",
+                false,
+                Refusal::BodyTooLarge,
+            ),
+            (
                 TRANSCRIPTIONS,
                 "Transfer-Encoding: chunked\r\n",
                 "1A00001\r\n",

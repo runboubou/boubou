@@ -1,5 +1,4 @@
 //! Languages and voice metadata.
-pub use crate::platform::memory;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Download<'a> {

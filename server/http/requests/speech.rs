@@ -91,7 +91,7 @@ impl Request<'_, '_> {
                 "stream" => matches!(value, "true" | "false"),
                 "response_format" => matches!(value, "wav" | "pcm"),
                 "stream_format" => value == "audio",
-                "speed" => value.parse::<f64>() == Ok(catalog::Speech::SPEED.into()),
+                "speed" => value.trim().parse::<f64>() == Ok(catalog::Speech::SPEED.into()),
                 "instructions" => value.trim().is_empty(),
                 _ => false,
             };

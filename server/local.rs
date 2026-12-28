@@ -118,7 +118,7 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
     attend(&door, &runtime, stopped)
 }
 
-pub(crate) fn attend(door: &Door, runtime: &Runtime, stopped: &AtomicBool) -> Result<()> {
+fn attend(door: &Door, runtime: &Runtime, stopped: &AtomicBool) -> Result<()> {
     let mut last = Instant::now();
     door.wait(stopped, || {
         if last.elapsed() >= Duration::from_secs(10) {

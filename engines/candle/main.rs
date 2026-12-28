@@ -257,15 +257,23 @@ fn voxcpm([config, model, tokenizer, vae]: [PathBuf; 4]) -> Result<()> {
             if cancelled() {
                 return Ok(());
             }
-            let result = reader.generate(text, Some(&prompt), &options, &cancelled, |block| {
-                if !block.iter().all(|s| s.is_finite()) {
-                    candle_core::bail!("Invalid VoxCPM2 samples");
-                }
-                converter.push(block, &mut pcm);
-                speech::pcm(job, &pcm).map_err(candle_core::Error::wrap)?;
-                pcm.clear();
-                Ok(())
-            })?;
+            // VoxCPM tokenizes transcript + passage as one string. Keep the
+            // first word of each passage separate from the last reference word.
+            let result = reader.generate(
+                &format!(" {text}"),
+                Some(&prompt),
+                &options,
+                &cancelled,
+                |block| {
+                    if !block.iter().all(|s| s.is_finite()) {
+                        candle_core::bail!("Invalid VoxCPM2 samples");
+                    }
+                    converter.push(block, &mut pcm);
+                    speech::pcm(job, &pcm).map_err(candle_core::Error::wrap)?;
+                    pcm.clear();
+                    Ok(())
+                },
+            )?;
             match result {
                 vox::Outcome::Truncated => bail!("VoxCPM2 reached its frame limit"),
                 vox::Outcome::Cancelled => return Ok(()),

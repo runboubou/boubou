@@ -845,13 +845,10 @@ fn answer(
     let method = parsed.method.unwrap_or_default();
     let target = parsed.path.unwrap_or_default();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let header = |name: &str| {
-        parsed
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-    };
-    let page = header("Origin").is_some();
+    let page = parsed
+        .headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("Origin"));
     if path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
         let head_only = method == "HEAD";

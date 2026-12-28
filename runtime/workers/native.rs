@@ -457,7 +457,7 @@ impl<'a> Job<'a> {
                 } else if let Err(e) = check() {
                     // A reference worker never returns to the pool. Drop its lease
                     // immediately, without waiting for a reset or losing the stop reason.
-                    if matches!(lease.model, Model::Reference(_)) {
+                    if !lease.reusable() {
                         return Err(e);
                     }
                     let mut control = socket;

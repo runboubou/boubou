@@ -43,6 +43,12 @@ pub fn responding() -> Result<bool> {
         }
         let mut input = vec![0; size as usize];
         pipe.read_exact(&mut input)?;
+        if input.starts_with(b"[") {
+            let (head, wav) = input.split_at(input.iter().position(|&b| b == 0).unwrap());
+            let (text, language, words): (String, String, String) = serde_json::from_slice(head)?;
+            ensure!(language == "en" && words == "Hello." && wav.starts_with(b"\0RIFF"));
+            input = text.into_bytes();
+        }
         if input == b"no audio" {
             pipe.write_all(&header(job, END))?;
             pipe.write_all(&header(job, IDLE))?;

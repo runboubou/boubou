@@ -19,7 +19,6 @@ anyhow.workspace = true
 earshot = "1.2"
 hound.workspace = true
 dirs.workspace = true
-base64.workspace = true
 fs2.workspace = true
 reqwest.workspace = true
 serde.workspace = true

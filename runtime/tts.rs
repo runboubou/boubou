@@ -74,19 +74,14 @@ fn check_recording(wav: &[u8]) -> Result<()> {
         wav.len() <= crate::audio::MAX_INPUT_BYTES,
         "WAV exceeds 25 MiB"
     );
-    let mut samples = hound::WavReader::new(wav)
-        .context("Boubou cannot read this WAV file. Export it again as a 16-bit WAV.")?;
+    let mut samples = hound::WavReader::new(wav)?;
     // The source rate bounds the resampling filter width. Duration bounds output samples.
     let spec = samples.spec();
     crate::audio::validate_rate(spec.sample_rate)?;
     crate::audio::validate_channels(usize::from(spec.channels))?;
     let seconds = f64::from(samples.duration()) / f64::from(spec.sample_rate);
-    ensure!(
-        (3.0..=30.0).contains(&seconds),
-        "It lasts {seconds:.0} s. Give 3 to 30 seconds of one voice."
-    );
-    const INVALID: &str =
-        "Incomplete or invalid WAV. Restore the complete recording and try again.";
+    const INVALID: &str = "Invalid reference WAV";
+    ensure!((3.0..=30.0).contains(&seconds), INVALID);
     // Hound stops at the first data chunk. Check the entire container, including
     // trailing metadata, and compare the declared frame size with what it decodes.
     let mut rest = wav;

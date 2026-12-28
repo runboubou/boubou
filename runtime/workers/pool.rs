@@ -49,7 +49,7 @@ impl std::error::Error for Unavailable {}
 
 pub struct Lease<'a> {
     pool: &'a Pool,
-    pub(super) model: Model,
+    model: Model,
     worker: Option<Server>,
     pub(super) fresh: bool,
 }
@@ -59,6 +59,27 @@ fn same_binding(a: Model, b: Model) -> bool {
     match (a, b) {
         (Model::Speech(a), Model::Speech(b)) => a.model == b.model && a.backend == b.backend,
         _ => a == b,
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl crate::Runtime {
+    /// Supply a worker for its first job without simulating a previous successful request.
+    pub fn with_workers(cache: &std::path::Path, workers: Vec<(Model, Server)>) -> Self {
+        let mut runtime = Self::new(cache, true);
+        let mut pool = Pool::new(u64::MAX);
+        for (model, worker) in workers {
+            pool.entries.get_mut().unwrap().insert(
+                model,
+                Entry {
+                    idle: Some((worker, Instant::now())),
+                    loaded: true,
+                    ..Entry::default()
+                },
+            );
+        }
+        runtime.ops.pool = pool.into();
+        runtime
     }
 }
 
@@ -301,9 +322,13 @@ impl Lease<'_> {
         }
     }
 
+    pub(super) fn reusable(&self) -> bool {
+        !matches!(self.model, Model::Reference(_))
+    }
+
     /// Only a worker that has confirmed idle may return to the pool.
     pub fn release(mut self) {
-        if matches!(self.model, Model::Reference(_)) {
+        if !self.reusable() {
             return;
         }
         let mut entries = self.pool.entries.lock().unwrap();
