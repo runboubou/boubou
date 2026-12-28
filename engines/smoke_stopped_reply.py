@@ -144,8 +144,7 @@ class Talk:
     def stop(self, reply):
         """Stop the player and the reply, report what was heard, and return that sound."""
         heard = left = reply.played()
-        if reply.status is None:
-            self.send("response.cancel")
+        self.send("response.cancel", stopped=True)
         reported = set()
         while True:
             for item, size in reply.items.items():

@@ -204,16 +204,19 @@ the first turn. An invalid update leaves the previous settings in effect.
   base64 PCM16. Pocket can start on a sentence while Qwen continues. On
   `input_audio_buffer.speech_started` with interruption enabled, stop the
   player and discard its queue. For an explicit stop, clear the player
-  and send `response.cancel` for any active reply. For each stopped item, send
+  and send `response.cancel` with `stopped: true` and no `response_id`.
+  Do this even after `response.done` if audio is still queued. Specifying
+  a response ID cancels only that response. For each stopped item, send
   `conversation.item.truncate` with `item_id`, `content_index: 0` and the
   actual `audio_end_ms`, including zero for unplayed items. A correction
-  can follow cancellation. Within a sentence, the last whole word is an
-  estimate. Committed user input survives cancellation. If the user stops
+  can follow cancellation. Once another item has arrived, a position
+  alone updates the heard prefix without marking the request cancelled.
+  Within a sentence, the last whole word is an estimate. Committed user
+  input survives cancellation. If the user stops
   a spoken reply before hearing a word, the next question carries a note
   that the previous request was cancelled. A direct retry skips the note.
-  While the user is speaking, cancellation defaults to a continuation.
-  Use `stopped: true` on `response.cancel` for a deliberate stop during
-  speech, or `stopped: false` to cancel without marking the request.
+  Use `stopped: false` to cancel without marking the request. This is the
+  default while the user is speaking.
 - **Use tools.** Supply function definitions in `session.tools` alongside
   instructions and voice. Set `tool_choice` to `"auto"`, `"none"`,
   `"required"` or a named function. Act only on calls from a completed

@@ -367,6 +367,50 @@ fn an_explicit_retry_after_a_stop_answers_the_original_request() {
 }
 
 #[test]
+fn stopping_during_the_prompt_count_marks_only_a_spoken_history_reply() {
+    for (mode, options, stopped, marked) in [
+        (Mode::Public, json!({}), true, true),
+        (Mode::Game, json!({}), true, true),
+        (Mode::Game, json!({}), false, false),
+        (
+            Mode::Public,
+            json!({"output_modalities":["text"]}),
+            true,
+            false,
+        ),
+        (Mode::Public, json!({"conversation":"none"}), true, false),
+        (
+            Mode::Public,
+            json!({"input":[user("other")["item"]]}),
+            true,
+            false,
+        ),
+    ] {
+        let d = Driver::new(mode, all());
+        d.insert("first");
+        d.send(json!({"type":"response.create","event_id":"pending","response":options}));
+        let (count, _) = d.job();
+        let events = d.send(crate::audio::gaps::cancel(stopped));
+        if mode == Mode::Game {
+            let error = &find(&events, "error")["error"];
+            assert_eq!(error["code"], "response_cancelled");
+            assert_eq!(error["event_id"], "pending");
+            d.send(json!({"type":"boubou.link.end_turn"}));
+        } else {
+            assert!(events.is_empty());
+        }
+        assert!(count.load(Ordering::Acquire));
+        assert!(d.finish(&count, ResultPart::Count(Some(20))).is_empty());
+        d.idle();
+        d.insert("next");
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(messages.len(), if marked { 3 } else { 2 });
+        assert_eq!(messages[1].contains("cancelled"), marked);
+    }
+}
+
+#[test]
 fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
     for (mode, cancel, stopped) in [
         (Mode::Public, None, true),

@@ -165,6 +165,10 @@ struct Recognition {
     reply: ReplyMode,
 }
 
+fn uses_history(response: &Value) -> bool {
+    response.get("input").is_none() && response["conversation"] != "none"
+}
+
 enum Change {
     Settings,
     Insert(Item),
@@ -633,9 +637,14 @@ impl State {
         if let Some(prep) = self
             .preparing
             .take_if(|p| matches!(p.change, Change::Reply { .. }))
-            && self.mode == Mode::Game
         {
-            self.error(&prep.event, "response_cancelled", "response");
+            // The question is committed even before response.created.
+            if stopped && prep.settings.audio && uses_history(&prep.event["response"]) {
+                self.history.stop_request(self.history.turn);
+            }
+            if self.mode == Mode::Game {
+                self.error(&prep.event, "response_cancelled", "response");
+            }
         }
         self.cancel_reply();
         if changed {
@@ -889,8 +898,7 @@ impl State {
                 if let Some(code) = self
                     .failed_input
                     .or((!self.failed_outputs.is_empty()).then_some("invalid_conversation_item"))
-                    && event["response"].get("input").is_none()
-                    && event["response"]["conversation"] != "none"
+                    && uses_history(&event["response"])
                 {
                     self.error(&event, code, "input");
                 } else if self.reply.is_some() {
@@ -1155,8 +1163,7 @@ impl State {
             _ => true,
         };
         if !fits {
-            let inherited = event["response"].get("input").is_none()
-                && event["response"]["conversation"] != "none";
+            let inherited = uses_history(&event["response"]);
             if inherited
                 && settings.trim
                 && (self.mode == Mode::Game || !matches!(change, Change::Settings))

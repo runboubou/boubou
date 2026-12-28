@@ -157,7 +157,7 @@ impl State {
             options["metadata"].clone(),
             (options["conversation"] != "none").then_some(self.history.turn),
         );
-        reply.uses_history &= options.get("input").is_none();
+        reply.uses_history = uses_history(options);
         reply.generation = Some(self.jobs.submit(Work::Generate(prompt))?);
         if reply.turn.is_some() {
             self.history.turn += 1;
