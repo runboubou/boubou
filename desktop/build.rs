@@ -24,14 +24,30 @@ fn main() {
             format!("/MANIFESTINPUT:{}", manifest.display()),
         ] {
             println!("cargo:rustc-link-arg-bin=boubou-desktop={option}");
+            println!("cargo:rustc-link-arg-examples={option}");
         }
         // The icon Explorer, the Start menu and Installed apps show.
         println!("cargo:rerun-if-changed=windows/boubou.ico");
         let ico = fs::read("windows/boubou.ico").expect("The icon is readable");
         let icon = output.join("boubou.res");
         fs::write(&icon, icon_resource(&ico)).expect("OUT_DIR is writable");
+        println!("cargo:rustc-link-arg-examples={}", icon.display());
         for program in ["boubou-desktop", "boubou-setup"] {
             println!("cargo:rustc-link-arg-bin={program}={}", icon.display());
+        }
+    }
+    if system == "macos" {
+        // Only the review example links its AppKit views. Clang accepts the source directly.
+        let preview = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets it"))
+            .join("examples/menu/menu.m");
+        println!("cargo:rerun-if-changed={}", preview.display());
+        for arg in [
+            "-fobjc-arc",
+            preview.to_str().unwrap(),
+            "-framework",
+            "AppKit",
+        ] {
+            println!("cargo:rustc-link-arg-examples={arg}");
         }
     }
     if system != "macos" || env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {

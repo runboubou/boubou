@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>BouBou Desktop</title>
+<link rel="icon" href="../../windows/boubou.ico">
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100svh;display:grid;place-items:center;background:#f8f9fb;color:#15191e;font:15px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+button,a{border:0;background:none;text-decoration:none;font:inherit;color:inherit;cursor:pointer;padding:0}
+:focus-visible{outline:3px solid #2171db;outline-offset:2px}
+[hidden]{display:none!important}
+main{width:min(1064px,calc(100% - 88px));padding:25px 0 40px}
+header,.brand,.taskbar,.heading,.line,.item,.actions{display:flex;align-items:center}
+header,.heading{justify-content:space-between}
+header{gap:20px}
+.brand{gap:10px;letter-spacing:-.7px;font-size:22px;font-weight:670}
+.brand img{width:34px;height:34px}
+.windows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:19px}
+h2{font-size:14px;font-weight:550;color:#5c6370;margin:0 0 10px 1px}
+.screen{height:clamp(354px,42vh,382px);position:relative;isolation:isolate;border-radius:18px;overflow:hidden;box-shadow:0 0 0 1px #1a304018,0 7px 22px #192e4c08}
+.mac{background:linear-gradient(140deg,#badfe4 0%,#8fcbd7 35%,#489ebe 64%,#1c6598 100%)}
+.win{background:linear-gradient(130deg,#deeafa,#b8d4f7 55%,#ecf3ff)}
+.scene{position:absolute;inset:0;width:100%;height:100%;z-index:-1}
+.taskbar{position:absolute;right:0;left:0;justify-content:flex-end;gap:15px;font-size:13px;color:#182434;font-weight:520;height:34px;top:0;padding:0 16px;background:#eef6facc;backdrop-filter:blur(18px)}
+.win .taskbar{top:auto;bottom:0;height:49px;gap:11px;background:#eff5ffea;border-top:1px solid #ffffffa6;font-size:12px}
+.taskbar svg{width:17px;height:17px;display:block;flex-shrink:0}
+.taskbar .battery{width:24px}
+.taskbar .bird{width:34px;height:28px;display:grid;place-items:center;border-radius:7px}
+.win .bird{height:35px;width:32px;border-radius:5px}
+.bird img{width:19px;height:19px}
+.bird[aria-expanded=true],.bird:hover{background:#14254317}
+
+.screen{container-type:inline-size}
+.menu,.confirm{--rule:#1c33421f;--text:#16191d;--quiet:#536070;--green:#17ac63;--blue:#106bd6;
+  color:var(--text);background:#fafcfdf5;border:1px solid #ffffffc9;border-radius:15px;
+  box-shadow:0 12px 42px #0c24422e,0 2px 7px #0a20321a,0 0 0 .5px #172d4326;
+  backdrop-filter:blur(30px) saturate(1.25);
+  font-size:14px;letter-spacing:-.16px}
+.menu,.inPlace .confirm{position:absolute;top:41px;right:14px;width:min(306px,calc(100% - 28px));padding:6px}
+.win .menu,.win .confirm{background:#f9fbfff7;border-radius:10px;letter-spacing:0}
+.win>.menu,.win .inPlace .confirm{top:auto;bottom:56px}
+.heading{padding:0 10px;height:36px}
+.heading b,.confirm b{font-size:16px;letter-spacing:-.42px;font-weight:670}
+.ready{display:flex;gap:6px;align-items:center;font-size:13px;letter-spacing:0;font-weight:560;color:#0e854b}
+.ready:before,.dot{content:"";width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:inset 0 0 0 .5px #07673730;flex:none}
+.dot{margin-left:auto;margin-right:4px}
+.live{box-shadow:0 0 0 3px #16b46923}
+.activities,.options{border-block:1px solid var(--rule);margin:3px 9px 5px;padding:5px 0}
+.line,.item{height:32px;gap:10px}
+.line{padding-inline:1px}
+.line>span:first-of-type{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.size,.keys{margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--quiet);font-size:12.5px;letter-spacing:0}
+.retry{display:flex;gap:6px;align-items:center;margin-left:auto;color:#ba282c;font-size:12.5px;font-weight:520;padding:5px 4px}
+.retry:after{content:"";border:2px solid #d74949;background:#fff;border-radius:50%;width:5px;height:5px}
+.retry:hover{text-decoration:underline}
+.transfer{display:flex;gap:10px;justify-content:flex-end;align-items:center;padding:0 1px;margin-top:-3px;min-height:25px}
+.track{flex:1;height:4px;background:#d8e0ea;border-radius:10px;overflow:hidden}
+.track i{display:block;height:100%;background:#1677ea;width:27.907%;border-radius:inherit}
+.paused .track i{background:#8496a9}
+.pause{display:grid;place-items:center;margin-right:-6px;border-radius:6px;min-width:28px;height:26px;font-size:13px;color:var(--blue)}
+.pause svg{width:17px;height:17px}
+.pause span{padding-inline:6px}
+.pause:hover{background:#0b73e512}
+.transfer:not(.paused) .play,.paused .stop{display:none}
+.item{width:100%;padding:0 10px;border-radius:7px;white-space:nowrap}
+.arrow,.sub svg{margin-left:auto;width:14px;height:14px}
+.arrow{color:#61707e;margin-right:1px}
+.item:hover,.item:focus-visible{background:#126be7;color:#fff}
+.win .item:hover,.win .item:focus-visible{background:#162f5e10;color:var(--text)}
+.item:is(:hover,:focus-visible) :is(.keys,.arrow){color:inherit}
+.keys{letter-spacing:.2px}
+.sub{z-index:1;position:absolute;width:190px;right:min(calc(100% - 4px),calc(100cqw - 216px));top:auto;bottom:7px;border-radius:11px;background:#fafcffff}
+.sub .item{font-size:13px;justify-content:space-between}
+.sub .item[aria-checked=false] svg{visibility:hidden}
+.sub hr{margin:4px 9px;border:none;border-top:1px solid var(--rule)}
+.closed{position:absolute;inset:0;margin:auto;width:max-content;height:38px;padding:0 16px;background:white;border-radius:9px;box-shadow:0 4px 18px #17334f22}
+.cleanup .heading b{font-size:15px;letter-spacing:-.22px}
+.options{margin:2px 4px 0;padding:5px 0}
+.options label{display:flex;align-items:center;gap:8px;height:34px;border-radius:6px;padding:0 7px;cursor:pointer}
+.options label:hover{background:#0b496f0b}
+.options label:has(:checked){background:#0b77e912}
+.options label:has(:checked) .size{color:#075dad}
+.options small{margin-left:-3px;font-size:12px;color:var(--quiet);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.options input{appearance:none;border-radius:4px;margin:0 2px 0 0;border:1px solid #a3aab3;background:#ffffffae;flex:none;width:15px;height:15px;cursor:pointer;box-shadow:0 .5px 1px #1e375a16}
+.options input:checked{background:var(--blue);border-color:var(--blue)}
+.options input:checked:after{content:"";display:block;width:4px;height:8px;border:solid white;border-width:0 1.7px 1.7px 0;transform:translate(4.2px,1px) rotate(45deg)}
+.actions,.confirm div{display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.actions{padding:9px 5px 4px}
+.actions button,.confirm button{font-size:13px;font-weight:510;letter-spacing:0;line-height:28px;text-align:center;border-radius:7px;min-width:80px;padding:0 12px;background:#e7ebf0}
+.win .actions button,.win .confirm button{border-radius:5px}
+.actions button:hover,.confirm button:hover{background:#d9dfe6}
+.actions .remove{font-variant-numeric:tabular-nums;min-width:138px}
+.actions .remove:enabled,.confirm .yes{color:#b9202b;background:#fae6e6}
+.actions .remove:enabled:hover,.confirm .yes:hover{background:#c22c35;color:white}
+.actions .remove:disabled{color:#737b85;background:#e9edf1;cursor:default}
+.prompt{position:absolute;inset:0;display:grid;place-items:center;background:#1e31431f;z-index:3}
+.confirm{width:min(308px,calc(100% - 24px));padding:17px}
+.prompt.inPlace{background:none}
+.inPlace .confirm{padding:14px 14px 11px}
+.inPlace .confirm b{font-size:15px}
+.inPlace .confirm .yes{min-width:138px}
+.confirm p{font-size:13px;color:#454e58;margin:7px 0 15px;line-height:1.45}
+@media(max-width:850px){main{width:calc(100% - 36px)}.windows{gap:14px}}
+@media(max-width:680px){main{width:min(470px,calc(100% - 30px));padding:18px 0}.windows{grid-template-columns:1fr;gap:16px;margin-top:18px}.brand{font-size:20px}.screen{height:332px}h2{margin-bottom:6px}}
+@container(max-width:330px){.menu,.inPlace .confirm{right:9px;width:calc(100% - 18px)}.menu.sub{width:190px;right:calc(100cqw - 208px)}.line,.item,.options label{font-size:13px;gap:7px}.options small{font-size:11px}.size{font-size:12px}}
+
+
+</style>
+</head>
+<body>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<symbol id="wifi" viewBox="0 0 20 20"><path d="M1.3 7q8.7-7 17.4 0M4.3 10.3q5.7-4.8 11.4 0M7.1 13.5q2.9-2.4 5.8 0" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="16.2" r="1.25" fill="currentColor"/></symbol>
+<symbol id="power" viewBox="0 0 26 15"><rect x="1" y="1.5" width="21" height="12" rx="3" stroke="currentColor" opacity=".7" fill="none"/><rect x="3" y="3.5" width="15" height="8" rx="1.5" fill="currentColor"/><path d="M24 5v5q3-2.5 0-5" fill="currentColor"/></symbol>
+<symbol id="right" viewBox="0 0 16 16"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</defs></svg>
+<main>
+<header>
+<div class="brand"><img src="../../windows/boubou.ico" alt="">BouBou Desktop</div>
+</header>
+<div class="windows">
+<section><h2>macOS</h2>
+<div class="screen mac">
+<svg class="scene" viewBox="0 0 520 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<defs>
+<linearGradient id="a" x1="0" y1="0" x2=".65" y2="1"><stop stop-color="#ffecd0"/><stop offset=".45" stop-color="#ffc996"/><stop offset=".8" stop-color="#f39d92"/><stop offset="1" stop-color="#da84ac"/></linearGradient>
+<linearGradient id="b" x1=".3" y1="0" x2=".5" y2="1"><stop stop-color="#a9e3dd"/><stop offset=".36" stop-color="#5bbcc1"/><stop offset="1" stop-color="#227f9e"/></linearGradient>
+<linearGradient id="c" x1="0" y1=".2" x2=".25" y2="1"><stop stop-color="#7fd1cf"/><stop offset=".55" stop-color="#2287a5"/><stop offset="1" stop-color="#134980"/></linearGradient>
+<linearGradient id="d" x2=".8" y2=".4"><stop stop-color="#216697"/><stop offset="1" stop-color="#102e65"/></linearGradient></defs>
+<path d="M0 0H520V380H0Z" fill="url(#a)"/>
+<path d="M0 258C200 246 231 49 520 84V380H0Z" fill="url(#b)"/>
+<path d="M0 176C182 202 174 371 520 204V380H0Z" fill="url(#c)"/>
+<path d="M0 388C150 279 257 367 520 145V380H0Z" fill="url(#d)"/>
+</svg>
+<div class="taskbar"><button class="bird" aria-expanded="true" aria-label="BouBou menu on macOS"><img src="../../windows/boubou.ico" alt=""></button>
+<svg class="battery"><use href="#power"/></svg><svg><use href="#wifi"/></svg>
+<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/></svg>
+<svg viewBox="0 0 20 20"><rect x="1" y="2" width="18" height="7" rx="3.5" fill="currentColor"/><circle cx="5" cy="5.5" r="2" fill="white"/><rect x="1.6" y="11.6" width="16.8" height="5.8" rx="3" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="15" cy="14.5" r="1.8" fill="currentColor"/></svg>
+<time>9:41 AM</time></div>
+</div></section>
+<section><h2>Windows</h2><div class="screen win">
+<svg class="scene" viewBox="0 0 520 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<defs>
+<linearGradient id="w" x1="0" y1="0" x2="1" y2=".3"><stop stop-color="#245fc7"/><stop offset=".33" stop-color="#71c1ff"/><stop offset=".73" stop-color="#2359d4"/><stop offset="1" stop-color="#123990"/></linearGradient>
+<linearGradient id="e" x1=".05" y1=".4" x2=".95" y2=".65"><stop stop-color="#93d4ff"/><stop offset=".26" stop-color="#4c9fff"/><stop offset=".5" stop-color="#1462da"/><stop offset=".91" stop-color="#16389e"/></linearGradient>
+<linearGradient id="f" x1="0" y1=".05" x2=".5" y2=".9"><stop stop-color="#96d9ff"/><stop offset=".4" stop-color="#2586fd"/><stop offset="1" stop-color="#062296"/></linearGradient></defs>
+<path d="M-30 385 C145 227 112 13 268 48C354 67 291 181 538 95L520 380Z" fill="url(#w)"/>
+<path d="M41 395C61 200 206 13 322 54C438 95 242 248 526 52L526 380Z" fill="url(#e)"/>
+<path d="M101 400C119 225 247 56 331 56C405 56 343 181 518 74L530 380Z" fill="url(#w)"/>
+<path d="M-24 216 C109 152 154 285 239 210 S436 102 543 120 L526 398H0Z" fill="url(#f)"/>
+<path d="M-23 231C150 166 96 374 412 171L534 174V395H0Z" fill="url(#w)"/>
+<path d="M-20 296C170 156 79 519 524 112V396H0Z" fill="url(#e)"/>
+</svg>
+<div class="taskbar">
+<svg style="width:14px;transform:rotate(-90deg)"><use href="#right"/></svg>
+<button class="bird" aria-expanded="true" aria-label="BouBou menu on Windows"><img src="../../windows/boubou.ico" alt=""></button>
+<svg><use href="#wifi"/></svg>
+<svg viewBox="0 0 20 20"><path d="M2 7h3l5-4v14l-5-4H2Z" fill="currentColor"/><path d="M12 7q3 3 0 6m3-9q5 6 0 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+<svg class="battery"><use href="#power"/></svg><time>9:41 AM</time>
+</div></div></section>
+</div></main>
+<template id="popup">
+<div class="menu">
+  <div class="heading"><b>BouBou</b><span class="ready">Ready</span></div>
+  <div class="activities" role="list" aria-label="Apps using BouBou">
+    <div class="line game" role="listitem">
+      <span>Project Zomboid</span>
+      <span class="dot" role="img" aria-label="Connected" title="Connected"></span>
+      <button class="retry" hidden title="Connection lost" aria-label="Reconnect Project Zomboid">Reconnect</button>
+    </div>
+    <div class="line speech" role="listitem">
+      <span>Dictation</span>
+      <span class="dot live" role="img" aria-label="Connected, processing" title="Connected"></span>
+    </div>
+    <div class="download" role="listitem">
+      <div class="line"><span>Audiobook Reader</span><span class="size"></span></div>
+      <div class="transfer">
+        <div class="track" role="progressbar" aria-label="AI file download for Audiobook Reader" aria-valuenow="28"><i></i></div>
+        <button class="pause"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.4" stroke="currentColor" stroke-width="1.55" fill="none"/><path class="stop" d="M8 7v6m4-6v6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path class="play" fill="currentColor" d="M8 5.9v8.2l6-4.1z"/></svg><span hidden>Restart Download</span></button>
+      </div>
+    </div>
+  </div>
+  <button class="item more" aria-expanded="false">More<svg class="arrow" aria-hidden="true"><use href="#right"/></svg></button>
+  <div class="menu sub" hidden>
+    <button class="item login" role="switch" aria-checked="true">Open at Login<svg aria-hidden="true" viewBox="0 0 16 16"><path d="M2 8l4 4 8-9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></button>
+    <button class="item updates" role="switch" aria-checked="true">Automatic Updates<svg aria-hidden="true" viewBox="0 0 16 16"><path d="M2 8l4 4 8-9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></button>
+    <button class="item storage">Free Up Space…</button>
+    <button class="item cancel">Cancel Download…</button>
+    <hr>
+    <a class="item" href="https://runboubou.com/docs/" target="_blank" rel="noreferrer">Build Your Own App<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m3 13 10-10M4 3h9v9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></a>
+  </div>
+  <button class="item quit"><span class="quitLabel">Quit BouBou…</span><span class="keys" aria-hidden="true"></span></button>
+</div>
+<div class="menu cleanup" role="dialog" aria-label="Free Up Space" hidden>
+  <div class="heading"><b class="where"></b></div>
+  <div class="options">
+    <label class="mod"><input type="checkbox" value="2400"><span>Radio</span><small>· Project Zomboid</small><span class="size">2.4 GB</span></label>
+    <label><input type="checkbox" value="600"><span>Voice Notes</span><span class="size">600 MB</span></label>
+  </div>
+  <div class="actions">
+    <button class="dismiss">Cancel</button>
+    <button class="remove" disabled>Remove…</button>
+  </div>
+</div>
+<div class="prompt" hidden>
+  <div class="confirm" role="alertdialog" aria-modal="true">
+    <b></b><p></p>
+    <div><button class="back">Cancel</button><button class="yes"></button></div>
+  </div>
+</div>
+<button class="closed" hidden>Open BouBou</button>
+</template>
+<script>
+const view=new URLSearchParams(location.search).get('view')
+const idle=view==='storage'||view==='idle'
+const gameOnly=view==='one'
+const previews=[]
+let transfer='running',lost=view==='disconnected'
+
+function render(){
+  for(const {get} of previews){
+    get('.activities').hidden=idle
+    get('.speech').hidden=get('.download').hidden=gameOnly
+    get('.game .dot').hidden=lost
+    get('.retry').hidden=!lost
+    get('.cancel').hidden=idle||gameOnly||!transfer
+    get('.quitLabel').textContent=idle?'Quit BouBou':'Quit BouBou…'
+    const running=transfer==='running'
+    get('.download .size').textContent=transfer?'1.2 / 4.3 GB':'4.3 GB'
+    get('.track').hidden=!transfer
+    get('.track').title=running?'28% downloaded':'Paused at 28%'
+    get('.track').setAttribute('aria-valuetext',get('.track').title)
+    get('.transfer').classList.toggle('paused',!running)
+    get('.pause svg').style.display=transfer?'':'none'
+    get('.pause span').hidden=!!transfer
+    get('.pause').title=(running?'Pause':transfer?'Resume':'Restart')+' download'
+    get('.pause').setAttribute('aria-label',get('.pause').title)
+  }
+}
+
+function mount(el){
+  el.append(document.querySelector('#popup').content.cloneNode(true))
+  const get=s=>el.querySelector(s)
+  const menu=get('.menu'),sub=get('.sub'),more=get('.more'),bird=get('.bird'),open=get('.closed')
+  const dialog=get('.prompt'),back=get('.back'),yes=get('.yes')
+  const mac=el.classList.contains('mac')
+  if(mac)get('.keys').textContent='⌘Q'
+  const panel=get('.cleanup'),boxes=[...panel.querySelectorAll('input')]
+  function expand(show){
+    sub.hidden=!show
+    more.setAttribute('aria-expanded',String(show))
+  }
+  function toggle(show){
+    menu.hidden=!show
+    bird.setAttribute('aria-expanded',String(show))
+    expand(false)
+  }
+  function reopen(){
+    bird.hidden=false
+    open.hidden=true
+    dialog.hidden=panel.hidden=true
+    menu.inert=bird.inert=false
+    toggle(true)
+  }
+  function quit(){
+    toggle(false)
+    bird.hidden=true
+    open.hidden=false
+    open.focus({preventScroll:true})
+  }
+  function ask(title,text,cancel,action,done,undo){
+    for(const other of previews){
+      if(!other.get('.prompt').hidden)other.reopen()
+    }
+    expand(false)
+    dialog.classList.toggle('inPlace',!panel.hidden)
+    panel.hidden=true
+    get('.confirm b').textContent=title
+    get('.confirm p').textContent=text
+    get('.confirm').setAttribute('aria-label',title)
+    back.textContent=cancel
+    yes.textContent=action
+    dialog.hidden=false
+    menu.inert=bird.inert=true
+    back.focus({preventScroll:true})
+    back.onclick=()=>{reopen();if(undo)undo();else more.focus({preventScroll:true})}
+    yes.onclick=()=>{reopen();done()}
+  }
+  bird.onclick=()=>panel.hidden?toggle(menu.hidden):leaveStorage()
+  get('.retry').onclick=()=>{lost=false;render()}
+  open.onclick=reopen
+  more.onclick=()=>expand(sub.hidden)
+  for(const option of sub.querySelectorAll('[role=switch]')){
+    option.onclick=()=>option.setAttribute('aria-checked',String(option.getAttribute('aria-checked')!=='true'))
+  }
+  get('.pause').onclick=()=>{
+    for(const other of previews)if(!other.get('.prompt').hidden)other.reopen()
+    transfer=transfer==='running'?'paused':'running'
+    render()
+  }
+  get('.cancel').onclick=()=>ask('Cancel the download for Audiobook Reader?',
+    'Other apps will keep working.',
+    'Go Back','Cancel Download',()=>{transfer='';render();get('.pause').focus({preventScroll:true})})
+  const device=mac?'Mac':'PC'
+  const removed=new Set()
+  const chosen=()=>boxes.filter(b=>b.checked&&!b.closest('label').hidden)
+  const size=items=>{
+    const mb=items.reduce((sum,b)=>sum+Number(b.value),0)
+    return mb>=1000?mb/1000+' GB':mb+' MB'
+  }
+  function updateSelection(){
+    const items=chosen()
+    get('.remove').disabled=!items.length
+    get('.remove').textContent=items.length?'Remove '+size(items)+'…':'Remove…'
+  }
+  function showStorage(reset=true,focus=true){
+    toggle(false)
+    panel.hidden=false
+    bird.setAttribute('aria-expanded','true')
+    for(const box of boxes){
+      const row=box.closest('label')
+      row.hidden=removed.has(box)||(!idle&&row.classList.contains('mod'))
+      if(reset||row.hidden)box.checked=false
+    }
+    const first=boxes.find(b=>!b.closest('label').hidden)
+    get('.options').hidden=get('.remove').hidden=!first
+    get('.where').textContent=first?'AI Downloads on This '+device:'No Downloads to Remove'
+    get('.dismiss').textContent=first?'Cancel':'Done'
+    updateSelection()
+    if(focus)(first||get('.dismiss')).focus({preventScroll:true})
+  }
+  function leaveStorage(){
+    reopen()
+    more.focus({preventScroll:true})
+  }
+  get('.storage').onclick=()=>showStorage()
+  get('.options').onchange=updateSelection
+  get('.dismiss').onclick=leaveStorage
+  get('.remove').onclick=()=>{
+    const items=chosen()
+    if(!items.length)return
+    const names=items.map(b=>b.nextElementSibling.textContent).join(' and ')
+    ask('Remove '+size(items)+' of AI files?',
+      'You’ll need to download them again to use '+names+' offline.',
+      'Back','Remove',()=>{
+        for(const box of items)removed.add(box)
+        showStorage()
+        get('.where').textContent='Preview · '+size(items)+' freed'
+      },()=>showStorage(false))
+  }
+  get('.quit').onclick=()=>{
+    if(idle)return quit()
+    let text='Connected apps will lose access to BouBou.'
+    if(!gameOnly&&transfer)text+=' Download progress will be saved.'
+    ask('Quit BouBou?',text,'Keep Running','Quit BouBou',quit)
+  }
+  el.onkeydown=e=>{
+    if(!dialog.hidden){
+      if(e.key==='Escape')back.click()
+      if(e.key==='Tab'){e.preventDefault();(e.target===back?yes:back).focus()}
+      return
+    }
+    if(!panel.hidden){
+      if(e.key==='Escape'||e.key==='ArrowLeft')leaveStorage()
+      return
+    }
+    if(e.key==='Escape'||e.key==='ArrowLeft'){
+      if(!sub.hidden){expand(false);more.focus()}
+      else if(!menu.hidden){toggle(false);bird.focus()}
+    }
+    if(e.key==='ArrowRight'&&e.target===more){expand(true);get('.login').focus()}
+    if(e.key==='ArrowUp'||e.key==='ArrowDown'){
+      e.preventDefault()
+      if(menu.hidden&&!bird.hidden)toggle(true)
+      const choices=[...(sub.hidden?menu:sub).querySelectorAll('button,a')].filter(b=>b.offsetWidth)
+      const index=choices.indexOf(e.target)
+      if(choices.length)choices[index<0?0:(index+(e.key==='ArrowUp'?-1:1)+choices.length)%choices.length].focus()
+    }
+  }
+  document.addEventListener('click',e=>{if(!sub.contains(e.target)&&!more.contains(e.target)&&!dialog.contains(e.target))expand(false)})
+  previews.push({get,reopen})
+  if(view==='storage')showStorage(true,false)
+  else if(location.hash==='#more')expand(true)
+}
+document.querySelectorAll('.screen').forEach(mount)
+render()
+</script></body></html>
