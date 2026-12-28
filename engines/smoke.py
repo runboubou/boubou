@@ -11,16 +11,21 @@ import wave
 from smoke_transcription_api import json_response, require, service
 
 
-def reference(port, key, model, binding):
-    """Reach WAV validation without loading a model."""
+def reference(port, key, model, binding, *, valid_mp3=False):
+    """Probe a broken WAV or three seconds of silent MP3 with an empty cache."""
     fields = {"model": model, "backend": binding["id"], "input": "Read this.",
               "language": binding["reference_language_codes"][0], "reference_text": "Test voice."}
     body = b"".join(f'--voice\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
                     for k, v in fields.items())
-    body += b'--voice\r\nContent-Disposition: form-data; name="file"\r\n\r\nRIFF\r\n--voice--\r\n'
+    body += b'--voice\r\nContent-Disposition: form-data; name="file"; filename="sample.wav"\r\n\r\n'
     headers = {"Content-Type": "multipart/form-data; boundary=voice"}
-    error = json_response(port, "POST", "/v1/audio/speech", 400, key, body, headers)["error"]
-    require(error["code"] == "invalid_audio" and error["param"] == "file", "unexpected reference refusal")
+    body += (bytes.fromhex("fffb94c0") + bytes(380)) * 125 if valid_mp3 else b"RIFF"
+    body += b"\r\n--voice--\r\n"
+    error = json_response(port, "POST", "/v1/audio/speech", 503 if valid_mp3 else 400, key, body, headers)["error"]
+    if valid_mp3:
+        require(error["code"] in ("missing_files", "runner_unavailable"), "compressed reference was not accepted")
+    else:
+        require(error["code"] == "invalid_audio" and error["param"] == "file", "unexpected reference refusal")
 
 
 def voices(port, key, model):
@@ -56,14 +61,17 @@ def probe(executable):
             models = json_response(port, "GET", "/v1/models", 200, key)
             ids = [model["id"] for model in models["data"]]
             require("earshot:1.2" in ids and "whisper-base" in ids, "missing native models")
-            require(any(binding.get("reference_language_codes") for model in models["data"]
-                        for binding in model["operations"].get("speech", {}).get("backends", [])),
-                    "no reference models available")
+            references = [(model["id"], binding) for model in models["data"]
+                          for binding in model["operations"].get("speech", {}).get("backends", [])
+                          if binding.get("reference_language_codes")]
+            require(references, "no reference models available")
             for model in models["data"]:
                 voices(port, key, model)
             capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
             require(capabilities["api_version"] == 2 and "voice_registration" not in capabilities,
                     "unexpected API revision")
+            require(capabilities["speech"]["reference_input_formats"] == ["wav", "flac", "mp3", "ogg", "m4a"]
+                    and capabilities["speech"]["formats"] == ["wav", "pcm"], "unexpected speech formats")
             json_response(port, "POST", "/v1/audio/voices", 405, key)
             json_response(port, "DELETE", "/v1/audio/voices/old", 404, key)
             headers = {"Connection": "Upgrade", "Upgrade": "websocket",
@@ -82,7 +90,8 @@ def probe(executable):
             detected = json_response(port, "POST", "/v1/audio/detections", 200, key, payload,
                                      {"Content-Type": "multipart/form-data; boundary=b"}, backend="earshot")
             require(detected == {"model": "earshot:1.2", "segments": []}, "unexpected silence result")
-        require(not (cache / "qwen").exists(), "discovery or detection prepared a model")
+            require(not (cache / "qwen").exists(), "discovery or detection prepared a model")
+            reference(port, key, *references[0], valid_mp3=True)
     print("Offline discovery, voices, Realtime selection and Earshot passed; listener released")
 
 

@@ -51,13 +51,14 @@ curl -fsS http://127.0.0.1:2682/v1/audio/speech \
   -o ferry.wav
 ```
 
-For [voice cloning](engines/README.md#voice-cloning), send the recording,
-its words and the new text together. The app handles consent and storage.
+For [voice cloning](engines/README.md#voice-cloning), send 3–30 seconds of
+WAV, FLAC, MP3, Ogg (Vorbis or Opus) or M4A (AAC-LC) audio with its words
+and the new text. The app handles consent and storage.
 
 ```sh
 curl -fsS http://127.0.0.1:2682/v1/audio/speech \
   -F model=qwen3-tts:0.6b-base -F input='The ferry is here.' \
-  -F file=@reference.wav -F reference_text='We can see the boats from the shore.' \
+  -F file=@reference.m4a -F reference_text='We can see the boats from the shore.' \
   -F language=en -o arrival.wav
 ```
 

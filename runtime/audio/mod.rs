@@ -7,4 +7,4 @@ pub const MAX_TURN_SAMPLES: usize = 16_000 * 30;
 
 mod decode;
 pub use decode::{MAX_INPUT_BYTES, MAX_SECONDS, decode};
-pub(crate) use decode::{Resampler, validate_channels, validate_rate};
+pub(crate) use decode::{Resampler, decode_reference, validate_channels, validate_rate};

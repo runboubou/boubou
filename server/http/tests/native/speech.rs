@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
+fn reference_speech_checks_fields_and_recording_before_preparation() {
     let cache = cache();
     let door = offline(&cache);
     let send =
@@ -75,6 +75,15 @@ fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
     wrong[28..32].copy_from_slice(&40000_u32.to_le_bytes());
     wrong[32..34].copy_from_slice(&5_u16.to_le_bytes());
     invalid(&wrong);
+    // 125 MPEG-1 Layer III frames at 48 kHz make exactly three seconds.
+    let mut frame = [0; 384];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x94, 0xc0]);
+    let mp3 = frame.repeat(125);
+    invalid(&mp3[..mp3.len() - 1]);
+    invalid(&frame.repeat(126)[..mp3.len() + 30]);
+    let mut broken = frame.repeat(126);
+    broken[60 * frame.len()] = 0;
+    invalid(&broken);
     assert!(!cache.join("qwen").exists());
 
     // Only a valid request reaches the empty offline cache.
@@ -91,6 +100,7 @@ fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
         ),
         ("voxcpm2:2b", "th", silence(192_000, 3)),
         ("omnivoice:clone", "yue", silence(1, 30)),
+        ("qwen3-tts:0.6b-base", "en", mp3),
     ] {
         let mut valid = fields.to_vec();
         valid[1].1 = model;
