@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GUARD: Duration = Duration::from_millis(1);
 const SPREAD: Duration = Duration::from_micros(250);
-const LIFETIME: Duration = Duration::from_secs(1);
+pub(crate) const LIFETIME: Duration = Duration::from_secs(1);
 /// How far the clocks may move apart in [`LIFETIME`] or longer and still count as slow drift.
 const DRIFT: Duration = Duration::from_micros(250);
 const LIMIT: usize = 32;
@@ -100,14 +100,14 @@ fn shift(at: Instant, nanos: i128) -> Option<Instant> {
     allow(dead_code)
 )]
 struct Report {
-    /// The `s` of the app's message.
+    /// The sequence of the app's press.
     s: u64,
     up: (Instant, Instant),
     at: (Instant, Instant),
     received: Instant,
 }
 
-/// One instance belongs to one epoch. A fence requires a fresh host-status acknowledgement
+/// One instance belongs to one binding. A fence requires a fresh echoed grant
 /// before `arm` is called; the caller must discard any outstanding claim when fenced. The caller
 /// must also discard a press that was not held through the time `claim` returns.
 pub(crate) struct Matcher {
@@ -115,8 +115,8 @@ pub(crate) struct Matcher {
     last: Option<Sample>,
     cutoff: Option<Instant>,
     reports: VecDeque<Report>,
-    /// The `s` of the last report claimed, until it is taken.
-    claimed: Option<u64>,
+    /// Earliest possible press for the playback overlap check.
+    claimed: Option<(u64, Instant)>,
     invalidated: bool,
     /// Two reports matched one press since the last `arm`, for the trace.
     ambiguous: bool,
@@ -145,16 +145,32 @@ impl Matcher {
         self.cutoff = None;
         self.reports.clear();
         self.claimed = None;
+        self.cancel_hold();
+    }
+
+    /// Ask the native host to discard capture without withdrawing permission
+    /// for an independent, later press on this same grant.
+    pub(crate) fn cancel_hold(&mut self) {
         self.invalidated = true;
     }
 
-    pub(crate) fn invalidated(&self) -> bool {
-        self.invalidated
+    pub(crate) fn discard(&mut self, seq: u64) {
+        self.reports.retain(|r| r.s != seq);
+        if self.claimed.is_some_and(|(n, _)| n == seq) {
+            self.claimed = None;
+        }
     }
 
-    /// The `s` of the report that the accepted press claimed.
+    pub(crate) fn discard_through(&mut self, through: u64) {
+        self.reports.retain(|report| report.s > through);
+        if self.claimed.is_some_and(|(seq, _)| seq <= through) {
+            self.claimed = None;
+        }
+    }
+
+    /// The report sequence and earliest possible press.
     #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
-    pub(crate) fn take_claimed(&mut self) -> Option<u64> {
+    pub(crate) fn take_claimed(&mut self) -> Option<(u64, Instant)> {
         self.claimed.take()
     }
 
@@ -210,7 +226,7 @@ impl Matcher {
         true
     }
 
-    /// Sequence replay is filtered by the epoch before calling this method.
+    /// Sequence replay is filtered by the binding before calling this method.
     pub(crate) fn report(&mut self, s: u64, up: u64, at: u64, receipt: Sample) -> bool {
         if !self.check(receipt) {
             return false;
@@ -281,7 +297,9 @@ impl Matcher {
             }
         }
         let report = self.reports.remove(found?)?;
-        self.claimed = Some(report.s);
+        // Either up observation can rule out overlap with earlier sound.
+        // The recorder still starts at the first confirmed down.
+        self.claimed = Some((report.s, lo.max(report.up.0)));
         Some(report.at.1.max(hi))
     }
 
@@ -959,7 +977,7 @@ mod tests {
                     && claimed.is_none()
                 {
                     let end = m.claim(lo, at(hi), previous);
-                    claimed = end.map(|end| (end, m.take_claimed().unwrap() == press as u64));
+                    claimed = end.map(|end| (end, m.take_claimed().unwrap().0 == press as u64));
                     if end.is_none() && m.armed() {
                         // The trace says why.
                         let refusal = m.refusal(Some(lo), at(hi), previous);

@@ -123,6 +123,7 @@ intptr_t bou_speaker_play(void *handle, const int16_t *samples, size_t count) {
 size_t bou_speaker_clear(void *handle) {
     @autoreleasepool {
         BouSpeaker *speaker = (__bridge BouSpeaker *)handle;
+        if (speaker->output != defaultOutput()) speaker.lost = YES;
         AVAudioFramePosition now = speaker->engine.running ? playerTime(speaker) : 0;
         size_t unplayed;
         @synchronized (speaker) {

@@ -3,22 +3,22 @@
 use crate::link::Game;
 #[cfg(windows)]
 use crate::windows::{Audio, Options, RESERVED};
-use crate::{DeliveryStatus, Host, link::desktop::Waiting, owner::MailboxWriter};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::{
     link::desktop::DesktopGroup,
     macos::{Audio, Input},
 };
+use crate::{
+    link::{Host, Playback, desktop::Waiting},
+    owner::MailboxWriter,
+};
 use anyhow::{Context, Result};
 use boubou_runtime::{
     Runtime, check_cancel,
     models::catalog::Selection,
-    realtime::Session,
+    realtime::{AssetAccess, Session},
     workers::{InferenceError, pool::Unavailable},
 };
-use serde_json::Value;
-#[cfg(not(windows))]
-use serde_json::json;
 use std::{
     sync::{
         Mutex,
@@ -54,73 +54,56 @@ pub(crate) struct Live {
     // Silence local audio before waiting for any blocked model to exit.
     pub(crate) audio: Audio,
     pub(crate) session: Session,
-    pcm: Option<Vec<i16>>,
-    attached: bool,
 }
 
 impl Host for Live {
-    fn restart(&mut self, linked: bool) -> Result<()> {
-        // A second attachment needs a new session, even if all models match.
-        anyhow::ensure!(!linked || !self.attached, "Conversation already attached");
-        self.attached = linked;
-        Ok(())
+    fn session(&self) -> &Session {
+        &self.session
+    }
+
+    fn check(&mut self) -> Result<Vec<Playback>> {
+        self.audio.check()
+    }
+
+    fn silence(&mut self) -> Result<Vec<Playback>> {
+        self.audio.silence()
     }
 
     #[cfg(windows)]
-    fn asked(&mut self) {
-        crate::host::log::released(None);
+    fn capture_after(&self) -> Option<Instant> {
+        self.audio.capture_after()
     }
 
-    fn send_event(&mut self, event: Value) -> Result<()> {
-        self.session.send(event)
+    fn play(&mut self, item: &str, pcm: Vec<i16>, rate: u32) -> Result<()> {
+        anyhow::ensure!(
+            rate == crate::playback::RATE,
+            "Unexpected device sample rate"
+        );
+        self.audio.play(item, pcm);
+        Ok(())
     }
 
-    fn read(&mut self) -> Result<Option<Value>> {
-        if self.audio.full() {
-            return Ok(None);
-        }
-        let Some(next) = self.session.read()? else {
-            return Ok(None);
-        };
-        self.pcm = next.pcm;
-        Ok(Some(next.event))
+    fn finish(&mut self, _item: &str) -> Result<()> {
+        self.audio.finish();
+        Ok(())
     }
-    fn take_pcm(&mut self) -> Option<Vec<i16>> {
-        self.pcm.take()
-    }
+
     fn playing(&self) -> bool {
         self.audio.playing()
     }
-    fn playback_outcome(&mut self) -> DeliveryStatus {
-        self.audio.outcome()
-    }
-    fn play(&mut self, pcm: Vec<i16>, item: Option<&str>) {
-        self.audio.play(pcm, item)
-    }
-    fn finish(&mut self) {
-        self.audio.finish()
-    }
-    fn silence(&mut self) -> Result<Vec<Value>> {
-        self.audio.silence()
+
+    fn full(&self) -> bool {
+        self.audio.full()
     }
 }
 
 impl Live {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn poll(&mut self, game: &mut Game, input: &mut Input) -> Result<()> {
-        for event in self.audio.check() {
-            self.session.send(event)?;
-        }
         let direct = game.direct_input();
         game.offer_desktop_voice(|app| direct && Input::available(app));
-        game.tick_with(self, input.held())?;
-        if self.attached
-            && let Some(pcm) = input.poll(game, self)?
-        {
-            self.session.append(pcm)?;
-            self.session
-                .send(json!({"type":"input_audio_buffer.commit"}))?;
-            game.spoken(Instant::now());
+        if let Some(pcm) = input.poll(game, self)? {
+            game.commit(&self.session, pcm)?;
         }
         Ok(())
     }
@@ -164,14 +147,15 @@ pub fn run(
             for action in actions.try_iter() {
                 match action {
                     Action::Quit => {
+                        stop.store(true, Ordering::Release);
                         drop(input);
-                        if let Some(session) = &mut live {
-                            let _ = session.silence();
-                        }
+                        drop(live);
                         group.finish(Duration::from_secs(2));
                         return Ok(Action::Quit);
                     }
-                    Action::Pause if live.is_none() => {
+                    Action::Pause => {
+                        // A click racing a completed load still pauses the next
+                        // preparation. An already connected game keeps running.
                         stop.store(true, Ordering::Release);
                         paused = true;
                     }
@@ -198,7 +182,7 @@ pub fn run(
             } else {
                 reason
             };
-            group.poll(waiting, |game| {
+            group.poll(waiting, live.is_some() || opening.is_some(), |game| {
                 let Some(session) = &mut live else {
                     return game.wait();
                 };
@@ -207,13 +191,12 @@ pub fn run(
                 #[cfg(windows)]
                 let ticked = input.as_mut().expect("live input").poll(game, session);
                 if ticked.is_err() {
-                    game.runner_lost(Instant::now());
+                    game.reset();
                     input = Default::default();
                     live = None;
-                    failed = Some(Waiting::Failed);
-                    show(Status::Attention(
-                        "The conversation stopped. Try again.".into(),
-                    ));
+                    let status = Status::Attention("The conversation stopped. Try again.".into());
+                    show(status.clone());
+                    previous = Some(status);
                 }
                 Ok(())
             })?;
@@ -254,8 +237,6 @@ pub fn run(
                                 audio: Audio::default(),
                                 #[cfg(windows)]
                                 audio: Audio::new(game.selection().unwrap().tts.is_some()),
-                                pcm: None,
-                                attached: false,
                             });
                             ready = true;
                         }
@@ -282,7 +263,9 @@ pub fn run(
                             } else {
                                 "Could not prepare the selected models. Try again.".into()
                             };
-                            show(Status::Attention(message));
+                            let status = Status::Attention(message);
+                            show(status.clone());
+                            previous = Some(status);
                         }
                     }
                 }
@@ -300,7 +283,7 @@ pub fn run(
                 opening = Some(scope.spawn(move || open(runtime, models, stop, preparation)));
             }
             if failed.is_none() {
-                let status = if paused {
+                let status = if paused && live.is_none() {
                     Status::Paused
                 } else if let Some(game) = &selected {
                     if live.is_some() {
@@ -309,6 +292,8 @@ pub fn run(
                     } else {
                         progress
                     }
+                } else if let Some(status @ Status::Attention(_)) = &previous {
+                    status.clone()
                 } else if ready {
                     Status::Ready
                 } else {
@@ -337,23 +322,28 @@ fn open(
         check_cancel(stop)?;
         if Instant::now() >= refresh.get() {
             let (done, total) = runtime.download_progress(models)?;
-            let status = if done < total {
-                Status::Download(done, total)
+            *preparation.lock().unwrap() = if done < total {
+                (
+                    Waiting::Download(done, total),
+                    Status::Download(done, total),
+                )
             } else {
-                Status::Checking
+                (Waiting::Loading, Status::Checking)
             };
-            *preparation.lock().unwrap() = (Waiting::Loading, status);
             refresh.set(Instant::now() + Duration::from_millis(80));
         }
         Ok(())
     };
     loop {
         check_cancel(stop)?;
-        #[cfg(windows)]
-        let result = runtime.open_game_with_downloads(models, &progress);
-        #[cfg(not(windows))]
-        // The speaker opens per reply. A missing route must not block typing.
-        let result = runtime.open(models, boubou_runtime::realtime::Mode::Game, &progress);
+        // Only the Windows desktop may prepare a consented download when
+        // the shared host otherwise runs offline.
+        let access = if cfg!(windows) {
+            AssetAccess::AllowDownload
+        } else {
+            AssetAccess::Host
+        };
+        let result = runtime.open(models, access, &progress);
         let error = match result {
             Ok(session) => return Ok(session),
             Err(error) => error,

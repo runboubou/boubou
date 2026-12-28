@@ -127,19 +127,24 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: ALSA and OpenSSL headers
+      - name: ALSA and OpenSSL headers and Lua 5.1
         # Canonical's mirror names sometimes stop resolving. apt verifies the archive's signatures,
         # so a kernel.org mirror after the runner's own list is a safe fallback.
         run: |
           if [ -f /etc/apt/apt-mirrors.txt ]; then
             echo 'http://mirrors.edge.kernel.org/ubuntu/' | sudo tee -a /etc/apt/apt-mirrors.txt > /dev/null
           fi
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev lua5.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
+
+      - name: Game Link with the Lua client
+        run: |
+          lua5.1 game-link/lua/tests/run.lua
+          cargo test --locked -p boubou-game-link link::tests::lua:: -- --ignored
 
   # Build the standalone crates without Game Link, ALSA headers or inference workers.
   linux-native:

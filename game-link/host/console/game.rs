@@ -1,30 +1,16 @@
 //! Platform input and playback for the selected game's Rust session.
-use super::{
-    Approvals, State, VoiceOff, desktop_speech::Speech, desktop_state::Showing, held::Voice, key,
-};
+use super::{Approvals, State, VoiceOff, desktop_speech::Speech, desktop_state::Showing, key};
 use crate::{
-    DeliveryStatus,
     host::{
         capture::hold::{PressPermit, next_identity},
         log,
         playback::{PlaybackError, Speaker},
-        turn::{
-            Holds, Requirement, Runner, Sink, Talk,
-            device::DefaultDevice,
-            queue::{Outcome, Queue},
-        },
+        turn::{Sink, Talker, device::DefaultDevice, queue::Queue},
     },
-    link::{
-        Game, Mailboxes,
-        app::{App, Button},
-        desktop::DesktopGroup,
-    },
+    link::{Game, Mailboxes, Playback, app::App, desktop::DesktopGroup},
     session::Live,
-    trace::Refusal,
 };
 use anyhow::{Result, ensure};
-use boubou_runtime::realtime::Session;
-use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -74,7 +60,9 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn available(&mut self, app: App) -> bool {
-        self.voice.offers_first(app)
+        self.voice
+            .as_mut()
+            .is_some_and(|voice| voice.offers_first(app))
     }
 
     pub(crate) fn show(&self, group: &DesktopGroup, audio: &Audio) {
@@ -85,13 +73,18 @@ impl Input {
     }
 
     pub(crate) fn poll(&mut self, game: &mut Game, live: &mut Live) -> Result<()> {
-        live.audio.refill(&live.session)?;
         let voice = &mut self.voice;
-        let grant = voice.grant_until();
+        let grant = voice.as_ref().and_then(Speech::grant_until);
         game.fence_expired_key(Instant::now(), grant);
         let direct = voice.is_some() && game.direct_input();
-        game.offer_desktop_voice(|app| direct && voice.offers(app));
-        let changed = game.tick_with(live, voice.busy())?;
+        game.offer_desktop_voice(|app| {
+            direct && voice.as_mut().is_some_and(|voice| voice.offers(app))
+        });
+        // Revoke before a parked recording can enter a newly available slot.
+        if voice.as_ref().is_some_and(Speech::take_loss) && game.takes_speech() {
+            game.revoke_key();
+        }
+        let changed = game.tick_with(live, voice.as_ref().is_some_and(Speech::busy))?;
         game.check_desktop_key_clock();
         game.fence_expired_key(Instant::now(), grant);
         if game.take_key_reset()
@@ -100,91 +93,25 @@ impl Input {
             || !direct
             || !game.direct_input()
         {
-            voice.discard(Instant::now());
+            if let Some(voice) = voice {
+                voice.discard(Instant::now());
+            }
             game.unspoken();
-        } else {
-            let mut hold = Capture {
+        } else if let Some(voice) = voice {
+            let mut talker = Talker {
+                game,
+                host: live,
                 id: self.id,
                 permit: &mut self.permit,
-                session: &live.session,
             };
-            voice.tick(game, &mut hold, &mut live.audio.sink, Instant::now())?;
+            voice.tick(&mut talker, Instant::now())?;
             if game.take_key_reset() {
                 voice.discard(Instant::now());
                 game.unspoken();
             }
         }
-        game.show_mic(voice.mic(Instant::now()));
-        game.silence(live)
-    }
-}
-
-struct Capture<'a> {
-    id: u64,
-    permit: &'a mut Option<PressPermit>,
-    session: &'a Session,
-}
-
-impl Runner for Capture<'_> {
-    fn send_event(&mut self, event: Value) -> Result<()> {
-        self.session.send(event)
-    }
-}
-
-impl Holds for Capture<'_> {
-    fn session(&self) -> u64 {
-        self.id
-    }
-    fn permit(&mut self) -> &mut Option<PressPermit> {
-        self.permit
-    }
-
-    fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
-        self.session.append(pcm)?;
-        self.session
-            .send(json!({"type":"input_audio_buffer.commit"}))
-    }
-}
-
-impl Talk for Game {
-    fn required_through(
-        &mut self,
-        earliest: Option<Instant>,
-        press: Instant,
-        previous: Option<Instant>,
-    ) -> Option<Requirement> {
-        self.claim_talk_key(earliest, press, previous)
-            .map(Requirement::Observed)
-    }
-
-    fn refusal(
-        &self,
-        earliest: Option<Instant>,
-        press: Instant,
-        previous: Option<Instant>,
-    ) -> Option<Refusal> {
-        Some(self.key_refusal(earliest, press, previous))
-    }
-
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
-        self.key_accepted();
-        sink.clear().map_err(super::super::turn::playback)?;
-        self.speech_with(Instant::now(), |event| runner.send_event(event))?;
-        Ok(false)
-    }
-
-    fn opening(&mut self) {
-        self.mic_opening();
-    }
-    fn take_sent(&mut self, now: Instant) {
-        self.spoken(now);
-    }
-    fn release(&mut self) {
-        self.unspoken();
-    }
-
-    fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
-        Game::talk_until(self)
+        game.show_mic(voice.as_ref().and_then(|voice| voice.mic(Instant::now())));
+        Ok(())
     }
 }
 
@@ -207,15 +134,12 @@ impl Audio {
         }
     }
 
-    fn refill(&mut self, session: &Session) -> Result<()> {
+    pub(crate) fn check(&mut self) -> Result<Vec<Playback>> {
         if !self.enabled {
-            return Ok(());
+            return Ok(vec![]);
         }
         let now = Instant::now();
         let played = self.queue.refill(&mut self.sink, now)?;
-        for event in self.queue.take_due() {
-            session.send(event)?;
-        }
         if played || self.queue.idle(&self.sink)? {
             self.stuck = None;
         } else {
@@ -224,7 +148,7 @@ impl Audio {
                 "Reply playback stopped making progress"
             );
         }
-        Ok(())
+        Ok(self.queue.take_due())
     }
 
     pub(crate) fn full(&self) -> bool {
@@ -233,23 +157,20 @@ impl Audio {
     pub(crate) fn playing(&self) -> bool {
         !self.queue.idle(&self.sink).unwrap_or(false) || self.sink.check().is_err()
     }
-    pub(crate) fn outcome(&self) -> DeliveryStatus {
-        match self.queue.outcome() {
-            Outcome::Played => DeliveryStatus::Completed,
-            Outcome::Cut => DeliveryStatus::Interrupted,
-            Outcome::TextOnly => DeliveryStatus::TextOnly,
-        }
-    }
-    pub(crate) fn play(&mut self, pcm: Vec<i16>, item: Option<&str>) {
-        self.queue.push(pcm, item);
+    pub(crate) fn play(&mut self, item: &str, pcm: Vec<i16>) {
+        self.queue.push(item, pcm);
     }
     pub(crate) fn finish(&mut self) {
         if self.enabled {
             self.queue.finish();
         }
     }
-    pub(crate) fn silence(&mut self) -> Result<Vec<Value>> {
+    pub(crate) fn silence(&mut self) -> Result<Vec<Playback>> {
         self.queue.clear(&mut self.sink)
+    }
+
+    pub(crate) fn capture_after(&self) -> Option<Instant> {
+        self.sink.capture_after()
     }
 }
 

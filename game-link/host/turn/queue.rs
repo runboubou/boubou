@@ -1,16 +1,17 @@
 //! Queue speech for playback on the default Windows device.
 
 use super::{Sink, playback};
-use crate::gaps::{self, Chunks, Hold, Items, Stats};
 use crate::host::log;
 use crate::host::playback::PlaybackError;
+use crate::{
+    gaps::{self, Chunks, Hold, Stats},
+    link::{DeliveryStatus, Playback},
+    playback::Items,
+};
 use anyhow::Result;
-use serde_json::Value;
 use std::time::Instant;
 
-/// At most five seconds wait in the speaker queue. The rest stays in the chunks
-/// the runner delivered.
-pub(super) const AHEAD: usize = 5 * 24_000;
+pub(super) use crate::playback::AHEAD;
 /// Refill in 0.1-second pieces so the speaker never runs dry between writes.
 pub(super) const CHUNK: usize = 2_400;
 
@@ -25,17 +26,6 @@ fn report(sink: &mut impl Sink, now: Instant) {
     });
 }
 
-/// What became of the audio of a reply.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(in crate::host) enum Outcome {
-    #[default]
-    Played,
-    /// Some of it was lost with the output device.
-    Cut,
-    /// There was no output device.
-    TextOnly,
-}
-
 /// Reply audio that the speaker has no room for yet. Each conversation has its
 /// own queue, and they share the speaker.
 #[derive(Default)]
@@ -47,133 +37,61 @@ pub(in crate::host) struct Queue {
     offset: usize,
     /// What the speaker still had to play after the last refill.
     scheduled: usize,
-    /// The runner still sends the last reply.
-    open: bool,
-    /// The rest of that reply is dropped, because the output device changed during it.
-    cut: bool,
-    /// How much of the speech in `items` nobody heard, once a lost device has cut that reply.
-    unheard: Option<usize>,
-    /// The start of the first reply here was dropped without an output device.
-    begun: bool,
-    /// Of the reply whose audio was here last.
-    outcome: Outcome,
-    /// What the runner has to know about lost speech. It ignores this until the reply has ended.
-    due: Vec<Value>,
 }
 
 impl Queue {
-    /// Stop draining the model stream until the device has room again.
-    pub(in crate::host) fn full(&self) -> bool {
-        self.scheduled + self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset
-            >= AHEAD
+    fn waiting(&self) -> usize {
+        self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset
     }
 
-    /// `item` is the conversation item that the speech belongs to.
-    pub(in crate::host) fn push(&mut self, pcm: Vec<i16>, item: Option<&str>) {
-        self.open = true;
-        if self.cut {
-            let Some(unheard) = &mut self.unheard else {
-                return;
-            };
-            *unheard += pcm.len();
-            self.outcome = Outcome::Cut;
-        }
-        if let Some(item) = item {
-            self.items.push(item, pcm.len());
-        }
-        if !self.cut {
+    pub(in crate::host) fn full(&self) -> bool {
+        self.scheduled + self.waiting() >= AHEAD
+    }
+
+    pub(in crate::host) fn push(&mut self, item: &str, pcm: Vec<i16>) {
+        if self.items.push(item, pcm.len()) {
             self.chunks.push_back(Some(pcm));
         }
     }
 
-    /// The reply has no more audio. The speaker learns it once it has all of it.
     pub(in crate::host) fn finish(&mut self) {
-        self.open = false;
-        if !std::mem::take(&mut self.cut) {
+        if self.items.finish() {
             self.chunks.push_back(None);
-        } else if let Some(unheard) = self.unheard.take() {
-            let items = std::mem::take(&mut self.items);
-            self.due.append(&mut items.heard(unheard));
         }
     }
 
-    /// What the runner has to know by now about speech that a lost device did not play.
-    pub(in crate::host) fn take_due(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.due)
+    pub(in crate::host) fn take_due(&mut self) -> Vec<Playback> {
+        self.items.take()
     }
 
-    /// Asked once nothing of the reply waits.
-    pub(in crate::host) fn outcome(&self) -> Outcome {
-        self.outcome
-    }
-
-    /// Nothing waits here or in the speaker.
     pub(in crate::host) fn idle(&self, sink: &impl Sink) -> Result<bool> {
-        Ok(!self.chunks.iter().any(Option::is_some)
-            && sink.pending_samples().map_err(playback)? == 0)
+        Ok(self.waiting() == 0 && sink.pending_samples().map_err(playback)? == 0)
     }
 
-    /// Drops everything that has not played. Returns what the runner has to know about it, once it
-    /// knows of the cancel: how much was heard. Text-only replies need no correction.
-    pub(in crate::host) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Value>> {
-        self.skip_begun();
-        let waiting = self.drop_waiting();
-        let items = std::mem::take(&mut self.items);
-        let unheard = self.unheard.take();
-        (self.open, self.cut) = (false, false);
+    pub(in crate::host) fn clear(&mut self, sink: &mut impl Sink) -> Result<Vec<Playback>> {
         sink.clear().map_err(playback)?;
-        // Include what the talk key just cleared. While opening, the device has
-        // taken no samples, but the speech waiting here was still due to play.
-        let dropped = sink.take_dropped().or_else(|| sink.opening().then_some(0));
+        let unheard = self.drop_waiting() + sink.take_dropped().unwrap_or(0);
         report(sink, Instant::now());
-        let mut due = self.take_due();
-        if let Some(unheard) = unheard.or(dropped.map(|dropped| waiting + dropped)) {
-            due.append(&mut items.heard(unheard));
-        }
-        Ok(due)
+        self.items.discard(unheard, DeliveryStatus::Interrupted);
+        self.items.finish();
+        Ok(self.items.take())
     }
 
-    /// Returns how much speech this was.
     fn drop_waiting(&mut self) -> usize {
-        let waiting = self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset;
+        let waiting = self.waiting();
         self.chunks.clear();
         self.scheduled = 0;
         self.hold = Hold::default();
-        (self.offset, self.begun) = (0, false);
+        self.offset = 0;
         waiting
     }
 
-    /// Drops all speech that the lost device has not played, and what follows of an open reply.
     fn lose(&mut self, sink: &mut impl Sink) {
-        // A device that cannot even say what it had left has nothing more to tell.
         let _ = sink.clear();
         let unheard = self.drop_waiting() + sink.take_dropped().unwrap_or(0);
         report(sink, Instant::now());
         sink.release();
-        if unheard > 0 {
-            self.outcome = Outcome::Cut;
-        }
-        if !self.open {
-            let items = std::mem::take(&mut self.items);
-            self.due.append(&mut items.heard(unheard));
-        } else if !self.cut {
-            (self.cut, self.unheard) = (true, Some(unheard));
-        }
-    }
-
-    /// A reply that began without a device stays text only, even on a new device.
-    fn skip_begun(&mut self) {
-        if !std::mem::take(&mut self.begun) {
-            return;
-        }
-        self.hold = Hold::default();
-        self.offset = 0;
-        while let Some(chunk) = self.chunks.pop_front() {
-            if chunk.is_none() {
-                return;
-            }
-        }
-        self.cut = true;
+        self.items.discard(unheard, DeliveryStatus::Failed);
     }
 
     /// Tops up the speaker, and goes on with another one if its device was lost. Returns whether
@@ -183,21 +101,24 @@ impl Queue {
         if sink.check().is_err() {
             self.lose(sink);
         }
-        if sink.look(now) {
-            self.skip_begun();
-        }
+        sink.look(now);
         if sink.opening() {
             return Ok(false);
+        }
+        if !sink.available() {
+            let waiting = self.drop_waiting();
+            self.items.discard(waiting, DeliveryStatus::TextOnly);
+            return Ok(waiting != 0);
         }
         let pending = sink.pending_samples().map_err(playback)?;
         let played = pending < self.scheduled;
         self.scheduled = pending;
+        self.items.drain(pending + self.waiting());
         while let Some(chunk) = self.chunks.front() {
             let Some(chunk) = chunk else {
                 sink.finish().map_err(playback)?;
                 self.chunks.pop_front();
                 self.hold = Hold::default();
-                self.begun = false;
                 continue;
             };
             if self.scheduled >= AHEAD
@@ -212,12 +133,6 @@ impl Queue {
                 Err(PlaybackError::OutputLost) => break,
                 queued => queued.map_err(playback)?,
             }
-            self.begun = !sink.available();
-            self.outcome = if self.begun {
-                Outcome::TextOnly
-            } else {
-                Outcome::Played
-            };
             self.scheduled += end - self.offset;
             if end == chunk.len() {
                 self.chunks.pop_front();

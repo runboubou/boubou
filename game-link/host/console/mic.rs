@@ -159,6 +159,41 @@ fn reaction(kind: cpal::ErrorKind) -> Reaction {
     }
 }
 
+/// WASAPI opens a paused stream. Only its original, still eligible press can start it.
+pub(in crate::host) enum Opening<S> {
+    #[cfg(test)]
+    Ready(Microphone<S>),
+    Worker(
+        JoinHandle<Result<Microphone<S>, MicError>>,
+        fn(&S) -> Result<(), MicError>,
+    ),
+}
+
+impl<S> Opening<S> {
+    pub(super) fn ready(&self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Ready(_) => true,
+            Self::Worker(job, _) => job.is_finished(),
+        }
+    }
+
+    pub(super) fn start(self) -> Result<Microphone<S>, MicError> {
+        match self {
+            #[cfg(test)]
+            Self::Ready(mic) => Ok(mic),
+            Self::Worker(job, play) => {
+                let mic = job.join().map_err(|_| MicError::Failed)??;
+                if mic.capture.dead() {
+                    return Err(MicError::NoDevice);
+                }
+                play(&mic.stream)?;
+                Ok(mic)
+            }
+        }
+    }
+}
+
 /// An open microphone. Tests put a fake in place of the stream.
 pub(in crate::host) struct Microphone<S = cpal::Stream> {
     /// Captures until dropped.
@@ -178,20 +213,32 @@ impl Microphone {
         unless_denied(denied(), || Self::find().map(|_| ()))
     }
 
-    fn find() -> Result<(cpal::Device, SupportedStreamConfig), MicError> {
+    fn find() -> Result<(cpal::Device, cpal::DeviceId, SupportedStreamConfig), MicError> {
         let device = cpal::default_host()
             .default_input_device()
             .ok_or(MicError::NoDevice)?;
+        // Querying the mix format already activates and caches the WASAPI client.
+        let id = device.id().map_err(refusal)?;
         let config = device.default_input_config().map_err(refusal)?;
         if supported(&config) {
-            Ok((device, config))
+            Ok((device, id, config))
         } else {
             Err(MicError::Unsupported)
         }
     }
 
-    pub(in crate::host) fn open() -> Result<Self, MicError> {
-        let (device, config) = unless_denied(denied(), Self::find)?;
+    pub(in crate::host) fn open() -> Result<Opening<cpal::Stream>, MicError> {
+        let job = thread::Builder::new()
+            .name("microphone open".into())
+            .spawn(Self::prepare)
+            .map_err(|_| MicError::Failed)?;
+        Ok(Opening::Worker(job, |stream| {
+            stream.play().map_err(refusal)
+        }))
+    }
+
+    fn prepare() -> Result<Self, MicError> {
+        let (device, id, config) = unless_denied(denied(), Self::find)?;
         let rate = config.sample_rate();
         let capture =
             Arc::new(Capture::new(rate, config.channels()).map_err(|_| MicError::Storage)?);
@@ -206,7 +253,16 @@ impl Microphone {
             _ => return Err(MicError::Unsupported),
         }
         .map_err(refusal)?;
-        stream.play().map_err(|_| MicError::Failed)?;
+        // Access can change while WASAPI builds the stream. Keep this check
+        // off the mailbox thread too.
+        if denied() {
+            return Err(MicError::Denied);
+        }
+        // CPAL registers its default-device monitor only after building the
+        // stream. The default handle resolves the current endpoint on each id().
+        if device.id().map_err(refusal)? != id {
+            return Err(MicError::NoDevice);
+        }
         let anchor = Anchor::sample(
             || (Instant::now(), stream.now(), Instant::now()),
             ANCHOR_TRIES,

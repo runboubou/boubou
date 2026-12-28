@@ -57,12 +57,10 @@ fn released_desktop_candidate_is_refused_when_sender_disconnects() {
         let (link, keys) = link();
         let capture = Arc::new(Capture::new(RATE, 1).unwrap());
         let anchor = Anchor::sample(|| (base, StreamInstant::ZERO, base), 1, DEVICE_SLACK).unwrap();
-        let live = Live::new(anchor, capture, keys, Feeder::new(RATE).unwrap()).opened_by_press();
+        let live = Live::new(anchor, capture, keys, Feeder::new(RATE).unwrap());
         let hold = Hold::new(SOURCE, &hold_config(RATE)).unwrap();
         let mut held = Held::new(live, hold, SOURCE);
         let mut talk = Reports::default();
-        let mut runner = Script::default();
-        let mut sink = FakeSink::default();
         let press = base + ms(140);
         let release = base + ms(400);
         talk.requirements.push((press, base + ms(200)));
@@ -75,13 +73,12 @@ fn released_desktop_candidate_is_refused_when_sender_disconnects() {
         } else {
             Some(link)
         };
-        held.tick(&mut talk, &mut runner, &mut sink, release)
-            .unwrap();
+        held.tick(&mut talk, release).unwrap();
         assert_eq!(held.refused(), disconnected);
         assert_eq!(talk.presses, usize::from(!disconnected));
         if disconnected {
-            assert!(runner.expected.is_none());
-            assert!(runner.recordings.is_empty());
+            assert!(talk.script.expected.is_none());
+            assert!(talk.script.recordings.is_empty());
         }
         drop(link);
     }
@@ -103,7 +100,7 @@ fn one_hitch_report_cannot_cut_either_press() {
                 if first_waits {
                     rig.tick_with(&mut talk, 400);
                     assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
-                    assert!(!rig.mic.cleared.get() && !rig.voice.busy());
+                    assert!(!rig.voice.busy());
                 }
                 rig.release(310);
                 rig.press(345);
@@ -117,8 +114,8 @@ fn one_hitch_report_cannot_cut_either_press() {
                     rig.tick_with(&mut talk, 403);
                 }
                 assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
-                assert!(!rig.mic.cleared.get() && !rig.voice.busy());
-                assert!(rig.runner.recordings.is_empty());
+                assert!(!rig.voice.busy());
+                assert!(talk.script.recordings.is_empty());
                 rig.release(600);
                 rig.tick_with(&mut talk, 700);
                 if warm {
@@ -219,7 +216,6 @@ fn a_cold_claim_is_dropped_on_release_loss_or_discard() {
         }
         rig.tick_with(&mut talk, 320);
         assert_eq!((rig.mic.opens.get(), talk.presses), (0, 0));
-        assert!(!rig.mic.cleared.get());
     }
 }
 
@@ -230,122 +226,39 @@ fn a_disconnected_sender_drops_a_cached_cold_claim() {
     let opens = Cell::new(0);
     let mut voice = Lazy::new(
         keys,
-        || -> Result<Option<Microphone<()>>, MicError> {
+        || -> Result<Option<Opening<()>>, MicError> {
             opens.set(opens.get() + 1);
             Err(MicError::NoDevice)
         },
         || Some(Ok(())),
     );
     let mut talk = Reports::default();
-    let mut runner = Script::default();
-    let mut sink = FakeSink::default();
+    assert!(link.send(Key::StartBounds(Some(base))));
     assert!(link.send(Key::Edge(Edge::Press(base))));
     talk.requirements.push((base, base + ms(200)));
-    voice
-        .tick(&mut talk, &mut runner, &mut sink, base + ms(100))
-        .unwrap();
+    voice.tick(&mut talk, base + ms(100)).unwrap();
     assert!(talk.requirements.is_empty());
     drop(link);
-    voice
-        .tick(&mut talk, &mut runner, &mut sink, base + ms(200))
-        .unwrap();
+    voice.tick(&mut talk, base + ms(200)).unwrap();
     assert_eq!((opens.get(), talk.presses), (0, 0));
-}
-
-struct CheckingDuringLookup {
-    link: Rc<Link>,
-    reports: Reports,
-    checking: bool,
-}
-
-impl Talk for CheckingDuringLookup {
-    fn required_through(
-        &mut self,
-        earliest: Option<Instant>,
-        press: Instant,
-        previous: Option<Instant>,
-    ) -> Option<Requirement> {
-        if std::mem::take(&mut self.checking) {
-            assert!(self.link.send(Key::CheckingRelease(press)));
-        }
-        self.reports.required_through(earliest, press, previous)
-    }
-
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
-        self.reports.press(runner, sink)
-    }
-
-    fn take_sent(&mut self, now: Instant) {
-        self.reports.take_sent(now);
-    }
-
-    fn release(&mut self) {
-        self.reports.release();
-    }
 }
 
 #[test]
 fn disagreement_during_permission_lookup_suspends_cold_and_warm() {
     for warm in [false, true] {
-        let (mut rig, reports) = primed(warm);
-        let at = rig.at(140);
-        let mut talk = CheckingDuringLookup {
-            link: Rc::clone(&rig.link),
-            reports,
-            checking: true,
-        };
-        let presses = talk.reports.presses;
-        talk.reports.requirements.push((at, at));
+        let (mut rig, mut talk) = primed(warm);
+        let link = Rc::clone(&rig.link);
+        talk.on_lookup = Some(Box::new(move |press| {
+            assert!(link.send(Key::CheckingRelease(press)));
+        }));
+        let presses = talk.presses;
+        talk.requirements.push((rig.at(140), rig.at(140)));
         rig.press(140);
-        rig.voice
-            .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
-            .unwrap();
-        assert_eq!(talk.reports.presses, presses);
-        assert!(!rig.mic.cleared.get());
+        rig.tick_with(&mut talk, 140);
+        assert_eq!(talk.presses, presses);
         rig.through(150);
-        rig.voice
-            .tick(
-                &mut talk,
-                &mut rig.runner,
-                &mut rig.sink,
-                rig.base + ms(150),
-            )
-            .unwrap();
-        assert_eq!(talk.reports.presses, presses + 1);
-    }
-}
-
-struct Replacing {
-    link: Rc<Link>,
-    reports: Reports,
-    replace: bool,
-}
-
-impl Talk for Replacing {
-    fn required_through(
-        &mut self,
-        earliest: Option<Instant>,
-        press: Instant,
-        previous: Option<Instant>,
-    ) -> Option<Requirement> {
-        if std::mem::take(&mut self.replace) {
-            assert!(self.link.send(Key::Edge(Edge::Release(press))));
-            assert!(self.link.send(Key::StartBounds(Some(press))));
-            assert!(self.link.send(Key::Edge(Edge::Press(press))));
-        }
-        self.reports.required_through(earliest, press, previous)
-    }
-
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
-        self.reports.press(runner, sink)
-    }
-
-    fn take_sent(&mut self, now: Instant) {
-        self.reports.take_sent(now);
-    }
-
-    fn release(&mut self) {
-        self.reports.release();
+        rig.tick_with(&mut talk, 150);
+        assert_eq!(talk.presses, presses + 1);
     }
 }
 
@@ -353,24 +266,24 @@ impl Talk for Replacing {
 fn equal_time_replacement_during_lookup_needs_its_own_claim() {
     let mut rig = plain();
     let at = rig.at(100);
-    let mut talk = Replacing {
-        link: Rc::clone(&rig.link),
-        reports: Reports::default(),
-        replace: true,
+    let link = Rc::clone(&rig.link);
+    let mut talk = Reports {
+        on_lookup: Some(Box::new(move |press| {
+            assert!(link.send(Key::Edge(Edge::Release(press))));
+            assert!(link.send(Key::StartBounds(Some(press))));
+            assert!(link.send(Key::Edge(Edge::Press(press))));
+        })),
+        ..Reports::default()
     };
-    talk.reports.requirements.push((at, at));
+    talk.requirements.push((at, at));
     rig.press(100);
-    rig.voice
-        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
-        .unwrap();
-    assert_eq!((rig.mic.opens.get(), talk.reports.presses), (0, 0));
-    assert!(talk.reports.requirements.is_empty());
-    talk.reports.requirements.push((at, at));
-    rig.voice
-        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
-        .unwrap();
-    assert_eq!((rig.mic.opens.get(), talk.reports.presses), (1, 1));
-    assert!(talk.reports.requirements.is_empty());
+    rig.tick_with(&mut talk, 100);
+    assert_eq!((rig.mic.opens.get(), talk.presses), (0, 0));
+    assert!(talk.requirements.is_empty());
+    talk.requirements.push((at, at));
+    rig.tick_with(&mut talk, 100);
+    assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+    assert!(talk.requirements.is_empty());
 }
 
 #[test]

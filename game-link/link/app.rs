@@ -2,13 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The app of a conversation. Where its mailbox is decides the kind, and nothing in a `hello` can
+/// The app of a conversation. Where its mailbox is decides the kind, and nothing in the configuration can
 /// change that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum App<'a> {
     /// An app in the shared folder, by the app ID that its folder there is named after.
     Shared(&'a str),
-    /// An app in a shipped or given folder, by the `game` of its `hello`.
+    /// An app in a shipped or given folder, by the `game` of its configuration.
     Named(&'a str),
 }
 
@@ -35,7 +35,8 @@ pub(crate) fn shared_input(id: &str) -> Option<std::path::PathBuf> {
     let folder = dirs::home_dir()?
         .canonicalize()
         .ok()?
-        .join(".boubou/apps")
+        .join(".boubou")
+        .join("apps")
         .join(id);
     let input = folder.join("to_boubou.txt");
     (input.canonicalize().ok()? == input && input.is_file()).then_some(folder)
@@ -46,17 +47,15 @@ impl super::Game {
     // A shared mailbox can follow a redirect for typing. Never let its resolved
     // destination acquire microphone authority if the named folder later changes.
     pub(crate) fn direct_input(&self) -> bool {
-        let Some((folder, _)) = &self.mailbox else {
-            return false;
-        };
-        match &self.link.origin {
+        let folder = &self.folder;
+        match &self.origin {
             super::MailboxKind::Shared(id) => shared_input(id).as_ref() == Some(folder),
             super::MailboxKind::Mod { .. } => {
                 folder
                     .join("to_boubou.txt")
                     .symlink_metadata()
                     .is_ok_and(|meta| meta.is_file())
-                    && super::finder::still_a_mod(folder, folder.canonicalize().ok().as_deref())
+                    && self.origin.owns(folder)
             }
             super::MailboxKind::Fixed => false,
         }

@@ -1,8 +1,8 @@
-use super::super::super::turn::{FakeSink, Runner, Script, TestTalk};
+use super::super::super::turn::{Holds, Script};
 use super::*;
+use crate::host::capture::hold::EndReason;
 use crate::trace;
 use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
-use serde_json::Value;
 use std::cell::Cell;
 use std::time::Duration;
 
@@ -26,9 +26,7 @@ fn samples(duration: Duration) -> usize {
 struct Rig {
     base: Instant,
     held: Held<Scripted>,
-    talk: TestTalk,
     runner: Script,
-    sink: FakeSink,
 }
 
 fn rig() -> Rig {
@@ -39,12 +37,7 @@ fn rig() -> Rig {
     Rig {
         base,
         held: Held::new(Scripted::new(base), hold, SOURCE),
-        talk: TestTalk::default(),
         runner: Script::default(),
-        sink: FakeSink {
-            instant: true,
-            ..FakeSink::default()
-        },
     }
 }
 
@@ -68,11 +61,9 @@ impl Rig {
         self.held.hands.capture(ms(at), pcm, PACKET);
     }
 
-    fn tick(&mut self, at: u64) -> Option<Output> {
+    fn tick(&mut self, at: u64) {
         let now = self.base + ms(at);
-        self.held
-            .tick(&mut self.talk, &mut self.runner, &mut self.sink, now)
-            .unwrap()
+        self.held.tick(&mut self.runner, now).unwrap();
     }
 
     fn permit(&self) -> PressPermit {
@@ -80,18 +71,12 @@ impl Rig {
     }
 }
 
-fn cancels(sent: &[Value]) -> usize {
-    sent.iter()
-        .filter(|event| **event == crate::gaps::cancel(true))
-        .count()
-}
-
 #[test]
 fn a_hold_is_sent_once_with_exactly_what_was_captured() {
     let mut rig = rig();
     let pcm = speech(samples(ms(500)));
     rig.press(0);
-    assert_eq!(rig.tick(0), None);
+    rig.tick(0);
     assert!(rig.held.busy());
     rig.capture(0, &pcm);
     rig.tick(300);
@@ -104,7 +89,6 @@ fn a_hold_is_sent_once_with_exactly_what_was_captured() {
     assert!(rig.runner.expected.is_none());
     rig.tick(1_000);
     assert_eq!(rig.runner.recordings.len(), 1);
-    assert!(rig.runner.sent.is_empty());
 }
 
 #[test]
@@ -159,7 +143,6 @@ fn a_tap_or_digital_silence_sends_nothing() {
     assert!(!rig.held.busy());
     assert!(rig.permit().revoked());
     assert!(rig.runner.recordings.is_empty());
-    assert!(rig.runner.sent.is_empty());
 }
 
 #[test]
@@ -175,12 +158,11 @@ fn the_limit_sends_the_hold_and_the_next_press_needs_its_release() {
     }
     rig.tick(30_000);
     assert_eq!(rig.runner.recordings, [pcm]);
+    assert_eq!(rig.runner.log, ["press", "limit", "sent", "end"]);
     assert!(!rig.held.busy());
-    // The key is still down. Its reply plays.
-    assert_eq!(cancels(&rig.runner.sent), 0);
 
-    // A press before the release is refused, and the release re-arms the key.
-    // Until then it still cancels replies.
+    // The key is still down. A press before the release is refused, and the release
+    // re-arms the key. Until then it still holds replies back.
     rig.press(30_100);
     rig.tick(30_100);
     assert!(rig.held.busy());
@@ -194,7 +176,29 @@ fn the_limit_sends_the_hold_and_the_next_press_needs_its_release() {
 }
 
 #[test]
-fn lost_input_discards_the_hold_and_a_fresh_press_works() {
+fn a_delayed_poll_reports_the_limit_only_when_the_key_was_held_that_long() {
+    for (up, silent) in [(29_999, false), (30_000, false), (30_001, true)] {
+        let mut rig = rig();
+        rig.press(0);
+        rig.tick(0);
+        let mut pcm = speech(samples(ms(30_000)));
+        if silent {
+            pcm.fill(0);
+        }
+        rig.capture(0, &pcm);
+        rig.release(up);
+        for at in (1_000..30_000).step_by(1_000) {
+            rig.tick(at);
+        }
+        rig.tick(30_001);
+        rig.tick(30_010);
+        assert_eq!(rig.runner.log.contains(&"limit"), up >= 30_000);
+        assert_eq!(rig.runner.recordings.len(), usize::from(!silent));
+    }
+}
+
+#[test]
+fn lost_input_revokes_the_hold_and_refuses_further_presses() {
     let mut rig = rig();
     rig.press(0);
     rig.tick(0);
@@ -209,18 +213,14 @@ fn lost_input_discards_the_hold_and_a_fresh_press_works() {
     rig.release(300);
     rig.tick(300);
     assert!(!rig.held.busy());
-
-    let pcm = speech(samples(ms(200)));
     rig.press(400);
     rig.tick(400);
-    rig.capture(400, &pcm);
-    rig.release(600);
-    rig.tick(600);
-    assert_eq!(rig.runner.recordings, [pcm]);
+    assert!(rig.held.refused() && !rig.held.busy());
+    assert!(rig.runner.recordings.is_empty());
 }
 
 #[test]
-fn lost_input_after_the_limit_re_arms_the_key() {
+fn lost_input_after_the_limit_retires_the_stream() {
     let mut rig = rig();
     rig.press(0);
     rig.tick(0);
@@ -231,26 +231,24 @@ fn lost_input_after_the_limit_re_arms_the_key() {
     assert_eq!(rig.runner.recordings.len(), 1);
     rig.lose();
     rig.tick(30_100);
-    rig.press(30_200);
-    rig.tick(30_200);
-    assert!(rig.held.busy());
+    assert!(rig.held.refused() && !rig.held.busy());
+    assert_eq!(rig.runner.log, ["press", "limit", "sent", "end", "end"]);
 }
 
 #[test]
 fn a_press_without_a_clock_mapping_interrupts_but_holds_nothing() {
     let mut rig = rig();
-    rig.talk.replying = true;
     rig.held.hands.unmapped = true;
     rig.press(10);
-    assert_eq!(rig.tick(10), Some(Output::Interrupted));
-    assert_eq!(cancels(&rig.runner.sent), 1);
+    rig.tick(10);
+    assert_eq!(rig.runner.log, ["press"]);
     assert!(rig.held.busy());
     assert!(rig.runner.expected.is_none());
     // Its release lets the next reply play.
     rig.release(20);
     rig.tick(20);
     assert!(!rig.held.busy());
-    assert_eq!(cancels(&rig.runner.sent), 1);
+    assert_eq!(rig.runner.log, ["press", "end"]);
 }
 
 #[test]
@@ -350,7 +348,7 @@ fn lost_input_after_a_refused_press_lets_replies_play() {
     rig.tick(30_100);
     rig.lose();
     rig.tick(30_200);
-    assert_eq!(cancels(&rig.runner.sent), 0);
+    assert!(!rig.held.busy());
 }
 
 #[test]
@@ -361,7 +359,7 @@ fn lost_input_after_a_press_without_a_hold_lets_replies_play() {
     rig.tick(0);
     rig.lose();
     rig.tick(100);
-    assert_eq!(cancels(&rig.runner.sent), 0);
+    assert!(!rig.held.busy());
 }
 
 #[test]
@@ -429,7 +427,7 @@ fn observed_admission_requires_known_bounds_and_own_progress() {
         earliest: Some(base),
         previous: None,
         release: None,
-        required: Some(Requirement::Observed(press)),
+        required: Some(press),
         refusal: None,
     };
     assert!(waiting.covered(press, Some(press)));
@@ -439,36 +437,6 @@ fn observed_admission_requires_known_bounds_and_own_progress() {
     assert!(!waiting.covered(press, Some(press)));
     waiting.earliest = None;
     assert!(!waiting.covered(press, Some(press)));
-    waiting.required = Some(Requirement::Local);
-    assert!(waiting.covered(press, Some(press)));
-}
-
-/// Records what the talk key tells its owner.
-#[derive(Default)]
-struct Log(Vec<&'static str>);
-
-impl Talk for Log {
-    fn required_through(
-        &mut self,
-        _: Option<Instant>,
-        _: Instant,
-        _: Option<Instant>,
-    ) -> Option<Requirement> {
-        Some(Requirement::Local)
-    }
-
-    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
-        self.0.push("press");
-        Ok(false)
-    }
-
-    fn take_sent(&mut self, _: Instant) {
-        self.0.push("sent");
-    }
-
-    fn release(&mut self) {
-        self.0.push("end");
-    }
 }
 
 #[test]
@@ -476,15 +444,11 @@ fn every_press_ends_whether_or_not_its_recording_is_sent() {
     let run = |script: fn(&mut Rig), until: u64| {
         let mut rig = rig();
         script(&mut rig);
-        let mut log = Log::default();
         for at in (0..=until).step_by(20) {
-            let now = rig.base + ms(at);
-            rig.held
-                .tick(&mut log, &mut rig.runner, &mut rig.sink, now)
-                .unwrap();
+            rig.tick(at);
         }
         assert!(!rig.held.busy());
-        log.0
+        rig.runner.log
     };
     let take = |rig: &mut Rig| {
         rig.press(0);
@@ -513,6 +477,7 @@ fn every_press_ends_whether_or_not_its_recording_is_sent() {
     // The key goes up after the loss, which ends the press again.
     let lost = |rig: &mut Rig| {
         rig.press(0);
+        rig.tick(0);
         rig.lose();
         rig.release(300);
     };
@@ -537,7 +502,21 @@ fn every_press_ends_whether_or_not_its_recording_is_sent() {
         rig.capture(0, &speech(samples(ms(30_000))));
         rig.release(30_100);
     };
-    assert_eq!(run(limit, 30_200), ["press", "sent", "end", "end"]);
+    assert_eq!(run(limit, 30_200), ["press", "limit", "sent", "end", "end"]);
+}
+
+#[test]
+fn a_press_that_the_game_refuses_records_nothing() {
+    let mut rig = rig();
+    rig.runner.refuses = true;
+    rig.capture(0, &speech(samples(ms(400))));
+    rig.press(0);
+    let lines = trace::traced(|| rig.tick(0));
+    assert_eq!(unsent_reasons(&lines), ["Refused"]);
+    assert!(rig.held.refused() && !rig.held.busy());
+    rig.release(200);
+    rig.tick(200);
+    assert!(rig.runner.expected.is_none() && rig.runner.recordings.is_empty());
 }
 
 #[test]
@@ -546,7 +525,7 @@ fn the_trace_names_why_a_hold_sent_nothing() {
     let press = Press::issue(1, 1).unwrap();
     for (outcome, reason) in [
         (Outcome::Pending, None),
-        (Outcome::Empty(press), Some("Silence")),
+        (Outcome::Empty(press, EndReason::Released), Some("Silence")),
         (Outcome::Discarded(press, None), Some("Cancelled")),
         (
             Outcome::Discarded(press, Some(CaptureError::Discontinuity)),
@@ -670,7 +649,7 @@ fn every_hold_that_sends_nothing_traces_one_reason() {
 }
 
 #[test]
-fn observed_equal_to_press_does_not_take_local_immediate_path() {
+fn a_matching_report_cannot_override_a_queued_loss() {
     let mut rig = rig();
     let at = rig.base + ms(140);
     let mut talk = Seen {
@@ -680,7 +659,7 @@ fn observed_equal_to_press_does_not_take_local_immediate_path() {
     rig.press(140);
     rig.lose();
     rig.tick_with(&mut talk, 140);
-    assert!(talk.log.0.is_empty());
+    assert!(talk.script.log.is_empty());
     assert!(!rig.held.busy());
 }
 
@@ -688,15 +667,28 @@ fn observed_equal_to_press_does_not_take_local_immediate_path() {
 #[derive(Default)]
 struct Seen {
     seen: Vec<Instant>,
+    capture_after: Option<Instant>,
     requirements: Vec<(Instant, Instant)>,
     /// Every press it was asked about, with the one before it.
     asked: Vec<(Instant, Option<Instant>)>,
-    log: Log,
-    /// A press cuts a reply off.
-    cuts: bool,
+    script: Script,
     /// Why the game does not let a press talk, and how often that was asked.
     refusal: Option<Refusal>,
     explained: Cell<usize>,
+}
+
+impl Holds for Seen {
+    fn session(&self) -> u64 {
+        self.script.session()
+    }
+
+    fn permit(&mut self) -> &mut Option<PressPermit> {
+        self.script.permit()
+    }
+
+    fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
+        self.script.commit(pcm)
+    }
 }
 
 impl Talk for Seen {
@@ -705,12 +697,12 @@ impl Talk for Seen {
         _: Option<Instant>,
         press: Instant,
         previous: Option<Instant>,
-    ) -> Option<Requirement> {
+    ) -> Option<Instant> {
         self.asked.push((press, previous));
         if let Some(index) = self.requirements.iter().position(|(at, _)| *at == press) {
-            return Some(Requirement::Observed(self.requirements.remove(index).1));
+            return Some(self.requirements.remove(index).1);
         }
-        self.seen.contains(&press).then_some(Requirement::Local)
+        self.seen.contains(&press).then_some(press)
     }
 
     fn refusal(&self, _: Option<Instant>, _: Instant, _: Option<Instant>) -> Option<Refusal> {
@@ -718,26 +710,22 @@ impl Talk for Seen {
         self.refusal
     }
 
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
-        self.log.press(runner, sink)?;
-        Ok(self.cuts)
+    fn press(&mut self) -> Result<bool> {
+        self.script.press()
     }
 
-    fn take_sent(&mut self, now: Instant) {
-        self.log.take_sent(now);
+    fn capture_after(&self) -> Option<Instant> {
+        self.capture_after
     }
 
     fn release(&mut self) {
-        self.log.release();
+        self.script.release();
     }
 }
 
 impl Rig {
-    fn tick_with(&mut self, talk: &mut Seen, at: u64) -> Option<Output> {
-        let now = self.base + ms(at);
-        self.held
-            .tick(talk, &mut self.runner, &mut self.sink, now)
-            .unwrap()
+    fn tick_with(&mut self, talk: &mut Seen, at: u64) {
+        self.held.tick(talk, self.base + ms(at)).unwrap();
     }
 }
 
@@ -746,10 +734,7 @@ fn a_queued_release_limits_a_waiting_answer_before_it_can_cut() {
     for (now, required, starts) in [(409, 300, true), (410, 300, false), (409, 311, false)] {
         for replacement in [false, true] {
             let mut rig = rig();
-            let mut talk = Seen {
-                cuts: true,
-                ..Seen::default()
-            };
+            let mut talk = Seen::default();
             rig.capture(0, &speech(samples(ms(500))));
             rig.press(140);
             rig.tick_with(&mut talk, 140);
@@ -759,31 +744,27 @@ fn a_queued_release_limits_a_waiting_answer_before_it_can_cut() {
             if replacement {
                 rig.press(345);
             }
-            let output = rig.tick_with(&mut talk, now);
-            assert_eq!(output == Some(Output::Interrupted), starts);
-            assert_eq!(talk.log.0.contains(&"press"), starts);
+            rig.tick_with(&mut talk, now);
+            assert_eq!(talk.script.log.contains(&"press"), starts);
             if starts {
                 assert_eq!(
-                    rig.runner.recordings,
+                    talk.script.recordings,
                     [speech(samples(ms(500)))[samples(ms(140))..samples(ms(310))].to_vec()]
                 );
             } else {
-                assert!(rig.runner.recordings.is_empty());
+                assert!(talk.script.recordings.is_empty());
             }
         }
     }
     let mut rig = rig();
-    let mut talk = Seen {
-        cuts: true,
-        ..Seen::default()
-    };
+    let mut talk = Seen::default();
     rig.press(140);
     rig.tick_with(&mut talk, 140);
     talk.requirements
         .push((rig.base + ms(140), rig.base + ms(300)));
     rig.lose();
-    assert_eq!(rig.tick_with(&mut talk, 400), None);
-    assert!(!rig.held.busy());
+    rig.tick_with(&mut talk, 400);
+    assert!(talk.script.log.is_empty() && !rig.held.busy());
 }
 
 #[test]
@@ -791,31 +772,62 @@ fn a_press_that_waits_does_nothing_until_it_may_talk_and_keeps_its_start() {
     // The answer comes during the hold, at its end, and just after the release.
     for answer in [140, 400, 480] {
         let mut rig = rig();
-        let mut talk = Seen {
-            cuts: true,
-            ..Seen::default()
-        };
+        let mut talk = Seen::default();
         let pcm = speech(samples(ms(600)));
         rig.capture(0, &pcm);
         rig.press(100);
         rig.release(400);
         for at in (100..answer).step_by(20) {
-            assert_eq!(rig.tick_with(&mut talk, at), None);
+            rig.tick_with(&mut talk, at);
             assert!(rig.held.waiting() && !rig.held.busy());
         }
-        assert!(talk.log.0.is_empty() && rig.runner.sent.is_empty());
-        assert!(rig.runner.expected.is_none());
+        assert!(talk.script.log.is_empty());
+        assert!(talk.script.expected.is_none());
         talk.seen.push(rig.base + ms(100));
-        assert_eq!(rig.tick_with(&mut talk, answer), Some(Output::Interrupted));
+        rig.tick_with(&mut talk, answer);
         assert!(!rig.held.waiting() && !rig.held.refused());
         for at in (answer..=600).step_by(20) {
             rig.tick_with(&mut talk, at);
         }
-        assert_eq!(talk.log.0, ["press", "sent", "end"], "answered at {answer}");
         assert_eq!(
-            rig.runner.recordings,
+            talk.script.log,
+            ["press", "sent", "end"],
+            "answered at {answer}"
+        );
+        assert_eq!(
+            talk.script.recordings,
             [pcm[samples(ms(100))..samples(ms(400))].to_vec()]
         );
+    }
+}
+
+#[test]
+fn a_warm_microphone_excludes_playback_without_extending_the_hold() {
+    for (end, release) in [(60, 400), (175, 400), (420, 400), (175, 30_100)] {
+        let mut rig = rig();
+        let mut talk = Seen {
+            seen: vec![rig.base + ms(100)],
+            capture_after: Some(rig.base + ms(end)),
+            ..Seen::default()
+        };
+        let pcm = speech(samples(ms(release + 100)));
+        rig.capture(0, &pcm);
+        rig.press(100);
+        if release < 30_100 {
+            rig.release(release);
+        }
+        rig.tick_with(&mut talk, 140);
+        assert_eq!(rig.held.mic(rig.base + ms(140)), Some(end <= 140));
+        assert_eq!(rig.held.mic(rig.base + ms(end.max(140))), Some(true));
+        rig.tick_with(&mut talk, release);
+        if end >= release {
+            assert!(talk.script.recordings.is_empty());
+        } else {
+            let expected = &pcm[samples(ms(end.max(100)))..samples(ms(release))];
+            assert_eq!(talk.script.recordings.len(), 1);
+            assert_eq!(talk.script.recordings[0].len(), expected.len());
+            assert_eq!(talk.script.recordings[0], expected);
+        }
     }
 }
 
@@ -853,7 +865,7 @@ fn a_missed_press_traces_once_why_no_report_matched() {
     );
 
     // One that a report matches after all has no such line.
-    rig.release(1_300);
+    rig.held.discard(rig.base + ms(1_300));
     rig.press(1_400);
     let lines = trace::traced(|| {
         rig.tick_with(&mut talk, 1_400);
@@ -892,23 +904,7 @@ fn a_press_that_never_may_talk_is_given_up() {
         // Too late.
         talk.seen.push(rig.base + ms(100));
         rig.tick_with(&mut talk, until + 20);
-        assert!(talk.log.0.is_empty());
-        // The next press works.
-        let start = until + 100;
-        talk.seen.push(rig.base + ms(start));
-        rig.release(start - 20);
-        rig.capture(start, &speech(samples(ms(200))));
-        rig.press(start);
-        rig.release(start + 200);
-        for at in (start..=start + 200).step_by(20) {
-            rig.tick_with(&mut talk, at);
-        }
-        assert!(!rig.held.refused());
-        assert_eq!(rig.runner.recordings.len(), 1);
-        assert_eq!(
-            talk.asked.last().unwrap(),
-            &(rig.base + ms(start), Some(rig.base + ms(100)))
-        );
+        assert!(talk.script.log.is_empty());
     }
 }
 
@@ -924,11 +920,11 @@ fn an_answer_that_comes_too_late_cuts_nothing_off() {
         }
         rig.tick_with(&mut talk, 130);
         talk.seen.push(rig.base + ms(100));
-        assert_eq!(rig.tick_with(&mut talk, at), None);
+        rig.tick_with(&mut talk, at);
         // It was asked about, so its yes is used up. The player did press in the game.
         assert_eq!(talk.asked.len(), 2);
-        assert!(!rig.held.waiting() && !rig.held.refused() && !rig.held.busy());
-        assert!(talk.log.0.is_empty());
+        assert!(!rig.held.waiting() && rig.held.refused() && !rig.held.busy());
+        assert!(talk.script.log.is_empty());
     }
 }
 
@@ -946,7 +942,7 @@ fn a_press_is_asked_about_before_a_newer_one_replaces_it() {
     rig.press(310);
     rig.tick_with(&mut talk, 320);
     assert_eq!(
-        rig.runner.recordings,
+        talk.script.recordings,
         [pcm[samples(ms(100))..samples(ms(300))].to_vec()]
     );
     assert!(rig.held.waiting());
@@ -970,33 +966,15 @@ fn an_earlier_recording_finishes_while_a_press_waits() {
         if lost {
             rig.lose();
             rig.tick_with(&mut talk, 220);
-            assert!(!rig.held.waiting() && !rig.held.refused());
+            assert!(!rig.held.waiting() && rig.held.refused());
         }
         let pcm = speech(samples(ms(200)));
         rig.capture(0, &pcm);
         rig.tick_with(&mut talk, 230);
-        assert_eq!(rig.runner.recordings, [pcm]);
-        assert_eq!(talk.log.0, ["press", "sent", "end"]);
+        assert_eq!(talk.script.recordings, [pcm]);
+        assert_eq!(talk.script.log, ["press", "sent", "end"]);
         assert_eq!(rig.held.waiting(), !lost);
     }
-}
-
-#[test]
-fn only_the_newest_press_waits() {
-    let mut rig = rig();
-    let mut talk = Seen::default();
-    rig.press(100);
-    rig.release(120);
-    rig.press(140);
-    rig.tick_with(&mut talk, 140);
-    // The first one is over, so its answer comes too late.
-    talk.seen.push(rig.base + ms(100));
-    rig.tick_with(&mut talk, 160);
-    assert!(rig.held.waiting() && talk.log.0.is_empty());
-    talk.seen.push(rig.base + ms(140));
-    rig.tick_with(&mut talk, 180);
-    assert_eq!(talk.log.0, ["press"]);
-    assert!(rig.held.busy());
 }
 
 #[test]
@@ -1009,5 +987,5 @@ fn discarding_drops_a_press_that_waits() {
     assert!(!rig.held.waiting() && !rig.held.refused());
     talk.seen.push(rig.base + ms(100));
     rig.tick_with(&mut talk, 140);
-    assert!(talk.log.0.is_empty());
+    assert!(talk.script.log.is_empty());
 }

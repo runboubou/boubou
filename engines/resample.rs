@@ -93,9 +93,14 @@ impl<const TARGET_RATE: u32> Resampler<TARGET_RATE> {
         self.discard_consumed();
     }
 
+    /// Output position of the input boundary, including samples still in the filter.
+    pub(crate) fn target_len(&self) -> u64 {
+        (self.total_in * u64::from(TARGET_RATE) + u64::from(self.src_rate) / 2)
+            / u64::from(self.src_rate)
+    }
+
     pub(crate) fn finish(mut self, out: &mut Vec<i16>) {
-        let target_len = (self.total_in * u64::from(TARGET_RATE) + u64::from(self.src_rate) / 2)
-            / u64::from(self.src_rate);
+        let target_len = self.target_len();
         if self.out_index >= target_len {
             return;
         }

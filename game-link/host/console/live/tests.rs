@@ -1,6 +1,6 @@
-use super::super::super::turn::{FakeSink, Output, Script, TestTalk};
+use super::super::super::turn::Script;
 use super::super::clock::DEVICE_SLACK;
-use super::super::held::{Held, Voice};
+use super::super::held::Held;
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::*;
 use cpal::{InputStreamTimestamp, SampleFormat, SupportedBufferSize, SupportedStreamConfig};
@@ -45,9 +45,7 @@ impl Hand {
 struct Bench {
     base: Instant,
     held: Held<Live>,
-    talk: TestTalk,
     runner: Script,
-    sink: FakeSink,
     capture: Arc<Capture>,
     /// The key thread's end. `None` once the thread is gone.
     link: Option<Link>,
@@ -60,7 +58,6 @@ struct Bench {
     /// The capture time of the next packet.
     next: Duration,
     now: Duration,
-    outputs: Vec<Output>,
     /// The microphone failed and delivers no more packets.
     failed: bool,
 }
@@ -82,12 +79,7 @@ impl Bench {
         Self {
             base,
             held: Held::new(live, Hold::new(SOURCE, &config).unwrap(), SOURCE),
-            talk: TestTalk::default(),
             runner: Script::default(),
-            sink: FakeSink {
-                instant: true,
-                ..FakeSink::default()
-            },
             capture,
             link: Some(link),
             gate: Gate::new(),
@@ -96,7 +88,6 @@ impl Bench {
             delay,
             next: Duration::ZERO,
             now: Duration::ZERO,
-            outputs: Vec::new(),
             failed: false,
         }
     }
@@ -162,16 +153,7 @@ impl Bench {
                     assert!(link.send(key));
                 }
             }
-            let output = self
-                .held
-                .tick(
-                    &mut self.talk,
-                    &mut self.runner,
-                    &mut self.sink,
-                    self.base + now,
-                )
-                .unwrap();
-            self.outputs.extend(output);
+            self.held.tick(&mut self.runner, self.base + now).unwrap();
         }
     }
 
@@ -206,10 +188,11 @@ fn assert_inside(recording: &[i16], down: Duration, up: Duration) {
 }
 
 #[test]
-fn local_queued_press_starts_before_release_and_loss() {
+fn a_queued_press_can_use_its_release_only_if_input_survives() {
     for loss in [false, true] {
         let mut bench = Bench::new(Duration::ZERO);
         let link = bench.link.as_ref().unwrap();
+        assert!(link.send(Key::StartBounds(Some(bench.base + ms(96)))));
         assert!(link.send(Key::Edge(Edge::Press(bench.base + ms(100)))));
         assert!(link.send(Key::Edge(Edge::Release(bench.base + ms(400)))));
         if loss {
@@ -217,17 +200,10 @@ fn local_queued_press_starts_before_release_and_loss() {
         }
         bench
             .held
-            .tick(
-                &mut bench.talk,
-                &mut bench.runner,
-                &mut bench.sink,
-                bench.base + ms(400),
-            )
+            .tick(&mut bench.runner, bench.base + ms(400))
             .unwrap();
-        assert!(bench.runner.expected.is_some());
-        if loss {
-            assert!(bench.runner.expected.as_ref().unwrap().revoked());
-        }
+        assert_eq!(bench.runner.expected.is_some(), !loss);
+        assert_eq!(bench.held.refused(), loss);
     }
 }
 
@@ -267,18 +243,14 @@ fn a_tap_seen_by_one_read_opens_a_hold_but_sends_nothing() {
 }
 
 #[test]
-fn losing_focus_mid_hold_discards_it_and_the_next_press_records() {
+fn losing_focus_mid_hold_discards_it_and_retires_the_stream() {
     let mut bench = Bench::new(ms(5));
     let mut hand = Hand::hold(ms(100), ms(600));
     hand.unfocused = Some(ms(300));
     bench.run(&hand, ms(700));
     assert!(bench.runner.recordings.is_empty());
     assert!(!bench.held.busy());
-    // Focus comes back with the key up, and a fresh press records.
-    let hand = Hand::hold(ms(800), ms(1_200));
-    bench.run(&hand, ms(1_400));
-    assert_eq!(bench.runner.recordings.len(), 1);
-    assert_inside(&bench.runner.recordings[0], ms(800), ms(1_200));
+    assert!(bench.held.refused());
 }
 
 #[test]
@@ -355,8 +327,7 @@ fn a_key_thread_gone_mid_hold_discards_it() {
 #[test]
 fn a_failed_microphone_counts_as_stopped() {
     let mut bench = Bench::new(ms(0));
-    assert!(!Voice::stopped(&bench.held));
+    assert!(!bench.held.stopped());
     bench.fail();
-    assert!(Voice::stopped(&bench.held));
-    assert!(!Voice::stopped(&None::<Held<Live>>));
+    assert!(bench.held.stopped());
 }

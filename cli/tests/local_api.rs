@@ -436,5 +436,5 @@ fn windows_requires_the_listener_key_and_origin() {
     let (status, details) = server.send("GET /v1/capabilities", &auth, b"");
     assert_eq!(status, 200);
     assert!(details["realtime"].is_object());
-    assert_eq!(details["api_version"], 2);
+    assert_eq!(details["api_version"], 3);
 }

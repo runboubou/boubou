@@ -201,7 +201,6 @@ impl Grant {
     }
 
     /// The actual deadline, including any temporary microphone-opening extension.
-    #[cfg(windows)]
     pub(in crate::host) fn until(&self) -> Option<Instant> {
         self.state().talk.as_ref().map(|(_, until)| *until)
     }

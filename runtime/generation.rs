@@ -267,60 +267,64 @@ impl Runtime {
     ) -> Result<Finish> {
         validate_tools(&prompt.tools, &prompt.tool_choice)
             .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
-        prompt.validate_messages()?;
+        validate_messages(&prompt.messages)?;
         let finish = self.ops.generate(binding, prompt, emit, check)?;
         Ok(finish.resolve(&prompt.tools, &prompt.tool_choice))
     }
 }
 
-impl Prompt {
-    // Direct clients supply their own history. Reject invalid roles,
-    // unmatched results and malformed arguments before acquiring a worker.
-    fn validate_messages(&self) -> Result<()> {
-        let mut seen = HashSet::new();
-        let mut pending = HashSet::new();
-        for message in &self.messages {
-            let role = message["role"].as_str().context("Missing role")?;
+/// Instructions come first. Each group of calls is followed directly by one
+/// output per call, in any order. Separate groups may reuse a call ID.
+pub(crate) fn validate_messages(messages: &[Value]) -> Result<()> {
+    let mut front = true;
+    let mut pending = HashSet::new();
+    for message in messages {
+        let role = message["role"].as_str().context("Missing role")?;
+        ensure!(
+            matches!(role, "system" | "user" | "assistant" | "tool"),
+            "Invalid role"
+        );
+        ensure!(role != "system" || front, "Misplaced instructions");
+        front = role == "system";
+        if role == "tool" {
             ensure!(
-                matches!(role, "system" | "user" | "assistant" | "tool"),
-                "Invalid role"
+                message["tool_call_id"]
+                    .as_str()
+                    .is_some_and(|id| pending.remove(id)),
+                "Unmatched function output"
             );
-            if let Some(calls) = message.get("tool_calls") {
-                let calls = calls.as_array().context("Expected function calls")?;
-                ensure!(
-                    role == "assistant"
-                        && !calls.is_empty()
-                        && (message["content"].is_null() || message["content"].is_string()),
-                    "Invalid tool message"
-                );
-                for call in calls {
-                    let id = call["id"].as_str().context("Missing call ID")?;
-                    ensure!(!id.is_empty() && seen.insert(id), "Invalid call ID");
-                    pending.insert(id);
-                    let function = &call["function"];
-                    let name = function["name"].as_str().context("Missing function name")?;
-                    ensure!(valid_name(name), "Invalid function name");
-                    let args = &function["arguments"];
-                    ensure!(
-                        args.is_object() || arguments(args).is_some(),
-                        "Invalid function arguments"
-                    );
-                }
-            } else {
-                ensure!(message["content"].is_string(), "Expected text");
-            }
-            if role == "tool" {
-                ensure!(
-                    message["tool_call_id"]
-                        .as_str()
-                        .is_some_and(|id| pending.remove(id)),
-                    "Unmatched function output"
-                );
-            }
+        } else {
+            ensure!(pending.is_empty(), "Missing function output");
         }
-        Ok(())
+        if let Some(calls) = message.get("tool_calls") {
+            let calls = calls.as_array().context("Expected function calls")?;
+            ensure!(
+                role == "assistant"
+                    && !calls.is_empty()
+                    && (message["content"].is_null() || message["content"].is_string()),
+                "Invalid tool message"
+            );
+            for call in calls {
+                let id = call["id"].as_str().context("Missing call ID")?;
+                ensure!(!id.is_empty() && pending.insert(id), "Invalid call ID");
+                let function = &call["function"];
+                let name = function["name"].as_str().context("Missing function name")?;
+                ensure!(valid_name(name), "Invalid function name");
+                let args = &function["arguments"];
+                ensure!(
+                    args.is_object() || arguments(args).is_some(),
+                    "Invalid function arguments"
+                );
+            }
+        } else {
+            ensure!(message["content"].is_string(), "Expected text");
+        }
     }
+    ensure!(pending.is_empty(), "Missing function output");
+    Ok(())
+}
 
+impl Prompt {
     pub(crate) fn request(&self, count: bool) -> Result<Option<Vec<u8>>> {
         let bytes = serde_json::to_vec(&(count, self))?;
         // The decode request must fit too. JSON false is one byte longer than true.

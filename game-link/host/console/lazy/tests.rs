@@ -1,11 +1,10 @@
-use super::super::super::playback::PlaybackError;
-use super::super::super::turn::{FakeSink, Runner, Script, TestTalk};
+use super::super::super::capture::hold::PressPermit;
+use super::super::super::turn::{Holds, Script};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
 use super::super::key::{Gate, Key, Link, POLL, Sample, Up, link};
 use super::super::packets::Capture;
 use super::*;
-use crate::gaps::Stats;
 use crate::trace::Refusal;
 use cpal::{InputStreamTimestamp, StreamInstant};
 use std::cell::{Cell, RefCell};
@@ -38,10 +37,6 @@ fn audio(range: Range<usize>) -> Vec<i16> {
 struct Fake {
     opens: Cell<usize>,
     closed: Cell<bool>,
-    /// Playback has been cleared.
-    cleared: Cell<bool>,
-    /// It already had been when the microphone began to open.
-    cut_first: Cell<bool>,
     /// Where the clocks are anchored, in milliseconds since `base`.
     anchored: Cell<u64>,
     capture: RefCell<Option<Arc<Capture>>>,
@@ -51,7 +46,6 @@ struct Fake {
     slow: Cell<bool>,
     /// How often one was looked for.
     looks: Cell<usize>,
-    on_clear: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Fake {
@@ -69,44 +63,7 @@ impl Drop for Stream {
     }
 }
 
-/// A speaker that says when it is cleared.
-struct Speaker(FakeSink, Rc<Fake>);
-
-impl Sink for Speaker {
-    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
-        self.0.enqueue(pcm)
-    }
-
-    fn finish(&mut self) -> Result<(), PlaybackError> {
-        self.0.finish()
-    }
-
-    fn take_stats(&mut self) -> Option<Stats> {
-        self.0.take_stats()
-    }
-
-    fn clear(&mut self) -> Result<(), PlaybackError> {
-        self.1.cleared.set(true);
-        if let Some(action) = self.1.on_clear.borrow_mut().take() {
-            action();
-        }
-        self.0.clear()
-    }
-
-    fn take_dropped(&mut self) -> Option<usize> {
-        self.0.take_dropped()
-    }
-
-    fn pending_samples(&self) -> Result<usize, PlaybackError> {
-        self.0.pending_samples()
-    }
-
-    fn check(&self) -> Result<(), PlaybackError> {
-        self.0.check()
-    }
-}
-
-type Open = Box<dyn FnMut() -> Result<Option<Microphone<Stream>>, MicError>>;
+type Open = Box<dyn FnMut() -> Result<Option<Opening<Stream>>, MicError>>;
 type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
 /// The voice, with the key thread and the microphone played by the test. Times
@@ -116,9 +73,7 @@ struct Rig {
     link: Rc<Link>,
     mic: Rc<Fake>,
     voice: Lazy<Open, Check, Stream>,
-    talk: TestTalk,
     runner: Script,
-    sink: Speaker,
 }
 
 /// `opening` runs while the microphone opens. It can send what the key thread
@@ -131,20 +86,19 @@ fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static
     let open: Open = Box::new(move || {
         fake.opens.set(fake.opens.get() + 1);
         fake.closed.set(false);
-        fake.cut_first.set(fake.cleared.get());
         opening(&thread, base)?;
         let capture = Arc::new(Capture::new(RATE, 1).unwrap());
         *fake.capture.borrow_mut() = Some(Arc::clone(&capture));
         let at = fake.anchored.get();
         let (instant, stream) = (base + ms(at), StreamInstant::from_millis(at));
         let anchor = Anchor::sample(|| (instant, stream, instant), 1, DEVICE_SLACK);
-        Ok(Some(Microphone {
+        Ok(Some(Opening::Ready(Microphone {
             stream: Stream(Rc::clone(&fake)),
             capture,
             anchor: anchor.unwrap(),
             rate: RATE,
             source: SOURCE,
-        }))
+        })))
     });
     let seen = Rc::clone(&mic);
     let check: Check = Box::new(move || {
@@ -157,17 +111,9 @@ fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static
     Rig {
         base,
         link,
-        mic: Rc::clone(&mic),
+        mic,
         voice: Lazy::new(keys, open, check),
-        talk: TestTalk::default(),
         runner: Script::default(),
-        sink: Speaker(
-            FakeSink {
-                instant: true,
-                ..FakeSink::default()
-            },
-            Rc::clone(&mic),
-        ),
     }
 }
 
@@ -210,11 +156,9 @@ impl Rig {
         }
     }
 
-    fn tick(&mut self, at: u64) -> Option<Output> {
+    fn tick(&mut self, at: u64) {
         let now = self.at(at);
-        self.voice
-            .tick(&mut self.talk, &mut self.runner, &mut self.sink, now)
-            .unwrap()
+        self.voice.tick(&mut self.runner, now).unwrap();
     }
 
     /// One hold on the open microphone, whose audio was already captured.
@@ -223,10 +167,6 @@ impl Rig {
         self.tick(press);
         self.release(release);
         self.tick(release + 10);
-    }
-
-    fn reply(&mut self) {
-        self.talk.replying = true;
     }
 }
 
@@ -243,6 +183,23 @@ struct Reports {
     /// How often the microphone had opened each time it was about to.
     openings: Vec<usize>,
     refusal: Option<Refusal>,
+    /// Runs once, with the next press that it is asked about.
+    on_lookup: Option<Box<dyn FnOnce(Instant)>>,
+    script: Script,
+}
+
+impl Holds for Reports {
+    fn session(&self) -> u64 {
+        self.script.session()
+    }
+
+    fn permit(&mut self) -> &mut Option<PressPermit> {
+        self.script.permit()
+    }
+
+    fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
+        self.script.commit(pcm)
+    }
 }
 
 impl Talk for Reports {
@@ -251,28 +208,31 @@ impl Talk for Reports {
         _: Option<Instant>,
         press: Instant,
         previous: Option<Instant>,
-    ) -> Option<Requirement> {
+    ) -> Option<Instant> {
+        if let Some(action) = self.on_lookup.take() {
+            action(press);
+        }
         self.asked.push((press, previous));
         if let Some(found) = self.requirements.iter().position(|(at, _)| *at == press) {
-            return Some(Requirement::Observed(self.requirements.remove(found).1));
+            return Some(self.requirements.remove(found).1);
         }
         if let Some(found) = self.seen.iter().position(|at| *at == press) {
             self.seen.remove(found);
-            return Some(Requirement::Local);
+            return Some(press);
         }
         let found = self.observations.iter().position(|(up, at)| {
             *up <= press && press <= *at && previous.is_none_or(|previous| previous < *up)
         })?;
-        Some(Requirement::Observed(self.observations.remove(found).1))
+        Some(self.observations.remove(found).1)
     }
 
     fn refusal(&self, _: Option<Instant>, _: Instant, _: Option<Instant>) -> Option<Refusal> {
         self.refusal
     }
 
-    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
+    fn press(&mut self) -> Result<bool> {
         self.presses += 1;
-        Ok(false)
+        Ok(true)
     }
 
     fn opening(&mut self) {
@@ -280,17 +240,13 @@ impl Talk for Reports {
         self.openings.push(opens);
     }
 
-    fn take_sent(&mut self, _: Instant) {}
-
     fn release(&mut self) {}
 }
 
 impl Rig {
     fn tick_with(&mut self, talk: &mut Reports, at: u64) {
         let now = self.at(at);
-        self.voice
-            .tick(talk, &mut self.runner, &mut self.sink, now)
-            .unwrap();
+        self.voice.tick(talk, now).unwrap();
     }
 }
 
@@ -304,6 +260,5 @@ fn primed(warm: bool) -> (Rig, Reports) {
         rig.release(20);
         rig.tick_with(&mut talk, 120);
     }
-    rig.mic.cleared.set(false);
     (rig, talk)
 }

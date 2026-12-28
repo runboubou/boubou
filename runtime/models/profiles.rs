@@ -17,6 +17,14 @@ pub fn parakeet_languages() -> impl Iterator<Item = &'static str> {
     .into_iter()
 }
 
+/// Use a known language name in prompts and its code for synthesis.
+pub(crate) fn reply_language(code: &str) -> Option<(&'static str, &'static str)> {
+    LANGUAGES
+        .iter()
+        .copied()
+        .find(|(id, _)| id.eq_ignore_ascii_case(code.trim()))
+}
+
 /// Codes for recognition and generation. The first ten are Qwen3-TTS languages,
 /// followed by twenty more for VoxCPM2. Speech bindings can support a subset.
 pub const LANGUAGES: [(&str, &str); 100] = [

@@ -119,6 +119,44 @@ fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Resu
 
 #[test]
 #[cfg(unix)]
+fn offline_voice_admission_can_reuse_only_the_other_default_cache() -> Result<()> {
+    use crate::models::install::Inventory;
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    test_support::write_program(&dir.join("boubou-pocket"), "#!/bin/sh\nexit 1\n");
+    const VOICE: Speech = Speech {
+        files: &[tiny(&POCKET.files[0])],
+        state: Some(tiny(POCKET.state.as_ref().unwrap())),
+        ..POCKET
+    };
+    let model = Model::Speech(&VOICE);
+    let desktop = crate::models::install::desktop_root()?;
+    let api = dirs::cache_dir().unwrap().join("boubou");
+    let host = Inventory::new(desktop.parent().unwrap(), true);
+    let cli = Inventory::new(&api, true);
+    for (asset, root) in model.assets().into_iter().zip([&host.root, &cli.root]) {
+        let path = root.join(asset.path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, b"a")?;
+    }
+    assert!(!cli.installed(model, false));
+    assert!(host.can_prepare_offline(model));
+    assert!(cli.can_prepare_offline(model));
+    assert!(!Inventory::new(&dir, true).can_prepare_offline(model));
+    let files = cli.native_files(
+        model,
+        Some(true),
+        std::time::Duration::from_secs(2),
+        &|| Ok(()),
+    )?;
+    assert_eq!(files.len(), 2);
+    assert!(cli.installed(model, false));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
@@ -198,7 +236,9 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     test_support::write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
     let open = || {
         runtime
-            .open_game_with_downloads(models, &|| Ok(()))
+            .open(models, crate::realtime::AssetAccess::AllowDownload, &|| {
+                Ok(())
+            })
             .err()
             .unwrap()
     };
@@ -252,7 +292,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
         &format!("#!/bin/sh\n/bin/sleep 0.2\nprintf '%s' '{llm}' >&4\nread -r line <&4\n"),
     );
     let err = runtime
-        .open(models, crate::realtime::Mode::Public, &|| Ok(()))
+        .open(models, crate::realtime::AssetAccess::Host, &|| Ok(()))
         .err()
         .expect("crashed stage");
     assert_eq!(err.downcast_ref::<Model>(), Some(&Model::Recognition(&STT)));

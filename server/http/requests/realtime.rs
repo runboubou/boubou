@@ -2,29 +2,25 @@
 use super::*;
 use boubou_runtime::{
     models::catalog::Selection,
-    realtime::{Event, Mode},
+    realtime::{AssetAccess, Command, Event},
 };
+mod wire;
 use std::collections::VecDeque;
 use tungstenite::{
     Error, Message, WebSocket,
     handshake::derive_accept_key,
     protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
 };
+use wire::{Input, encode, error_event, parse};
 
 /// How long a client may leave an event partly unread before it is disconnected.
 const STALLED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-/// The most that can wait for a client: one event, and replies to what it sends meanwhile.
+/// Keep the smaller header and pre-ready limits independent of the ready socket.
+pub(super) const MAX_READY_MESSAGE: usize = 2 << 20;
+/// Limit the socket's write buffer independently of the session's inbound queue.
 const MAX_UNSENT: usize = 4 << 20;
 /// Before session.created, bound both total payload bytes and empty messages.
 const MAX_EARLY: usize = 64;
-
-/// What a client event asks of the session.
-#[derive(Debug, PartialEq)]
-enum Input {
-    Audio(Vec<i16>),
-    Event(Value),
-    Rejected(Value, String),
-}
 
 impl Request<'_, '_> {
     pub(super) fn realtime(&self, mut client: impl Stream, query: &str) -> Result<()> {
@@ -91,7 +87,7 @@ impl Request<'_, '_> {
         let closing = &self.desk.closing;
         let opened = thread::scope(|scope| -> Result<_> {
             let load = thread::Builder::new().spawn_scoped(scope, || {
-                runtime.open(selection, Mode::Public, &|| {
+                runtime.open(selection, AssetAccess::Host, &|| {
                     boubou_runtime::check_cancel(closing)?;
                     boubou_runtime::check_cancel(&cancelled)
                 })
@@ -113,23 +109,19 @@ impl Request<'_, '_> {
             Ok(None) => return Ok(()),
             Err(error) => {
                 let (_, detail) = self.problem(&error);
-                sent(page.send(Message::Text(error_event(detail).to_string().into())))?;
+                sent(page.send(error_event(detail)))?;
                 return leave(&mut page, self.socket, CloseCode::Error);
             }
         };
         if let Some(created) = session.read()? {
-            sent(page.send(wire(created)))?;
+            sent(page.send(wire::opened(created)?))?;
         }
         let code = exchange(
             &mut page,
             early,
             selection.stt.is_some(),
             &self.desk.closing,
-            |input| match input {
-                Input::Audio(samples) => session.append(samples),
-                Input::Event(event) => session.send(event),
-                Input::Rejected(event, field) => session.reject_input(event, field),
-            },
+            |input| session.send_sized(input.request, input.command, input.bytes),
             |ready| session.poll(ready),
         );
         drop(session);
@@ -210,7 +202,15 @@ fn exchange<S: Read + Write>(
     mut accept: impl FnMut(Input) -> Result<()>,
     mut next: impl FnMut(bool) -> Result<Option<Event>>,
 ) -> Option<CloseCode> {
+    page.set_config(|config| {
+        config.max_message_size = Some(MAX_READY_MESSAGE);
+        config.max_frame_size = Some(MAX_READY_MESSAGE);
+    });
+    // A single typed event may expand into several wire messages. Drain
+    // them in order while continuing to read controls from the client.
+    let mut outgoing = VecDeque::new();
     let mut blocked = None;
+    let mut refusal_bytes = 0;
     while !closing.load(Ordering::SeqCst) {
         // Handle interruption before taking another frame from the session.
         let message = early
@@ -218,7 +218,7 @@ fn exchange<S: Read + Write>(
             .map_or_else(|| incoming(page), |msg| Ok(Some(msg)));
         let input = match message {
             Ok(Some(Message::Text(text))) => Some(parse(&text, accepts_audio)),
-            Ok(Some(_)) => Some(Err(invalid(&Value::Null, "type", "Send events as text."))),
+            Ok(Some(_)) => Some(Err(wire::invalid(None, "type", "Send events as text."))),
             Ok(None) => None,
             Err(code) => return code,
         };
@@ -230,7 +230,13 @@ fn exchange<S: Read + Write>(
                 }
             }
             Some(Err(error)) => {
-                sent(page.write(Message::Text(error.to_string().into()))).ok()?;
+                // Parse errors bypass the session. Keep them behind the
+                // current event, with a bounded backlog on a slow socket.
+                refusal_bytes += error.len();
+                if refusal_bytes > MAX_UNSENT {
+                    return None;
+                }
+                outgoing.push_back(error);
             }
             None => {}
         }
@@ -240,13 +246,20 @@ fn exchange<S: Read + Write>(
         } else if blocked.get_or_insert_with(Instant::now).elapsed() > STALLED {
             return None;
         }
-        match next(ready) {
+        match next(ready && outgoing.is_empty()) {
             Ok(Some(event)) => {
-                sent(page.send(wire(event))).ok()?;
+                encode(event, &mut outgoing);
                 idle = false;
             }
             Ok(None) => {}
             Err(_) => return Some(CloseCode::Error),
+        }
+        if ready && let Some(message) = outgoing.pop_front() {
+            sent(page.send(message)).ok()?;
+            if outgoing.is_empty() {
+                refusal_bytes = 0;
+            }
+            idle = false;
         }
         if idle {
             thread::sleep(ADMITTING);
@@ -270,119 +283,24 @@ fn leave<S: Read + Write>(
     code: CloseCode,
 ) -> Result<()> {
     let until = Instant::now() + LEAVING;
-    socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(WAITING))?;
-    socket.set_write_timeout(Some(LEAVING))?;
-    page.close(Some(CloseFrame {
+    let mut flushed = sent(page.close(Some(CloseFrame {
         code,
         reason: "".into(),
-    }))?;
+    })))?;
+    while !flushed {
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        thread::sleep(ADMITTING);
+        flushed = sent(page.flush())?;
+    }
     // Closing with unread input can reset the socket before the caller reads the last frame.
     socket.shutdown(Shutdown::Write)?;
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(WAITING))?;
     let mut buffer = [0; 1024];
     while Instant::now() < until && receive(page.get_mut(), &mut buffer)?.is_some() {}
     Ok(())
-}
-
-fn wire(Event { mut event, pcm }: Event) -> Message {
-    if let Some(pcm) = pcm {
-        let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-        event["delta"] = STANDARD.encode(bytes).into();
-    }
-    Message::Text(event.to_string().into())
-}
-
-/// The session checks what an event means. This checks only what the wire adds.
-fn parse(text: &str, accepts_audio: bool) -> Result<Input, Value> {
-    let (event, duplicate) = parse_json(text.as_bytes()).unwrap_or_default();
-    let refuse = |field: &str| {
-        if matches!(
-            event["type"].as_str(),
-            Some(
-                "conversation.item.create"
-                    | "input_audio_buffer.append"
-                    | "input_audio_buffer.commit"
-            )
-        ) {
-            // Retain only the identity of a refused input, never its payload.
-            let mut rejected = json!({"type":event["type"],"event_id":event["event_id"]});
-            if event["type"] == "conversation.item.create" {
-                let item = &event["item"];
-                rejected["item"] =
-                    json!({"type":item["type"],"role":item["role"],"call_id":item["call_id"]});
-            }
-            Ok(Input::Rejected(rejected, field.into()))
-        } else {
-            let message = if duplicate.is_some() {
-                "Send each field only once."
-            } else {
-                "Send an event with object options."
-            };
-            Err(invalid(&event, field, message))
-        }
-    };
-    for key in ["session", "response"] {
-        if event.get(key).is_some_and(|value| !value.is_object()) {
-            return refuse("type");
-        }
-    }
-    if let Some(key) = &duplicate {
-        return refuse(key);
-    }
-    let Some(kind) = event["type"].as_str() else {
-        return Err(invalid(&event, "type", "Send a JSON object with a type."));
-    };
-    // An option outside the payload must not silently leave old tools or
-    // model settings in effect for a request the caller meant to restrict.
-    if matches!(kind, "session.update" | "response.create") {
-        let payload = if kind == "session.update" {
-            "session"
-        } else {
-            "response"
-        };
-        for key in event.as_object().unwrap().keys() {
-            if key != "type" && key != "event_id" && key != payload {
-                return Err(invalid(
-                    &event,
-                    key,
-                    "Put options inside the event payload.",
-                ));
-            }
-        }
-    }
-    if kind != "input_audio_buffer.append" {
-        return Ok(Input::Event(event));
-    }
-    // Decoded PCM carries no client event ID.
-    if !accepts_audio {
-        return refuse("stt");
-    }
-    let audio = event["audio"].as_str();
-    match audio.and_then(|audio| STANDARD.decode(audio).ok()) {
-        Some(bytes) if bytes.len() % 2 == 0 => Ok(Input::Audio(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(i16::from_le_bytes)
-                .collect(),
-        )),
-        _ => refuse("audio"),
-    }
-}
-
-fn invalid(event: &Value, param: &str, message: &str) -> Value {
-    error_event(json!({
-        "type": "invalid_request_error", "code": "invalid_request", "message": message,
-        "param": param, "event_id": event["event_id"]
-    }))
-}
-
-fn error_event(detail: Value) -> Value {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    json!({"type":"error", "event_id":format!("event_gateway_{id}"), "error":detail})
 }
 
 #[cfg(test)]
