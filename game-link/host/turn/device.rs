@@ -16,6 +16,8 @@ pub(in crate::host) struct DefaultDevice<S, O> {
     device: Option<S>,
     /// It closes with the next look, since that can take a moment too.
     lost: Option<S>,
+    /// The previous output can still be audible after a device change.
+    previous_tail: Option<Instant>,
     opening: Option<JoinHandle<Result<S, PlaybackError>>>,
     /// When the last look began.
     looked: Option<Instant>,
@@ -34,6 +36,7 @@ where
             open,
             device: None,
             lost: None,
+            previous_tail: None,
             opening: None,
             looked: None,
             late: false,
@@ -44,11 +47,6 @@ where
     #[cfg(test)]
     pub(in crate::host) fn device(&mut self) -> &mut S {
         self.device.as_mut().expect("an open device")
-    }
-
-    #[cfg(windows)]
-    pub(in crate::host) fn current(&self) -> Option<&S> {
-        self.device.as_ref()
     }
 }
 
@@ -71,7 +69,13 @@ where
     O: Fn() -> Result<S, PlaybackError> + Clone + Send + 'static,
 {
     fn release(&mut self) {
+        self.previous_tail = self.capture_after();
         self.lost = self.device.take();
+    }
+
+    fn capture_after(&self) -> Option<Instant> {
+        self.previous_tail
+            .max(self.device.as_ref().and_then(Sink::capture_after))
     }
 
     fn look(&mut self, now: Instant) -> bool {

@@ -170,7 +170,7 @@ impl Audio {
     }
 
     pub(crate) fn capture_after(&self) -> Option<Instant> {
-        self.sink.current()?.capture_after()
+        self.sink.capture_after()
     }
 }
 

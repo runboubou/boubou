@@ -100,8 +100,11 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
         rig.say("a", 7_000);
         assert!(rig.queue.full());
         rig.sink.device().pending -= 700 * MS;
+        let tail = rig.now + Duration::from_millis(100);
+        rig.sink.device().capture_after = Some(tail);
         rig.lose();
         assert!(!rig.sink.available());
+        assert_eq!(rig.sink.capture_after(), Some(tail));
         assert!(!rig.queue.full(), "keep reading while the device reopens");
         if early {
             rig.find(Ok(FakeSink::default()));
@@ -115,6 +118,7 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
             rig.find(Ok(FakeSink::default()));
         }
         assert!(rig.sink.device().played.is_empty());
+        assert_eq!(rig.sink.capture_after(), Some(tail));
 
         rig.whole("b", 500);
         assert_eq!(rig.sink.device().played, vec![1; 500 * MS]);

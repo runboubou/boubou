@@ -113,8 +113,8 @@ pub(super) fn trace_unsent(
 
 enum State {
     Idle,
-    /// The key is down and the hold is open.
-    Holding(PressPermit),
+    /// The key is down. The optional time excludes a recent speaker tail.
+    Holding(PressPermit, Option<Instant>),
     /// The key is up. The hold waits for captured audio to reach the release.
     Released(PressPermit),
     /// The 30-second limit sent the hold. The next press needs this release.
@@ -243,11 +243,10 @@ impl<H: Hands> Held<H> {
     }
 
     pub(super) fn mic(&self, now: Instant) -> Option<bool> {
-        let State::Holding(permit) = &self.state else {
+        let State::Holding(_, after) = &self.state else {
             return None;
         };
-        let (start, _) = self.hold.span(permit.press())?;
-        Some(self.hands.bound(now).is_some_and(|end| end >= start) && self.hands.steady(now))
+        Some(after.is_none_or(|end| now >= end) && self.hands.steady(now))
     }
 
     /// Drop every queued edge and the open hold. A key still down needs a fresh press.
@@ -333,7 +332,7 @@ impl<H: Hands> Held<H> {
         } else if self.waiting.is_some_and(|waiting| waiting.expired(now)) {
             self.refuse();
         }
-        if let State::Holding(permit) | State::Released(permit) = &self.state {
+        if let State::Holding(permit, _) | State::Released(permit) = &self.state {
             self.hands.feed(&mut self.hold, permit.press(), now);
         }
         self.settle(talk, now)
@@ -392,7 +391,7 @@ impl<H: Hands> Held<H> {
         capture_after: Option<Instant>,
     ) -> Option<(StreamInstant, StreamInstant)> {
         let (mut start, ceiling) = self.hands.interval(at)?;
-        if let Some(end) = capture_after.filter(|&end| end > at) {
+        if let Some(end) = capture_after {
             start = self.hands.interval(end)?.0;
             ceiling.checked_duration_since(start)?;
         }
@@ -404,7 +403,8 @@ impl<H: Hands> Held<H> {
         self.muted = true;
         self.released = None;
         log::released(None);
-        let Some((start, ceiling)) = self.interval(at, talk.capture_after()) else {
+        let after = talk.capture_after().filter(|&end| end > at);
+        let Some((start, ceiling)) = self.interval(at, after) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.trace_open("Superseded");
             trace_unsent("NoClockOrMicrophone", self.hands.losses());
@@ -415,7 +415,7 @@ impl<H: Hands> Held<H> {
         // that `Hold` does not accept leaves the state as it is.
         if let Some(permit) = talk.begin_hold(&mut self.hold, self.source, at, start, ceiling)? {
             self.trace_open("Superseded");
-            self.state = State::Holding(permit);
+            self.state = State::Holding(permit, after);
         } else {
             trace_unsent("Refused", self.hands.losses());
         }
@@ -424,7 +424,7 @@ impl<H: Hands> Held<H> {
 
     fn release(&mut self, talk: &mut impl Talk, at: Instant) {
         self.state = match mem::replace(&mut self.state, State::Idle) {
-            State::Holding(permit) => {
+            State::Holding(permit, _) => {
                 match self.hands.bound(at) {
                     Some(bound) => self.hold.release(permit.press(), at, bound),
                     None => self.hold.cancel(permit.press()),
@@ -450,7 +450,7 @@ impl<H: Hands> Held<H> {
     fn lost(&mut self, talk: &mut impl Talk, now: Instant) {
         crate::trace("key.lost", format_args!(""));
         match &self.state {
-            State::Holding(permit) | State::Released(permit) => {
+            State::Holding(permit, _) | State::Released(permit) => {
                 self.hold.input_lost(permit.press());
             }
             State::Limited(press) => {
@@ -475,13 +475,13 @@ impl<H: Hands> Held<H> {
 
     /// Traces the hold that is open, if any, before it is given up.
     fn trace_open(&self, reason: &str) {
-        if matches!(self.state, State::Holding(_) | State::Released(_)) {
+        if matches!(self.state, State::Holding(..) | State::Released(_)) {
             trace_unsent(reason, self.hands.losses());
         }
     }
 
     fn drop_hold(&mut self) {
-        if let State::Holding(permit) | State::Released(permit) =
+        if let State::Holding(permit, _) | State::Released(permit) =
             mem::replace(&mut self.state, State::Idle)
         {
             self.hold.cancel(permit.press());
@@ -495,7 +495,7 @@ impl<H: Hands> Held<H> {
             return Ok(());
         }
         // The hold reports only the press it was last given, which is this one.
-        let (State::Holding(permit) | State::Released(permit)) = &self.state else {
+        let (State::Holding(permit, _) | State::Released(permit)) = &self.state else {
             return Ok(());
         };
         let permit = permit.clone();
@@ -522,7 +522,7 @@ impl<H: Hands> Held<H> {
             // A tap, digital silence, lost input or invalid timing sends nothing.
             permit.revoke();
         }
-        self.state = if limited && matches!(self.state, State::Holding(_)) {
+        self.state = if limited && matches!(self.state, State::Holding(..)) {
             State::Limited(press)
         } else {
             State::Idle

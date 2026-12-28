@@ -818,6 +818,7 @@ fn a_warm_microphone_excludes_playback_without_extending_the_hold() {
         }
         rig.tick_with(&mut talk, 140);
         assert_eq!(rig.held.mic(rig.base + ms(140)), Some(end <= 140));
+        assert_eq!(rig.held.mic(rig.base + ms(end.max(140))), Some(true));
         rig.tick_with(&mut talk, release);
         if end >= release {
             assert!(talk.script.recordings.is_empty());

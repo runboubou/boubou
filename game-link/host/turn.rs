@@ -45,6 +45,9 @@ pub(in crate::host) trait Sink {
     fn take_stats(&mut self) -> Option<Stats>;
     /// Drops what has not played, for `take_dropped`.
     fn clear(&mut self) -> Result<(), PlaybackError>;
+    fn capture_after(&self) -> Option<Instant> {
+        None
+    }
     /// How many samples `clear` has dropped since speech was last queued, however often it was
     /// called. Tells it once. `None` without an output device, where nothing was heard at all.
     fn take_dropped(&mut self) -> Option<usize>;
@@ -68,6 +71,10 @@ impl Sink for super::playback::Speaker {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         Self::clear(self)
+    }
+
+    fn capture_after(&self) -> Option<Instant> {
+        Self::capture_after(self)
     }
 
     fn take_dropped(&mut self) -> Option<usize> {
@@ -256,12 +263,17 @@ pub(in crate::host) struct FakeSink {
     pub(in crate::host) dropped: usize,
     pub(in crate::host) instant: bool,
     pub(in crate::host) lost: bool,
+    pub(in crate::host) capture_after: Option<Instant>,
     /// Hears audio as it plays: at once if `instant`, or when the test plays it.
     pub(in crate::host) meter: Meter,
 }
 
 #[cfg(test)]
 impl Sink for FakeSink {
+    fn capture_after(&self) -> Option<Instant> {
+        self.capture_after
+    }
+
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.check()?;
         self.played.extend_from_slice(pcm);
