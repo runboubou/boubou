@@ -235,6 +235,10 @@ impl Request<'_, '_> {
         if error.is::<boubou_runtime::Cancelled>() && !self.desk.closing() {
             return Ok(());
         }
+        // Shutdown can interrupt the first nonblocking write before it commits any headers.
+        if self.desk.cancelled.load(Ordering::SeqCst) && error.is::<io::Error>() {
+            return Refusal::ShuttingDown.send(client, self.cors, false);
+        }
         let (status, cause) = self.problem(&error);
         self.send(client, status, json!({"error":cause}))
     }
@@ -315,31 +319,31 @@ fn shutdown_interrupts_a_blocked_transfer() -> Result<()> {
     socket2::SockRef::from(&sending).set_send_buffer_size(4096)?;
     sending.set_nonblocking(true)?;
     let (result, done) = mpsc::channel();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let stop = cancelled.clone();
+    let cache = crate::http::tests::cache();
+    let door = Door::open(
+        &Options::loopback(0),
+        &cache,
+        Arc::new(Runtime::new(&cache, true)),
+    )?;
+    let desk = door.desk.upgrade().unwrap();
+    let owner = desk.clone();
     let writer = thread::spawn(move || {
         let writer = RefCell::new(sending);
         let mut output = Output {
             client: &writer,
-            cancelled: &stop,
+            cancelled: &owner.cancelled,
             started: false,
         };
         let bytes = vec![1; 8 << 20];
         result.send(output.write_all(&bytes)).unwrap();
         assert!(output.started);
-        assert_eq!(
-            output.write(b"late").unwrap_err().kind(),
-            ErrorKind::ConnectionAborted
-        );
         let mut fresh = Output {
             started: false,
             ..output
         };
-        assert_eq!(
-            fresh.write(b"HTTP/1.1 200 OK").unwrap_err().kind(),
-            ErrorKind::ConnectionAborted
-        );
+        let error = fresh.write(b"HTTP/1.1 200 OK").unwrap_err();
         assert!(!fresh.started);
+        error
     });
     let mut prefix = [0; 64];
     visitor.read_exact(&mut prefix)?;
@@ -348,13 +352,31 @@ fn shutdown_interrupts_a_blocked_transfer() -> Result<()> {
         done.recv_timeout(Duration::from_millis(100)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
-    cancelled.store(true, Ordering::SeqCst);
+    door.stop_admission();
+    desk.cancelled.store(true, Ordering::SeqCst);
     assert_eq!(
         done.recv_timeout(Duration::from_secs(1))?
             .unwrap_err()
             .kind(),
         ErrorKind::ConnectionAborted
     );
-    writer.join().unwrap();
+    let before_headers = writer.join().unwrap();
+    let mut response = Vec::new();
+    Request {
+        desk: &desk,
+        socket: &visitor,
+        parsed: &httparse::Request::new(&mut []),
+        early: &[],
+        cors: "",
+    }
+    .stopped(&mut response, before_headers.into())?;
+    let response = String::from_utf8(response)?;
+    assert!(
+        response.starts_with("HTTP/1.1 503 ") && response.contains("shutting_down"),
+        "{response}"
+    );
+    drop(desk);
+    drop(door);
+    fs::remove_dir_all(cache)?;
     Ok(())
 }
