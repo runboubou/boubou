@@ -29,6 +29,9 @@ socket2.workspace = true
 
 opus-pure = "=0.2.7"
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis"] }
+# Keep AAC and MP4 out of the default transcription probe.
+symphonia-codec-aac = "0.5.5"
+symphonia-format-isomp4 = "0.5.5"
 jsonschema.workspace = true
 
 [target.'cfg(unix)'.dependencies]

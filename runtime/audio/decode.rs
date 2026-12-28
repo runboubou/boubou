@@ -1,4 +1,6 @@
-//! Bounded audio decoding to 16 kHz mono PCM16 for speech transcription.
+//! Bounded mono PCM16 decoding for transcription and speech references.
+
+mod m4a;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Cursor, ErrorKind};
@@ -6,18 +8,18 @@ use symphonia::{
     core::{
         audio::{AudioBuffer, AudioBufferRef, Layout},
         codecs::{
-            CODEC_TYPE_FLAC, CODEC_TYPE_NULL, CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE,
-            CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_MULAW,
-            CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE,
-            CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8,
-            CODEC_TYPE_PCM_U16BE, CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U24BE, CODEC_TYPE_PCM_U24LE,
-            CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32LE, CODEC_TYPE_VORBIS, CodecType,
-            DecoderOptions,
+            CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS,
+            CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE,
+            CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_MULAW, CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S16BE,
+            CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE,
+            CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8, CODEC_TYPE_PCM_U16BE, CODEC_TYPE_PCM_U16LE,
+            CODEC_TYPE_PCM_U24BE, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32LE,
+            CODEC_TYPE_VORBIS, CodecType, Decoder, DecoderOptions,
         },
         conv::IntoSample,
         errors::Error as SymphoniaError,
-        formats::FormatOptions,
-        io::{MediaSourceStream, MediaSourceStreamOptions},
+        formats::{FormatOptions, FormatReader},
+        io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource},
         meta::MetadataOptions,
         probe::Hint,
         sample::Sample as SymphoniaSample,
@@ -28,6 +30,8 @@ use symphonia::{
 const TARGET_RATE: u32 = 16_000;
 const MAX_RATE: u32 = 192_000;
 const MAX_CHANNELS: usize = 8;
+const MAX_REFERENCE_SECONDS: u64 = 30;
+const MAX_TRIM_FRAMES: u64 = 16_384;
 pub const MAX_SECONDS: u64 = 600;
 pub const MAX_INPUT_BYTES: usize = 25 * 1024 * 1024;
 
@@ -38,34 +42,75 @@ pub(crate) type Resampler = resample::Resampler<TARGET_RATE>;
 
 /// Decodes a bounded, non-empty WAV, FLAC, MP3 or Ogg (Vorbis or Opus) recording to 16 kHz mono PCM16.
 pub fn decode(file: &[u8]) -> Result<Vec<i16>> {
+    decode_file::<TARGET_RATE>(file, false)
+}
+
+pub(crate) fn decode_reference<const RATE: u32>(file: &[u8]) -> Result<Vec<u8>> {
+    let samples = decode_file::<RATE>(file, true)?;
+    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(Cursor::new(&mut wav), spec)?;
+    for sample in samples {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    Ok(wav)
+}
+
+fn decode_file<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i16>> {
     // Some codec readers assert on invalid container metadata before
     // returning a track. Reject that file without losing the request.
-    std::panic::catch_unwind(|| decode_file(file))
+    std::panic::catch_unwind(|| decode_stream::<RATE>(file, reference))
         .map_err(|_| anyhow::anyhow!("Invalid audio metadata"))?
 }
 
-fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
+fn decode_stream<const RATE: u32>(file: &[u8], reference: bool) -> Result<Vec<i16>> {
     ensure!(!file.is_empty(), "Audio input is empty");
     ensure!(
         file.len() <= MAX_INPUT_BYTES,
         "Audio input exceeds the {MAX_INPUT_BYTES}-byte limit"
     );
 
-    let mss = MediaSourceStream::new(
-        Box::new(Cursor::new(file.to_vec())),
-        MediaSourceStreamOptions::default(),
-    );
+    let max_seconds = if reference {
+        MAX_REFERENCE_SECONDS
+    } else {
+        MAX_SECONDS
+    };
+    let m4a = reference && file.get(4..8) == Some(b"ftyp");
+    let mp3 = reference
+        && (file.starts_with(b"ID3") || matches!(file, [0xff, b, ..] if b & 0xe6 == 0xe2));
+    // A seekable MP3 without a frame count gets an unreliable duration estimate.
+    // Only a declared Xing/Info or VBRI count can be used to check completeness.
+    let bytes = Cursor::new(file.to_vec());
+    let source: Box<dyn MediaSource> = if mp3 {
+        Box::new(ReadOnlySource::new(bytes))
+    } else {
+        Box::new(bytes)
+    };
+    let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
     // Keep gapless disabled: symphonia 0.5.5's MP3 reader subtracts LAME delay/padding without
     // bounds checks when gapless is enabled.
-    let mut format = get_probe()
-        .format(
-            &Hint::new(),
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .context("Unsupported or invalid audio format")?
-        .format;
+    let mut timing = None;
+    let mut format: Box<dyn FormatReader> = if m4a {
+        let (edits, reader) = m4a::Timing::open(file, mss)?;
+        timing = Some(edits);
+        Box::new(reader)
+    } else {
+        get_probe()
+            .format(
+                &Hint::new(),
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .context("Unsupported or invalid audio format")?
+            .format
+    };
 
     let track = format
         .tracks()
@@ -75,10 +120,23 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
     let track_id = track.id;
     let params = track.codec_params.clone();
     let codec = params.codec;
-    if codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
-        return decode_opus(file, params.start_ts);
+    if reference {
+        ensure!(format.tracks().len() == 1, "Expected one audio track");
+        ensure!(
+            match codec {
+                CODEC_TYPE_FLAC => file.starts_with(b"fLaC"),
+                CODEC_TYPE_VORBIS | CODEC_TYPE_OPUS => file.starts_with(b"OggS"),
+                CODEC_TYPE_MP3 => mp3,
+                CODEC_TYPE_AAC => m4a && params.extra_data.as_deref().is_some_and(m4a::aac_lc),
+                _ => false,
+            },
+            "Unsupported reference recording"
+        );
     }
-    let expected_n_frames = params.n_frames;
+    if codec == CODEC_TYPE_OPUS {
+        return decode_opus::<RATE>(file, params.start_ts, max_seconds, reference);
+    }
+    let mut expected_n_frames = params.n_frames;
 
     if let Some(rate) = params.sample_rate {
         validate_rate(rate)?;
@@ -86,8 +144,8 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
             && (is_pcm_codec(codec) || codec == CODEC_TYPE_FLAC)
         {
             ensure!(
-                n_frames <= MAX_SECONDS * u64::from(rate),
-                "Audio input exceeds the {MAX_SECONDS}-second limit"
+                n_frames <= max_seconds * u64::from(rate),
+                "Audio input exceeds the {max_seconds}-second limit"
             );
         }
     }
@@ -98,15 +156,47 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
         validate_channels(channels.count())?;
     }
 
-    let mut decoder = get_codecs()
-        .make(&params, &DecoderOptions { verify: true })
-        .context("Unsupported audio codec")?;
+    let options = DecoderOptions { verify: true };
+    let mut decoder: Box<dyn Decoder> = if m4a {
+        Box::new(symphonia_codec_aac::AacDecoder::try_new(&params, &options)?)
+    } else {
+        get_codecs()
+            .make(&params, &options)
+            .context("Unsupported audio codec")?
+    };
+    let (skip, padding) = if let Some(edits) = timing {
+        let frames = edits.frames(expected_n_frames.context("Missing AAC duration")?)?;
+        expected_n_frames = Some(frames);
+        edits.trim(format.as_mut(), frames)?
+    } else if reference {
+        let delay = u64::from(params.delay.unwrap_or(0));
+        // When all audio is on the last page the overlap is at the end.
+        if codec == CODEC_TYPE_VORBIS && single_audio_page(file)? {
+            (0, delay)
+        } else {
+            (delay, u64::from(params.padding.unwrap_or(0)))
+        }
+    } else {
+        (0, 0)
+    };
+    ensure!(
+        padding == 0 || expected_n_frames.is_some(),
+        "Missing padded duration"
+    );
+    let stop = expected_n_frames
+        .filter(|_| reference)
+        .unwrap_or(u64::MAX)
+        .checked_sub(padding)
+        .context("Invalid audio padding")?;
+    ensure!(skip < stop, "Invalid encoder delay");
 
     let mut stream_spec: Option<(u32, usize)> = None;
-    let mut resampler: Option<Resampler> = None;
+    let mut resampler = None;
     let mut mono = Vec::new();
     let mut out = Vec::new();
     let mut total_frames = 0u64;
+    let mut mp3_tail = file;
+    let mut complete = true;
 
     loop {
         let packet = match format.next_packet() {
@@ -118,12 +208,54 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
             continue;
         }
 
+        if reference {
+            ensure!(!packet.buf().is_empty(), "Missing audio packet");
+            if codec == CODEC_TYPE_FLAC {
+                ensure!(packet.ts() == total_frames, "Missing FLAC frame");
+            }
+        }
         let decoded = decoder
             .decode(&packet)
             .context("Failed to decode audio packet")?;
-        let packet_frames = decoded.frames() as u64;
+        let mut packet_frames = decoded.frames() as u64;
+        if m4a {
+            // AAC-LC decodes a complete block even for a short final sample.
+            ensure!(
+                packet.ts() == total_frames
+                    && (1..=packet_frames).contains(&packet.dur())
+                    && (packet.dur() == packet_frames
+                        || Some(total_frames + packet.dur()) == expected_n_frames),
+                "Invalid AAC packet duration"
+            );
+            packet_frames = packet.dur();
+        }
         if is_pcm_codec(codec) {
             ensure!(packet_frames == packet.dur(), "Audio data is truncated");
+        }
+        if reference
+            && codec == CODEC_TYPE_VORBIS
+            && padding == 0
+            && total_frames + packet_frames > stop
+        {
+            // Large pages can hide the preceding timestamp from the end probe.
+            ensure!(total_frames < stop, "Unexpected Vorbis packet");
+            packet_frames = stop - total_frames;
+        }
+        if mp3 {
+            // The MP3 reader silently resynchronizes after broken frames.
+            // Only the first packet can be preceded by metadata.
+            if total_frames == 0 {
+                let offset = file
+                    .windows(packet.buf().len())
+                    .position(|w| w == packet.buf())
+                    .context("Missing MP3 data")?;
+                mp3_tail = &file[offset..];
+            }
+            mp3_tail = mp3_tail
+                .strip_prefix(packet.buf())
+                .context("Missing MP3 frame")?;
+        } else if reference && codec == CODEC_TYPE_FLAC && expected_n_frames.is_none() {
+            complete = file.ends_with(packet.buf());
         }
         if packet_frames == 0 {
             continue;
@@ -137,8 +269,14 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
                 validate_rate(rate)?;
                 validate_channels(channels)?;
                 stream_spec = Some((rate, channels));
-                if rate != TARGET_RATE {
-                    resampler = Some(Resampler::new(rate));
+                if m4a {
+                    ensure!(
+                        params.time_base == Some(symphonia::core::units::TimeBase::new(1, rate)),
+                        "Invalid AAC time base"
+                    );
+                }
+                if rate != RATE {
+                    resampler = Some(resample::Resampler::<RATE>::new(rate));
                 }
             }
             Some((expected_rate, expected_channels)) => {
@@ -149,20 +287,26 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
             }
         }
 
-        let max_source_frames = MAX_SECONDS * u64::from(rate);
+        let previous = total_frames;
+        // A playback edit cannot turn a long source into unbounded decode work.
+        let max_source_frames =
+            max_seconds * u64::from(rate) + (skip + padding).min(MAX_TRIM_FRAMES);
         total_frames = total_frames
             .checked_add(packet_frames)
             .filter(|&frames| frames <= max_source_frames)
-            .with_context(|| format!("Audio input exceeds the {MAX_SECONDS}-second limit"))?;
+            .with_context(|| format!("Audio input exceeds the {max_seconds}-second limit"))?;
 
         downmix_buffer(&decoded, &mut mono);
+        let start = skip.saturating_sub(previous).min(packet_frames) as usize;
+        let end = stop.saturating_sub(previous).min(packet_frames) as usize;
+        let mono = &mono[start..end];
         ensure!(
             mono.iter().all(|sample| sample.is_finite()),
             "Audio input contains non-finite samples"
         );
 
         if let Some(resampler) = resampler.as_mut() {
-            resampler.push(&mono, &mut out);
+            resampler.push(mono, &mut out);
         } else {
             out.extend(mono.iter().copied().map(float_to_i16));
         }
@@ -171,21 +315,34 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
     if decoder.finalize().verify_ok == Some(false) {
         bail!("Audio input failed integrity verification");
     }
+    if reference {
+        let (rate, _) = stream_spec.context("Missing audio")?;
+        ensure!(
+            total_frames.saturating_sub(skip + padding) >= 3 * u64::from(rate),
+            "Short reference"
+        );
+    }
+    // A partial last frame and a clean end both surface as UnexpectedEof.
+    ensure!(complete, "Truncated FLAC frame");
+    if mp3 {
+        check_mp3_tail(mp3_tail)?;
+    }
     match codec {
-        c if is_pcm_codec(c) => ensure!(
-            expected_n_frames == Some(total_frames),
-            "Audio data is truncated"
-        ),
-        CODEC_TYPE_FLAC => {
-            if let Some(expected) = expected_n_frames {
-                ensure!(total_frames == expected, "FLAC audio data is truncated");
-            }
-        }
-        CODEC_TYPE_VORBIS => {
+        CODEC_TYPE_VORBIS if !reference => {
             let expected = expected_n_frames.context("Ogg Vorbis audio data is truncated")?;
             ensure!(
                 total_frames >= expected,
                 "Ogg Vorbis audio data is truncated"
+            );
+        }
+        c if is_pcm_codec(c) || c == CODEC_TYPE_VORBIS => ensure!(
+            expected_n_frames == Some(total_frames),
+            "Audio data is truncated"
+        ),
+        _ if reference || codec == CODEC_TYPE_FLAC => {
+            ensure!(
+                expected_n_frames.is_none_or(|n| n == total_frames),
+                "Incomplete recording"
             );
         }
         _ => {}
@@ -202,9 +359,60 @@ fn decode_file(file: &[u8]) -> Result<Vec<i16>> {
     Ok(out)
 }
 
+// MP3 files may end with an APEv2 tag, an ID3v1 tag or both.
+fn check_mp3_tail(mut tail: &[u8]) -> Result<()> {
+    if let Some((body, tag)) = tail.split_last_chunk::<128>()
+        && tag.starts_with(b"TAG")
+    {
+        tail = body;
+    }
+    if let Some((_, footer)) = tail.split_last_chunk::<32>()
+        && footer.starts_with(b"APETAGEX")
+    {
+        let size = u32::from_le_bytes(footer[12..16].try_into()?) as usize;
+        if tail.len() == size || (tail.len() == size + 32 && tail.starts_with(b"APETAGEX")) {
+            return Ok(());
+        }
+    }
+    ensure!(tail.is_empty(), "Truncated MP3 frame");
+    Ok(())
+}
+
+// Vorbis can put all its audio on one page. Symphonia then reports the
+// final overlap as encoder delay. Also require EOS at the actual end of the file.
+fn single_audio_page(mut file: &[u8]) -> Result<bool> {
+    let mut saw_audio = false;
+    let serial = file.get(14..18).context("Short Ogg header")?;
+    let mut sequence = 0;
+    loop {
+        let (header, rest) = file.split_first_chunk::<27>().context("Short Ogg page")?;
+        ensure!(&header[..5] == b"OggS\0", "Invalid Ogg page");
+        ensure!(
+            &header[14..18] == serial && u32::from_le_bytes(header[18..22].try_into()?) == sequence,
+            "Missing Ogg page"
+        );
+        sequence += 1;
+        let (segments, rest) = rest
+            .split_at_checked(usize::from(header[26]))
+            .context("Short Ogg lacing")?;
+        let len = segments.iter().map(|&b| usize::from(b)).sum::<usize>();
+        file = rest.get(len..).context("Short Ogg payload")?;
+        if header[5] & 4 != 0 {
+            ensure!(file.is_empty(), "Trailing Ogg data");
+            return Ok(!saw_audio);
+        }
+        saw_audio |= header[6..14] != [0; 8] && header[6..14] != [255; 8];
+    }
+}
+
 // Symphonia recognizes Opus but cannot decode it. Ogg granules and pre-skip
 // always count 48 kHz samples, even when the encoder used another rate.
-fn decode_opus(file: &[u8], start_ts: u64) -> Result<Vec<i16>> {
+fn decode_opus<const TARGET: u32>(
+    file: &[u8],
+    start_ts: u64,
+    max_seconds: u64,
+    reference: bool,
+) -> Result<Vec<i16>> {
     use opus_pure::{MAX_PACKET_SAMPLES, OggOpusReader, OggPacket, OpusMSDecoder, Trim};
 
     const RATE: u32 = 48_000;
@@ -226,9 +434,9 @@ fn decode_opus(file: &[u8], start_ts: u64) -> Result<Vec<i16>> {
     for stream in decoder.streams_mut() {
         stream.gain_q8 = i32::from(head.output_gain_q8);
     }
-    let limit = MAX_SECONDS * u64::from(RATE) + u64::from(head.pre_skip);
+    let limit = max_seconds * u64::from(RATE) + u64::from(head.pre_skip);
     let mut trim = Trim::new(head, RATE as i32, channels)?;
-    let mut resampler = Resampler::new(RATE);
+    let mut resampler = resample::Resampler::<TARGET>::new(RATE);
     let mut packet = OggPacket::default();
     let mut block = vec![0.; MAX_PACKET_SAMPLES * channels];
     let mut mono = Vec::new();
@@ -242,7 +450,7 @@ fn decode_opus(file: &[u8], start_ts: u64) -> Result<Vec<i16>> {
         let end = u64::try_from(packet.page_granule)?;
         ensure!(
             end <= limit,
-            "Audio input exceeds the {MAX_SECONDS}-second limit"
+            "Audio input exceeds the {max_seconds}-second limit"
         );
         // Only the final packet may contain padding past the page granule.
         ensure!(
@@ -272,6 +480,10 @@ fn decode_opus(file: &[u8], start_ts: u64) -> Result<Vec<i16>> {
     ensure!(
         page_end <= total && reader.into_inner().is_empty(),
         "Invalid Ogg Opus stream"
+    );
+    ensure!(
+        !reference || trim.samples_emitted() >= 3 * u64::from(RATE),
+        "Short reference"
     );
     resampler.finish(&mut out);
     ensure!(!out.is_empty(), "Audio input contains no audio frames");
@@ -482,6 +694,34 @@ mod tests {
             peak < 32,
             "insufficient anti-aliasing attenuation, peak={peak}"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reference_decoding_preserves_apple_recording_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("tone.wav");
+        let tone: Vec<_> = (0..144_000)
+            .map(|i| ((TAU * i as f64 / 100.).sin() * 8000.) as i16)
+            .collect();
+        std::fs::write(&input, encode_wav(pcm16_spec(1, 48_000), &tone)).unwrap();
+        for (format, codec) in [("m4af", "aac"), ("flac", "flac")] {
+            let output = dir.path().join(format);
+            assert!(
+                std::process::Command::new("/usr/bin/afconvert")
+                    .arg(&input)
+                    .args(["-f", format, "-d", codec])
+                    .arg(&output)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let file = std::fs::read(output).unwrap();
+            let samples = decode_file::<24_000>(&file, true).unwrap();
+            assert_eq!(samples.len(), 72_000);
+            assert!(samples.iter().any(|x| x.unsigned_abs() > 1000));
+            assert!(decode_file::<24_000>(&file[..file.len() - 1], true).is_err());
+        }
     }
 
     #[test]

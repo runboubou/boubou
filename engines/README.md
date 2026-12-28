@@ -93,7 +93,7 @@ unsupported voice or a busy worker never changes the selection.
 | Speech | `chattts:en` | `onnxruntime` | English and Mandarin Chinese, voice `314`. Mixed passages can lose English words. |
 | Speech | `qwen3-tts:0.6b-customvoice` and `qwen3-tts:1.7b-customvoice` | `candle` | Incremental speech with a stock voice |
 | Speech | `omnivoice:0.6b` | `candle` | Stock voice |
-| [Voice cloning](#voice-cloning) | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech from a WAV and its transcript |
+| [Voice cloning](#voice-cloning) | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech from a recording and its transcript |
 
 Successful native audio requests return `Boubou-Backend`. Speech also returns
 `Boubou-Voice` for a built-in voice. To specify a language, use a
@@ -135,14 +135,21 @@ model. Choose one exact code for both the recording and the new text.
 ```sh
 curl -fsS http://127.0.0.1:2682/v1/audio/speech \
   -F model=qwen3-tts:0.6b-base -F input='The ferry is here.' \
-  -F file=@reference.wav -F reference_text='We can see the boats from the shore.' \
+  -F file=@reference.mp3 -F reference_text='We can see the boats from the shore.' \
   -F language=en -o arrival.wav
 ```
 
-Send each field once in any order. Supply the complete WAV each time
-(3–30 seconds, up to 25 MiB, 1–8 channels, 1–192,000 Hz). All other
-fields are UTF-8 text. The transcript must match the recording and contain
-1–500 Unicode code points after trimming. The new text must be nonblank.
+Send each field once in any order. Supply the complete recording each time
+(3–30 seconds, up to 25 MiB, 1–8 channels, 1–192,000 Hz). Use WAV, FLAC,
+MP3, Ogg (Vorbis or Opus) or M4A (one mono or stereo AAC-LC track).
+BouBou checks the bytes and decodes compressed audio in memory. Check
+`speech.reference_input_formats` in `GET /v1/capabilities`. If absent on
+a server offering voice cloning, send WAV. An unsupported or invalid recording
+returns `400 invalid_audio`. A cut at a whole frame can be undetectable
+when the recording has no declared length.
+
+All other fields are UTF-8 text. The transcript must match the recording
+and contain 1–500 Unicode code points after trimming. The new text must be nonblank.
 Its 4,096-code-point limit includes whitespace. Both fixed and chunked
 requests allow 26 MiB including form overhead or 64 KiB for built-in JSON.
 

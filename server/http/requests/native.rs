@@ -141,9 +141,6 @@ impl Request<'_, '_> {
         wav: bool,
         streaming: bool,
     ) -> Result<()> {
-        let Some(_working) = self.begin() else {
-            return Refusal::ShuttingDown.send(client, self.cors, false);
-        };
         self.socket.set_nonblocking(true)?;
         let client = RefCell::new(client);
         let mut output = Output {

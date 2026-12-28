@@ -546,6 +546,8 @@ dependencies = [
  "shlex 2.0.1",
  "socket2",
  "symphonia",
+ "symphonia-codec-aac",
+ "symphonia-format-isomp4",
  "tempfile",
  "unicode-segmentation",
  "windows",

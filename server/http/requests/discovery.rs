@@ -35,6 +35,7 @@ pub(super) fn capabilities(allowed: Apis) -> Value {
             "sample_rate_hz": 16000, "max_seconds": vad::MAX_SECONDS
         })),
         "speech": (allowed.speech && (speech || reference)).then(|| json!({
+            "reference_input_formats": ["wav", "flac", "mp3", "ogg", "m4a"],
             "formats": ["wav", "pcm"], "max_input_chars": MAX_INPUT_CHARS,
             "max_audio_seconds": tts::MAX_AUDIO_SECONDS
         })),

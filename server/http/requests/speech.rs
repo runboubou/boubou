@@ -108,6 +108,9 @@ impl Request<'_, '_> {
                 "Send 1 to 4096 characters of nonblank text.",
             );
         }
+        let Some(_working) = self.begin() else {
+            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+        };
         let sample = match Sample::new(
             binding,
             form.file,
@@ -120,7 +123,7 @@ impl Request<'_, '_> {
                     &mut client,
                     "file",
                     "invalid_audio",
-                    "Send one complete WAV recording of 3 to 30 seconds.",
+                    "Send 3 to 30 seconds of WAV, FLAC, MP3, Ogg (Vorbis or Opus) or M4A (AAC-LC) audio.",
                 );
             }
             Err(name) => {
@@ -186,6 +189,9 @@ impl Request<'_, '_> {
                 return self.bad(&mut client, key, "Unsupported speech option or value.");
             }
         }
+        let Some(_working) = self.begin() else {
+            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+        };
         self.native_speech(
             &mut client,
             Voice::BuiltIn(binding, data["language"].as_str()),

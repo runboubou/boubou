@@ -357,7 +357,7 @@
               },
               "encoding": {
                 "file": {
-                  "contentType": "audio/wav"
+                  "contentType": "*/*"
                 }
               }
             }
@@ -1009,6 +1009,13 @@
               "null"
             ],
             "properties": {
+              "reference_input_formats": {
+                "type": "array",
+                "description": "Recording containers for multipart speech. Ogg supports Vorbis or Opus. M4A supports one mono or stereo AAC-LC track.",
+                "items": {
+                  "type": "string"
+                }
+              },
               "formats": {
                 "type": "array",
                 "items": {
@@ -1407,7 +1414,7 @@
       },
       "ReferenceSpeechRequest": {
         "type": "object",
-        "description": "Send each field once in any order. Upload the WAV bytes on every request. All other parts are UTF-8 text.",
+        "description": "Send each field once in any order. Upload the recording on every request. All other parts are UTF-8 text.",
         "required": [
           "model",
           "input",
@@ -1426,8 +1433,8 @@
           },
           "file": {
             "type": "string",
-            "contentMediaType": "audio/wav",
-            "description": "A complete WAV recording of one voice lasting 3 to 30 seconds, at most 25 MiB, with 1 to 8 channels and a sample rate of 1 to 192000 Hz."
+            "contentMediaType": "application/octet-stream",
+            "description": "One complete recording in WAV, FLAC, MP3, Ogg (Vorbis or Opus) or M4A (one mono or stereo AAC-LC track). Send 3 to 30 seconds, at most 25 MiB, with 1 to 8 channels and a sample rate of 1 to 192000 Hz. The server reads the bytes regardless of file name or part media type."
           },
           "reference_text": {
             "type": "string",
