@@ -62,6 +62,27 @@ fn same_binding(a: Model, b: Model) -> bool {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl crate::Runtime {
+    /// Supply a worker for its first job without simulating a previous successful request.
+    pub fn with_workers(cache: &std::path::Path, workers: Vec<(Model, Server)>) -> Self {
+        let mut runtime = Self::new(cache, true);
+        let mut pool = Pool::new(u64::MAX);
+        for (model, worker) in workers {
+            pool.entries.get_mut().unwrap().insert(
+                model,
+                Entry {
+                    idle: Some((worker, Instant::now())),
+                    loaded: true,
+                    ..Entry::default()
+                },
+            );
+        }
+        runtime.ops.pool = pool.into();
+        runtime
+    }
+}
+
 impl Pool {
     pub fn new(capacity: u64) -> Self {
         Self {
@@ -301,9 +322,13 @@ impl Lease<'_> {
         }
     }
 
+    pub(super) fn reusable(&self) -> bool {
+        !matches!(self.model, Model::Reference(_))
+    }
+
     /// Only a worker that has confirmed idle may return to the pool.
     pub fn release(mut self) {
-        if matches!(self.model, Model::Reference(_)) {
+        if !self.reusable() {
             return;
         }
         let mut entries = self.pool.entries.lock().unwrap();
@@ -513,22 +538,6 @@ mod tests {
         pool.acquire(SPEECH, 1, test_support::loaded_reader)?
             .release();
         assert_eq!(pool.entries.lock().unwrap().len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn even_a_clean_reset_retires_private_voice_state() -> Result<()> {
-        use crate::{test_support, workers::native::Job};
-        if test_support::responding_to_speech()? {
-            return Ok(());
-        }
-        let pool = Pool::new(4);
-        let lease = pool.acquire(OTHER, 4, test_support::loaded_reader)?;
-        let mut job = Job::begin(lease, b"clean", &|| Ok(()))?;
-        let mut frame = [0; 2];
-        assert_eq!(job.next(&mut frame, false, &|| Ok(()))?, Some(2));
-        assert!(job.next(&mut frame, true, &|| Ok(()))?.is_none());
-        assert!(!pool.loaded(OTHER));
         Ok(())
     }
 

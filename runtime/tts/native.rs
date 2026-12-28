@@ -29,24 +29,15 @@ pub struct Reading<'a> {
     job: Job<'a>,
     frame: [u8; FRAME_BYTES],
     bytes: usize,
-    pub(super) grant: Option<&'a crate::voices::registry::Registered>,
 }
 
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
-        self.cancel();
+        self.job.cancel(&mut self.frame);
     }
 }
 
 impl<'a> Reading<'a> {
-    fn cancel(&mut self) {
-        if self.grant.is_some() {
-            self.job.retire();
-        } else {
-            self.job.cancel(&mut self.frame);
-        }
-    }
-
     pub(crate) fn begin(
         lease: Lease<'a>,
         input: &[u8],
@@ -56,25 +47,16 @@ impl<'a> Reading<'a> {
             job: Job::begin(lease, input, check)?,
             frame: [0; FRAME_BYTES],
             bytes: 0,
-            grant: None,
         })
     }
 
     /// A borrowed frame of mono PCM16 LE at 24 kHz, or None after a clean end.
     pub fn next_pcm(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Option<&[u8]>> {
-        let check = &|| {
-            check()?;
-            anyhow::ensure!(
-                self.grant.is_none_or(|voice| voice.on()),
-                "Voice access was withdrawn"
-            );
-            Ok(())
-        };
         let Some(n) = self.job.next(&mut self.frame, self.bytes > 0, check)? else {
             return Ok(None);
         };
         if let Err(error) = check() {
-            self.cancel();
+            self.job.cancel(&mut self.frame);
             return Err(error);
         }
         self.bytes += n;

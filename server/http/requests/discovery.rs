@@ -3,12 +3,11 @@ use super::{native::FORMATS, *};
 use boubou_runtime::{audio, profiles::LANGUAGES, tts, vad};
 use std::collections::HashMap;
 
-pub(super) fn capabilities(apis: Option<Apis>) -> Value {
-    let allowed = apis.unwrap_or(Apis::ALL);
+pub(super) fn capabilities(allowed: Apis) -> Value {
     let mut speech = false;
     let mut transcription = false;
     let mut generation = false;
-    let mut private = false;
+    let mut reference = false;
     let mut detector = None;
     let mut turn = false;
     for model in Model::supported() {
@@ -16,7 +15,7 @@ pub(super) fn capabilities(apis: Option<Apis>) -> Value {
             Model::Speech(_) => speech = true,
             Model::Recognition(_) => transcription = true,
             Model::Generation(_) => generation = true,
-            Model::Reference(_) => private = apis.is_none(),
+            Model::Reference(_) => reference = true,
             Model::Detector(b) if b.embedded() => detector = Some(b.model),
             Model::Detector(b) => turn |= b.turn_completion,
         }
@@ -29,14 +28,13 @@ pub(super) fn capabilities(apis: Option<Apis>) -> Value {
         (transcription && turn).then_some("turn"),
     ];
     json!({
-        "object": "boubou.capabilities", "api_version": 1,
+        "object": "boubou.capabilities", "api_version": 2,
         "service": "boubou", "selection": "request", "models": "/v1/models",
-        "voice_registration": private,
         "detection": detector.filter(|_| allowed.detection).map(|model| json!({
             "model": model, "format": "wav", "channels": 1,
             "sample_rate_hz": 16000, "max_seconds": vad::MAX_SECONDS
         })),
-        "speech": (allowed.speech && speech).then(|| json!({
+        "speech": (allowed.speech && (speech || reference)).then(|| json!({
             "formats": ["wav", "pcm"], "max_input_chars": MAX_INPUT_CHARS,
             "max_audio_seconds": tts::MAX_AUDIO_SECONDS
         })),
@@ -85,15 +83,16 @@ pub(super) fn models(desk: &Desk) -> Value {
             .unwrap()
             .push(binding);
     };
+    let allowed = desk.apis;
     for model in Model::supported() {
-        if desk.apis.is_some_and(|allowed| match model {
-            Model::Reference(_) => true,
+        if match model {
+            Model::Reference(_) => !allowed.speech,
             _ if allowed.realtime => false,
             Model::Speech(_) => !allowed.speech,
             Model::Recognition(_) => !allowed.transcription,
             Model::Detector(_) => !allowed.detection,
             Model::Generation(_) => true,
-        }) {
+        } {
             continue;
         }
         let binding = match model {
@@ -105,7 +104,7 @@ pub(super) fn models(desk: &Desk) -> Value {
                 "max_audio_seconds": tts::MAX_AUDIO_SECONDS
             }),
             Model::Reference(b) => json!({
-                "voice_registration": true, "formats": ["pcm", "wav"],
+                "formats": ["pcm", "wav"],
                 "reference_language_codes": b.languages().collect::<Vec<_>>(),
                 "sample_rate_hz": 24000, "channels": 1, "incremental": b.incremental(),
                 "max_input_chars": MAX_INPUT_CHARS, "max_audio_seconds": tts::MAX_AUDIO_SECONDS

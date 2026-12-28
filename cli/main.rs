@@ -5,14 +5,10 @@
 )))]
 compile_error!("Boubou supports macOS, Linux and Windows x64 MSVC.");
 
-#[cfg(target_os = "macos")]
-mod clone;
 mod models;
 
 use anyhow::{Context, Result};
 use boubou_runtime::Cancelled;
-#[cfg(unix)]
-use boubou_runtime::voices::{self as library, quality};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     io::{self, Write},
@@ -33,10 +29,6 @@ struct Cli {
     /// Storage for pinned models and inference binaries.
     #[arg(long, global = true, env = "BOUBOU_HOME")]
     cache_dir: Option<PathBuf>,
-    #[cfg(unix)]
-    /// The folder of cloned voices for this command. `voices --folder` chooses one for good.
-    #[arg(long, global = true, env = "BOUBOU_VOICES_DIR")]
-    voices_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Action>,
 }
@@ -47,37 +39,6 @@ enum Action {
     List,
     /// Run the local server for apps.
     Serve(models::Serve),
-    #[cfg(target_os = "macos")]
-    /// Clone a voice on a page in your browser, from a recording or a clip. It stays on this
-    /// Mac. boubou voices lists the commands that use it.
-    Clone,
-    #[cfg(unix)]
-    /// List the voices you cloned, the commands that use them, and the folder that keeps them.
-    Voices {
-        /// Inspect one clone's language, reader, local ID and revision without changing
-        /// the library. Add --json for machine-readable output. Inspection grants no access.
-        #[arg(long, value_name = "NAME", conflicts_with_all = [
-            "folder", "export", "import", "names", "check"
-        ])]
-        inspect: Option<String>,
-        /// Keep voices in this folder from now on, and move them there.
-        #[arg(long)]
-        folder: Option<PathBuf>,
-        /// Write the voices NAMES names, or all of them, to a zip file.
-        #[arg(long, value_name = "ZIP", conflicts_with = "folder")]
-        export: Option<PathBuf>,
-        /// Add the voices in a zip file. A voice whose name is taken gets the next free one.
-        #[arg(long, value_name = "ZIP", conflicts_with_all = ["folder", "export"])]
-        import: Option<PathBuf>,
-        #[arg(requires = "export")]
-        names: Vec<String>,
-        /// Say whether a WAV recording will clone well, and what to fix.
-        #[arg(long, value_name = "WAV", conflicts_with_all = ["folder", "export", "import"])]
-        check: Option<PathBuf>,
-        /// Answer in JSON.
-        #[arg(long)]
-        json: bool,
-    },
     /// Download and verify the selected model and what runs it.
     Pull {
         #[command(flatten)]
@@ -128,17 +89,6 @@ fn run() -> Result<()> {
         println!();
         return Ok(());
     };
-    #[cfg(unix)]
-    let voices_dir = cli.voices_dir;
-    #[cfg(unix)]
-    if let Action::Voices {
-        inspect: Some(name),
-        json,
-        ..
-    } = &command
-    {
-        return library::inspect(voices_dir, name, *json);
-    }
     let cache = cli
         .cache_dir
         .or_else(|| {
@@ -155,30 +105,6 @@ fn run() -> Result<()> {
         Action::Serve(serve) => serve.run(&cache),
         Action::Pull { model, offline } => models::pull(model, &cache, offline),
         Action::Doctor(model) => models::doctor(model, &cache),
-        #[cfg(target_os = "macos")]
-        Action::Clone => crate::clone::clone(&cache, &library::open(voices_dir)?),
-        #[cfg(unix)]
-        Action::Voices {
-            check: Some(wav),
-            json,
-            ..
-        } => quality::command(&wav, None, None, json),
-        #[cfg(unix)]
-        Action::Voices {
-            folder,
-            export,
-            import,
-            names,
-            json,
-            ..
-        } => library::command(
-            &library::open(voices_dir)?,
-            folder,
-            export,
-            import,
-            &names,
-            json,
-        ),
     }
 }
 

@@ -119,9 +119,54 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
     assert!(dirty.next_pcm(&|| Ok(())).is_err());
     assert!(!pool.loaded(model));
 
-    let mut failed = Reading::begin(lease()?, b"failed cancelled", &|| Ok(()))?;
-    let result = failed.next_pcm(&|| Err(crate::Cancelled.into()));
-    assert!(result.unwrap_err().is::<crate::Cancelled>());
+    for input in ["failed cancelled", "exit cancelled"] {
+        let mut failed = Reading::begin(lease()?, input.as_bytes(), &|| Ok(()))?;
+        let error = failed
+            .next_pcm(&|| Err(InferenceError::Timeout.into()))
+            .unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(InferenceError::Timeout)),
+            "{error}"
+        );
+        assert!(!pool.loaded(model));
+    }
+    Ok(())
+}
+
+#[test]
+fn reference_workers_retire_on_partial_dispatch_cancellation_and_clean_reset() -> Result<()> {
+    if fixture::responding()? || crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let model = Model::Reference(crate::models::catalog::QWEN_BASE);
+    let pool = Pool::new(model.peak());
+    let lease = || pool.acquire(model, model.peak(), fixture::loaded);
+    // Stop after the frame header and before the body.
+    let calls = std::cell::Cell::new(0);
+    let partial = Reading::begin(lease()?, b"clean", &|| {
+        calls.set(calls.get() + 1);
+        ensure!(calls.get() < 3, crate::Cancelled);
+        Ok(())
+    });
+    assert!(partial.err().unwrap().is::<crate::Cancelled>());
     assert!(!pool.loaded(model));
+    for input in ["clean", "blocked", "drop"] {
+        let mut reading = Reading::begin(lease()?, input.as_bytes(), &|| Ok(()))?;
+        assert!(reading.next_pcm(&|| Ok(()))?.is_some());
+        match input {
+            "clean" => assert!(reading.next_pcm(&|| Ok(()))?.is_none()),
+            "blocked" => {
+                let error = reading
+                    .next_pcm(&|| anyhow::bail!(InferenceError::Timeout))
+                    .unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref(),
+                    Some(InferenceError::Timeout)
+                ));
+            }
+            _ => drop(reading),
+        }
+        assert!(!pool.loaded(model));
+    }
     Ok(())
 }

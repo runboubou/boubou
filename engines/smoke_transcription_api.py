@@ -155,7 +155,7 @@ def file_models(port, key, *, speech, stt, installed):
     capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
     require(capabilities.get("selection") == "request" and capabilities.get("service") == "boubou"
             and capabilities.get("realtime", False) is None and capabilities.get("detection", False) is None
-            and capabilities.get("voice_registration") is False, "unexpected file capabilities")
+            and capabilities.get("api_version") == 2 and "voice_registration" not in capabilities, "unexpected file capabilities")
     entries = json_response(port, "GET", "/v1/models", 200, key).get("data", [])
     models = {entry["id"]: entry for entry in entries}
     require(len(models) == len(entries), "duplicate file model")

@@ -1,4 +1,4 @@
-//! One verified native reader per process. A private request gets a fresh worker.
+//! One verified native reader per process. A reference request gets a fresh worker.
 #[path = "../frames.rs"]
 mod frames;
 mod omni;
@@ -7,6 +7,7 @@ mod protocol;
 mod resample;
 #[path = "../speech.rs"]
 mod speech;
+mod wav;
 #[path = "../worker.rs"]
 mod worker;
 
@@ -68,54 +69,47 @@ struct Input<'a> {
     text: String,
     language: String,
     reference: Option<(&'a [u8], String)>,
-    seed: Option<u64>,
 }
 
 impl<'a> Input<'a> {
-    fn parse(bytes: &'a [u8], private: bool) -> Result<Self> {
+    fn parse(bytes: &'a [u8], with_reference: bool) -> Result<Self> {
         let index = bytes
             .iter()
             .position(|&b| b == 0)
             .context("Missing speech input")?;
         let head = &bytes[..index];
         let body = &bytes[index + 1..];
-        if private {
-            let (text, language, transcript, seed): (String, String, String, Option<u64>) =
+        if with_reference {
+            let (text, language, transcript): (String, String, String) =
                 serde_json::from_slice(head)?;
             ensure!(!transcript.trim().is_empty() && !body.is_empty());
             Ok(Self {
                 text,
                 language,
                 reference: Some((body, transcript)),
-                seed,
             })
         } else {
             Ok(Self {
                 text: std::str::from_utf8(body)?.into(),
                 language: std::str::from_utf8(head)?.into(),
                 reference: None,
-                seed: None,
             })
         }
     }
+}
 
-    fn random_seed(&self) -> u64 {
-        self.seed.unwrap_or_else(|| RandomState::new().hash_one(()))
-    }
+fn random_seed() -> u64 {
+    RandomState::new().hash_one(())
 }
 
 fn serve(
     ready: &[u8],
-    private: bool,
+    with_reference: bool,
     mut read: impl FnMut(Input<'_>, &Arc<Job>) -> Result<()>,
 ) -> Result<()> {
-    let max = if private {
-        (64 << 20) + 128 * 1024
-    } else {
-        32 * 1024
-    };
+    let max = if with_reference { 26 << 20 } else { 32 * 1024 };
     worker::serve(ready, max, |bytes, job| {
-        let input = Input::parse(bytes, private)?;
+        let input = Input::parse(bytes, with_reference)?;
         ensure!(!input.text.trim().is_empty() && input.text.chars().count() <= 4096);
         read(input, job)
     })
@@ -124,7 +118,7 @@ fn serve(
 // Decode the checked reference only inside its private process. Convert directly
 // to the requested encoder rate so VoxCPM2 does not go through 24 kHz first.
 fn reference<const RATE: u32>(wav: &[u8]) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::new(wav)?;
+    let mut reader = wav::reader(wav)?;
     let spec = reader.spec();
     ensure!(spec.sample_rate > 0 && spec.channels > 0);
     let mut samples = match spec.sample_format {
@@ -153,6 +147,26 @@ fn reference<const RATE: u32>(wav: &[u8]) -> Result<Vec<f32>> {
     converter.push(&samples, &mut out);
     converter.finish(&mut out);
     Ok(out.into_iter().map(|s| f32::from(s) / 32768.).collect())
+}
+
+#[test]
+fn reference_preserves_left_aligned_pcm_in_an_extensible_wav() -> Result<()> {
+    let mut wav = std::io::Cursor::new(Vec::new());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 24000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(&mut wav, spec)?;
+    writer.write_sample(1_i32 << 30)?;
+    writer.write_sample(-(1_i32 << 30))?;
+    writer.finalize()?;
+    let mut wav = wav.into_inner();
+    // 24 valid bits in a 32-bit container.
+    wav[38..40].copy_from_slice(&24_u16.to_le_bytes());
+    assert_eq!(reference::<24000>(&wav)?, [0.5, -0.5]);
+    Ok(())
 }
 
 fn qwen(
@@ -207,7 +221,7 @@ fn qwen(
             let mut options = SynthesisOptions {
                 // The unseeded 0.5.0 sampler draws only the bottom 6% of
                 // the cumulative distribution, often missing the stop token.
-                seed: Some(input.random_seed()),
+                seed: Some(random_seed()),
                 top_p: 1.0,
                 chunk_frames: 4,
                 ..Default::default()
@@ -250,7 +264,7 @@ fn voxcpm([config, model, tokenizer, vae]: [PathBuf; 4]) -> Result<()> {
     )?;
     serve(protocol::VOX, true, |input, job| {
         let options = vox::Options {
-            seed: input.random_seed(),
+            seed: random_seed(),
             // The decoder also bounds each passage by its actual token count.
             max_frames: 1024,
             ..Default::default()
@@ -264,15 +278,23 @@ fn voxcpm([config, model, tokenizer, vae]: [PathBuf; 4]) -> Result<()> {
             if cancelled() {
                 return Ok(());
             }
-            let result = reader.generate(text, Some(&prompt), &options, &cancelled, |block| {
-                if !block.iter().all(|s| s.is_finite()) {
-                    candle_core::bail!("Invalid VoxCPM2 samples");
-                }
-                converter.push(block, &mut pcm);
-                speech::pcm(job, &pcm).map_err(candle_core::Error::wrap)?;
-                pcm.clear();
-                Ok(())
-            })?;
+            // VoxCPM tokenizes transcript + passage as one string. Keep the
+            // first word of each passage separate from the last reference word.
+            let result = reader.generate(
+                &format!(" {text}"),
+                Some(&prompt),
+                &options,
+                &cancelled,
+                |block| {
+                    if !block.iter().all(|s| s.is_finite()) {
+                        candle_core::bail!("Invalid VoxCPM2 samples");
+                    }
+                    converter.push(block, &mut pcm);
+                    speech::pcm(job, &pcm).map_err(candle_core::Error::wrap)?;
+                    pcm.clear();
+                    Ok(())
+                },
+            )?;
             match result {
                 vox::Outcome::Truncated => bail!("VoxCPM2 reached its frame limit"),
                 vox::Outcome::Cancelled => return Ok(()),

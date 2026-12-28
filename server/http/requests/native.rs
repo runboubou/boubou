@@ -6,7 +6,7 @@ use boubou_runtime::{models::catalog::Recognizer, workers::InferenceError};
 pub(super) const FORMATS: [&str; 3] = ["json", "text", "verbose_json"];
 
 // A live WAV has no final size. Its HTTP chunk terminator is the receipt.
-pub(super) fn wave(bytes: Option<usize>) -> [u8; 44] {
+fn wave(bytes: Option<usize>) -> [u8; 44] {
     let mut header =
         *b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data....";
     header[4..8].copy_from_slice(&bytes.map_or(u32::MAX, |n| n as u32 + 36).to_le_bytes());
@@ -21,31 +21,11 @@ fn chunk(client: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     client.flush()
 }
 
-pub(super) enum Permission {
-    BuiltIn,
-    Private(Arc<boubou_runtime::voices::registry::Registered>),
-    #[cfg(unix)]
-    Preview(boubou_runtime::voices::Pinned),
-}
-
-impl Permission {
-    fn deliver<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
-        match self {
-            Self::BuiltIn => Some(send()),
-            Self::Private(grant) => grant.deliver(send),
-            #[cfg(unix)]
-            Self::Preview(voice) => (!voice.changed()).then(send),
-        }
-    }
-}
-
-/// A slow client cannot keep its grant alive. Authorize each nonblocking
-/// write, including buffered audio, TLS flushes and the final HTTP chunk.
-pub(super) struct Output<'a, W> {
-    pub(super) client: &'a RefCell<W>,
-    pub(super) permission: &'a Permission,
-    pub(super) cancelled: &'a AtomicBool,
-    pub(super) started: bool,
+/// Nonblocking writes let shutdown interrupt a stalled transfer.
+struct Output<'a, W> {
+    client: &'a RefCell<W>,
+    cancelled: &'a AtomicBool,
+    started: bool,
 }
 
 impl<W: Write> Output<'_, W> {
@@ -53,12 +33,9 @@ impl<W: Write> Output<'_, W> {
         let start = Instant::now();
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
-                return Err(ErrorKind::PermissionDenied.into());
+                return Err(ErrorKind::ConnectionAborted.into());
             }
-            let result = self
-                .permission
-                .deliver(|| write(&mut self.client.borrow_mut()));
-            match result.ok_or(ErrorKind::PermissionDenied)? {
+            match write(&mut self.client.borrow_mut()) {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if start.elapsed() >= WRITE_TIMEOUT {
                         return Err(ErrorKind::TimedOut.into());
@@ -103,8 +80,8 @@ impl Request<'_, '_> {
     ) -> Result<()> {
         let language = form.fields.get("language").copied().unwrap_or_default();
         let language = language.trim().to_ascii_lowercase();
-        for (name, value) in &form.fields {
-            let valid = match name.as_str() {
+        for (&name, value) in &form.fields {
+            let valid = match name {
                 "model" | "backend" => true,
                 "response_format" => FORMATS.contains(value),
                 "language" => language.is_empty() || binding.accepts_language(&language),
@@ -120,12 +97,6 @@ impl Request<'_, '_> {
                 let reason = "Unsupported transcription option or value.";
                 return self.bad(&mut client, name, reason);
             }
-        }
-        if form.file.len() > boubou_runtime::audio::MAX_INPUT_BYTES {
-            let error = json!({"type": "invalid_request_error", "code": "file_too_large",
-                "param": "file", "message": "Send a recording of at most 25 MiB."});
-            let error = json!({"error": error});
-            return self.send(&mut client, "413 Content Too Large", error);
         }
         let Some(_working) = self.begin() else {
             return Refusal::ShuttingDown.send(&mut client, self.cors, false);
@@ -165,9 +136,8 @@ impl Request<'_, '_> {
     pub(super) fn native_speech(
         &self,
         client: &mut impl Stream,
-        voice: Voice,
+        voice: Voice<'_>,
         text: &str,
-        language: Option<&str>,
         wav: bool,
         streaming: bool,
     ) -> Result<()> {
@@ -176,13 +146,8 @@ impl Request<'_, '_> {
         };
         self.socket.set_nonblocking(true)?;
         let client = RefCell::new(client);
-        let permission = match &voice {
-            Voice::BuiltIn(_) => Permission::BuiltIn,
-            Voice::Private(grant) => Permission::Private(grant.clone()),
-        };
         let mut output = Output {
             client: &client,
-            permission: &permission,
             cancelled: &self.desk.cancelled,
             started: false,
         };
@@ -190,7 +155,7 @@ impl Request<'_, '_> {
         let check = |stop| {
             boubou_runtime::check_cancel(stop)?;
             ensure!(
-                permission.deliver(|| connected(&mut *client.borrow_mut())) == Some(true),
+                connected(&mut *client.borrow_mut()),
                 boubou_runtime::Cancelled
             );
             Ok(())
@@ -198,17 +163,20 @@ impl Request<'_, '_> {
         let transfer = (|| -> Result<()> {
             let runtime = &self.desk.runtime;
             let begin = || check(&self.desk.closing);
-            let (mut reading, backend, name) = match &voice {
-                Voice::BuiltIn(binding) => (
+            let (mut reading, backend, name) = match voice {
+                Voice::BuiltIn(binding, language) => (
                     runtime.speak_language(binding, text, language, &begin)?,
                     binding.backend,
                     Some(binding.voice),
                 ),
-                Voice::Private(grant) => (
-                    runtime.speak_private(grant, text, &begin)?,
-                    grant.binding.backend,
-                    None,
-                ),
+                Voice::Reference(sample) => {
+                    let backend = sample.backend();
+                    (
+                        runtime.speak_reference(sample, text, &begin)?,
+                        backend,
+                        None,
+                    )
+                }
             };
             let mut buffered = Vec::new();
             let head = |client: &mut dyn Write| -> io::Result<()> {
@@ -259,9 +227,6 @@ impl Request<'_, '_> {
             return Ok(());
         }
         self.socket.set_nonblocking(false)?;
-        if permission.deliver(|| ()).is_none() {
-            return Refusal::VoiceUnavailable.send(client.into_inner(), self.cors, false);
-        }
         self.stopped(client.into_inner(), error)
     }
 
@@ -269,6 +234,10 @@ impl Request<'_, '_> {
     pub(super) fn stopped(&self, client: &mut impl Write, error: anyhow::Error) -> Result<()> {
         if error.is::<boubou_runtime::Cancelled>() && !self.desk.closing() {
             return Ok(());
+        }
+        // Shutdown can interrupt the first nonblocking write before it commits any headers.
+        if self.desk.cancelled.load(Ordering::SeqCst) && error.is::<io::Error>() {
+            return Refusal::ShuttingDown.send(client, self.cors, false);
         }
         let (status, cause) = self.problem(&error);
         self.send(client, status, json!({"error":cause}))
@@ -341,53 +310,8 @@ impl Request<'_, '_> {
     }
 }
 
-#[cfg(test)]
 #[test]
-fn withdrawing_a_voice_stops_an_in_progress_write_to_a_blocked_socket() -> Result<()> {
-    use boubou_runtime::voices::{keep, registry::Registry};
-    let folder = crate::http::tests::cache();
-    keep(&folder, "tone", "en");
-    let registry = Registry::default();
-    let grant = registry.enroll(
-        catalog::QWEN_BASE,
-        &fs::read(folder.join("tone.wav"))?,
-        "Hello.",
-        "en",
-    )?;
-    fs::remove_dir_all(folder)?;
-    let voice = registry.get(&grant.id, &grant.token).unwrap();
-    blocked_output(Permission::Private(voice), || {
-        assert!(registry.revoke(&grant.id, &grant.token));
-        Ok(())
-    })
-}
-
-#[cfg(all(unix, test))]
-#[test]
-fn saved_preview_stops_on_replacement_or_loss_of_permission() -> Result<()> {
-    use boubou_runtime::voices;
-    use std::os::unix::fs::PermissionsExt;
-    let folder = crate::http::tests::cache();
-    voices::keep(&folder, "tone", "en");
-    let pin = || voices::read(Some(folder.clone()), "tone");
-    let first = pin()?;
-    let words = folder.join("tone.json");
-    blocked_output(Permission::Preview(first), || {
-        voices::write(&words, &fs::read(&words)?)
-    })?;
-    let second = pin()?;
-    blocked_output(Permission::Preview(second), || {
-        Ok(fs::set_permissions(
-            folder.join("tone.wav"),
-            fs::Permissions::from_mode(0o000),
-        )?)
-    })?;
-    fs::remove_dir_all(folder)?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn blocked_output(permission: Permission, revoke: impl FnOnce() -> Result<()>) -> Result<()> {
+fn shutdown_interrupts_a_blocked_transfer() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut visitor = TcpStream::connect(listener.local_addr()?)?;
     visitor.set_read_timeout(Some(WRITE_TIMEOUT))?;
@@ -395,30 +319,31 @@ fn blocked_output(permission: Permission, revoke: impl FnOnce() -> Result<()>) -
     socket2::SockRef::from(&sending).set_send_buffer_size(4096)?;
     sending.set_nonblocking(true)?;
     let (result, done) = mpsc::channel();
+    let cache = crate::http::tests::cache();
+    let door = Door::open(
+        &Options::loopback(0),
+        &cache,
+        Arc::new(Runtime::new(&cache, true)),
+    )?;
+    let desk = door.desk.upgrade().unwrap();
+    let owner = desk.clone();
     let writer = thread::spawn(move || {
         let writer = RefCell::new(sending);
         let mut output = Output {
             client: &writer,
-            permission: &permission,
-            cancelled: &AtomicBool::new(false),
+            cancelled: &owner.cancelled,
             started: false,
         };
         let bytes = vec![1; 8 << 20];
         result.send(output.write_all(&bytes)).unwrap();
         assert!(output.started);
-        assert_eq!(
-            output.write(b"late").unwrap_err().kind(),
-            ErrorKind::PermissionDenied
-        );
         let mut fresh = Output {
             started: false,
             ..output
         };
-        assert_eq!(
-            fresh.write(b"HTTP/1.1 200 OK").unwrap_err().kind(),
-            ErrorKind::PermissionDenied
-        );
+        let error = fresh.write(b"HTTP/1.1 200 OK").unwrap_err();
         assert!(!fresh.started);
+        error
     });
     let mut prefix = [0; 64];
     visitor.read_exact(&mut prefix)?;
@@ -427,13 +352,31 @@ fn blocked_output(permission: Permission, revoke: impl FnOnce() -> Result<()>) -
         done.recv_timeout(Duration::from_millis(100)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
-    revoke()?;
+    door.stop_admission();
+    desk.cancelled.store(true, Ordering::SeqCst);
     assert_eq!(
         done.recv_timeout(Duration::from_secs(1))?
             .unwrap_err()
             .kind(),
-        ErrorKind::PermissionDenied
+        ErrorKind::ConnectionAborted
     );
-    writer.join().unwrap();
+    let before_headers = writer.join().unwrap();
+    let mut response = Vec::new();
+    Request {
+        desk: &desk,
+        socket: &visitor,
+        parsed: &httparse::Request::new(&mut []),
+        early: &[],
+        cors: "",
+    }
+    .stopped(&mut response, before_headers.into())?;
+    let response = String::from_utf8(response)?;
+    assert!(
+        response.starts_with("HTTP/1.1 503 ") && response.contains("shutting_down"),
+        "{response}"
+    );
+    drop(desk);
+    drop(door);
+    fs::remove_dir_all(cache)?;
     Ok(())
 }

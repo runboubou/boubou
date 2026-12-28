@@ -1,9 +1,8 @@
 //! The same hardware order and exact backend choice apply to all callers.
 use super::POCKET_SPEECH_PROFILE;
 mod native;
-pub use super::{CLONER, DETECTOR};
+pub use super::DETECTOR;
 pub use native::*;
-pub const CLONER_BACKEND: &str = "candle";
 pub const DETECTOR_BACKEND: &str = "earshot";
 
 #[derive(Debug, PartialEq, Eq, Hash)]

@@ -1,5 +1,3 @@
-#[cfg(unix)]
-mod editor;
 mod headers;
 #[cfg(unix)]
 mod keys;
@@ -42,10 +40,9 @@ fn at_lan(cache: &Path) -> Door {
     let desk = Arc::new(Desk {
         key: credentials::key(cache).unwrap(),
         identity: Some(credentials::identity(cache, LAN, None).unwrap()),
-        editor: None,
         runtime: local_service(cache),
         require_key: false,
-        apis: None,
+        apis: Apis::ALL,
         closing: Arc::default(),
         connections: AtomicUsize::new(0),
         working: AtomicUsize::new(0),

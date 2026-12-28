@@ -36,8 +36,10 @@ cargo build --locked --release -p boubou -p boubou-llama \
 The service listens on loopback port 2682 and loads no models at startup.
 Use `--apis` with any comma-separated selection of `speech`, `transcription`,
 `detection` and `realtime`. For example, `--apis realtime,transcription` offers
-Realtime with all its stages and separate file transcription. Only an
-unrestricted service accepts private voices.
+Realtime with all its stages and separate file transcription. Use
+`--apis speech` for both speech inputs. A full list and an omitted list
+enable the same operations. Default service reuse requires all four
+operations and `api_version` 2.
 
 On macOS and Linux, `--headless --lan` allows authenticated
 HTTPS and WSS on a private network. Use `--require-key` to require the key
@@ -91,7 +93,7 @@ unsupported voice or a busy worker never changes the selection.
 | Speech | `chattts:en` | `onnxruntime` | English and Mandarin Chinese, voice `314`. Mixed passages can lose English words. |
 | Speech | `qwen3-tts:0.6b-customvoice` and `qwen3-tts:1.7b-customvoice` | `candle` | Incremental speech with a stock voice |
 | Speech | `omnivoice:0.6b` | `candle` | Stock voice |
-| Private speech | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech using a temporary grant |
+| [Voice cloning](#voice-cloning) | `qwen3-tts:0.6b-base`, `qwen3-tts:1.7b-base`, `voxcpm2:2b`, `omnivoice:clone` | `candle` | Speech from a WAV and its transcript |
 
 Successful native audio requests return `Boubou-Backend`. Speech also returns
 `Boubou-Voice` for a built-in voice. To specify a language, use a
@@ -109,8 +111,8 @@ When `incremental` is true, playback can begin during inference. Other
 bindings finish synthesis first. CustomVoice can produce audio more slowly
 than it plays. Buffer the response if uninterrupted playback matters.
 Live WAV sizes are `0xffffffff`.
-Require the final HTTP chunk
-before treating a stream as complete.
+Before output starts, failures return an HTTP error. Afterward, discard a
+short body or a stream that lacks its final chunk. Disable automatic retries.
 
 Transcription accepts WAV, FLAC, MP3 and Ogg (Vorbis or Opus) up to 25 MiB and
 600 seconds. Omit `language` for automatic detection among the binding's
@@ -122,6 +124,44 @@ For detection, post `model` and `file` as multipart fields to
 `/v1/audio/detections`. A backend with `turn_completion: true` returns
 `probability`. Other detectors return `segments` with `start_ms` and `end_ms`.
 Earshot is built in.
+
+## Voice cloning
+
+Send one multipart request to the same speech endpoint. In
+`GET /v1/models`, find the selected `data[].operations.speech.backends[]`
+entry. A nonempty `reference_language_codes` list identifies a reference
+model. Choose one exact code for both the recording and the new text.
+
+```sh
+curl -fsS http://127.0.0.1:2682/v1/audio/speech \
+  -F model=qwen3-tts:0.6b-base -F input='The ferry is here.' \
+  -F file=@reference.wav -F reference_text='We can see the boats from the shore.' \
+  -F language=en -o arrival.wav
+```
+
+Send each field once in any order. Supply the complete WAV each time
+(3–30 seconds, up to 25 MiB, 1–8 channels, 1–192,000 Hz). All other
+fields are UTF-8 text. The transcript must match the recording and contain
+1–500 Unicode code points after trimming. The new text must be nonblank.
+Its 4,096-code-point limit includes whitespace. Both fixed and chunked
+requests allow 26 MiB including form overhead or 64 KiB for built-in JSON.
+
+The same output options apply. For example, add `-F response_format=pcm
+-F stream=true` for chunked PCM. Valid form controls are `true` or `false`
+for `stream`, a number equal to 1 for `speed`, `audio` for `stream_format`
+and blank `instructions`. Only built-in models support `GET /v1/audio/voices`,
+Realtime and Game Link. Sending the wrong input kind returns
+`unsupported_model` before backend selection.
+
+Apps handle recording, consent, storage and sharing. Call transcription
+separately if needed. BouBou runs the selected speech model, retires the
+reference worker after every request and keeps no reusable voice.
+
+**Breaking changes in API revision 2.** The URL prefix stays `/v1`.
+Replace registration and withdrawal with the request above. Remove
+voice IDs for recordings, voice keys and consent fields from requests.
+The editor, `clone`, `voices`, `--voices-dir` and `BOUBOU_VOICES_DIR`
+are retired. Existing files stay on disk.
 
 ## Realtime
 
@@ -365,30 +405,10 @@ Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.
 A broken connection never causes automatic replay.
 
-## Private voices
-
-To register a voice, send a multipart request to `POST /v1/audio/voices`
-with a service key, `model`, an optional `backend`, a 3–30 second WAV (up to 25 MiB) in
-`file`, reference `text` (1 to 500 characters after trimming), `language`
-and `consent=true`. Choose a speech
-backend with `voice_registration` and one of its `reference_language_codes`.
-Only register a recording you have permission to use.
-
-Keep the returned `voice_key` private. Supply it in `Boubou-Voice-Key`
-along with service authentication. Use the returned `id` as `voice` on
-`POST /v1/audio/speech` with the same model and backend. Withdraw access
-with `DELETE /v1/audio/voices/{id}`. The [registry](../runtime/voices/registry.rs)
-keeps up to eight references in memory. Grants end on withdrawal or shutdown.
-
-On Mac, `boubou clone` opens a [Rust editor](../server/http/requests/editor.rs)
-on a separate loopback port. Each invocation creates a fresh key.
-Native Whisper transcribes clips. The local library stays separate from
-API grants. A saved recording's name grants no API access.
-
 ## Verify the service
 
 Run `python3 -B engines/smoke.py target/release/boubou` for an isolated
-offline check of authentication, discovery, voice grants, Realtime selection and Earshot.
+offline check of authentication, discovery, reference validation, Realtime selection and Earshot.
 Only the test client uses Python. The service starts with an empty `PATH`
 and a disposable cache.
 

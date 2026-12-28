@@ -3,26 +3,38 @@ use super::*;
 use boubou_runtime::models::catalog::DETECTOR;
 use serde_json::{Value, json};
 
+mod speech;
+
 const POCKET: &str = "pocket-tts:english_2026-10";
 const RECOGNIZER: &str = "whisper-base";
 
 fn upload(link: &str, path: &str, fields: &[(&str, &str)], file: &[u8]) -> String {
+    String::from_utf8(upload_bytes(link, path, fields, file)).unwrap()
+}
+
+fn upload_bytes(link: &str, path: &str, fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
     let body = multipart("file", fields, file);
     let mut stream = TcpStream::connect(address(link)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let auth = if cfg!(windows) {
+        format!("Authorization: Bearer {}\r\n", key(link))
+    } else {
+        String::new()
+    };
     write!(
         stream,
-        "POST /v1/audio/{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+        "POST /v1/audio/{path} HTTP/1.1\r\nHost: {}\r\n{auth}\
          Content-Type: multipart/form-data; boundary=x\r\nContent-Length: {}\r\n\r\n",
         address(link),
-        key(link),
         body.len()
     )
     .unwrap();
     stream.write_all(&body).unwrap();
-    exchange(stream, "")
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    response
 }
 
 fn body(response: &str) -> Value {
@@ -34,41 +46,6 @@ fn refused(response: &str, param: &str, code: &str) {
     let error = &body(response)["error"];
     assert_eq!(error["param"], param, "{response}");
     assert_eq!(error["code"], code, "{response}");
-}
-
-#[test]
-fn registration_checks_the_selected_reader_and_reference_rate() {
-    let cache = cache();
-    let door = offline(&cache);
-    let register = |model, language, hz, seconds| {
-        upload(
-            &door.links.here,
-            "voices",
-            &[
-                ("model", model),
-                ("language", language),
-                ("consent", "true"),
-                ("text", "Hello."),
-            ],
-            &silence(hz, seconds),
-        )
-    };
-    for (model, code, hz) in [
-        ("qwen3-tts:0.6b-base", "en", 192_000),
-        ("voxcpm2:2b", "th", 8_000),
-        ("omnivoice:clone", "yue", 44_100),
-    ] {
-        assert!(register(model, code, hz, 3).starts_with("HTTP/1.1 201 "));
-    }
-    for (code, rate, seconds) in [("la", 24_000, 3), ("en", 192_001, 3), ("en", 1, 31)] {
-        refused(
-            &register("omnivoice:clone", code, rate, seconds),
-            "file",
-            "invalid_voice",
-        );
-    }
-    drop(door);
-    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
@@ -158,6 +135,7 @@ fn a_conversation_selects_its_stages_before_the_upgrade() {
             "invalid_request",
         ),
         ("?tts_backend=xn".into(), "tts_backend", "invalid_request"),
+        ("?tts=omnivoice:clone".into(), "tts", "unsupported_model"),
         ("?voice=marius".into(), "voice", "invalid_request"),
         (format!("?tts={POCKET}&voice="), "voice", "invalid_request"),
         (
@@ -352,12 +330,7 @@ fn detection_and_discovery_name_their_backends() {
         ),
     );
     assert!(
-        reply.starts_with("HTTP/1.1 405 ")
-            && reply.contains(if requests::registration() {
-                "Allow: GET, POST"
-            } else {
-                "Allow: GET\r\n"
-            }),
+        reply.starts_with("HTTP/1.1 405 ") && reply.contains("Allow: GET\r\n"),
         "{reply}"
     );
 
@@ -371,6 +344,18 @@ fn detection_and_discovery_name_their_backends() {
             ),
         ))
     };
+    refused(
+        &request(
+            link,
+            &format!(
+                "GET /v1/audio/voices?model=omnivoice:clone&backend=other HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+                address(link),
+                key(link)
+            ),
+        ),
+        "model",
+        "unsupported_model",
+    );
     let models = get("/v1/models");
     for path in ["/v1/models?backend=other", "/v1/capabilities?backend=other"] {
         let response = get(path);
@@ -437,76 +422,6 @@ fn detection_and_discovery_name_their_backends() {
     );
     drop(door);
     fs::remove_dir_all(cache).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> {
-    use boubou_runtime::Cancelled;
-    use boubou_runtime::{
-        models::catalog::{self, Model},
-        test_support::{loaded_reader, passed_alone, responding_to_speech},
-    };
-    if responding_to_speech()? || passed_alone() {
-        return Ok(());
-    }
-    let binding = catalog::speech(POCKET, None).unwrap();
-    let model = Model::Speech(binding);
-    for failure in ["dirty", "no audio", "cancel"] {
-        let root = cache();
-        let runtime = Arc::new(Runtime::with_workers(
-            &root,
-            vec![(model, loaded_reader()?)],
-        ));
-        let door = Door::open(&Options::loopback(0), &root, runtime.clone())?;
-        let link = &door.links.here;
-        let post = |text, stream| {
-            let body =
-                json!({"model": POCKET, "input": text, "response_format": "pcm", "stream": stream})
-                    .to_string();
-            format!(
-                "POST /v1/audio/speech HTTP/1.1\r\nHost: {}\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                address(link),
-                key(link),
-                body.len()
-            )
-        };
-        let read = |text, stream| request(link, &post(text, stream));
-        let first = read("clean", true);
-        assert!(first.contains("Boubou-Backend: xn\r\n"));
-        assert!(first.ends_with("2\r\n\x01\x02\r\n0\r\n\r\n"));
-        assert!(read("clean", false).ends_with("Content-Length: 2\r\n\r\n\x01\x02"));
-        match failure {
-            "dirty" => {
-                let cut = read(failure, true);
-                assert!(cut.starts_with("HTTP/1.1 200 ") && cut.ends_with("2\r\n\x01\x02\r\n"));
-            }
-            "no audio" => api_error(&read(failure, true), 500, "inference_failed"),
-            _ => {
-                // Queue the entire request and EOF before the gateway reads anything.
-                // Dispatching "no audio" would retire this healthy worker.
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-                let mut client = TcpStream::connect(listener.local_addr()?)?;
-                client.write_all((post("no audio", false) + &"\r\n".repeat(2048)).as_bytes())?;
-                client.shutdown(Shutdown::Write)?;
-                accept(listener.accept()?.0, &door.desk.upgrade().unwrap())?;
-                assert!(runtime.state(model).1);
-
-                let left = std::cell::Cell::new(false);
-                let reading = runtime.speak(binding, "clean", &|| {
-                    ensure!(!left.replace(true), Cancelled);
-                    Ok(())
-                });
-                assert!(reading.err().unwrap().is::<Cancelled>());
-                assert!(read("clean", false).ends_with("\x01\x02"));
-            }
-        }
-        assert_eq!(runtime.state(model).1, failure == "cancel");
-        drop(door);
-        fs::remove_dir_all(root)?;
-    }
-    Ok(())
 }
 
 // A Windows connect probe may time out even when nobody owns the port.

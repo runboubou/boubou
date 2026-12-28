@@ -417,7 +417,6 @@ dependencies = [
  "dirs",
  "hound",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -531,7 +530,6 @@ name = "boubou-runtime"
 version = "0.1.0-beta.22"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "dirs",
  "earshot",
  "fs2",
@@ -547,13 +545,11 @@ dependencies = [
  "sha2",
  "shlex 2.0.1",
  "socket2",
- "subtle",
  "symphonia",
  "tempfile",
  "unicode-segmentation",
  "windows",
  "windows-sys 0.61.2",
- "zip 9.9.0",
 ]
 
 [[package]]

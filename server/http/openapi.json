@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "boubou serve",
-    "version": "1",
+    "version": "2",
     "summary": "Local OpenAI-style voice API of `boubou serve`.",
-    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. Omit --apis to enable private voices. Discovery fetches and loads no weights."
+    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights."
   },
   "servers": [
     {
@@ -154,7 +154,7 @@
         "tags": [
           "Speech"
         ],
-        "description": "List built-in voices for a single speech model and its hardware default or the exact requested backend.",
+        "description": "List built-in voices for a single speech model and its hardware default or the exact requested backend. Reference models return 400 unsupported_model.",
         "parameters": [
           {
             "name": "model",
@@ -218,85 +218,6 @@
           }
         }
       },
-      "post": {
-        "operationId": "registerVoice",
-        "summary": "Register a private voice",
-        "description": "Available when `/capabilities` reports `voice_registration` as true. Send the service key even on loopback. The service holds up to eight references in memory and ends access on withdrawal or shutdown. Keep the returned voice key private.",
-        "tags": [
-          "Speech"
-        ],
-        "security": [
-          {
-            "bearer": []
-          },
-          {
-            "queryKey": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "description": "At most 26 MiB including multipart framing. Send each field once in the body.",
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/VoiceRegistrationRequest"
-              },
-              "encoding": {
-                "file": {
-                  "contentType": "audio/wav"
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Use `id` as the speech `voice` and `voice_key` as the `Boubou-Voice-Key` header.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControlNoStore"
-              },
-              "Access-Control-Allow-Origin": {
-                "$ref": "#/components/headers/AccessControlAllowOrigin"
-              },
-              "Access-Control-Expose-Headers": {
-                "$ref": "#/components/headers/AccessControlExposeHeaders"
-              },
-              "Boubou-Backend": {
-                "$ref": "#/components/headers/BoubouBackend"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VoiceRegistration"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRegistration"
-          },
-          "401": {
-            "$ref": "#/components/responses/Authentication"
-          },
-          "403": {
-            "$ref": "#/components/responses/VoiceAccess"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod"
-          },
-          "408": {
-            "$ref": "#/components/responses/UploadTimeout"
-          },
-          "413": {
-            "$ref": "#/components/responses/ExcessBody"
-          },
-          "503": {
-            "$ref": "#/components/responses/Shutdown"
-          }
-        }
-      },
       "options": {
         "operationId": "listVoicesPreflight",
         "summary": "CORS preflight for /audio/voices",
@@ -308,103 +229,7 @@
         ],
         "responses": {
           "204": {
-            "$ref": "#/components/responses/PreflightVoices"
-          }
-        }
-      }
-    },
-    "/audio/voices/{id}": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "description": "The voice ID returned at registration.",
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "delete": {
-        "operationId": "revokeVoice",
-        "summary": "Revoke a private voice",
-        "description": "Withdraws the grant and stops further delivery. Audio already sent cannot be recalled. An unknown or revoked ID or a mismatched voice key gets 403 `voice_access_denied`.",
-        "tags": [
-          "Speech"
-        ],
-        "security": [
-          {
-            "bearer": []
-          },
-          {
-            "queryKey": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "Boubou-Voice-Key",
-            "in": "header",
-            "required": true,
-            "description": "The private `voice_key` returned at registration. Send it together with the service key.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "The voice was revoked.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControlNoStore"
-              },
-              "Access-Control-Allow-Origin": {
-                "$ref": "#/components/headers/AccessControlAllowOrigin"
-              },
-              "Access-Control-Expose-Headers": {
-                "$ref": "#/components/headers/AccessControlExposeHeaders"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VoiceDeletion"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Authentication"
-          },
-          "403": {
-            "$ref": "#/components/responses/VoiceAccess"
-          },
-          "404": {
-            "$ref": "#/components/responses/UnavailableRoute"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod"
-          },
-          "503": {
-            "$ref": "#/components/responses/Shutdown"
-          }
-        }
-      },
-      "options": {
-        "operationId": "revokeVoicePreflight",
-        "summary": "CORS preflight for DELETE /audio/voices/{id}",
-        "tags": [
-          "Speech"
-        ],
-        "security": [
-          {}
-        ],
-        "responses": {
-          "204": {
-            "$ref": "#/components/responses/PreflightDelete"
+            "$ref": "#/components/responses/PreflightRead"
           }
         }
       }
@@ -513,35 +338,34 @@
       "post": {
         "operationId": "createSpeech",
         "summary": "Read text aloud",
-        "description": "Send options in the request body. Disable automatic retries because work may have started. HTTP/1.1 clients can use Expect: 100-continue. The gateway enforces upload and inference limits separately.",
+        "description": "Send JSON to use a built-in voice or multipart data to read new text in the voice of a recording. Each request uses the selected model and backend. Apps handle recording, permission, storage and sharing. BouBou accepts the supplied transcript and keeps no reusable voice. Disable automatic retries.",
         "tags": [
           "Speech"
         ],
-        "parameters": [
-          {
-            "name": "Boubou-Voice-Key",
-            "in": "header",
-            "required": false,
-            "description": "Required with the service key for a registered voice. Use the `voice_key` returned at registration.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "required": true,
-          "description": "At most 64 KiB of JSON. Use a Content-Length or HTTP/1.1 chunked transfer. Send each control header once.",
+          "description": "Send one Content-Type and a valid multipart boundary when needed. Limits include all framing inside the body, 64 KiB for JSON and 26 MiB for multipart. Use Content-Length or HTTP/1.1 chunked transfer. Invalid headers and known oversize bodies are rejected before 100 Continue.",
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SpeechRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/ReferenceSpeechRequest"
+              },
+              "encoding": {
+                "file": {
+                  "contentType": "audio/wav"
+                }
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Mono 16-bit little-endian PCM at 24 kHz, raw or in WAV. Buffered replies have `Content-Length`. Streaming uses chunked transfer. A streamed WAV sets both size fields to 0xFFFFFFFF. A failure after streaming starts ends the transfer without its final chunk.",
+            "description": "Mono 24 kHz little-endian PCM16, up to 600 seconds. Defaults to buffered WAV. Buffered replies have Content-Length. Streaming uses chunked transfer. A streamed WAV sets both size fields to 0xFFFFFFFF. If output fails after it starts, the connection closes short of the declared length or without the final chunk.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -575,13 +399,13 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadSelection"
+            "$ref": "#/components/responses/BadRecording"
           },
           "401": {
             "$ref": "#/components/responses/Authentication"
           },
           "403": {
-            "$ref": "#/components/responses/VoiceAccess"
+            "$ref": "#/components/responses/Transport"
           },
           "405": {
             "$ref": "#/components/responses/WrongMethod"
@@ -590,10 +414,10 @@
             "$ref": "#/components/responses/UploadTimeout"
           },
           "409": {
-            "$ref": "#/components/responses/SpeechConflict"
+            "$ref": "#/components/responses/Busy"
           },
           "413": {
-            "$ref": "#/components/responses/ExcessBody"
+            "$ref": "#/components/responses/ExcessRecording"
           },
           "500": {
             "$ref": "#/components/responses/InferenceFailure"
@@ -799,7 +623,7 @@
             "name": "tts",
             "in": "query",
             "required": false,
-            "description": "A model offering speech in GET /models.",
+            "description": "A model offering built-in voices in GET /models.",
             "schema": {
               "type": "string",
               "minLength": 1
@@ -1107,14 +931,12 @@
           "ambiguous_credentials",
           "body_too_large",
           "busy",
-          "consent_required",
           "file_too_large",
           "inference_failed",
           "insufficient_capacity",
           "invalid_api_key",
           "invalid_audio",
           "invalid_request",
-          "invalid_voice",
           "key_in_url",
           "method_not_allowed",
           "missing_files",
@@ -1125,9 +947,7 @@
           "tls_required",
           "unsupported_backend",
           "unsupported_model",
-          "upload_timeout",
-          "voice_access_denied",
-          "voice_unavailable"
+          "upload_timeout"
         ]
       },
       "Capabilities": {
@@ -1142,7 +962,6 @@
           "detection",
           "speech",
           "transcription",
-          "voice_registration",
           "realtime"
         ],
         "properties": {
@@ -1150,7 +969,7 @@
             "const": "boubou.capabilities"
           },
           "api_version": {
-            "const": 1
+            "const": 2
           },
           "service": {
             "const": "boubou"
@@ -1229,10 +1048,6 @@
                 "type": "integer"
               }
             }
-          },
-          "voice_registration": {
-            "type": "boolean",
-            "description": "When true, the service accepts private voice registrations at `POST /audio/voices`."
           },
           "realtime": {
             "type": [
@@ -1391,7 +1206,7 @@
       },
       "VoiceList": {
         "type": "object",
-        "description": "Built-in voices for the selected speech model and backend. The response excludes private voices.",
+        "description": "Built-in voices for the selected speech model and backend.",
         "required": [
           "voices"
         ],
@@ -1444,84 +1259,6 @@
               },
               "additionalProperties": false
             }
-          }
-        },
-        "additionalProperties": false
-      },
-      "VoiceRegistrationRequest": {
-        "type": "object",
-        "required": [
-          "file",
-          "model",
-          "text",
-          "language",
-          "consent"
-        ],
-        "properties": {
-          "file": {
-            "type": "string",
-            "contentMediaType": "audio/wav",
-            "description": "A complete WAV recording of one voice lasting 3 to 30 seconds, at most 25 MiB, with 1 to 8 channels and a sample rate of 1 to 192000 Hz."
-          },
-          "model": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Choose a speech model whose selected backend advertises voice_registration."
-          },
-          "text": {
-            "type": "string",
-            "description": "The words in the recording, 1 to 500 characters after trimming whitespace."
-          },
-          "language": {
-            "type": "string",
-            "minLength": 1,
-            "description": "One of the selected backend's reference_language_codes."
-          },
-          "consent": {
-            "const": "true",
-            "description": "Confirm permission to use this voice."
-          },
-          "backend": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "additionalProperties": false
-      },
-      "VoiceRegistration": {
-        "type": "object",
-        "required": [
-          "id",
-          "model",
-          "voice_key"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "model": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Choose a speech model whose selected backend advertises voice_registration."
-          },
-          "voice_key": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "VoiceDeletion": {
-        "type": "object",
-        "required": [
-          "id",
-          "deleted"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "deleted": {
-            "const": true
           }
         },
         "additionalProperties": false
@@ -1610,7 +1347,7 @@
           "model": {
             "type": "string",
             "minLength": 1,
-            "description": "Choose a model offering speech in GET /models."
+            "description": "Choose a speech model with built-in voices in GET /models."
           },
           "backend": {
             "type": "string",
@@ -1627,7 +1364,7 @@
           "voice": {
             "type": "string",
             "minLength": 1,
-            "description": "Use an exact ID from GET /audio/voices or omit the field to use the selected binding's default. A registered voice requires its opaque ID and both keys."
+            "description": "Use an exact ID from GET /audio/voices or omit the field to use the selected backend's default."
           },
           "response_format": {
             "type": "string",
@@ -1664,6 +1401,69 @@
             "type": "string",
             "minLength": 1,
             "description": "A language code offered by the selected built-in voice in GET /audio/voices."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReferenceSpeechRequest": {
+        "type": "object",
+        "description": "Send each field once in any order. Upload the WAV bytes on every request. All other parts are UTF-8 text.",
+        "required": [
+          "model",
+          "input",
+          "file",
+          "reference_text",
+          "language"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Choose a speech backend with a nonempty reference_language_codes list in GET /models."
+          },
+          "input": {
+            "$ref": "#/components/schemas/SpeechRequest/properties/input"
+          },
+          "file": {
+            "type": "string",
+            "contentMediaType": "audio/wav",
+            "description": "A complete WAV recording of one voice lasting 3 to 30 seconds, at most 25 MiB, with 1 to 8 channels and a sample rate of 1 to 192000 Hz."
+          },
+          "reference_text": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Words in the recording, 1 to 500 Unicode code points after trimming whitespace."
+          },
+          "language": {
+            "type": "string",
+            "minLength": 1,
+            "description": "One exact code from reference_language_codes for both the recording and the new text."
+          },
+          "backend": {
+            "$ref": "#/components/schemas/SpeechRequest/properties/backend"
+          },
+          "response_format": {
+            "$ref": "#/components/schemas/SpeechRequest/properties/response_format"
+          },
+          "stream": {
+            "type": "string",
+            "enum": [
+              "true",
+              "false"
+            ],
+            "default": "false",
+            "description": "Use true for chunked delivery. The model may finish inference before delivery starts."
+          },
+          "stream_format": {
+            "$ref": "#/components/schemas/SpeechRequest/properties/stream_format"
+          },
+          "speed": {
+            "type": "string",
+            "default": "1",
+            "description": "Send a number equal to 1 as UTF-8 text."
+          },
+          "instructions": {
+            "$ref": "#/components/schemas/SpeechRequest/properties/instructions"
           }
         },
         "additionalProperties": false
@@ -1793,9 +1593,6 @@
           "tools": {
             "type": "boolean"
           },
-          "voice_registration": {
-            "type": "boolean"
-          },
           "voices": {
             "type": "array",
             "items": {
@@ -1879,7 +1676,8 @@
             "items": {
               "type": "string"
             },
-            "description": "Accepted languages of a registered voice reference."
+            "description": "Exact supported codes for multipart speech. Reference backends expose this list in place of voices and default_voice.",
+            "minItems": 1
           }
         }
       }
@@ -1909,9 +1707,7 @@
           "type": "string",
           "enum": [
             "GET",
-            "POST",
-            "GET, POST",
-            "DELETE"
+            "POST"
           ]
         }
       },
@@ -1928,7 +1724,7 @@
         }
       },
       "BoubouVoice": {
-        "description": "Exact built-in voice ID when the service uses a public voice. Omitted for private voices.",
+        "description": "Exact built-in voice ID. Omitted for a reference recording.",
         "schema": {
           "type": "string"
         }
@@ -1962,7 +1758,7 @@
             "description": "Supported SDK headers. Request headers are never reflected.",
             "required": true,
             "schema": {
-              "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+              "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
             }
           },
           "Access-Control-Allow-Private-Network": {
@@ -2012,110 +1808,7 @@
             "description": "Supported SDK headers. Request headers are never reflected.",
             "required": true,
             "schema": {
-              "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
-            }
-          },
-          "Access-Control-Allow-Private-Network": {
-            "required": true,
-            "schema": {
-              "const": "true"
-            }
-          },
-          "Access-Control-Max-Age": {
-            "required": true,
-            "schema": {
-              "const": "600"
-            }
-          },
-          "Connection": {
-            "required": true,
-            "schema": {
-              "const": "close"
-            }
-          }
-        }
-      },
-      "PreflightDelete": {
-        "description": "CORS preflight. Windows also requires the listener Host and a matching Origin when present.",
-        "headers": {
-          "Access-Control-Allow-Origin": {
-            "description": "Always `*`, even without `Origin`.",
-            "required": true,
-            "schema": {
-              "const": "*"
-            }
-          },
-          "Access-Control-Expose-Headers": {
-            "required": true,
-            "schema": {
-              "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
-            }
-          },
-          "Access-Control-Allow-Methods": {
-            "description": "Methods offered by this service for this operation.",
-            "required": true,
-            "schema": {
-              "const": "DELETE"
-            }
-          },
-          "Access-Control-Allow-Headers": {
-            "description": "Supported SDK headers. Request headers are never reflected.",
-            "required": true,
-            "schema": {
-              "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
-            }
-          },
-          "Access-Control-Allow-Private-Network": {
-            "required": true,
-            "schema": {
-              "const": "true"
-            }
-          },
-          "Access-Control-Max-Age": {
-            "required": true,
-            "schema": {
-              "const": "600"
-            }
-          },
-          "Connection": {
-            "required": true,
-            "schema": {
-              "const": "close"
-            }
-          }
-        }
-      },
-      "PreflightVoices": {
-        "description": "CORS preflight. Windows also requires the listener Host and a matching Origin when present.",
-        "headers": {
-          "Access-Control-Allow-Origin": {
-            "description": "Always `*`, even without `Origin`.",
-            "required": true,
-            "schema": {
-              "const": "*"
-            }
-          },
-          "Access-Control-Expose-Headers": {
-            "required": true,
-            "schema": {
-              "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
-            }
-          },
-          "Access-Control-Allow-Methods": {
-            "description": "Methods offered by this service for this operation.",
-            "required": true,
-            "schema": {
-              "enum": [
-                "GET",
-                "GET, POST"
-              ]
-            }
-          },
-          "Access-Control-Allow-Headers": {
-            "description": "Supported SDK headers. Request headers are never reflected.",
-            "required": true,
-            "schema": {
-              "const": "Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+              "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
             }
           },
           "Access-Control-Allow-Private-Network": {
@@ -2257,48 +1950,6 @@
           }
         }
       },
-      "BadRegistration": {
-        "description": "Check the model, reference recording, reference words, language and explicit consent.",
-        "headers": {
-          "Cache-Control": {
-            "$ref": "#/components/headers/CacheControlNoStore"
-          },
-          "Access-Control-Allow-Origin": {
-            "$ref": "#/components/headers/AccessControlAllowOrigin"
-          },
-          "Access-Control-Expose-Headers": {
-            "$ref": "#/components/headers/AccessControlExposeHeaders"
-          }
-        },
-        "content": {
-          "application/json": {
-            "schema": {
-              "allOf": [
-                {
-                  "$ref": "#/components/schemas/Error"
-                }
-              ],
-              "properties": {
-                "error": {
-                  "properties": {
-                    "code": {
-                      "enum": [
-                        "invalid_request",
-                        "ambiguous_credentials",
-                        "key_in_url",
-                        "unsupported_model",
-                        "unsupported_backend",
-                        "invalid_voice",
-                        "consent_required"
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
       "Authentication": {
         "description": "The service requires a valid API key.",
         "headers": {
@@ -2366,44 +2017,6 @@
                       "enum": [
                         "tls_required",
                         "invalid_request"
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-      "VoiceAccess": {
-        "description": "Check the transport, service key and any required private voice grant.",
-        "headers": {
-          "Cache-Control": {
-            "$ref": "#/components/headers/CacheControlNoStore"
-          },
-          "Access-Control-Allow-Origin": {
-            "$ref": "#/components/headers/AccessControlAllowOrigin"
-          },
-          "Access-Control-Expose-Headers": {
-            "$ref": "#/components/headers/AccessControlExposeHeaders"
-          }
-        },
-        "content": {
-          "application/json": {
-            "schema": {
-              "allOf": [
-                {
-                  "$ref": "#/components/schemas/Error"
-                }
-              ],
-              "properties": {
-                "error": {
-                  "properties": {
-                    "code": {
-                      "enum": [
-                        "tls_required",
-                        "invalid_request",
-                        "voice_access_denied"
                       ]
                     }
                   }
@@ -2560,45 +2173,8 @@
           }
         }
       },
-      "SpeechConflict": {
-        "description": "The model is busy or the voice was withdrawn before output started.",
-        "headers": {
-          "Cache-Control": {
-            "$ref": "#/components/headers/CacheControlNoStore"
-          },
-          "Access-Control-Allow-Origin": {
-            "$ref": "#/components/headers/AccessControlAllowOrigin"
-          },
-          "Access-Control-Expose-Headers": {
-            "$ref": "#/components/headers/AccessControlExposeHeaders"
-          }
-        },
-        "content": {
-          "application/json": {
-            "schema": {
-              "allOf": [
-                {
-                  "$ref": "#/components/schemas/Error"
-                }
-              ],
-              "properties": {
-                "error": {
-                  "properties": {
-                    "code": {
-                      "enum": [
-                        "busy",
-                        "voice_unavailable"
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
       "ExcessBody": {
-        "description": "The body exceeds 64 KiB for speech or 26 MiB for multipart audio.",
+        "description": "The multipart body exceeds 26 MiB.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"
@@ -2634,7 +2210,7 @@
         }
       },
       "ExcessRecording": {
-        "description": "The file exceeds 25 MiB or its multipart body exceeds 26 MiB.",
+        "description": "The file exceeds 25 MiB, the multipart body exceeds 26 MiB or the JSON speech request exceeds 64 KiB.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"
@@ -2836,5 +2412,5 @@
       "name": "Realtime"
     }
   ],
-  "x-boubou-keyless": "On macOS and Linux a local native app may omit the key or send exactly Authorization: Bearer unused unless --require-key was set. The peer and socket must both be loopback, with one Host of localhost or a loopback IP at the listener port. Origin, Sec-Fetch-* or forwarding headers require a key. Private voices always require authentication."
+  "x-boubou-keyless": "On macOS and Linux a local native app may omit the key or send exactly Authorization: Bearer unused unless --require-key was set. The peer and socket must both be loopback, with one Host of localhost or a loopback IP at the listener port. Origin, Sec-Fetch-* or forwarding headers require a key."
 }

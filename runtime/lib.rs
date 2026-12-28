@@ -17,7 +17,6 @@ pub use audio::gaps;
 pub use trace::trace;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
-pub mod voices;
 use anyhow::Result;
 pub use models::assets;
 pub use models::profiles;

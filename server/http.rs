@@ -1,7 +1,6 @@
 //! One authenticated HTTP and WebSocket gateway for Desktop and the CLI.
 //! Runtime resolves each request and owns the selected models and sessions.
 
-use self::access::Access;
 use crate::{MAX_HEADERS, MAX_HTTP_HEAD, MAX_INPUT_CHARS, MAX_REQUESTS, Stream, receive, same};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -38,8 +37,6 @@ mod form;
 mod names;
 mod requests;
 mod upload;
-#[cfg(unix)]
-pub use requests::editor::edit_voices;
 
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
@@ -64,10 +61,8 @@ struct Desk {
     require_key: bool,
     #[cfg(unix)]
     identity: Option<Arc<ServerConfig>>,
-    #[cfg(unix)]
-    editor: Option<requests::editor::Editor>,
     runtime: Arc<Runtime>,
-    apis: Option<Apis>,
+    apis: Apis,
     closing: Arc<AtomicBool>,
     /// One connection per admitted request, including uploads in progress.
     connections: AtomicUsize,
@@ -82,8 +77,8 @@ impl Desk {
     }
 }
 
-/// The public operations selected with `--apis`. Private voices require an unrestricted service.
-#[derive(Clone, Copy, Default)]
+/// The public operations selected with `--apis`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Apis {
     pub speech: bool,
     pub transcription: bool,
@@ -309,10 +304,8 @@ impl Door {
             require_key: cfg!(windows) || options.require_key,
             #[cfg(unix)]
             identity,
-            #[cfg(unix)]
-            editor: None,
             runtime,
-            apis: options.apis,
+            apis: options.apis.unwrap_or(Apis::ALL),
             closing: Arc::default(),
             connections: AtomicUsize::new(0),
             working: AtomicUsize::new(0),
@@ -631,7 +624,7 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<()> {
         stream,
         "HTTP/1.1 204 No Content\r\n{API_CORS}\
          Access-Control-Allow-Methods: {method}\r\n\
-         Access-Control-Allow-Headers: Authorization, Boubou-Voice-Key, Content-Type, Accept, OpenAI-Beta, \
+         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, OpenAI-Beta, \
          OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, \
          X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, \
          X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, \
@@ -651,17 +644,16 @@ enum Refusal {
     Method(&'static str),
     Upgrade,
     Framing,
+    ContentType,
     /// The request head is over [`MAX_HTTP_HEAD`] bytes or [`MAX_HEADERS`] fields.
     LongHead,
     TlsRequired,
     LocalOnly,
-    VoiceAccessDenied,
     KeyInUrl,
     InvalidKey,
     AmbiguousCredentials,
     NotSelected,
     Busy,
-    VoiceUnavailable,
     BodyTooLarge,
     UploadTimeout,
     RunnerUnavailable,
@@ -696,6 +688,11 @@ impl Refusal {
                 "invalid_request",
                 "Send a request head of at most 8 KiB with at most 64 header fields.",
             ),
+            Self::ContentType => (
+                "400 Bad Request",
+                "invalid_request",
+                "Use multipart/form-data with a valid boundary or application/json for built-in speech.",
+            ),
             Self::Framing => (
                 "400 Bad Request",
                 "invalid_request",
@@ -710,11 +707,6 @@ impl Refusal {
                 "403 Forbidden",
                 "invalid_request",
                 "Use the local service address.",
-            ),
-            Self::VoiceAccessDenied => (
-                "403 Forbidden",
-                "voice_access_denied",
-                "Use the service key and a valid grant for this private voice.",
             ),
             Self::KeyInUrl => (
                 "400 Bad Request",
@@ -741,15 +733,10 @@ impl Refusal {
                 "busy",
                 "Wait for the current request or conversation to finish.",
             ),
-            Self::VoiceUnavailable => (
-                "409 Conflict",
-                "voice_unavailable",
-                "This voice is no longer available. Choose another from /v1/audio/voices.",
-            ),
             Self::BodyTooLarge => (
                 "413 Content Too Large",
                 "body_too_large",
-                "Send at most 64 KiB to /audio/speech and 26 MiB to /audio/transcriptions.",
+                "Send at most 64 KiB of JSON or 26 MiB of multipart data.",
             ),
             Self::UploadTimeout => (
                 "408 Request Timeout",
@@ -767,17 +754,18 @@ impl Refusal {
                 "boubou serve is stopping. After it restarts, do not repeat an audio POST automatically: it may already have been processed.",
             ),
         };
+        let param = matches!(self, Self::ContentType).then_some("Content-Type");
         let kind = match self {
-            Self::TlsRequired | Self::LocalOnly | Self::VoiceAccessDenied => "permission_error",
+            Self::TlsRequired | Self::LocalOnly => "permission_error",
             Self::InvalidKey => "authentication_error",
-            Self::Busy | Self::VoiceUnavailable => "conflict_error",
+            Self::Busy => "conflict_error",
             Self::RunnerUnavailable | Self::ShuttingDown => "server_error",
             _ => "invalid_request_error",
         };
         (
             status,
             serde_json::json!({
-                "message":message, "type":kind, "param":null, "code":code
+                "message":message, "type":kind, "param":param, "code":code
             }),
         )
     }
@@ -857,39 +845,10 @@ fn answer(
     let method = parsed.method.unwrap_or_default();
     let target = parsed.path.unwrap_or_default();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let header = |name: &str| {
-        parsed
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-    };
-    let page = header("Origin").is_some();
-    let request = |cors, access| requests::Request {
-        desk,
-        socket,
-        parsed: &parsed,
-        early: &request[head..],
-        cors,
-        access,
-    };
-    #[cfg(unix)]
-    if let Some(editor) = &desk.editor {
-        // The editor has a separate ephemeral key. Neither this page nor
-        // the saved library is available through the public service.
-        let page = method == "GET" && target == "/";
-        let owner = header("Authorization").is_some()
-            && matches!(
-                access::authorize(parsed.headers, query, &transport, &desk.key, true),
-                Ok(Access::Key)
-            );
-        if !access::local_address(parsed.headers, &transport) || !(page || owner) {
-            respond(&mut stream, "403 Forbidden", "text/plain", "", None)?;
-            let _ = finish_refused_upload(socket);
-            return Ok(());
-        }
-        return request("", Access::Key).edit(stream, editor, method, path, query);
-    }
-
+    let page = parsed
+        .headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("Origin"));
     if path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
         let head_only = method == "HEAD";
@@ -904,20 +863,10 @@ fn answer(
         if cfg!(windows) && !access::local_address(parsed.headers, &transport) {
             return refuse(Refusal::LocalOnly, &mut stream);
         }
-        let register =
-            desk.apis.is_none() && path.starts_with("/v1/audio/voices") && requests::registration();
-        let selected = match (path, method) {
-            ("/v1/audio/voices", "POST") if register => Some(("POST", Route::Speech)),
-            ("/v1/audio/voices", method) if register && method != "GET" => {
-                Some(("GET, POST", Route::Voices))
-            }
-            ("/v1/audio/detections", _) if desk.apis.is_none_or(|a| a.detection) => {
-                Some(("POST", Route::Detections))
-            }
-            (path, _) if register && path.starts_with("/v1/audio/voices/") => {
-                Some(("DELETE", Route::Speech))
-            }
-            _ => Route::at(path),
+        let selected = if path == "/v1/audio/detections" && desk.apis.detection {
+            Some(("POST", Route::Detections))
+        } else {
+            Route::at(path)
         };
         let Some((expected, route)) = selected else {
             return refuse(Refusal::NotFound, &mut stream);
@@ -932,23 +881,29 @@ fn answer(
             return refuse(Refusal::Upgrade, &mut stream);
         }
 
-        let access = match access::authorize(
+        if let Err(reason) = access::authorize(
             parsed.headers,
             query,
             &transport,
             &desk.key,
             desk.require_key,
         ) {
-            Err(reason) => return refuse(reason, &mut stream),
-            Ok(access) => access,
-        };
-        if desk.apis.is_some_and(|allowed| !allowed.offers(&route)) {
+            return refuse(reason, &mut stream);
+        }
+        if !desk.apis.offers(&route) {
             return refuse(Refusal::NotSelected, &mut stream);
         }
         if desk.closing() {
             return refuse(Refusal::ShuttingDown, &mut stream);
         }
-        return request(cors, access).handle(stream, path, query, route);
+        return requests::Request {
+            desk,
+            socket,
+            parsed: &parsed,
+            early: &request[head..],
+            cors,
+        }
+        .handle(stream, path, query, route);
     }
 
     let cors = if page { ANY_SITE } else { "" };

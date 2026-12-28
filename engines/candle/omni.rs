@@ -67,7 +67,7 @@ pub fn serve(files: [PathBuf; 7], stock: bool) -> Result<()> {
     super::serve(ready, !stock, |input, job| {
         let language = protocol::omni_language(&input.language).context("Unknown language")?;
         ensure!(resolve_language(Some(language)).as_deref() == Some(language));
-        reader.set_seed(input.random_seed())?;
+        reader.set_seed(crate::random_seed())?;
         let request = GenerationRequest::new_text_only(input.text).with_language(language);
         let request = if let Some(prompt) = &fixed {
             request.with_voice_clone_prompt(prompt.clone())

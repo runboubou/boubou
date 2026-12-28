@@ -1,4 +1,6 @@
 //! Bound each upload independently of the model's inference deadline.
+use super::Refusal;
+use super::form::{Content, content_type};
 use crate::{MAX_HTTP_HEAD, Stream, receive};
 use std::{
     net::TcpStream,
@@ -7,20 +9,13 @@ use std::{
 };
 
 /// The most JSON a reading takes.
-pub(super) const MAX_SPEECH_BODY: u64 = 64 * 1024;
+const MAX_JSON: u64 = 64 * 1024;
 /// A 25 MiB recording and its multipart framing.
-pub(super) const MAX_TRANSCRIPTION_BODY: u64 = 26 * 1024 * 1024;
+const MAX_MULTIPART: u64 = 26 * 1024 * 1024;
 /// How long an unfinished body may go without a byte from the client.
 pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 const SPEECH: &str = "/v1/audio/speech";
-
-pub(super) enum End {
-    BadFraming,
-    TooLarge,
-    UploadTimeout,
-    ShuttingDown,
-}
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
 enum Next {
@@ -33,11 +28,12 @@ enum Next {
 /// What a request head says about its body.
 struct Head {
     expect_continue: bool,
-    body: Body,
+    remaining: u64,
+    next: Next,
 }
 
 /// None if the head frames its body ambiguously or repeats a field it relies on.
-fn head(path: &str, request: &httparse::Request<'_, '_>) -> Option<Head> {
+fn head(request: &httparse::Request<'_, '_>) -> Option<Head> {
     let field = |name: &str| {
         let mut values = request
             .headers
@@ -46,8 +42,7 @@ fn head(path: &str, request: &httparse::Request<'_, '_>) -> Option<Head> {
         let first = values.next().map(|h| h.value);
         values.next().is_none().then_some(first)
     };
-    field("Content-Type")?;
-    let body = match (field("Content-Length")?, field("Transfer-Encoding")?) {
+    let (remaining, next) = match (field("Content-Length")?, field("Transfer-Encoding")?) {
         (length, None) => {
             // Without either field an HTTP request has no body.
             let value = length.unwrap_or(b"0");
@@ -56,12 +51,12 @@ fn head(path: &str, request: &httparse::Request<'_, '_>) -> Option<Head> {
             }
             // A length too large to count is still only too large.
             let n = str::from_utf8(value).ok()?.parse().unwrap_or(u64::MAX);
-            Body::new(path, n, Next::Done)
+            (n, Next::Done)
         }
         (None, Some(value))
             if request.version == Some(1) && value.eq_ignore_ascii_case(b"chunked") =>
         {
-            Body::new(path, 0, Next::Size)
+            (0, Next::Size)
         }
         _ => return None,
     };
@@ -72,32 +67,51 @@ fn head(path: &str, request: &httparse::Request<'_, '_>) -> Option<Head> {
     };
     Some(Head {
         expect_continue,
-        body,
+        remaining,
+        next,
     })
 }
 
 /// Read exactly one unframed body before selecting or preparing models.
-pub(super) fn collect(
+pub(super) fn collect<'a>(
     path: &str,
-    request: &httparse::Request<'_, '_>,
+    request: &httparse::Request<'_, 'a>,
     stream: &mut impl Stream,
     socket: &TcpStream,
     early: &[u8],
     cancelled: &AtomicBool,
-) -> Result<Vec<u8>, End> {
-    let lost = |_| End::BadFraming;
+) -> Result<(Content<'a>, Vec<u8>), Refusal> {
+    let lost = |_| Refusal::Framing;
     let Head {
         expect_continue,
-        mut body,
-    } = head(path, request).ok_or(End::BadFraming)?;
+        remaining,
+        next,
+    } = head(request).ok_or(Refusal::Framing)?;
+    let mut types = request
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Content-Type"));
+    let (Some(header), None) = (types.next(), types.next()) else {
+        return Err(Refusal::ContentType);
+    };
+    let kind = str::from_utf8(header.value)
+        .ok()
+        .and_then(content_type)
+        .ok_or(Refusal::ContentType)?;
+    let limit = match kind {
+        Content::Json if path == SPEECH => MAX_JSON,
+        Content::Json => return Err(Refusal::ContentType),
+        Content::Multipart(_) => MAX_MULTIPART,
+    };
+    let mut body = Body::new(limit, remaining, next);
     if body.too_large() {
-        return Err(End::TooLarge);
+        return Err(Refusal::BodyTooLarge);
     }
     let mut payload = Vec::new();
     body.append(early, &mut payload)
         .ok_or_else(|| body.failure())?;
     if body.complete() {
-        return Ok(payload);
+        return Ok((kind, payload));
     }
     // Short reads let a stop and the idle time show promptly.
     socket
@@ -113,10 +127,10 @@ pub(super) fn collect(
     let mut uploaded = Instant::now();
     while !body.complete() {
         if cancelled.load(Ordering::SeqCst) {
-            return Err(End::ShuttingDown);
+            return Err(Refusal::ShuttingDown);
         }
         if uploaded.elapsed() > UPLOAD_IDLE {
-            return Err(End::UploadTimeout);
+            return Err(Refusal::UploadTimeout);
         }
         match receive(stream, &mut buffer).map_err(lost)? {
             None => return Err(body.failure()),
@@ -128,7 +142,7 @@ pub(super) fn collect(
             }
         }
     }
-    Ok(payload)
+    Ok((kind, payload))
 }
 
 /// Reads one request body however it is framed.
@@ -142,12 +156,7 @@ struct Body {
 }
 
 impl Body {
-    fn new(path: &str, remaining: u64, next: Next) -> Self {
-        let limit = match path {
-            SPEECH | "/speech" => MAX_SPEECH_BODY,
-            "/import" => 65 << 20,
-            _ => MAX_TRANSCRIPTION_BODY,
-        };
+    fn new(limit: u64, remaining: u64, next: Next) -> Self {
         Self {
             remaining,
             next,
@@ -161,11 +170,11 @@ impl Body {
         self.announced > self.limit
     }
 
-    fn failure(&self) -> End {
+    fn failure(&self) -> Refusal {
         if self.too_large() {
-            End::TooLarge
+            Refusal::BodyTooLarge
         } else {
-            End::BadFraming
+            Refusal::Framing
         }
     }
 
@@ -265,7 +274,12 @@ mod tests {
         fields: &str,
         f: impl FnOnce(&httparse::Request<'_, '_>) -> T,
     ) -> T {
-        let head = format!("POST {path} HTTP/1.1\r\n{fields}\r\n");
+        let kind = if path == SPEECH {
+            "application/json"
+        } else {
+            "multipart/form-data; boundary=test"
+        };
+        let head = format!("POST {path} HTTP/1.1\r\nContent-Type: {kind}\r\n{fields}\r\n");
         let mut headers = [httparse::EMPTY_HEADER; 4];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
@@ -274,7 +288,8 @@ mod tests {
 
     fn body(fields: &str) -> Body {
         with_head(SPEECH, fields, |request| {
-            head(SPEECH, request).unwrap().body
+            let head = head(request).unwrap();
+            Body::new(MAX_JSON, head.remaining, head.next)
         })
     }
 
@@ -330,6 +345,7 @@ mod tests {
                 early,
                 &AtomicBool::new(false),
             )
+            .map(|(_, bytes)| bytes)
         });
         sender.join().unwrap();
         assert_eq!(payload.ok(), Some(b"abc".to_vec()));
@@ -343,37 +359,57 @@ mod tests {
                 "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",
                 "",
                 false,
-                End::BadFraming,
+                Refusal::Framing,
             ),
             (
                 SPEECH,
                 "Content-Length: 1\r\nContent-Length: 1\r\n",
                 "",
                 false,
-                End::BadFraming,
+                Refusal::Framing,
             ),
             (
                 SPEECH,
                 "Content-Length: 65537\r\n",
                 "",
                 false,
-                End::TooLarge,
+                Refusal::BodyTooLarge,
+            ),
+            (
+                SPEECH,
+                "Transfer-Encoding: chunked\r\n",
+                "10000\r\n",
+                false,
+                Refusal::Framing,
+            ),
+            (
+                SPEECH,
+                "Transfer-Encoding: chunked\r\n",
+                "10001\r\n",
+                false,
+                Refusal::BodyTooLarge,
             ),
             (
                 TRANSCRIPTIONS,
                 "Transfer-Encoding: chunked\r\n",
                 "1A00001\r\n",
                 false,
-                End::TooLarge,
+                Refusal::BodyTooLarge,
             ),
             // The client left one byte short.
-            (SPEECH, "Content-Length: 2\r\n", "a", false, End::BadFraming),
+            (
+                SPEECH,
+                "Content-Length: 2\r\n",
+                "a",
+                false,
+                Refusal::Framing,
+            ),
             (
                 SPEECH,
                 "Content-Length: 2\r\n",
                 "a",
                 true,
-                End::ShuttingDown,
+                Refusal::ShuttingDown,
             ),
         ] {
             let (_, socket) = connected();
@@ -388,6 +424,7 @@ mod tests {
                     early.as_bytes(),
                     &cancelled,
                 )
+                .map(|_| ())
             });
             assert_eq!(
                 end.err().map(|end| discriminant(&end)),

@@ -5,66 +5,81 @@ use std::collections::HashMap;
 pub(super) struct Form<'a> {
     pub file: &'a [u8],
     /// Every other part, by name.
-    pub fields: HashMap<String, &'a str>,
+    pub fields: HashMap<&'a str, &'a str>,
 }
 
-/// Read a complete body. Duplicate names or headers, a missing file, a text field that is not
-/// UTF-8, and any framing a client would not send make it unreadable.
-pub(super) fn parse<'a>(content_type: &str, body: &'a [u8]) -> Option<Form<'a>> {
-    part(content_type, body, "file")
+pub(super) enum Content<'a> {
+    Json,
+    Multipart(&'a str),
 }
 
-pub(super) fn part<'a>(content_type: &str, body: &'a [u8], binary: &str) -> Option<Form<'a>> {
-    let (media, params) = split(content_type)?;
+pub(super) fn content_type(header: &str) -> Option<Content<'_>> {
+    let (media, params) = split(header)?;
+    if media.eq_ignore_ascii_case("application/json") {
+        return Some(Content::Json);
+    }
     if !media.eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }
     let boundary = params.into_iter().find(|(name, _)| name == "boundary")?.1;
-    if !(1..=70).contains(&boundary.len()) {
-        return None;
-    }
+    // RFC 2046 section 5.1.1. Internal spaces require a quoted parameter.
+    ((1..=70).contains(&boundary.len())
+        && !boundary.ends_with(' ')
+        && boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b)))
+    .then_some(Content::Multipart(boundary))
+}
+
+/// A malformed part reports its field name as soon as it is known.
+pub(super) fn parse<'a>(boundary: &str, body: &'a [u8]) -> Result<Form<'a>, &'a str> {
     let delimiter = format!("\r\n--{boundary}");
     let delimiter = delimiter.as_bytes();
-    let mut rest = body.strip_prefix(&delimiter[2..])?;
+    let mut rest = body.strip_prefix(&delimiter[2..]).ok_or("body")?;
     let (mut file, mut fields) = (None, HashMap::new());
     while let Some(part) = rest.strip_prefix(b"\r\n") {
-        let end = find(part, delimiter)?;
-        rest = &part[end + delimiter.len()..];
-        let mut headers = [httparse::EMPTY_HEADER; 16];
-        let httparse::Status::Complete((start, headers)) =
-            httparse::parse_headers(&part[..end], &mut headers).ok()?
-        else {
-            return None;
-        };
-        let mut dispositions = headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("Content-Disposition"));
-        let (Some(disposition), None) = (dispositions.next(), dispositions.next()) else {
-            return None;
-        };
-        let (kind, params) = split(str::from_utf8(disposition.value).ok()?)?;
-        if !kind.eq_ignore_ascii_case("form-data") {
-            return None;
-        }
-        let name = params.into_iter().find(|(name, _)| name == "name")?.1;
-        let content = &part[start..end];
-        let repeated = if name == binary {
+        let (name, data) = field(part).ok_or("body")?;
+        let end = find(data, delimiter).ok_or(name)?;
+        let content = &data[..end];
+        rest = &data[end + delimiter.len()..];
+        let repeated = if name == "file" {
             file.replace(content).is_some()
         } else {
-            let value = str::from_utf8(content).ok()?;
-            fields.insert(name.to_owned(), value).is_some()
+            let value = str::from_utf8(content).map_err(|_| name)?;
+            fields.insert(name, value).is_some()
         };
         if repeated {
-            return None;
+            return Err(name);
         }
     }
     if rest != b"--" && rest != b"--\r\n" {
-        return None;
+        return Err("body");
     }
-    Some(Form {
-        file: file?,
+    Ok(Form {
+        file: file.ok_or("file")?,
         fields,
     })
+}
+
+fn field(part: &[u8]) -> Option<(&str, &[u8])> {
+    let mut headers = [httparse::EMPTY_HEADER; 16];
+    let httparse::Status::Complete((start, headers)) =
+        httparse::parse_headers(part, &mut headers).ok()?
+    else {
+        return None;
+    };
+    let mut dispositions = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Content-Disposition"));
+    let (Some(disposition), None) = (dispositions.next(), dispositions.next()) else {
+        return None;
+    };
+    let (kind, params) = split(str::from_utf8(disposition.value).ok()?)?;
+    if !kind.eq_ignore_ascii_case("form-data") {
+        return None;
+    }
+    let name = params.into_iter().find(|(name, _)| name == "name")?.1;
+    Some((name, &part[start..]))
 }
 
 /// The first delimiter that ends a part: one followed by `--` or a line break. A recording may
@@ -82,6 +97,13 @@ fn find(data: &[u8], delimiter: &[u8]) -> Option<usize> {
         }
         from = at + 1;
     }
+}
+
+fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|~\x60".contains(&b))
 }
 
 /// A header value before its first `;`, and its parameters with lower-case names. Quoted values
@@ -107,10 +129,15 @@ fn split(header: &str) -> Option<(&str, Vec<(String, &str)>)> {
             }
             None => {
                 let end = after.find(';').unwrap_or(after.len());
-                (after[..end].trim_end(), &after[end..])
+                let param = after[..end].trim_end();
+                // Preserve clients that send an unquoted filename with spaces.
+                if !value.trim().eq_ignore_ascii_case("form-data") && !token(param) {
+                    return None;
+                }
+                (param, &after[end..])
             }
         };
-        if name.is_empty() || params.iter().any(|(n, _)| *n == name) {
+        if !token(&name) || params.iter().any(|(n, _)| *n == name) {
             return None;
         }
         params.push((name, param));
@@ -128,6 +155,13 @@ mod tests {
     use super::*;
 
     const TYPE: &str = "multipart/form-data; boundary=XyZ";
+
+    fn form<'a>(header: &str, bytes: &'a [u8]) -> Option<Form<'a>> {
+        let Content::Multipart(boundary) = content_type(header)? else {
+            return None;
+        };
+        parse(boundary, bytes).ok()
+    }
 
     fn part(name: &str, value: &str) -> String {
         format!("--XyZ\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
@@ -171,7 +205,7 @@ mod tests {
                 2,
             ),
         ] {
-            let form = parse(content_type, &body).unwrap();
+            let form = form(content_type, &body).unwrap();
             assert_eq!(form.file, RECORDING);
             assert_eq!(form.fields.len(), count);
             assert_eq!(form.fields["model"], "whisper");
@@ -224,12 +258,16 @@ mod tests {
                 format!("{file}--XyZ--"),
             ),
         ] {
-            assert!(parse(content_type, body.as_bytes()).is_none(), "{body:?}");
+            assert!(form(content_type, body.as_bytes()).is_none(), "{body:?}");
         }
+        assert_eq!(
+            parse("XyZ", format!("{file}{model}").as_bytes()).err(),
+            Some("model")
+        );
         let mut text = file.into_bytes();
         text.extend_from_slice(
             b"--XyZ\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n\xff\r\n--XyZ--",
         );
-        assert!(parse(TYPE, &text).is_none());
+        assert_eq!(parse("XyZ", &text).err(), Some("x"));
     }
 }

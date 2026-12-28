@@ -2,7 +2,6 @@
 """Run the public service from an empty cache with no inference workers or Python on PATH."""
 
 import io
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -12,52 +11,16 @@ import wave
 from smoke_transcription_api import json_response, require, service
 
 
-def registration(port, key, readers):
-    """Grant and revoke a synthetic recording while offline."""
-    model, binding = readers[0]
-    sample = io.BytesIO()
-    with wave.open(sample, "wb") as audio:
-        audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
-        audio.writeframes(b"\x00\x10\x00\xf0" * 36000)
-    fields = {"model": model, "backend": binding["id"], "language": binding["reference_language_codes"][0],
-              "text": "Test voice."}
-    path = "/v1/audio/voices"
+def reference(port, key, model, binding):
+    """Reach WAV validation without loading a model."""
+    fields = {"model": model, "backend": binding["id"], "input": "Read this.",
+              "language": binding["reference_language_codes"][0], "reference_text": "Test voice."}
+    body = b"".join(f'--voice\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                    for k, v in fields.items())
+    body += b'--voice\r\nContent-Disposition: form-data; name="file"\r\n\r\nRIFF\r\n--voice--\r\n'
     headers = {"Content-Type": "multipart/form-data; boundary=voice"}
-
-    def enroll(status):
-        body = b"".join(f'--voice\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
-                        for k, v in fields.items())
-        body += (b'--voice\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n\r\n'
-                 + sample.getvalue() + b"\r\n--voice--\r\n")
-        return json_response(port, "POST", path, status, key, body, headers)
-
-    require(enroll(400)["error"]["code"] == "consent_required", "voice consent was not enforced")
-    fields["consent"] = "true"
-    grant = enroll(201)
-    require(grant["model"] == model and grant["voice_key"] and grant["id"], "incomplete voice grant")
-    owner = {"Boubou-Voice-Key": grant["voice_key"]}
-    route = f"{path}/{grant['id']}"
-
-    def denied(reader, auth):
-        payload = json.dumps({"model": reader, "voice": grant["id"], "input": "Hello."}).encode()
-        result = json_response(port, "POST", "/v1/audio/speech", 403, key, payload,
-                               {**auth, "Content-Type": "application/json"})
-        require(result["error"]["code"] == "voice_access_denied", "unexpected voice error")
-
-    denied(model, {})
-    second = enroll(201)
-    other_key = {"Boubou-Voice-Key": second["voice_key"]}
-    denied(model, other_key)
-    json_response(port, "DELETE", route, 403, key, headers=other_key)
-    json_response(port, "DELETE", f"{path}/{second['id']}", 200, key, headers=other_key)
-    for other, _ in readers:
-        if other != model:
-            denied(other, owner)
-    json_response(port, "DELETE", route, 403, key)
-    json_response(port, "DELETE", route + "?backend=other", 400, key, headers=owner)
-    require(json_response(port, "DELETE", route, 200, key, headers=owner)["deleted"], "revocation failed")
-    denied(model, owner)
-    json_response(port, "DELETE", route, 403, key, headers=owner)
+    error = json_response(port, "POST", "/v1/audio/speech", 400, key, body, headers)["error"]
+    require(error["code"] == "invalid_audio" and error["param"] == "file", "unexpected reference refusal")
 
 
 def voices(port, key, model):
@@ -68,8 +31,9 @@ def voices(port, key, model):
     for binding in offer["backends"]:
         require(binding["sample_rate_hz"] == 24000 and binding["channels"] == 1
                 and type(binding["incremental"]) is bool, "missing speech output properties")
-        if binding.get("voice_registration"):
-            require(binding["reference_language_codes"] and "voices" not in binding, "invalid private speech metadata")
+        if binding.get("reference_language_codes"):
+            require("voices" not in binding and "default_voice" not in binding, "unexpected built-in voices")
+            reference(port, key, model["id"], binding)
             continue
         query = urlencode({"model": model["id"], "backend": binding["id"]})
         entries = json_response(port, "GET", f"/v1/audio/voices?{query}", 200, key, backend=binding["id"])["voices"]
@@ -92,12 +56,16 @@ def probe(executable):
             models = json_response(port, "GET", "/v1/models", 200, key)
             ids = [model["id"] for model in models["data"]]
             require("earshot:1.2" in ids and "whisper-base" in ids, "missing native models")
+            require(any(binding.get("reference_language_codes") for model in models["data"]
+                        for binding in model["operations"].get("speech", {}).get("backends", [])),
+                    "no reference models available")
             for model in models["data"]:
                 voices(port, key, model)
-            readers = [(m["id"], b) for m in models["data"] for b in
-                       m["operations"].get("speech", {}).get("backends", []) if b.get("voice_registration")]
-            require(readers, "no reference voices available")
-            registration(port, key, readers)
+            capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
+            require(capabilities["api_version"] == 2 and "voice_registration" not in capabilities,
+                    "unexpected API revision")
+            json_response(port, "POST", "/v1/audio/voices", 405, key)
+            json_response(port, "DELETE", "/v1/audio/voices/old", 404, key)
             headers = {"Connection": "Upgrade", "Upgrade": "websocket",
                        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
             endpoint = "/v1/realtime?stt=whisper-base&stt_backend=unavailable"

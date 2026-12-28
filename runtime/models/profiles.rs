@@ -1,5 +1,4 @@
 //! Languages and voice metadata.
-pub use crate::platform::memory;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Download<'a> {
@@ -17,19 +16,6 @@ pub fn parakeet_languages() -> impl Iterator<Item = &'static str> {
     ]
     .into_iter()
 }
-
-/// Qwen3-TTS names reserved by the voice library.
-pub const VOICES: [(&str, &str); 9] = [
-    ("Aiden", "English"),
-    ("Ryan", "English"),
-    ("Ono_Anna", "Japanese"),
-    ("Sohee", "Korean"),
-    ("Vivian", "Chinese"),
-    ("Serena", "Chinese"),
-    ("Uncle_Fu", "Chinese"),
-    ("Dylan", "Chinese"),
-    ("Eric", "Chinese"),
-];
 
 /// Codes for recognition and generation. The first ten are Qwen3-TTS languages,
 /// followed by twenty more for VoxCPM2. Speech bindings can support a subset.
@@ -136,19 +122,9 @@ pub const LANGUAGES: [(&str, &str); 100] = [
     ("yue", "Cantonese"),
 ];
 
-/// VoxCPM2's weights, which read the voices cloned in the twenty languages after Qwen3-TTS's
-/// ten, from the recording and its words.
-pub const VOXCPM: &str = "voxcpm2:2b";
-/// OmniVoice reference weights for other supported languages.
-pub const OMNIVOICE: &str = "omnivoice:clone";
-
-/// What reads a voice cloned in a language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reader {
-    /// Qwen3-TTS's Base weights, for its ten languages.
     Qwen,
-    /// VoxCPM2, for the next twenty.
     VoxCpm,
-    /// OmniVoice, for other supported languages.
     OmniVoice,
 }

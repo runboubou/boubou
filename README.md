@@ -34,9 +34,8 @@ On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those 
 | Task | Local API | Result |
 | --- | --- | --- |
 | Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
-| Read text aloud | `POST /v1/audio/speech` | WAV or PCM audio |
+| Read text in a built-in or [reference voice](engines/README.md#voice-cloning) | `POST /v1/audio/speech` | WAV or PCM audio |
 | Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
-| Register a private voice | `POST /v1/audio/voices` | Voice ID and key |
 | Talk in real time | `WebSocket /v1/realtime` | Live audio and events |
 
 <details>
@@ -50,6 +49,16 @@ curl -fsS http://127.0.0.1:2682/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"The last ferry leaves at sunset."}' \
   -o ferry.wav
+```
+
+For [voice cloning](engines/README.md#voice-cloning), send the recording,
+its words and the new text together. The app handles consent and storage.
+
+```sh
+curl -fsS http://127.0.0.1:2682/v1/audio/speech \
+  -F model=qwen3-tts:0.6b-base -F input='The ferry is here.' \
+  -F file=@reference.wav -F reference_text='We can see the boats from the shore.' \
+  -F language=en -o arrival.wav
 ```
 
 </details>

@@ -2,13 +2,7 @@
 use super::{KEY_PROTOCOL, Refusal, Transport, protocols, same};
 use std::{borrow::Cow, net::SocketAddr};
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Access {
-    Key,
-    Keyless,
-}
-
-/// The Windows listener and the private voice editor check this even with a valid key.
+/// The Windows listener checks this even with a valid key.
 pub(super) fn local_address(headers: &[httparse::Header<'_>], transport: &Transport) -> bool {
     let matches = |name: &str, expected: &str, optional| {
         let mut fields = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
@@ -30,7 +24,7 @@ pub(super) fn authorize(
     transport: &Transport,
     key: &str,
     require_key: bool,
-) -> Result<Access, Refusal> {
+) -> Result<(), Refusal> {
     // Count even empty or malformed credentials. A valid key cannot excuse a second one.
     let mut authorizations = headers
         .iter()
@@ -81,7 +75,7 @@ pub(super) fn authorize(
         .or(key_value.as_deref())
         .is_some_and(|v| same(v, key))
     {
-        return Ok(Access::Key);
+        return Ok(());
     }
 
     // Only a Bearer header can carry a placeholder. Match the original bytes so a
@@ -91,7 +85,7 @@ pub(super) fn authorize(
         && loopback
         && loopback_host(headers, transport.local.port())
     {
-        return Ok(Access::Keyless);
+        return Ok(());
     }
     Err(Refusal::InvalidKey)
 }
@@ -155,7 +149,7 @@ mod tests {
             "LocalHost:2682",
             "[::1]:2682",
         ] {
-            assert_eq!(check(here.ip(), here, host), Ok(Access::Keyless), "{host}");
+            assert_eq!(check(here.ip(), here, host), Ok(()), "{host}");
             assert_eq!(check(here.ip(), lan, host), Err(Refusal::TlsRequired));
             assert_eq!(check(lan.ip(), here, host), Err(Refusal::TlsRequired));
         }
@@ -256,14 +250,11 @@ mod tests {
             assert_eq!(check(lan, auth, true), Err(Refusal::InvalidKey));
         }
         let key = Some(&b"Bearer secret"[..]);
-        assert_eq!(check(lan, key, true), Ok(Access::Key));
+        assert_eq!(check(lan, key, true), Ok(()));
         assert_eq!(check(lan, key, false), Err(Refusal::TlsRequired));
         // Apps on this computer keep their access.
-        assert_eq!(check(here, None, false), Ok(Access::Keyless));
-        assert_eq!(
-            check(here, Some(b"Bearer unused"), false),
-            Ok(Access::Keyless)
-        );
+        assert_eq!(check(here, None, false), Ok(()));
+        assert_eq!(check(here, Some(b"Bearer unused"), false), Ok(()));
     }
 
     #[test]

@@ -51,14 +51,14 @@ fn refused_commands_and_options_leave_no_cache() {
     for command in ["serve", "pull", "doctor", "list"] {
         assert!(help.contains(&format!("  {command} ")), "{help}");
     }
-    for (command, available) in [("clone", cfg!(target_os = "macos")), ("voices", cfg!(unix))] {
-        assert_eq!(help.contains(&format!("  {command} ")), available, "{help}");
-    }
-    for retired in ["run", "ask", "devices"] {
+    for retired in ["run", "ask", "devices", "clone", "voices"] {
         assert!(!help.contains(&format!("  {retired} ")), "{help}");
     }
     for args in [
-        &["run", "kokoro:82m"][..],
+        &["clone"][..],
+        &["voices"],
+        &["--voices-dir", ".", "list"],
+        &["run", "kokoro:82m"],
         &["ask", "kokoro:82m", "photo.png", "What is here?"],
         &["devices"],
         &["serve", "unknown"],
