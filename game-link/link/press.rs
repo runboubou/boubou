@@ -43,13 +43,14 @@ impl Voice {
         self.matcher.armed()
     }
 
-    pub fn current(&self, now: Instant) -> Option<u64> {
+    pub fn current(&self) -> Option<u64> {
         // A later report may already have a matching native edge waiting for us.
         // An unmatched report expires without permanently retiring this source.
-        let (source, since) = self.source?;
-        (now.duration_since(since) < SILENT
-            && self.pending.back().is_none_or(|(seq, _)| *seq <= source))
-        .then_some(source)
+        let (source, _) = self.source?;
+        self.pending
+            .back()
+            .is_none_or(|(seq, _)| *seq <= source)
+            .then_some(source)
     }
 
     pub fn count(&self) -> usize {

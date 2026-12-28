@@ -150,7 +150,7 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
 
 #[test]
 fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
-    for source in ["live", "expired", "revoked"] {
+    for source in ["live", "expired", "revoked", "clock_change"] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
         c.count();
@@ -169,6 +169,10 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
                 .1 -= SILENT;
         } else if source == "revoked" {
             c.state["paused"] = true.into();
+        } else if source == "clock_change" {
+            let mut sample = c.sample.unwrap();
+            sample.wall += Duration::from_secs(4);
+            assert!(c.game.binding.as_mut().unwrap().voice.arm_at(sample));
         }
         c.cut = 3;
         c.write(&[

@@ -238,7 +238,7 @@ impl Binding {
                 false
             } else if let Some(previous) = request.checked_sub(self.pending[0].seq)
                 && let Some(target) = self.pending.get_mut(previous as usize)
-                && target.cancel(self.voice.current(now))
+                && target.cancel(self.voice.current())
             {
                 true
             } else if let Some(at) = self
@@ -305,15 +305,17 @@ impl Binding {
         let now = Instant::now();
         // The native capture can close one tick after its grant is withdrawn.
         let held = held || self.voice.held.is_some();
+        // Expire unmatched reports and revoked grants before deciding which
+        // question Stop is cancelling.
+        self.refresh_key(now)?;
         if std::mem::take(&mut self.stop) {
-            let source = self.voice.current(now);
+            let source = self.voice.current();
             self.cancel_presses(self.cut, now);
             self.interrupt(host, Interrupt::Stop, now)?;
             for pending in self.pending.iter_mut().take_while(|p| p.seq <= self.cut) {
                 pending.cancel(source);
             }
         }
-        self.refresh_key(now)?;
         self.cancellations(host, now)?;
         self.submit_clip(host.session())?;
         let reports = host.check()?;
@@ -455,8 +457,8 @@ impl Binding {
         host.session().interrupt(cause)
     }
 
-    fn valid_source(&self, source: Option<u64>, now: Instant) -> bool {
-        source.is_none_or(|n| n > self.cut && self.voice.current(now) == Some(n))
+    fn valid_source(&self, source: Option<u64>) -> bool {
+        source.is_none_or(|n| n > self.cut && self.voice.current() == Some(n))
     }
 
     fn request(&mut self, host: &mut impl Host, pending: Pending, now: Instant) -> Result<()> {
@@ -493,7 +495,7 @@ impl Binding {
                 source,
                 after,
             } => {
-                if !self.valid_source(source, now) {
+                if !self.valid_source(source) {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
@@ -534,7 +536,7 @@ impl Binding {
                 background,
                 timeout_ms,
             } => {
-                if !self.valid_source(source, now) {
+                if !self.valid_source(source) {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
