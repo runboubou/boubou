@@ -353,11 +353,6 @@ impl Game {
         Ok(true)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn last_sound(&self) -> Option<Instant> {
-        self.binding.as_ref()?.voice.last_sound
-    }
-
     pub(crate) fn show_mic(&mut self, steady: Option<bool>) {
         if let Some(b) = &mut self.binding
             && b.voice.held.is_some()

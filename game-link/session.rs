@@ -69,6 +69,11 @@ impl Host for Live {
         self.audio.silence()
     }
 
+    #[cfg(windows)]
+    fn capture_after(&self) -> Option<Instant> {
+        self.audio.capture_after()
+    }
+
     fn play(&mut self, item: &str, pcm: Vec<i16>, rate: u32) -> Result<()> {
         anyhow::ensure!(
             rate == crate::playback::RATE,

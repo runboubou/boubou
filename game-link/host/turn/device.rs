@@ -45,6 +45,11 @@ where
     pub(in crate::host) fn device(&mut self) -> &mut S {
         self.device.as_mut().expect("an open device")
     }
+
+    #[cfg(windows)]
+    pub(in crate::host) fn current(&self) -> Option<&S> {
+        self.device.as_ref()
+    }
 }
 
 /// Has `device`, and never looks for another one.

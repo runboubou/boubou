@@ -168,6 +168,10 @@ impl Audio {
     pub(crate) fn silence(&mut self) -> Result<Vec<Playback>> {
         self.queue.clear(&mut self.sink)
     }
+
+    pub(crate) fn capture_after(&self) -> Option<Instant> {
+        self.sink.current()?.capture_after()
+    }
 }
 
 impl Drop for Audio {

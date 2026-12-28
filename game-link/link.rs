@@ -79,6 +79,11 @@ pub(crate) trait Host {
     fn session(&self) -> &Session;
     fn check(&mut self) -> Result<Vec<Playback>>;
     fn silence(&mut self) -> Result<Vec<Playback>>;
+    /// Earliest usable sample in a warm microphone after local playback.
+    #[cfg(windows)]
+    fn capture_after(&self) -> Option<Instant> {
+        None
+    }
     fn play(&mut self, item: &str, pcm: Vec<i16>, rate: u32) -> Result<()>;
     fn finish(&mut self, item: &str) -> Result<()>;
     fn playing(&self) -> bool;

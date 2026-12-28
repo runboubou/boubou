@@ -27,6 +27,9 @@ const MAX_QUEUED: usize = RATE as usize * 30;
 /// The device asks for audio every 10 ms. Its buffer is filled each time and holds little more
 /// than two of these periods, so after a longer wait it has run dry or stood still.
 const LATE: Duration = Duration::from_millis(20);
+/// On the Windows speaker and mic pair, the cut was still loud in capture
+/// 150 ms after the last output callback. Allow for the device and acoustic tail.
+const CAPTURE_TAIL: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 // Linux tests build the queue without the Windows stream that reports device errors.
@@ -65,6 +68,8 @@ struct Queue {
     dropped: usize,
     /// When the device last asked for audio.
     asked: Option<Instant>,
+    /// Earliest usable mic sample after the last audible device buffer.
+    capture_after: Option<Instant>,
     /// It cannot know when WASAPI got audio too late: cpal 0.18.2 does not report that.
     meter: Meter,
 }
@@ -78,6 +83,7 @@ impl Queue {
             fading: 0,
             dropped: 0,
             asked: None,
+            capture_after: None,
             meter: Meter::default(),
         })
     }
@@ -112,6 +118,9 @@ impl Queue {
             self.cut();
         }
         self.fill(pcm);
+        if pcm.iter().any(|&sample| sample != 0) {
+            self.capture_after = Some(now + CAPTURE_TAIL);
+        }
     }
 
     /// Fills a device buffer, padding with silence once speech runs out.
@@ -220,6 +229,10 @@ impl Speaker {
         Some(std::mem::take(&mut self.lock().ok()?.dropped))
     }
 
+    pub(in crate::host) fn capture_after(&self) -> Option<Instant> {
+        self.lock().ok()?.capture_after
+    }
+
     /// Samples waiting for the device, excluding its current buffer.
     pub(in crate::host) fn pending_samples(&self) -> Result<usize, PlaybackError> {
         let queue = self.lock()?;
@@ -287,6 +300,23 @@ mod tests {
             panic!("the next reply has ended");
         };
         assert_eq!((stats.len(), next.gaps, next.low), (2, 0, 100));
+    }
+
+    #[test]
+    fn only_delivered_sound_delays_the_microphone() {
+        let mut queue = Queue::new().unwrap();
+        let at = Instant::now();
+        queue.push(&[0; 240]).unwrap();
+        queue.supply(&mut [0; 240], at);
+        queue.push(&[500; 240]).unwrap();
+        assert_eq!(queue.capture_after, None);
+        let sound = at + Duration::from_millis(10);
+        queue.supply(&mut [0; 240], sound);
+        assert_eq!(queue.capture_after, Some(sound + CAPTURE_TAIL));
+        // The item remains open in a gap until a much later press interrupts it.
+        queue.supply(&mut [0; 240], sound + Duration::from_secs(1));
+        queue.clear();
+        assert_eq!(queue.capture_after, Some(sound + CAPTURE_TAIL));
     }
 
     #[test]

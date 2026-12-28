@@ -667,7 +667,7 @@ fn a_matching_report_cannot_override_a_queued_loss() {
 #[derive(Default)]
 struct Seen {
     seen: Vec<Instant>,
-    last_sound: Option<Instant>,
+    capture_after: Option<Instant>,
     requirements: Vec<(Instant, Instant)>,
     /// Every press it was asked about, with the one before it.
     asked: Vec<(Instant, Option<Instant>)>,
@@ -714,8 +714,8 @@ impl Talk for Seen {
         self.script.press()
     }
 
-    fn last_sound(&self) -> Option<Instant> {
-        self.last_sound
+    fn capture_after(&self) -> Option<Instant> {
+        self.capture_after
     }
 
     fn release(&mut self) {
@@ -807,7 +807,7 @@ fn a_warm_microphone_excludes_playback_without_extending_the_hold() {
         let mut rig = rig();
         let mut talk = Seen {
             seen: vec![rig.base + ms(100)],
-            last_sound: Some(rig.base + ms(end)),
+            capture_after: Some(rig.base + ms(end)),
             ..Seen::default()
         };
         let pcm = speech(samples(ms(release + 100)));
@@ -816,8 +816,9 @@ fn a_warm_microphone_excludes_playback_without_extending_the_hold() {
         if release < 30_100 {
             rig.release(release);
         }
-        rig.tick_with(&mut talk, end.max(200));
-        rig.tick_with(&mut talk, release.max(end));
+        rig.tick_with(&mut talk, 140);
+        assert_eq!(rig.held.mic(rig.base + ms(140)), Some(end <= 140));
+        rig.tick_with(&mut talk, release);
         if end >= release {
             assert!(talk.script.recordings.is_empty());
         } else {

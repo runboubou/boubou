@@ -243,7 +243,11 @@ impl<H: Hands> Held<H> {
     }
 
     pub(super) fn mic(&self, now: Instant) -> Option<bool> {
-        matches!(self.state, State::Holding(_)).then(|| self.hands.steady(now))
+        let State::Holding(permit) = &self.state else {
+            return None;
+        };
+        let (start, _) = self.hold.span(permit.press())?;
+        Some(self.hands.bound(now).is_some_and(|end| end >= start) && self.hands.steady(now))
     }
 
     /// Drop every queued edge and the open hold. A key still down needs a fresh press.
@@ -385,10 +389,10 @@ impl<H: Hands> Held<H> {
     fn interval(
         &self,
         at: Instant,
-        last_sound: Option<Instant>,
+        capture_after: Option<Instant>,
     ) -> Option<(StreamInstant, StreamInstant)> {
         let (mut start, ceiling) = self.hands.interval(at)?;
-        if let Some(end) = last_sound.filter(|&end| end > at) {
+        if let Some(end) = capture_after.filter(|&end| end > at) {
             start = self.hands.interval(end)?.0;
             ceiling.checked_duration_since(start)?;
         }
@@ -400,7 +404,7 @@ impl<H: Hands> Held<H> {
         self.muted = true;
         self.released = None;
         log::released(None);
-        let Some((start, ceiling)) = self.interval(at, talk.last_sound()) else {
+        let Some((start, ceiling)) = self.interval(at, talk.capture_after()) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.trace_open("Superseded");
             trace_unsent("NoClockOrMicrophone", self.hands.losses());

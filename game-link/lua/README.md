@@ -97,6 +97,9 @@ for a different model selection. Retire the old writer first.
   and final validation. Expiry returns `timeout` on `timeout_ms`. Check
   freshness again when the callback runs.
 - By default a matched press cuts output before capture, even for silence.
+  On Windows, wait for the microphone to be ready before speaking. The
+  recorder skips the end of the previous sound, including a short device
+  tail. The 30-second limit still starts at the press.
   A new `user_text` without `after` cuts after settings validation, before
   token counting. Set `interrupt_response = false` in `BouBou.open` to
   queue questions and keep earlier replies. A hold overlapping playback
