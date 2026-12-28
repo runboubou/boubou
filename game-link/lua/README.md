@@ -57,6 +57,7 @@ for a different model selection. Retire the old writer first.
   with `source = press` to `link.record`, `link.reply` or `link.say`. The client
   checks the handle's binding and sends the original press number. A source
   expires five seconds after transcription or earlier on revocation.
+  A new pending press can also invalidate the previous source.
   `link.say(text, { source = press })` uses the position delivered with the
   transcript. Keep intent, permissions and argument choices tied to the original
   target.
@@ -65,14 +66,19 @@ for a different model selection. Retire the old writer first.
   Use `link.record({ user_text = words })` to keep words without generating.
   To keep a lookup, record a whole `function_exchange` item with all calls
   followed by their outputs. See the [request contract](https://github.com/runboubou/boubou/issues/1241).
-- `link.say("Hello.")` captures the position once. For delayed work, keep the
-  position from the original event and pass `link.say(text, { after = saved })`
+- `link.say("Hello.")` captures the position once. Inside a callback it uses
+  that event's position even if several results arrive together. For delayed
+  work, keep the position and pass `link.say(text, { after = saved })`
   or `link.reply({ after = saved, context = facts })`. A stale guard ends the
   request. To chain lines, submit the next one from `onDone` with
   `after = result.position`. It can play after the first line drains.
 - Use `link.say("Inventory full.", { conversation = "none" })` for speech
   outside dialogue. Even when all three models are ready, it skips the LLM
   and leaves history alone. A third argument stays local on `request.state`.
+- For an idle, tool-free text request, pass `background = true` with
+  `conversation = "none"` and complete `input`. It yields to player input.
+  Its separate queue can return `busy`. The default 30-second timeout
+  includes time waiting in the queue.
 
 ## Handle results
 

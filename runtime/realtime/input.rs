@@ -29,7 +29,7 @@ impl Input {
         match self.command() {
             Some(Command::Commit { .. } | Command::Clear) => true,
             Some(Command::Update(edit)) => edit.resets_input(settings),
-            _ => self.invalid_audio(),
+            _ => self.invalid_audio() || matches!(self, Self::Discard(..)),
         }
     }
 
@@ -158,11 +158,12 @@ impl State {
                 self.refuse(request.id.clone(), "duplicate_request_id", "request_id");
                 return Ok(());
             }
+            // A refused commit still ends its own clip, in queue order.
             if self.stale(request.after()) {
                 if request.user_write() {
                     self.barrier(position, "invalid_conversation_item");
                 } else if matches!(request.command, Command::Commit { .. }) {
-                    self.barrier(position, "input_audio_transcription_failed");
+                    self.reject_audio(InvalidInput::Commit);
                 }
                 self.refuse(request.id.clone(), "stale_position", "after");
                 return Ok(());
@@ -257,9 +258,33 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn discard_audio(&mut self, kind: InvalidInput) {
+        if matches!(kind, InvalidInput::Append) {
+            self.invalidate_audio();
+        } else {
+            self.clear_audio();
+        }
+    }
+
+    // Keep a failed clip behind any earlier boundary. Consecutive refusals
+    // share one slot, even if the queue is full.
+    fn reject_audio(&mut self, kind: InvalidInput) {
+        let code = "input_audio_transcription_failed";
+        if self.can_capture(self.waiting.len()) {
+            self.waiting.retain(|i| !i.audio());
+            self.discard_audio(kind);
+            self.barrier(self.waiting.len(), code);
+        } else if let Some(last @ (Input::Failed(_) | Input::Discard(..))) = self.waiting.back_mut()
+        {
+            *last = Input::Discard(kind, code);
+        } else {
+            self.waiting.push_back(Input::Discard(kind, code));
+        }
+    }
+
     pub(super) fn barrier(&mut self, at: usize, code: &'static str) {
         if at > 0
-            && let Input::Failed(earlier) = &mut self.waiting[at - 1]
+            && let Input::Failed(earlier) | Input::Discard(_, earlier) = &mut self.waiting[at - 1]
         {
             *earlier = code;
         } else {
@@ -316,17 +341,13 @@ impl State {
             Input::Request(req) => {
                 if req.user_write() {
                     self.barrier(at, "input_too_long");
-                } else if matches!(
-                    req.command,
-                    Command::Commit { .. }
-                        | Command::Append(_)
-                        | Command::Invalid {
-                            input: InvalidInput::Append | InvalidInput::Commit,
-                            ..
-                        }
-                ) {
-                    self.invalidate_audio();
-                    self.barrier(self.waiting.len(), "input_audio_transcription_failed");
+                } else {
+                    match req.command {
+                        Command::Commit { .. } => self.reject_audio(InvalidInput::Commit),
+                        Command::Append(_) => self.reject_audio(InvalidInput::Append),
+                        Command::Invalid { input, .. } => self.reject_audio(input),
+                        _ => (),
+                    }
                 }
                 self.refuse(req.id, "input_too_long", "request");
             }
@@ -470,16 +491,10 @@ impl State {
         self.stop_speech(at);
     }
 
-    pub(super) fn manual(
-        &mut self,
-        request: Option<String>,
-        after: Option<String>,
-        at: usize,
-        prior: Option<&Settings>,
-    ) {
+    pub(super) fn manual(&mut self, request: Option<String>, at: usize, prior: Option<&Settings>) {
         match self.audio.commit() {
             Ok(pcm) => {
-                let capture = self.capture(pcm, ReplyMode::Manual, request, after, prior);
+                let capture = self.capture(pcm, ReplyMode::Manual, request, prior);
                 if at == 0 {
                     self.recognize(capture);
                 } else {
@@ -502,7 +517,7 @@ impl State {
         } else {
             ReplyMode::Passive
         };
-        let capture = self.capture(pcm, mode, None, None, None);
+        let capture = self.capture(pcm, mode, None, None);
         self.input(Input::Capture(capture))
     }
 
@@ -511,7 +526,6 @@ impl State {
         pcm: Vec<i16>,
         reply: ReplyMode,
         request: Option<String>,
-        after: Option<String>,
         prior: Option<&Settings>,
     ) -> Capture {
         let item = self.speech.take().unwrap_or_else(|| self.history.item_id());
@@ -531,7 +545,6 @@ impl State {
             language: defaults.language.clone(),
             trim: defaults.trim,
             reply,
-            after,
         }
     }
 
@@ -549,16 +562,13 @@ impl State {
             item: item_id,
             trim,
             reply,
-            after,
             ..
         } = capture;
         let standalone = reply == ReplyMode::Standalone;
         let silent = matches!(&part, ResultPart::Transcript(text) if text.trim().is_empty());
         let code = match part {
             ResultPart::Transcript(text) if !text.trim().is_empty() => {
-                if self.stale(after.as_deref()) {
-                    "stale_position"
-                } else if standalone || self.models.llm.is_none() {
+                if standalone || self.models.llm.is_none() {
                     self.emit(
                         request,
                         Output::Transcript {

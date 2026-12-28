@@ -183,9 +183,10 @@ impl State {
                     r.synthesis = None;
                     r.settings.audio = false;
                     r.info.audio = false;
-                    r.sent = r.text.len();
-                    r.playback.until = None;
-                    (r.text.clone(), 0, r.turn.is_none())
+                    // Captions are provisional until generation ends.
+                    r.heard = Some(heard);
+                    r.caption_receipt = request;
+                    return;
                 }
                 Heard::Samples(_) | Heard::Millis(_) => {
                     if r.synthesis.is_some() {

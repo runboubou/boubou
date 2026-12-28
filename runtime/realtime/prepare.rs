@@ -113,9 +113,9 @@ impl State {
         &self,
         base: &Settings,
         edit: &Update,
-        isolated: bool,
+        isolated_audio: Option<bool>,
     ) -> Result<Settings, InvalidSetting> {
-        let settings = base.change(edit, self.models, isolated)?;
+        let settings = base.change(edit, self.models, isolated_audio)?;
         if settings.voice != self.settings.voice
             && settings
                 .voice
@@ -142,13 +142,12 @@ impl State {
                 range: None,
             });
         }
-        // A supplied line uses the selected output even outside dialogue.
-        // Only isolated generation defaults to text.
-        let settings = self.candidate(
-            base,
-            &response.settings,
-            response.isolated && response.say.is_none(),
-        )?;
+        // Isolated lines keep the output preference, never the
+        // dialogue's language instruction. Private generation defaults to text.
+        let isolated_audio = response
+            .isolated
+            .then_some(response.say.is_some() && base.audio);
+        let settings = self.candidate(base, &response.settings, isolated_audio)?;
         if settings.audio
             && response
                 .say
@@ -175,7 +174,7 @@ impl State {
     }
 
     pub(super) fn update(&mut self, request: Option<String>, edit: Update, bytes: usize) {
-        let settings = match self.candidate(&self.settings, &edit, false) {
+        let settings = match self.candidate(&self.settings, &edit, None) {
             Ok(settings) => settings,
             Err(e) => {
                 self.invalid(request, "session", e);

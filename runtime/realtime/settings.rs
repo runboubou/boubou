@@ -428,16 +428,16 @@ impl Settings {
         &self,
         update: &Update,
         models: Selection,
-        isolated: bool,
+        isolated_audio: Option<bool>,
     ) -> Result<Self, InvalidSetting> {
-        let mut next = if isolated {
+        let mut next = if let Some(audio) = isolated_audio {
             Self {
                 budget: self.budget,
                 temperature: self.temperature,
                 top_p: self.top_p,
                 voice: self.voice,
                 output_rate: self.output_rate,
-                audio: false,
+                audio,
                 ..Self::new(models)
             }
         } else {

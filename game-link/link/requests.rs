@@ -157,7 +157,14 @@ impl Binding {
         );
     }
 
-    pub(super) fn submit_clip(&mut self, session: &Session, seq: u64, pcm: Vec<i16>) -> Result<()> {
+    pub(super) fn submit_clip(&mut self, session: &Session) -> Result<()> {
+        let Some((seq, pcm)) = self
+            .voice
+            .clip
+            .take_if(|(_, samples)| session.can_queue(std::mem::size_of_val(samples.as_slice())))
+        else {
+            return Ok(());
+        };
         let bytes = std::mem::size_of_val(pcm.as_slice());
         self.requests.submit(
             session,
@@ -175,29 +182,14 @@ impl Binding {
     /// execution. Keep the unowned suffix for another pass at the same pub.
     fn receive_pending(&mut self) {
         let outstanding = self.requests.active.len()
-            + self.requests.background.len()
             + self.requests.audio.len()
             + self.requests.reports.len()
             + self.voice.count();
         let slots = HOST_BYTES.saturating_sub(self.out.queued()) / protocol::failure_bytes();
-        // A queued background job must not consume the space the player
-        // needs to preempt it. Bound each backlog by one client snapshot.
-        let mut background: usize = self.requests.background.iter().map(|job| job.bytes).sum();
-        let mut foreground = 0;
+        let mut bytes = 0;
         for pending in self.pending.iter().take(slots.saturating_sub(outstanding)) {
-            let bytes = if matches!(
-                pending.action,
-                Ok(Request::Reply {
-                    background: true,
-                    ..
-                })
-            ) {
-                &mut background
-            } else {
-                &mut foreground
-            };
-            *bytes += pending.bytes;
-            if *bytes > APP_BYTES {
+            bytes += pending.bytes;
+            if bytes > APP_BYTES {
                 break;
             }
             if pending.seq > self.through {
@@ -301,6 +293,7 @@ impl Binding {
         }
         self.refresh_key(now)?;
         self.cancellations(host, now)?;
+        self.submit_clip(host.session())?;
         self.expire(host.session(), now)?;
         let reports = host.check()?;
         self.playback(host, reports, false)?;
@@ -355,6 +348,7 @@ impl Binding {
         if active
             && !held
             && self.voice.held.is_none()
+            && self.voice.clip.is_none()
             && self.requests.active.is_empty()
             && let Some(job) = self.requests.background.pop_front()
         {
@@ -575,6 +569,20 @@ impl Binding {
                     let deadline = Deadline { since, limit };
                     if deadline.expired(now) {
                         self.queue(seq, refusal("timeout", "timeout_ms"), now);
+                    } else if self.requests.background.len()
+                        >= HOST_BYTES / protocol::failure_bytes()
+                        || bytes
+                            + self
+                                .requests
+                                .background
+                                .iter()
+                                .map(|job| job.bytes)
+                                .sum::<usize>()
+                            > APP_BYTES
+                    {
+                        // A full idle queue cannot block the player behind an
+                        // unacknowledged background request in the same file.
+                        return reject(self, refusal("busy", "background"));
                     } else {
                         self.requests.background.push_back(Background {
                             seq,

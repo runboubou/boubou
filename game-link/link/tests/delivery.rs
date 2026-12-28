@@ -593,3 +593,88 @@ fn an_unmatched_press_and_an_unused_transcript_expire_without_speaking() {
     assert_eq!(record(&late, 3, "done")["code"], "stale_source");
     assert!(c.player.jobs.next().is_none());
 }
+
+#[test]
+fn a_full_background_queue_still_receives_a_press_and_yields_on_a_match() {
+    let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+    c.arm();
+    let n = (HOST_BYTES / protocol::failure_bytes()) as u64;
+    let background = |seq| {
+        json!({"seq":seq,"type":"reply","background":true,
+        "response":{"conversation":"none","input":[{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"Check."}]}]}})
+    };
+    c.write(&(1..=n).map(background).collect::<Vec<_>>());
+    c.step();
+    let until = Instant::now() + WAIT;
+    while !c.game.binding.as_ref().unwrap().pending.is_empty() {
+        assert!(Instant::now() < until);
+        c.step();
+    }
+    let (count, Work::Count(_)) = c.player.job() else {
+        panic!()
+    };
+    c.write(&[
+        background(n + 1),
+        background(n + 2),
+        c.report(n + 3, 30, 120),
+    ]);
+    let mail = c.step();
+    assert_eq!(mail["through"], n + 3);
+    assert_eq!(record(&mail, n + 2, "done")["code"], "busy");
+    assert!(!count.cancelled());
+    let edge = c.sample.unwrap().before + Duration::from_millis(60);
+    assert!(c.game.claim_talk_key(Some(edge), edge, None).is_some());
+    assert!(c.game.accept_press(&mut c.player).unwrap());
+    assert!(count.cancelled());
+}
+
+#[test]
+fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
+    for (n, cancel) in [(65, false), (1, false), (65, true)] {
+        let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+        c.arm();
+        c.hold(1, 30);
+        // One count and 64 waiting records fill the slots. One large
+        // escaped record leaves less than twenty seconds of PCM capacity.
+        let text = if n == 1 {
+            "🦉".repeat((7 << 19) / 12)
+        } else {
+            "x".into()
+        };
+        let records: Vec<_> = (2..=n + 1)
+            .map(|seq| json!({"seq":seq,"type":"record","user_text":text}))
+            .collect();
+        c.write(&records);
+        c.step();
+        let until = Instant::now() + WAIT;
+        while !c.game.binding.as_ref().unwrap().pending.is_empty() {
+            assert!(Instant::now() < until);
+            c.step();
+        }
+        let samples = 320_000;
+        assert!(!c.player.session.can_queue(samples * 2));
+        c.game
+            .commit(c.player.session(), vec![10; samples])
+            .unwrap();
+        c.game.unspoken();
+        assert_eq!(c.step()["records"], json!([]));
+        if cancel {
+            let mail = c.send(json!({"seq":n+2,"type":"cancel","request":1}));
+            assert_eq!(record(&mail, 1, "done")["status"], "cancelled");
+        }
+        for _ in 0..n {
+            c.count();
+        }
+        c.step();
+        if !cancel {
+            let (job, Work::Recognize(pcm, _)) = c.player.job() else {
+                panic!()
+            };
+            assert_eq!(pcm.len(), samples);
+            job.send(ResultPart::Transcript("heard".into()));
+            assert_eq!(record(&c.step(), 1, "transcript")["text"], "heard");
+        }
+        assert!(c.player.jobs.next().is_none());
+    }
+}

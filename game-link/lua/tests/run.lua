@@ -357,6 +357,31 @@ local function announcement()
     assert(line.conversation == "none" and not line.after)
 end
 
+local function batchedPositions()
+    local b, link = session()
+    local first = assert(link.record({ user_text = "first" }))
+    local second = assert(link.record({ user_text = "second" }))
+    local decisions = {}
+    function link.onRecorded(_, event)
+        decisions[#decisions + 1] = assert(link.reply({
+            conversation = "none", input = { { type = "message", role = "user",
+                content = { { type = "input_text", text = "decide" } } } }
+        }, event.position))
+    end
+    b.ready.position = "p3"
+    b:send(b.ready, {
+        { seq = 1, request = first.id, type = "recorded", position = "p2" },
+        { seq = 2, request = second.id, type = "recorded", position = "p3" }
+    }, second.id)
+    function link.onDone(request)
+        assert(link.say("answer"))
+        assert(b:app().records[1].response.after == request.state)
+    end
+    b:send(b.ready, { { seq = 3, request = decisions[1].id, type = "done",
+        status = "completed", admitted = true } }, decisions[2].id)
+    assert(#b:app().records == 1 and b:app().records[1].response.after == "p2")
+end
+
 local function committedBeforeStop()
     local b, link = session(true)
     b:arm()
@@ -584,6 +609,7 @@ invalidButton()
 shortInterval()
 foreground()
 announcement()
+batchedPositions()
 committedBeforeStop()
 paused()
 stopDuringCallback()

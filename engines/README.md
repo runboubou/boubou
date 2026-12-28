@@ -246,11 +246,15 @@ Use ordered message items in `context` and `input`, for example
 Use one content part per message. A system message can only lead a complete
 `input`. Record a message with `conversation.item.create` or `link.record`.
 An isolated request omits `after`. Give `say` a nonblank line and any output
-options. Synthesis accepts up to 4,096 characters.
+options. An isolated line keeps the selected voice and output modality and
+ignores the dialogue's language instruction. Synthesis accepts up to 4,096
+characters.
 
 - **Continue from a position.** `session.position` identifies the state of
   the conversation at opening. Recorded input, conversational replies and
-  corrections return the next `position`. Send the saved value as `after`
+  corrections return the next `position`. On `response.done` read
+  `response.position`. Also handle `conversation.position.updated` with its
+  top-level `position`, for example after Stop. Send the saved value as `after`
   for delayed work. If the conversation has changed since, the request is
   refused with `stale_position`. Unchanged playback and private replies leave
   the position alone.
@@ -297,6 +301,9 @@ options. Synthesis accepts up to 4,096 characters.
   at the cost of a longer wait.
 - **Commit manually.** Set `session.audio.input.turn_detection` to `null`.
   Append at least 32 ms of audio and send `input_audio_buffer.commit`.
+  An optional `after` guards this commit. A stale commit discards its own
+  clip. Once `input_audio_buffer.committed` arrives, cancelling the reply
+  leaves recognition intact.
   With an LLM, the commit records the words. Send `response.create` for a
   reply. It waits for recognition. With STT alone, the transcript is final.
 - **Play and interrupt.** Decode each `response.output_audio.delta` as

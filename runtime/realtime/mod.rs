@@ -108,6 +108,7 @@ enum Input {
     // Preserve the capture's place in the queue while scoring its samples.
     Listening,
     Failed(&'static str),
+    Discard(InvalidInput, &'static str),
     Capture(Capture),
     Auto(u64),
 }
@@ -136,7 +137,6 @@ struct Capture {
     language: Option<String>,
     trim: bool,
     reply: ReplyMode,
-    after: Option<String>,
 }
 
 struct Recognition {
@@ -166,7 +166,7 @@ struct State {
 impl Session {
     /// Check the selection and settings before acquiring or fetching models.
     pub fn validate(mut models: Selection, update: &Update) -> Result<Selection, InvalidSetting> {
-        let settings = Settings::new(models).change(update, models, false)?;
+        let settings = Settings::new(models).change(update, models, None)?;
         models.budget = settings.budget;
         models.tts = settings.voice;
         Ok(models)
@@ -350,6 +350,11 @@ impl State {
     fn dispatch(&mut self, input: Input, at: usize) -> Result<()> {
         let request = match input {
             Input::Listening => unreachable!("pending capture blocks dispatch"),
+            Input::Discard(kind, code) => {
+                self.discard_audio(kind);
+                self.barrier(at, code);
+                return Ok(());
+            }
             Input::Failed(code) => {
                 self.failed_input = Some(code);
                 return Ok(());
@@ -373,7 +378,8 @@ impl State {
         }
         if self.stale(request.after()) {
             if matches!(request.command, Command::Commit { .. }) {
-                self.failed_input = Some("input_audio_transcription_failed");
+                self.clear_audio();
+                self.barrier(at, "input_audio_transcription_failed");
             }
             self.refuse(request.id, "stale_position", "after");
             return Ok(());
@@ -403,7 +409,7 @@ impl State {
                 self.clear_audio();
                 self.emit(id, Output::Cleared);
             }
-            Command::Commit { after } => self.manual(id, after, at, prior),
+            Command::Commit { .. } => self.manual(id, at, prior),
             Command::Transcribe(pcm) => {
                 let defaults = prior.unwrap_or(&self.settings);
                 match audio::clip(pcm, defaults.input_rate) {
@@ -415,7 +421,6 @@ impl State {
                         language: defaults.language.clone(),
                         trim: defaults.trim,
                         reply: ReplyMode::Standalone,
-                        after: None,
                     }),
                     Err(code) => self.refuse(id, code, "audio"),
                 }
@@ -455,11 +460,7 @@ impl State {
                     && matches!(input, InvalidInput::Append | InvalidInput::Commit)
                 {
                     self.barrier(at, "input_audio_transcription_failed");
-                    if matches!(input, InvalidInput::Append) {
-                        self.invalidate_audio();
-                    } else {
-                        self.clear_audio();
-                    }
+                    self.discard_audio(input);
                 }
                 self.refuse(id, "invalid_request", &field);
             }

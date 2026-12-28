@@ -134,6 +134,28 @@ fn a_private_decision_starts_without_inherited_offers_and_leaves_the_recorded_po
 }
 
 #[test]
+fn an_isolated_line_uses_the_selected_voice_without_the_dialogue_language() {
+    let d = Driver::new(all());
+    d.update(json!({"reply_language":"zh","output_modalities":["text"],"audio":{"output":{"voice":"marius"}}}));
+    let before = d.session.position();
+    let mut line =
+        json!({"conversation":"none","say":"Inventory full.","output_modalities":["audio"]});
+    line["reply_language"] = "zh".into();
+    assert_eq!(
+        error(&d.send(reply(line.clone()))).1,
+        "response.reply_language"
+    );
+    line.as_object_mut().unwrap().remove("reply_language");
+    created(&d.send(reply(line)));
+    let (_, Work::Speak(voice, None, text)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(voice.voice, "marius");
+    assert_eq!(text, "Inventory full.");
+    assert_eq!(before, d.session.position());
+}
+
+#[test]
 fn an_explicit_private_audio_reply_and_its_player_never_touch_the_dialogue() {
     let d = Driver::new(all());
     d.insert("public");

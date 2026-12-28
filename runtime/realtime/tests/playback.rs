@@ -174,6 +174,43 @@ fn a_speaker_unavailable_at_first_output_retains_only_completed_visible_text() {
 }
 
 #[test]
+fn captions_stay_provisional_until_the_reply_completes() {
+    for status in [
+        Status::Incomplete,
+        Status::Cancelled,
+        Status::Failed("inference_failed"),
+    ] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"question"}));
+        let events = d.finish(&g, ResultPart::Text("First. Second".into()));
+        let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
+        let (voice, _) = d.job();
+        d.finish(&voice, ResultPart::Pcm(vec![1; 480]));
+        assert!(
+            d.submit("player", report(&item, Heard::TextOnly))
+                .is_empty()
+        );
+        assert!(voice.cancelled());
+        let events = match status {
+            Status::Cancelled => d.cancel(),
+            Status::Incomplete => d.finish(&g, ResultPart::Finished(Finish::Length)),
+            _ => d.finish(&g, ResultPart::Failed),
+        };
+        assert_eq!(done(&events, status), "");
+        let event = events
+            .iter()
+            .find(|e| e.request.as_deref() == Some("player"))
+            .unwrap();
+        assert!(
+            matches!(&event.kind, Output::Truncated {text,position:Some(p),..}
+            if text.is_empty() && *p == d.session.position())
+        );
+        let (_, p) = d.continuation();
+        assert_eq!(contents(&p), ["question"]);
+    }
+}
+
+#[test]
 fn token_limit_or_failure_after_audio_keeps_only_words_that_reached_the_player() {
     for (part, status) in [
         (ResultPart::Finished(Finish::Length), Status::Incomplete),

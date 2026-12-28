@@ -8,6 +8,8 @@ pub(super) struct Voice {
     matcher: Matcher,
     pending: VecDeque<(u64, Instant)>,
     pub held: Option<u64>,
+    // Release ends the physical hold even if the session queue is full.
+    pub clip: Option<(u64, Vec<i16>)>,
     mic: Option<bool>,
     pub source: Option<(u64, Instant)>,
 }
@@ -20,6 +22,7 @@ impl Default for Voice {
             matcher: Matcher::new(),
             pending: VecDeque::new(),
             held: None,
+            clip: None,
             mic: None,
             source: None,
         }
@@ -44,7 +47,7 @@ impl Voice {
     }
 
     pub fn count(&self) -> usize {
-        self.pending.len() + usize::from(self.held.is_some())
+        self.pending.len() + usize::from(self.held.is_some() || self.clip.is_some())
     }
 
     pub fn describe(&self, state: &mut Value, input: u64) {
@@ -66,6 +69,8 @@ impl Binding {
         if self.voice.held == Some(seq) {
             self.end_hold(now);
             self.voice.matcher.cancel_hold();
+        } else if self.voice.clip.take_if(|(n, _)| *n == seq).is_some() {
+            self.cancelled(seq, now);
         } else if let Some(index) = self.voice.pending.iter().position(|(n, _)| *n == seq) {
             self.voice.pending.remove(index);
             self.voice.matcher.discard(seq);
@@ -87,7 +92,11 @@ impl Binding {
             let (n, _) = self.voice.pending.pop_front().unwrap();
             self.cancelled(n, now);
         }
-        if let Some(n) = self.voice.held.filter(|&n| n <= through) {
+        let current = self
+            .voice
+            .held
+            .or_else(|| self.voice.clip.as_ref().map(|c| c.0));
+        if let Some(n) = current.filter(|&n| n <= through) {
             self.cancel_press(n, now);
         }
         if self.voice.source.is_some_and(|(n, _)| n <= through) {
@@ -335,7 +344,8 @@ impl Game {
         if let Some(seq) = b.voice.held.take() {
             b.voice.mic = None;
             b.dirty = true;
-            b.submit_clip(session, seq, pcm)?;
+            b.voice.clip = Some((seq, pcm));
+            b.submit_clip(session)?;
         }
         Ok(())
     }

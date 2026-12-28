@@ -545,3 +545,21 @@ fn queued_speech_and_text_preserve_their_truncation_policy() {
         );
     }
 }
+
+#[test]
+fn a_stale_commit_cannot_block_an_earlier_automatic_reply_on_recount() {
+    let (d, stt) = pending_automatic_reply();
+    d.append(vec![7; WINDOW * 2]);
+    let (vad, _) = check(&d, VAD.1);
+    let after = Some(d.session.position());
+    assert!(d.send(Command::Commit { after }).is_empty());
+    assert!(vad.cancelled());
+    d.send(update(json!({"tools":[],"tool_choice":"none",
+        "audio":{"input":{"transcription":{"language":"fr"}}}})));
+    let events = d.finish(&stt, ResultPart::Transcript("first".into()));
+    assert_eq!(error(&events), ("stale_position", "after"));
+    updated(&d.count(10));
+    let (_, prompt) = d.generate();
+    assert_eq!(contents(&prompt), ["first"]);
+    assert!(prompt.tools.is_empty());
+}

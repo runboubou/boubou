@@ -122,15 +122,27 @@ fn an_unavailable_speaker_stops_synthesis_but_keeps_the_complete_answer() {
         status: DeliveryStatus::TextOnly,
     });
     let mail = c.step();
-    assert_eq!(record(&mail, 1, "playback")["status"], "text_only");
+    assert!(
+        !mail["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["type"] == "playback")
+    );
     assert!(voice.cancelled());
     c.player.items.clear();
     voice.send(ResultPart::Failed);
     generate.send(ResultPart::Text(" sentence.".into()));
     generate.send(ResultPart::Finished(Decoded::Stop));
-    let result = record(&c.step(), 1, "done");
+    let mail = c.step();
+    let result = record(&mail, 1, "done");
     assert_eq!(result["status"], "completed");
     assert_eq!(result["text"], "First. Second sentence.");
+    assert_eq!(mail["state"]["playback"], "unavailable");
+    let playback = record(&mail, 1, "playback");
+    assert_eq!(playback["status"], "text_only");
+    assert_eq!(playback["text"], result["text"]);
+    assert_eq!(playback["position"], result["position"]);
     c.send(json!({"seq":2,"type":"reply","response":{"user_text":"Next?"}}));
     let (_, Work::Count(prompt)) = c.player.job() else {
         panic!()

@@ -24,6 +24,7 @@ pub(super) struct Reply {
     pub playback: Playback,
     convert: Downsample,
     pub heard: Option<Heard>,
+    pub caption_receipt: Option<String>,
 }
 
 impl Reply {
@@ -65,6 +66,7 @@ impl Reply {
             settings,
             convert: Downsample::default(),
             heard: None,
+            caption_receipt: None,
         }
     }
 
@@ -468,7 +470,7 @@ impl State {
                 // sample was delivered. Keep no unspoken source text.
                 r.playback.sentences = Vec::new();
             }
-        } else if status != Status::Completed {
+        } else if status != Status::Completed && !matches!(r.heard, Some(Heard::TextOnly)) {
             r.text.truncate(r.sent);
         }
 
@@ -508,6 +510,20 @@ impl State {
                 self.position.clone()
             }
         });
+        if matches!(r.heard, Some(Heard::TextOnly)) {
+            if status != Status::Completed {
+                r.text.clear();
+            }
+            self.emit(
+                r.caption_receipt,
+                Output::Truncated {
+                    item_id: r.item.clone(),
+                    text: r.text.clone(),
+                    audio_end_ms: 0,
+                    position: position.clone(),
+                },
+            );
+        }
         self.emit(
             r.request,
             Output::Done {

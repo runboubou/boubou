@@ -101,6 +101,53 @@ fn cancel_before_recognition_preserves_public_input_but_starts_no_reply() {
 }
 
 #[test]
+fn stale_commits_end_their_own_audio_before_the_next_turn() {
+    for queued in [false, true] {
+        let d = Driver::new(all());
+        manual(&d);
+        let guard = d.session.position();
+        if queued {
+            d.send(record("first"));
+        } else {
+            d.insert("first");
+        }
+        d.append(vec![1; 512]);
+        let mut events = d.send(Command::Commit { after: Some(guard) });
+        if queued {
+            assert!(events.is_empty());
+            events = d.count(12);
+        }
+        assert_eq!(error(&events), ("stale_position", "after"));
+        assert_eq!(error(&d.send(reply(json!({})))).1, "input");
+        d.append(vec![2; 512]);
+        committed(&d.send(Command::Commit {
+            after: Some(d.session.position()),
+        }));
+        let (_, Work::Recognize(pcm, _)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(pcm, vec![2; 512]);
+    }
+}
+
+#[test]
+fn a_stop_after_a_guarded_commit_leaves_the_committed_input_intact() {
+    let d = Driver::new(all());
+    manual(&d);
+    d.append(vec![1; 512]);
+    committed(&d.send(Command::Commit {
+        after: Some(d.session.position()),
+    }));
+    let job = recognition(&d, 512);
+    d.send(reply(json!({})));
+    d.send(stop(true));
+    transcript(&d.finish(&job, ResultPart::Transcript("question".into())));
+    d.idle();
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["question"]);
+}
+
+#[test]
 fn a_commit_queued_behind_an_update_precedes_create_and_recovers_after_failure() {
     let d = Driver::new(all());
     d.send(update(
@@ -862,5 +909,59 @@ fn idle_detection_without_a_dialogue_write_preserves_the_position() {
             models.llm.is_some()
         );
         assert_eq!(d.session.position() == before, models.llm.is_none());
+    }
+}
+
+#[test]
+fn a_refused_clip_neither_erases_a_pending_commit_nor_leaks_into_the_next() {
+    for failure in ["stale", "commit", "append"] {
+        let d = Driver::new(all());
+        manual(&d);
+        let old = d.session.position();
+        let id = d.insert("earlier");
+        d.send(record("pending"));
+        d.append(vec![1; 512]);
+        d.send(Command::Commit { after: None });
+        d.append(vec![2; 512]);
+        if failure != "stale" {
+            for _ in 0..62 {
+                d.send(Command::Retrieve(id.clone()));
+            }
+        }
+        for _ in 0..100 {
+            let request = match failure {
+                "append" => Command::Append(vec![2; 512]),
+                "commit" => Command::Commit { after: None },
+                _ => Command::Commit {
+                    after: Some(old.clone()),
+                },
+            };
+            let code = if failure == "stale" {
+                "stale_position"
+            } else {
+                "input_too_long"
+            };
+            assert_eq!(error(&d.send(request)).0, code);
+        }
+        assert!(d.session.0.borrow().waiting.len() <= 65);
+        committed(&d.count(10));
+        let (job, Work::Recognize(pcm, _)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(pcm, vec![1; 512]);
+        d.finish(&job, ResultPart::Transcript("first".into()));
+        assert_eq!(error(&d.send(reply(json!({})))).1, "input");
+        if failure == "append" {
+            assert_eq!(
+                error(&d.send(Command::Commit { after: None })).0,
+                "invalid_request"
+            );
+        }
+        d.append(vec![3; 512]);
+        committed(&d.send(Command::Commit { after: None }));
+        let (_, Work::Recognize(pcm, _)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(pcm, vec![3; 512]);
     }
 }

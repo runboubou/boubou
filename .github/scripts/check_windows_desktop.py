@@ -24,7 +24,7 @@ OFFERED = "StartWithWindowsOffered"
 PAUSE = "SetupPaused"
 PROGRAMS = OWN + r"\VoicePrograms"
 READER = "com.example.reader"
-PRIVATE = ["com.example", "Mara", "save-1", "Speak briefly", "private", "Someone"]
+PRIVATE = ["com.example", "private", "Someone"]
 WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
@@ -406,38 +406,43 @@ def another_boubou():
 
 @contextmanager
 def paused_game(mailbox):
-    """A paused, acknowledged v2 epoch holds the owner without loading any model."""
-    epoch = "k3h9x0qa"
-    sequence = 0
+    """A confirmed, paused client holds the owner without starting a download."""
+    load = os.urandom(12).hex()
+    frame = {"v": 3, "load": load, "pub": 0, "host": "", "through": 0, "cut": 0,
+             "state": {"paused": True}, "records": [], "config": {"game": "com.example", "stt": "whisper-base"}}
     stopped = threading.Event()
 
-    def say(**message):
-        nonlocal sequence
-        sequence += 1
-        with (mailbox / "to_boubou.txt").open("a", encoding="utf-8", newline="\n") as file:
-            file.write(json.dumps({"v": 2, "e": epoch, "s": sequence, **message}) + "\n")
+    def publish():
+        frame["pub"] += 1
+        with (mailbox / "to_boubou.txt").open("w", encoding="ascii", newline="\n") as file:
+            file.write(json.dumps(frame, separators=(",", ":")) + "\n")
 
-    def received(kind):
+    def received(confirmed=False):
         try:
-            messages = json.loads((mailbox / "to_game.json").read_bytes())
+            reply = json.loads((mailbox / "to_game.json").read_bytes())
         except (OSError, ValueError):
             return None
-        return next((m for m in messages if m.get("v") == 2 and m.get("e") == epoch and m.get("t") == kind), None)
+        if reply["v"] == 3 and reply["load"] == load and (not confirmed or reply["state"]["status"] != "setup"):
+            return reply
 
-    def status():
+    def heartbeat():
         while not stopped.is_set():
-            say(t="status", ack=1, gen=0, paused=True, state={}, offered=[])
+            publish()
             stopped.wait(0.5)
 
-    say(t="hello", game="example", game_version="1", mod_version="1", save="save-1", name="Mara",
-        instructions="Speak briefly.", llm="Qwen3.5-2B-Q4_K_M", tools=[], voices={}, silent_failure=True)
-    welcome = wait(lambda: received("welcome"), "a v2 welcome")
-    if welcome.get("error", {}).get("code") != "not_ready":
-        raise AssertionError("Unexpected response to an unprepared game")
-    reports = threading.Thread(target=status)
+    publish()
+    challenge = wait(received, "a Game Link challenge")
+    if not challenge["host"] or challenge["state"]["status"] != "setup":
+        raise AssertionError("Expected a Game Link challenge before loading")
+    frame["host"] = challenge["host"]
+    del frame["config"]
+    reports = threading.Thread(target=heartbeat)
     reports.start()
     try:
-        wait(lambda: (received("status") or {}).get("ack", 0) >= 2, "paused status acknowledgement")
+        reply = wait(lambda: received(confirmed=True), "the host to confirm the paused client")
+        state = reply["state"]
+        if reply["host"] != frame["host"] or state["status"] not in ("loading", "paused") or state["ready"]:
+            raise AssertionError("A paused game must stay connected without starting models")
         yield
     finally:
         stopped.set()

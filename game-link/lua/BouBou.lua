@@ -406,7 +406,7 @@ function BouBou.open(config, folder)
         local request = {
             kind = kind, load = s.load, host = s.host, state = memo, source = source,
             background = command.background, grant = command.grant,
-            position = after or (source and source.position) or link.state.position
+            position = after or (source and source.position) or s.callbackPosition or link.state.position
         }
         local job = { handle = request, tail = tail, size = size }
         table.insert(s.queue, kind == "cancel" and 1 or #s.queue + 1, job)
