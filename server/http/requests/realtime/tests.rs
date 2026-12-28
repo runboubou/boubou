@@ -476,6 +476,46 @@ fn a_large_id_and_a_prior_stop_note_cannot_overflow_the_update_receipt() {
 }
 
 #[test]
+fn a_large_retrieval_id_cannot_disconnect_the_reader_or_change_the_item() {
+    session([("llm", "Qwen3.5-4B-Q4_K_M")], |client, jobs, opened| {
+        // A supplied caption needs neither token counting nor synthesis.
+        // Leave 111 bytes for the serialized item and 28 for its generated ID.
+        let text = "x".repeat(MAX_READY_MESSAGE - 139);
+        let line =
+            json!({"type":"response.create","response":{"after":opened["position"],"say":text}})
+                .to_string();
+        assert!(line.len() <= MAX_READY_MESSAGE);
+        say(client, &line);
+        let item = loop {
+            let event = hear(client);
+            assert_ne!(event["type"], "error");
+            if event["type"] == "response.done" {
+                assert_eq!(event["response"]["status"], "completed");
+                break event["response"]["output"][0].clone();
+            }
+        };
+        assert!(jobs.next().is_none());
+        let mut get =
+            json!({"type":"conversation.item.retrieve","item_id":item["id"],"event_id":""});
+        let large = "r".repeat(MAX_READY_MESSAGE - get.to_string().len());
+        get["event_id"] = large.as_str().into();
+        let full = get.to_string();
+        assert_eq!(full.len(), MAX_READY_MESSAGE);
+        say(client, &full);
+        let error = hear(client);
+        assert_eq!(error["error"]["code"], "result_too_large");
+        assert!(error["error"]["event_id"] == large);
+
+        get["event_id"] = "short".into();
+        say(client, &get.to_string());
+        let result = hear(client);
+        assert_eq!(result["type"], "conversation.item.retrieved");
+        assert_eq!(result["request_id"], "short");
+        assert!(result["item"] == item);
+    });
+}
+
+#[test]
 fn a_stop_note_is_optional_session_text_and_only_affects_the_prompt() {
     session(
         [

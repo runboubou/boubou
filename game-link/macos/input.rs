@@ -15,10 +15,15 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn bou_input_available(bundle: *const c_char, program: *const c_char) -> bool;
+    fn bou_input_available(
+        bundle: *const c_char,
+        program: *const c_char,
+        pin: *const c_char,
+    ) -> bool;
     fn bou_button(
         bundle: *const c_char,
         program: *const c_char,
+        pin: *const c_char,
         key: i32,
         down: *mut bool,
         instant: *mut u64,
@@ -34,6 +39,7 @@ struct Program {
     id: String,
     mac_bundle: Option<String>,
     mac_program: Option<String>,
+    mac_cdhash_base64: Option<String>,
 }
 
 static PROGRAMS: LazyLock<Vec<Program>> = LazyLock::new(|| {
@@ -49,22 +55,32 @@ static PROGRAMS: LazyLock<Vec<Program>> = LazyLock::new(|| {
 
 // A shared app requires a matching signed bundle's opt-in. A redirected folder
 // does not bind an app, even when the redirect points at a regular mailbox.
-fn identity<T>(app: App<'_>, check: impl FnOnce(*const c_char, *const c_char) -> T) -> Option<T> {
-    let (bundle, program) = match app {
+fn identity<T>(
+    app: App<'_>,
+    check: impl FnOnce(*const c_char, *const c_char, *const c_char) -> T,
+) -> Option<T> {
+    let (bundle, program, pin) = match app {
         App::Shared(id) => {
             crate::link::app::shared_input(id)?;
-            (id, None)
+            (id, None, None)
         }
         App::Named(id) => {
             let app = PROGRAMS.iter().find(|app| app.id == id)?;
             let executable = CString::new(app.mac_program.as_deref()?).ok()?;
-            (app.mac_bundle.as_deref()?, Some(executable))
+            let pin = app
+                .mac_cdhash_base64
+                .as_deref()
+                .map(CString::new)
+                .transpose()
+                .ok()?;
+            (app.mac_bundle.as_deref()?, Some(executable), pin)
         }
     };
     let bundle = CString::new(bundle).ok()?;
     Some(check(
         bundle.as_ptr(),
         program.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+        pin.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
     ))
 }
 
@@ -151,9 +167,9 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn available(app: App<'_>) -> bool {
-        identity(app, |id, program| {
-            // SAFETY: both paths are borrowed for the synchronous check only.
-            unsafe { bou_input_available(id, program) }
+        identity(app, |id, program, pin| {
+            // SAFETY: the strings are borrowed for the synchronous check only.
+            unsafe { bou_input_available(id, program, pin) }
         }) == Some(true)
     }
 
@@ -205,9 +221,9 @@ impl Input {
         let mut instant = 0;
         let observed = game.talk_until().and_then(|(app, button, until)| {
             let key = quartz(button)?;
-            let owner = identity(app, |id, program| {
+            let owner = identity(app, |id, program, pin| {
                 // SAFETY: synchronous check with borrowed strings and writable output fields.
-                unsafe { bou_button(id, program, key, &mut down, &mut instant) }
+                unsafe { bou_button(id, program, pin, key, &mut down, &mut instant) }
             })?;
             (owner != 0 && Instant::now() < until).then_some((owner, button, down, instant))
         });

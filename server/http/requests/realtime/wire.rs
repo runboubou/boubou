@@ -281,6 +281,13 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
             });
             frame = Message::Text(value.to_string().into());
         }
+        // A stored item and a later request ID can fit separately. Return
+        // a correlated error so the client can retry with a shorter ID.
+        if frame.len() + 10 > MAX_UNSENT && value["type"] == "conversation.item.retrieved" {
+            let mut error = failure("result_too_large");
+            error["event_id"] = value["request_id"].take();
+            frame = error_event(error);
+        }
         // The terminal includes all final text and calls. Escaping can also
         // overflow the preceding copies of that text. Replace the whole batch.
         if frame.len() + 10 > MAX_UNSENT && value["type"] == "response.done" {

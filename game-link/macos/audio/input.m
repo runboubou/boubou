@@ -31,7 +31,21 @@ static NSDictionary *signature(NSRunningApplication *app) {
     return CFBridgingRelease(info);
 }
 
-static bool verified(NSRunningApplication *app, NSString *identifier, const char *program) {
+static bool signedIdentity(NSDictionary *info, NSString *identifier, const char *program, const char *pin) {
+    NSDictionary *plist = info[(__bridge NSString *)kSecCodeInfoPList];
+    if (plist) {
+        return [info[(__bridge NSString *)kSecCodeInfoIdentifier] isEqual:identifier] &&
+            [plist[@"CFBundleIdentifier"] isEqual:identifier] &&
+            (program || plist[@"BouBouGameLink"] == (__bridge id)kCFBooleanTrue);
+    }
+    // Some shipped launchers sign only the executable. Require the exact
+    // code directory verified for this game, never just its bundle name.
+    NSData *hash = info[(__bridge NSString *)kSecCodeInfoUnique];
+    return program && pin && hash.length == 20 &&
+        [[hash base64EncodedStringWithOptions:0] isEqual:[NSString stringWithUTF8String:pin]];
+}
+
+static bool verified(NSRunningApplication *app, NSString *identifier, const char *program, const char *pin) {
     if (!app || app.terminated || ![app.bundleIdentifier isEqual:identifier]) return false;
     // Only cache this running instance. NSRunningApplication equality distinguishes a reused PID.
     static NSRunningApplication *last;
@@ -45,13 +59,11 @@ static bool verified(NSRunningApplication *app, NSString *identifier, const char
         info = signedInfo;
     }
     NSURL *image = info[(__bridge NSString *)kSecCodeInfoMainExecutable];
-    NSDictionary *plist = info[(__bridge NSString *)kSecCodeInfoPList];
     char resolved[PATH_MAX];
     if (![image.path isEqual:app.executableURL.path] ||
         !realpath(image.fileSystemRepresentation, resolved) || strcmp(image.fileSystemRepresentation, resolved) ||
-        ![info[(__bridge NSString *)kSecCodeInfoIdentifier] isEqual:identifier] ||
-        ![plist[@"CFBundleIdentifier"] isEqual:identifier]) return false;
-    if (!program) return plist[@"BouBouGameLink"] == (__bridge id)kCFBooleanTrue;
+        !signedIdentity(info, identifier, program, pin)) return false;
+    if (!program) return true;
     NSString *suffix = [@"/" stringByAppendingString:[NSString stringWithUTF8String:program]];
     return [image.path hasSuffix:suffix];
 }
@@ -81,14 +93,14 @@ static bool observeChanges(void) {
     return listening;
 }
 
-bool bou_input_available(const char *bundle, const char *program) {
+bool bou_input_available(const char *bundle, const char *program, const char *pin) {
     @autoreleasepool {
         if (!observeChanges() || defaultInput() == kAudioObjectUnknown) return false;
         AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
         if (access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted) return false;
         NSString *id = [NSString stringWithUTF8String:bundle];
         for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:id]) {
-            if (verified(app, id, program)) return true;
+            if (verified(app, id, program, pin)) return true;
         }
         return false;
     }
@@ -107,11 +119,11 @@ static bool ownsWindow(pid_t process) {
 }
 
 // Inspect only the named button, and only while the right process is in front.
-uint64_t bou_button(const char *bundle, const char *program, int key, bool *down, uint64_t *instant) {
+uint64_t bou_button(const char *bundle, const char *program, const char *pin, int key, bool *down, uint64_t *instant) {
     @autoreleasepool {
         uint32_t generation = changes;
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!app.active || !verified(app, [NSString stringWithUTF8String:bundle], program) ||
+        if (!app.active || !verified(app, [NSString stringWithUTF8String:bundle], program, pin) ||
             !ownsWindow(app.processIdentifier)) return 0;
         NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
         if (![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] ||

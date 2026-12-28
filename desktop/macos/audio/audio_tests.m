@@ -9,6 +9,21 @@ static void require(BOOL pass, const char *message) {
     }
 }
 
+static void checkLauncherIdentity(void) {
+    NSString *name = @"example.game";
+    NSData *code = [NSMutableData dataWithLength:20];
+    const char *pin = [code base64EncodedStringWithOptions:0].UTF8String;
+    NSDictionary *launcher = @{(__bridge NSString *)kSecCodeInfoUnique: code};
+    require(signedIdentity(launcher, name, "Game", pin), "rejected pinned launcher");
+    require(!signedIdentity(launcher, name, "Game", NULL), "accepted unpinned launcher");
+    require(!signedIdentity(launcher, name, "Game", "other"), "accepted changed launcher");
+    require(!signedIdentity(launcher, name, NULL, pin), "accepted launcher as a shared app");
+    NSDictionary *bundle = @{(__bridge NSString *)kSecCodeInfoIdentifier: name,
+        (__bridge NSString *)kSecCodeInfoPList: @{@"CFBundleIdentifier": name, @"BouBouGameLink": @YES}};
+    require(signedIdentity(bundle, name, NULL, NULL), "rejected shared app");
+    require(!signedIdentity(bundle, @"other", "Game", pin), "accepted another signed bundle");
+}
+
 static void waitFor(double seconds) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
@@ -45,6 +60,7 @@ static void releaseAfterGap(bool gap, size_t limit) {
 
 int main(void) {
     @autoreleasepool {
+        checkLauncherIdentity();
         releaseAfterGap(false, 960);
         releaseAfterGap(true, 960);
         releaseAfterGap(false, 500); // The second packet crosses the cap. The third is too late.
