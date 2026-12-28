@@ -14,12 +14,26 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    fn ready(&self, session: &Session, cut: u64) -> bool {
+    // Preserve the input barrier in queue order. A press that was already
+    // stale cannot invalidate an unrelated question.
+    fn cancel(&mut self, current: Option<u64>) -> bool {
         match self.action {
-            Ok(Request::Record { .. }) => session.can_queue(self.bytes),
-            Ok(Request::Reply {
-                background: false, ..
-            }) if self.seq > cut => session.can_queue(self.bytes),
+            Ok(Request::Reply { source, .. }) => self.user &= source.is_none() || source == current,
+            Ok(Request::Press { .. }) => {}
+            _ => return false,
+        }
+        self.action = Err(cancelled());
+        true
+    }
+
+    fn ready(&self, session: &Session) -> bool {
+        match self.action {
+            Ok(
+                Request::Record { .. }
+                | Request::Reply {
+                    background: false, ..
+                },
+            ) => session.can_queue(self.bytes),
             _ => true,
         }
     }
@@ -157,13 +171,13 @@ impl Requests {
     }
 }
 
+fn cancelled() -> Value {
+    json!({"type":"done","status":"cancelled","admitted":false})
+}
+
 impl Binding {
     pub(super) fn cancelled(&mut self, seq: u64, now: Instant) {
-        self.queue(
-            seq,
-            json!({"type":"done","status":"cancelled","admitted":false}),
-            now,
-        );
+        self.queue(seq, cancelled(), now);
     }
 
     pub(super) fn submit_clip(&mut self, session: &Session) -> Result<()> {
@@ -219,18 +233,9 @@ impl Binding {
             let accepted = if request <= self.cut || request >= before {
                 false
             } else if let Some(previous) = request.checked_sub(self.pending[0].seq)
-                && let Some(target) = self.pending.get(previous as usize)
-                && matches!(
-                    target.action,
-                    Ok(Request::Reply { .. } | Request::Press { .. })
-                )
+                && let Some(target) = self.pending.get_mut(previous as usize)
+                && target.cancel(self.voice.current(now))
             {
-                let user = target.user
-                    && matches!(&target.action,
-                    Ok(Request::Reply { source, .. }) if self.valid_source(*source));
-                let target = &mut self.pending[previous as usize];
-                target.user = user;
-                target.action = Err(json!({"type":"done","status":"cancelled","admitted":false}));
                 true
             } else if let Some(at) = self
                 .requests
@@ -297,8 +302,12 @@ impl Binding {
         // The native capture can close one tick after its grant is withdrawn.
         let held = held || self.voice.held.is_some();
         if std::mem::take(&mut self.stop) {
+            let source = self.voice.current(now);
             self.cancel_presses(self.cut, now);
             self.interrupt(host, Interrupt::Stop, now)?;
+            for pending in self.pending.iter_mut().take_while(|p| p.seq <= self.cut) {
+                pending.cancel(source);
+            }
         }
         self.refresh_key(now)?;
         self.cancellations(host, now)?;
@@ -320,8 +329,7 @@ impl Binding {
                 // A background count is the only job in its slot. A
                 // validated foreground request frees it before submission.
                 p.seq <= self.through
-                    && (p.ready(host.session(), self.cut)
-                        || self.requests.background_id().is_some())
+                    && (p.ready(host.session()) || self.requests.background_id().is_some())
             }) && self.out.queued() < HOST_BYTES
             {
                 let pending = self.pending.pop_front().unwrap();
@@ -443,8 +451,8 @@ impl Binding {
         host.session().interrupt(cause)
     }
 
-    fn valid_source(&self, source: Option<u64>) -> bool {
-        source.is_none_or(|n| n > self.cut && self.voice.current(n))
+    fn valid_source(&self, source: Option<u64>, now: Instant) -> bool {
+        source.is_none_or(|n| n > self.cut && self.voice.current(now) == Some(n))
     }
 
     fn request(&mut self, host: &mut impl Host, pending: Pending, now: Instant) -> Result<()> {
@@ -466,15 +474,6 @@ impl Binding {
             Ok(request) => request,
             Err(error) => return reject(self, error),
         };
-        if seq <= self.cut && matches!(request, Request::Press { .. } | Request::Reply { .. }) {
-            // The file may still own the new words when Stop arrives. Keep
-            // the same input barrier as Session, without reviving a cut press.
-            if user && matches!(request, Request::Reply { source: None, .. }) {
-                host.session().reject_user_input();
-            }
-            self.cancelled(seq, now);
-            return Ok(());
-        }
         match request {
             Request::Press { key, grant, up, at } => {
                 if now.duration_since(since) > desktop::key::LIFETIME {
@@ -489,7 +488,7 @@ impl Binding {
                 source,
                 after,
             } => {
-                if !self.valid_source(source) {
+                if !self.valid_source(source, now) {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
@@ -530,7 +529,7 @@ impl Binding {
                 background,
                 timeout_ms,
             } => {
-                if !self.valid_source(source) {
+                if !self.valid_source(source, now) {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }

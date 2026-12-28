@@ -146,6 +146,45 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
 }
 
 #[test]
+fn stop_distinguishes_a_live_transcript_return_from_an_expired_one() {
+    for expired in [false, true] {
+        let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+        c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
+        c.count();
+        c.arm();
+        c.hold(2, 30);
+        assert_eq!(c.transcribe("Newer.")["state"]["source"], 2);
+        if expired {
+            c.game
+                .binding
+                .as_mut()
+                .unwrap()
+                .voice
+                .source
+                .as_mut()
+                .unwrap()
+                .1 -= SILENT;
+        }
+        c.cut = 3;
+        c.write(&[
+            json!({"seq":3,"type":"reply","source":2,"response":{"user_text":"Newer."}}),
+            json!({"seq":4,"type":"reply","response":{}}),
+        ]);
+        let mail = c.step();
+        assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
+        if expired {
+            let (_, Work::Count(prompt)) = c.player.job() else {
+                panic!()
+            };
+            assert_eq!(prompt.messages[0]["content"], "Keep this.");
+        } else {
+            assert!(c.player.jobs.next().is_none());
+            assert_eq!(record(&mail, 4, "done")["field"], "input");
+        }
+    }
+}
+
+#[test]
 fn a_queued_guard_keeps_its_original_position_and_an_oversized_result_retires_once() {
     let mut c = Client::open(json!({"llm":LLM}));
     let initial = c.step()["state"]["position"].clone();
