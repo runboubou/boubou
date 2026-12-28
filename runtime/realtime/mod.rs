@@ -495,7 +495,7 @@ impl State {
         } else if let Some(prep) = self.preparing.take_if(|p| p.ticket.owns(&id)) {
             self.counted(prep, part)?;
         } else if let Some(reply) = self.reply.take_if(|r| r.owns(&id)) {
-            self.progress(reply, part);
+            self.progress(reply, &id, part);
         }
         Ok(())
     }
@@ -510,8 +510,13 @@ impl Event {
                 Output::Refused { field, .. } => field.len(),
                 Output::Recorded { item, .. } | Output::Retrieved(item) => item.bytes(),
                 Output::Opened(s) | Output::Updated(s) => serde_json::to_vec(s).unwrap().len(),
-                Output::Truncated { item_id, text, .. }
-                | Output::Transcript { item_id, text, .. } => item_id.len() + text.len(),
+                Output::Truncated { item_id, text, .. } => item_id.len() + text.len(),
+                Output::Transcript {
+                    item_id,
+                    text,
+                    language,
+                    ..
+                } => item_id.len() + text.len() + language.as_ref().map_or(0, String::len),
                 Output::Deleted { item_id, .. } => item_id.len(),
                 Output::Delta { text, .. } => text.len(),
                 Output::Audio { pcm, .. } => std::mem::size_of_val(pcm.as_slice()),

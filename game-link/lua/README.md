@@ -55,13 +55,14 @@ for a different model selection. Retire the old writer first.
   when ineligible. Report every change, including pauses
   between polls. After `state.armed`, a fresh up-to-down transition calls
   `remember()` once. Keep its result in the app as `press.state`.
-- In `link.onTranscript(press, words)`, ignore the words or return them once
+- In `link.onTranscript(press, words, language)`, ignore the words or return them once
   with `source = press` to `link.record`, `link.reply` or `link.say`. The client
   checks the handle's binding and sends the original press number. A source
   expires five seconds after transcription or earlier on revocation.
   Check `link.current(press)` before answering. A transcript can arrive
-  after the recording grant expires. A newer pending press can also
-  make a return fail with `stale_source`.
+  after the recording grant expires. A newer question, even with `after`,
+  retires the old source. A pending press can also cause `stale_source`.
+  The recognizer may omit `language`. Empty speech ends in `no_speech`.
   `link.say(text, { source = press })` uses the position delivered with the
   transcript. Keep intent, permissions and argument choices tied to the original
   target.
@@ -79,15 +80,26 @@ for a different model selection. Retire the old writer first.
 - Use `link.say("Inventory full.", { conversation = "none" })` for speech
   outside dialogue. Even when all three models are ready, it skips the LLM
   and leaves history alone. A third argument stays local on `request.state`.
-- For an idle, tool-free text request, pass `background = true` with
-  `conversation = "none"` and complete `input`. It yields to player input.
-  Its separate queue can return `busy`. The default 30-second timeout
-  includes time waiting in the queue.
+- For work that can yield, pass `background = true` with
+  `conversation = "none"` and text output. For generation, supply complete
+  `input` and optional `tools`. A text-only `say` also works. It returns
+  text or proposals without a press, history write or playback. The queue
+  can return `busy`. The 30-second default (`timeout_ms`) includes waiting
+  and final validation. Expiry returns `timeout` on `timeout_ms`. Check
+  freshness again when the callback runs.
+- By default a matched press cuts output before capture, even for silence.
+  A new `user_text` without `after` cuts after settings validation, before
+  token counting. Set `interrupt_response = false` in `BouBou.open` to
+  queue questions and keep earlier replies. A hold overlapping playback
+  then fails with `busy` on `playback`, even if the last sample plays
+  before the key is verified. Playback includes gaps between chunks of an
+  open item. During capture, sound waits for release.
 
 ## Handle results
 
 ```lua
 function link.onDone(request, result)
+    -- This app skips proposals when speech fails.
     if not result.completed then return end
     for _, call in ipairs(result.calls or {}) do
         if not link.current(request) then return end
@@ -99,14 +111,16 @@ end
 `app.consider` belongs to your app. Check the original intent and the current
 world before every effect. Reconcile an unknown outcome with the world before
 trying the action again. No result message is required. The client retires the
-proposal before the callback. A validated new question or a matched hold
-supersedes older foreground work. A private decision or a refused press leaves
+proposal before the callback. A private decision or a refused press leaves
 the original turn eligible. Stop cannot undo an effect.
 
 - `onInput(request, event)` and `onRecorded(request, event)` report committed
   items and their positions. A refused record goes to `onDone`.
   `onDone(request, result)` includes `admitted`,
   `status` and any failure code and field. Use final text in place of a caption.
+  A synthesis failure (`status == "failed"` and `field == "tts"`) can still
+  include the whole verified batch in `calls`. Decide whether the action
+  depends on speech. A successful reply alone cannot confirm playback.
   A compact `result_too_large` failure carries no calls. Check `admitted`
   and `position` before deciding what to do next.
 - `onPlayback(event)` reports the request number, item ID, status, sample
@@ -121,8 +135,9 @@ the original turn eligible. Stop cannot undo an effect.
 - Submission returns a handle or `nil, reason`. An unpublished handle waits
   for room and gains `id` on first publication. `full` means the local queue
   cannot take another request. `too_large` means it cannot fit alone.
-  `invalid_value` means the request could not be encoded. The source
-  remains available until used, revoked or expired.
+  `invalid_value` means the request could not be encoded. After a refusal,
+  check `link.current(press)` again. If the host kept the source, a corrected
+  request can still use it until revocation or expiry.
   The advertised limits are 4 MiB to BouBou and 128 KiB to the app, including
   escaping and framing. The client reserves room for counters, input changes
   and cancellation.

@@ -5,6 +5,7 @@ use boubou_runtime::realtime::test_support::{
     Controller, Decoded, Job, ResultPart, Work, controlled,
 };
 
+mod capture;
 mod delivery;
 mod discovery;
 #[cfg(unix)]
@@ -302,7 +303,7 @@ impl Client {
             panic!("expected recognition")
         };
         assert_eq!(pcm.len(), 8000);
-        job.send(ResultPart::Transcript(words.into()));
+        job.send(ResultPart::Transcript(words.into(), None));
         self.step()
     }
 }

@@ -106,9 +106,10 @@ impl State {
             Some(Command::Update(edit)) => !edit.audio_only(),
             Some(Command::Record { .. } | Command::Delete { .. }) => true,
             Some(Command::Reply(r)) => {
-                r.user_text.is_some()
+                r.isolated
+                    || r.user_text.is_some()
                     || r.input.is_some()
-                    || (r.after.is_none()
+                    || (r.needs_input()
                         && self
                             .history
                             .unanswered
@@ -565,15 +566,16 @@ impl State {
             ..
         } = capture;
         let standalone = reply == ReplyMode::Standalone;
-        let silent = matches!(&part, ResultPart::Transcript(text) if text.trim().is_empty());
         let code = match part {
-            ResultPart::Transcript(text) if !text.trim().is_empty() => {
+            ResultPart::Transcript(text, _) if text.trim().is_empty() => "no_speech",
+            ResultPart::Transcript(text, language) => {
                 if standalone || self.models.llm.is_none() {
                     self.emit(
                         request,
                         Output::Transcript {
                             item_id,
                             text,
+                            language,
                             position: None,
                         },
                     );
@@ -597,6 +599,7 @@ impl State {
                             Output::Transcript {
                                 item_id,
                                 text,
+                                language,
                                 position,
                             },
                         );
@@ -624,7 +627,7 @@ impl State {
             .iter()
             .take_while(|i| !matches!(i, Input::Capture(_)))
             .any(|i| matches!(i.command(), Some(Command::Reply(r)) if r.needs_input()));
-        if !standalone && (reply == ReplyMode::Manual || awaiting || !silent) {
+        if !standalone && (reply == ReplyMode::Manual || awaiting || code != "no_speech") {
             self.failed_input = Some("input_audio_transcription_failed");
         }
         self.emit(request, Output::TranscriptionFailed { item_id, code });

@@ -196,7 +196,7 @@ impl State {
                     r.settings.audio = false;
                     r.info.audio = false;
                     // Captions are provisional until generation ends.
-                    r.heard = Some(heard);
+                    r.heard = Some((heard, 0));
                     r.caption_receipt = request;
                     return;
                 }
@@ -205,7 +205,7 @@ impl State {
                         r.playback.unfinished();
                     }
                     let (frames, ms) = r.playback.offset(heard).unwrap();
-                    r.heard = Some(heard);
+                    r.heard = Some((heard, frames));
                     r.playback.explicit_stop |= stopped.unwrap_or(true);
                     r.playback.queued = false;
                     (r.playback.heard(frames), ms, r.turn.is_none())

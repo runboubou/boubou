@@ -12,6 +12,8 @@ pub(super) struct Voice {
     pub clip: Option<(u64, Vec<i16>)>,
     mic: Option<bool>,
     pub source: Option<(u64, Instant)>,
+    pub last_user: u64,
+    pub last_sound: Option<Instant>,
 }
 
 impl Default for Voice {
@@ -25,6 +27,8 @@ impl Default for Voice {
             clip: None,
             mic: None,
             source: None,
+            last_user: 0,
+            last_sound: None,
         }
     }
 }
@@ -56,6 +60,9 @@ impl Voice {
             state["input"] = input.into();
             state["grant"] = grant.clone().into();
             state["armed"] = self.armed().into();
+            if let Some((source, _)) = self.source {
+                state["source"] = source.into();
+            }
         }
         if let (Some(request), Some(ready)) = (self.held, self.mic) {
             state["mic"] =
@@ -65,6 +72,18 @@ impl Voice {
 }
 
 impl Binding {
+    // A user input can pass preflight while an older clip is still transcribing.
+    // Recording tool output alone does not supersede that clip.
+    pub(super) fn submitted(&mut self, seq: u64, user: bool, source: Option<u64>) {
+        if user {
+            self.voice.last_user = seq;
+        }
+        if user || source.is_some() {
+            self.voice.source = None;
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn cancel_press(&mut self, seq: u64, now: Instant) -> bool {
         if self.voice.held == Some(seq) {
             self.end_hold(now);
@@ -101,6 +120,7 @@ impl Binding {
         }
         if self.voice.source.is_some_and(|(n, _)| n <= through) {
             self.voice.source = None;
+            self.dirty = true;
         }
     }
 
@@ -144,6 +164,7 @@ impl Binding {
             .is_some_and(|(_, at)| now.duration_since(at) >= SILENT)
         {
             self.voice.source = None;
+            self.dirty = true;
         }
         let valid = match self.input.key {
             Some(Button::Key(code)) => code & 0x7f != 0,
@@ -297,7 +318,7 @@ impl Game {
             return Ok(false);
         }
         let b = self.binding.as_mut().unwrap();
-        let Some(seq) = b.voice.matcher.take_claimed() else {
+        let Some((seq, press)) = b.voice.matcher.take_claimed() else {
             return Ok(false);
         };
         let Some(index) = b.voice.pending.iter().position(|(n, _)| *n == seq) else {
@@ -305,10 +326,21 @@ impl Game {
         };
         b.voice.pending.remove(index);
         let now = Instant::now();
+        if seq < b.voice.last_user {
+            b.cancelled(seq, now);
+            return Ok(false);
+        }
+        // A warm recorder can include audio from the physical edge, even if
+        // the speaker drained while the game report was in flight.
+        if !b.setup.as_ref().unwrap().interrupt_response
+            && (b.has_device_audio() || b.voice.last_sound.is_some_and(|end| press <= end))
+        {
+            b.queue(seq, refusal("busy", "playback"), now);
+            return Ok(false);
+        }
         // A newly matched physical press supersedes the old hold on the same grant.
         b.end_hold(now);
-        b.cancel_presses(seq - 1, now);
-        b.interrupt(host, Interrupt::NewInput, now)?;
+        b.new_input(host, seq, Interrupt::NewInput, now)?;
         if !b.usable(Instant::now()) || !b.voice.armed() {
             b.cancelled(seq, Instant::now());
             return Ok(false);

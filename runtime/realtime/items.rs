@@ -154,7 +154,7 @@ impl Item {
             Status::Completed => "completed",
             Status::Cancelled => "cancelled",
             Status::Incomplete => "incomplete",
-            Status::Failed(_) => "failed",
+            Status::Failed(_) | Status::SpeechFailed(_) => "failed",
         };
         Self {
             id,
@@ -166,7 +166,7 @@ impl Item {
         }
     }
 
-    pub(super) fn is_user(&self) -> bool {
+    pub fn is_user(&self) -> bool {
         matches!(
             self.body,
             Body::Message {

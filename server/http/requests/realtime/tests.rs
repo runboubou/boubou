@@ -448,7 +448,7 @@ fn transcription_alone_accepts_the_next_clip_without_creating_a_dialogue_item() 
         assert_eq!(updated["session"]["position"], opened["position"]);
         let audio = STANDARD.encode([0u8; 4800]);
         let mut last = Value::Null;
-        for words in ["first", "second"] {
+        for (words, language) in [("first", Some("en")), ("second", None)] {
             say(
                 client,
                 &json!({"type":"input_audio_buffer.append","audio":audio}).to_string(),
@@ -461,7 +461,10 @@ fn transcription_alone_accepts_the_next_clip_without_creating_a_dialogue_item() 
             let (recognize, Work::Recognize(_, _)) = job(jobs) else {
                 panic!()
             };
-            recognize.send(ResultPart::Transcript(words.into()));
+            recognize.send(ResultPart::Transcript(
+                words.into(),
+                language.map(str::to_owned),
+            ));
             let event = hear(client);
             assert_eq!(
                 event["type"],
@@ -469,6 +472,7 @@ fn transcription_alone_accepts_the_next_clip_without_creating_a_dialogue_item() 
             );
             assert_eq!(event["item_id"], last);
             assert_eq!(event["transcript"], words);
+            assert_eq!(event["language"], json!(language));
             assert!(event["position"].is_null());
         }
         say(client, r#"{"type":"session.update","session":{}}"#);
@@ -495,7 +499,7 @@ fn independent_clips_preserve_a_buffered_turn_on_an_all_stage_socket() {
             &json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;4800])})
                 .to_string(),
         );
-        for id in ["skip", "fail", "cancel", "next"] {
+        for id in ["skip", "fail", "silent", "cancel", "next"] {
             say(client, &json!({"type":"input_audio.transcribe","event_id":id,"audio":STANDARD.encode([1u8;2400])}).to_string());
             let (clip, Work::Recognize(pcm, _)) = job(jobs) else {
                 panic!()
@@ -512,22 +516,30 @@ fn independent_clips_preserve_a_buffered_turn_on_an_all_stage_socket() {
                 assert!(clip.cancelled());
                 continue;
             }
-            let failed = id == "fail";
-            clip.send(if failed {
-                ResultPart::Failed
-            } else {
-                ResultPart::Transcript(id.into())
+            clip.send(match id {
+                "fail" => ResultPart::Failed,
+                "silent" => ResultPart::Transcript(String::new(), None),
+                _ => ResultPart::Transcript(id.into(), Some("en".into())),
             });
             let event = hear(client);
             assert_eq!(event["request_id"], id);
             assert!(event["position"].is_null());
-            if failed {
+            if matches!(id, "fail" | "silent") {
                 assert_eq!(
                     event["type"],
                     "conversation.item.input_audio_transcription.failed"
                 );
+                assert_eq!(
+                    event["error"]["code"],
+                    if id == "silent" {
+                        "no_speech"
+                    } else {
+                        "transcription_failed"
+                    }
+                );
             } else {
                 assert_eq!(event["transcript"], id);
+                assert_eq!(event["language"], "en");
             }
         }
         say(
@@ -540,7 +552,7 @@ fn independent_clips_preserve_a_buffered_turn_on_an_all_stage_socket() {
             panic!()
         };
         assert_eq!(pcm, vec![0; 1600]);
-        recognize.send(ResultPart::Transcript("kept".into()));
+        recognize.send(ResultPart::Transcript("kept".into(), None));
         assert_eq!(hear(client)["transcript"], "kept");
         say(client, r#"{"type":"response.create"}"#);
         let (_, Work::Count(prompt)) = job(jobs) else {
@@ -600,7 +612,7 @@ fn a_full_input_queue_still_allows_targeted_cancellation_during_count() {
 }
 
 #[test]
-fn two_proposals_arrive_once_only_in_the_completed_response() {
+fn two_proposals_arrive_once_only_in_the_terminal_response() {
     session([("llm", "Qwen3.5-4B-Q4_K_M")], |client, jobs, _| {
         let tool = json!({"type":"function","name":"last_available","parameters":{
             "type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer"}}}});
@@ -649,6 +661,52 @@ fn two_proposals_arrive_once_only_in_the_completed_response() {
             }
         }
     });
+}
+
+#[test]
+fn a_speech_error_reports_the_stage_with_completed_tool_proposals() {
+    session(
+        [
+            ("llm", "Qwen3.5-4B-Q4_K_M"),
+            ("tts", "pocket-tts:english_2026-10"),
+        ],
+        |client, jobs, _| {
+            say(
+                client,
+                r#"{"type":"response.create","response":{"user_text":"Check.","tools":[{"type":"function","name":"look"}]}}"#,
+            );
+            let (count, Work::Count(_)) = job(jobs) else {
+                panic!()
+            };
+            count.send(ResultPart::Count(Some(15)));
+            let (g, Work::Generate(_)) = job(jobs) else {
+                panic!()
+            };
+            g.send(ResultPart::Text("Checking.".into()));
+            g.send(ResultPart::Finished(Decoded::Calls(vec![(
+                "look".into(),
+                json!({}),
+            )])));
+            let (voice, Work::Speak(..)) = job(jobs) else {
+                panic!()
+            };
+            voice.send(ResultPart::MissingFiles);
+            loop {
+                let event = hear(client);
+                assert_ne!(event["item"]["type"], "function_call");
+                if event["type"] == "response.done" {
+                    let r = &event["response"];
+                    assert_eq!(r["status"], "failed");
+                    assert_eq!(r["status_details"]["error"]["param"], "tts");
+                    assert_eq!(r["status_details"]["error"]["code"], "missing_files");
+                    assert_eq!(r["output"][0]["content"][0]["transcript"], "");
+                    assert_eq!(r["output"][1]["name"], "look");
+                    assert_eq!(r["output"][1]["status"], "completed");
+                    break;
+                }
+            }
+        },
+    );
 }
 
 #[test]

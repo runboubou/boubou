@@ -319,9 +319,10 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
         Transcript {
             item_id,
             text,
+            language,
             position,
         } => send(
-            json!({"type":"conversation.item.input_audio_transcription.completed","item_id":item_id,"content_index":0,"transcript":text,"position":position}),
+            json!({"type":"conversation.item.input_audio_transcription.completed","item_id":item_id,"content_index":0,"transcript":text,"language":language,"position":position}),
         ),
         TranscriptionFailed { item_id, code } => send(
             json!({"type":"conversation.item.input_audio_transcription.failed","item_id":item_id,"content_index":0,"error":failure(code)}),
@@ -415,6 +416,11 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
             let (state, details) = match status {
                 Status::Completed => ("completed", Value::Null),
                 Status::Failed(code) => ("failed", json!({"type":"failed","error":failure(code)})),
+                Status::SpeechFailed(code) => {
+                    let mut error = failure(code);
+                    error["param"] = "tts".into();
+                    ("failed", json!({"type":"failed","error":error}))
+                }
                 Status::Cancelled => (
                     "cancelled",
                     json!({"type":"cancelled","reason":"client_cancelled"}),
@@ -448,12 +454,10 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
                 );
                 output.push(value);
             }
-            if status == Status::Completed {
-                output.extend(calls.into_iter().map(|c| {
-                    json!({"type":"function_call","id":c.id,
-                    "call_id":c.call_id,"name":c.name,"arguments":c.arguments,"status":"completed"})
-                }));
-            }
+            output.extend(calls.into_iter().map(|c| {
+                json!({"type":"function_call","id":c.id,
+                "call_id":c.call_id,"name":c.name,"arguments":c.arguments,"status":"completed"})
+            }));
             let mut reply = response(&info, state);
             reply["status_details"] = details;
             reply["output"] = output.into();

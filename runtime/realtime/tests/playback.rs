@@ -149,7 +149,7 @@ fn a_speaker_unavailable_at_first_output_retains_only_completed_visible_text() {
                 if success {
                     Status::Completed
                 } else {
-                    Status::Failed("inference_failed")
+                    Status::SpeechFailed("inference_failed")
                 },
             );
         }
@@ -244,7 +244,10 @@ fn a_failed_synthesis_drains_its_partial_sentence_unless_the_player_cuts_it() {
         d.finish(&voice, ResultPart::Pcm(vec![1; 12000]));
         d.send(report(&item, Heard::Queued));
         let events = d.finish(&voice, ResultPart::Failed);
-        assert_eq!(done(&events, Status::Failed("inference_failed")), "Alpha");
+        assert_eq!(
+            done(&events, Status::SpeechFailed("inference_failed")),
+            "Alpha"
+        );
         let after = d.session.position();
         d.send(reply(json!({"after":after})));
         let (count, Work::Count(p)) = d.job() else {
@@ -476,6 +479,46 @@ fn every_announced_unplayed_item_accepts_its_own_late_zero() {
             assert_eq!(position.is_none(),private);
             assert!(text.is_empty());
         });
+    }
+}
+
+#[test]
+fn a_failed_or_incomplete_reply_keeps_the_first_sentences_lookahead() {
+    for failure in [
+        ResultPart::Failed,
+        ResultPart::Spoken,
+        ResultPart::Finished(Finish::Length),
+    ] {
+        let d = Driver::new(all());
+        d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+        let (g, _) = d.begin(json!({"user_text":"question"}));
+        d.finish(&g, ResultPart::Text("First. Second".into()));
+        let (first, _) = d.job();
+        let mut frames = d.finish(&first, ResultPart::Pcm(vec![2; 24000]));
+        frames.extend(d.finish(&first, ResultPart::Spoken));
+        let expected = if matches!(failure, ResultPart::Finished(_)) {
+            frames.extend(d.finish(&g, failure));
+            Status::Incomplete
+        } else {
+            d.finish(&g, ResultPart::Finished(Finish::Stop));
+            let (second, _) = d.job();
+            frames.extend(d.finish(&second, failure));
+            Status::SpeechFailed("inference_failed")
+        };
+        one!(frames,Output::Done{status,text,..}=>{
+            assert_eq!(*status,expected);
+            assert_eq!(text,"First.");
+        });
+        assert_eq!(
+            frames
+                .iter()
+                .map(|e| match &e.kind {
+                    Output::Audio { pcm, .. } => pcm.len(),
+                    _ => 0,
+                })
+                .sum::<usize>(),
+            16000
+        );
     }
 }
 

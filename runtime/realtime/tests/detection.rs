@@ -69,7 +69,7 @@ fn voice_activity_does_not_cancel_an_independent_transcription() {
     let (vad, _) = check(&d, VAD.1);
     started(&d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1.])));
     assert!(!a.cancelled());
-    transcript(&d.finish(&a, ResultPart::Transcript("first".into())));
+    transcript(&d.finish(&a, ResultPart::Transcript("first".into(), None)));
     let (b, Work::Recognize(..)) = d.job() else {
         panic!()
     };
@@ -214,7 +214,7 @@ fn clear_manual_commit_and_off_cancel_outstanding_checks_without_replaying_old_a
         d.finish(&turn, ResultPart::Scores(vec![], vec![1.]))
             .is_empty()
     );
-    d.finish(&stt, ResultPart::Transcript("accepted".into()));
+    d.finish(&stt, ResultPart::Transcript("accepted".into(), None));
     d.append(vec![4; WINDOW]);
     let (old, _) = check(&d, VAD.1);
     d.update(json!({"audio":{"input":{"turn_detection":null}}}));
@@ -366,7 +366,7 @@ fn text_between_detector_batches_is_ordered_before_the_second_capture() {
             let (stt, Work::Recognize(..)) = d.job() else {
                 panic!()
             };
-            d.finish(&stt, ResultPart::Transcript("later".into()));
+            d.finish(&stt, ResultPart::Transcript("later".into(), None));
             let (_, p) = d.generate();
             assert_eq!(contents(&p), ["earlier", "later"]);
         } else {
@@ -406,7 +406,7 @@ fn a_late_transcript_cannot_answer_for_a_newer_failed_capture() {
             d.finish(&end, ResultPart::Failed)
         };
         error(&failed);
-        let result = d.finish(&stt, ResultPart::Transcript("first".into()));
+        let result = d.finish(&stt, ResultPart::Transcript("first".into(), None));
         transcript(&result);
         assert_eq!(error(&result).0, failure);
         assert_eq!(result.last().unwrap().request.as_deref(), Some("second"));

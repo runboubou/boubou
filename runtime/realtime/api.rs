@@ -123,6 +123,7 @@ pub enum Output {
     Transcript {
         item_id: String,
         text: String,
+        language: Option<String>,
         position: Option<String>,
     },
     TranscriptionFailed {
@@ -184,6 +185,8 @@ pub struct ReplyInfo {
 pub enum Status {
     Completed,
     Failed(&'static str),
+    /// Speech failed. A completed generation can still supply validated proposals.
+    SpeechFailed(&'static str),
     Cancelled,
     Incomplete,
 }

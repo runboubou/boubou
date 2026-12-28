@@ -26,7 +26,7 @@ pub enum Work {
 #[derive(Debug)]
 pub enum ResultPart {
     Scores(Vec<u8>, Vec<f32>),
-    Transcript(String),
+    Transcript(String, Option<String>),
     Count(Option<usize>),
     Text(String),
     Finished(Decoded),
@@ -168,9 +168,9 @@ impl Jobs {
                                 send(ResultPart::Scores(input, scores))
                             }
                             (Model::Recognition(b), Work::Recognize(pcm, lang)) => {
-                                send(ResultPart::Transcript(
-                                    ops.recognize(b, &pcm, lang.as_deref(), &check)?.0,
-                                ))
+                                let (text, language) =
+                                    ops.recognize(b, &pcm, lang.as_deref(), &check)?;
+                                send(ResultPart::Transcript(text, language))
                             }
                             (Model::Generation(b), Work::Count(prompt)) => {
                                 send(ResultPart::Count(ops.count(b, &prompt, &check)?))

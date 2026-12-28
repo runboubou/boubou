@@ -578,7 +578,7 @@ fn an_unmatched_press_and_an_unused_transcript_expire_without_speaking() {
     let edge = c.sample.unwrap().before + Duration::from_millis(60);
     assert!(c.game.claim_talk_key(Some(edge), edge, None).is_none());
     c.hold(2, 300);
-    c.transcribe("Question.");
+    assert_eq!(c.transcribe("Question.")["state"]["source"], 2);
     c.game
         .binding
         .as_mut()
@@ -588,6 +588,7 @@ fn an_unmatched_press_and_an_unused_transcript_expire_without_speaking() {
         .as_mut()
         .unwrap()
         .1 -= SILENT;
+    assert!(c.step()["state"].get("source").is_none());
     let late =
         c.send(json!({"seq":3,"type":"reply","source":2,"response":{"user_text":"Question."}}));
     assert_eq!(record(&late, 3, "done")["code"], "stale_source");
@@ -680,7 +681,7 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
                 panic!()
             };
             assert_eq!(pcm.len(), samples);
-            job.send(ResultPart::Transcript("heard".into()));
+            job.send(ResultPart::Transcript("heard".into(), None));
             assert_eq!(record(&c.step(), 1, "transcript")["text"], "heard");
         }
         assert!(c.player.jobs.next().is_none());

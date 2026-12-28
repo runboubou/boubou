@@ -30,7 +30,7 @@ impl Pending {
         let user = match record["type"].as_str() {
             Some("reply") => record["response"].get("user_text").is_some(),
             Some("record") => {
-                record.get("user_text").is_some() || Item::may_be_user_input(&record["item"])
+                !record["user_text"].is_null() || Item::may_be_user_input(&record["item"])
             }
             _ => false,
         };
@@ -81,8 +81,17 @@ pub(super) enum Kind {
 
 pub(super) struct Flight {
     pub kind: Kind,
-    pub cancelled: bool,
+    pub cancelled_at: Option<Instant>,
     deadline: Option<Deadline>,
+}
+
+impl Flight {
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        // A cancellation before the deadline stays a cancellation if the
+        // transport only has room for its result later.
+        self.deadline
+            .is_some_and(|d| d.expired(self.cancelled_at.unwrap_or(now)))
+    }
 }
 
 #[derive(Default)]
@@ -109,7 +118,7 @@ impl Requests {
             seq,
             Flight {
                 kind,
-                cancelled: false,
+                cancelled_at: None,
                 deadline,
             },
         );
@@ -118,10 +127,10 @@ impl Requests {
 
     fn cancel(&mut self, session: &Session, seq: u64) -> Result<bool> {
         if let Some(flight) = self.active.get_mut(&seq)
-            && !flight.cancelled
+            && flight.cancelled_at.is_none()
             && !matches!(flight.kind, Kind::Record)
         {
-            flight.cancelled = true;
+            flight.cancelled_at = Some(Instant::now());
             session.send(
                 None,
                 Command::Cancel {
@@ -144,7 +153,7 @@ impl Requests {
     fn background_id(&self) -> Option<u64> {
         self.active
             .iter()
-            .find_map(|(&seq, f)| (f.deadline.is_some() && !f.cancelled).then_some(seq))
+            .find_map(|(&seq, f)| (f.deadline.is_some() && f.cancelled_at.is_none()).then_some(seq))
     }
 }
 
@@ -253,16 +262,14 @@ impl Binding {
         Ok(())
     }
 
-    fn poll(&mut self, host: &mut impl Host) -> Result<()> {
+    fn poll(&mut self, host: &mut impl Host, held: bool) -> Result<()> {
         // Bound a turn of the event loop so a synchronous stream cannot starve input.
         let until = Instant::now() + Duration::from_millis(5);
         loop {
             let room = self.out.queued() < HOST_BYTES;
-            let blocked = self
-                .requests
-                .deferred
-                .as_ref()
-                .is_some_and(|chunk| host.full() || chunk.pcm.len() > crate::playback::AHEAD);
+            let blocked = self.requests.deferred.as_ref().is_some_and(|chunk| {
+                held || host.full() || chunk.pcm.len() > crate::playback::AHEAD
+            });
             let event = if room && blocked {
                 host.session().poll_queued()
             } else {
@@ -271,7 +278,7 @@ impl Binding {
             let Some(event) = event else {
                 break;
             };
-            self.event(host, event, Instant::now())?;
+            self.event(host, event, Instant::now(), held)?;
             if Instant::now() >= until {
                 break;
             }
@@ -287,6 +294,8 @@ impl Binding {
         origin: &MailboxKind,
     ) -> Result<()> {
         let now = Instant::now();
+        // The native capture can close one tick after its grant is withdrawn.
+        let held = held || self.voice.held.is_some();
         if std::mem::take(&mut self.stop) {
             self.cancel_presses(self.cut, now);
             self.interrupt(host, Interrupt::Stop, now)?;
@@ -294,13 +303,13 @@ impl Binding {
         self.refresh_key(now)?;
         self.cancellations(host, now)?;
         self.submit_clip(host.session())?;
-        self.expire(host.session(), now)?;
         let reports = host.check()?;
         self.playback(host, reports, false)?;
+        self.expire(host.session(), Instant::now())?;
         // Read updated settings before interpreting the first operation. Once
         // ready, upstream work always sees revocation before the next delta.
         if self.ready.is_none() {
-            self.poll(host)?;
+            self.poll(host, held)?;
         }
         // An already ready game may explicitly ask while paused. A pause
         // withdraws the recording grant and prevents automatic promotion.
@@ -330,15 +339,15 @@ impl Binding {
                     self.request(host, pending, now)?;
                 }
                 if !self.requests.active.is_empty() {
-                    self.poll(host)?;
+                    self.poll(host, held)?;
                 }
                 if host.full() || now.elapsed() >= Duration::from_millis(5) {
                     break;
                 }
             }
         }
-        self.poll(host)?;
-        if self.requests.audio.len() == 1 && !host.full() {
+        self.poll(host, held)?;
+        if !held && self.requests.audio.len() == 1 && !host.full() {
             self.flush_audio(host)?;
         }
         if self.playing != host.playing() {
@@ -347,11 +356,15 @@ impl Binding {
         }
         if active
             && !held
-            && self.voice.held.is_none()
             && self.voice.clip.is_none()
             && self.requests.active.is_empty()
             && let Some(job) = self.requests.background.pop_front()
         {
+            let now = Instant::now();
+            if job.deadline.expired(now) {
+                self.queue(job.seq, refusal("timeout", "timeout_ms"), now);
+                return Ok(());
+            }
             self.requests.submit(
                 host.session(),
                 job.seq,
@@ -375,11 +388,34 @@ impl Binding {
             }
         }
         if let Some(seq) = self.requests.background_id()
-            && self.requests.active[&seq].deadline.unwrap().expired(now)
+            && self.requests.active[&seq].expired(now)
         {
             self.requests.cancel(session, seq)?;
         }
         Ok(())
+    }
+
+    pub(super) fn new_input(
+        &mut self,
+        host: &mut impl Host,
+        seq: u64,
+        cause: Interrupt,
+        now: Instant,
+    ) -> Result<()> {
+        self.cancel_presses(seq - 1, now);
+        if self.setup.as_ref().unwrap().interrupt_response {
+            return self.interrupt(host, cause, now);
+        }
+        // A fresh question retires an older capture even when replies queue.
+        if self
+            .requests
+            .active
+            .get(&self.foreground)
+            .is_some_and(|f| matches!(f.kind, Kind::Clip { .. }))
+        {
+            self.requests.cancel(host.session(), self.foreground)?;
+        }
+        self.requests.yield_background(host.session())
     }
 
     /// Silence devices first and send final absolute positions before cancelling.
@@ -396,7 +432,7 @@ impl Binding {
         self.dirty = true;
         for flight in self.requests.active.values_mut() {
             if !matches!(flight.kind, Kind::Record) {
-                flight.cancelled = true;
+                flight.cancelled_at.get_or_insert(now);
             }
         }
         if stopped {
@@ -408,15 +444,7 @@ impl Binding {
     }
 
     fn valid_source(&self, source: Option<u64>) -> bool {
-        source.is_none_or(|n| {
-            n > self.cut
-                && self.voice.current(n)
-                && !self
-                    .requests
-                    .active
-                    .iter()
-                    .any(|(&seq, f)| seq > n && matches!(f.kind, Kind::Record))
-        })
+        source.is_none_or(|n| n > self.cut && self.voice.current(n))
     }
 
     fn request(&mut self, host: &mut impl Host, pending: Pending, now: Instant) -> Result<()> {
@@ -480,6 +508,7 @@ impl Binding {
                 {
                     return reject(self, refusal("stale_position", "after"));
                 }
+                self.submitted(seq, item.is_user(), source);
                 self.requests.yield_background(host.session())?;
                 self.requests.submit(
                     host.session(),
@@ -555,15 +584,9 @@ impl Binding {
                     }
                     return Ok(());
                 }
-                if self.voice.held.is_some() && !response.starts_turn() && !private {
-                    return reject(self, refusal("busy", "response"));
-                }
-                if source.is_some() || user {
-                    self.voice.source = None;
-                }
+                self.submitted(seq, user, source);
                 if response.starts_turn() {
-                    self.cancel_presses(seq - 1, now);
-                    self.interrupt(host, Interrupt::Cancel, now)?;
+                    self.new_input(host, seq, Interrupt::Cancel, now)?;
                     self.foreground = seq;
                 } else {
                     self.requests.yield_background(host.session())?;

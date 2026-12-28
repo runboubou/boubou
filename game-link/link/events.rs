@@ -1,5 +1,5 @@
 //! Map session events to replaceable captions, attached device audio, and
-//! durable records. The only actionable call batch is a completed terminal.
+//! durable records. Only a terminal can carry a verified proposal batch.
 use super::*;
 use requests::Kind;
 
@@ -8,10 +8,18 @@ use requests::Kind;
 pub(super) struct Deferred {
     item: String,
     rate: u32,
+    first: bool,
     pub pcm: Vec<i16>,
 }
 
 impl Binding {
+    /// A gap between chunks does not release the speaker. A deferred first
+    /// chunk is the only tracked item that has never reached the device.
+    pub(super) fn has_device_audio(&self) -> bool {
+        let waiting = self.requests.deferred.as_ref().is_some_and(|d| d.first);
+        self.requests.audio.len() > usize::from(waiting)
+    }
+
     pub(super) fn flush_audio(&mut self, host: &mut impl Host) -> Result<()> {
         if let Some(chunk) = self.requests.deferred.take() {
             host.play(&chunk.item, chunk.pcm, chunk.rate)?;
@@ -58,6 +66,9 @@ impl Binding {
             let Some(request) = self.requests.audio.remove(&report.item) else {
                 continue;
             };
+            if report.samples > 0 {
+                self.voice.last_sound = Some(Instant::now());
+            }
             self.playback = match report.status {
                 DeliveryStatus::Failed | DeliveryStatus::TextOnly => "unavailable",
                 DeliveryStatus::Completed | DeliveryStatus::Interrupted => "available",
@@ -98,7 +109,13 @@ impl Binding {
         }
     }
 
-    pub(super) fn event(&mut self, host: &mut impl Host, event: Event, now: Instant) -> Result<()> {
+    pub(super) fn event(
+        &mut self,
+        host: &mut impl Host,
+        event: Event,
+        now: Instant,
+        held: bool,
+    ) -> Result<()> {
         if let Some((seq, report)) = event
             .request
             .as_ref()
@@ -166,27 +183,30 @@ impl Binding {
                 let Some(flight) = self.requests.active.remove(&seq) else {
                     return Ok(());
                 };
-                if flight.cancelled {
+                if flight.expired(now) {
+                    self.queue(seq, refusal("timeout", "timeout_ms"), now);
+                } else if flight.cancelled_at.is_some() {
                     self.cancelled(seq, now);
                 } else {
                     self.queue(seq, protocol::rejection(code, &field, range), now);
                 }
             }
-            Output::Transcript { text, .. } => {
+            Output::Transcript { text, language, .. } => {
                 let Some(flight) = self.requests.active.remove(&seq) else {
                     return Ok(());
                 };
-                if flight.cancelled || seq <= self.cut {
+                if flight.cancelled_at.is_some() || seq <= self.cut {
                     self.cancelled(seq, now);
                 } else {
                     if let Kind::Clip { grant } = flight.kind
                         && Some(grant) == self.voice.grant
+                        && seq > self.voice.last_user
                     {
                         self.voice.source = Some((seq, now));
                     }
                     self.queue(
                         seq,
-                        json!({"type":"transcript","text":text,"position":self.position}),
+                        json!({"type":"transcript","text":text,"language":language,"position":self.position}),
                         now,
                     );
                 }
@@ -205,15 +225,12 @@ impl Binding {
                     .is_some_and(|f| matches!(f.kind, Kind::Record));
                 if explicit {
                     self.requests.active.remove(&seq);
-                    if self.voice.source.is_some_and(|(press, _)| press < seq) {
-                        self.voice.source = None;
-                    }
                 }
                 self.queue(seq,json!({"type":if explicit { "recorded" } else {"input"},"item_id":item.id,"position":position}),now);
             }
             Output::Delta { text, .. } => {
                 if self.requests.active.get(&seq).is_some_and(|f| {
-                    !f.cancelled && matches!(f.kind, Kind::Reply { private: false })
+                    f.cancelled_at.is_none() && matches!(f.kind, Kind::Reply { private: false })
                 }) {
                     if self.caption.as_ref().is_some_and(|c| c.request != seq) {
                         self.caption = None;
@@ -227,18 +244,22 @@ impl Binding {
             Output::Audio {
                 item_id, rate, pcm, ..
             } => {
-                if self.voice.held.is_none()
-                    && self.requests.active.get(&seq).is_some_and(|f| !f.cancelled)
+                if self
+                    .requests
+                    .active
+                    .get(&seq)
+                    .is_some_and(|f| f.cancelled_at.is_none())
                 {
                     let first = self.requests.audio.insert(item_id.clone(), seq).is_none();
                     if let Some(chunk) = &mut self.requests.deferred {
                         debug_assert_eq!(chunk.item, item_id);
                         debug_assert_eq!(chunk.rate, rate);
                         chunk.pcm.extend(pcm);
-                    } else if host.full() || self.requests.audio.len() > 1 {
+                    } else if held || host.full() || self.requests.audio.len() > 1 {
                         self.requests.deferred = Some(Deferred {
                             item: item_id.clone(),
                             rate,
+                            first,
                             pcm,
                         });
                     } else {
@@ -268,7 +289,17 @@ impl Binding {
                 position,
                 ..
             } => {
-                if self.requests.active.remove(&seq).is_none() {
+                let Some(flight) = self.requests.active.remove(&seq) else {
+                    return Ok(());
+                };
+                // Validating a complete proposal batch can cross its deadline.
+                if flight.expired(now) {
+                    self.queue(
+                        seq,
+                        json!({"type":"done","admitted":true,"status":"failed",
+                        "code":"timeout","field":"timeout_ms"}),
+                        now,
+                    );
                     return Ok(());
                 }
                 if self.caption.as_ref().is_some_and(|c| c.request == seq) {
@@ -288,16 +319,21 @@ impl Binding {
                     self.position(position);
                 }
                 let mut result = json!({"type":"done","admitted":true,"position":position,"item_id":item_id,"text":text});
+                if status == Status::Completed || !calls.is_empty() {
+                    result["calls"] = json!(calls);
+                }
                 result["status"] = match status {
-                    Status::Completed => {
-                        result["calls"] = json!(calls);
-                        "completed"
-                    }
+                    Status::Completed => "completed",
                     Status::Cancelled => "cancelled",
                     Status::Incomplete => "incomplete",
-                    Status::Failed(code) => {
+                    Status::Failed(code) | Status::SpeechFailed(code) => {
                         result["code"] = code.into();
-                        result["field"] = "response".into();
+                        result["field"] = if matches!(status, Status::SpeechFailed(_)) {
+                            "tts"
+                        } else {
+                            "response"
+                        }
+                        .into();
                         "failed"
                     }
                 }

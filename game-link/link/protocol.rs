@@ -82,12 +82,6 @@ pub(super) fn reply(
         && (source.is_some()
             || raw["conversation"] != "none"
             || raw
-                .get("tools")
-                .is_some_and(|v| v.as_array().is_none_or(|t| !t.is_empty()))
-            || raw
-                .get("tool_choice")
-                .is_some_and(|v| v != "none" && v != "auto")
-            || raw
                 .get("output_modalities")
                 .is_some_and(|v| *v != json!(["text"])))
     {
@@ -283,6 +277,7 @@ impl Outbox {
         state["voice"] = false.into();
         if state["session"].get("stt").is_some() {
             state["input"] = MAX.into();
+            state["source"] = MAX.into();
             state["armed"] = false.into();
             state["grant"] = "x".repeat(24).into();
             state["mic"] = json!({"request":MAX,"status":"preparing"});

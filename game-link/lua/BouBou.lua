@@ -314,6 +314,7 @@ local function check(frame, last, sent)
     local grant, caption = frame.state.grant, frame.state.caption
     if grant then valid(type(grant) == "string" and #grant <= 64 and grant:find("^[%w_-]+$")) end
     if frame.state.mic then valid(counter(frame.state.mic.request)) end
+    if frame.state.source then valid(counter(frame.state.source) and frame.state.source <= sent) end
     if caption then valid(counter(caption.request) and type(caption.text) == "string") end
     valid(getmetatable(frame.records) == array)
     for _, event in ipairs(frame.records) do
@@ -322,7 +323,9 @@ local function check(frame, last, sent)
         local kind = event.type
         valid(kind == "input" or kind == "done" or kind == "recorded"
             or kind == "transcript" or kind == "playback")
-        if kind == "transcript" then valid(type(event.text) == "string") end
+        if kind == "transcript" then
+            valid(type(event.text) == "string" and (event.language == nil or type(event.language) == "string"))
+        end
         if kind == "done" and event.calls then
             valid(getmetatable(event.calls) == array)
             local ids = {}
@@ -338,6 +341,7 @@ end
 
 function BouBou.open(config, folder)
     local read, writer = files(folder)
+    local queueReplies = config.interrupt_response == false
     local setup, voice = ',"config":' .. json.encode(config), config.stt ~= nil
     local link = { state = { ready = false, status = "setup" } }
     local now, s
@@ -469,7 +473,8 @@ function BouBou.open(config, folder)
         if request.expires and request ~= s.source then return false end
         if request.source and request.source.id <= s.cut then return false end
         if request.kind ~= "press" and request.kind ~= "reply" then return true end
-        return not request.id or (request.id > s.cut and (request.id >= s.foreground or request.background == true))
+        return not request.id or (request.id > s.cut and (request.id >= s.foreground
+            or request.background == true or (queueReplies and request.kind == "reply")))
     end
 
     local function drop(index)
@@ -526,12 +531,18 @@ function BouBou.open(config, folder)
             return
         elseif event.type == "transcript" and request.kind == "press" then
             request.position, request.expires = event.position, now + LOST
-            if request.grant == s.grant then s.source = request end
-            if link.onTranscript then link.onTranscript(request, event.text) end
-        elseif event.type == "done" and link.onDone then
+            if request.grant == s.grant and request.id == link.state.source then s.source = request end
+            if link.onTranscript then link.onTranscript(request, event.text, event.language) end
+        elseif event.type == "done" then
+            local source = request.source
+            if event.status == "refused" and source and source.id == link.state.source
+                and source.grant == s.grant and now < source.expires then
+                s.source = source
+            end
             event.completed = event.status == "completed" and event.admitted == true
-            if not event.completed then event.calls = nil end
-            link.onDone(request, event)
+            local speechFailed = event.status == "failed" and event.field == "tts" and event.admitted == true
+            if not event.completed and not speechFailed then event.calls = nil end
+            if link.onDone then link.onDone(request, event) end
         end
     end
 
@@ -558,7 +569,7 @@ function BouBou.open(config, folder)
             s.host, s.room, s.dirty = host, room(s.load, host, voice), true
         end
         s.peer, s.heard, s.foreground, s.stale = pub, now, foreground, false
-        if s.source and s.source.id < foreground then s.source = nil end
+        if s.source and s.source.id ~= state.source then s.source = nil end
         while s.ack < frame.through do
             s.ack = s.ack + 1
             s.bytes = s.bytes - #s.out[s.ack] - (s.ack < s.sent and 1 or 0)

@@ -115,8 +115,8 @@ pub(crate) struct Matcher {
     last: Option<Sample>,
     cutoff: Option<Instant>,
     reports: VecDeque<Report>,
-    /// The sequence of the last report claimed, until it is taken.
-    claimed: Option<u64>,
+    /// Keep the native edge time even if the game reports the press later.
+    claimed: Option<(u64, Instant)>,
     invalidated: bool,
     /// Two reports matched one press since the last `arm`, for the trace.
     ambiguous: bool,
@@ -156,21 +156,21 @@ impl Matcher {
 
     pub(crate) fn discard(&mut self, seq: u64) {
         self.reports.retain(|r| r.s != seq);
-        if self.claimed == Some(seq) {
+        if self.claimed.is_some_and(|(n, _)| n == seq) {
             self.claimed = None;
         }
     }
 
     pub(crate) fn discard_through(&mut self, through: u64) {
         self.reports.retain(|report| report.s > through);
-        if self.claimed.is_some_and(|seq| seq <= through) {
+        if self.claimed.is_some_and(|(seq, _)| seq <= through) {
             self.claimed = None;
         }
     }
 
-    /// The sequence of the report that the accepted press claimed.
+    /// The report sequence and the start used by the native recorder.
     #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
-    pub(crate) fn take_claimed(&mut self) -> Option<u64> {
+    pub(crate) fn take_claimed(&mut self) -> Option<(u64, Instant)> {
         self.claimed.take()
     }
 
@@ -297,7 +297,7 @@ impl Matcher {
             }
         }
         let report = self.reports.remove(found?)?;
-        self.claimed = Some(report.s);
+        self.claimed = Some((report.s, hi));
         Some(report.at.1.max(hi))
     }
 
@@ -975,7 +975,7 @@ mod tests {
                     && claimed.is_none()
                 {
                     let end = m.claim(lo, at(hi), previous);
-                    claimed = end.map(|end| (end, m.take_claimed().unwrap() == press as u64));
+                    claimed = end.map(|end| (end, m.take_claimed().unwrap().0 == press as u64));
                     if end.is_none() && m.armed() {
                         // The trace says why.
                         let refusal = m.refusal(Some(lo), at(hi), previous);

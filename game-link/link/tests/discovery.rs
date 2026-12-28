@@ -271,6 +271,10 @@ fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loadi
         ),
         (json!({"game":"reader","llm":LLM,"vad":"silero"}), "config"),
         (
+            json!({"game":"reader","llm":LLM,"interrupt_response":1}),
+            "interrupt_response",
+        ),
+        (
             json!({"game":"reader","llm":LLM,"context_budget":{"total_tokens":1}}),
             "context_budget.total_tokens",
         ),

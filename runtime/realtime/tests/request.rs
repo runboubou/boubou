@@ -134,6 +134,30 @@ fn a_private_decision_starts_without_inherited_offers_and_leaves_the_recorded_po
 }
 
 #[test]
+fn private_lines_queue_in_order_regardless_of_unanswered_dialogue() {
+    for pending in [false, true] {
+        let d = Driver::new(all());
+        if pending {
+            d.insert("unrelated");
+        }
+        let position = d.session.position();
+        let line = |s: &str| reply(json!({"conversation":"none","say":s}));
+        created(&d.send(line("One.")));
+        assert!(d.send(line("Two.")).is_empty());
+        for expected in ["One.", "Two."] {
+            let (voice, Work::Speak(_, _, text)) = d.job() else {
+                panic!()
+            };
+            assert_eq!(text, expected);
+            d.finish(&voice, ResultPart::Pcm(vec![1; 2400]));
+            let events = d.finish(&voice, ResultPart::Spoken);
+            assert_eq!(done(&events, Status::Completed), expected);
+        }
+        assert_eq!(d.session.position(), position);
+    }
+}
+
+#[test]
 fn an_isolated_line_uses_the_selected_voice_without_the_dialogue_language() {
     let d = Driver::new(all());
     d.update(json!({"reply_language":"zh","output_modalities":["text"],"audio":{"output":{"voice":"marius"}}}));
@@ -214,7 +238,7 @@ fn a_standalone_clip_never_commits_or_answers_and_cancellation_discards_late_res
         assert_eq!(error(&events).0, "transcription_cancelled");
         assert!(old.cancelled());
         assert!(
-            d.finish(&old, ResultPart::Transcript("late".into()))
+            d.finish(&old, ResultPart::Transcript("late".into(), None))
                 .is_empty()
         );
         d.submit("clip", Command::Transcribe(vec![1; 16000]));
@@ -223,7 +247,7 @@ fn a_standalone_clip_never_commits_or_answers_and_cancellation_discards_late_res
         };
         assert_eq!(pcm.len(), 16000);
         assert_eq!(hint.as_deref(), Some("en"));
-        let events = d.finish(&stt, ResultPart::Transcript("just words".into()));
+        let events = d.finish(&stt, ResultPart::Transcript("just words".into(), None));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].request.as_deref(), Some("clip"));
         one!(events, Output::Transcript{text,position:None,..}=>assert_eq!(text,"just words"));
@@ -274,7 +298,7 @@ fn missing_stages_are_checked_per_request_and_captions_have_no_speech_limit() {
     assert_eq!(line, text);
     done(
         &d.finish(&voice, ResultPart::MissingFiles),
-        Status::Failed("missing_files"),
+        Status::SpeechFailed("missing_files"),
     );
     assert!(d.session.0.borrow().history.items.is_empty());
     d.idle();

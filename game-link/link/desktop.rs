@@ -8,6 +8,7 @@ pub(super) struct Setup {
     pub game: String,
     pub models: Selection,
     pub update: Option<Update>,
+    pub interrupt_response: bool,
 }
 
 impl Setup {
@@ -29,6 +30,7 @@ impl Setup {
         let mut stages = Vec::new();
         let mut settings = json!({});
         let mut language = None;
+        let mut interrupt_response = true;
         for (name, value) in fields {
             match name.as_str() {
                 "stt" | "llm" | "tts" | "stt_backend" | "llm_backend" | "tts_backend" | "voice" => {
@@ -38,6 +40,9 @@ impl Setup {
                     stages.push((name, id));
                 }
                 "language" => language = Some(value),
+                "interrupt_response" => {
+                    interrupt_response = value.as_bool().ok_or_else(|| invalid(&name))?
+                }
                 "instructions" | "context_budget" | "max_output_tokens" | "temperature"
                 | "top_p" | "reply_language" | "truncation" | "output_modalities" => {
                     settings[name] = value
@@ -78,6 +83,7 @@ impl Setup {
             game,
             models,
             update: Some(update),
+            interrupt_response,
         })
     }
 }

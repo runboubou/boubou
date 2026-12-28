@@ -266,8 +266,9 @@ characters.
   result cannot fit the 4 MiB write buffer, expect `result_too_large`
   with no calls. Earlier input can still be committed.
 - **Handle a busy session.** A question in `user_text` or a complete `input`
-  waits its turn. While a reply is being generated or synthesized, a supplied
-  line or a continuation can be refused with `conversation_already_has_active_response`.
+  waits its turn. So does a supplied line with `conversation: "none"`.
+  During generation or synthesis, a guarded line or continuation can be
+  refused with `conversation_already_has_active_response`.
   Queued playback does not block them. After a failed or refused question,
   send new words. A bare `response.create` never falls back to an older question.
   Queued requests keep their settings. An automatic reply rechecks the
@@ -278,7 +279,8 @@ characters.
 - **Transcribe a single clip.** Send `input_audio.transcribe` with an `event_id`
   and `audio` containing 32 ms to 30 seconds of base64 mono PCM16, little-endian
   at the session input rate. Expect `conversation.item.input_audio_transcription.completed`
-  with `transcript` and the matching `request_id`, or a failure. This skips
+  with `transcript`, the matching `request_id` and `language` (null when
+  unreported). An empty recognition fails with `no_speech`. This skips
   turn detection and leaves a buffered turn and the conversation untouched.
   Even with all three models loaded, the app decides whether to reply.
 - **Listen continuously.** Send `input_audio_buffer.append` events with
@@ -323,16 +325,20 @@ characters.
   Without a report BouBou estimates playback time. Within a sentence,
   the last whole word is an estimate. Committed user
   input survives cancellation. Once a spoken reply is being prepared,
-  stopping it before hearing a word adds a cancellation note to the next
-  question. A direct retry skips the note. A stop while input is still
+  stopping it before hearing a word adds an English user-role note to the
+  prompt before the next question. The note is not a recorded message.
+  A direct retry skips the note. A stop while input is still
   being recognized prevents a reply without marking that input cancelled.
   Use `stopped: false` to cancel without marking the request. This is the
   default while the user is speaking.
 - **Use tools.** Supply function definitions in `session.tools` or with one
   response. Set `tool_choice` to `"auto"`, `"none"`, `"required"` or a named
-  function. Calls arrive once, together, in `response.output` of a completed
-  `response.done`. They are proposals. Check each one against the current
-  state before acting. BouBou needs no result and starts no follow-up.
+  function. Read completed `function_call` items only in `response.output`
+  of `response.done`. A successful generation can return the whole verified
+  batch even if synthesis fails (`status: "failed"`,
+  `status_details.error.param: "tts"`). Cancellation, incomplete generation
+  and an invalid call leave no proposals. Check each proposal against the
+  current state before acting. BouBou needs no result and starts no follow-up.
   To share an outcome, put the whole exchange in `context` or `input`, or
   record it with `conversation.item.create`. List every call, then one output
   per `call_id`. History keeps, trims and deletes the exchange as one item.
@@ -414,6 +420,7 @@ function link.onTranscript(press, words)
 end
 
 function link.onDone(request, result)
+    -- This app requires a successful reply before considering any action.
     if not result.completed then return end
     for _, call in ipairs(result.calls or {}) do
         if link.current(request) and app.allows(request.state, call) then
@@ -440,8 +447,9 @@ recognition, `instructions`, `context_budget`, `max_output_tokens`,
 `temperature`, `top_p`, `truncation`, `reply_language` and
 `output_modalities`, with the same meanings as in Realtime.
 
-Wait for `link.state.ready`. `state.session` then confirms the selection and
-settings. Until then, `state.status` reports `setup`, `loading`, `busy`,
+Wait for `link.state.ready`. `state.session` then confirms the requested models
+and effective parameters without echoing prompts or tools. Until then,
+`state.status` reports `setup`, `loading`, `busy`,
 `waiting_for_memory`, `missing_files`, `paused` or `failed`. A refused
 configuration has a `code` and `field`. To change the selection, replace
 the link with a new one.
@@ -461,13 +469,20 @@ its `request` and `status`. Check `state.playback` separately. A provisional
 | `link.stop()` | Silence output and cancel earlier presses and replies. Recorded input stays. |
 
 `reply`, `say` and `record` return a request, or `nil` and an error code.
-Use `BouBou.json.array()` for an empty list in a schema. An accepted press or a question
-without `after` interrupts the current reply.
+Use `BouBou.json.array()` for an empty list in a schema. By default a matched
+press interrupts immediately, even if recognition later finds no speech.
+An unguarded `user_text` interrupts after settings validation, before token
+counting. Set `interrupt_response = false` at open to queue questions instead.
+A hold that overlaps device playback then returns `busy` on `playback`, even
+if playback ends before key verification. A gap between chunks of one
+item still counts as playback. During capture, new audio waits for release.
 
 - `onDone(request, result)` reports how a request ended, including refusals
-  and presses without words. Use `calls` only if `result.completed` is true.
-  Otherwise check `status`, `code` and `field`. Stopped and superseded
-  requests do not call it.
+  and presses without words. Check `status`, `code` and `field`. As on
+  WebSocket, a synthesis failure (`status == "failed"`, `field == "tts"`)
+  can carry verified `calls` even though `completed` is false. Decide whether
+  the action needs speech or confirmed playback. The example skips failures.
+  Stopped and superseded requests do not call it.
 - `onPlayback(event)` gives the final `status` and an estimated `text` prefix,
   even after a stop. When `text` is absent, check `code` and `field`.
   `onInput` and `onRecorded` confirm conversation input.
@@ -479,9 +494,12 @@ cannot undo an action. No result is owed to BouBou. Include fresh facts or a
 [complete exchange](#speech-tools-and-history) in the next request if useful.
 
 For a private decision, send `conversation = "none"` with `input`. Add
-`background = true` for text without tools that can wait until the session is
-idle. It has 30 seconds including the wait, or `timeout_ms`. Once it is
-running, a press or foreground request cancels it without a retry.
+`background = true` for an idle text request. It can offer tools. It cannot
+consume a press, change dialogue or play audio. Its deadline (30 seconds or
+`timeout_ms`) covers queueing through terminal validation. Expiry returns
+`timeout` on `timeout_ms`. Foreground work can cancel it without retry.
+Recheck freshness in the callback. To speak an
+accepted result, submit a separate `say`.
 
 ### Hold to talk
 
@@ -490,9 +508,12 @@ as `{ key = scanCode }` or `{ mouse = 1 }` to `{ mouse = 5 }`. Add 128 to the
 scan code of an extended key. Wait for `state.armed`. The last argument to
 `tick` runs at the press and its result becomes `press.state`.
 
-Release to submit the audio. The transcript stays out of the conversation and
-authorizes nothing. Ignore it, or pass the press once as `source` to `reply`,
-`say` or `record` within five seconds.
+Release to submit the audio. `onTranscript(press, words, language)` gets the
+language when the recognizer reports one. Silence can end in `no_speech`.
+The transcript stays out of the conversation and authorizes nothing. Ignore
+it or, while `link.current(press)` holds, pass it once as `source` to `reply`,
+`say` or `record` within five seconds. A newer question retires an older
+source even with `after`. Recording a tool exchange alone leaves it intact.
 
 If the key is still down at 30 seconds, Windows submits
 the bounded recording and macOS discards it. Release before starting another
@@ -533,6 +554,8 @@ line of ASCII JSON ending in a newline. Start it with `v`, `load`, `pub` and
    from 0 at first and after every pause or key change. Echo `state.grant`
    and wait for `state.armed`. A `press` carries `key`, `grant` and the times of
    the last frame up (`up`) and first frame down (`at`) in Unix milliseconds.
+   A transcript can arrive after a newer input. Return a press as `source`
+   only while its sequence matches `state.source` and the grant still holds.
 
 The app file can hold 4 MiB and the host file 128 KiB. A result too large
 for the host file fails with `result_too_large` and no calls. See the

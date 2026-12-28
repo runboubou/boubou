@@ -145,6 +145,41 @@ fn real_lua_consumes_the_unicode_terminal_once_and_reopens_after_host_loss() {
 
 #[test]
 #[ignore = "requires Lua 5.1"]
+fn lua_keeps_a_verified_proposal_without_claiming_speech_succeeded() {
+    let (mut lua, mut player) = Lua::open("all");
+    lua.command("tool Check.");
+    lua.host(&mut player);
+    let (count, Work::Count(_)) = player.job() else {
+        panic!()
+    };
+    count.send(ResultPart::Count(Some(12)));
+    lua.host(&mut player);
+    let (g, Work::Generate(_)) = player.job() else {
+        panic!()
+    };
+    g.send(ResultPart::Text("Checking now. One moment.".into()));
+    lua.host(&mut player);
+    let (voice, Work::Speak(..)) = player.job() else {
+        panic!()
+    };
+    voice.send(ResultPart::Failed);
+    lua.host(&mut player);
+    g.send(ResultPart::Finished(Decoded::Calls(vec![(
+        "look".into(),
+        json!({}),
+    )])));
+    lua.host(&mut player);
+    let app = lua.tick(260);
+    let event = &app["events"][1];
+    assert_eq!(event["status"], "failed");
+    assert_eq!(event["field"], "tts");
+    assert_eq!(event["completed"], false);
+    assert_eq!(event["calls"][0]["name"], "look");
+    assert_eq!(lua.tick(400)["events"], json!([]));
+}
+
+#[test]
+#[ignore = "requires Lua 5.1"]
 fn supplied_line_uses_the_open_position_and_stop_preserves_the_correction() {
     let (mut lua, mut player) = Lua::open("tts");
     let position = read(&lua.game)["state"]["position"].clone();
@@ -205,11 +240,12 @@ fn held_speech_is_standalone_until_the_app_returns_an_eligible_source() {
         let (job, Work::Recognize(..)) = player.job() else {
             panic!()
         };
-        job.send(ResultPart::Transcript("Hello.".into()));
+        job.send(ResultPart::Transcript("Hello.".into(), Some("en".into())));
         let host = lua.host(&mut player);
         assert_eq!(record(&host, 1, "transcript")["text"], "Hello.");
         let app = lua.tick(300);
         assert_eq!(app["events"][0]["text"], "Hello.");
+        assert_eq!(app["events"][0]["language"], "en");
         assert_eq!(lua.app()["through"], 1);
         assert!(player.jobs.next().is_none());
         if mode == "stt" {
@@ -220,6 +256,41 @@ fn held_speech_is_standalone_until_the_app_returns_an_eligible_source() {
             assert!(matches!(player.job().1, Work::Count(_)));
         }
     }
+}
+
+#[test]
+#[ignore = "requires Lua 5.1"]
+fn queued_questions_keep_both_replies_and_the_first_caption() {
+    let (mut lua, mut player) = Lua::open("queue");
+    lua.command("ask First?");
+    lua.host(&mut player);
+    lua.command("ask Second?");
+    lua.host(&mut player);
+    for words in ["One.", "Two."] {
+        let (count, Work::Count(prompt)) = player.job() else {
+            panic!()
+        };
+        assert!(!count.cancelled());
+        if words == "Two." {
+            assert_eq!(prompt.messages[1]["content"], "One.");
+            assert_eq!(prompt.messages[2]["content"], "Second?");
+        }
+        count.send(ResultPart::Count(Some(10)));
+        lua.host(&mut player);
+        let (answer, Work::Generate(_)) = player.job() else {
+            panic!()
+        };
+        answer.send(ResultPart::Text(words.into()));
+        lua.host(&mut player);
+        if words == "One." {
+            assert_eq!(lua.tick(220)["state"]["caption"]["text"], words);
+        }
+        answer.send(ResultPart::Finished(Decoded::Stop));
+        lua.host(&mut player);
+    }
+    let result = lua.tick(390);
+    assert_eq!(result["events"][0]["text"], "One.");
+    assert_eq!(result["events"][2]["text"], "Two.");
 }
 
 #[test]

@@ -32,7 +32,7 @@ fn manual_limits_apply_to_one_turn_and_failed_audio_cannot_authorize_a_reply() {
         d.idle();
         committed(&commit(&d, good));
         let id = recognition(&d, good);
-        d.finish(&id, ResultPart::Transcript("continue".into()));
+        d.finish(&id, ResultPart::Transcript("continue".into(), None));
         d.idle();
     }
     let (_, p) = d.begin(json!({}));
@@ -60,7 +60,7 @@ fn broken_wire_audio_cannot_use_the_previous_transcript_or_a_partial_turn() {
             commit(&d, 512);
         }
         d.send(reply(json!({})));
-        let events = d.finish(&first, ResultPart::Transcript("earlier".into()));
+        let events = d.finish(&first, ResultPart::Transcript("earlier".into(), None));
         let errors: Vec<_> = events
             .iter()
             .filter(|e| matches!(e.kind, Output::Refused { .. }))
@@ -73,7 +73,7 @@ fn broken_wire_audio_cannot_use_the_previous_transcript_or_a_partial_turn() {
         d.idle();
         committed(&commit(&d, 512));
         let fresh = recognition(&d, 512);
-        d.finish(&fresh, ResultPart::Transcript("fresh".into()));
+        d.finish(&fresh, ResultPart::Transcript("fresh".into(), None));
         let (_, p) = d.begin(json!({}));
         assert_eq!(contents(&p), ["earlier", "fresh"]);
     }
@@ -91,7 +91,7 @@ fn cancel_before_recognition_preserves_public_input_but_starts_no_reply() {
     d.send(update(
         json!({"audio":{"input":{"turn_detection":{"type":"server_vad"}}}}),
     ));
-    let events = d.finish(&id, ResultPart::Transcript("keep this".into()));
+    let events = d.finish(&id, ResultPart::Transcript("keep this".into(), None));
     transcript(&events);
     updated(&events);
     d.idle();
@@ -141,7 +141,7 @@ fn a_stop_after_a_guarded_commit_leaves_the_committed_input_intact() {
     let job = recognition(&d, 512);
     d.send(reply(json!({})));
     d.send(stop(true));
-    transcript(&d.finish(&job, ResultPart::Transcript("question".into())));
+    transcript(&d.finish(&job, ResultPart::Transcript("question".into(), None)));
     d.idle();
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["question"]);
@@ -164,7 +164,7 @@ fn a_commit_queued_behind_an_update_precedes_create_and_recovers_after_failure()
     commit(&d, 768);
     let id = recognition(&d, 512);
     d.send(reply(json!({})));
-    d.finish(&id, ResultPart::Transcript("fresh".into()));
+    d.finish(&id, ResultPart::Transcript("fresh".into(), None));
     let (_, p) = d.generate();
     assert_eq!(contents(&p), ["fresh"]);
 }
@@ -179,9 +179,9 @@ fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply
     drop(s);
     d.take();
     let first = recognition(&d, 512);
-    d.finish(&first, ResultPart::Transcript("first".into()));
+    d.finish(&first, ResultPart::Transcript("first".into(), None));
     let second = recognition(&d, 768);
-    d.finish(&second, ResultPart::Transcript("second".into()));
+    d.finish(&second, ResultPart::Transcript("second".into(), None));
     let (_, p) = d.generate();
     assert_eq!(contents(&p), ["first", "second"]);
     d.idle();
@@ -200,7 +200,7 @@ fn a_new_transcript_ends_the_previous_pause_before_the_next_stop() {
     commit(&d, 512);
     d.finish(
         &recognition(&d, 512),
-        ResultPart::Transcript("second".into()),
+        ResultPart::Transcript("second".into(), None),
     );
     d.begin(json!({}));
     done(&d.cancel(), Status::Cancelled);
@@ -221,7 +221,7 @@ fn non_interrupting_endpoint_waits_for_old_reply_instead_of_losing_the_new_turn(
     d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
     d.take();
     let id = recognition(&d, 512);
-    d.finish(&id, ResultPart::Transcript("second".into()));
+    d.finish(&id, ResultPart::Transcript("second".into(), None));
     d.session
         .0
         .borrow_mut()
@@ -237,7 +237,7 @@ fn non_interrupting_endpoint_waits_for_old_reply_instead_of_losing_the_new_turn(
     let (second, p) = d.generate();
     assert_eq!(contents(&p), ["first", "one", "second"]);
     let id = recognition(&d, 1024);
-    d.finish(&id, ResultPart::Transcript("third".into()));
+    d.finish(&id, ResultPart::Transcript("third".into(), None));
     d.finish(&second, ResultPart::Text("two".into()));
     done(
         &d.finish(&second, ResultPart::Finished(Finish::Stop)),
@@ -346,7 +346,7 @@ fn failed_automatic_detection_does_not_block_a_committed_question_or_isolated_wo
     d.insert("typed");
     d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
     let id = recognition(&d, 512);
-    transcription_failed(&d.finish(&id, ResultPart::Transcript(String::new())));
+    transcription_failed(&d.finish(&id, ResultPart::Transcript(String::new(), None)));
     d.idle();
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["typed"]);
@@ -366,7 +366,7 @@ fn cancelling_one_response_keeps_the_next_non_interrupting_utterance() {
     let rid = d.session.0.borrow().reply.as_ref().unwrap().info.id.clone();
     d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
     let id = recognition(&d, 512);
-    d.finish(&id, ResultPart::Transcript("next".into()));
+    d.finish(&id, ResultPart::Transcript("next".into(), None));
     done(
         &d.send(Command::Cancel {
             target: Some(Target::Response(rid)),
@@ -460,7 +460,7 @@ fn a_client_cancelling_during_speech_can_distinguish_a_stop_from_a_continuation(
         );
         d.send(Command::Commit { after: None });
         let id = recognition(&d, 512);
-        d.finish(&id, ResultPart::Transcript("second".into()));
+        d.finish(&id, ResultPart::Transcript("second".into(), None));
         let (_, p) = d.begin(json!({}));
         let messages = contents(&p);
         assert_eq!(messages.len(), if stopped { 3 } else { 2 });
@@ -480,7 +480,7 @@ fn a_false_barge_in_does_not_mark_a_user_request_as_cancelled() {
         panic!()
     };
     d.cancel();
-    d.finish(&id, ResultPart::Transcript(String::new()));
+    d.finish(&id, ResultPart::Transcript(String::new(), None));
     d.idle();
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["still valid"]);
@@ -502,7 +502,7 @@ fn a_queued_reply_cannot_reuse_the_previous_question_when_vad_transcription_fail
             panic!()
         };
         d.send(reply(json!({})));
-        let events = d.finish(&id, ResultPart::Transcript(String::new()));
+        let events = d.finish(&id, ResultPart::Transcript(String::new(), None));
         transcription_failed(&events);
         assert_eq!(error(&events).0, "input_audio_transcription_failed");
         d.idle();
@@ -536,7 +536,7 @@ fn passive_speech_cannot_authorize_a_pending_reply_to_refused_text() {
     let (id, Work::Recognize(_, _)) = d.job() else {
         panic!()
     };
-    d.finish(&id, ResultPart::Transcript("new speech".into()));
+    d.finish(&id, ResultPart::Transcript("new speech".into(), None));
     d.idle();
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["new speech"]);
@@ -587,7 +587,10 @@ fn a_full_conversation_makes_room_for_speech_only_by_dropping_complete_turns() {
     let next = "n".repeat(512);
     let hear = || {
         commit(&d, 512);
-        d.finish(&recognition(&d, 512), ResultPart::Transcript(next.clone()))
+        d.finish(
+            &recognition(&d, 512),
+            ResultPart::Transcript(next.clone(), None),
+        )
     };
     let events = hear();
     transcription_failed(&events);
@@ -625,7 +628,10 @@ fn rejecting_a_whole_spoken_turn_allows_the_next_short_utterance() {
     let d = Driver::new(all());
     let hear = |text: &str| {
         d.session.0.borrow_mut().commit(vec![0; 512], true).unwrap();
-        d.finish(&recognition(&d, 512), ResultPart::Transcript(text.into()));
+        d.finish(
+            &recognition(&d, 512),
+            ResultPart::Transcript(text.into(), None),
+        );
     };
     hear("oversized");
     let failure = d.count(CONTEXT as usize);
@@ -712,7 +718,7 @@ fn automatic_response_includes_edits_received_before_the_final_transcript() {
     d.take();
     let stt = recognition(&d, 512);
     d.send(update(json!({"instructions":"latest"})));
-    d.finish(&stt, ResultPart::Transcript("question".into()));
+    d.finish(&stt, ResultPart::Transcript("question".into(), None));
     updated(&d.count(17));
     let (_, prompt) = d.generate();
     assert_eq!(contents(&prompt), ["latest", "question"]);
@@ -735,7 +741,7 @@ fn pending_transcription_reserves_its_announced_item_id() {
     let result = d.count(13);
     assert_eq!(error(&result).0, "invalid_conversation_item");
     let job = recognition(&d, 512);
-    d.finish(&job, ResultPart::Transcript("heard".into()));
+    d.finish(&job, ResultPart::Transcript("heard".into(), None));
     let (_, p) = d.begin(json!({}));
     assert_eq!(contents(&p), ["new", "heard"]);
 }
@@ -802,7 +808,7 @@ fn an_empty_passive_detection_is_distinct_from_a_failed_recognizer() {
             if failed {
                 ResultPart::Failed
             } else {
-                ResultPart::Transcript(String::new())
+                ResultPart::Transcript(String::new(), None)
             },
         );
         transcription_failed(&answer);
@@ -834,7 +840,7 @@ fn a_guarded_request_does_not_bind_to_an_empty_detection() {
         json!({"after":d.session.position(),"say":"UI","output_modalities":["audio"],
         "audio":{"output":{"voice":"invalid"}}}),
     ));
-    let events = d.finish(&stt, ResultPart::Transcript(String::new()));
+    let events = d.finish(&stt, ResultPart::Transcript(String::new(), None));
     transcription_failed(&events);
     error(&events);
     let (_, p) = d.begin(json!({}));
@@ -858,7 +864,7 @@ fn automatic_generation_and_interruption_are_independent() {
         let (stt, Work::Recognize(..)) = d.job() else {
             panic!()
         };
-        transcript(&d.finish(&stt, ResultPart::Transcript("latest".into())));
+        transcript(&d.finish(&stt, ResultPart::Transcript("latest".into(), None)));
         if !interrupt {
             d.idle();
             d.finish(&g, ResultPart::Text("earlier".into()));
@@ -886,7 +892,7 @@ fn explicit_stop_marks_a_committed_automatic_question_waiting_on_new_offers() {
     let d = Driver::new(all());
     d.session.0.borrow_mut().commit(vec![1; 512], true).unwrap();
     let stt = recognition(&d, 512);
-    d.finish(&stt, ResultPart::Transcript("question".into()));
+    d.finish(&stt, ResultPart::Transcript("question".into(), None));
     let (count, _) = d.job();
     d.send(update(
         json!({"tools":[{"type":"function","name":"offer"}]}),
@@ -920,7 +926,7 @@ fn idle_detection_without_a_dialogue_write_preserves_the_position() {
             models.llm.is_some()
         );
         let job = recognition(&d, 512);
-        let events = d.finish(&job, ResultPart::Transcript("words".into()));
+        let events = d.finish(&job, ResultPart::Transcript("words".into(), None));
         assert_eq!(
             one!(events,Output::Transcript{position,..}=>position.is_some()),
             models.llm.is_some()
@@ -966,7 +972,7 @@ fn a_refused_clip_neither_erases_a_pending_commit_nor_leaks_into_the_next() {
             panic!()
         };
         assert_eq!(pcm, vec![1; 512]);
-        d.finish(&job, ResultPart::Transcript("first".into()));
+        d.finish(&job, ResultPart::Transcript("first".into(), None));
         assert_eq!(error(&d.send(reply(json!({})))).1, "input");
         if failure == "append" {
             assert_eq!(

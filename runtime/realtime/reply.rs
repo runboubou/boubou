@@ -15,6 +15,7 @@ pub(super) struct Reply {
     pub turn: Option<u64>,
     generation: Option<Ticket>,
     pub synthesis: Option<Ticket>,
+    speech_error: Option<&'static str>,
     finish: Option<Finish>,
     leading: String,
     pub text: String,
@@ -23,7 +24,9 @@ pub(super) struct Reply {
     boundary: Sentence,
     pub playback: Playback,
     convert: Downsample,
-    pub heard: Option<Heard>,
+    // Keep the exact frame count at receipt. A rounded full-drain report
+    // must never claim samples emitted after it arrived.
+    pub heard: Option<(Heard, usize)>,
     pub caption_receipt: Option<String>,
 }
 
@@ -54,6 +57,7 @@ impl Reply {
             turn,
             generation: None,
             synthesis: None,
+            speech_error: None,
             finish: None,
             leading: String::new(),
             text: String::new(),
@@ -92,7 +96,7 @@ impl Reply {
     }
 
     fn stage(&mut self, state: &State) -> Result<(), Status> {
-        while self.settings.audio && self.synthesis.is_none() {
+        while self.settings.audio && self.synthesis.is_none() && self.speech_error.is_none() {
             let remaining = &self.text[self.sent..];
             let Some(len) = self.boundary.next(remaining, self.finish.is_some()) else {
                 return Ok(());
@@ -118,16 +122,15 @@ impl Reply {
                     spoken.push_str(sentence);
                 }
             } else {
-                self.synthesis = Some(
-                    state
-                        .jobs
-                        .submit(Work::Speak(
-                            self.settings.voice.unwrap(),
-                            self.settings.reply_language.map(|(code, _)| code),
-                            sentence.trim().into(),
-                        ))
-                        .map_err(|_| Status::Failed("inference_failed"))?,
-                );
+                let Ok(ticket) = state.jobs.submit(Work::Speak(
+                    self.settings.voice.unwrap(),
+                    self.settings.reply_language.map(|(code, _)| code),
+                    sentence.trim().into(),
+                )) else {
+                    self.speech_error = Some("inference_failed");
+                    break;
+                };
+                self.synthesis = Some(ticket);
                 // A heading containing only symbols consumes no speech
                 // job. Keep it with the first sentence for a full drain.
                 let source = if self.playback.sentences.is_empty() {
@@ -319,7 +322,7 @@ impl State {
         );
     }
 
-    pub(super) fn progress(&mut self, mut r: Reply, part: ResultPart) {
+    pub(super) fn progress(&mut self, mut r: Reply, source: &Arc<AtomicBool>, part: ResultPart) {
         match part {
             ResultPart::Text(delta) => {
                 if r.text.len() + r.leading.len() + delta.len() > crate::generation::MAX_PROMPT {
@@ -357,8 +360,17 @@ impl State {
                 self.audio_delta(&mut r, converted);
             }
             ResultPart::Spoken => {
-                r.synthesis = None;
-                r.playback.sentences.last_mut().unwrap().1 = r.convert.boundary(r.playback.samples);
+                let end = r.convert.boundary(r.playback.samples);
+                let before = r.playback.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
+                if end == before {
+                    r.speech_error = Some("inference_failed");
+                } else {
+                    r.synthesis = None;
+                    r.playback.sentences.last_mut().unwrap().1 = end;
+                }
+            }
+            other if r.synthesis.as_ref().is_some_and(|t| t.owns(source)) => {
+                r.speech_error = Some(other.failure());
             }
             other => {
                 self.finish(r, Status::Failed(other.failure()), vec![]);
@@ -369,21 +381,35 @@ impl State {
             self.finish(r, status, vec![]);
             return;
         }
-        if r.ready() && r.settings.audio {
+        if r.settings.audio && (r.ready() || r.speech_error.is_some()) {
+            // Drain the resampler before estimating an unfinished sentence.
+            // Its lookahead can still include the end of the previous one.
             let tail = r.convert.finish();
             self.audio_delta(&mut r, tail);
-            if let Some(last) = r.playback.sentences.last_mut() {
+            if r.synthesis.take().is_some() {
+                r.playback.unfinished();
+            } else if r.speech_error.is_none()
+                && let Some(last) = r.playback.sentences.last_mut()
+            {
                 last.1 = r.playback.samples;
             }
+        }
+        // Only keep a running generation if it can still propose tools.
+        if let Some(code) = r.speech_error
+            && (r.settings.tools.is_empty() || r.settings.choice == "none")
+        {
+            self.finish(r, Status::SpeechFailed(code), vec![]);
+            return;
         }
         self.reply = Some(r);
     }
 
     pub(super) fn complete(&mut self, mut r: Reply) {
-        if r.settings.audio && !r.text.is_empty() && r.playback.samples == 0 {
-            self.finish(r, Status::Failed("inference_failed"), vec![]);
-            return;
-        }
+        // The player may have switched to captions while generation was running.
+        let status = match r.speech_error {
+            Some(code) if r.settings.audio => Status::SpeechFailed(code),
+            _ => Status::Completed,
+        };
         let calls = match r.finish.take().unwrap() {
             Finish::Calls(calls) => calls
                 .into_iter()
@@ -400,7 +426,7 @@ impl State {
             Finish::Stop => vec![],
             _ => unreachable!("rejected before synthesis"),
         };
-        self.finish(r, Status::Completed, calls);
+        self.finish(r, status, calls);
     }
 
     fn output_room(&mut self, bytes: usize, source: usize, reply: &Reply) -> Option<usize> {
@@ -427,6 +453,12 @@ impl State {
     }
 
     pub(super) fn finish(&mut self, mut r: Reply, mut status: Status, mut calls: Vec<Call>) {
+        // Generation can end before speech reaches its normal drain point.
+        // An explicit cut must never enqueue another sample.
+        if r.settings.audio && matches!(status, Status::Incomplete | Status::Failed(_)) {
+            let tail = r.convert.finish();
+            self.audio_delta(&mut r, tail);
+        }
         let has_item = !r.text.is_empty();
         let spoken = r.settings.audio && r.playback.samples > 0;
         if spoken && status != Status::Completed {
@@ -453,8 +485,7 @@ impl State {
                 let frames = if status == Status::Cancelled || r.heard.is_some() {
                     let heard = r
                         .heard
-                        .and_then(|h| r.playback.offset(h))
-                        .map_or_else(|| r.playback.elapsed(Instant::now()), |(n, _)| n);
+                        .map_or_else(|| r.playback.elapsed(Instant::now()), |(_, n)| n);
                     r.playback.until = None;
                     heard
                 } else {
@@ -470,7 +501,7 @@ impl State {
                 // sample was delivered. Keep no unspoken source text.
                 r.playback.sentences = Vec::new();
             }
-        } else if status != Status::Completed && !matches!(r.heard, Some(Heard::TextOnly)) {
+        } else if status != Status::Completed && !matches!(r.heard, Some((Heard::TextOnly, _))) {
             r.text.truncate(r.sent);
         }
 
@@ -481,7 +512,7 @@ impl State {
             self.history.stop_request(turn);
         }
         let correctable =
-            has_item && r.settings.audio && !matches!(r.heard, Some(Heard::Samples(_)));
+            has_item && r.settings.audio && !matches!(r.heard, Some((Heard::Samples(_), _)));
         let source = if correctable { r.playback.bytes() } else { 0 };
         let mut skip = 0;
         if bytes + source > 0 {
@@ -501,16 +532,17 @@ impl State {
             }
         }
         let position = r.turn.map(|turn| {
-            if status == Status::Completed {
+            let settled = status == Status::Completed || !calls.is_empty();
+            if settled {
                 self.history.answered(turn, !calls.is_empty());
             }
-            if matches!(status, Status::Completed | Status::Cancelled) || spoken {
+            if settled || status == Status::Cancelled || spoken {
                 self.advance_history(skip)
             } else {
                 self.position.clone()
             }
         });
-        if matches!(r.heard, Some(Heard::TextOnly)) {
+        if matches!(r.heard, Some((Heard::TextOnly, _))) {
             if status != Status::Completed {
                 r.text.clear();
             }

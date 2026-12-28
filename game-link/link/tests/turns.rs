@@ -406,21 +406,91 @@ fn a_refusal_cannot_consume_a_source_or_cut_independent_output() {
 }
 
 #[test]
+fn idle_tool_proposals_must_finish_before_preemption_and_deadline() {
+    let check = json!({"conversation":"none","input":[{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"Check the room."}]}],
+        "tools":[{"type":"function","name":"look"}],"tool_choice":"required"});
+    for outcome in [
+        "complete",
+        "preempt",
+        "late",
+        "expired",
+        "cancelled",
+        "invalid",
+    ] {
+        let mut c = Client::open(json!({"llm":LLM,"tts":TTS}));
+        let position = c.player.session.position();
+        c.send(json!({"seq":1,"type":"reply","background":true,"response":check}));
+        c.count();
+        let (job, Work::Generate(prompt)) = c.player.job() else {
+            panic!()
+        };
+        assert_eq!(prompt.tools[0]["name"], "look");
+        let last = if outcome == "invalid" {
+            "other"
+        } else {
+            "look"
+        };
+        job.send(ResultPart::Finished(Decoded::Calls(vec![
+            ("look".into(), json!({})),
+            (last.into(), json!({})),
+        ])));
+        let mail = match outcome {
+            "preempt" => c.send(json!({"seq":2,"type":"record","user_text":"New question."})),
+            "late" | "expired" | "cancelled" => {
+                let now = Instant::now();
+                let b = c.game.binding.as_mut().unwrap();
+                let late = now + Duration::from_secs(31);
+                if outcome != "late" {
+                    let at = if outcome == "expired" { late } else { now };
+                    b.interrupt(&mut c.player, Interrupt::Cancel, at).unwrap();
+                }
+                let event = c.player.session.read().unwrap().unwrap();
+                b.event(&mut c.player, event, late, false).unwrap();
+                c.step()
+            }
+            _ => c.step(),
+        };
+        let result = record(&mail, 1, "done");
+        if outcome == "complete" {
+            assert_eq!(result["calls"].as_array().unwrap().len(), 2);
+        } else {
+            assert!(result.get("calls").is_none(), "{outcome}");
+            if matches!(outcome, "late" | "expired") {
+                assert_eq!(result["code"], "timeout");
+                assert_eq!(result["field"], "timeout_ms");
+            } else if matches!(outcome, "preempt" | "cancelled") {
+                assert_eq!(result["status"], "cancelled");
+            }
+        }
+        assert_eq!(mail["state"]["position"], position);
+        assert!(!c.player.playing());
+    }
+}
+
+#[test]
 fn background_restrictions_and_timeout_precede_response_errors() {
     let mut c = Client::open(json!({"llm":LLM}));
-    for (seq, tools, timeout, field) in [
-        (1, json!([{}]), 0, "background"),
-        (2, json!([]), 0, "timeout_ms"),
-        (3, json!([]), 1000, "input"),
+    for (seq, modality, timeout, field) in [
+        (1, "audio", 0, "background"),
+        (2, "text", 0, "timeout_ms"),
+        (3, "text", 1000, "input"),
     ] {
         let mail = c.send(
             json!({"seq":seq,"type":"reply","background":true,"timeout_ms":timeout,
-            "response":{"conversation":"none","input":[],"tools":tools}}),
+            "response":{"conversation":"none","input":[],"output_modalities":[modality]}}),
         );
         let error = record(&mail, seq, "done");
         assert_eq!(error["code"], "invalid_request");
         assert_eq!(error["field"], field);
     }
+    // A supplied text-only line has no effects to undo, just like idle generation.
+    let position = c.player.session.position();
+    c.send(json!({"seq":4,"type":"reply","background":true,
+        "response":{"conversation":"none","say":"Hello.","output_modalities":["text"]}}));
+    assert_eq!(record(&c.step(), 4, "done")["text"], "Hello.");
+    assert_eq!(c.player.session.position(), position);
+    assert!(c.player.jobs.next().is_none());
 }
 
 #[test]
@@ -712,7 +782,7 @@ fn a_file_refusal_blocks_a_bare_reply_even_if_the_older_record_finishes_later() 
         let late =
             c.send(json!({"seq":5,"type":"reply","source":2,"response":{"user_text":"late"}}));
         assert_eq!(record(&late, 5, "done")["code"], "stale_source");
-        let bad = c.send(json!({"seq":6,"type":"record","item":{"type":"function_call_output"}}));
+        let bad = c.send(json!({"seq":6,"type":"record","user_text":null,"item":{"type":"function_call_output"}}));
         assert_eq!(record(&bad, 6, "done")["admitted"], false);
         c.send(json!({"seq":7,"type":"reply","response":{}}));
         c.count();

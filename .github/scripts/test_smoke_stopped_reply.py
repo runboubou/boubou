@@ -53,6 +53,7 @@ class Service:
                 self.say("response.created")
                 if request.get("tools"):
                     call = {"type": "function_call", "name": "look", "call_id": "room",
+                            "status": self.faults.get("call_status", "completed"),
                             "arguments": json.dumps({"room": "kitchen"})}
                     if self.faults.get("early"):
                         self.say("response.output_item.added", item=call)
@@ -134,6 +135,16 @@ class StoppedReply(unittest.TestCase):
     def test_a_wrong_number_does_not_fail(self):
         self.assertEqual(self.run_check(answer="Thirty.")[2], "Thirty.")
 
+    def test_speech_failure_can_carry_a_completed_proposal(self):
+        service = Service()
+        call = {"type": "function_call", "status": "completed", "name": "look",
+                "call_id": "room", "arguments": "{}"}
+        service.say("response.done", response={"status": "failed", "output": [call],
+                                               "status_details": {"error": {"param": "tts"}}})
+        reply = smoke.Reply()
+        smoke.Talk(service, time.monotonic() + 10).take(reply)
+        self.assertEqual((reply.status, reply.calls), ("failed", [call]))
+
     def test_fails(self):
         for faults, reason in (
                 ({"error": True}, "an error came"),
@@ -144,6 +155,8 @@ class StoppedReply(unittest.TestCase):
                 ({"oversize": True}, "oversized request was admitted"),
                 ({"early": True}, "call came before the end"),
                 ({"lookup": "cancelled"}, "cancelled reply has calls"),
+                ({"lookup": "failed"}, "failed reply has calls"),
+                ({"call_status": "in_progress"}, "unfinished call"),
                 ({"answer": ""}, "no spoken answer"),
                 ({"status": "failed"}, "no spoken answer")):
             with self.subTest(**faults), self.assertRaisesRegex(smoke.SmokeError, reason):

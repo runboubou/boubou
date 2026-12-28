@@ -72,7 +72,7 @@ fn earlier_transcripts_cannot_clear_a_later_stale_write() {
         "stale_position"
     );
     d.send(reply(json!({})));
-    let events = d.finish(&stt, ResultPart::Transcript("late".into()));
+    let events = d.finish(&stt, ResultPart::Transcript("late".into(), None));
     transcript(&events);
     assert_eq!(error(&events).1, "input");
     d.idle();

@@ -196,6 +196,7 @@ local function held()
         assert(not link.record({ source = p, user_text = words }))
     end
     local transcript = { seq = 1, type = "transcript", request = press.id, text = "one", position = "p2" }
+    b.ready.source = press.id
     b:send(b.ready, { transcript }, 1)
     local response = b:app()
     assert(response.through == 1 and response.records[1].source == 1)
@@ -338,6 +339,7 @@ local function foreground()
     local accepted = assert(b:tick(17))
     -- The microphone statuses can be missed between two reads.
     b.ready.foreground, b.ready.position = accepted.id, "newer"
+    b.ready.source = accepted.id
     function link.onTranscript(p)
         assert(p == accepted)
         assert(link.say("spoken", { source = p }))
@@ -387,13 +389,37 @@ local function committedBeforeStop()
     b:arm()
     b.down = true
     local press = assert(b:tick(17))
+    b.ready.source = press.id
     b:send(b.ready, { { type = "transcript", request = 1, seq = 1, text = "keep", position = "p1" } }, 1)
+    local bad = assert(link.reply({ source = press, background = true, user_text = "keep" }))
+    assert(not link.current(press))
+    b:send(b.ready, { { type = "done", seq = 2, request = bad.id, status = "refused",
+        admitted = false, code = "invalid_request", field = "background" } }, bad.id)
+    assert(link.current(press))
     local stored = assert(link.record({ source = press, user_text = "keep" }))
     local result
     function link.onRecorded(_, event) result = event end
     link.stop()
-    b:send(b.ready, { { type = "recorded", seq = 2, request = stored.id, position = "p2" } }, stored.id)
+    b:send(b.ready, { { type = "recorded", seq = 3, request = stored.id, position = "p2" } }, stored.id)
     assert(result and result.position == "p2" and not link.current(stored))
+end
+
+local function stalePress()
+    local b, link = session(true)
+    b:arm()
+    b.down = true
+    local press = assert(b:tick(17))
+    local newer = assert(link.record({user_text = "Newer."}))
+    local words
+    function link.onTranscript(p, text)
+        assert(p == press and not link.current(p))
+        words = text
+    end
+    b:send(b.ready, {
+        {type = "recorded", seq = 1, request = newer.id, position = "p2"},
+        {type = "transcript", seq = 2, request = press.id, text = "Older.", position = "p2"}
+    }, newer.id)
+    assert(words == "Older." and not link.reply({source = press, user_text = words}))
 end
 
 local function paused()
@@ -405,6 +431,7 @@ local function paused()
     local first = assert(b:tick(17))
     b.down = false
     b.ready.position = "p3"
+    b.ready.source = first.id
     b:send(b.ready, { { type = "transcript", request = 1, seq = 1, text = "one", position = "p2" } }, 1)
     assert(source == first)
     for _ = 1, 5 do
@@ -415,6 +442,7 @@ local function paused()
     b.down = true
     local second = assert(b:tick(17))
     b.down = false
+    b.ready.source = 2
     b:send(b.ready, { { type = "transcript", request = 2, seq = 2, text = "two", position = "p4" } }, 2)
     assert(source == second)
     b.paused = true
@@ -586,6 +614,7 @@ local function examples()
             b:send(b.ready, nil, first.seq)
             assert(player.note == "Microphone ready")
             b.ready.mic = nil
+            b.ready.source = first.seq
             b:send(b.ready, { { seq = 1, request = 1, type = "transcript", text = "test", position = "p1" } }, 1)
             local records = b:app().records
             if mode == "stt" then assert(#records == 0 and player.note == "test")
@@ -611,6 +640,7 @@ foreground()
 announcement()
 batchedPositions()
 committedBeforeStop()
+stalePress()
 paused()
 stopDuringCallback()
 recovery()

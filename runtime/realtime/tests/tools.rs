@@ -263,6 +263,88 @@ fn only_the_requested_calls_can_accompany_a_delivered_answer() {
 }
 
 #[test]
+fn a_speech_failure_keeps_only_a_complete_generation_and_never_retries_it() {
+    for early in [false, true] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"choose","tools":[tool()]}));
+        let before = d.session.position();
+        d.finish(&g, ResultPart::Text("First. More.".into()));
+        let (voice, Work::Speak(..)) = d.job() else {
+            panic!()
+        };
+        let batch = ResultPart::Finished(Finish::Calls(vec![call(1), call(2)]));
+        let events = if early {
+            assert!(d.finish(&voice, ResultPart::Failed).is_empty());
+            assert!(!g.cancelled());
+            d.finish(&g, batch)
+        } else {
+            assert!(d.finish(&g, batch).is_empty());
+            d.finish(&voice, ResultPart::Failed)
+        };
+        one!(events, Output::Done { status: Status::SpeechFailed("inference_failed"), text, calls,
+        position: Some(position), .. } => {
+            assert!(text.is_empty());
+            assert_ne!(position, &before);
+            assert_eq!(calls.len(), 2);
+        });
+        assert_eq!(error(&d.send(reply(json!({})))).1, "response.after");
+        let (_, next) = d.begin(json!({"user_text":"next"}));
+        assert_eq!(contents(&next), ["choose", "next"]);
+    }
+}
+
+#[test]
+fn a_rounded_drain_never_claims_later_resampler_samples() {
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let (g, _) = d.begin(json!({"user_text":"choose","tools":[tool()]}));
+    let events = d.finish(&g, ResultPart::Text("Alpha testing one.".into()));
+    let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
+    d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(1)])));
+    let (voice, _) = d.job();
+    let audio = d.finish(&voice, ResultPart::Pcm(vec![1; 24003]));
+    let samples = one!(audio, Output::Audio{pcm,..}=>pcm.len());
+    let ms = (samples as u64 * 1000).div_ceil(16000);
+    let ack = d.send(Command::Playback {
+        item_id: item,
+        heard: Heard::Millis(ms),
+        stopped: Some(false),
+    });
+    let prefix = one!(ack,Output::Truncated{text,..}=>text.clone());
+    let terminal = d.finish(&voice, ResultPart::Failed);
+    one!(terminal, Output::Done{status:Status::SpeechFailed(_),text,calls,..}=>{
+        assert_eq!(calls.len(),1);
+        assert_eq!(text,&prefix);
+    });
+    let (_, next) = d.continuation();
+    assert_eq!(contents(&next), ["choose", prefix.as_str()]);
+}
+
+#[test]
+fn a_failed_speaker_cannot_bypass_cancellation_or_batch_validation() {
+    for cancel in [false, true] {
+        let d = Driver::new(all());
+        let (g, _) = d.begin(json!({"user_text":"choose","tools":[tool()]}));
+        d.finish(&g, ResultPart::Text("First. More.".into()));
+        let (voice, _) = d.job();
+        d.finish(&voice, ResultPart::Failed);
+        if cancel {
+            done(&d.cancel(), Status::Cancelled);
+            assert!(
+                d.finish(&g, ResultPart::Finished(Finish::Calls(vec![call(1)])))
+                    .is_empty()
+            );
+        } else {
+            let invalid = Finish::Calls(vec![call(1), ("other".into(), json!({}))]);
+            done(
+                &d.finish(&g, ResultPart::Finished(invalid)),
+                Status::Failed("inference_failed"),
+            );
+        }
+    }
+}
+
+#[test]
 fn no_synthetic_speech_or_events_for_a_tool_only_completion() {
     let d = Driver::new(all());
     let (g, _) = d.begin(json!({"user_text":"choose","tools":[tool()]}));

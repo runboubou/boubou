@@ -4,7 +4,7 @@
 The user stops a count while it plays, and the app reports how much was heard. Then the assistant says which number
 came last. A second request is stopped before any sound, and the next question still gets its answer.
 
-A request that cannot fit is refused whole. A proposed call arrives only in the completed reply and needs no result.
+A request that cannot fit is refused whole. Only a terminal can carry verified proposals. No result is required.
 The app sends the finished lookup as context of the next question.
 
 Check the stored prefix directly. Compare its last number with recognition of the played sound. The model may
@@ -140,7 +140,11 @@ class Talk:
         elif event["type"] == "response.done":
             reply.status = event["response"]["status"]
             reply.calls = [item for item in event["response"]["output"] if item["type"] == "function_call"]
-            require(reply.status == "completed" or not reply.calls, f"a {reply.status} reply has calls")
+            if reply.calls:
+                details = event["response"].get("status_details") or {}
+                speech_failed = reply.status == "failed" and details.get("error", {}).get("param") == "tts"
+                require(reply.status == "completed" or speech_failed, f"a {reply.status} reply has calls")
+                require(all(call.get("status") == "completed" for call in reply.calls), "unfinished call")
 
     def finish(self, reply):
         while reply.status is None:
