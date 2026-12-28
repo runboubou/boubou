@@ -1,6 +1,8 @@
 //! Speech jobs produce mono 24 kHz PCM. Reference jobs never reuse decoder state.
 pub(crate) mod native;
 pub use native::{MAX_AUDIO_SECONDS, Reading};
+#[path = "../engines/candle/wav.rs"]
+mod wav;
 
 use crate::{
     Runtime,
@@ -10,7 +12,7 @@ use crate::{
     },
     workers::InferenceError,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 /// A checked recording borrowed for a single speech request.
 pub struct Sample<'a> {
@@ -74,7 +76,7 @@ fn check_recording(wav: &[u8]) -> Result<()> {
         wav.len() <= crate::audio::MAX_INPUT_BYTES,
         "WAV exceeds 25 MiB"
     );
-    let mut samples = hound::WavReader::new(wav)?;
+    let mut samples = wav::reader(wav)?;
     // The source rate bounds the resampling filter width. Duration bounds output samples.
     let spec = samples.spec();
     crate::audio::validate_rate(spec.sample_rate)?;
@@ -82,47 +84,13 @@ fn check_recording(wav: &[u8]) -> Result<()> {
     let seconds = f64::from(samples.duration()) / f64::from(spec.sample_rate);
     const INVALID: &str = "Invalid reference WAV";
     ensure!((3.0..=30.0).contains(&seconds), INVALID);
-    // Hound stops at the first data chunk. Check the entire container, including
-    // trailing metadata, and compare the declared frame size with what it decodes.
-    let mut rest = wav;
     ensure!(
-        hound::read_wave_header(&mut rest)? == wav.len() as u64,
-        INVALID
-    );
-    let mut expected = None;
-    let mut audio = false;
-    while !rest.is_empty() {
-        let (kind, body) = rest.split_first_chunk::<4>().context(INVALID)?;
-        let (size, body) = body.split_first_chunk::<4>().context(INVALID)?;
-        let size = u32::from_le_bytes(*size);
-        let (chunk, tail) = body.split_at_checked(size as usize).context(INVALID)?;
-        match kind {
-            b"fmt " => {
-                ensure!(expected.is_none() && chunk.len() >= 16, INVALID);
-                let frame = u16::from_le_bytes([chunk[12], chunk[13]]);
-                expected = Some(u64::from(frame) * u64::from(samples.duration()));
-            }
-            b"data" => {
-                ensure!(!audio && expected == Some(u64::from(size)), INVALID);
-                audio = true;
-            }
-            _ => {}
-        }
-        // A pad byte separates an odd-sized chunk from the next one.
-        rest = if size % 2 == 1 && !tail.is_empty() {
-            &tail[1..]
-        } else {
-            tail
-        };
-    }
-    ensure!(
-        audio
-            && match samples.spec().sample_format {
-                hound::SampleFormat::Int => samples.samples::<i32>().all(|s| s.is_ok()),
-                hound::SampleFormat::Float => samples
-                    .samples::<f32>()
-                    .all(|s| s.is_ok_and(f32::is_finite)),
-            },
+        match spec.sample_format {
+            hound::SampleFormat::Int => samples.samples::<i32>().all(|s| s.is_ok()),
+            hound::SampleFormat::Float => samples
+                .samples::<f32>()
+                .all(|s| s.is_ok_and(f32::is_finite)),
+        },
         INVALID
     );
     Ok(())

@@ -7,6 +7,7 @@ mod protocol;
 mod resample;
 #[path = "../speech.rs"]
 mod speech;
+mod wav;
 #[path = "../worker.rs"]
 mod worker;
 
@@ -117,7 +118,7 @@ fn serve(
 // Decode the checked reference only inside its private process. Convert directly
 // to the requested encoder rate so VoxCPM2 does not go through 24 kHz first.
 fn reference<const RATE: u32>(wav: &[u8]) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::new(wav)?;
+    let mut reader = wav::reader(wav)?;
     let spec = reader.spec();
     ensure!(spec.sample_rate > 0 && spec.channels > 0);
     let mut samples = match spec.sample_format {

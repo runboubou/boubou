@@ -57,15 +57,16 @@ fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
     let error = &body(&too_large)["error"];
     assert_eq!(error["param"], "file");
     assert_eq!(error["code"], "file_too_large");
-    let append = |chunk: &[u8]| {
+    let insert = |at, chunk: &[u8]| {
         let mut bytes = wav.clone();
-        bytes.extend_from_slice(chunk);
+        bytes.splice(at..at, chunk.iter().copied());
         let size = (bytes.len() - 8) as u32;
         bytes[4..8].copy_from_slice(&size.to_le_bytes());
         bytes
     };
-    invalid(&append(b"LIST\x04\x00\x00\x00IN"));
-    invalid(&append(&wav[36..]));
+    invalid(&insert(wav.len(), b"LIST\x04\x00\x00\x00IN"));
+    invalid(&insert(wav.len(), &wav[36..]));
+    invalid(&insert(36, b"JUNK\x03\0\0\0ABC"));
     // Two channels at half the rate still give three seconds, but need four bytes per frame.
     let mut wrong = wav.clone();
     wrong[22..24].copy_from_slice(&2_u16.to_le_bytes());
@@ -80,7 +81,12 @@ fn reference_speech_checks_fields_and_the_complete_wav_before_preparation() {
         (
             "qwen3-tts:0.6b-base",
             "en",
-            append(b"LIST\x04\x00\x00\x00INFO"),
+            insert(36, b"JUNK\x03\0\0\0ABC\0"),
+        ),
+        (
+            "qwen3-tts:1.7b-base",
+            "en",
+            insert(wav.len(), b"LIST\x04\x00\x00\x00INFO"),
         ),
         ("voxcpm2:2b", "th", silence(192_000, 3)),
         ("omnivoice:clone", "yue", silence(1, 30)),
