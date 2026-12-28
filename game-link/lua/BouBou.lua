@@ -677,7 +677,16 @@ function BouBou.open(config, folder)
             s.poll = now + (fast and FAST or IDLE)
         end
         if not s.armed or stale then s.up, s.edge = nil, nil
-        elseif not down then s.up, s.edge = now, nil
+        elseif not down then
+            -- In PZ the game key state crosses the renderer and game updates.
+            -- Keep the last observed up before those two cache swaps.
+            if not folder then
+                if not s.up then s.priorUp, s.lastUp = nil, nil end
+                s.up, s.priorUp, s.lastUp = s.priorUp or s.up or now, s.lastUp, now
+            else
+                s.up = now
+            end
+            s.edge = nil
         elseif s.up then
             -- Two frames can share a millisecond. Keep the original target until
             -- a still-held key yields a nonempty interval for native matching.

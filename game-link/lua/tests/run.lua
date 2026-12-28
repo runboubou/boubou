@@ -150,12 +150,18 @@ local function staleGrant()
     local b, link = session(true)
     b:arm()
     local original = b:app().state.input
+    for _ = 1, 4 do b:tick(16) end
     b:tick(2050)
     assert(not link.state.armed and not b:app().state.grant)
     b:arm()
     assert(link.state.armed and b:app().state.input == original + 1)
+    local up = b.now
+    b:tick(15)
+    b:tick(19)
     b.down = true
     assert(b:tick(17))
+    local press = b:app().records[1]
+    assert(press.up == up and press.at == b.now)
 end
 
 local function held()

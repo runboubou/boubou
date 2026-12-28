@@ -171,20 +171,30 @@ fn messages(history: &[Value]) -> Result<Vec<Value>> {
         chat.push(json!({"role":"user","content":""}));
     }
     for item in &mut chat {
-        literal(item);
+        literal(item)?;
     }
     Ok(chat)
 }
 
 // Only the template may emit special tokens. This includes strings nested
 // in app-supplied function arguments as well as the ordinary text parts.
-fn literal(value: &mut Value) {
+fn literal(value: &mut Value) -> Result<()> {
     match value {
         Value::String(s) if s.contains("<|") => *s = s.replace("<|", "<\u{200b}|"),
-        Value::Object(map) => map.values_mut().for_each(literal),
-        Value::Array(list) => list.iter_mut().for_each(literal),
+        Value::Object(map) => {
+            // The template writes parameter names directly into the prompt.
+            if map.keys().any(|key| key.contains("<|")) {
+                for (key, value) in std::mem::take(map) {
+                    let key = key.replace("<|", "<\u{200b}|");
+                    ensure!(map.insert(key, value).is_none(), "Ambiguous parameter name");
+                }
+            }
+            map.values_mut().try_for_each(literal)?;
+        }
+        Value::Array(list) => list.iter_mut().try_for_each(literal)?,
         _ => {}
     }
+    Ok(())
 }
 
 fn offered(prompt: &Prompt) -> impl Iterator<Item = &Value> {
