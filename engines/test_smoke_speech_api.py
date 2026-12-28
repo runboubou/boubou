@@ -14,6 +14,21 @@ import smoke_transcription_api as shared
 
 
 class SpeechSmoke(unittest.TestCase):
+    def test_catalog_checks_the_default_voice_before_and_after_pull(self):
+        for installed in (False, True):
+            binding = {"id": "xn", "default_voice": "alba", "voices": ["alba"],
+                       "installed": installed, "loaded": False}
+            offer = {"default_backend": "xn", "backends": [binding]}
+            models = {smoke.POCKET: {"operations": {"speech": offer}}}
+            alba = {"id": "alba", "name": "Alba", "installed": installed,
+                    "languages": [{"code": "en", "title": "English"}]}
+            with self.subTest(installed=installed), patch.object(shared, "file_models", return_value=models), \
+                 patch.object(shared, "json_response", return_value={"voices": [alba]}):
+                smoke.check_catalog(1234, "key", installed=installed)
+                alba["installed"] = not installed
+                with self.assertRaises(smoke.SmokeError):
+                    smoke.check_catalog(1234, "key", installed=installed)
+
     def test_speech_lifecycle_checks_native_files_and_warm_restart(self):
         events = []
         @contextlib.contextmanager

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installed Apple Silicon or Linux x86-64 public Pocket speech service."""
+"""Exercise the public Pocket speech service."""
 
 import argparse
 import http.client
@@ -57,7 +57,7 @@ def speech(port, key, *, stream, backend, timeout=shared.HTTP_TIMEOUT):
     return data
 
 
-def exercise(port, key, *, stream, stt=None, installed=True, timeout=shared.HTTP_TIMEOUT):
+def check_catalog(port, key, *, installed, stt=None, explicit=False):
     models = shared.file_models(port, key, speech=POCKET, stt=stt, installed=installed)
     offer = models[POCKET].get("operations", {}).get("speech", {})
     backend = "xn"
@@ -66,11 +66,18 @@ def exercise(port, key, *, stream, stt=None, installed=True, timeout=shared.HTTP
             and bindings[0].get("default_voice") == "alba" and "alba" in bindings[0].get("voices", [])
             and bindings[0].get("installed") is installed and bindings[0].get("loaded") is False,
             "unexpected Pocket binding or initial state")
-    query = f"model={POCKET}" + (f"&backend={backend}" if stream else "")
+    query = f"model={POCKET}" + (f"&backend={backend}" if explicit else "")
     voices = shared.json_response(port, "GET", f"/v1/audio/voices?{query}", 200, key, backend=backend)["voices"]
-    require([v["id"] for v in voices] == bindings[0]["voices"]
-            and {"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]} in voices,
-            "unexpected voice catalog")
+    require([v["id"] for v in voices] == bindings[0]["voices"], "unexpected voice catalog")
+    alba = next(v for v in voices if v["id"] == "alba")
+    require(alba.get("name") == "Alba" and alba.get("installed") is installed
+            and alba.get("languages") == [{"code": "en", "title": "English"}],
+            "unexpected Alba metadata or installation state")
+    return backend
+
+
+def exercise(port, key, *, stream, stt=None, installed=True, timeout=shared.HTTP_TIMEOUT):
+    backend = check_catalog(port, key, installed=installed, stt=stt, explicit=stream)
     headers = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
     shared.json_response(port, "GET", "/v1/realtime", 401, headers=headers)
