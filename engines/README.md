@@ -212,9 +212,10 @@ the first turn. An invalid update leaves the previous settings in effect.
   can follow cancellation. Once another item has arrived, a position
   alone updates the heard prefix without marking the request cancelled.
   Within a sentence, the last whole word is an estimate. Committed user
-  input survives cancellation. If the user stops
-  a spoken reply before hearing a word, the next question carries a note
-  that the previous request was cancelled. A direct retry skips the note.
+  input survives cancellation. Once a spoken reply is being prepared,
+  stopping it before hearing a word adds a cancellation note to the next
+  question. A direct retry skips the note. A stop while input is still
+  being recognized prevents a reply without marking that input cancelled.
   Use `stopped: false` to cancel without marking the request. This is the
   default while the user is speaking.
 - **Use tools.** Supply function definitions in `session.tools` alongside

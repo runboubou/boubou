@@ -1370,7 +1370,7 @@ impl State {
                     self.review = Some(value);
                 } else {
                     if self.models.llm.is_some() {
-                        self.history.items.push(Item::new(value, self.history.turn));
+                        self.history.insert(Item::new(value, self.history.turn));
                     }
                     self.failed_input = None;
                     if active.reply == ReplyMode::Automatic {

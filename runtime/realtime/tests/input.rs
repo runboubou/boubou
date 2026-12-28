@@ -165,6 +165,31 @@ fn adjacent_turns_keep_both_inputs_and_do_not_revive_a_cancelled_automatic_reply
 }
 
 #[test]
+fn a_new_transcript_ends_the_previous_pause_before_the_next_stop() {
+    let d = Driver::new(Mode::Public, all());
+    manual(&d);
+    d.insert("first");
+    let (g, _) = d.begin(json!({}));
+    let (voice, _) = d.read(&g, "Paused.");
+    d.finish(&voice, ResultPart::Pcm(vec![7; 48000]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    d.send(crate::audio::gaps::cancel(false));
+    commit(&d, 512);
+    d.finish(
+        &recognition(&d, 512),
+        ResultPart::Transcript("second".into()),
+    );
+    d.begin(json!({}));
+    done(&d.cancel(), "cancelled");
+    d.insert("third");
+    let (_, p) = d.begin(json!({}));
+    let messages = contents(&p);
+    assert_eq!(&messages[..2], ["first", "second"]);
+    assert!(messages[2].contains("cancelled"));
+    assert_eq!(messages[3], "third");
+}
+
+#[test]
 fn non_interrupting_endpoint_waits_for_old_reply_instead_of_losing_the_new_turn() {
     let d = Driver::new(Mode::Public, all());
     d.update(json!({"output_modalities":["text"],"audio":{"input":{"turn_detection":{"type":"server_vad","interrupt_response":false,"create_response":true}}}}));

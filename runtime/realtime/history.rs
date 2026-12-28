@@ -88,11 +88,22 @@ impl History {
             <= crate::generation::MAX_PROMPT
     }
 
-    pub fn insert(&mut self, item: Item) {
+    pub fn insert(&mut self, mut item: Item) {
         self.unplayed.take_if(|id| *id == item.id);
         // Non-interrupting speech can finish recognition before the
         // previous reply. Keep that reply beside its original input.
         let at = self.items.partition_point(|i| i.turn <= item.turn);
+        // A new question ends the previous pause, even when both inputs
+        // belong to the same turn. Still queued audio remains interruptible.
+        if item.value["role"] == "user" {
+            for p in self.items.iter_mut().filter_map(|i| i.playback.as_mut()) {
+                p.paused = false;
+            }
+        } else if let Some(p) = &mut item.playback
+            && self.items[at..].iter().any(|i| i.value["role"] == "user")
+        {
+            p.paused = false;
+        }
         self.items.insert(at, item);
     }
 
@@ -172,7 +183,6 @@ impl History {
     /// A late client position still takes precedence over this estimate.
     pub fn stop_audio(&mut self, now: Instant, stopped: bool) -> bool {
         let mut changed = false;
-        let mut latest = true;
         let mut unheard = false;
         // Match each queued answer to its preceding question. Newer inputs
         // and system messages may already be in history when the player stops.
@@ -184,20 +194,19 @@ impl History {
                     changed |= *transcript != heard;
                     *transcript = heard.into();
                 }
-                // An earlier pause or ask timeout can clear the latest clock
-                // before the player supplies the actual offset.
-                if stopped && !playback.reported && (latest || playback.until.is_some()) {
-                    playback.explicit_stop = true;
-                    unheard |= text(&item.value).is_empty();
-                }
+                // A pause can become a deliberate stop until the next question
+                // or a client position settles which audio was interrupted.
+                let pending = playback.until.is_some() || playback.paused;
+                let deliberate = stopped && pending;
+                playback.explicit_stop |= deliberate;
+                unheard = (unheard || deliberate) && text(&item.value).is_empty();
+                playback.paused = pending && !stopped;
                 playback.until = None;
-                latest = false;
             } else if unheard && item.value["role"] == "user" {
                 changed |= !item.stopped;
                 item.stopped = true;
                 unheard = false;
             } else if !matches!(item.value["role"].as_str(), Some("user" | "system")) {
-                latest = false;
                 unheard = false;
             }
         }
@@ -221,7 +230,7 @@ impl History {
         if until == Some(*queued_until) {
             *queued_until = Instant::now();
         }
-        playback.reported = true;
+        playback.paused = false;
         let heard = playback.heard(ms);
         let transcript = &mut item.value["content"][0]["transcript"];
         let changed = *transcript != heard;
@@ -242,8 +251,7 @@ impl History {
 pub(super) struct Playback {
     pub rate: u32,
     pub until: Option<Instant>,
-    // A later cancel must not reinterpret an offset the player already sent.
-    pub reported: bool,
+    pub paused: bool,
     explicit_stop: bool,
     pub samples: usize,
     pub sentences: Vec<(String, usize)>,
@@ -254,7 +262,7 @@ impl Playback {
         Self {
             rate,
             until: None,
-            reported: false,
+            paused: false,
             explicit_stop: false,
             samples: 0,
             sentences: Vec::new(),

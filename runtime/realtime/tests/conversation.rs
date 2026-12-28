@@ -484,26 +484,63 @@ fn committed_context_cannot_hide_a_deliberate_stop_of_queued_audio() {
 }
 
 #[test]
-fn a_global_stop_accounts_for_each_unheard_reply_in_the_player_queue() {
-    let d = Driver::new(Mode::Public, all());
-    let mut items = vec![];
-    for question in ["first", "second"] {
-        d.insert(question);
+fn a_later_stop_does_not_cancel_the_question_before_a_pause() {
+    for (audio, counting) in [(false, false), (true, false), (false, true)] {
+        let d = Driver::new(Mode::Public, all());
+        d.insert("first");
         let (g, _) = d.begin(json!({}));
-        let (voice, item) = d.read(&g, "Unheard.");
-        d.finish(&voice, ResultPart::Pcm(vec![8; 48000]));
+        let (voice, _) = d.read(&g, "Unheard.");
+        d.finish(&voice, ResultPart::Pcm(vec![7; 48000]));
         done(&d.finish(&voice, ResultPart::Spoken), "completed");
-        items.push(item);
+        let mut expected = vec!["first"];
+        if counting {
+            // Successive inputs can share a turn if counting is interrupted.
+            d.insert("intervening");
+            expected.push("intervening");
+            d.send(json!({"type":"response.create"}));
+            d.job();
+        }
+        d.send(crate::audio::gaps::cancel(false));
+        d.insert("second");
+        expected.push("second");
+        let modality = if audio { "audio" } else { "text" };
+        d.begin(json!({"output_modalities":[modality]}));
+        done(&d.cancel(), "cancelled");
+        d.insert("third");
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(&messages[..expected.len()], expected);
+        assert_eq!(messages.len(), expected.len() + 1 + usize::from(audio));
+        assert_eq!(messages[expected.len()].contains("cancelled"), audio);
     }
-    d.cancel();
-    for item in &items {
-        heard(&d, item, 0);
+}
+
+#[test]
+fn a_global_stop_accounts_for_each_unheard_reply_in_the_player_queue() {
+    for pause in [false, true] {
+        let d = Driver::new(Mode::Public, all());
+        let mut items = vec![];
+        for question in ["first", "second"] {
+            d.insert(question);
+            let (g, _) = d.begin(json!({}));
+            let (voice, item) = d.read(&g, "Unheard.");
+            d.finish(&voice, ResultPart::Pcm(vec![8; 48000]));
+            done(&d.finish(&voice, ResultPart::Spoken), "completed");
+            items.push(item);
+        }
+        if pause {
+            d.send(crate::audio::gaps::cancel(false));
+        }
+        d.cancel();
+        for item in &items {
+            heard(&d, item, 0);
+        }
+        d.insert("third");
+        let (_, p) = d.begin(json!({}));
+        let messages = contents(&p);
+        assert_eq!(messages.len(), 5);
+        assert!(messages[1].contains("cancelled") && messages[3].contains("cancelled"));
     }
-    d.insert("third");
-    let (_, p) = d.begin(json!({}));
-    let messages = contents(&p);
-    assert_eq!(messages.len(), 5);
-    assert!(messages[1].contains("cancelled") && messages[3].contains("cancelled"));
 }
 
 #[test]
