@@ -352,12 +352,8 @@ fn open(
         #[cfg(windows)]
         let result = runtime.open_game_with_downloads(models, &progress);
         #[cfg(not(windows))]
-        let result = {
-            if models.tts.is_some() {
-                anyhow::ensure!(Audio::available(), "No audio output device");
-            }
-            runtime.open(models, boubou_runtime::realtime::Mode::Game, &progress)
-        };
+        // The speaker opens per reply. A missing route must not block typing.
+        let result = runtime.open(models, boubou_runtime::realtime::Mode::Game, &progress);
         let error = match result {
             Ok(session) => return Ok(session),
             Err(error) => error,

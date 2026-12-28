@@ -171,7 +171,8 @@ impl History {
     /// A completed reply can still be playing when a cancellation arrives.
     pub fn queued_turn(&self) -> Option<u64> {
         let last = self.items.last()?;
-        last.playback.as_ref()?.until.map(|_| last.turn)
+        let end = last.playback.as_ref()?.until?;
+        (end > Instant::now()).then_some(last.turn)
     }
 
     /// A late client position still takes precedence over this estimate.

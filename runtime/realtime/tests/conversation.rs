@@ -193,6 +193,60 @@ fn playback_corrections_wait_for_resize_but_precede_the_next_response() {
 }
 
 #[test]
+fn stopping_playback_rechecks_a_refused_settings_count_after_the_resize_settles() {
+    let d = Driver::new(Mode::Public, all());
+    let (generate, _) = d.begin(json!({}));
+    let (voice, _) = d.read(&generate, "Unheard.");
+    d.finish(&voice, ResultPart::Pcm(vec![200; 48000]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+
+    d.send(
+        json!({"type":"session.update","session":{"context_budget":{"total_tokens":512},
+        "max_output_tokens":64}}),
+    );
+    let (old, Work::Count(prompt)) = d.job() else {
+        panic!()
+    };
+    assert_eq!(contents(&prompt), ["Unheard."]);
+    d.cancel();
+    assert!(!old.load(Ordering::Acquire));
+    assert!(d.finish(&old, ResultPart::Count(Some(510))).is_empty());
+    let (new, Work::Count(prompt)) = d.job() else {
+        panic!()
+    };
+    assert!(prompt.messages.is_empty());
+    find(
+        &d.finish(&new, ResultPart::Count(Some(20))),
+        "session.updated",
+    );
+    let (_, prompt) = d.begin(json!({}));
+    assert_eq!(prompt.context_tokens, 512);
+}
+
+#[test]
+fn cancelling_after_playback_does_not_mark_a_heard_answer_as_unheard() {
+    let d = Driver::new(Mode::Public, all());
+    d.insert("question");
+    let (generate, _) = d.begin(json!({}));
+    let (voice, item) = d.read(&generate, "Heard.");
+    d.finish(&voice, ResultPart::Pcm(vec![200; 480]));
+    done(&d.finish(&voice, ResultPart::Spoken), "completed");
+    d.session.0.borrow_mut().history.items[1]
+        .playback
+        .as_mut()
+        .unwrap()
+        .until = Some(Instant::now());
+    d.cancel();
+    find(
+        &d.send(json!({"type":"conversation.item.delete","item_id":item})),
+        "conversation.item.deleted",
+    );
+    d.insert("next");
+    let (_, p) = d.begin(json!({}));
+    assert_eq!(contents(&p), ["question", "next"]);
+}
+
+#[test]
 fn queued_audio_corrections_invalidate_a_pending_count_and_rebuild_the_exact_next_input() {
     let d = Driver::new(Mode::Public, all());
     let mut items = vec![];
@@ -298,18 +352,27 @@ fn an_explicit_retry_after_a_stop_answers_the_original_request() {
 
 #[test]
 fn stopping_a_completed_but_unplayed_reply_marks_only_its_request() {
-    for cancel in [
-        None,
-        Some(json!({"type":"response.cancel"})),
-        Some(json!({"type":"response.cancel","stopped":false})),
+    for (mode, cancel, stopped) in [
+        (Mode::Public, None, true),
+        (Mode::Public, Some(json!({"type":"response.cancel"})), true),
+        (
+            Mode::Public,
+            Some(json!({"type":"response.cancel","stopped":false})),
+            false,
+        ),
+        (Mode::Game, None, false),
+        (
+            Mode::Game,
+            Some(json!({"type":"boubou.link.hold","event_id":"press"})),
+            true,
+        ),
     ] {
-        let d = Driver::new(Mode::Public, all());
+        let d = Driver::new(mode, all());
         d.insert("old");
         let (g, _) = d.begin(json!({}));
         let (voice, item) = d.read(&g, "Not played.");
         d.finish(&voice, ResultPart::Pcm(vec![12; 24000]));
         done(&d.finish(&voice, ResultPart::Spoken), "completed");
-        let stopped = cancel.as_ref().is_none_or(|v| v["stopped"] != false);
         if let Some(event) = cancel {
             assert!(d.send(event).is_empty());
         }
@@ -522,8 +585,12 @@ fn cancelling_while_notifying_history_deletions_cannot_create_a_reply() {
 
 #[test]
 fn a_late_offset_invalidates_dependent_generation_only() {
-    for isolated in [true, false] {
-        let d = Driver::new(Mode::Public, all());
+    for (mode, isolated) in [
+        (Mode::Public, true),
+        (Mode::Public, false),
+        (Mode::Game, false),
+    ] {
+        let d = Driver::new(mode, all());
         d.insert("question");
         let (g, _) = d.begin(json!({}));
         let (v, item) = d.read(&g, "An unheard line.");

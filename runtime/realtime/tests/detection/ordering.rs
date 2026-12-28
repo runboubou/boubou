@@ -109,6 +109,59 @@ fn an_automatic_recount_applies_the_delete_before_the_new_budget_and_offers() {
 }
 
 #[test]
+fn a_tool_update_respects_deletes_without_pulling_the_next_utterance_forward() {
+    for delete_next in [false, true] {
+        let (d, first) = pending_automatic_reply();
+        d.session.append(vec![2; WINDOW * 2]).unwrap();
+        let (vad, _) = check(&d, VAD.1);
+        let committed = d.finish(&vad, ResultPart::Scores(vec![0; STATE_BYTES], vec![1., 0.]));
+        let next = &find(&committed, "input_audio_buffer.committed")["item_id"];
+        let recognized = d.finish(&first, ResultPart::Transcript("first".into()));
+        let current = &find(
+            &recognized,
+            "conversation.item.input_audio_transcription.completed",
+        )["item_id"];
+        let (old, Work::Count(_)) = d.job() else {
+            panic!()
+        };
+        let id = if delete_next { next } else { current };
+        d.send(json!({"type":"conversation.item.delete","item_id":id}));
+        let events = d.send(
+            json!({"type":"session.update","session":{"tools":[],"tool_choice":"none",
+            "context_budget":{"total_tokens":512},"max_output_tokens":64}}),
+        );
+        assert!(old.load(Ordering::Acquire));
+        if delete_next {
+            assert!(events.is_empty());
+        } else {
+            assert_eq!(
+                &find(&events, "conversation.item.deleted")["item_id"],
+                current
+            );
+        }
+        let (count, Work::Count(p)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(contents(&p).contains(&"first"), delete_next);
+        find(
+            &d.finish(&count, ResultPart::Count(Some(20))),
+            "session.updated",
+        );
+        let (_, p) = d.generate();
+        assert!(p.tools.is_empty());
+        assert_eq!(contents(&p).contains(&"first"), delete_next);
+        let (second, Work::Recognize(..)) = d.job() else {
+            panic!()
+        };
+        d.finish(&second, ResultPart::Transcript("second".into()));
+        let events = d.cancel();
+        if delete_next {
+            assert_eq!(&find(&events, "conversation.item.deleted")["item_id"], next);
+        }
+    }
+}
+
+#[test]
 fn resending_unchanged_offers_does_not_restart_an_automatic_count() {
     let (d, stt) = pending_automatic_reply();
     d.finish(&stt, ResultPart::Transcript("first".into()));

@@ -3085,10 +3085,12 @@ impl Epoch {
                     }
                     out.shown.push(Shown::ReplyDone);
                     self.cut(reply, text, delivery);
-                } else if !cancelled {
-                    self.fail(reply, out);
-                } else if self.welcome.decision_turns.is_some() {
+                } else if cancelled && self.welcome.decision_turns.is_some() {
                     self.end(reply.turn, reply.r#gen, String::new(), delivery);
+                } else {
+                    // A playback correction can cancel a reply the app still expects.
+                    // A superseding turn would already have changed the target.
+                    self.fail(reply, out);
                 }
             }
             return;

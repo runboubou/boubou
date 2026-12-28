@@ -375,7 +375,7 @@ fn an_interrupted_event_receipt_cannot_start_a_reading() {
 
 #[test]
 fn an_event_reply_with_nothing_to_say_ends_without_a_line() {
-    for case in ["empty", "only a call", "failed", "stalled"] {
+    for case in ["empty", "only a call", "failed", "cancelled", "stalled"] {
         let reply = match case {
             "only a call" => Reply {
                 tools: &[],
@@ -388,8 +388,8 @@ fn an_event_reply_with_nothing_to_say_ends_without_a_line() {
         let mut game = Game::new(vec![reply, text_reply("23")]);
         game.send(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}}));
         match case {
-            "failed" => {
-                game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+            "failed" | "cancelled" => {
+                game.runner.events.back_mut().unwrap()["response"]["status"] = json!(case);
             }
             "stalled" => game.runner.timed_out(),
             _ => {}

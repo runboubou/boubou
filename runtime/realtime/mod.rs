@@ -123,6 +123,18 @@ impl Input {
         }
     }
 
+    fn targets_committed_item(&self, history: &History) -> bool {
+        let Self::Event(event) = self else {
+            return false;
+        };
+        matches!(
+            event["type"].as_str(),
+            Some("conversation.item.delete" | "conversation.item.retrieve")
+        ) && event["item_id"]
+            .as_str()
+            .is_some_and(|id| history.contains(id))
+    }
+
     fn edit(&self) -> bool {
         matches!(self, Input::Rejected(e, _) if e["type"] == "conversation.item.create")
             || matches!(self, Input::Event(e) if matches!(e["type"].as_str(), Some(
@@ -161,6 +173,7 @@ enum Change {
 
 struct Preparation {
     ticket: Ticket,
+    stale: bool,
     event: Value,
     settings: Settings,
     change: Change,
@@ -449,14 +462,7 @@ impl State {
                         }
                     };
                     if stopped {
-                        let turn = match &self.reply {
-                            Some(r) if r.uses_history && r.settings.audio => r.turn,
-                            None => self.history.queued_turn(),
-                            _ => None,
-                        };
-                        if let Some(turn) = turn {
-                            self.history.stop_request(turn);
-                        }
+                        self.mark_stopped();
                     }
                     if v.get("response_id").is_some() {
                         self.cancel_reply();
@@ -468,12 +474,14 @@ impl State {
                 Some("boubou.link.discard" | "boubou.link.hold") if self.mode == Mode::Game => {
                     self.discard();
                     if v["type"] == "boubou.link.hold" {
-                        self.interrupt()?;
                         if self.models.stt.is_none() || !v["event_id"].is_string() {
                             self.error(v, "invalid_request", "stt");
                         } else {
+                            // After response.done a press can be the only stop signal.
+                            self.mark_stopped();
                             self.hold = v["event_id"].as_str().map(str::to_owned);
                         }
+                        self.interrupt()?;
                     }
                     return Ok(());
                 }
@@ -585,6 +593,17 @@ impl State {
         }
     }
 
+    fn mark_stopped(&mut self) {
+        let turn = match &self.reply {
+            Some(r) if r.uses_history && r.settings.audio => r.turn,
+            None => self.history.queued_turn(),
+            _ => None,
+        };
+        if let Some(turn) = turn {
+            self.history.stop_request(turn);
+        }
+    }
+
     fn interrupt(&mut self) -> Result<()> {
         self.queued_until = Instant::now();
         let changed = self.history.stop_audio(self.queued_until);
@@ -629,10 +648,11 @@ impl State {
     // Playback can shorten the prompt while the next input is being counted.
     // A settings change may have resized the decoder and must settle first.
     fn recount(&mut self) -> Result<()> {
-        if let Some(p) = self
-            .preparing
-            .take_if(|p| !matches!(p.change, Change::Settings))
+        if let Some(p) = &mut self.preparing
+            && matches!(p.change, Change::Settings)
         {
+            p.stale = true;
+        } else if let Some(p) = self.preparing.take() {
             drop(p.ticket);
             self.prepare(p.event, p.change, 0)?;
         }
@@ -1103,6 +1123,7 @@ impl State {
         let ticket = self.jobs.submit(Work::Count(prompt.clone()))?;
         self.preparing = Some(Preparation {
             ticket,
+            stale: false,
             event,
             settings,
             change,
@@ -1113,6 +1134,9 @@ impl State {
     }
 
     fn counted(&mut self, plan: Preparation, tokens: Option<usize>) -> Result<()> {
+        if plan.stale {
+            return self.prepare(plan.event, plan.change, 0);
+        }
         let Preparation {
             event,
             settings,
@@ -1265,6 +1289,16 @@ impl State {
                     Input::Event(e) if e["type"] == "session.update" => {
                         if self.waiting.get(1).is_some_and(Input::edit) {
                             return 1;
+                        }
+                        // Keep earlier reads and deletions of committed items in order.
+                        // An edit of the next utterance must wait for its transcript.
+                        if let Some(edit) = self
+                            .waiting
+                            .iter()
+                            .take(at)
+                            .position(|i| i.targets_committed_item(&self.history))
+                        {
+                            return edit;
                         }
                         return if e["session"]["audio"].get("input").is_some() {
                             capture.unwrap_or(at)

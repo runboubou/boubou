@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
-    fn bou_output_available() -> bool;
     fn bou_speaker_new() -> *mut c_void;
     fn bou_speaker_drop(speaker: *mut c_void);
     fn bou_speaker_play(speaker: *mut c_void, pcm: *const i16, len: usize) -> isize;
@@ -32,11 +31,6 @@ pub(crate) struct Audio {
 }
 
 impl Audio {
-    pub(crate) fn available() -> bool {
-        // SAFETY: reads the current output route without opening any devices.
-        unsafe { bou_output_available() }
-    }
-
     fn pending(&self) -> isize {
         self.speaker.as_ref().map_or(0, |speaker| {
             // SAFETY: the graph is retained by self for the duration of the call.
