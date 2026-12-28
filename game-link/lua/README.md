@@ -68,7 +68,12 @@ for a different model selection. Retire the old writer first.
   target.
 - Use `link.reply({ user_text = words, context = facts, tools = offers }, memo)`
   for a complete request. The optional memo stays local on `request.state`.
-  Use `link.record({ user_text = words })` to keep words without generating.
+  The facts apply to this reply only. Supplying `input` instead replaces
+  the prompt for one reply. To keep the answer out of history too, use
+  `conversation = "none"` with `input`.
+- Use `link.record({ user_text = words })` to save words without a reply.
+  Pass `user_text` or `item`, with optional `source` and `after`.
+  Other options return `nil, "invalid_request"` before submission.
   To keep a lookup, record a whole `function_exchange` item with all calls
   followed by their outputs. See the [request contract](https://github.com/runboubou/boubou/issues/1241).
 - `link.say("Hello.")` captures the position once. Inside a callback it uses
@@ -112,7 +117,8 @@ end
 world before every effect. Reconcile an unknown outcome with the world before
 trying the action again. No result message is required. The client retires the
 proposal before the callback. A private decision or a refused press leaves
-the original turn eligible. Stop cannot undo an effect.
+the original turn eligible. `link.current(request)` can stay true after
+completion. Use it to check freshness. Stop cannot undo an effect.
 
 - `onInput(request, event)` and `onRecorded(request, event)` report committed
   items and their positions. A refused record goes to `onDone`.
@@ -128,8 +134,9 @@ the original turn eligible. Stop cannot undo an effect.
   the delivered prefix. If absent, check `code` and `field`. The prefix
   is unknown. Chain dialogue from `onDone`.
 - `link.cancel(request)` targets one pending press or reply. For published work
-  the cancellation has its own handle and `onDone` result. The client skips
-  `onDone` for the cancelled, stopped or superseded request. `link.stop()`
+  the cancellation has its own handle and `onDone` result. Local cancellation,
+  Stop and supersession suppress the old callback. A background job preempted
+  by the host can still report `cancelled` through `onDone`. `link.stop()`
   cuts playback even after synthesis. Pause revokes capture separately.
   Use `link.report()` only on an explicit request for a local report.
 - Submission returns a handle or `nil, reason`. An unpublished handle waits

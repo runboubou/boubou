@@ -453,10 +453,13 @@ function BouBou.open(config, folder)
     end
 
     function link.record(options, memo)
-        if type(options) ~= "table" then return nil, "invalid_request" end
-        return submit({
-            type = "record", item = options.item, user_text = options.user_text, after = options.after
-        }, options.source, memo)
+        if type(options) ~= "table" or options.conversation ~= nil then return nil, "invalid_request" end
+        local command = { item = options.item, user_text = options.user_text, after = options.after }
+        for k in pairs(options) do
+            if k ~= "source" and command[k] == nil then return nil, "invalid_request" end
+        end
+        command.type = "record"
+        return submit(command, options.source, memo)
     end
 
     function link.report(details)

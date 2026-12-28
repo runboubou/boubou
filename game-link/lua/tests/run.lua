@@ -396,7 +396,19 @@ local function committedBeforeStop()
     b:send(b.ready, { { type = "done", seq = 2, request = bad.id, status = "refused",
         admitted = false, code = "invalid_request", field = "background" } }, bad.id)
     assert(link.current(press))
-    local stored = assert(link.record({ source = press, user_text = "keep" }))
+    local writes = b.writes
+    for _, options in ipairs({
+        { user_text = "private", conversation = "none" },
+        setmetatable({ user_text = "private" }, { __index = { conversation = "none" } }),
+        { user_text = "private", type = "reply" }
+    }) do
+        options.source = press
+        local invalid, err = link.record(options)
+        assert(invalid == nil and err == "invalid_request" and b.writes == writes and link.current(press))
+    end
+    local options = setmetatable({ source = press, user_text = "keep" }, { __index = { after = "p1" } })
+    local stored = assert(link.record(options))
+    assert(b:app().records[1].after == "p1")
     local result
     function link.onRecorded(_, event) result = event end
     link.stop()

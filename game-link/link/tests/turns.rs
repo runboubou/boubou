@@ -764,6 +764,7 @@ fn a_file_refusal_blocks_a_bare_reply_even_if_the_older_record_finishes_later() 
     for new in [
         json!({"seq":2,"type":"record","user_text":"new","item":{"type":"function_exchange"}}),
         json!({"seq":2,"type":"record","user_text":"new","after":"stale"}),
+        json!({"seq":2,"type":"record","user_text":"private","conversation":"none"}),
         json!({"seq":2,"type":"record","user_text":" "}),
         json!({"seq":2,"type":"reply","response":{"user_text":null}}),
         json!({"seq":2,"type":"reply","response":{"user_text":" "}}),
