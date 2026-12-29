@@ -1,6 +1,6 @@
 //! The signed host pins BUILD.json. Share its large, write-protected libraries
 //! only while a worker still holds them and no launch has failed.
-use crate::{assets::sha256, models::catalog::Model, platform::files::open};
+use crate::{digest::sha256, models::catalog::Model, platform::files::open};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{

@@ -1,7 +1,7 @@
 //! File recognition and streaming or buffered speech.
 use super::speech::Voice;
 use super::*;
-use boubou_runtime::{models::catalog::Recognizer, workers::InferenceError};
+use boubou_runtime::{InferenceError, models::catalog::Recognizer};
 
 pub(super) const FORMATS: [&str; 3] = ["json", "text", "verbose_json"];
 
@@ -253,7 +253,7 @@ impl Request<'_, '_> {
             Model::Detector(_) => "vad",
             Model::Reference(_) => "model",
         });
-        if let Some(space) = error.downcast_ref::<boubou_runtime::assets::NoSpace>() {
+        if let Some(space) = error.downcast_ref::<boubou_runtime::models::cache::NoSpace>() {
             return (
                 "503 Service Unavailable",
                 json!({

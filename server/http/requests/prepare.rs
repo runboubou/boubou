@@ -2,7 +2,7 @@
 use super::{native::chunk, *};
 use boubou_runtime::{
     activity::Phase,
-    assets::{NoSpace, VerificationFailed},
+    models::cache::{NoSpace, VerificationFailed},
     models::catalog::Selection,
 };
 

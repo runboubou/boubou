@@ -166,8 +166,8 @@ fn startup_cancellation_stops_a_worker_that_never_becomes_ready() -> Result<()> 
     command.args(["-c", "exec sleep 30"]);
     let began = Instant::now();
     let worker = Server::native(command, File::open("/dev/null")?)?;
-    let error = crate::workers::native::ready_reader(&worker, &|| crate::check_cancel(&stopped))
-        .unwrap_err();
+    let error =
+        crate::workers::ready_reader(&worker, &|| crate::check_cancel(&stopped)).unwrap_err();
     drop(worker);
     cancel.join().unwrap();
     assert!(error.is::<crate::Cancelled>(), "{error:#}");

@@ -1,6 +1,6 @@
 //! Describe the same bindings used for inference, without fetching files or starting workers.
 use super::{native::FORMATS, *};
-use boubou_runtime::{audio, profiles::LANGUAGES, tts, vad};
+use boubou_runtime::{audio, models::languages::LANGUAGES, tts, vad};
 use std::collections::HashMap;
 
 pub(super) fn capabilities(desk: &Desk) -> Value {

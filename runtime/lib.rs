@@ -1,42 +1,23 @@
 //! Local inference shared by the desktop app and headless service.
 pub mod activity;
 pub mod audio;
+mod digest;
+mod error;
+mod host;
+mod inference;
 mod json;
-pub use json::parse_json;
-mod local;
-pub use local::Runtime;
 pub mod models;
 pub mod platform;
-pub mod progress;
-pub mod stt;
-pub mod trace;
-pub mod tts;
-pub mod vad;
-pub mod workers;
-pub use trace::trace;
+mod protocol;
+pub mod realtime;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
-use anyhow::Result;
-pub use models::assets;
-pub use models::profiles;
-use std::sync::atomic::{AtomicBool, Ordering};
-#[derive(Debug)]
-pub struct Cancelled;
+pub mod trace;
+mod workers;
 
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Cancelled")
-    }
-}
-
-impl std::error::Error for Cancelled {}
-
-pub fn check_cancel(stopped: &AtomicBool) -> Result<()> {
-    if stopped.load(Ordering::SeqCst) {
-        return Err(Cancelled.into());
-    }
-    Ok(())
-}
-
-pub mod generation;
-pub mod realtime;
+pub use digest::hex;
+pub use error::{Cancelled, InferenceError, Unavailable, check_cancel};
+pub use host::Runtime;
+pub use inference::{generation, tts, vad};
+pub use json::parse_json;
+pub use trace::trace;

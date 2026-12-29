@@ -118,7 +118,7 @@ pub(super) fn private(path: &Path) -> io::Result<File> {
 fn random_key() -> Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(boubou_runtime::assets::hex(&bytes))
+    Ok(boubou_runtime::hex(&bytes))
 }
 
 /// The key that lets a visitor talk. It is made once and kept, so a bookmarked link or a

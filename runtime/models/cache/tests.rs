@@ -1,0 +1,173 @@
+use super::*;
+use crate::activity::{Activity, Source};
+use std::env;
+
+#[test]
+fn progress_counts_a_matching_pin_in_another_snapshot_only_when_complete() -> Result<()> {
+    use crate::models::catalog::{Selection, reference};
+
+    let cache = env::temp_dir().join(format!("boubou-shared-pin-{}", std::process::id()));
+    fs::create_dir(&cache)?;
+    let inventory = Inventory::new(&cache);
+    let target = Selection::resolve([("tts", "qwen3-tts:0.6b-customvoice")])?;
+    let required = Model::Speech(target.tts.unwrap()).assets();
+    let source = Model::Reference(reference("qwen3-tts:1.7b-base", None).unwrap());
+    let shared = source
+        .assets()
+        .into_iter()
+        .find(|a| a.path.ends_with("/tokenizer_config.json"))
+        .unwrap();
+    assert!(
+        required
+            .iter()
+            .any(|a| a.path != shared.path && a.sha256 == shared.sha256)
+    );
+    let file = inventory.root.join(shared.path);
+    fs::create_dir_all(file.parent().unwrap())?;
+    let partial = fs::File::create(&file)?;
+    partial.set_len(shared.size - 1)?;
+    assert_eq!(inventory.progress(target)?.0, 0);
+    partial.set_len(shared.size)?;
+    drop(partial);
+    let done = inventory.progress(target)?.0;
+    // A sibling snapshot is optional. A link rejected by the Windows
+    // worker or a file we cannot open must not block a fresh download.
+    #[cfg(windows)]
+    {
+        fs::hard_link(&file, cache.join("linked"))?;
+        assert_eq!(inventory.progress(target)?.0, 0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&file).is_err() {
+            assert_eq!(inventory.progress(target)?.0, 0);
+        }
+    }
+    fs::remove_dir_all(&cache)?;
+    assert_eq!(done, shared.size);
+    Ok(())
+}
+
+#[test]
+fn missing_bytes_follow_verified_files_and_count_each_digest_once() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let cache = env::temp_dir().join(format!("boubou-missing-{}", std::process::id()));
+    let inventory = Inventory::new(&cache);
+    let digest: &'static str = crate::digest::sha256(&b"abcdef"[..])?.leak();
+    let [first, second] = [
+        "hub/models--owner--name/snapshots/one/weights",
+        "hub/models--owner--name/snapshots/two/weights",
+    ]
+    .map(|path| {
+        fs::create_dir_all(inventory.root.join(path).parent().unwrap()).unwrap();
+        &*Box::leak(Box::new(Asset {
+            path,
+            size: 6,
+            sha256: digest,
+        }))
+    });
+    let missing = || inventory.missing_assets([first, second].into_iter(), &|| Ok(()));
+    let file = inventory.root.join(first.path);
+    let partial = inventory.root.join(format!("{}.part", first.path));
+    assert_eq!(missing()?.bytes(), 6);
+    // Only the snapshot that receives the download can resume.
+    fs::write(
+        inventory.root.join(format!("{}.part", second.path)),
+        b"abcde",
+    )?;
+    assert_eq!(missing()?.bytes(), 6);
+    fs::write(&partial, b"abc")?;
+    assert_eq!(missing()?.bytes(), 3);
+    fs::write(&file, b"badbad")?;
+    assert_eq!(missing()?.bytes(), 3);
+    fs::write(&partial, b"badbad")?;
+    assert_eq!(missing()?.bytes(), 6);
+    fs::write(&partial, b"abcdef")?;
+    assert_eq!(missing()?, Missing::default());
+    fs::remove_file(&partial)?;
+    fs::write(&file, b"abcdef")?;
+    assert_eq!(missing()?, Missing::default());
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
+#[test]
+fn preparation_rechecks_a_larger_download_and_stays_cancellable() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let cache = env::temp_dir().join(format!("boubou-recheck-{}", std::process::id()));
+    let inventory = Inventory::new(&cache);
+    let model = Model::Speech(&crate::models::catalog::POCKET);
+    let asset = model.assets()[0];
+    let partial = inventory.root.join(format!("{}.part", asset.path));
+    fs::create_dir_all(partial.parent().unwrap())?;
+    fs::File::create(&partial)?.set_len(asset.size - 2)?;
+
+    let mut approved = Missing(BTreeMap::from([(asset.sha256, 1)]));
+    let estimate = approved.clone();
+    let error = inventory
+        .prepare_files(&[model], &approved, &|| Ok(()))
+        .unwrap_err();
+    let reason = error.downcast_ref::<Recheck>().unwrap();
+    assert_eq!((reason.digest.as_str(), reason.bytes), (asset.sha256, 2));
+    assert_eq!(partial.metadata()?.len(), asset.size - 2);
+    approved.expand(reason);
+    assert_eq!(approved.bytes(), 2);
+    assert!(approved.covers(&estimate) && !estimate.covers(&approved));
+    let mut available = Missing::default();
+    available.expand(reason);
+    assert_eq!(available, Missing::default());
+
+    let writer = download::preparation(&inventory.root, asset.sha256, &|| Ok(()))?;
+    let checks = std::cell::Cell::new(0);
+    let error = inventory
+        .prepare_files(&[model], &approved, &|| {
+            checks.set(checks.get() + 1);
+            ensure!(checks.get() < 4, crate::Cancelled);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.is::<crate::Cancelled>());
+    drop(writer);
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
+#[test]
+fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let cache = env::temp_dir().join(format!("boubou-speech-lock-{}", std::process::id()));
+    let inventory = Inventory::new(&cache);
+    let prepare = || {
+        inventory
+            .open(
+                Model::Speech(&crate::models::catalog::POCKET),
+                Access::Reuse,
+                std::time::Duration::ZERO,
+                &|| Ok(()),
+            )
+            .unwrap_err()
+    };
+    let activity = Activity::default();
+    let operation = activity.admit(Source::Http, None).unwrap();
+    let held = download::preparation_lock(&cache.join("qwen"))?;
+    assert!(matches!(
+        operation.run(prepare).downcast_ref(),
+        Some(crate::Unavailable::Busy)
+    ));
+    assert_eq!(activity.snapshot().entries[0].phase, Phase::Waiting);
+    drop(held);
+    assert!(matches!(
+        prepare().downcast_ref(),
+        Some(crate::InferenceError::MissingFiles)
+    ));
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}

@@ -48,8 +48,8 @@ pub struct Session(RefCell<State>);
 impl Runtime {
     pub fn open(&self, selection: Selection, check: &dyn Fn() -> Result<()>) -> Result<Session> {
         ensure!(selection.models().next().is_some(), "Select a model");
-        let operations = self.session_workers(selection, check)?;
-        let jobs = Jobs::start(operations, selection)?;
+        let executor = self.session_workers(selection, check)?;
+        let jobs = Jobs::start(executor, selection)?;
         Ok(Session::new(selection, jobs))
     }
 }

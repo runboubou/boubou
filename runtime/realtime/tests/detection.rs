@@ -1,7 +1,7 @@
 use super::*;
-use crate::models::catalog::{
-    DETECTOR,
-    onnx::{STATE_BYTES, WINDOW},
+use crate::{
+    models::catalog::DETECTOR,
+    protocol::onnx::{STATE_BYTES, WINDOW},
 };
 
 mod ordering;

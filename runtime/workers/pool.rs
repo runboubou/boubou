@@ -4,7 +4,7 @@ use super::{
     Server,
     budget::{self, Peak},
 };
-use crate::models::catalog::Model;
+use crate::{Unavailable, models::catalog::Model};
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
@@ -32,21 +32,6 @@ struct Entry {
     pending: Option<ExitCheck>,
 }
 
-#[derive(Debug)]
-pub enum Unavailable {
-    Busy,
-    Capacity,
-}
-impl std::fmt::Display for Unavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Busy => "The selected worker is busy.",
-            Self::Capacity => "The selected models exceed available memory.",
-        })
-    }
-}
-impl std::error::Error for Unavailable {}
-
 pub struct Lease<'a> {
     pool: &'a Pool,
     model: Model,
@@ -62,11 +47,9 @@ fn same_binding(a: Model, b: Model) -> bool {
     }
 }
 
-#[cfg(feature = "test-support")]
-impl crate::Runtime {
-    /// Supply a worker for its first job without simulating a previous successful request.
-    pub fn with_workers(cache: &std::path::Path, workers: Vec<(Model, Server)>) -> Self {
-        let mut runtime = Self::new(cache, true);
+impl Pool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_workers(workers: Vec<(Model, Server)>) -> Self {
         let mut pool = Pool::new(u64::MAX);
         for (model, worker) in workers {
             pool.entries.get_mut().unwrap().insert(
@@ -78,12 +61,9 @@ impl crate::Runtime {
                 },
             );
         }
-        runtime.ops.pool = pool.into();
-        runtime
+        pool
     }
-}
 
-impl Pool {
     pub fn new(capacity: u64) -> Self {
         Self {
             capacity,
@@ -207,7 +187,7 @@ impl Pool {
         any
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn acquire(
         &self,
         model: Model,
@@ -303,7 +283,7 @@ impl Pool {
             if let Some(stale) = worker.take() {
                 self.stop(model, stale)?;
             }
-            let _preparing = crate::progress::Preparing;
+            let _preparing = crate::activity::Preparing;
             let started = prepare()
                 .and_then(|prepared| {
                     self.make_room(model)?;
@@ -579,7 +559,7 @@ mod tests {
             return Ok(());
         }
         let runtime = Runtime::new(&std::env::temp_dir(), true);
-        let pool = &runtime.ops.pool;
+        let pool = &runtime.executor.pool;
         pool.acquire(SPEECH, 1, test_support::loaded_reader)?
             .release();
         pool.entries.lock().unwrap().insert(
@@ -589,7 +569,7 @@ mod tests {
                 ..Entry::default()
             },
         );
-        runtime.ops.with_capacity(|| {
+        runtime.executor.with_capacity(|| {
             if pool.entries.lock().unwrap().contains_key(&OTHER) {
                 return Err(anyhow::Error::new(Unavailable::Capacity).context(budget::DeviceMemory));
             }

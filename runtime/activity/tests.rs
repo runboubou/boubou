@@ -7,9 +7,9 @@ fn buttons_expire_when_the_operation_prompt_or_host_changes() {
         let writer = host.admit(Source::Preparation, name.clone()).unwrap();
         let other = host.admit(Source::Preparation, name).unwrap();
         let ask = |op: &Operation, bytes| {
-            let mut work = op.0.lock().unwrap();
-            work.offer(Phase::Consent(bytes), Command::Approve);
-            work.entry.control.unwrap().token
+            let ticket = op.ready(&|| Ok(()), false, || false).unwrap();
+            assert!(op.commit(ticket, Transition::Consent(bytes)).unwrap());
+            op.0.lock().unwrap().entry.control.unwrap().token
         };
         let first = ask(&writer, 3);
         let second = ask(&other, 3);
@@ -20,12 +20,22 @@ fn buttons_expire_when_the_operation_prompt_or_host_changes() {
         assert!(!host.control(first, Command::Approve));
         assert!(host.control(full, Command::Approve));
         let button = || host.snapshot().entries[0].control.unwrap().token;
-        let pause = button();
+        let ticket = host.snapshot().entries[0].control;
+        let pause = ticket.unwrap().token;
+        assert!(writer.commit(ticket, Transition::Retry).unwrap());
+        assert_eq!(button(), pause);
         writer.set_phase(Phase::Downloading(3, 6));
         assert!(host.control(pause, Command::Pause));
         writer.set_phase(Phase::Verifying);
         assert_eq!(writer.phase(), Phase::Paused);
         assert!(host.control(button(), Command::Resume));
+        let resumed = button();
+        assert!(writer.check_ticket(ticket).is_err());
+        assert!(!writer.commit(ticket, Transition::Consent(9)).unwrap());
+        assert!(!writer.commit(ticket, Transition::Retry).unwrap());
+        assert!(!writer.commit(ticket, Transition::Complete).unwrap());
+        assert_eq!(button(), resumed);
+        assert_eq!(writer.phase(), Phase::Waiting);
         assert!(!host.control(pause, Command::Cancel));
         assert!(host.control(second, Command::Cancel));
         other.set_phase(Phase::Downloading(6, 6));

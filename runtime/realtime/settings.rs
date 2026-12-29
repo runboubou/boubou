@@ -502,7 +502,9 @@ impl Settings {
                 Setting::Language(code) => {
                     self.reply_language = code
                         .as_deref()
-                        .map(|code| crate::profiles::reply_language(code).ok_or("reply_language"))
+                        .map(|code| {
+                            crate::models::languages::reply_language(code).ok_or("reply_language")
+                        })
                         .transpose()?;
                 }
                 _ if models.llm.is_none() => return Err("llm"),

@@ -33,7 +33,7 @@ pub(crate) fn cuda_error(error: &anyhow::Error) -> &'static str {
 
 #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
 fn cuda_uuid(id: [u8; 16]) -> anyhow::Result<std::ffi::CString> {
-    let id = crate::assets::hex(&id);
+    let id = crate::hex(&id);
     Ok(std::ffi::CString::new(format!(
         "GPU-{}-{}-{}-{}-{}",
         &id[..8],

@@ -1,0 +1,382 @@
+//! A verified command owns its handles until the worker takes them.
+#[cfg(windows)]
+use super::windows::Guard;
+use super::{Executor, Mode, Server, job::receive_until};
+use crate::{
+    InferenceError, Unavailable,
+    activity::{Phase, phase},
+    models::{
+        cache::Access,
+        catalog::{Decoder, Model, Reader, Synth},
+    },
+    protocol::{candle, llama, onnx, pocket, whisper},
+};
+use anyhow::{Context, Result, bail, ensure};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+use std::{
+    env,
+    fs::File,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{fs, os::fd::AsRawFd, path::Path};
+
+impl Model {
+    #[cfg(target_os = "macos")]
+    fn needs_scratch(self) -> bool {
+        match self {
+            Self::Speech(b) => b.reader == Synth::Omni,
+            Self::Reference(b) => b.reader == Reader::OmniVoice,
+            _ => false,
+        }
+    }
+
+    pub(super) fn worker(self) -> &'static str {
+        match self {
+            Self::Speech(b) => match b.reader {
+                Synth::Pocket(_) | Synth::Phonon => "pocket",
+                Synth::Qwen | Synth::Omni => "candle",
+                Synth::Supertonic | Synth::Mms | Synth::Kitten | Synth::Kokoro | Synth::Chat => {
+                    "onnx"
+                }
+            },
+            Self::Recognition(b) => match b.decoder {
+                Decoder::Whisper(_) => "whisper",
+                Decoder::Parakeet => "onnx",
+            },
+            Self::Generation(_) => "llama",
+            Self::Reference(_) => "candle",
+            Self::Detector(_) => "onnx",
+        }
+    }
+
+    pub(crate) fn ready(self) -> &'static [u8] {
+        match self {
+            Self::Speech(b) => match b.reader {
+                Synth::Pocket(_) => pocket::READY,
+                Synth::Phonon => pocket::PHONON,
+                Synth::Supertonic => onnx::SUPERTONIC,
+                Synth::Mms => onnx::MMS,
+                Synth::Kitten => onnx::KITTEN,
+                Synth::Kokoro => onnx::KOKORO,
+                Synth::Chat => onnx::CHAT,
+                Synth::Qwen => candle::CUSTOM,
+                Synth::Omni => candle::STOCK,
+            },
+            Self::Recognition(b) => match b.decoder {
+                Decoder::Whisper(_) => whisper::READY,
+                Decoder::Parakeet => onnx::PARAKEET,
+            },
+            Self::Generation(b) => llama::ready(b.cuda),
+            Self::Reference(b) => match b.reader {
+                Reader::Qwen => candle::BASE,
+                Reader::VoxCpm => candle::VOX,
+                Reader::OmniVoice => candle::OMNI,
+            },
+            Self::Detector(b) => {
+                if b.turn_completion {
+                    onnx::TURN
+                } else {
+                    onnx::SILERO
+                }
+            }
+        }
+    }
+}
+impl Synth {
+    fn family(self) -> &'static str {
+        match self {
+            Self::Pocket(_) => "pocket",
+            Self::Phonon => "phonon",
+            Self::Mms => "mms",
+            Self::Supertonic => "supertonic",
+            Self::Kitten => "kitten",
+            Self::Kokoro => "kokoro",
+            Self::Chat => "chattts",
+            Self::Qwen => "qwen-custom",
+            Self::Omni => "omni-stock",
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verify_signature(path: &Path) -> Result<()> {
+    ensure!(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--deep"])
+            .arg(path)
+            .status()?
+            .success(),
+        "The local runtime failed signature verification."
+    );
+    Ok(())
+}
+
+fn executable(model: Model) -> Result<PathBuf> {
+    let name = format!("boubou-{}{}", model.worker(), env::consts::EXE_SUFFIX);
+    let exe = env::current_exe()?;
+    #[cfg(unix)]
+    let exe = exe.canonicalize()?;
+    let exe = exe.with_file_name(&name);
+    #[cfg(windows)]
+    crate::platform::files::local(&exe)?;
+    let meta = exe
+        .symlink_metadata()
+        .with_context(|| format!("Missing {name} worker"))?;
+    ensure!(meta.is_file(), "Invalid {name} worker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o111 != 0,
+            "Non-executable {name} worker"
+        );
+    }
+    Ok(exe)
+}
+
+pub(super) struct Launch {
+    #[cfg(target_os = "macos")]
+    scratch: Option<tempfile::TempDir>,
+    pub(super) command: Command,
+    #[cfg(windows)]
+    files: Vec<File>,
+    #[cfg(windows)]
+    guard: Option<Guard>,
+}
+
+impl Launch {
+    pub(super) fn verify(model: Model, check: &dyn Fn() -> Result<()>) -> Result<Self> {
+        phase(Phase::Verifying);
+        check()?;
+        let exe = executable(model)?;
+        #[cfg(unix)]
+        if exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+        {
+            verify_signature(
+                exe.ancestors()
+                    .nth(3)
+                    .context("Missing application bundle")?,
+            )?;
+        } else {
+            let receipt = exe.with_file_name("BUILD.json");
+            if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
+                let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+                ensure!(
+                    build[format!("{}_sha256", model.worker())]
+                        == crate::digest::sha256(File::open(&exe)?)?,
+                    "The inference worker does not match this build."
+                );
+            }
+        }
+        let mut command = Server::command(exe);
+        command.env_clear();
+        if model.worker() == "candle" {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+            command
+                .env("RAYON_NUM_THREADS", threads.to_string())
+                .env("VECLIB_MAXIMUM_THREADS", threads.to_string());
+        }
+        match model {
+            Model::Speech(b) => {
+                command.arg(b.reader.family());
+                match b.reader {
+                    Synth::Pocket(layout) => {
+                        command.arg(layout).arg(b.languages().next().unwrap());
+                    }
+                    Synth::Kitten | Synth::Kokoro => {
+                        command.arg(b.voice);
+                    }
+                    _ => (),
+                }
+            }
+            Model::Generation(b) => {
+                command
+                    .arg(b.billions.to_string())
+                    .arg(b.context_tokens.to_string())
+                    .arg(b.defaults.total.to_string())
+                    .arg(b.cuda.to_string());
+            }
+            Model::Detector(b) => {
+                command.arg(if b.turn_completion {
+                    "smart-turn"
+                } else {
+                    "silero"
+                });
+            }
+            Model::Recognition(b) => {
+                command.arg(match b.decoder {
+                    Decoder::Whisper(count) => count.to_string(),
+                    Decoder::Parakeet => "parakeet".into(),
+                });
+            }
+            Model::Reference(b) => {
+                command.arg(match b.reader {
+                    Reader::Qwen => "qwen-base",
+                    Reader::VoxCpm => "voxcpm",
+                    Reader::OmniVoice => "omni",
+                });
+            }
+        }
+        Ok(Self {
+            #[cfg(windows)]
+            guard: Guard::verify(model, &command)?,
+            command,
+            #[cfg(windows)]
+            files: Vec::new(),
+            #[cfg(target_os = "macos")]
+            scratch: None,
+        })
+    }
+
+    pub(super) fn start(self, record: File) -> Result<Server> {
+        let server = Server::native(
+            self.command,
+            record,
+            #[cfg(windows)]
+            self.files,
+            #[cfg(windows)]
+            self.guard,
+        );
+        #[cfg(target_os = "macos")]
+        let server = server.map(|mut worker| {
+            worker.scratch = self.scratch;
+            worker
+        });
+        server
+    }
+}
+
+pub(super) fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    phase(Phase::Loading);
+    let expected = model.ready();
+    // Readiness includes hashing and loading the selected weights. Allow
+    // 128 MiB/s of cold I/O on top of startup, once for the entire banner.
+    let bytes = model.assets().iter().map(|a| a.size).sum::<u64>();
+    let deadline = Instant::now() + Duration::from_secs(30 + bytes.div_ceil(128 << 20));
+    // Reject a shorter worker banner at the first mismatch.
+    let socket = server.stream();
+    for &byte in expected {
+        let mut status = [0];
+        receive_until(socket, &mut status, deadline, check)?;
+        ensure!(status[0] == byte, "Incompatible inference worker");
+    }
+    #[cfg(windows)]
+    if let Some(guard) = &server.guard {
+        guard.loaded();
+    }
+    Ok(())
+}
+
+impl Executor {
+    pub(crate) fn installed(&self, model: Model, any_voice: bool) -> bool {
+        matches!(model, Model::Detector(d) if d.embedded())
+            || (executable(model).is_ok() && self.files.present(model, any_voice))
+    }
+
+    /// Keep the ordered session thread on presence checks only.
+    pub(crate) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
+        let model = Model::Speech(voice);
+        self.mode != Mode::Online && (executable(model).is_err() || !self.files.can_reuse(model))
+    }
+
+    pub(crate) fn check_runner(model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        if matches!(model, Model::Detector(d) if d.embedded()) {
+            return check();
+        }
+        let _launch = Launch::verify(model, check)?;
+        #[cfg(windows)]
+        if let Some(guard) = &_launch.guard {
+            guard.loaded();
+        }
+        Ok(())
+    }
+
+    pub(super) fn attach_files(
+        &self,
+        model: Model,
+        launch: &mut Launch,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        // A content request must not wait for another consumer's download.
+        let (access, wait) = match self.mode {
+            Mode::Desktop => (Access::Reuse, Duration::ZERO),
+            Mode::Offline => (Access::Reuse, Duration::from_secs(300)),
+            Mode::Online => (Access::Download, Duration::from_secs(300)),
+        };
+        let files = match self.files.open(model, access, wait, check) {
+            Err(e)
+                if self.mode == Mode::Desktop
+                    && matches!(e.downcast_ref(), Some(Unavailable::Busy)) =>
+            {
+                bail!(InferenceError::MissingFiles)
+            }
+            result => result?,
+        };
+        for (asset, file) in files {
+            #[cfg(unix)]
+            let fd = super::unix::inherit(&mut launch.command, file.as_raw_fd(), None)?;
+            #[cfg(windows)]
+            let fd = {
+                let handle = file.as_raw_handle() as usize;
+                launch.files.push(file);
+                handle
+            };
+            launch
+                .command
+                .arg(fd.to_string())
+                .arg(asset.size.to_string())
+                .arg(asset.sha256);
+        }
+        #[cfg(target_os = "macos")]
+        if model.needs_scratch() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            launch.command.env("BOUBOU_MODEL_SCRATCH", dir.path());
+            launch.scratch = Some(dir);
+        }
+        Ok(())
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn test_worker(command: Command) -> Result<Server> {
+    #[cfg(unix)]
+    let record = File::open("/dev/null")?;
+    #[cfg(windows)]
+    let record = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        let name = format!("boubou-{}.test", crate::platform::random_hex::<16>()?);
+        File::options()
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(std::env::temp_dir().join(name))?
+    };
+    Launch {
+        command,
+        #[cfg(windows)]
+        files: Vec::new(),
+        #[cfg(target_os = "macos")]
+        scratch: None,
+        #[cfg(windows)]
+        guard: None,
+    }
+    .start(record)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn ready_reader(server: &Server, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    ready(
+        server,
+        Model::Speech(&crate::models::catalog::POCKET),
+        check,
+    )
+}

@@ -2,19 +2,48 @@ use super::*;
 
 #[test]
 fn unavailable_desktop_voice_keeps_the_current_session_settings() -> Result<()> {
-    let runtime = Runtime::desktop(&std::env::temp_dir().join(id("no-voices")));
+    use crate::{models::catalog::Model, test_support::isolated_host};
+    use std::fs;
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    let runtime = Runtime::desktop(&dir);
     let models = Selection::resolve([("tts", "pocket-tts:english_2026-10"), ("voice", "alba")])?;
-    let session = Session::new(models, Jobs::start(Arc::new(runtime.ops), models)?);
+    let next = models.tts.unwrap().with_voice(Some("marius")).unwrap();
+    let session = Session::new(models, Jobs::start(Arc::new(runtime.executor), models)?);
     let _ = session.read()?;
     let before = session.position();
-    session.send(None, update(json!({"audio":{"output":{"voice":"marius"}}})))?;
-    let events = [session.read()?.unwrap()];
-    assert_eq!(
-        error(&events),
-        ("missing_files", "session.audio.output.voice")
-    );
-    assert_eq!(session.0.borrow().settings.voice, models.tts);
-    assert_eq!(session.position(), before);
+    let change = || -> Result<_> {
+        session.send(None, update(json!({"audio":{"output":{"voice":"marius"}}})))?;
+        Ok([session.read()?.unwrap()])
+    };
+    let refused = || -> Result<()> {
+        assert_eq!(
+            error(&change()?),
+            ("missing_files", "session.audio.output.voice")
+        );
+        assert_eq!(session.0.borrow().settings.voice, models.tts);
+        assert_eq!(session.position(), before);
+        Ok(())
+    };
+
+    let worker = dir.join(format!("boubou-pocket{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    crate::test_support::write_program(&worker, "#!/bin/sh\nexit 1\n");
+    #[cfg(windows)]
+    fs::write(&worker, b"unused")?;
+    refused()?;
+    let absent = dir.join("absent");
+    fs::rename(&worker, &absent)?;
+    for asset in Model::Speech(next).assets() {
+        let file = dir.join("qwen").join(asset.path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::File::create(file)?.set_len(asset.size)?;
+    }
+    refused()?;
+    // Only presence is checked here. A cold launch still has to verify the bytes.
+    fs::rename(absent, worker)?;
+    assert_eq!(updated(&change()?)["audio"]["output"]["voice"], "marius");
     Ok(())
 }
 
