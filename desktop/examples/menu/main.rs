@@ -55,8 +55,7 @@ impl Preview {
             "game" | "microphone" => {
                 menu.clients.push(game());
                 if scene == "microphone" {
-                    menu.details
-                        .push(Row::item("Open Microphone Settings…", Action::Microphone));
+                    menu.details.push(Row::microphone());
                 }
             }
             "consent" => {
@@ -82,26 +81,25 @@ impl Preview {
                     ));
                 }
             }
-            "offline" => menu.clients.push(reader(Failed("Offline · Retry"))),
+            "offline" => menu.clients.push(reader(Failed)),
             "disk" => menu.clients.push(reader(LowSpace)),
             "memory" => menu.clients.push(reader(WaitingForMemory)),
             "interrupted" | "failed" => {
                 let reason = if scene == "interrupted" {
-                    "The conversation stopped."
+                    "Conversation stopped"
                 } else {
-                    "Could not prepare the selected models. Try again."
+                    "Setup failed"
                 };
-                menu.problem(reason, "", Some("Retry"));
+                menu.details.push(Row::retry(reason, 0));
             }
             "unknown" => {
-                menu.status = "Standby";
+                menu.offline = true;
                 menu.details
-                    .push(Row::new(Kind::Text, "Local API · Activity unknown", ""));
+                    .push(Row::new(Kind::Text, "Local API", "Activity unknown"));
             }
             "unavailable" => {
-                menu.status = "Needs attention";
-                menu.clients
-                    .push(Client::new(5, "Local service", Failed("Retry")));
+                menu.offline = true;
+                menu.details.push(Row::retry("Local Service", 0));
             }
             "idle" | "storage" | "empty" => {
                 if scene == "empty" {
@@ -169,7 +167,7 @@ impl App for Preview {
             Remove => {
                 m.downloads.retain(|d| !d.selected);
                 if let Some(client) = m.clients.iter_mut().find(|c| c.activity == LowSpace) {
-                    client.activity = Failed("Retry");
+                    client.activity = Failed;
                 }
                 m.page = Page::Notice("Preview only. No files were removed.");
             }
@@ -177,10 +175,9 @@ impl App for Preview {
                 m.clients.retain(|c| c.id != id);
                 m.page = Page::Home;
             }
-            Retry(id) if m.status == "Needs attention" => {
+            Retry(0) => {
                 m.details.clear();
-                m.clients.retain(|c| c.id != id);
-                m.status = "Ready";
+                m.offline = false;
             }
             Pause(id) | Resume(id) | Download(id) | Reconnect(id) | Retry(id) => {
                 let Some(client) = m.clients.iter_mut().find(|client| client.id == id) else {

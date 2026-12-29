@@ -96,8 +96,10 @@ fn the_host_can_stay_ready_while_one_app_reconnects() {
     click(&mut app, "Project Zomboid");
     assert_eq!(app.rows(), Preview::new("menu").unwrap().rows());
     let mut service = Preview::new("unavailable").unwrap();
-    assert_ne!(service.rows()[0].detail, "Ready");
-    click(&mut service, "Local service");
+    assert_eq!(service.rows()[0].detail, "Offline");
+    assert_eq!(service.rows()[2].detail, "Retry");
+    assert_eq!(service.rows().last().unwrap().action, Some(Action::Quit));
+    click(&mut service, "Local Service");
     assert_eq!(service.rows(), Preview::new("idle").unwrap().rows());
 }
 
@@ -169,7 +171,11 @@ fn back_cancels_selection_and_quit_respects_local_activity() {
 
 #[test]
 fn recovery_stays_with_the_affected_app() {
+    let waiting = Preview::new("memory").unwrap().rows();
+    assert_eq!(waiting[2].detail, "Waiting");
+    assert!(waiting[2].action.is_none());
     let mut app = Preview::new("offline").unwrap();
+    assert_eq!(app.rows()[2].detail, "Retry");
     app.menu.clients.insert(0, game());
     click(&mut app, "Audiobook Reader");
     assert_eq!(app.rows()[2].kind, Kind::Connected);
@@ -206,7 +212,7 @@ fn progress_is_not_readiness_and_a_late_pause_cannot_replace_a_retry() {
     }
     app.menu.clients[0].activity = transfer(20, 0);
     assert_eq!(app.rows()[2].detail, "Pause");
-    app.menu.clients[0].activity = Activity::Failed("Retry");
+    app.menu.clients[0].activity = Activity::Failed;
     app.activate(pause);
     assert_eq!(app.rows()[2].detail, "Retry");
 }

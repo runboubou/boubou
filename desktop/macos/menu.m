@@ -8,7 +8,7 @@ extern void menu_dismiss(void *context);
 extern void menu_shutdown(void *context);
 
 enum { KindHeader, KindConnected, KindActive, KindTransfer, KindText, KindItem, KindMore,
-       KindCheck, KindDestructive, KindDisabled, KindSeparator, KindReconnect };
+       KindCheck, KindDestructive, KindDisabled, KindSeparator };
 static const CGFloat Width = 312, Inset = 16;
 
 static NSString *String(const char *text) {
@@ -24,13 +24,13 @@ static NSTextField *Label(NSString *text, NSFont *font, NSColor *color) {
     return field;
 }
 
-static NSImageView *Dot(BOOL halo, NSString *label) {
+static NSImageView *Dot(BOOL halo, BOOL offline, NSString *label) {
     NSImage *image = [NSImage imageWithSize:NSMakeSize(14,14) flipped:NO drawingHandler:^BOOL(NSRect rect) {
         if (halo) {
             [[NSColor.systemGreenColor colorWithAlphaComponent:0.25] setFill];
             [[NSBezierPath bezierPathWithOvalInRect:rect] fill];
         }
-        [NSColor.systemGreenColor setFill];
+        [(offline ? NSColor.secondaryLabelColor : NSColor.systemGreenColor) setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect, 3.5, 3.5)] fill];
         return YES;
     }];
@@ -39,6 +39,32 @@ static NSImageView *Dot(BOOL halo, NSString *label) {
     dot.accessibilityLabel = label;
     return dot;
 }
+
+static BOOL Activates(NSEvent *event) {
+    return event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49;
+}
+
+static void Highlight(NSView *view) {
+    [NSColor.quaternaryLabelColor setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(view.bounds,5,0) xRadius:7 yRadius:7] fill];
+}
+
+// A tab in a native title reserves a shortcut column. These buttons instead
+// use the same right inset as a progress value.
+@interface ActionRow : NSButton
+@end
+
+@implementation ActionRow
+- (NSView *)hitTest:(NSPoint)point { return [super hitTest:point] ? self : nil; }
+- (void)keyDown:(NSEvent *)event {
+    if (Activates(event)) {
+        if (!event.isARepeat) [self performClick:nil];
+    } else [super keyDown:event];
+}
+- (void)drawRect:(NSRect)rect {
+    if (self.enclosingMenuItem.highlighted || self.highlighted) Highlight(self);
+}
+@end
 
 @interface TransferRow : NSView
 @property(nonatomic) NSButton *control;
@@ -57,26 +83,32 @@ static NSImageView *Dot(BOOL halo, NSString *label) {
     self.control.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", paused ? @"Resume" : @"Pause", self.bar.accessibilityLabel];
 }
 - (void)keyDown:(NSEvent *)event {
-    if (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+    if (Activates(event)) {
         if (!event.isARepeat) [self.control performClick:nil];
     } else [super keyDown:event];
 }
 - (void)drawRect:(NSRect)rect {
-    if (self.enclosingMenuItem.highlighted) {
-        [NSColor.quaternaryLabelColor setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,5,0) xRadius:7 yRadius:7] fill];
-    }
+    if (self.enclosingMenuItem.highlighted) Highlight(self);
 }
 @end
 
-// AppKit supplies the background, scrolling, keyboard navigation and every
-// command row. Only status and progress need a custom view inside the menu.
+// AppKit owns the menu. Give status, progress and inline actions one layout.
 static NSView *Status(int kind, NSString *title, NSString *detail, int percent, BOOL paused, id target) {
     NSFont *font = [NSFont menuFontOfSize:0];
     BOOL header = kind == KindHeader, transfer = kind == KindTransfer;
     BOOL ready = header && [detail isEqual:@"Ready"];
+    BOOL offline = header && [detail isEqual:@"Offline"];
+    BOOL action = kind == KindItem;
     CGFloat height = header ? 34 : transfer ? 53 : 28;
-    NSView *view = transfer ? [TransferRow new] : [NSView new];
+    NSView *view = transfer ? [TransferRow new] : action ? [ActionRow new] : [NSView new];
+    if (action) {
+        NSButton *button = (NSButton *)view;
+        button.title = @"";
+        button.bordered = NO;
+        button.target = target;
+        button.action = @selector(press:);
+        button.accessibilityLabel = [NSString stringWithFormat:@"%@, %@",title,detail];
+    }
     view.frame = NSMakeRect(0,0,Width,height);
     view.autoresizingMask = NSViewWidthSizable;
     if ((kind == KindText && !detail.length) || (header && ![title isEqual:@"BouBou"])) {
@@ -93,7 +125,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     CGFloat end = Width - Inset;
     if (detail.length) {
         NSFont *size = transfer ? [NSFont systemFontOfSize:12] : font;
-        NSTextField *info = Label(detail, size, ready ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
+        NSTextField *info = Label(detail, size, ready ? NSColor.systemGreenColor : action ? NSColor.labelColor : NSColor.secondaryLabelColor);
         NSSize bounds = info.frame.size;
         bounds.width = MIN(bounds.width, Width / 2);
         if (transfer) {
@@ -104,11 +136,15 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
         end -= bounds.width;
         info.frame = NSMakeRect(end, round(center - bounds.height/2), bounds.width, bounds.height);
         info.autoresizingMask = NSViewMinXMargin;
+        if (kind == KindText && [detail isEqual:@"Waiting"]) {
+            view.toolTip = @"Waiting for memory";
+            info.accessibilityLabel = view.toolTip;
+        }
         [view addSubview:info];
         end -= 6;
     }
-    if (ready || kind == KindConnected || kind == KindActive) {
-        NSImageView *dot = Dot(kind == KindActive, ready ? nil : kind == KindActive ? @"Active" : @"Connected");
+    if (ready || offline || kind == KindConnected || kind == KindActive) {
+        NSImageView *dot = Dot(kind == KindActive, offline, header ? nil : kind == KindActive ? @"Active" : @"Connected");
         dot.frame = NSMakeRect(end - 14, center - 7, 14, 14);
         dot.autoresizingMask = NSViewMinXMargin;
         [view addSubview:dot];
@@ -132,7 +168,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
         if (!target) return view;
         NSButton *control = [NSButton new];
         control.target = target;
-        control.action = @selector(transfer:);
+        control.action = @selector(press:);
         control.imagePosition = NSImageOnly;
         control.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightRegular];
         control.bordered = NO;
@@ -219,12 +255,13 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     self.timer = nil;
 }
 
-- (void)transfer:(NSButton *)button {
+- (void)press:(NSButton *)button {
     NSMenuItem *item = button.enclosingMenuItem;
-    if (item && item.menu == self.root) {
-        menu_activate(self.context, (int)item.tag, false);
-        [self refresh];
-    }
+    if (!item || item.menu != self.root) return;
+    BOOL leaves = item.representedObject != nil;
+    if (leaves) [self.root cancelTracking];
+    menu_activate(self.context, (int)item.tag, false);
+    if (!leaves) [self refresh];
 }
 
 - (void)choose:(NSMenuItem *)sender {
@@ -288,6 +325,8 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
         host.more = [NSMenu new];
         host.more.autoenablesItems = NO;
         item.submenu = host.more;
+    } else if (kind == KindItem && !submenu && detail.length && !shortcut) {
+        item.view = Status(kind, title, detail, 0, NO, host);
     } else if (kind <= KindText) {
         if (kind == KindTransfer && [item.view isKindOfClass:TransferRow.class]
                 && [((TransferRow *)item.view).bar.accessibilityLabel isEqual:title]) {
@@ -310,7 +349,7 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
             NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:line
                 attributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont menuFontOfSize:0]}];
             [text addAttribute:NSForegroundColorAttributeName
-                        value:kind == KindReconnect ? NSColor.systemRedColor : NSColor.secondaryLabelColor
+                        value:NSColor.secondaryLabelColor
                         range:NSMakeRange(title.length+1,detail.length)];
             item.attributedTitle = text;
             item.accessibilityLabel = [NSString stringWithFormat:@"%@, %@",title,detail];

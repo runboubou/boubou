@@ -367,8 +367,20 @@ fn snapshot(
     };
     let mut menu = crate::activity::menu(host, page, startup == Startup::On, preparation);
     if let Some(trouble) = trouble {
-        let (cause, advice) = view::guidance(trouble);
-        menu.problem(cause, advice, view::retry(trouble));
+        let cause = match trouble {
+            Trouble::Model => "Setup failed",
+            Trouble::DiskSpace => "Not enough disk space",
+            Trouble::Interrupted => "Conversation stopped",
+            Trouble::Failed => "Game Link stopped",
+            Trouble::Options | Trouble::VoiceProgram => {
+                let (cause, advice) = view::guidance(trouble);
+                for text in [cause, advice] {
+                    menu.details.push(Row::new(Kind::Text, text, ""));
+                }
+                return menu;
+            }
+        };
+        menu.details.push(Row::retry(cause, 0));
         return menu;
     }
     if let Some(State::Connected(_, voice, sound)) = state {
@@ -388,11 +400,11 @@ fn snapshot(
         }
     }
     if let Some(why) = voice_off {
-        menu.details.push(Row::new(Kind::Text, why.cause(), ""));
-        menu.details.push(Row::new(Kind::Text, why.advice(), ""));
         if why.opens_settings() {
-            menu.details
-                .push(Row::item("Open Microphone Settings…", Choice::Microphone));
+            menu.details.push(Row::microphone());
+        } else {
+            menu.details.push(Row::new(Kind::Text, why.cause(), ""));
+            menu.details.push(Row::new(Kind::Text, why.advice(), ""));
         }
     }
     menu
@@ -735,9 +747,17 @@ mod tests {
                 Startup::Off,
             )
             .rows();
-            assert_eq!(rows[2].title, cause);
-            assert_eq!(rows[3].title, advice);
-            assert_eq!(rows[4].action, Some(Choice::Retry(0)));
+            assert_eq!(
+                rows[2].title,
+                match expected {
+                    Trouble::DiskSpace => "Not enough disk space",
+                    Trouble::Model => "Setup failed",
+                    Trouble::Interrupted => "Conversation stopped",
+                    _ => unreachable!(),
+                }
+            );
+            assert_eq!(rows[2].detail, "Retry");
+            assert_eq!(rows[2].action, Some(Choice::Retry(0)));
             let page = view::Page::new(problem(), setup(), None);
             assert_eq!(page.detail, format!("{cause}\n{advice}"));
             assert_eq!(page.action, Some((SetupAction::TryAgain, "Try again")));
@@ -845,12 +865,15 @@ mod tests {
             assert_eq!(rows[2].title, "Game");
             assert_eq!(rows[3].title, SILENT[0]);
             assert_eq!(rows[4].title, SILENT[1]);
-            assert_eq!(rows[5].title, why.cause());
-            assert_eq!(rows[6].title, why.advice());
-            assert_eq!(
-                rows[7].action == Some(Choice::Microphone),
-                why == VoiceOff::Denied
-            );
+            if why == VoiceOff::Denied {
+                assert_eq!(rows[5].title, "Microphone");
+                assert_eq!(rows[5].detail, "Settings…");
+                assert_eq!(rows[5].action, Some(Choice::Microphone));
+            } else {
+                assert_eq!(rows[5].title, why.cause());
+                assert_eq!(rows[6].title, why.advice());
+                assert!(!rows.iter().any(|r| r.action == Some(Choice::Microphone)));
+            }
             let failed = menu(Some(Trouble::Model));
             assert!(
                 failed
@@ -891,10 +914,7 @@ mod tests {
             Some(Choice::Pause(host.snapshot().entries[0].id))
         );
         game.set_phase(Phase::Waiting);
-        assert_eq!(
-            show(Setup::WaitingForMemory)[2].detail,
-            "Waiting for memory"
-        );
+        assert_eq!(show(Setup::WaitingForMemory)[2].detail, "Waiting");
         game.retire();
         assert_eq!(show(Setup::Paused)[2].action, Some(Choice::Resume(0)));
         assert_eq!(show(Setup::Standby)[2].kind, Kind::More);

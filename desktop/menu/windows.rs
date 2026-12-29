@@ -46,13 +46,22 @@ const SS_NOPREFIX: u32 = 0x80;
 const SS_EDITCONTROL: u32 = 0x2000;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 
-impl Row {
-    fn ready(&self) -> bool {
-        matches!(self.kind, Kind::Header) && self.detail == "Ready"
-    }
+#[derive(Clone, Copy)]
+enum Dot {
+    Green,
+    Active,
+    Offline,
+}
 
-    fn dot(&self) -> bool {
-        self.ready() || matches!(self.kind, Kind::Connected | Kind::Active)
+impl Row {
+    fn dot(&self) -> Option<Dot> {
+        match self.kind {
+            Kind::Header if self.detail == "Ready" => Some(Dot::Green),
+            Kind::Header if self.detail == "Offline" => Some(Dot::Offline),
+            Kind::Connected => Some(Dot::Green),
+            Kind::Active => Some(Dot::Active),
+            _ => None,
+        }
     }
 
     fn caption(&self) -> std::borrow::Cow<'_, str> {
@@ -71,7 +80,6 @@ impl Row {
             Kind::Connected | Kind::Active | Kind::Separator => return String::new(),
             Kind::More => "\u{203A}",
             Kind::Check(true) if self.detail.is_empty() => "✓",
-            Kind::Reconnect => "○",
             _ => "",
         };
         format!("{} {mark}", self.detail).trim().to_owned()
@@ -97,7 +105,7 @@ struct State<'a> {
     monitor: HMONITOR,
     live: bool,
     lines: RefCell<Vec<Row>>,
-    dots: RefCell<Vec<(i32, i32, bool)>>,
+    dots: RefCell<Vec<(i32, i32, Dot)>>,
     pending: Cell<Option<Action>>,
     fonts: Cell<[HFONT; 2]>,
     focus: Cell<HWND>,
@@ -163,7 +171,7 @@ fn columns(dc: HDC, fonts: [HFONT; 2], line: &Row, dpi: u32) -> Columns {
         width => (width + px(dpi, 2)).min(inner / 2),
     };
     let gap = if right > 0 { px(dpi, 8) } else { 0 };
-    let title = inner - right - gap - if line.dot() { px(dpi, 16) } else { 0 };
+    let title = inner - right - gap - if line.dot().is_some() { px(dpi, 16) } else { 0 };
     let font = fonts[usize::from(matches!(line.kind, Kind::Header))];
     Columns {
         right,
@@ -251,12 +259,7 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
         };
         if matches!(
             line.kind,
-            Kind::Item
-                | Kind::Reconnect
-                | Kind::More
-                | Kind::Check(_)
-                | Kind::Destructive
-                | Kind::Disabled
+            Kind::Item | Kind::More | Kind::Check(_) | Kind::Destructive | Kind::Disabled
         ) {
             button(rect(0, y, px(dpi, WIDTH), height))?;
             y += height;
@@ -281,13 +284,17 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
         if cols.right > 0 {
             let top = y + (height - text_height) / 2;
             let area = rect(end - cols.right, top, cols.right, text_height);
-            let id = if line.ready() { READY_ID } else { DETAIL_ID };
+            let id = if matches!(line.dot(), Some(Dot::Green)) {
+                READY_ID
+            } else {
+                DETAIL_ID
+            };
             let style = SS_NOPREFIX | SS_RIGHT | SS_ENDELLIPSIS;
             child(hwnd, WC_STATICW, &line.detail, style, id, area, fonts[0])?;
         }
-        if line.dot() {
+        if let Some(dot) = line.dot() {
             let x = end - cols.right - px(dpi, if cols.right > 0 { 10 } else { 6 });
-            dots.push((x, y + height / 2, matches!(line.kind, Kind::Active)));
+            dots.push((x, y + height / 2, dot));
         }
         y += height;
         if let Kind::Transfer { percent, .. } = line.kind {
@@ -510,7 +517,7 @@ fn draw_button(state: &State, item: &DRAWITEMSTRUCT) {
         );
         let color = match line.kind {
             _ if line.action.is_none() => GetSysColor(COLOR_GRAYTEXT),
-            Kind::Destructive | Kind::Reconnect => RED,
+            Kind::Destructive => RED,
             _ => GetSysColor(COLOR_WINDOWTEXT),
         };
         if let Kind::Transfer { paused, .. } = line.kind {
@@ -562,10 +569,15 @@ fn paint_dots(hwnd: HWND, state: &State) {
         let (dpi, saved) = (GetDpiForWindow(hwnd), SaveDC(dc));
         SelectObject(dc, GetStockObject(NULL_PEN));
         SelectObject(dc, GetStockObject(DC_BRUSH));
-        for &(x, y, halo) in state.dots.borrow().iter() {
+        for &(x, y, dot) in state.dots.borrow().iter() {
             let y = y - state.scroll.get();
-            for (color, radius) in [(HALO, 7), (GREEN, 4)] {
-                if color == GREEN || halo {
+            let color = if matches!(dot, Dot::Offline) {
+                GetSysColor(COLOR_GRAYTEXT)
+            } else {
+                GREEN
+            };
+            for (color, radius) in [(HALO, 7), (color, 4)] {
+                if radius == 4 || matches!(dot, Dot::Active) {
                     let r = px(dpi, radius);
                     SetDCBrushColor(dc, color);
                     Ellipse(dc, x - r, y - r, x + r + 1, y + r + 1);

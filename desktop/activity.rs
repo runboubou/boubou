@@ -5,19 +5,12 @@ use boubou_runtime::activity::{Listener, Phase, Snapshot, Source};
 
 pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>) -> Menu {
     let mut menu = Menu::desktop(page, login);
-    match snapshot.listener {
-        Listener::Starting => menu.status = "Checking",
-        Listener::Listening => {}
-        Listener::Occupied => {
-            menu.status = "Standby";
-            menu.details
-                .push(Row::new(Kind::Text, "Local API · Activity unknown", ""));
-        }
-        Listener::Failed => {
-            menu.status = "Needs attention";
-            menu.details
-                .push(Row::new(Kind::Text, "Local API · Unavailable", ""));
-        }
+    // The header describes our own listener. A game can keep working while
+    // the local API retries, or fail while the API is still ready.
+    menu.offline = snapshot.listener != Listener::Listening;
+    if snapshot.listener == Listener::Occupied {
+        menu.details
+            .push(Row::new(Kind::Text, "Local API", "Activity unknown"));
     }
     // A stored pause can predate the first client. A reservation is not
     // necessarily the selected game when several are waiting.
@@ -79,7 +72,8 @@ mod tests {
             .unwrap();
         game.set_connected(true);
         assert_eq!(rows()[2].kind, Kind::Connected);
-        assert_eq!(rows()[3].title, "Local API · Activity unknown");
+        assert_eq!(rows()[0].detail, "Offline");
+        assert_eq!(rows()[3].detail, "Activity unknown");
         host.set_listener(Listener::Listening);
         let call = host.admit(Source::Http, Some("Dictation".into())).unwrap();
         let reader = host.admit(Source::Realtime, None).unwrap();
@@ -135,7 +129,10 @@ mod tests {
         game.retire();
         assert!(rows().iter().all(|row| row.action != Some(pause)));
         host.set_listener(Listener::Failed);
-        assert_eq!(rows()[3].title, "Local API · Unavailable");
+        assert_eq!(rows()[0].detail, "Offline");
+        assert_eq!(rows()[3].kind, Kind::Separator);
+        host.set_listener(Listener::Listening);
+        assert_eq!(rows()[0].detail, "Ready");
         assert_eq!(rows()[2].title, "Read & Write");
     }
 }

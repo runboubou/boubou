@@ -98,7 +98,6 @@ unsafe extern "C" fn menu_render(context: *mut c_void, view: *mut c_void) {
                 Kind::Destructive => (8, 0),
                 Kind::Disabled => (9, 0),
                 Kind::Separator => (10, 0),
-                Kind::Reconnect => (11, 0),
             };
             let title = CString::new(row.title.as_str()).unwrap_or_default();
             let detail = CString::new(row.detail.as_str()).unwrap_or_default();

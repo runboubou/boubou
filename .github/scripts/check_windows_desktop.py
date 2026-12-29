@@ -48,7 +48,7 @@ QUIET = menu_with("Ready")
 WRONG_OPTIONS = ["Some start options are missing or wrong.", "Check the game folder and voice program options."]
 WRONG_PROGRAM = ["BouBou cannot use a program given for voice.",
                  "Use --voice-program <APP ID>=<PATH TO EXE>, once per app."]
-FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.", "Try again"]
+FAILED = ["Game Link stopped Retry"]
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -390,7 +390,7 @@ def says(exe, env, owner, expected, seconds=20):
 
 def explained(exe, env, owner, trouble):
     """Wait until the owner's menu says why games get no answer, and nothing else."""
-    says(exe, env, owner, menu_with("Needs attention", *trouble))
+    says(exe, env, owner, menu_with("Ready", *trouble))
 
 
 @contextmanager
@@ -468,7 +468,7 @@ def check_troubles(exe, data, env):
     with another_boubou():
         owner, window = launch(exe, env, "--game-folder", mailbox)
         explained(exe, env, owner, FAILED)
-    choose(exe, env, owner, "Try again")
+    choose(exe, env, owner, FAILED[0])
     with paused_game(mailbox):
         try:
             with another_boubou():

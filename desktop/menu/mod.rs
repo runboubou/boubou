@@ -36,11 +36,11 @@ pub enum Kind {
     Destructive,
     Disabled,
     Separator,
-    Reconnect,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Page {
+    #[default]
     Home,
     More,
     Storage,
@@ -99,6 +99,14 @@ impl Row {
         Self::new(Kind::Item, title, "").on(action)
     }
 
+    pub fn retry(title: &str, id: Id) -> Self {
+        Self::new(Kind::Item, title, "Retry").on(Action::Retry(id))
+    }
+
+    pub fn microphone() -> Self {
+        Self::new(Kind::Item, "Microphone", "Settings…").on(Action::Microphone)
+    }
+
     pub fn separator() -> Self {
         Self::new(Kind::Separator, "", "")
     }
@@ -115,7 +123,7 @@ pub enum Activity {
     Permission(u64),
     Transfer { done: u64, total: u64, paused: bool },
     Paused,
-    Failed(&'static str),
+    Failed,
     LowSpace,
 }
 
@@ -152,10 +160,10 @@ impl Client {
         match self.activity {
             Connected => Row::new(Kind::Connected, name, ""),
             Active => Row::new(Kind::Active, name, ""),
-            Disconnected => Row::new(Kind::Reconnect, name, "Reconnect").on(Action::Reconnect(id)),
+            Disconnected => Row::new(Kind::Item, name, "Reconnect").on(Action::Reconnect(id)),
             Checking => Row::new(Kind::Text, name, "Preparing…"),
             Waiting => Row::new(Kind::Text, name, ""),
-            WaitingForMemory => Row::new(Kind::Text, name, "Waiting for memory"),
+            WaitingForMemory => Row::new(Kind::Text, name, "Waiting"),
             Permission(bytes) => Row::new(Kind::Item, name, &format!("Download {}…", size(bytes)))
                 .on(Action::Show(Page::Consent(id))),
             Transfer {
@@ -199,7 +207,7 @@ impl Client {
                 })
             }
             Paused => Row::new(Kind::Item, name, "Resume").on(Action::Resume(id)),
-            Failed(reason) => Row::new(Kind::Item, name, reason).on(Action::Retry(id)),
+            Failed => Row::retry(name, id),
             LowSpace => {
                 Row::new(Kind::Item, name, "Free Up Space…").on(Action::Show(Page::Storage))
             }
@@ -229,8 +237,9 @@ fn size(bytes: u64) -> String {
     }
 }
 
+#[derive(Default)]
 pub struct Menu {
-    pub status: &'static str,
+    pub offline: bool,
     pub clients: Vec<Client>,
     pub details: Vec<Row>,
     pub settings: Vec<Row>,
@@ -240,23 +249,6 @@ pub struct Menu {
     pub can_remove: bool,
     pub downloads: Vec<Download>,
     pub page: Page,
-}
-
-impl Default for Menu {
-    fn default() -> Self {
-        Self {
-            status: "Ready",
-            clients: Vec::new(),
-            details: Vec::new(),
-            settings: Vec::new(),
-            login: false,
-            updates: None,
-            can_cancel: false,
-            can_remove: false,
-            downloads: Vec::new(),
-            page: Page::Home,
-        }
-    }
 }
 
 impl Menu {
@@ -309,7 +301,14 @@ impl Menu {
         };
         match page {
             Home => {
-                let mut rows = vec![Row::new(Header, "BouBou", self.status), Row::separator()];
+                let mut rows = vec![
+                    Row::new(
+                        Header,
+                        "BouBou",
+                        if self.offline { "Offline" } else { "Ready" },
+                    ),
+                    Row::separator(),
+                ];
                 rows.extend(self.clients.iter().map(Client::row));
                 rows.extend_from_slice(&self.details);
                 if rows.len() > 2 {
@@ -487,17 +486,6 @@ impl Menu {
                 Row::item("Licenses", Action::Licenses),
             ],
             ..Self::default()
-        }
-    }
-
-    pub fn problem(&mut self, cause: &str, advice: &str, retry: Option<&str>) {
-        self.status = "Needs attention";
-        self.details.push(Row::new(Kind::Text, cause, ""));
-        if !advice.is_empty() {
-            self.details.push(Row::new(Kind::Text, advice, ""));
-        }
-        if let Some(title) = retry {
-            self.details.push(Row::item(title, Action::Retry(0)));
         }
     }
 }

@@ -78,13 +78,13 @@ mod menu {
         let mut menu = crate::activity::menu(host, page, login, setup);
         let problem = match display {
             Ok(Status::DiskSpace(Some(space))) => space.to_string(),
-            Ok(Status::DiskSpace(None)) => "Free up disk space, then try again.".into(),
-            Ok(Status::ModelFailed) => "Could not prepare the selected models. Try again.".into(),
-            Ok(Status::Interrupted) => "The conversation stopped. Try again.".into(),
+            Ok(Status::DiskSpace(None)) => "Not enough disk space".into(),
+            Ok(Status::ModelFailed) => "Setup failed".into(),
+            Ok(Status::Interrupted) => "Conversation stopped".into(),
             Err(reason) => reason.to_string(),
             _ => return menu,
         };
-        menu.problem(&problem, "", Some("Retry"));
+        menu.details.push(Row::retry(&problem, 0));
         menu
     }
 
@@ -146,7 +146,7 @@ mod menu {
                         }
                     });
                     while host::run(&runtime, &receive, |status| publish(Ok(status))).is_err() {
-                        publish(Err("BouBou stopped answering games."));
+                        publish(Err("Game Link stopped"));
                         if !retry(&receive) {
                             break;
                         }
@@ -166,7 +166,7 @@ mod menu {
                 && let Err(message) = *display
             {
                 return vec![
-                    Row::new(Kind::Header, "BouBou", "Needs attention"),
+                    Row::new(Kind::Header, "BouBou", "Offline"),
                     Row::separator(),
                     Row::new(Kind::Text, message, ""),
                     Row::separator(),
@@ -269,13 +269,14 @@ mod menu {
         for (status, cause) in [
             (Status::DiskSpace(Some(full)), "2 MB"),
             (Status::DiskSpace(None), "disk space"),
-            (Status::ModelFailed, "prepare"),
-            (Status::Interrupted, "conversation stopped"),
+            (Status::ModelFailed, "Setup failed"),
+            (Status::Interrupted, "Conversation stopped"),
         ] {
             let failure = rows(status);
-            assert_eq!(failure[0].detail, "Needs attention");
+            assert_eq!(failure[0].detail, "Ready");
             assert!(failure[2].title.contains(cause));
-            assert_eq!(failure[3].action, Some(Action::Retry(0)));
+            assert_eq!(failure[2].detail, "Retry");
+            assert_eq!(failure[2].action, Some(Action::Retry(0)));
         }
         let home = rows(Status::Standby);
         assert!(!home.iter().any(|row| row.action == progress[2].action));
