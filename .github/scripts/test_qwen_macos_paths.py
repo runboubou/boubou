@@ -64,7 +64,7 @@ class CensusTests(unittest.TestCase):
         self.assertTrue(self.decide(self.merge()))
 
     def test_mixed_and_prefix_boundaries(self):
-        for path in ("game-link/link/writer.rs", "Cargo.toml", "docs/readme.md", "checks/smoke.py", "game-link/host.rs", "game-link/host-extra/x", "game-link/Host/x"):
+        for path in ("game-link/link/writer.rs", "Cargo.toml", "docs/readme.md", "tests/smoke/smoke.py", "game-link/host.rs", "game-link/host-extra/x", "game-link/Host/x"):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "head")
                 self.git("reset", "--hard", "-q", self.initial)
