@@ -6,7 +6,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait},
 };
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 use windows::{
@@ -15,8 +15,21 @@ use windows::{
         AudioDeviceRole, DefaultAudioCaptureDeviceChangedEventArgs as Input,
         DefaultAudioRenderDeviceChangedEventArgs as Output, MediaDevice,
     },
-    core::IInspectable,
+    core::{HRESULT, IInspectable},
 };
+use windows_sys::Win32::System::Com::CoIncrementMTAUsage;
+
+// windows-rs caches the MediaDevice and AppCapability factories for the process.
+// If the last audio thread shuts COM down, a later open can call a stale factory.
+pub(super) fn keep_com_alive() -> windows::core::Result<()> {
+    static MTA: LazyLock<HRESULT> = LazyLock::new(|| {
+        let mut cookie = std::ptr::null_mut();
+        // SAFETY: the out pointer is valid. Keep this single reference for the
+        // lifetime of the process, just like the cached factories.
+        unsafe { HRESULT(CoIncrementMTAUsage(&mut cookie)) }
+    });
+    MTA.ok()
+}
 
 pub(super) struct Endpoint {
     pub device: Device,
@@ -58,6 +71,7 @@ fn changed(lost: &AtomicBool, role: windows::core::Result<AudioDeviceRole>) {
 
 impl Watch {
     pub fn input(lost: Arc<AtomicBool>) -> windows::core::Result<Self> {
+        keep_com_alive()?;
         let handler = TypedEventHandler::<IInspectable, Input>::new(move |_, args| {
             changed(&lost, args.ok().and_then(Input::Role));
             Ok(())
@@ -66,6 +80,7 @@ impl Watch {
     }
 
     pub fn output(lost: Arc<AtomicBool>) -> windows::core::Result<Self> {
+        keep_com_alive()?;
         let handler = TypedEventHandler::<IInspectable, Output>::new(move |_, args| {
             changed(&lost, args.ok().and_then(Output::Role));
             Ok(())
@@ -103,6 +118,20 @@ mod tests {
             ))),
         );
         assert!(unknown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn default_watches_can_reopen_after_the_first_audio_thread_exits() {
+        for _ in 0..2 {
+            std::thread::spawn(|| {
+                // CPAL initializes COM for this thread and releases it at thread exit.
+                let _ = cpal::default_host().default_output_device();
+                let _output = Watch::output(Arc::default()).unwrap();
+                let _input = Watch::input(Arc::default()).unwrap();
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]

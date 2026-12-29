@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use {
     super::super::{
         capture::hold::next_identity,
-        endpoint::{Endpoint, Watch},
+        endpoint::{Endpoint, Watch, keep_com_alive},
     },
     super::clock::DEVICE_SLACK,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -52,7 +52,8 @@ pub(in crate::host) fn denied() -> bool {
     use windows::Security::Authorization::AppCapabilityAccess::{
         AppCapability, AppCapabilityAccessStatus as Access,
     };
-    AppCapability::Create(&"microphone".into())
+    keep_com_alive()
+        .and_then(|()| AppCapability::Create(&"microphone".into()))
         .and_then(|microphone| microphone.CheckAccess())
         .is_ok_and(|access| matches!(access, Access::DeniedBySystem | Access::DeniedByUser))
 }
