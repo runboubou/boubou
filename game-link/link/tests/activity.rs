@@ -1,6 +1,6 @@
 //! What the desktop learns about a game, and what keeps maintenance away from it.
 use super::*;
-use boubou_runtime::activity::{Busy, Entry};
+use boubou_runtime::activity::{Busy, Entry, Phase};
 use desktop::DesktopGroup;
 
 fn poll(group: &mut DesktopGroup, activity: Option<&Activity>) {

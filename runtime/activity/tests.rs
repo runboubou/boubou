@@ -25,6 +25,18 @@ fn work_and_maintenance_exclude_each_other_until_the_last_owner_leaves() {
 }
 
 #[test]
+fn a_game_blocks_replacement_regardless_of_which_app_arrived_first() {
+    for order in [
+        [Source::Realtime, Source::Game],
+        [Source::Game, Source::Realtime],
+    ] {
+        let host = Activity::default();
+        let _calls = order.map(|source| host.admit(source, None).unwrap());
+        assert!(matches!(host.maintenance(), Err(Busy::Game)));
+    }
+}
+
+#[test]
 fn playback_and_overlapping_stages_only_light_their_own_operation() {
     let host = Activity::default();
     let game = host.admit(Source::Game, Some("Reader".into())).unwrap();

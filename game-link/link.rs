@@ -17,7 +17,7 @@ use app::{App, Button};
 #[cfg(windows)]
 use boubou_runtime::platform::random_hex as token;
 use boubou_runtime::{
-    activity::{Activity, Operation, Phase, Source},
+    activity::{Activity, Operation, Source},
     models::catalog::Selection,
     realtime::{
         Command, Event, Heard, Interrupt, Item, Output, Response, Session, Status, Target, Update,
@@ -177,9 +177,6 @@ impl Game {
         if b.operation.is_none() {
             let name = b.setup.as_ref().ok().map(|setup| setup.game.clone());
             b.operation = activity.admit(Source::Game, name);
-            if let Some(operation) = &b.operation {
-                operation.set_phase(Phase::Waiting);
-            }
         }
         b.delivering &= b.out.unpublished() || self.writer.pending();
         if let Some(operation) = &b.operation {

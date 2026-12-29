@@ -128,15 +128,15 @@ impl Activity {
     /// Reserve the idle host in the same critical section that admits new work.
     pub fn maintenance(&self) -> Result<Maintenance, Busy> {
         let mut host = self.0.lock().unwrap();
-        if host.closing {
-            return Err(Busy::Other);
+        let mut busy = host.closing;
+        for op in host.operations.iter().filter_map(Weak::upgrade) {
+            if op.lock().unwrap().entry.source == Source::Game {
+                return Err(Busy::Game);
+            }
+            busy = true;
         }
-        if let Some(op) = host.operations.iter().find_map(Weak::upgrade) {
-            return Err(if op.lock().unwrap().entry.source == Source::Game {
-                Busy::Game
-            } else {
-                Busy::Other
-            });
+        if busy {
+            return Err(Busy::Other);
         }
         host.closing = true;
         Ok(Maintenance(Some(self.clone())))
