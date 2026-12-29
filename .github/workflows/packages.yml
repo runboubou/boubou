@@ -10,7 +10,7 @@ name: Packages
 on:
   pull_request:
     paths:
-      - 'checks/**'
+      - 'tests/**'
       - 'engines/**'
       - '!engines/**/*.md'
       - 'packaging/build-macos.py'
@@ -29,7 +29,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'checks/**'
+      - 'tests/**'
       - 'engines/**'
       - '!engines/**/*.md'
       - 'packaging/build-macos.py'
@@ -86,7 +86,7 @@ jobs:
           mv target "$RUNNER_TEMP/"
           dist="$RUNNER_TEMP/target/dist/$(git rev-parse HEAD | cut -c 1-7)"
           receipt=$(sha256sum "$RUNNER_TEMP/linux/SHA256SUMS" | cut -d ' ' -f 1)
-          python3 -B checks/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --linux-sha256 "$receipt"
+          python3 -B tests/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --linux-sha256 "$receipt"
 
   # Whether a hosted Mac has to run the checks.
   scope:

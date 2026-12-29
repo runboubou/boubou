@@ -12,7 +12,7 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'checks'))
+sys.path.insert(0, str(ROOT / 'tests'))
 import smoke_native_cli as smoke
 
 WORKFLOW = '.github/workflows/qwen-macos.yml'

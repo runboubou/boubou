@@ -394,5 +394,5 @@ Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.
 A broken connection never causes automatic replay.
 
-The [WebSocket client](../checks/smoke_stopped_reply.py) exercises Stop. It checks
+The [WebSocket client](../tests/smoke_stopped_reply.py) exercises Stop. It checks
 the stored prefix separately from what the recognizer and the next answer say.
