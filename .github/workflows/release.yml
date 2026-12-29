@@ -8,7 +8,7 @@ on:
 
 permissions:
   contents: read
-  actions: read # macos-installer.yml asks for it.
+  actions: read
 
 jobs:
   # A tag that cannot be released fails here in seconds, not after an hour of model checks.
@@ -33,6 +33,10 @@ jobs:
           main=$(gh api "repos/$GITHUB_REPOSITORY/compare/$(git rev-parse HEAD)...main" --jq .status)
           test "$main" = identical || test "$main" = ahead || {
             echo "::error::$GITHUB_REF_NAME is not on main. Tag a commit that main contains."
+            exit 1
+          }
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]' || {
+            echo "::error::Quality must pass on this main commit before release."
             exit 1
           }
 

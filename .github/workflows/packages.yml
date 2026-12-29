@@ -1,15 +1,10 @@
 name: Packages
 
-# A pull request that changes the modular runtime builds and checks both platforms' archives, unless all changes
-# are Windows-only. It loads no model. The team's Mac checks conversations after a merge, as does qwen-macos.yml
-# for a release. Linux and the Mac wait for nothing from each other. Quality covers the Rust side.
-#
-# The team's Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
-#
-# After the merge, Linux runs here once more, and the team's Mac repeats its part on its own.
+# The archives contain the CLI and native workers. Game Link and Desktop are separate binaries.
+# Pull requests load no model. The team Mac checks both recognizers on main.
 on:
   pull_request:
-    paths:
+    paths: &inputs
       - 'checks/**'
       - 'engines/**'
       - '!engines/**/*.md'
@@ -21,30 +16,16 @@ on:
       - 'runtime/**'
       - 'server/**'
       - '!server/README.md'
-      - 'game-link/**'
-      - '!game-link/README.md'
+      - '.cargo/config.toml'
+      - 'game-link/Cargo.toml'
+      - 'desktop/Cargo.toml'
       - 'cli/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
+      - '.github/scripts/check_native_pocket.sh'
   push:
     branches: [main]
-    paths:
-      - 'checks/**'
-      - 'engines/**'
-      - '!engines/**/*.md'
-      - 'packaging/build-macos.py'
-      - 'packaging/native-notices.lock'
-      - 'desktop/packaging/macos/notices.lock'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'runtime/**'
-      - 'server/**'
-      - '!server/README.md'
-      - 'game-link/**'
-      - '!game-link/README.md'
-      - 'cli/**'
-      - '.github/workflows/packages.yml'
-      - '.github/scripts/check_mac_packages.sh'
+    paths: *inputs
 
 permissions:
   contents: read
@@ -54,7 +35,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  team-linux:
+    permissions:
+      contents: read
+      statuses: read
+    uses: ./.github/workflows/team.yml
+    with:
+      check: linux/packages
+
   linux:
+    needs: team-linux
+    if: ${{ !cancelled() && needs.team-linux.outputs.verified != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -65,7 +56,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      # Runs on main save the cache, so that every pull request can read it.
+      # Native CLI acceptance refreshes this cache on main.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release
@@ -88,46 +79,18 @@ jobs:
           receipt=$(sha256sum "$RUNNER_TEMP/linux/SHA256SUMS" | cut -d ' ' -f 1)
           python3 -B checks/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --linux-sha256 "$receipt"
 
-  # Whether a hosted Mac has to run the checks.
-  scope:
+  team-mac:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
     permissions:
       contents: read
       statuses: read
-    outputs:
-      windows_only: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.windows_only == 'true' }}
-      verified: ${{ steps.team.outputs.verified == 'true' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Identify Windows-only pull requests
-        id: scope
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          set -euo pipefail
-          git fetch --quiet --no-tags --no-recurse-submodules --unshallow origin "$GITHUB_SHA"
-          python3 -I -B .github/scripts/qwen_macos_paths.py >> "$GITHUB_OUTPUT"
-      - name: Ask the team's Mac
-        id: team
-        # It runs nothing from forks.
-        if: steps.scope.outputs.windows_only != 'true' && github.event.pull_request.head.repo.id == github.repository_id
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -I -B .github/scripts/team_mac.py packages
+    uses: ./.github/workflows/team.yml
+    with:
+      check: mac/packages
 
   mac:
-    needs: scope
-    # Only a proven Windows-only change or a pass on the team's Mac skips this job, never a failure to tell.
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.scope.outputs.windows_only != 'true' && needs.scope.outputs.verified != 'true' }}
+    needs: team-mac
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.team-mac.outputs.verified != 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:

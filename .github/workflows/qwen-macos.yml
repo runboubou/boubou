@@ -429,7 +429,7 @@ jobs:
         if: steps.conversations.outputs.team == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I -B .github/scripts/team_mac.py voices
+        run: python3 -I -B .github/scripts/team_ci.py voices
       - name: Check native Pocket speech and offline restart with the same warm cache
         env:
           ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
