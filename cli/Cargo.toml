@@ -18,7 +18,9 @@ boubou-server.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 dirs.workspace = true
-
-[dev-dependencies]
 hound.workspace = true
 serde_json.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+boubou-runtime = { workspace = true, features = ["test-support"] }

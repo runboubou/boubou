@@ -48,17 +48,17 @@ fn refused_commands_and_options_leave_no_cache() {
         help.contains("Usage: boubou") && !help.contains('\u{1b}'),
         "{help}"
     );
-    for command in ["serve", "pull", "doctor", "list"] {
+    for command in ["run", "serve", "pull", "doctor", "list"] {
         assert!(help.contains(&format!("  {command} ")), "{help}");
     }
-    for retired in ["run", "ask", "devices", "clone", "voices"] {
+    for retired in ["ask", "devices", "clone", "voices"] {
         assert!(!help.contains(&format!("  {retired} ")), "{help}");
     }
     for args in [
         &["clone"][..],
         &["voices"],
         &["--voices-dir", ".", "list"],
-        &["run", "kokoro:82m"],
+        &["run"],
         &["ask", "kokoro:82m", "photo.png", "What is here?"],
         &["devices"],
         &["serve", "unknown"],
@@ -139,4 +139,94 @@ fn the_cli_checks_each_model_and_has_no_conversation_profiles() {
     ] {
         boubou.fails(args, 2);
     }
+}
+
+#[test]
+fn run_rejects_invalid_choices_and_input_before_fetching() {
+    let boubou = Boubou::new("run");
+    let speech = "kitten-tts:nano-0.8-int8";
+    let chat = "Qwen3.5-2B-Q4_K_M";
+    for args in [
+        &["run", "unknown", "private"][..],
+        &["run", chat, "--backend", "other", "private"],
+        &["run", chat, "--voice", "alba", "private"],
+        &["run", chat, "private", "-o", "-"],
+        &["run", chat, "  "],
+        &["run", chat, "extra", "private"],
+        &["run", chat, "--private"],
+        &["run", chat, "--offline=private"],
+        &["run", chat, "--help=private"],
+        &["run", speech, "--voice", "unknown", "private"],
+        &["run", speech, &"声".repeat(4097)],
+        &["run", speech, ""],
+        &["run", speech, "private", "-o", ""],
+        &["run", speech, "private", "-o", "folder/"],
+        &["run", "whisper-tiny"],
+        &["run", "silero-vad:5"],
+    ] {
+        assert!(!boubou.fails(args, 2).contains("private"));
+    }
+    let error = boubou.fails(&["run", "unknown", "--voice", "alba"], 2);
+    assert!(error.contains("Unknown model"), "{error}");
+    let error = boubou.fails(&["run", chat, "--voice", "alba"], 2);
+    assert!(error.contains("Only speech models"), "{error}");
+    let error = boubou.fails(&["run", "qwen3-tts:0.6b-base", "private"], 2);
+    assert!(error.contains("/v1/audio/speech") && !error.contains("private"));
+    let error = boubou.fails(&["run", speech, "private", "-o", "."], 1);
+    assert!(error.contains("already exists") && !error.contains("private"));
+}
+
+#[test]
+fn run_rejects_oversized_encoded_text_before_trying_the_model() {
+    use std::{io::Write, process::Stdio};
+
+    let boubou = Boubou::new("encoded");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_boubou"))
+        .arg("--cache-dir")
+        .arg(&boubou.cache)
+        .args(["run", "Qwen3.5-2B-Q4_K_M", "--offline"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'"'; 1 << 20])
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let reason = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{reason}");
+    assert!(reason.contains("Encoded chat input") && reason.len() < 200);
+    assert!(out.stdout.is_empty() && !boubou.cache.exists());
+}
+
+#[test]
+fn a_missing_worker_does_not_publish_speech_or_expose_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir
+        .path()
+        .join(format!("boubou{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_boubou"), &exe).unwrap();
+    let output = Command::new(exe)
+        .current_dir(dir.path())
+        .env("BOUBOU_HOME", dir.path().join("cache"))
+        .args([
+            "run",
+            "kitten-tts:nano-0.8-int8",
+            "--offline",
+            "--",
+            "-private",
+        ])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(
+        output.stdout.is_empty() && error.contains("boubou-onnx") && !error.contains("private"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

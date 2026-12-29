@@ -1,5 +1,8 @@
 //! Reject nonlocal paths, alternate names, linked files and cloud placeholders.
 #[cfg(windows)]
+pub mod private;
+
+#[cfg(windows)]
 use anyhow::{Result, ensure};
 #[cfg(windows)]
 use std::fs::File;

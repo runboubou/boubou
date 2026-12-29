@@ -417,6 +417,7 @@ dependencies = [
  "dirs",
  "hound",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

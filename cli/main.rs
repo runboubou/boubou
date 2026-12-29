@@ -6,12 +6,15 @@
 compile_error!("Boubou supports macOS, Linux and Windows x64 MSVC.");
 
 mod models;
+mod run;
 
 use anyhow::{Context, Result};
 use boubou_runtime::Cancelled;
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{
+    CommandFactory, FromArgMatches, Parser, Subcommand,
+    error::{ContextKind, ErrorKind},
+};
 use std::{
-    io::{self, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -35,8 +38,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// List the models that pull and doctor take. Apps discover every model at /v1/models.
+    /// List the model IDs available on this computer.
     List,
+    /// Run one model directly. Download missing files unless offline.
+    Run(run::Run),
     /// Run the local server for apps.
     Serve(models::Serve),
     /// Download and verify the selected model and what runs it.
@@ -52,17 +57,21 @@ enum Action {
 }
 
 fn main() {
-    #[cfg(unix)]
     boubou_runtime::models::cache::listen(|label| {
-        let _ = writeln!(io::stderr(), "{label}");
+        let _ = run::stderr(format!("{label}\n"));
     });
     let code = match run() {
         Ok(()) => 0,
         Err(error) if error.is::<Cancelled>() => 130,
         Err(error) => {
             // The terminal may already be gone; printing must not panic on the way out.
-            let _ = writeln!(io::stderr(), "\nboubou: {error:#}");
-            1
+            if run::stderr(format!("\nboubou: {error:#}\n")).is_err_and(|e| e.is::<Cancelled>()) {
+                130
+            } else if error.is::<run::Usage>() {
+                2
+            } else {
+                1
+            }
         }
     };
     if code != 0 {
@@ -83,7 +92,23 @@ fn interrupted() -> Result<Arc<AtomicBool>> {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::from_arg_matches(&command_line().get_matches()).unwrap_or_else(|e| e.exit());
+    let matches = match command_line().try_get_matches() {
+        Ok(matches) => matches,
+        Err(e) => {
+            // Keep the usage line without echoing unquoted text or rejected values.
+            if (e.kind() == ErrorKind::UnknownArgument
+                || e.get(ContextKind::InvalidValue).is_some())
+                && let Some(usage) = e.get(ContextKind::Usage)
+                && usage.to_string().contains("boubou run ")
+            {
+                clap::Error::raw(e.kind(), format!(
+                    "Invalid argument. Quote text or put -- before leading hyphens.\n\n{usage}\n"
+                )).exit();
+            }
+            e.exit()
+        }
+    };
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let Some(command) = cli.command else {
         command_line().print_help()?;
         println!();
@@ -102,6 +127,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Action::Run(model) => model.execute(&cache),
         Action::Serve(serve) => serve.run(&cache),
         Action::Pull { model, offline } => models::pull(model, &cache, offline),
         Action::Doctor(model) => models::doctor(model, &cache),

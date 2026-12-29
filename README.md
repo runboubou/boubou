@@ -27,6 +27,17 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 - **Games.** Let players talk to characters who know what just happened in the game.
 - **Robots.** Run the models on a nearby computer so a small robot can hold a conversation.
 
+## Try a model in the terminal
+
+```sh
+boubou run Qwen3.5-2B-Q4_K_M "What is 2 + 2?"
+boubou run whisper-tiny sample.wav
+boubou run kitten-tts:nano-0.8-int8 "Hello"
+boubou run silero-vad:5 speech-16k.wav
+```
+
+Use a CLI build with `run` and the [matching workers](engines/README.md#build-the-workers). The command downloads missing files and runs the model directly. Speech saves a WAV and prints its path. Use `--offline` to stay local. See the [CLI guide](cli/README.md) for interactive chat, audio formats and piping.
+
 ## Connect your app
 
 On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](server/README.md#start-a-local-server) for every request.
