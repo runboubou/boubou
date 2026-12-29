@@ -83,11 +83,11 @@ Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../serve
 
 ## Verify
 
-- `python3 -B tests/smoke.py target/release/boubou` checks authentication, discovery, reference validation, Realtime selection and Earshot offline. Only the test client uses Python. The service starts with an empty `PATH` and a disposable cache.
-- [The file API check](../tests/smoke_speech_transcription_api.py) runs Pocket and Whisper together. It verifies backends, downloads, offline restart, streamed audio and transcription. Supply a private, empty cache and a synthetic recording of “Hello. Dinner is ready.”
+- `python3 -B tests/smoke/smoke.py target/release/boubou` checks authentication, discovery, reference validation, Realtime selection and Earshot offline. Only the test client uses Python. The service starts with an empty `PATH` and a disposable cache.
+- [The file API check](../tests/smoke/smoke_speech_transcription_api.py) runs Pocket and Whisper together. It verifies backends, downloads, offline restart, streamed audio and transcription. Supply a private, empty cache and a synthetic recording of “Hello. Dinner is ready.”
 
   ```sh
-  python3 -B tests/smoke_speech_transcription_api.py --boubou "$PWD/target/release/boubou" \
+  python3 -B tests/smoke/smoke_speech_transcription_api.py --boubou "$PWD/target/release/boubou" \
     --cache /absolute/path/to/cache --wav /absolute/path/to/words.wav
   ```
 
