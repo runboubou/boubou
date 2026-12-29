@@ -415,6 +415,12 @@ function BouBou.open(config, folder)
         if ok and closed and (not folder or (written and flushed)) then s.beat = now + HEARTBEAT end
     end
 
+    local function dialoguePosition()
+        -- A late playback report may have no link to the current question.
+        if s and s.inPlayback then return s.callbackPosition end
+        return (s and s.callbackPosition) or link.state.position
+    end
+
     local function submit(command, source, memo)
         if not link.state.ready then return nil, "not_ready" end
         if source ~= nil then
@@ -432,7 +438,7 @@ function BouBou.open(config, folder)
         local request = {
             kind = kind, load = s.load, host = s.host, state = memo, source = source,
             background = command.background, grant = command.grant,
-            position = after or (source and source.position) or s.callbackPosition or link.state.position
+            position = after or (source and source.position) or dialoguePosition()
         }
         local job = { handle = request, tail = tail, size = size }
         table.insert(s.queue, kind == "cancel" and 1 or #s.queue + 1, job)
@@ -457,7 +463,7 @@ function BouBou.open(config, folder)
                     if not s or opts.source ~= s.source then return nil, "stale_source" end
                     response.after = opts.source.position
                 else
-                    response.after = (s and s.callbackPosition) or link.state.position
+                    response.after = dialoguePosition()
                 end
                 if not response.after then return nil, "no_position" end
             end
@@ -633,8 +639,9 @@ function BouBou.open(config, folder)
                 s.through, s.dirty = event.seq, true
                 local request = s.active[event.request]
                 s.callbackPosition = event.position or (request and request.position)
+                s.inPlayback = event.type == "playback"
                 local ok, err = pcall(deliver, event)
-                s.callbackPosition = nil
+                s.callbackPosition, s.inPlayback = nil, nil
                 if not ok then error(err) end
             end
         end

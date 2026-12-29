@@ -72,6 +72,16 @@ fn a_missed_pause_or_consent_loss_fences_the_hold_without_stopping_independent_w
     assert_eq!(c.player.cuts, cuts);
 }
 
+// Acknowledging a batch can precede dispatch when a tick uses its time budget.
+fn finish_batch(c: &mut Client, mut mail: Value) -> Value {
+    let until = Instant::now() + WAIT;
+    while !c.game.binding.as_ref().unwrap().pending.is_empty() {
+        assert!(Instant::now() < until);
+        mail = c.step();
+    }
+    mail
+}
+
 #[test]
 fn stop_precedes_every_unseen_record_and_the_original_press_cannot_be_rebound() {
     let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
@@ -90,6 +100,7 @@ fn stop_precedes_every_unseen_record_and_the_original_press_cannot_be_rebound() 
     let mail = c.step();
     assert_eq!(mail["cut"], 7);
     assert_eq!(mail["through"], 9);
+    let mail = finish_batch(&mut c, mail);
     for n in 2..=7 {
         assert_eq!(record(&mail, n, "done")["status"], "cancelled");
     }
@@ -180,6 +191,7 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
             json!({"seq":4,"type":"reply","response":{}}),
         ]);
         let mail = c.step();
+        let mail = finish_batch(&mut c, mail);
         assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
         if source != "live" {
             let (_, Work::Count(prompt)) = c.player.job() else {
@@ -701,12 +713,8 @@ fn a_full_background_queue_still_receives_a_press_and_yields_on_a_match() {
         "content":[{"type":"input_text","text":"Check."}]}]}})
     };
     c.write(&(1..=n).map(background).collect::<Vec<_>>());
-    c.step();
-    let until = Instant::now() + WAIT;
-    while !c.game.binding.as_ref().unwrap().pending.is_empty() {
-        assert!(Instant::now() < until);
-        c.step();
-    }
+    let mail = c.step();
+    finish_batch(&mut c, mail);
     let (count, Work::Count(_)) = c.player.job() else {
         panic!()
     };
@@ -747,12 +755,8 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
             .map(|seq| json!({"seq":seq,"type":"record","user_text":text}))
             .collect();
         c.write(&records);
-        c.step();
-        let until = Instant::now() + WAIT;
-        while !c.game.binding.as_ref().unwrap().pending.is_empty() {
-            assert!(Instant::now() < until);
-            c.step();
-        }
+        let mail = c.step();
+        finish_batch(&mut c, mail);
         let samples = 320_000;
         assert!(!c.player.session.can_queue(samples * 2));
         c.game.capture_limit();

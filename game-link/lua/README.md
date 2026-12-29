@@ -18,10 +18,15 @@ together. If setup stalls, check the versions and use one client per folder.
 
 | File | F8 | What the mod does |
 | --- | --- | --- |
-| [stt.lua](examples/stt.lua) | Hold and release | Display the transcript and finish. |
-| [tts.lua](examples/tts.lua) | Tap | Speak one supplied line. |
-| [llm.lua](examples/llm.lua) | Tap | Ask a text question and display the answer. |
+| [stt.lua](examples/stt.lua) | Hold and release | Display the transcript without saving it or generating a reply. |
+| [tts.lua](examples/tts.lua) | Tap | Speak one supplied line at the current dialogue position. Skip the LLM. |
+| [llm.lua](examples/llm.lua) | Tap | Ask a question in the conversation and display a silent answer. |
 | [all.lua](examples/all.lua) | Hold and release | Recheck the original player, submit the words and play the reply. |
+
+Adding models leaves these controls unchanged. Only the hold examples bind
+the microphone. Wait for `ready` before pressing F8 and for `Microphone ready`
+before speaking. After setup, pause or Stop, release both keys and press F8
+again. A tap still works without microphone access.
 
 The game creates `Zomboid/mod_storage/<mod id>/`. BouBou discovers the folder
 automatically. Use one writer per mod. Keep the module under your own mod's
@@ -44,7 +49,8 @@ as the second argument to `BouBou.open`. Set `game` to that app ID. Call
 for a different model selection. Retire the old writer first.
 
 - Read `link.state` after a tick. Wait for `ready` before submitting. It also
-  reports setup status, the current position, provisional captions and playback.
+  reports setup status, the current position, provisional reply captions
+  and playback. Dictation arrives separately in `onTranscript`.
   Pause gates initial model preparation and revokes microphone access and any
   unused transcript source. Once ready, the app can still send typed requests,
   record facts or supply a line while paused. The examples wait for resume.
@@ -53,7 +59,9 @@ for a different model selection. Retire the old writer first.
   Use scan codes 1–255 except 128 or mouse buttons 1–5. An invalid binding
   revokes the grant and returns `nil, "invalid_key"`. Pass `nil` for the key
   when ineligible. Report every change, including pauses
-  between polls. After `state.armed`, a fresh up-to-down transition calls
+  between polls. A ready link can still have `state.voice == false`
+  (input unavailable) or be waiting for the key to arm.
+  After `state.armed`, a fresh up-to-down transition calls
   `remember()` once. Keep its result in the app as `press.state`.
 - At 30 seconds of confirmed hold, macOS and Windows submit the valid clip
   once. Use `link.onCaptureLimit(press)` to show that recording ended.
@@ -72,6 +80,7 @@ for a different model selection. Retire the old writer first.
   target.
 - Use `link.reply({ user_text = words, context = facts, tools = offers }, memo)`
   for a complete request. The optional memo stays local on `request.state`.
+  Set `output_modalities = { "text" }` on one reply to keep it silent.
   The facts apply to this reply only. Supplying `input` instead replaces
   the prompt for one reply. To keep the answer out of history too, use
   `conversation = "none"` with `input`.
@@ -80,12 +89,13 @@ for a different model selection. Retire the old writer first.
   Other options return `nil, "invalid_request"` before submission.
   To keep a lookup, record a whole `function_exchange` item with all calls
   followed by their outputs. See the [request contract](https://github.com/runboubou/boubou/issues/1241).
-- `link.say("Hello.")` captures the position once. Inside a callback it uses
-  that event's position even if several results arrive together. For delayed
-  work, keep the position and pass `link.say(text, { after = saved })`
-  or `link.reply({ after = saved, context = facts })`. A stale guard ends the
-  request. To chain lines, submit the next one from `onDone` with
-  `after = result.position`. It can play after the first line drains.
+- `link.say("Hello.")` captures the dialogue position once. For delayed work
+  started outside a callback, save `local saved = link.state.position` at
+  the start. In a callback save the event's position instead. The latest
+  state can already include another question. Only with a saved position
+  call `link.say(text, { after = saved })` or `link.reply({ after = saved })`.
+  A stale guard ends the request. Chain lines from `onDone` with
+  `after = result.position` when that position is present.
 - Use `link.say("Inventory full.", { conversation = "none" })` for speech
   outside dialogue. Even when all three models are ready, it skips the LLM
   and leaves history alone. A third argument stays local on `request.state`.
@@ -109,6 +119,11 @@ for a different model selection. Retire the old writer first.
 
 ## Handle results
 
+In the examples, the local target table marks a result for display to that
+player. Pass a different memo for private work, even if it runs in the
+foreground. Route it in `onDone` using `request.state`. Recheck the original
+target before sending a reply or displaying text or errors.
+
 ```lua
 function link.onDone(request, result)
     -- This app skips proposals when speech fails.
@@ -125,7 +140,8 @@ world before every effect. Reconcile an unknown outcome with the world before
 trying the action again. No result message is required. The client retires the
 proposal before the callback. A private decision or a refused press leaves
 the original turn eligible. `link.current(request)` can stay true after
-completion. Use it to check freshness. Stop cannot undo an effect.
+completion. Use it to check freshness. Track pending work separately until
+completion, cancellation or loss. Stop cannot undo an effect.
 
 - `onInput(request, event)` and `onRecorded(request, event)` report committed
   items and their positions. A refused record goes to `onDone`.
@@ -139,7 +155,10 @@ completion. Use it to check freshness. Stop cannot undo an effect.
 - `onPlayback(event)` reports the request number, item ID, status, sample
   count and rate. It can arrive after a terminal or Stop. `text` estimates
   the delivered prefix. If absent, check `code` and `field`. The prefix
-  is unknown. Chain dialogue from `onDone`.
+  is unknown. Inside `onPlayback`, a dialogue `say` without `source` or `after`
+  uses the event position or the still-active request's saved position.
+  If neither exists it returns `nil, "no_position"` and sends nothing, even
+  if a newer question is waiting.
 - `link.cancel(request)` targets one pending press or reply. For published work
   the cancellation has its own handle and `onDone` result. Local cancellation,
   Stop and supersession suppress the old callback. A background job preempted

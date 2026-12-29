@@ -34,9 +34,17 @@ for line in io.lines() do
     events = json.array()
     local request, err
     if op == "ask" then request, err = link.reply({ user_text = value })
+    elseif op == "reply" then request, err = link.reply({ output_modalities = { "text" } })
     elseif op == "tool" then
         request, err = link.reply({ user_text = value, tools = { { type = "function", name = "look" } } })
     elseif op == "say" then request, err = link.say(value)
+    elseif op == "announce" then request, err = link.say(value, { conversation = "none" })
+    elseif op == "follow" then
+        function link.onPlayback(event)
+            receive(event)
+            local sent, reason = link.say(value)
+            receive({ type = "follow", sent = sent ~= nil, error = reason })
+        end
     elseif op == "record" then request, err = link.record({ user_text = value })
     elseif op == "cancel" then request, err = link.cancel(assert(requests[tonumber(value)]))
     elseif op == "stop" then link.stop()
