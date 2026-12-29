@@ -1,5 +1,5 @@
 // Test-only experiment. Never infer actual endpoints or zero-fallback safety from readback.
-// Build like audio_tests.m, adding -framework AudioToolbox. Run from a signed app with
+// Build like game-link/macos/audio_tests.m. Run from a signed app with
 // a microphone-purpose plist. No hardware is opened by --help or bad arguments.
 //
 // To repeat a measurement (macOS 14 or later; earlier versions always end inconclusive):

@@ -11,6 +11,10 @@ import sys
 import tempfile
 import tomllib
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'checks'))
+import smoke_native_cli as smoke
+
 WORKFLOW = '.github/workflows/qwen-macos.yml'
 POCKET = 'pocket-tts:english_2026-10'
 PREPARE = 'Prepare verified native candidate outside the checkout'
@@ -205,9 +209,6 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards):
     return records
 
 
-ROOT = Path(__file__).resolve().parents[2]
-
-
 def api(path):
     """Fetch one exact repository-scoped GitHub REST endpoint with gh's authentication."""
     return json.loads(subprocess.check_output(
@@ -261,9 +262,6 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
                                            zip_digest=producer['digest'], run_id=run_id,
                                            checkout_sha=checkout, repository_id=repository_id, now=now)
     require(len({a['id'] for a in artifacts.values()}) == len(names), 'duplicate artifact id')
-
-    sys.path.insert(0, str(root / 'engines'))
-    import smoke_native_cli as smoke
 
     archive_dir = Path(config['archives']).resolve(strict=True)
     platforms = ('darwin-arm64', 'linux-x64')

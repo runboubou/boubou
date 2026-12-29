@@ -1,6 +1,6 @@
 // Actual output device, silent mono PCM. Never open the microphone in CI.
-#include "../../../game-link/macos/audio/playback.m"
-#include "../../../game-link/macos/audio/input.m"
+#include "audio/playback.m"
+#include "audio/input.m"
 
 static void require(BOOL pass, const char *message) {
     if (!pass) {

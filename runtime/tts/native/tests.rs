@@ -29,6 +29,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
     for text in [
         "clean",
         "cooperate",
+        "cooperate full",
         "clean",
         "dirty",
         "exit",
@@ -46,7 +47,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
             begin("busy").err().unwrap().downcast_ref(),
             Some(crate::workers::pool::Unavailable::Busy)
         ));
-        if matches!(text, "clean" | "cooperate") {
+        if matches!(text, "clean" | "cooperate" | "cooperate full") {
             if text == "clean" {
                 assert!(reading.next_pcm(&|| Ok(()))?.is_none());
             } else {
@@ -76,6 +77,35 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
         }
         assert!(!pool.loaded(model), "{text}");
     }
+    Ok(())
+}
+
+#[test]
+fn full_and_short_frames_reassemble_exactly_and_silence_is_a_failure() -> Result<()> {
+    if fixture::responding()? || crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let model = Model::Speech(&POCKET);
+    let pool = Pool::new(model.peak());
+    let lease = || pool.acquire(model, model.peak(), fixture::loaded);
+    let mut reading = Reading::begin(lease()?, b"split", &|| Ok(()))?;
+    let (mut sizes, mut bytes) = (Vec::new(), Vec::new());
+    while let Some(frame) = reading.next_pcm(&|| Ok(()))? {
+        sizes.push(frame.len());
+        bytes.extend_from_slice(frame);
+    }
+    assert_eq!(sizes, [3840, 2]);
+    let expected: Vec<_> = (0..1921i16).flat_map(i16::to_le_bytes).collect();
+    assert_eq!(bytes, expected);
+    drop(reading);
+    assert!(pool.loaded(model));
+
+    let mut empty = Reading::begin(lease()?, b"no audio", &|| Ok(()))?;
+    assert!(matches!(
+        empty.next_pcm(&|| Ok(())).unwrap_err().downcast_ref(),
+        Some(InferenceError::Failed)
+    ));
+    assert!(!pool.loaded(model));
     Ok(())
 }
 

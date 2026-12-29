@@ -2,13 +2,15 @@
 //! descriptors and a private socket. No model search, network or audio device.
 #[path = "../frames.rs"]
 mod frames;
+#[path = "../pcm.rs"]
+mod pcm;
 mod protocol;
 mod text;
 #[path = "../worker.rs"]
 mod worker;
 
 use anyhow::{Context, Result, bail, ensure};
-use protocol::{FRAME_BYTES, MAX_TEXT_BYTES, READY};
+use protocol::{MAX_TEXT_BYTES, READY};
 use ptts::{
     flow_lm::{FlowLMState, NormalRng, StepInput},
     plan::{Chunk, EosPolicy},
@@ -21,6 +23,8 @@ use xn::{CPU, CpuDevice, Tensor, Unquantized, nn::VB};
 type Cpu = Unquantized<f32, CpuDevice>;
 type Voice = StreamingTransformerState<f32, CpuDevice>;
 const FRAME_RATE: f64 = 12.5;
+// Decoder output per latent at 24 kHz, independent of the transport limit.
+const CODEC_FRAME_SAMPLES: usize = 1920;
 // Preserve the seed used by ptts::synth::SynthBuilder.
 const PHONON_SEED: u64 = 4_242_424_242_424_242;
 
@@ -273,7 +277,7 @@ impl Generator {
             batch.clear();
             let mut pcm = self.model.decode_latent(&audio, &mut decoder)?.to_vec()?;
             ensure!(
-                pcm.len() * 2 == frames * FRAME_BYTES && pcm.iter().all(|s| s.is_finite()),
+                pcm.len() == frames * CODEC_FRAME_SAMPLES && pcm.iter().all(|s| s.is_finite()),
                 "Invalid PCM"
             );
             if !self.phonon && step == 0 {
@@ -293,11 +297,19 @@ impl Generator {
 }
 
 fn send(job: &worker::Job, block: &[f32]) -> Result<()> {
-    let pcm: Vec<_> = block
-        .iter()
-        .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
-        .collect();
-    job.send(&pcm)
+    for frame in pcm_frames(block) {
+        job.send(&frame)?;
+    }
+    Ok(())
+}
+
+fn pcm_frames(block: &[f32]) -> impl Iterator<Item = Vec<u8>> {
+    block.chunks(pcm::FRAME_SAMPLES).map(|frame| {
+        frame
+            .iter()
+            .flat_map(|v| ((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+            .collect()
+    })
 }
 
 // Phonon can generate over half a second of silence after the last word.
@@ -371,10 +383,7 @@ fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
         for chunk in text::phonon(reader.tokenizer()?, std::str::from_utf8(input)?)? {
             let emit = phonon_audio(|samples| {
                 ensure!(!job.cancelled(), "Cancelled");
-                for block in samples.chunks(FRAME_BYTES / 2) {
-                    send(job, block)?;
-                }
-                Ok(())
+                send(job, samples)
             });
             let result = reader.generate(&chunk, &mut rng, emit);
             if job.cancelled() {
@@ -410,6 +419,27 @@ mod tests {
         Dtype,
         tensor::{TensorView, serialize},
     };
+
+    #[test]
+    fn output_splits_at_the_transport_limit_and_truncates_toward_zero() {
+        let sizes = |n| {
+            pcm_frames(&vec![0.5; n])
+                .map(|f| f.len())
+                .collect::<Vec<_>>()
+        };
+        assert!(sizes(0).is_empty());
+        assert_eq!(sizes(1920), [3840]);
+        assert_eq!(sizes(1921), [3840, 2]);
+        assert_eq!(sizes(4 * CODEC_FRAME_SAMPLES), [3840; 4]);
+        let mut samples = vec![0.; 1919];
+        samples.extend([0.5, -0.5, 1.5, -1.5, 1.5 / 32768.]);
+        let bytes: Vec<_> = pcm_frames(&samples).flatten().collect();
+        assert!(bytes[..3838].iter().all(|&b| b == 0));
+        assert_eq!(
+            bytes[3838..],
+            [0xff, 0x3f, 0x01, 0xc0, 0xff, 0x7f, 0x01, 0x80, 1, 0]
+        );
+    }
 
     #[test]
     fn phonon_streams_the_first_frame_and_keeps_the_whole_middle_pause() -> Result<()> {
@@ -451,7 +481,7 @@ mod tests {
         let read = |chunk: &Chunk| -> Result<usize> {
             let mut frames = 0;
             reader.generate(chunk, &mut NormalRng::new(0.3, PHONON_SEED)?, |pcm| {
-                frames += pcm.len() * 2 / FRAME_BYTES;
+                frames += pcm.len() / CODEC_FRAME_SAMPLES;
                 Ok(())
             })?;
             Ok(frames)
