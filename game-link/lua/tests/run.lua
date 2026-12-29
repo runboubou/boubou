@@ -423,6 +423,56 @@ local function batchedPositions()
     assert(#b:app().records == 1 and b:app().records[1].response.after == "p2")
 end
 
+local function playbackPositions()
+    for _, order in ipairs({ "early", "before", "after", "position" }) do
+        local b, link = session()
+        assert(link.say("Notice.", { conversation = "none" }))
+        assert(link.record({ user_text = "New question?" }))
+        local done = { request = 1, type = "done", status = "completed", admitted = true }
+        local recorded = { request = 2, type = "recorded", position = "p2" }
+        local play = { request = 1, type = "playback" }
+        if order == "position" then play.position = "reported" end
+        local events = { done, recorded }
+        table.insert(events, order == "early" and 1 or order == "before" and 2 or 3, play)
+        for i, event in ipairs(events) do event.seq = i end
+        local plays, saves = 0, 0
+        function link.onRecorded() saves = saves + 1 end
+        local expected = play.position or (order == "early" and "p1")
+        function link.onPlayback()
+            plays = plays + 1
+            local sent, err = link.say("Follow up.")
+            if expected then assert(sent and b:app().records[1].response.after == expected)
+            else assert(not sent and err == "no_position") end
+        end
+        b.ready.position = "p2"
+        b:send(b.ready, events, 2)
+        b:send(b.ready, events)
+        assert(plays == 1 and saves == 1 and b:app().through == 3)
+        assert(#b:app().records == (expected and 1 or 0))
+    end
+
+    local b, link = session()
+    assert(link.say("First."))
+    function link.onPlayback()
+        assert(link.say("Guarded.", { after = "p1" }))
+        assert(link.say("Notice.", { conversation = "none" }))
+        error("app failed")
+    end
+    b.ready.position = "p2"
+    local events = { { seq = 1, type = "done", request = 1 }, { seq = 2, type = "playback", request = 1 } }
+    assert(not pcall(b.send, b, b.ready, events, 1))
+    assert(link.say("Outside."))
+    local records = b:app().records
+    assert(records[1].response.after == "p1" and not records[2].response.after and records[3].response.after == "p2")
+    -- The isolated follow-up must not acquire the newer position indirectly.
+    function link.onPlayback()
+        local sent, err = link.say("Still unanchored.")
+        assert(not sent and err == "no_position")
+    end
+    b:send(b.ready, { { seq = 3, type = "playback", request = 3 } }, 4)
+    assert(b:app().through == 3 and #b:app().records == 0)
+end
+
 local function committedBeforeStop()
     local b, link = session(true)
     b:arm()
@@ -632,53 +682,203 @@ local function pressure()
     assert(result.request == other.id)
 end
 
-local function examples()
+local function player()
+    local p = {}
+    function p:isDead() return self.dead end
+    function p:setHaloNote(text) self.note = text end
+    return p
+end
+
+local function example(mode, full)
     Keyboard = { KEY_F7 = 65, KEY_F8 = 66 }
-    local demo
+    local b, demo = mailbox()
+    b.player = player()
+    function b:keys(down, stop)
+        self.down, self.stop = down, stop
+        self:tick()
+    end
+    function getPlayer() return b.player end
+    function getTimestampMs() return b.now end
+    function isGamePaused() return b.paused or false end
+    function isKeyDown(code) return code == Keyboard.KEY_F8 and b.down or code == Keyboard.KEY_F7 and b.stop end
+    Events = { OnTickEvenPaused = { Add = function(f) b.step = f end } }
     function require(name)
         if name == "BouBouDemo/BouBou" then return BouBou end
         assert(name == "BouBouDemo/Demo")
-        return demo
+        return function(models, action)
+            if full then
+                models.stt, models.llm, models.tts, models.voice = "whisper-base", "Qwen3.5-4B-Q4_K_M",
+                    "pocket-tts:english_2026-10", "alba"
+            end
+            local link, show = demo(models, action)
+            b.link = link
+            return link, show
+        end
     end
     demo = dofile(root .. "examples/Demo.lua")
+    dofile(root .. "examples/" .. mode .. ".lua")
+    return b
+end
+
+local function transcript(b)
+    b.ready.source = 1
+    b:send(b.ready, { { seq = 1, request = 1, type = "transcript", text = "test", position = "p1" } }, 1)
+    return b:app().records
+end
+
+local function gestures(b, hold)
+    local function held(count)
+        b:keys(true)
+        if hold then b:arm() else assert(not b:app().state.key) end
+        assert(#b:app().records == count)
+    end
+    held(0) -- Already down during setup.
+    b.paused = true
+    b:keys(false)
+    b:keys(true)
+    b.paused = false
+    held(0)
+    for _, together in ipairs({ false, true }) do
+        b:keys(false)
+        b:keys(together, true)
+        b:keys(true, true)
+        assert(not b:app().state.key)
+        held(0)
+    end
+    b:keys(false)
+    b:keys(true)
+    b:keys(true, true)
+    held(1)
+    assert(b:app().cut == 1)
+    b:keys(false)
+    b:keys(true)
+    assert(#b:app().records == 2)
+end
+
+local function examples(full)
     for _, mode in ipairs({ "stt", "tts", "llm", "all" }) do
-        local b, player = mailbox(), {}
-        function getPlayer() return player end
-        function player:isDead() return false end
-        function player:setHaloNote(text) self.note = text end
-        function getTimestampMs() return b.now end
-        function isGamePaused() return b.paused or false end
-        function isKeyDown(code) return code == Keyboard.KEY_F8 and b.down or code == Keyboard.KEY_F7 and b.stop end
-        Events = { OnTickEvenPaused = { Add = function(f) b.step = f end } }
-        dofile(root .. "examples/" .. mode .. ".lua")
+        local b = example(mode, full)
         local config = b:start()
-        assert((config.stt ~= nil) == (mode == "stt" or mode == "all"))
-        assert((config.tts ~= nil) == (mode == "tts" or mode == "all"))
-        assert((config.llm ~= nil) == (mode == "llm" or mode == "all"))
-        if config.stt then b:arm() else assert(not b:app().state.key) end
-        b.down = true
-        b:tick()
+        local hold = mode == "stt" or mode == "all"
+        assert((config.stt ~= nil) == (full or hold))
+        assert((config.tts ~= nil) == (full or mode == "tts" or mode == "all"))
+        assert((config.llm ~= nil) == (full or mode == "llm" or mode == "all"))
+        if hold then b:arm() else assert(not b:app().state.key) end
+        b:keys(true)
         b.down = false
         local first = b:app().records[1]
-        if config.stt then
+        assert(#b:app().records == 1)
+        if hold then
             assert(first.type == "press" and first.key.key == Keyboard.KEY_F8)
             b.ready.mic = { request = first.seq, status = "ready" }
             b:send(b.ready, nil, first.seq)
-            assert(player.note == "Microphone ready")
+            assert(b.player.note == "Microphone ready")
             b.ready.mic = nil
-            b.ready.source = first.seq
-            b:send(b.ready, { { seq = 1, request = 1, type = "transcript", text = "test", position = "p1" } }, 1)
-            local records = b:app().records
-            if mode == "stt" then assert(#records == 0 and player.note == "test")
-            else assert(records[1].source == first.seq and records[1].response.user_text == "test") end
+            local records = transcript(b)
+            if mode == "stt" then assert(#records == 0 and b.player.note == "test")
+            else assert(#records == 1 and records[1].source == first.seq and records[1].response.user_text == "test") end
         elseif mode == "tts" then
             assert(first.response.say and first.response.after == "p1" and not first.response.user_text)
         else
-            assert(first.response.user_text and not first.response.say)
+            assert(first.response.user_text and not first.response.say and first.response.output_modalities[1] == "text")
         end
-        b.stop = true
-        b:tick()
+        b:keys(false, true)
         assert(b:app().cut == (mode == "all" and 2 or 1))
+
+        b = example(mode, full)
+        b.down = true
+        b:start()
+        gestures(b, hold)
+    end
+end
+
+local function voiceStatus()
+    local b = example("stt")
+    b:start()
+    b.ready.voice = false
+    b:send(b.ready)
+    assert(b.player.note == "Voice input unavailable")
+    b:keys(false, true)
+    assert(b.player.note == "Voice input unavailable")
+    b:keys(false)
+    b.ready.voice = true
+    b:send(b.ready)
+    assert(b.player.note == "Preparing voice input")
+    b:arm()
+    b:keys(true)
+    b:send(b.ready, { { seq = 1, request = 1, type = "capture_limit" } }, 1)
+    assert(b.player.note == "Recording ended at 30 seconds" and #b:app().records == 0)
+    b.player = nil
+    b:tick()
+    assert(b:app().state.paused and not b:app().state.key and b:app().cut == 0)
+    b:keys(true, true)
+    assert(b:app().cut == 1)
+    for _ = 1, 45 do b:send(b.ready) end
+    b.player = player()
+    b:keys(false)
+    assert(b:app().load == b.load and not b:app().state.paused)
+end
+
+local function recipients()
+    for _, when in ipairs({ "before", "after", "error" }) do
+        local b = example("all")
+        b:start()
+        b:arm()
+        b:keys(true)
+        b.down = false
+        if when == "before" then b.player = player() end
+        local records = transcript(b)
+        if when == "before" then assert(#records == 0)
+        else
+            assert(#records == 1)
+            b.player = player()
+            b:send(b.ready, { { seq = 2, request = 2, type = "done", text = "old", code = "failure",
+                status = when == "error" and "failed" or "completed", admitted = true } }, 2)
+        end
+        assert(b.player.note == "Preparing voice input")
+    end
+
+    -- A later callback can abort the tick before the first note reaches the screen.
+    local interrupted = example("tts")
+    interrupted:start()
+    interrupted:keys(true)
+    function interrupted.link.onPlayback() error("app failed") end
+    assert(not pcall(interrupted.send, interrupted, interrupted.ready, {
+        { seq = 1, request = 1, type = "done", status = "completed", admitted = true, text = "old" },
+        { seq = 2, request = 1, type = "playback" }
+    }, 1))
+    interrupted.player = player()
+    interrupted:tick()
+    assert(interrupted.player.note == "ready")
+
+    for _, privateFirst in ipairs({ false, true }) do
+        local b = example("llm")
+        b:start()
+        b:keys(true)
+        b.ready.foreground = 1
+        local link, private = b.link, { player = b.player }
+        assert(link.reply({ conversation = "none", input = { { type = "message", role = "user",
+            content = { { type = "input_text", text = "Check" } } } } }, private))
+        local display, publicCount, privateCount = link.onDone, 0, 0
+        function link.onDone(request, result)
+            if request.state == private then
+                assert(result.text == "private")
+                privateCount = privateCount + 1
+            else
+                assert(result.text == "public")
+                publicCount = publicCount + 1
+            end
+            display(request, result)
+        end
+        local events = {}
+        for i = 1, 2 do
+            local id = privateFirst and 3 - i or i
+            events[i] = { seq = i, request = id, type = "done", status = "completed", admitted = true,
+                text = id == 1 and "public" or "private" }
+        end
+        b:send(b.ready, events, 2)
+        b:send(b.ready, events)
+        assert(publicCount == 1 and privateCount == 1 and b.player.note == "public")
     end
 end
 
@@ -692,11 +892,15 @@ foreground()
 announcement()
 inheritedOptions()
 batchedPositions()
+playbackPositions()
 committedBeforeStop()
 stalePress()
 paused()
 stopDuringCallback()
 recovery()
 pressure()
-examples()
+examples(false)
+examples(true)
+voiceStatus()
+recipients()
 print("Game Link Lua tests passed")
