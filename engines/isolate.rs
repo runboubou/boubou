@@ -107,6 +107,8 @@ mod tests {
         process::Command,
     };
 
+    const PROGRAM: &str = "/usr/bin/true";
+
     #[test]
     #[ignore = "requires a host outside a sandbox (Linux needs Landlock ABI 3 and seccomp)"]
     fn only_inherited_descriptors_survive() -> Result<()> {
@@ -131,6 +133,8 @@ mod tests {
         let output = output?;
         let log = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        // Confirm the same executable is still available outside the worker.
+        assert!(Command::new(PROGRAM).status()?.success());
         Ok(())
     }
 
@@ -139,7 +143,7 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0")?;
         let _unix = UnixListener::bind(dir.join("socket"))?;
         let (mut worker, mut host) = UnixStream::pair()?;
-        let attempts = || -> io::Result<[(&str, io::Result<()>); 11]> {
+        let attempts = || -> io::Result<[(&str, io::Result<()>); 10]> {
             Ok([
                 ("read", File::open(&private).map(drop)),
                 #[cfg(target_os = "macos")]
@@ -170,7 +174,6 @@ mod tests {
                 ("connect", TcpStream::connect(tcp.local_addr()?).map(drop)),
                 ("bind", UdpSocket::bind("127.0.0.1:0").map(drop)),
                 ("local", UnixStream::connect(dir.join("socket")).map(drop)),
-                ("spawn", Command::new("/usr/bin/true").status().map(drop)),
             ])
         };
         for (name, result) in attempts()? {
@@ -179,7 +182,17 @@ mod tests {
                 "{name} must work before isolation: {result:?}"
             );
         }
+        let launch = || Command::new(PROGRAM).status();
+        assert!(launch()?.success());
         restrict()?;
+        // macOS 15 can report the same executable as absent after confinement.
+        // Even a nonzero exit means a new process ran and must fail the test.
+        let error = launch().expect_err("isolated worker started a process");
+        assert!(
+            error.kind() == ErrorKind::PermissionDenied
+                || cfg!(target_os = "macos") && error.kind() == ErrorKind::NotFound,
+            "spawn: {error}"
+        );
         for (name, result) in attempts()? {
             let kind = result.err().map(|error| error.kind());
             assert_eq!(kind, Some(ErrorKind::PermissionDenied), "{name}");
