@@ -290,6 +290,12 @@ pub(super) fn test_record(path: &Path, model: &Model) -> Result<File> {
 }
 
 fn folder() -> Result<PathBuf> {
+    // Windows known folders ignore HOME. Honor the isolated test process's
+    // data directory so a lock test cannot block another test or a live app.
+    #[cfg(all(test, windows))]
+    if let Some(root) = std::env::var_os("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(root).join("boubou/workers"));
+    }
     Ok(dirs::data_local_dir()
         .context("Cannot find a folder for BouBou's data")?
         .join("boubou/workers"))
