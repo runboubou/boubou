@@ -4,7 +4,7 @@
 use super::RATE;
 #[cfg(windows)]
 use {
-    super::{PlaybackError, Speaker},
+    super::{Endpoint, PlaybackError, Speaker},
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::{
         ptr::null_mut,
@@ -114,9 +114,10 @@ pub(in crate::windows) struct Recorder {
 #[cfg(windows)]
 impl Recorder {
     pub(in crate::windows) fn open() -> Self {
-        let device = cpal::default_host()
-            .default_output_device()
+        // CPAL's default handle can fail to activate again after the output is restored.
+        let endpoint = Endpoint::resolve(cpal::default_host().default_output_device())
             .expect("a default sound output");
+        let device = &endpoint.device;
         let mix = device.default_output_config().expect("its mix format");
         println!("Recording {:?} at {mix:?}", device.id());
         let channels = usize::from(mix.channels());
@@ -134,6 +135,10 @@ impl Recorder {
             )
             .expect("a recorder of the output");
         stream.play().expect("a running recorder");
+        assert!(
+            endpoint.current(),
+            "The default output changed while opening the recorder."
+        );
         Self {
             heard,
             rate: mix.sample_rate(),
