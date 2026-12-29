@@ -31,7 +31,7 @@ pub const SAMPLE_RATE: u32 = 24_000;
 /// Speaker 314, restored offline from the verified pre-upgrade speaker: 768
 /// little-endian f32 values, already L2-normalized as `Speaker.apply` does.
 /// The array type makes a file of any other size a compile error.
-const SPEAKER: &[u8; HIDDEN * 4] = include_bytes!("../voices/chattts.f32");
+const SPEAKER: &[u8; HIDDEN * 4] = include_bytes!("chattts.f32");
 
 const HIDDEN: usize = 768;
 const HEADS: usize = 12;

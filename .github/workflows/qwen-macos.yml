@@ -254,7 +254,7 @@ jobs:
             export TMPDIR="$RUNNER_TEMP"
             args+=(--archive-sha256 "$ARCHIVE_SHA" --cold-linux-pocket)
           fi
-          python3 -B engines/smoke_native_cli.py "${args[@]}"
+          python3 -B checks/smoke_native_cli.py "${args[@]}"
           if [ "$COLD" = true ]; then
             {
               echo '### Linux native cold Pocket and offline restart passed'
@@ -289,14 +289,14 @@ jobs:
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/whisper-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B checks/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
           cli="$work/cli/boubou"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
           sw_vers -productVersion
           uname -m
-          python3 -B engines/smoke_transcription_api.py \
+          python3 -B checks/smoke_transcription_api.py \
             --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
 
   speech_acceptance:
@@ -321,13 +321,13 @@ jobs:
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B checks/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
           cli="$work/cli/boubou"
           sw_vers -productVersion
           test "$(uname -m)" = arm64
           uname -m
-          python3 -B engines/smoke_speech_api.py \
+          python3 -B checks/smoke_speech_api.py \
             --boubou "$cli" --cache "$work/cache"
           bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
 
@@ -353,7 +353,7 @@ jobs:
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-transcription-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
-          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B checks/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
           cli="$work/cli/boubou"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
@@ -361,7 +361,7 @@ jobs:
           sw_vers -productVersion
           test "$(uname -m)" = arm64
           uname -m
-          python3 -B engines/smoke_speech_transcription_api.py \
+          python3 -B checks/smoke_speech_transcription_api.py \
             --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
           bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
 
@@ -411,7 +411,7 @@ jobs:
           ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
         run: |
           set -euo pipefail
-          python3 -B engines/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
+          python3 -B checks/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$RUNNER_TEMP/cli"
       - name: Pull and verify model files
         run: |

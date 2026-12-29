@@ -1,6 +1,5 @@
 //! Local inference shared by the desktop app and headless service.
 pub mod audio;
-#[path = "../engines/json.rs"]
 mod json;
 pub use json::parse_json;
 mod local;

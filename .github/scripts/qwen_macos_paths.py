@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 
-PREFIXES = (b"game-link/host/", b"engines/windows/")
+PREFIXES = (b"game-link/host/",)
 
 
 def git(*args):
