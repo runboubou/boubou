@@ -1,5 +1,8 @@
 //! A device knows the length of its unplayed tail. Keep item boundaries
 //! until each item drains or is cut, even after generation has finished.
+#[cfg(any(windows, test))]
+pub(crate) mod gaps;
+
 use crate::link::{DeliveryStatus, Playback};
 use std::collections::VecDeque;
 

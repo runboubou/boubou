@@ -9,5 +9,3 @@ pub mod catalog;
 pub mod install;
 pub mod integrity;
 pub mod profiles;
-#[cfg(any(windows, test, feature = "test-support"))]
-pub mod windows;

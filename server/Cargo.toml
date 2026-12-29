@@ -33,6 +33,16 @@ reqwest.workspace = true
 rustls.workspace = true
 sha2.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 boubou-runtime = { workspace = true, features = ["test-support"] }
 jsonschema.workspace = true

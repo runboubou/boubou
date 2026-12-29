@@ -106,8 +106,6 @@ pub(crate) fn resident(process: &OwnedHandle) -> (u64, u64) {
     (counters.WorkingSetSize as u64, counters.PrivateUsage as u64)
 }
 
-mod key_file;
-pub use key_file::local_key;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
 use windows_sys::Win32::{
     Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
@@ -137,55 +135,4 @@ pub fn windows_folder() -> Result<OsString> {
     let len = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
     ensure!(len > 0 && len < root.len(), "Cannot locate Windows.");
     Ok(OsString::from_wide(&root[..len]))
-}
-
-/// Refuse any second owner of this loopback port, including a listener
-/// that enables SO_REUSEADDR after this service has started.
-pub fn listen_local(port: u16) -> std::io::Result<std::net::TcpListener> {
-    use socket2::{Domain, Socket, Type};
-    use std::{
-        io::{Error, ErrorKind},
-        net::{Ipv4Addr, SocketAddr},
-        os::windows::io::AsRawSocket,
-    };
-    use windows_sys::Win32::Networking::WinSock::{
-        SO_EXCLUSIVEADDRUSE, SOL_SOCKET, SOMAXCONN, WSAEACCES, WSAGetLastError, setsockopt,
-    };
-    let bind = |socket: &Socket, ip| {
-        socket
-            .bind(&SocketAddr::from((ip, port)).into())
-            .map_err(|error| {
-                if error.raw_os_error() == Some(WSAEACCES) {
-                    Error::from(ErrorKind::AddrInUse)
-                } else {
-                    error
-                }
-            })
-    };
-    // Windows permits an exclusive loopback bind over a wildcard listener
-    // owned by the same user. Reserve the wildcard without listening on it
-    // until our loopback socket owns the port.
-    let wildcard;
-    if port != 0 {
-        wildcard = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-        bind(&wildcard, Ipv4Addr::UNSPECIFIED)?;
-    }
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-    let exclusive = 1i32;
-    // SAFETY: the socket is live and the value is a Windows BOOL.
-    if unsafe {
-        setsockopt(
-            socket.as_raw_socket() as _,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&raw const exclusive).cast(),
-            size_of_val(&exclusive) as i32,
-        )
-    } != 0
-    {
-        return Err(Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    bind(&socket, Ipv4Addr::LOCALHOST)?;
-    socket.listen(SOMAXCONN as i32)?;
-    Ok(socket.into())
 }

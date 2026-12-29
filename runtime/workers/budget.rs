@@ -220,7 +220,7 @@ fn validate(record: &File) -> Result<()> {
         ensure!(info.is_file() && info.nlink() == 1, "Invalid worker record");
     }
     #[cfg(windows)]
-    crate::models::windows::validate(record)?;
+    platform::files::validate(record)?;
     Ok(())
 }
 
@@ -287,7 +287,7 @@ impl Reserved {
 fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
     fs::create_dir_all(folder).context("Cannot create worker records")?;
     #[cfg(windows)]
-    crate::models::windows::local(folder)?;
+    platform::files::local(folder)?;
     let admission = open(&folder.join("lock"), false)?;
     // A suspended peer must not hold a caller past cancellation or shutdown.
     let until = Instant::now() + Duration::from_secs(1);

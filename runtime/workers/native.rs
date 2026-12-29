@@ -23,9 +23,7 @@ use std::{
 };
 
 #[cfg(windows)]
-use super::windows::Pipe as Stream;
-#[cfg(windows)]
-use crate::models::windows::worker::Guard;
+use super::windows::{Guard, Pipe as Stream};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(unix)]

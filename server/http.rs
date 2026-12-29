@@ -37,6 +37,8 @@ mod form;
 mod names;
 mod requests;
 mod upload;
+#[cfg(windows)]
+mod windows;
 
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
@@ -250,8 +252,7 @@ impl Door {
         #[cfg(unix)]
         let listeners = listen(options.port, network);
         #[cfg(windows)]
-        let listeners =
-            boubou_runtime::platform::listen_local(options.port).map(|local| vec![local]);
+        let listeners = windows::listen_local(options.port).map(|local| vec![local]);
         let listeners = listeners.with_context(|| {
             format!(
                 "Cannot listen on port {}. Choose another with --port.",
@@ -267,8 +268,8 @@ impl Door {
         #[cfg(windows)]
         let (key_path, key) = {
             std::fs::create_dir_all(cache)?;
-            boubou_runtime::models::windows::local(cache)?;
-            boubou_runtime::platform::local_key(cache)?
+            boubou_runtime::platform::files::local(cache)?;
+            windows::local_key(cache)?
         };
         #[cfg(unix)]
         let names = match (network, names_service) {

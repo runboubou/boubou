@@ -1,5 +1,3 @@
-pub mod gaps;
-
 /// Manual recognition needs 32 ms of mono PCM16 at 16 kHz.
 pub const MIN_TURN_SAMPLES: usize = 512;
 /// The longest turn, in samples of mono PCM16 at 16 kHz.

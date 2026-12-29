@@ -1,4 +1,6 @@
-//! Host memory and native process identities.
+//! Host resources, native process identities and local file checks.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub mod files;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
