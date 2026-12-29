@@ -197,20 +197,33 @@ pub(super) fn attach(command: &mut Command, record: &File) -> Result<()> {
     Ok(())
 }
 
-/// A leased worker is the only writer of its reservation. Check and
-/// publish growth under the same lock as a competing cold launch.
-pub(super) fn grow(
+pub(super) enum Resize {
+    Live(u64),
+    AfterVoiceExit { slot: u64, next: u64 },
+}
+
+/// The lease is the only writer. Admit and publish under one lock so a
+/// competing cold launch cannot claim the same capacity.
+pub(super) fn resize(
     record: &File,
     model: &Model,
-    peak: u64,
+    change: Resize,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
     let previous = read_peak(record)?;
-    // Only this worker receives the credit until it confirms a smaller cache.
+    let (peak, charge) = match change {
+        // Do not release a live decoder's cache until it confirms the shrink.
+        Resize::Live(peak) => (peak, previous.max(peak)),
+        // The old voice has exited. Only the session floor and the new voice matter.
+        Resize::AfterVoiceExit { slot, next } => {
+            let peak = slot.max(next);
+            (peak, peak)
+        }
+    };
     let current = Credit::Resize(Peak::new(model, previous));
     let _guard = admit(&mut [], Peak::new(model, peak), Some(current), active)?;
-    if peak > previous {
-        write_peak(record, peak)?;
+    if charge != previous {
+        write_peak(record, charge)?;
     }
     Ok(previous)
 }

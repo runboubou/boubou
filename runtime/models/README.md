@@ -14,9 +14,11 @@ Pinned workers run on Apple silicon or x86-64 Linux with Landlock ABI 3 or later
 | `qwen35`, `4b` or `9b` | `weights` 3400 or 7200 respectively | `Q4_K_M` only. All sizes require matching tensor types and shapes, vocabulary, merges, template, tool syntax and stop tokens. |
 | `whisper`, `tiny`, `base` or `large-v3-turbo` | `weights` 80, 150 or 1600 respectively | Multilingual GGML. F16, Q5_0, Q5_1 or Q8_0 with matching filters, tokens and tensors. |
 | `tdt`, `int8` | `features` 1, `encoder` 768, `decoder` 32, `vocab` 1 | One folder containing `nemo128.onnx`, `encoder-model.int8.onnx`, `decoder_joint-model.int8.onnx` and `vocab.txt`. The named joint width must equal the ordered vocabulary including a final blank plus five durations. No language hint. |
-| `silero`, `16k` | `graph` 4 | Stateful ONNX with the supported input, sample rate, score and state layout. |
+| `silero`, `16k` | `graph` 4 | One 16 kHz stream. Each input combines 64 context samples and a 512-sample window. State has shape [2, 1, 128]. |
 | `kokoro`, `en` | `graph` 400, `tokenizer` 1, each `voice` 1 | English ONNX graph in `onnx/`, sibling `tokenizer.json` and `voices/`. English speaker IDs begin with `af_`, `am_`, `bf_` or `bm_`. Each style file has 510 rows of 256 finite float32 values. |
 | `phonon`, `31m-en` | `config` 1, `tokenizer` 1, `weights` 110, `index` 1, each `voice` 1,114,120 bytes | Use the exact English base. Source 1 holds `voices.jsonl` and English `voices/*.safetensors` with at most 512 frames of width 512. |
+
+ONNX inputs must accept the reader’s actual shapes. TDT consumes a variable-length waveform and feature sequence, then decodes one step at a time. Kokoro requires a variable number of input tokens. Symbolic dimensions are valid for fixed-size inputs too.
 
 Pinned Kokoro uses two to four CPU threads, even when only one core is available. On x86-64 Linux it uses ONNX Runtime's explicit layout optimization level. Pinned Whisper on Linux caps decoding at four available CPUs.
 

@@ -7,7 +7,7 @@ use ort::{
 fn cpu(bytes: &[u8], prepack: bool, pinned_kokoro: bool) -> ort::Result<Session> {
     // One thread makes some quantized Kokoro exports return non-finite audio.
     let least = if pinned_kokoro { 2 } else { 1 };
-    let threads = std::thread::available_parallelism().map_or(least, |n| n.get().clamp(least, 4));
+    let threads = crate::worker::available_threads().clamp(least, 4);
     let mut builder = Session::builder()?
         .with_intra_threads(threads)?
         .with_inter_threads(1)?;

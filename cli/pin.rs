@@ -181,6 +181,18 @@ fn choose_from(
     let same_file = choices.iter().all(|c| c.source == choices[0].source);
     let description = if same_file { "speaker" } else { "model" };
     if !interactive {
+        if same_file {
+            let voices = choices
+                .iter()
+                .flat_map(|c| &c.voices)
+                .map(|v| quote(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(Usage::dynamic(format!(
+                "Choose a speaker with --voice.\n  boubou {command} {}\nChoose from {voices}.",
+                arguments(&choices[0])
+            )));
+        }
         let mut msg = format!("Multiple matching {description}s found. Choose one explicitly:\n");
         for choice in choices.iter().take(PAGE) {
             msg.push_str(&format!("  boubou {command} {}\n", arguments(choice)));
@@ -451,6 +463,20 @@ mod tests {
         );
         assert!(output.contains("11. af_11"));
         assert!(!output.contains("af_17") && !output.contains("hf.co/"));
+
+        let hint = choose_from(
+            "pin",
+            &choices,
+            false,
+            || panic!("read stdin"),
+            |_| panic!("printed a prompt"),
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(hint.contains("boubou pin hf.co/a/b@rev/file --voice af_1"));
+        assert!(hint.contains("af_18"));
+        assert_eq!(hint.matches("hf.co/").count(), 1);
         Ok(())
     }
 

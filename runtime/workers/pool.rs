@@ -134,7 +134,7 @@ impl Pool {
     }
 
     /// The private pool reserved this voice's slot at session creation.
-    /// A larger speaker grows the live charge separately in budget::grow.
+    /// The live charge can change separately in budget::resize.
     pub(super) fn slot_bytes(&self, model: &Model) -> u64 {
         self.speech_slot(model)
             .map_or(model, |(initial, _)| initial)
