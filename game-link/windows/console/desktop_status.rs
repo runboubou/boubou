@@ -26,6 +26,16 @@ pub enum Trouble {
     Failed,
 }
 
+/// Why a program cannot be approved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramRefusal {
+    /// Not the full path of an `.exe` file that exists.
+    File,
+    Runtime,
+    /// In the Windows folder.
+    System,
+}
+
 /// Why the connected game has no voice. Typing goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceOff {

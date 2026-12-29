@@ -226,3 +226,19 @@ fn only_a_denial_leads_to_the_microphone_settings() {
         assert_eq!(opens_settings(why), why == VoiceOff::Denied);
     }
 }
+
+#[test]
+fn a_refused_program_names_the_rule_it_breaks() {
+    let rules = [
+        ProgramRefusal::File,
+        ProgramRefusal::Runtime,
+        ProgramRefusal::System,
+    ]
+    .map(program_rule);
+    for (rule, names) in rules
+        .iter()
+        .zip([".exe file", "java.exe", "Windows folder"])
+    {
+        assert!(rule.contains(names) && rule.ends_with('.'), "{rule}");
+    }
+}

@@ -5,7 +5,7 @@ use boubou_game_link::windows as status;
 #[cfg(not(windows))]
 #[path = "../../game-link/windows/console/desktop_status.rs"]
 mod status;
-use status::{Setup, State, Switch, Trouble, VoiceOff};
+use status::{ProgramRefusal, Setup, State, Switch, Trouble, VoiceOff};
 
 pub const ATTENTION: &str = "Needs attention";
 
@@ -67,6 +67,18 @@ pub fn shorten(name: &str, longest: usize) -> String {
         return name.into();
     }
     name.chars().take(longest - 1).chain(['…']).collect()
+}
+
+/// The rule, for the person who chose the program.
+pub fn program_rule(reason: ProgramRefusal) -> &'static str {
+    match reason {
+        ProgramRefusal::File => "Choose an .exe file that BouBou can find.",
+        ProgramRefusal::Runtime => {
+            "BouBou cannot use a shared runtime, such as java.exe or python.exe, because it \
+             can run any app."
+        }
+        ProgramRefusal::System => "BouBou cannot use a program in the Windows folder.",
+    }
 }
 
 pub fn guidance(trouble: Trouble) -> (&'static str, &'static str) {

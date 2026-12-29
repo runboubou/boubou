@@ -136,7 +136,7 @@ fn a_link_counts_as_the_program_that_it_leads_to() {
 }
 
 #[test]
-fn a_refused_choice_names_its_rule_and_keeps_the_approval() {
+fn a_refused_choice_reports_its_reason_and_keeps_the_approval() {
     let folder = Folder::new();
     let windows = folder.0.join("Windows");
     let system = folder.add("Windows/System32/tool.exe");
@@ -148,25 +148,18 @@ fn a_refused_choice_names_its_rule_and_keeps_the_approval() {
     assert_eq!(choose(&reader), Ok(real.clone()));
     assert!(approvals.take_changed() && !approvals.take_changed());
     for (wrong, why) in [
-        (folder.add("java.exe"), Refused::Runtime),
-        (folder.add("Windows/python.EXE"), Refused::Runtime),
-        (system, Refused::System),
-        (folder.add("Reader.txt"), Refused::File),
-        (folder.0.join("Absent.exe"), Refused::File),
-        ("Reader.exe".into(), Refused::File),
+        (folder.add("java.exe"), ProgramRefusal::Runtime),
+        (folder.add("Windows/python.EXE"), ProgramRefusal::Runtime),
+        (system, ProgramRefusal::System),
+        (folder.add("Reader.txt"), ProgramRefusal::File),
+        (folder.0.join("Absent.exe"), ProgramRefusal::File),
+        ("Reader.exe".into(), ProgramRefusal::File),
     ] {
         assert_eq!(choose(&wrong), Err(why), "{wrong:?}");
         assert!(kept() && !approvals.take_changed(), "{wrong:?}");
     }
     // Only for the app in the row.
     assert!(approvals.of("b").is_none());
-    let rules = [Refused::File, Refused::Runtime, Refused::System].map(Refused::rule);
-    for (rule, names) in rules
-        .iter()
-        .zip([".exe file", "java.exe", "Windows folder"])
-    {
-        assert!(rule.contains(names) && rule.ends_with('.'), "{rule}");
-    }
 }
 
 #[test]

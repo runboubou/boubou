@@ -11,10 +11,7 @@ mod view;
 mod voice;
 mod window;
 
-use boubou_game_link::{
-    log,
-    windows::{self as console, Action, Approvals, Options, Trouble},
-};
+use boubou_game_link::windows::{self as console, Action, Approvals, Options, Trouble, log};
 use boubou_runtime::{Runtime, activity::Listener};
 use clap::Parser;
 use owner::{Owner, data_folder};

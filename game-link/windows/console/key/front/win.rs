@@ -1,9 +1,10 @@
 //! Reads which program is in front (#181 §3.6), and whether an app's program runs.
 //! One that cannot be read does not count, which leaves typing only.
 
-use super::approved::{self, Refused};
+use super::approved;
 use super::{App, Approvals, Approved, Grant, Image, Programs};
 use crate::link::app::Button;
+use crate::windows::console::desktop_status::ProgramRefusal;
 use boubou_runtime::platform::windows_folder;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -60,8 +61,12 @@ pub fn approve(options: &[OsString]) -> Option<Approved> {
 }
 
 /// Approves the program that the person chose for this app, and returns its real path.
-pub fn choose(approvals: &Approvals, app_id: &str, program: &Path) -> Result<PathBuf, Refused> {
-    let windows = windows_folder().map_err(|_| Refused::System)?;
+pub fn choose(
+    approvals: &Approvals,
+    app_id: &str,
+    program: &Path,
+) -> Result<PathBuf, ProgramRefusal> {
+    let windows = windows_folder().map_err(|_| ProgramRefusal::System)?;
     approvals.approve(app_id, program, Path::new(&windows))
 }
 

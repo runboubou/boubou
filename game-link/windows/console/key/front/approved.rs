@@ -2,6 +2,7 @@
 //! or in the menu at any time. Nothing that an app writes in that folder gets here.
 
 use crate::link::app::is_app_id;
+use crate::windows::console::desktop_status::ProgramRefusal;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ impl Approvals {
         app_id: &str,
         program: &Path,
         windows: &Path,
-    ) -> Result<PathBuf, Refused> {
+    ) -> Result<PathBuf, ProgramRefusal> {
         let real = approvable(program, windows)?;
         self.put(app_id, real.clone(), false);
         Ok(real)
@@ -102,30 +103,6 @@ impl Approvals {
     /// Whether anything has changed since the last call.
     pub(in crate::windows) fn take_changed(&self) -> bool {
         self.changed.swap(false, Ordering::SeqCst)
-    }
-}
-
-/// Why a program cannot be approved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
-    /// Not the full path of an `.exe` file that exists.
-    File,
-    Runtime,
-    /// In the Windows folder.
-    System,
-}
-
-impl Refused {
-    /// The rule, for the person who chose the program.
-    pub fn rule(self) -> &'static str {
-        match self {
-            Self::File => "Choose an .exe file that BouBou can find.",
-            Self::Runtime => {
-                "BouBou cannot use a shared runtime, such as java.exe or python.exe, because it \
-                 can run any app."
-            }
-            Self::System => "BouBou cannot use a program in the Windows folder.",
-        }
     }
 }
 
@@ -170,26 +147,26 @@ pub(crate) fn from_stored(
 }
 
 /// The real path of a program that may be approved for an app.
-fn approvable(program: &Path, windows: &Path) -> Result<PathBuf, Refused> {
+fn approvable(program: &Path, windows: &Path) -> Result<PathBuf, ProgramRefusal> {
     if !program.is_absolute() {
-        return Err(Refused::File);
+        return Err(ProgramRefusal::File);
     }
-    let real = program.canonicalize().map_err(|_| Refused::File)?;
-    let name = real.file_name().ok_or(Refused::File)?;
+    let real = program.canonicalize().map_err(|_| ProgramRefusal::File)?;
+    let name = real.file_name().ok_or(ProgramRefusal::File)?;
     let exe = (real.extension()).is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
     if !exe || !real.is_file() {
-        return Err(Refused::File);
+        return Err(ProgramRefusal::File);
     }
     if (RUNTIMES.iter()).any(|runtime| name.eq_ignore_ascii_case(runtime)) {
-        return Err(Refused::Runtime);
+        return Err(ProgramRefusal::Runtime);
     }
-    let windows = windows.canonicalize().map_err(|_| Refused::System)?;
+    let windows = windows.canonicalize().map_err(|_| ProgramRefusal::System)?;
     let mut parts = real.components();
     let in_windows = windows.components().all(|folder| {
         (parts.next()).is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(folder))
     });
     if in_windows {
-        return Err(Refused::System);
+        return Err(ProgramRefusal::System);
     }
     Ok(real)
 }

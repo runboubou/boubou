@@ -15,7 +15,7 @@ mod packets;
 #[cfg(windows)]
 pub use crate::session::{Action, Status, run};
 #[cfg(windows)]
-pub use desktop_status::{Setup, State, Switch, Trouble, VoiceOff};
+pub use desktop_status::{ProgramRefusal, Setup, State, Switch, Trouble, VoiceOff};
 #[cfg(windows)]
 pub use game::Options;
 #[cfg(windows)]
