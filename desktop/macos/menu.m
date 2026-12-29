@@ -165,17 +165,18 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     BOOL login = [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent
                   paramDescriptorForKeyword:keyAELaunchedAsLogInItem] != nil;
     if (self.preview || !login) {
-        // A newly created status item can have zero height until it is placed.
+        // AppKit can resize the item at the screen origin before moving it
+        // into the menu bar. Opening there would anchor the menu on the left.
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(placed:)
-            name:NSWindowDidResizeNotification object:self.item.button.window];
+            name:NSWindowDidMoveNotification object:self.item.button.window];
         [self placed:nil];
     }
 }
 
 - (void)placed:(NSNotification *)note {
     NSWindow *window = self.item.button.window;
-    if (NSIsEmptyRect(window.frame)) return;
-    [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidResizeNotification object:window];
+    if (!NSIntersectsRect(window.frame, window.screen.frame)) return;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidMoveNotification object:window];
     [self show];
 }
 
