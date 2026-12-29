@@ -42,19 +42,6 @@ pub fn retry(trouble: Trouble) -> Option<&'static str> {
     }
 }
 
-/// Beside BouBou's name.
-#[cfg(windows)]
-pub fn name(setup: Setup) -> &'static str {
-    match setup {
-        Setup::Checking => "Checking",
-        Setup::Standby => "Standby",
-        Setup::Downloading { .. } => "Preparing",
-        Setup::WaitingForMemory => "Waiting for memory",
-        Setup::Paused => "Paused",
-        Setup::Ready => "Ready",
-    }
-}
-
 /// The row below it.
 pub fn line(setup: Setup) -> Option<String> {
     match setup {

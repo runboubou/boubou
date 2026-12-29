@@ -6,14 +6,14 @@ use super::{
     owner::{CLASS, LEAVE, LEAVING},
     pause,
     startup::{self, Keys, Startup},
-    view::{self, ATTENTION, Action as SetupAction},
+    view::{self, Action as SetupAction},
     voice, window,
 };
+use boubou_desktop::{Action as Choice, Activity, App, Client, DOCS, Kind, Menu, Page, Row};
 use boubou_game_link::{
     reports_folder,
     windows::{
         Action, Approvals, RESERVED, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff,
-        shorten,
     },
 };
 use std::{
@@ -43,16 +43,13 @@ use windows_sys::Win32::{
             ShellExecuteW,
         },
         WindowsAndMessaging::{
-            AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
-            DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-            GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-            GetWindowThreadProcessId, HICON, HMENU, IDI_APPLICATION, IsDialogMessageW, LoadIconW,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-            RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
-            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-            WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+            AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
+            GetSystemMetrics, GetWindowThreadProcessId, HICON, IDI_APPLICATION, IsDialogMessageW,
+            IsWindow, LoadIconW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW,
+            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+            SW_SHOWNORMAL, SetForegroundWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+            WM_DESTROY, WM_ENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -63,18 +60,6 @@ const ICON_ID: u32 = 1;
 const ICON_EVENT: u32 = WM_APP + 1;
 /// A second launch asks the owner to show itself.
 const REVEAL: u32 = WM_APP + 2;
-const QUIT: usize = 1;
-const START_WITH_WINDOWS: usize = 2;
-const TRY_AGAIN: usize = 3;
-const MICROPHONE_SETTINGS: usize = 4;
-const VOICE: usize = 7;
-const PAUSE: usize = 8;
-const RESUME: usize = 9;
-const SHOW: usize = 10;
-const OPEN_REPORTS: usize = 11;
-const LICENSES: usize = 12;
-/// The longest app name beside **Show status**. The window shows all of it.
-const LONGEST: usize = 24;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -312,170 +297,199 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
-/// The rows: the name and state, what is wrong and what to do about it, the window with the connected
-/// app beside it, the switches, the reports folder, the license texts, then Quit. A connected app in
-/// the shared folder that asks for voice has a switch too. While the setup is `unfinished`, the
-/// window is called after it.
-/// While games get no answer, `trouble` hides `state` and `voice_off`. `setup` shows without both.
-unsafe fn fill(
-    menu: HMENU,
-    trouble: Option<Trouble>,
-    setup: Option<Setup>,
-    unfinished: bool,
-    state: Option<&State>,
-    voice_off: Option<VoiceOff>,
-    startup: Startup,
-) {
-    // SAFETY: each text is NUL-terminated, and Windows copies it.
-    unsafe {
-        // The state goes in the column right of the tab, where other menus show shortcut keys.
-        let name = match (trouble, state, setup) {
-            (Some(_), ..) => format!("BouBou\t{ATTENTION}"),
-            (None, Some(State::Preparing), _) => "BouBou\tPreparing".into(),
-            (None, Some(State::Connected(..)), _) => "BouBou\tConnected".into(),
-            (None, None, Some(setup)) => format!("BouBou\t{}", view::name(setup)),
-            (None, None, None) => "BouBou".into(),
-        };
-        let say = |lines: &[&str]| {
-            for line in lines {
-                // Nothing to choose. Windows 11 draws it gray, as any row that is off.
-                AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
-            }
-        };
-        say(&[&name]);
-        if let Some(trouble) = trouble {
-            let (cause, advice) = view::guidance(trouble);
-            say(&[cause, advice]);
-            if let Some(retry) = view::retry(trouble) {
-                AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide(retry).as_ptr());
-            }
-        } else {
-            if let (None, Some(setup)) = (state, setup) {
-                if let Some(line) = view::line(setup) {
-                    say(&[&line]);
-                }
-                if let Some((action, label)) = view::action(setup) {
-                    let id = if action == SetupAction::Pause {
-                        PAUSE
-                    } else {
-                        RESUME
-                    };
-                    AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
-                }
-            }
-            if let Some(State::Connected(_, _, false)) = state {
-                say(&SILENT);
-            }
-            if let Some(voice_off) = voice_off {
-                say(&[voice_off.cause(), voice_off.advice()]);
-                if voice_off.opens_settings() {
-                    let open = wide("Open Microphone settings");
-                    AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
-                }
-            }
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        let show = match (trouble, state) {
-            _ if unfinished => "Show setup".into(),
-            (None, Some(State::Connected(Some(app), ..))) => {
-                format!("Show status\t{}", shorten(app, LONGEST))
-            }
-            _ => "Show status".into(),
-        };
-        AppendMenuW(menu, MF_STRING, SHOW, wide(&show).as_ptr());
-        let checked = if startup == Startup::On {
-            MF_CHECKED
-        } else {
-            0
-        };
-        AppendMenuW(
-            menu,
-            MF_STRING | checked,
-            START_WITH_WINDOWS,
-            wide("Start with Windows").as_ptr(),
-        );
-        if let (None, Some(State::Connected(_, Some(voice), _))) = (trouble, state) {
-            let checked = if voice.on { MF_CHECKED } else { 0 };
-            let grayed = if voice.fixed { MF_GRAYED } else { 0 };
-            let label = wide(&voice.label());
-            AppendMenuW(menu, MF_STRING | checked | grayed, VOICE, label.as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        let reports = wide("Open reports folder");
-        AppendMenuW(menu, MF_STRING, OPEN_REPORTS, reports.as_ptr());
-        AppendMenuW(menu, MF_STRING, LICENSES, wide("Licenses").as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(menu, MF_STRING, QUIT, wide("Quit BouBou").as_ptr());
+/// The popup samples the same facts as the setup window. Keep the identity of
+/// the switch that was offered when the menu opened, even if a game is replaced.
+struct Desktop {
+    page: Page,
+    chosen: Option<Choice>,
+    voice: Option<Switch>,
+}
+
+fn game() -> Option<State> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn switch(state: &Option<State>) -> Option<&Switch> {
+    match state {
+        Some(State::Connected(_, voice, _)) => voice.as_ref(),
+        _ => None,
     }
 }
 
-unsafe fn track_menu(window: HWND, at: POINT, from: From) {
-    // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
+fn snapshot(
+    page: Page,
+    trouble: Option<Trouble>,
+    setup: Option<Setup>,
+    state: Option<&State>,
+    voice_off: Option<VoiceOff>,
+    startup: Startup,
+) -> Menu {
+    let mut menu = Menu::desktop(page, startup == Startup::On);
+    if let Some(trouble) = trouble {
+        let (cause, advice) = view::guidance(trouble);
+        menu.problem(cause, advice, view::retry(trouble));
+        return menu;
+    }
+    match state {
+        Some(State::Connected(app, voice, sound)) => {
+            menu.clients.push(Client::new(
+                0,
+                app.as_deref().unwrap_or_default(),
+                Activity::Connected,
+            ));
+            if !sound {
+                for message in SILENT {
+                    menu.details.push(Row::new(Kind::Text, message, ""));
+                }
+            }
+            if let Some(voice) = voice
+                && !voice.fixed
+                && (voice.on || !voice::choosing())
+            {
+                menu.settings.insert(
+                    0,
+                    Row::new(Kind::Check(voice.on), &voice.label(), "").on(Choice::Voice),
+                );
+            }
         }
+        Some(State::Preparing) => menu.clients.push(Client::new(0, "", Activity::Loading)),
+        None => match setup {
+            Some(Setup::Downloading { done, total }) => menu.clients.push(Client::new(
+                0,
+                "",
+                Activity::Transfer {
+                    done,
+                    total,
+                    paused: false,
+                },
+            )),
+            Some(Setup::Paused) => menu.details.push(Row::item("Resume", Choice::Resume(0))),
+            Some(Setup::Checking) => menu.clients.push(Client::new(0, "", Activity::Checking)),
+            Some(Setup::WaitingForMemory) => {
+                menu.clients
+                    .push(Client::new(0, "", Activity::WaitingForMemory))
+            }
+            _ => {}
+        },
+    }
+    if let Some(why) = voice_off {
+        menu.details.push(Row::new(Kind::Text, why.cause(), ""));
+        menu.details.push(Row::new(Kind::Text, why.advice(), ""));
+        if why.opens_settings() {
+            menu.details
+                .push(Row::item("Open Microphone Settings…", Choice::Microphone));
+        }
+    }
+    menu
+}
+
+impl App for Desktop {
+    fn rows(&self) -> Vec<Row> {
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
         let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
-        let unfinished = unfinished();
-        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        // One dialog at a time.
-        if let Some(State::Connected(_, Some(voice), _)) = &mut state {
-            voice.fixed |= !voice.on && voice::choosing();
-        }
         let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
-        // Read each time, so a change in Windows Startup apps shows at once.
-        let keys = Keys::user();
-        let startup = startup::state(&keys).unwrap_or(Startup::Off);
-        fill(
-            menu,
+        let startup = if self.page == Page::More {
+            startup::state(&Keys::user()).unwrap_or(Startup::Off)
+        } else {
+            Startup::Off
+        };
+        let state = game();
+        let mut menu = snapshot(
+            self.page,
             trouble,
             setup,
-            unfinished,
             state.as_ref(),
             voice_off,
             startup,
         );
-        // A notification-area menu must belong to the foreground window to close when the
-        // person clicks elsewhere.
+        if switch(&state) != self.voice.as_ref() {
+            menu.settings
+                .retain(|row| row.action != Some(Choice::Voice));
+        }
+        menu.rows()
+    }
+
+    fn activate(&mut self, action: Choice) {
+        if !self.rows().iter().any(|row| row.action == Some(action)) {
+            return;
+        }
+        match action {
+            Choice::Show(page) => self.page = page,
+            Choice::Pause(_) => act(SetupAction::Pause),
+            Choice::Resume(_) => act(SetupAction::Resume),
+            Choice::Retry(_) => act(SetupAction::TryAgain),
+            Choice::Login => {
+                let keys = Keys::user();
+                match startup::state(&keys) {
+                    Ok(Startup::Disabled) => self.chosen = Some(action),
+                    Ok(current) => {
+                        toggle_startup(ptr::null_mut(), &keys, current);
+                    }
+                    Err(_) => warn("BouBou could not read Windows startup settings.".into()),
+                }
+            }
+            _ => self.chosen = Some(action),
+        }
+    }
+
+    fn back(&mut self) -> bool {
+        mem::replace(&mut self.page, Page::Home) != Page::Home
+    }
+
+    fn quit(&mut self) {
+        self.page = Page::Quit;
+    }
+    fn closed(&self) -> bool {
+        self.chosen.is_some()
+    }
+}
+
+unsafe fn track_menu(window: HWND, at: POINT, from: From) {
+    let mut menu = Desktop {
+        page: Page::Home,
+        chosen: None,
+        voice: switch(&game()).cloned(),
+    };
+    // SAFETY: the hidden owner continues to receive shell events while the popup is visible.
+    unsafe {
         let previous = GetForegroundWindow();
         SetForegroundWindow(window);
-        let chosen = TrackPopupMenuEx(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
-            at.x,
-            at.y,
-            window,
-            ptr::null(),
-        );
-        PostMessageW(window, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        let chosen = chosen as usize;
-        match chosen {
-            TRY_AGAIN => act(SetupAction::TryAgain),
-            PAUSE => act(SetupAction::Pause),
-            RESUME => act(SetupAction::Resume),
-            _ => {}
+        if boubou_desktop::windows::show(&mut menu, at).is_err() {
+            warn("BouBou could not show its menu.".into());
         }
-        match chosen {
-            QUIT => {
+        if IsWindow(window) == 0 {
+            return;
+        }
+        match menu.chosen {
+            Some(Choice::Quit) => {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
-            // The window comes to the front.
-            SHOW if window::show() => {}
-            // Settings comes to the front. If it can't open, this ends like Escape.
-            START_WITH_WINDOWS if toggle_startup(window, &keys, startup) => {}
-            MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
-            // The folder comes to the front, or a message that says why not.
-            OPEN_REPORTS => open_reports(window),
-            LICENSES => open_licenses(window),
-            // The dialog comes to the front, and gives the focus back when it closes.
-            VOICE if change_voice(window, state, from, previous) => {}
-            // A click elsewhere already moved the foreground where the person wanted it. After
-            // Escape, Try again or a switch, BouBou still has it.
-            _ if GetForegroundWindow() != window => {}
-            _ => give_focus_back(window, from, previous),
+            Some(Choice::Login) => {
+                open_settings(window, "ms-settings:startupapps");
+            }
+            Some(Choice::Microphone) => {
+                open_settings(window, "ms-settings:privacy-microphone");
+            }
+            Some(Choice::Docs) => {
+                if !open(window, DOCS.as_ref()) {
+                    warn(format!("BouBou could not open {DOCS}"));
+                }
+            }
+            Some(Choice::Reports) => open_reports(window),
+            Some(Choice::Licenses) => open_licenses(window),
+            Some(Choice::Voice) => {
+                let current = game();
+                if switch(&current) == menu.voice.as_ref()
+                    && change_voice(window, current, from, previous)
+                {
+                    return;
+                }
+                give_focus_back(window, from, previous);
+            }
+            _ if GetForegroundWindow() == window || GetForegroundWindow().is_null() => {
+                give_focus_back(window, from, previous)
+            }
+            _ => {}
         }
     }
 }
@@ -679,58 +693,6 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYCOMMAND, MF_BYPOSITION,
-    };
-
-    /// The rows of a real menu, each with its text and what choosing it returns. That is 0 for a
-    /// row that nobody can choose.
-    fn rows(
-        trouble: Option<Trouble>,
-        state: Option<&State>,
-        voice_off: Option<VoiceOff>,
-    ) -> Vec<(String, usize)> {
-        rows_of(trouble, None, state, voice_off)
-    }
-
-    fn rows_of(
-        trouble: Option<Trouble>,
-        setup: Option<Setup>,
-        state: Option<&State>,
-        voice_off: Option<VoiceOff>,
-    ) -> Vec<(String, usize)> {
-        // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
-        unsafe {
-            let menu = CreatePopupMenu();
-            assert!(!menu.is_null());
-            fill(
-                menu,
-                trouble,
-                setup,
-                setup.is_some_and(|setup| setup != Setup::Ready),
-                state,
-                voice_off,
-                Startup::Off,
-            );
-            let row = |at: i32| {
-                let mut text = [0; 128];
-                let length = GetMenuStringW(menu, at as u32, text.as_mut_ptr(), 128, MF_BYPOSITION);
-                let text = String::from_utf16_lossy(&text[..length as usize]);
-                let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
-                let fixed = state & (MF_DISABLED | MF_GRAYED | MF_SEPARATOR) != 0;
-                let id = if fixed { 0 } else { GetMenuItemID(menu, at) };
-                (text, id as usize)
-            };
-            let rows = (0..GetMenuItemCount(menu)).map(row).collect();
-            DestroyMenu(menu);
-            rows
-        }
-    }
-
-    fn row(text: &str, id: usize) -> (String, usize) {
-        (text.to_owned(), id)
-    }
-
     #[test]
     fn session_recovery_is_shared_by_the_menu_and_setup_window() {
         let _ui = TEST_UI.lock().unwrap();
@@ -746,11 +708,10 @@ mod tests {
             show(status);
             assert_eq!(problem(), Some(expected));
             let (cause, advice) = view::guidance(expected);
-            let rows = rows_of(problem(), setup(), None, None);
-            assert_eq!(
-                &rows[1..4],
-                &[row(cause, 0), row(advice, 0), row("Try again", TRY_AGAIN)]
-            );
+            let rows = snapshot(Page::Home, problem(), setup(), None, None, Startup::Off).rows();
+            assert_eq!(rows[2].title, cause);
+            assert_eq!(rows[3].title, advice);
+            assert_eq!(rows[4].action, Some(Choice::Retry(0)));
             let page = view::Page::new(problem(), setup(), None);
             assert_eq!(page.detail, format!("{cause}\n{advice}"));
             assert_eq!(page.action, Some((SetupAction::TryAgain, "Try again")));
@@ -785,23 +746,10 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_says_why_voice_is_off_unless_games_get_no_answer_at_all() {
-        let quiet = rows(None, None, None);
-        assert_eq!(
-            quiet,
-            [
-                row("BouBou", 0),
-                row("", 0),
-                row("Show status", SHOW),
-                row("Start with Windows", START_WITH_WINDOWS),
-                row("", 0),
-                row("Open reports folder", OPEN_REPORTS),
-                row("Licenses", LICENSES),
-                row("", 0),
-                row("Quit BouBou", QUIT),
-            ]
-        );
-        for voice_off in [
+    fn recovery_and_sound_guidance_follow_the_connected_app() {
+        let _ui = TEST_UI.lock().unwrap();
+        let game = State::Connected(Some("Game".into()), None, false);
+        for why in [
             VoiceOff::Denied,
             VoiceOff::Missing,
             VoiceOff::Format,
@@ -809,173 +757,101 @@ mod tests {
             VoiceOff::Stopped,
             VoiceOff::Failed,
         ] {
-            let mut said = vec![row(voice_off.cause(), 0), row(voice_off.advice(), 0)];
-            if voice_off == VoiceOff::Denied {
-                said.push(row("Open Microphone settings", MICROPHONE_SETTINGS));
-            }
-            let mut expected = quiet.clone();
-            expected.splice(1..1, said);
-            assert_eq!(rows(None, None, Some(voice_off)), expected);
-
-            let trouble = Some(Trouble::Model);
-            assert_eq!(
-                rows(trouble, None, Some(voice_off)),
-                rows(trouble, None, None)
-            );
-        }
-        // Or it would also clear a trouble that came while the menu was open.
-        assert_ne!(MICROPHONE_SETTINGS, TRY_AGAIN);
-    }
-
-    #[test]
-    fn the_menu_says_how_far_a_game_is_unless_games_get_no_answer_at_all() {
-        let trouble = Some(Trouble::Model);
-        let voice_off = Some(VoiceOff::Missing);
-        let voice = [
-            row(VoiceOff::Missing.cause(), 0),
-            row(VoiceOff::Missing.advice(), 0),
-        ];
-        let connected = |app: Option<&str>| State::Connected(app.map(Into::into), None, true);
-        let (full, long) = ("x".repeat(24), "x".repeat(64));
-        let short = format!("Show status\t{}…", "x".repeat(23));
-        for (state, name, below, show) in [
-            (State::Preparing, "Preparing", vec![], "Show status"),
-            (connected(None), "Connected", vec![], "Show status"),
-            (
-                connected(Some("Project Zomboid")),
-                "Connected",
-                vec![],
-                "Show status\tProject Zomboid",
-            ),
-            (
-                connected(Some(&full)),
-                "Connected",
-                vec![],
-                &*format!("Show status\t{full}"),
-            ),
-            (connected(Some(&long)), "Connected", vec![], &*short),
-            (
-                State::Connected(None, None, false),
-                "Connected",
-                vec![row(SILENT[0], 0), row(SILENT[1], 0)],
-                "Show status",
-            ),
-        ] {
-            let mut expected = rows(None, None, None);
-            expected[0] = row(&format!("BouBou\t{name}"), 0);
-            // Nothing else moves when an app connects.
-            expected[2] = row(show, SHOW);
-            let after = 1 + below.len();
-            expected.splice(1..1, below);
-            assert_eq!(rows(None, Some(&state), None), expected);
-            expected.splice(after..after, voice.clone());
-            assert_eq!(rows(None, Some(&state), voice_off), expected);
-
-            assert_eq!(
-                rows(trouble, Some(&state), voice_off),
-                rows(trouble, None, None)
-            );
-        }
-    }
-
-    #[test]
-    fn the_menu_says_how_far_the_setup_is_until_a_game_or_a_trouble_comes() {
-        let total = 4_300_000_000;
-        let done = 1_200_000_000;
-        for (setup, said) in [
-            (
-                Setup::Checking,
-                vec![row("BouBou\tChecking", 0), row("Pause", PAUSE)],
-            ),
-            (Setup::Standby, vec![row("BouBou\tStandby", 0)]),
-            (
-                Setup::Downloading { done, total },
-                vec![
-                    row("BouBou\tPreparing", 0),
-                    row("Downloading: 1.2 of 4.3 GB", 0),
-                    row("Pause", PAUSE),
-                ],
-            ),
-            (
-                Setup::WaitingForMemory,
-                vec![row("BouBou\tWaiting for memory", 0), row("Pause", PAUSE)],
-            ),
-            (
-                Setup::Paused,
-                vec![
-                    row("BouBou\tPaused", 0),
-                    row("Your progress is saved.", 0),
-                    row("Resume", RESUME),
-                ],
-            ),
-            (Setup::Ready, vec![row("BouBou\tReady", 0)]),
-        ] {
-            let show = if setup == Setup::Ready {
-                "Show status"
-            } else {
-                "Show setup"
+            let menu = |trouble| {
+                snapshot(
+                    Page::Home,
+                    trouble,
+                    Some(Setup::Checking),
+                    Some(&game),
+                    Some(why),
+                    Startup::Off,
+                )
+                .rows()
             };
-            let mut expected = rows(None, None, None);
-            expected[2] = row(show, SHOW);
-            expected.splice(..1, said);
-            assert_eq!(rows_of(None, Some(setup), None, None), expected);
-            // The window stays in reach when the setup fails.
-            let trouble = Some(Trouble::Model);
-            let mut expected = rows(trouble, None, None);
-            expected[5] = row(show, SHOW);
-            assert_eq!(rows_of(trouble, Some(setup), None, None), expected);
-            // A game comes only after the setup.
-            let state = Some(&State::Preparing);
+            let rows = menu(None);
+            assert_eq!(rows[2].kind, Kind::Connected);
+            assert_eq!(rows[2].title, "Game");
+            assert_eq!(rows[3].title, SILENT[0]);
+            assert_eq!(rows[4].title, SILENT[1]);
+            assert_eq!(rows[5].title, why.cause());
+            assert_eq!(rows[6].title, why.advice());
             assert_eq!(
-                rows_of(None, Some(Setup::Ready), state, None),
-                rows(None, state, None)
+                rows[7].action == Some(Choice::Microphone),
+                why == VoiceOff::Denied
+            );
+            let failed = menu(Some(Trouble::Model));
+            assert!(
+                failed
+                    .iter()
+                    .all(|row| row.title != why.cause() && row.title != "Game")
             );
         }
     }
 
     #[test]
-    fn a_connected_app_can_have_a_switch_for_its_voice() {
-        for (on, fixed) in [(false, false), (true, false), (true, true), (false, true)] {
+    fn the_tray_tracks_setup_and_does_not_offer_unavailable_actions() {
+        let show = |setup| snapshot(Page::Home, None, Some(setup), None, None, Startup::Off).rows();
+        let rows = show(Setup::Downloading { done: 3, total: 10 });
+        assert_eq!(
+            rows[2].kind,
+            Kind::Transfer {
+                percent: 30,
+                paused: false
+            }
+        );
+        assert_eq!(rows[2].action, Some(Choice::Pause(0)));
+        assert_eq!(show(Setup::Paused)[2].action, Some(Choice::Resume(0)));
+        assert_eq!(
+            show(Setup::WaitingForMemory)[2].detail,
+            "Waiting for memory"
+        );
+        assert_eq!(show(Setup::Standby)[2].kind, Kind::More);
+        assert_eq!(show(Setup::Ready)[2].kind, Kind::More);
+        for startup in [Startup::Off, Startup::On, Startup::Disabled] {
+            let rows = snapshot(Page::More, None, None, None, None, startup).rows();
+            assert_eq!(rows[1].kind, Kind::Check(startup == Startup::On));
+            assert!(rows.iter().all(|row| !matches!(
+                row.action,
+                Some(Choice::Updates | Choice::Show(Page::Storage | Page::Cancel(_)))
+            )));
+        }
+    }
+
+    #[test]
+    fn a_voice_switch_never_moves_to_another_app_in_an_open_menu() {
+        let _ui = TEST_UI.lock().unwrap();
+        let mut menu = Desktop {
+            page: Page::More,
+            chosen: None,
+            voice: None,
+        };
+        let connect = |id: &str, on, fixed| {
             let switch = Switch {
-                app_id: "com.example.reader".into(),
+                app_id: id.into(),
                 on,
                 fixed,
             };
-            let name = Some("com.example.reader".to_owned());
-            let state = State::Connected(name.clone(), Some(switch.clone()), true);
-            let said = rows(None, Some(&state), None);
-            let mut expected = rows(None, Some(&State::Connected(name, None, true)), None);
-            let at = expected.len() - 5;
-            assert_eq!(expected[at - 1].1, START_WITH_WINDOWS);
-            expected.insert(at, row(&switch.label(), if fixed { 0 } else { VOICE }));
-            assert_eq!(said, expected);
-            // SAFETY: the menu is created, read and destroyed here.
-            unsafe {
-                let menu = CreatePopupMenu();
-                assert!(!menu.is_null());
-                fill(menu, None, None, false, Some(&state), None, Startup::Off);
-                let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
-                assert_eq!(state & MF_CHECKED != 0, on);
-                DestroyMenu(menu);
-            }
-            let trouble = Some(Trouble::Model);
-            assert_eq!(rows(trouble, Some(&state), None), rows(trouble, None, None));
+            *STATE.lock().unwrap() = Some(State::Connected(None, Some(switch.clone()), true));
+            Some(switch)
+        };
+        for on in [false, true] {
+            menu.voice = connect("com.example.reader", on, false);
+            assert!(
+                menu.rows()
+                    .iter()
+                    .any(|row| row.kind == Kind::Check(on) && row.action == Some(Choice::Voice))
+            );
+            connect("com.example.another", on, false);
+            menu.activate(Choice::Voice);
+            assert!(!menu.closed());
+            menu.voice = connect("com.example.reader", on, true);
+            assert!(
+                menu.rows()
+                    .iter()
+                    .all(|row| row.action != Some(Choice::Voice))
+            );
         }
-    }
-
-    #[test]
-    fn startup_check_matches_windows() {
-        for startup in [Startup::Off, Startup::On, Startup::Disabled] {
-            // SAFETY: the menu is created, read and destroyed here.
-            unsafe {
-                let menu = CreatePopupMenu();
-                assert!(!menu.is_null());
-                fill(menu, None, None, false, None, None, startup);
-                let state = GetMenuState(menu, START_WITH_WINDOWS as u32, MF_BYCOMMAND);
-                assert_eq!(state & MF_CHECKED != 0, startup == Startup::On);
-                DestroyMenu(menu);
-            }
-        }
+        *STATE.lock().unwrap() = None;
     }
 
     #[test]

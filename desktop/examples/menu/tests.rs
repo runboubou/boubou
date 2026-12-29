@@ -77,7 +77,7 @@ fn consent_quit_and_settings_have_distinct_actions() {
     assert_eq!(app.menu.clients[0].activity, TRANSFER);
     click(&mut app, "More");
     click(&mut app, "Automatic Updates");
-    assert!(app.menu.login && !app.menu.updates);
+    assert!(app.menu.login && app.menu.updates == Some(false));
     click(&mut app, "Open at Login");
     assert!(!app.menu.login);
     click(&mut app, "Back");
@@ -101,19 +101,6 @@ fn the_host_can_stay_ready_while_one_app_reconnects() {
     assert_eq!(service.rows(), Preview::new("idle").unwrap().rows());
 }
 
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
-#[test]
-fn link_reports_never_invent_an_app_or_leak_diagnostics() {
-    assert!(game_link(Status::Ready).is_none());
-    let connected = game_link(Status::Connected(" A\tTest\nApp ".into())).unwrap();
-    assert_eq!(connected.name, "A Test App");
-    let download = game_link(Status::Download(12, 30)).unwrap();
-    assert_eq!(download.name, "Local App");
-    assert_eq!(game_link(Status::DiskSpace(None)).unwrap().activity, Activity::LowSpace);
-    assert_eq!(game_link(Status::ModelFailed).unwrap().activity, Activity::Failed("Retry"));
-    assert_eq!(game_link(Status::Interrupted).unwrap().activity, Activity::Failed("The conversation stopped."));
-}
-
 #[test]
 fn a_paused_transfer_can_be_cancelled_without_stopping_a_second_download() {
     let mut app = Preview::new("transfers").unwrap();
@@ -129,4 +116,72 @@ fn a_paused_transfer_can_be_cancelled_without_stopping_a_second_download() {
     assert_eq!(app.menu.clients.len(), 1);
     assert_eq!(app.menu.clients[0].activity, other);
     assert_eq!(app.rows()[2].detail, "150 / 600 MB");
+}
+
+#[test]
+fn confirmations_follow_the_operation_even_if_names_repeat_or_rows_change() {
+    let mut app = Preview::new("transfers").unwrap();
+    app.menu.clients[1].name = app.menu.clients[0].name.clone();
+    click(&mut app, "More");
+    click(&mut app, "Cancel Download…");
+    app.menu.clients.swap(0, 1);
+    click(&mut app, "Cancel Download");
+    assert_eq!(app.menu.clients.len(), 1);
+    assert_eq!(app.rows()[2].detail, "150 / 600 MB");
+
+    click(&mut app, "More");
+    click(&mut app, "Cancel Download…");
+    let cancel = app.rows().last().unwrap().action.unwrap();
+    app.menu.clients[0].id += 1;
+    app.activate(cancel);
+    assert_eq!(app.menu.clients.len(), 1);
+    assert!(app.back());
+    assert_eq!(app.rows()[2].detail, "150 / 600 MB");
+
+    let mut consent = Preview::new("consent").unwrap();
+    let download = consent.rows().last().unwrap().action.unwrap();
+    consent.menu.clients.clear();
+    consent.activate(download);
+    assert!(consent.back());
+    assert_eq!(consent.rows(), Preview::new("idle").unwrap().rows());
+}
+
+#[test]
+fn back_cancels_selection_and_quit_shortcuts_respect_activity() {
+    let mut app = Preview::new("storage").unwrap();
+    click(&mut app, "Voice Notes");
+    click(&mut app, "Remove 600 MB…");
+    assert!(app.back());
+    assert_eq!(app.menu.selected_bytes(), 600_000_000);
+    assert!(app.back());
+    assert_eq!(app.menu.selected_bytes(), 0);
+    assert!(!app.back());
+    app.quit();
+    assert!(app.closed());
+    for scene in ["more", "menu", "transfers", "unknown"] {
+        let mut app = Preview::new(scene).unwrap();
+        app.quit();
+        app.quit();
+        assert!(!app.closed());
+        click(&mut app, "Keep Running");
+        assert_eq!(app.menu.page, Page::Home);
+    }
+}
+
+#[test]
+fn recovery_stays_with_the_affected_app() {
+    let mut app = Preview::new("offline").unwrap();
+    app.menu.clients.insert(0, game());
+    click(&mut app, "Audiobook Reader");
+    assert_eq!(app.rows()[2].kind, Kind::Connected);
+    assert_eq!(app.menu.clients[1].activity, TRANSFER);
+    let mut app = Preview::new("disk").unwrap();
+    click(&mut app, "Audiobook Reader");
+    click(&mut app, "Voice Notes");
+    click(&mut app, "Remove 600 MB…");
+    click(&mut app, "Remove");
+    click(&mut app, "Done");
+    assert_eq!(app.rows()[2].detail, "Retry");
+    click(&mut app, "Audiobook Reader");
+    assert_eq!(app.menu.clients[0].activity, TRANSFER);
 }

@@ -15,7 +15,7 @@ fn main() {
             PathBuf::from,
         );
         println!("cargo:rustc-env=BOUBOU_VELOPACK_SETUP={}", setup.display());
-        // Current common controls for the setup window.
+        // Use the same common controls in the menu, its native tests and the desktop.
         let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets it"))
             .join("windows/boubou.manifest");
         println!("cargo:rerun-if-changed={}", manifest.display());
@@ -23,64 +23,51 @@ fn main() {
             "/MANIFEST:EMBED".into(),
             format!("/MANIFESTINPUT:{}", manifest.display()),
         ] {
-            println!("cargo:rustc-link-arg-bin=boubou-desktop={option}");
-            println!("cargo:rustc-link-arg-examples={option}");
+            println!("cargo:rustc-link-arg={option}");
         }
         // The icon Explorer, the Start menu and Installed apps show.
         println!("cargo:rerun-if-changed=windows/boubou.ico");
         let ico = fs::read("windows/boubou.ico").expect("The icon is readable");
         let icon = output.join("boubou.res");
         fs::write(&icon, icon_resource(&ico)).expect("OUT_DIR is writable");
-        println!("cargo:rustc-link-arg-examples={}", icon.display());
-        for program in ["boubou-desktop", "boubou-setup"] {
-            println!("cargo:rustc-link-arg-bin={program}={}", icon.display());
-        }
+        println!("cargo:rustc-link-arg={}", icon.display());
     }
     if system == "macos" {
         println!("cargo:rerun-if-changed=macos/menu_icon.h");
-        // Only the review example links its AppKit views. Clang accepts the source directly.
-        let preview = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets it"))
-            .join("examples/menu/menu.m");
-        println!("cargo:rerun-if-changed={}", preview.display());
-        for arg in [
-            "-fobjc-arc",
-            preview.to_str().unwrap(),
-            "-framework",
-            "AppKit",
-        ] {
-            println!("cargo:rustc-link-arg-examples={arg}");
-        }
-    }
-    if system != "macos" || env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
-        return;
-    }
-    println!("cargo:rerun-if-changed=macos/menu.m");
-    let menu = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR")).join("menu.o");
-    let status = Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-fobjc-arc",
-            "-mmacosx-version-min=15.0",
-            "-O2",
-            "-c",
-            "macos/menu.m",
-            "-o",
-        ])
-        .arg(&menu)
-        .status()
-        .expect("AppKit requires the Xcode Command Line Tools");
-    assert!(status.success(), "Failed to compile the menu bar app");
-    for argument in [
-        menu.to_str().unwrap(),
-        "-framework",
-        "AppKit",
-        "-framework",
-        "ServiceManagement",
-        "-framework",
-        "Foundation",
-    ] {
-        println!("cargo:rustc-link-arg-bin=boubou-desktop={argument}");
+        println!("cargo:rerun-if-changed=macos/menu.m");
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+        let object = out.join("menu.o");
+        let arch = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        let status = Command::new("clang")
+            .args([
+                "-arch",
+                arch,
+                "-fobjc-arc",
+                "-mmacosx-version-min=15.0",
+                "-O2",
+                "-c",
+                "macos/menu.m",
+                "-o",
+            ])
+            .arg(&object)
+            .status()
+            .expect("AppKit requires the Xcode Command Line Tools");
+        assert!(status.success(), "Failed to compile the menu bar app");
+        let archive = Command::new("ar")
+            .arg("rcs")
+            .arg(out.join("libmenu.a"))
+            .arg(object)
+            .status()
+            .expect("ar is part of the Xcode Command Line Tools");
+        assert!(archive.success(), "Failed to archive the menu bar app");
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=menu");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=ServiceManagement");
     }
 }
 

@@ -42,164 +42,273 @@ impl Background {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
     use super::Background;
-    use boubou_game_link::macos::{self as host, Action, Status};
+    use boubou_desktop::{Action, Activity, App, Client, DOCS, Menu, Page, Row, macos};
+    use boubou_game_link::macos::{self as host, Action as Command, Status};
     use boubou_runtime::trace::trace;
     use std::{
-        ffi::{CStr, CString, c_char},
+        ffi::{CString, c_char},
         process::ExitCode,
-        sync::{Arc, OnceLock, atomic::Ordering, mpsc},
+        sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
     };
 
     unsafe extern "C" {
-        fn bou_run(svg: *const u8, length: usize);
-        fn bou_update(state: *const c_char, detail: *const c_char, done: u64, total: u64);
+        fn bou_installed() -> bool;
+        fn bou_paused() -> bool;
+        fn bou_pause(paused: bool);
+        fn bou_login() -> bool;
+        fn bou_toggle_login();
+        fn bou_open(url: *const c_char);
+        fn bou_reports();
     }
 
-    static EVENTS: OnceLock<mpsc::Sender<Action>> = OnceLock::new();
-    /// One shutdown deadline for the local API and game sessions.
-    static BACKGROUND: OnceLock<Background> = OnceLock::new();
+    // Only the latest display value crosses threads. Game Link owns preparation.
+    type Display = Result<Status, &'static str>;
 
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_action(action: u8) {
-        let action = match action {
-            b's' => Action::Start,
-            b'p' => Action::Pause,
-            b'r' => Action::Remove,
-            b'q' => Action::Quit,
-            _ => return,
-        };
-        let quit = matches!(action, Action::Quit);
-        if let Some(sender) = EVENTS.get() {
-            let _ = sender.send(action);
-        }
-        if quit && let Some(background) = BACKGROUND.get() {
-            // AppKit exits once this returns.
-            background.stop(boubou_server::http::SHUTDOWN_WAIT);
-        }
-    }
-
-    fn show(status: Status) {
-        let (state, detail, done, total) = match status {
-            Status::Checking => (c"Checking", "", 0, 0),
-            Status::Download(done, total) => (c"Preparing", "", done, total),
-            Status::Standby => (
-                c"Standby",
-                "Open an app that uses BouBou. The download starts then.",
-                0,
-                0,
-            ),
-            Status::WaitingForMemory => (
-                c"Waiting for memory",
-                "BouBou will continue when another session finishes.",
-                0,
-                0,
-            ),
-            Status::Paused => (c"Paused", "", 0, 0),
-            Status::Ready => (c"Ready", "", 0, 0),
-            Status::Loading => (c"Connecting", "", 0, 0),
-            Status::Connected(ref name) => (c"Connected", name.as_str(), 0, 0),
-            Status::DiskSpace(Some(space)) => return attention(&space.to_string()),
-            Status::DiskSpace(None) => return attention("Free up disk space, then try again."),
-            Status::ModelFailed => {
-                return attention("Could not prepare the selected models. Try again.");
+    fn snapshot(display: &Display, page: Page, login: bool) -> Menu {
+        let mut menu = Menu::desktop(page, login);
+        let activity = match display {
+            Ok(Status::Ready | Status::Standby | Status::Removed) => return menu,
+            Ok(Status::Connected(name)) => {
+                menu.clients.push(Client::new(0, name, Activity::Connected));
+                return menu;
             }
-            Status::Interrupted => return attention("The conversation stopped. Try again."),
-            Status::Removed => (c"Removed", "", 0, 0),
+            Ok(Status::Checking) => Activity::Checking,
+            Ok(Status::Loading) => Activity::Loading,
+            Ok(Status::WaitingForMemory) => Activity::WaitingForMemory,
+            Ok(Status::Paused) => {
+                menu.details.push(Row::item("Resume", Action::Resume(0)));
+                return menu;
+            }
+            Ok(Status::Download(done, total)) => Activity::Transfer {
+                done: *done,
+                total: *total,
+                paused: false,
+            },
+            Ok(Status::DiskSpace(space)) => {
+                let message = space.map_or_else(
+                    || "Free up disk space, then try again.".to_owned(),
+                    |space| space.to_string(),
+                );
+                menu.problem(&message, "", Some("Retry"));
+                return menu;
+            }
+            Ok(Status::ModelFailed) => {
+                menu.problem(
+                    "Could not prepare the selected models. Try again.",
+                    "",
+                    Some("Retry"),
+                );
+                return menu;
+            }
+            Ok(Status::Interrupted) => {
+                menu.problem("The conversation stopped. Try again.", "", Some("Retry"));
+                return menu;
+            }
+            Err(reason) => {
+                menu.problem(reason, "", Some("Retry"));
+                return menu;
+            }
         };
-        update(state, detail, done, total);
+        menu.clients.push(Client::new(0, "", activity));
+        menu
     }
 
-    fn attention(message: &str) {
-        update(c"Needs attention", message, 0, 0);
-    }
-
-    fn update(state: &CStr, detail: &str, done: u64, total: u64) {
-        let detail = CString::new(detail).unwrap_or_default();
-        // SAFETY: AppKit copies both strings before dispatching to the main queue.
-        unsafe { bou_update(state.as_ptr(), detail.as_ptr(), done, total) };
-    }
-
-    fn retry(actions: &mpsc::Receiver<Action>) -> bool {
+    fn retry(actions: &mpsc::Receiver<Command>) -> bool {
         // Claiming the mailbox can fail before the host reads a saved Pause.
-        // Keep the local API and the menu alive until Retry or Quit.
         matches!(
             actions
                 .iter()
-                .find(|a| matches!(a, Action::Start | Action::Quit)),
-            Some(Action::Start)
+                .find(|a| matches!(a, Command::Start | Command::Quit)),
+            Some(Command::Start)
         )
     }
 
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_start(paused: bool) {
-        let (send, receive) = mpsc::channel();
-        if paused {
-            let _ = send.send(Action::Pause);
-        }
-        if EVENTS.set(send).is_err() {
-            return;
-        }
-        let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) else {
-            attention("Cannot locate the model cache.");
-            return;
-        };
-        let Ok(root) = boubou_runtime::models::install::desktop_root() else {
-            attention("Cannot locate the model cache.");
-            return;
-        };
-        let background = Background::start(move |stopped| {
-            loop {
+    struct Desktop {
+        page: Page,
+        display: Arc<Mutex<Display>>,
+        commands: mpsc::Sender<Command>,
+        background: Option<Background>,
+        closed: bool,
+    }
+
+    impl Desktop {
+        fn start(&mut self, receive: mpsc::Receiver<Command>) {
+            let display = self.display.clone();
+            let publish =
+                move |value| *display.lock().unwrap_or_else(PoisonError::into_inner) = value;
+            // SAFETY: these functions read the main bundle and its user defaults.
+            if !unsafe { bou_installed() } {
+                publish(Err(
+                    "Move BouBou to Applications or your own Applications folder, then open it there.",
+                ));
+                return;
+            }
+            let (Some(cache), Ok(root)) = (
+                dirs::cache_dir(),
+                boubou_runtime::models::install::desktop_root(),
+            ) else {
+                publish(Err("Cannot locate the model cache."));
+                return;
+            };
+            if unsafe { bou_paused() } {
+                let _ = self.commands.send(Command::Pause);
+                publish(Ok(Status::Paused));
+            }
+            self.background = Some(Background::start(move |stopped| {
                 let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
-                let remove = std::thread::scope(|scope| {
+                std::thread::scope(|scope| {
                     let api = runtime.clone();
-                    let cache = &cache;
                     scope.spawn(move || {
-                        if let Err(error) = boubou_server::local::desktop(cache, api, stopped) {
+                        if let Err(error) =
+                            boubou_server::local::desktop(&cache.join("boubou"), api, stopped)
+                        {
                             trace("local_server_failed", format_args!("{error:#}"));
                         }
                     });
-                    let remove = loop {
-                        match host::run(&runtime, &receive, show) {
-                            Ok(action) => break matches!(action, Action::Remove),
-                            Err(error) => attention(&error.to_string()),
-                        }
+                    while host::run(&runtime, &receive, |status| publish(Ok(status))).is_err() {
+                        publish(Err("BouBou stopped answering games."));
                         if !retry(&receive) {
-                            break false;
+                            break;
                         }
-                    };
-                    stopped.store(true, Ordering::Release);
-                    remove
-                });
-                if !remove {
-                    break;
-                }
-                match runtime.remove_desktop_files() {
-                    Ok(()) => {
-                        show(Status::Removed);
-                        break;
                     }
-                    Err(error) => attention(&error.to_string()),
-                }
-                if !retry(&receive) {
-                    break;
-                }
-                stopped.store(false, Ordering::Release);
+                    stopped.store(true, Ordering::Release);
+                });
+            }));
+        }
+    }
+
+    impl App for Desktop {
+        fn rows(&self) -> Vec<Row> {
+            // SAFETY: the AppKit main thread reads the login item when More is visible.
+            let login = self.page == Page::More && unsafe { bou_login() };
+            let display = self.display.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.background.is_none()
+                && let Err(message) = *display
+            {
+                let mut menu = Menu {
+                    page: self.page,
+                    ..Menu::default()
+                };
+                menu.problem(message, "", None);
+                return menu.rows();
             }
-        });
-        let _ = BACKGROUND.set(background);
+            snapshot(&display, self.page, login).rows()
+        }
+
+        fn activate(&mut self, action: Action) {
+            if !self.rows().iter().any(|row| row.action == Some(action)) {
+                return;
+            }
+            // SAFETY: AppKit dispatches on the main thread. The URL is a static
+            // destination, copied before this call returns.
+            unsafe {
+                match action {
+                    Action::Show(page) => self.page = page,
+                    Action::Pause(_) | Action::Resume(_) | Action::Retry(_) => {
+                        let pause = matches!(action, Action::Pause(_));
+                        if self
+                            .commands
+                            .send(if pause {
+                                Command::Pause
+                            } else {
+                                Command::Start
+                            })
+                            .is_ok()
+                        {
+                            bou_pause(pause);
+                        }
+                    }
+                    Action::Login => bou_toggle_login(),
+                    Action::Docs => bou_open(CString::new(DOCS).unwrap().as_ptr()),
+                    Action::Reports => bou_reports(),
+                    Action::Licenses => bou_open(std::ptr::null()),
+                    Action::Quit => self.closed = true,
+                    _ => {}
+                }
+            }
+        }
+
+        fn back(&mut self) -> bool {
+            std::mem::replace(&mut self.page, Page::Home) != Page::Home
+        }
+
+        fn quit(&mut self) {
+            if self.background.is_some() {
+                self.page = Page::Quit;
+            } else {
+                self.closed = true;
+            }
+        }
+
+        fn closed(&self) -> bool {
+            self.closed
+        }
+
+        fn shutdown(&mut self) {
+            if let Some(background) = self.background.take() {
+                let _ = self.commands.send(Command::Quit);
+                background.stop(boubou_server::http::SHUTDOWN_WAIT);
+            }
+        }
     }
 
     pub fn main() -> ExitCode {
-        let icon = include_bytes!("MenuTemplate.svg");
-        // SAFETY: called on the main thread with the complete static image.
-        unsafe { bou_run(icon.as_ptr(), icon.len()) };
+        let (commands, receive) = mpsc::channel();
+        let mut app = Desktop {
+            page: Page::Home,
+            display: Arc::new(Mutex::new(Ok(Status::Standby))),
+            commands,
+            background: None,
+            closed: false,
+        };
+        app.start(receive);
+        macos::run(&mut app, false);
+        app.shutdown();
         ExitCode::SUCCESS
+    }
+
+    #[test]
+    fn link_rows_keep_typed_failures_and_drop_expired_controls() {
+        use boubou_desktop::Kind;
+        let rows = |status| snapshot(&Ok(status), Page::Home, false).rows();
+        assert_eq!(rows(Status::Ready)[2].kind, Kind::More);
+        assert_eq!(
+            rows(Status::Connected(" A\tTest\0App ".into()))[2].title,
+            "A Test App"
+        );
+        let progress = rows(Status::Download(12, 30));
+        assert_eq!(progress[2].title, "Local App");
+        assert_eq!(progress[2].action, Some(Action::Pause(0)));
+        let full = boubou_runtime::assets::NoSpace::fixture(1_000_001);
+        for (status, cause) in [
+            (Status::DiskSpace(Some(full)), "2 MB"),
+            (Status::DiskSpace(None), "disk space"),
+            (Status::ModelFailed, "prepare"),
+            (Status::Interrupted, "conversation stopped"),
+        ] {
+            let failure = rows(status);
+            assert_eq!(failure[0].detail, "Needs attention");
+            assert!(failure[2].title.contains(cause));
+            assert_eq!(failure[3].action, Some(Action::Retry(0)));
+        }
+        let home = rows(Status::Standby);
+        assert!(!home.iter().any(|row| row.action == progress[2].action));
+        let more = snapshot(&Ok(Status::Download(12, 30)), Page::More, true).rows();
+        assert!(!more.iter().any(|row| matches!(
+            row.action,
+            Some(Action::Show(Page::Cancel(_) | Page::Storage))
+        )));
     }
 
     #[test]
     fn an_unread_pause_does_not_disable_retry_or_quit() {
         let (tx, rx) = mpsc::channel();
-        for action in [Action::Pause, Action::Start, Action::Pause, Action::Quit] {
+        for action in [
+            Command::Pause,
+            Command::Start,
+            Command::Pause,
+            Command::Quit,
+        ] {
             tx.send(action).unwrap();
         }
         drop(tx);

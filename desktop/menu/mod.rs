@@ -1,5 +1,27 @@
 //! The menu renders a host snapshot. It never selects a model or opens a device.
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(windows)]
+pub mod windows;
+
+/// The native controls call back on the UI thread. An action always belongs to
+/// the rows that were drawn, even if the host has since sent a different set.
+pub trait App {
+    fn rows(&self) -> Vec<Row>;
+    fn activate(&mut self, action: Action);
+    fn closed(&self) -> bool;
+    fn back(&mut self) -> bool;
+    fn quit(&mut self);
+    #[cfg(target_os = "macos")]
+    fn shutdown(&mut self) {}
+}
+
+pub const DOCS: &str = "https://runboubou.com/docs/";
+
+/// Opaque within the current host. A replacement operation needs a new id.
+pub type Id = u64;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Header,
@@ -22,8 +44,8 @@ pub enum Page {
     More,
     Storage,
     ConfirmRemoval,
-    Cancel(usize),
-    Consent(usize),
+    Cancel(Id),
+    Consent(Id),
     Quit,
     Notice(&'static str),
 }
@@ -34,19 +56,22 @@ pub enum Action {
     Login,
     Updates,
     Docs,
-    Toggle(usize),
+    Toggle(Id),
     Remove,
-    Pause(usize),
-    Resume(usize),
-    Cancel(usize),
-    Download(usize),
-    Reconnect(usize),
-    Retry(usize),
+    Pause(Id),
+    Resume(Id),
+    Cancel(Id),
+    Download(Id),
+    Reconnect(Id),
+    Retry(Id),
     Microphone,
+    Reports,
+    Licenses,
+    Voice,
     Quit,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub kind: Kind,
     pub title: String,
@@ -55,7 +80,7 @@ pub struct Row {
 }
 
 impl Row {
-    fn new(kind: Kind, title: &str, detail: &str) -> Self {
+    pub fn new(kind: Kind, title: &str, detail: &str) -> Self {
         Self {
             kind,
             title: title.into(),
@@ -64,16 +89,16 @@ impl Row {
         }
     }
 
-    fn on(mut self, action: Action) -> Self {
+    pub fn on(mut self, action: Action) -> Self {
         self.action = Some(action);
         self
     }
 
-    fn item(title: &str, action: Action) -> Self {
+    pub fn item(title: &str, action: Action) -> Self {
         Self::new(Kind::Item, title, "").on(action)
     }
 
-    fn separator() -> Self {
+    pub fn separator() -> Self {
         Self::new(Kind::Separator, "", "")
     }
 }
@@ -84,6 +109,7 @@ pub enum Activity {
     Active,
     Disconnected,
     Checking,
+    Loading,
     WaitingForMemory,
     Permission(u64),
     Transfer { done: u64, total: u64, paused: bool },
@@ -93,14 +119,20 @@ pub enum Activity {
 }
 
 pub struct Client {
+    pub id: Id,
     pub name: String,
     pub activity: Activity,
 }
 
 impl Client {
-    pub fn new(label: &str, activity: Activity) -> Self {
-        let name = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    pub fn new(id: Id, label: &str, activity: Activity) -> Self {
+        let name = label
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         Self {
+            id,
             name: if name.is_empty() {
                 "Local App".into()
             } else {
@@ -110,14 +142,16 @@ impl Client {
         }
     }
 
-    fn row(&self, id: usize) -> Row {
+    fn row(&self) -> Row {
+        let id = self.id;
         use Activity::*;
         let name = &self.name;
         match self.activity {
             Connected => Row::new(Kind::Connected, name, ""),
             Active => Row::new(Kind::Active, name, ""),
             Disconnected => Row::new(Kind::Reconnect, name, "Reconnect").on(Action::Reconnect(id)),
-            Checking => Row::new(Kind::Text, name, "Preparing…"),
+            Checking => Row::new(Kind::Item, name, "Preparing…").on(Action::Pause(id)),
+            Loading => Row::new(Kind::Text, name, "Preparing…"),
             WaitingForMemory => Row::new(Kind::Text, name, "Waiting for memory"),
             Permission(bytes) => Row::new(Kind::Item, name, &format!("Download {}…", size(bytes)))
                 .on(Action::Show(Page::Consent(id))),
@@ -165,7 +199,8 @@ impl Client {
 /// Each option is a host-approved group of removable AI downloads.
 /// Its size excludes shared, active, incomplete and unattributed files.
 pub struct Download {
-    pub name: &'static str,
+    pub id: Id,
+    pub name: String,
     pub bytes: u64,
     pub selected: bool,
 }
@@ -186,14 +221,67 @@ pub fn size(bytes: u64) -> String {
 pub struct Menu {
     pub status: &'static str,
     pub clients: Vec<Client>,
-    pub microphone_blocked: bool,
+    pub details: Vec<Row>,
+    pub settings: Vec<Row>,
     pub login: bool,
-    pub updates: bool,
+    pub updates: Option<bool>,
+    pub can_cancel: bool,
+    pub can_remove: bool,
+    pub confirm_quit: bool,
     pub downloads: Vec<Download>,
     pub page: Page,
 }
 
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            status: "Ready",
+            clients: Vec::new(),
+            details: Vec::new(),
+            settings: Vec::new(),
+            login: false,
+            updates: None,
+            can_cancel: false,
+            can_remove: false,
+            confirm_quit: false,
+            downloads: Vec::new(),
+            page: Page::Home,
+        }
+    }
+}
+
 impl Menu {
+    pub fn client(&self, id: Id) -> Option<&Client> {
+        self.clients.iter().find(|c| c.id == id)
+    }
+
+    pub fn quit_action(&self) -> Action {
+        if self.confirm_quit || !self.clients.is_empty() {
+            Action::Show(Page::Quit)
+        } else {
+            Action::Quit
+        }
+    }
+
+    pub fn navigate(&mut self, page: Page) {
+        if !matches!(page, Page::Storage | Page::ConfirmRemoval) {
+            for download in &mut self.downloads {
+                download.selected = false;
+            }
+        }
+        self.page = page;
+    }
+
+    pub fn back(&mut self) -> bool {
+        let page = match self.page {
+            Page::Home => return false,
+            Page::ConfirmRemoval => Page::Storage,
+            _ => Page::Home,
+        };
+        self.navigate(page);
+        true
+    }
+
     pub fn rows(&self) -> Vec<Row> {
         use Action::Show;
         use Kind::*;
@@ -209,17 +297,14 @@ impl Menu {
         match self.page {
             Home => {
                 let mut rows = vec![Row::new(Header, "BouBou", self.status), Row::separator()];
-                for (id, client) in self.clients.iter().enumerate() {
-                    rows.push(client.row(id));
-                }
-                if self.microphone_blocked {
-                    rows.push(Row::item("Open Microphone Settings…", Action::Microphone));
-                }
+                rows.extend(self.clients.iter().map(Client::row));
+                rows.extend_from_slice(&self.details);
                 if rows.len() > 2 {
                     rows.push(Row::separator());
                 }
                 rows.push(Row::new(Kind::More, "More", "").on(Show(Page::More)));
-                let busy = !self.clients.is_empty();
+                let quit = self.quit_action();
+                let busy = quit == Show(Quit);
                 let title = if busy {
                     "Quit BouBou…"
                 } else {
@@ -230,7 +315,6 @@ impl Menu {
                 } else {
                     ""
                 };
-                let quit = if busy { Show(Quit) } else { Action::Quit };
                 rows.push(Row::new(Item, title, keys).on(quit));
                 rows
             }
@@ -238,18 +322,26 @@ impl Menu {
                 let mut rows = vec![
                     back(),
                     Row::new(Check(self.login), "Open at Login", "").on(Action::Login),
-                    Row::new(Check(self.updates), "Automatic Updates", "").on(Action::Updates),
-                    Row::item("Free Up Space…", Show(Storage)),
                 ];
+                if let Some(enabled) = self.updates {
+                    rows.push(
+                        Row::new(Check(enabled), "Automatic Updates", "").on(Action::Updates),
+                    );
+                }
+                if self.can_remove {
+                    rows.push(Row::item("Free Up Space…", Show(Storage)));
+                }
+                rows.extend_from_slice(&self.settings);
                 let transfers = self
                     .clients
                     .iter()
-                    .enumerate()
-                    .filter(|(_, c)| matches!(c.activity, Activity::Transfer { .. }));
+                    .filter(|c| self.can_cancel && matches!(c.activity, Activity::Transfer { .. }));
                 let multiple = transfers.clone().nth(1).is_some();
-                for (id, client) in transfers {
+                for client in transfers {
                     let detail = if multiple { &client.name[..] } else { "" };
-                    rows.push(Row::new(Item, "Cancel Download…", detail).on(Show(Cancel(id))));
+                    rows.push(
+                        Row::new(Item, "Cancel Download…", detail).on(Show(Cancel(client.id))),
+                    );
                 }
                 rows.push(Row::separator());
                 rows.push(Row::item("Build Your Own App", Action::Docs));
@@ -266,10 +358,10 @@ impl Menu {
                     header(&format!("AI Downloads on This {device}")),
                     Row::separator(),
                 ];
-                for (id, file) in self.downloads.iter().enumerate() {
+                for file in &self.downloads {
                     rows.push(
-                        Row::new(Check(file.selected), file.name, &size(file.bytes))
-                            .on(Action::Toggle(id)),
+                        Row::new(Check(file.selected), &file.name, &size(file.bytes))
+                            .on(Action::Toggle(file.id)),
                     );
                 }
                 rows.push(Row::separator());
@@ -288,7 +380,7 @@ impl Menu {
                     .downloads
                     .iter()
                     .filter(|d| d.selected)
-                    .map(|d| d.name)
+                    .map(|d| d.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
                 vec![
@@ -306,7 +398,9 @@ impl Menu {
                 ]
             }
             Consent(id) => {
-                let client = &self.clients[id];
+                let Some(client) = self.client(id) else {
+                    return vec![back()];
+                };
                 let Activity::Permission(bytes) = client.activity else {
                     return vec![back()];
                 };
@@ -321,15 +415,36 @@ impl Menu {
                     Row::item("Download", Action::Download(id)),
                 ]
             }
-            Cancel(id) => vec![
-                header("Cancel this download?"),
-                Row::new(Text, &self.clients[id].name, ""),
-                Row::item("Go Back", Show(Home)),
-                Row::new(Destructive, "Cancel Download", "").on(Action::Cancel(id)),
-            ],
+            Cancel(id) => {
+                let Some(client) = self
+                    .client(id)
+                    .filter(|c| self.can_cancel && matches!(c.activity, Activity::Transfer { .. }))
+                else {
+                    return vec![back()];
+                };
+                vec![
+                    header(&format!("Cancel the download for {}?", client.name)),
+                    Row::new(Text, "Other apps will keep working.", ""),
+                    Row::item("Go Back", Show(Home)),
+                    Row::new(Destructive, "Cancel Download", "").on(Action::Cancel(id)),
+                ]
+            }
             Quit => vec![
                 header("Quit BouBou?"),
-                Row::new(Text, "Connected apps will lose access to BouBou.", ""),
+                Row::new(
+                    Text,
+                    if self.clients.iter().any(|client| {
+                        matches!(
+                            client.activity,
+                            Activity::Transfer { .. } | Activity::Paused
+                        )
+                    }) {
+                        "Connected apps will lose access to BouBou. Download progress will be saved."
+                    } else {
+                        "Connected apps will lose access to BouBou."
+                    },
+                    "",
+                ),
                 Row::item("Keep Running", Show(Home)),
                 Row::new(Destructive, "Quit BouBou", "").on(Action::Quit),
             ],
@@ -343,5 +458,35 @@ impl Menu {
             .filter(|d| d.selected)
             .map(|d| d.bytes)
             .sum()
+    }
+}
+
+impl Menu {
+    /// Only offer actions the current desktop can perform. Its Game Link channel
+    /// controls a single preparation and cannot cancel or remove a consumer.
+    pub fn desktop(page: Page, login: bool) -> Self {
+        Self {
+            page,
+            login,
+            settings: vec![
+                Row::item("Open reports folder", Action::Reports),
+                Row::item("Licenses", Action::Licenses),
+            ],
+            // The current server has no activity feed. Empty Game Link rows
+            // alone cannot tell us that quitting will leave callers unaffected.
+            confirm_quit: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn problem(&mut self, cause: &str, advice: &str, retry: Option<&str>) {
+        self.status = "Needs attention";
+        self.details.push(Row::new(Kind::Text, cause, ""));
+        if !advice.is_empty() {
+            self.details.push(Row::new(Kind::Text, advice, ""));
+        }
+        if let Some(title) = retry {
+            self.details.push(Row::item(title, Action::Retry(0)));
+        }
     }
 }

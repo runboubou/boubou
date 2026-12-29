@@ -1,50 +1,13 @@
 //! Native UI review. This example owns no service, files, devices or preferences.
-mod model;
-
-#[cfg(any(test, windows, target_os = "macos"))]
-use model::Kind;
-use model::{Action, Activity, Client, Download, Menu, Page, Row};
+use boubou_desktop::{Action, Activity, App, Client, Download, Kind, Menu, Page, Row};
 use std::{env, io, process::ExitCode};
-
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(windows)]
-mod windows;
 
 struct Preview {
     menu: Menu,
     closed: bool,
 }
 
-// This is the single-client input available on the current desktop. One-shot
-// clients and pending downloads in the preview are illustrative, not inferred.
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
-fn game_link(status: Status) -> Option<Client> {
-    use Activity::*;
-    let activity = match status {
-        Status::Ready | Status::Standby | Status::Removed => return None,
-        Status::Connected(name) => return Some(Client::new(&name, Connected)),
-        Status::Checking | Status::Loading => Checking,
-        Status::WaitingForMemory => WaitingForMemory,
-        Status::Paused => Paused,
-        Status::Download(done, total) => Transfer {
-            done,
-            total,
-            paused: false,
-        },
-        Status::DiskSpace(_) => LowSpace,
-        Status::ModelFailed => Failed("Retry"),
-        Status::Interrupted => Failed("The conversation stopped."),
-    };
-    Some(Client::new("Local App", activity))
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use boubou_game_link::macos::Status;
-#[cfg(windows)]
-use boubou_game_link::windows::Status;
-
-const SCENES: &str = "menu, idle, game, more, checking, setup-paused, consent, download, transfers, paused, offline, storage, empty, disk, memory, microphone, disconnected, unavailable, quit";
+const SCENES: &str = "menu, idle, game, more, checking, setup-paused, consent, download, transfers, paused, offline, storage, empty, disk, memory, microphone, disconnected, unavailable, interrupted, failed, unknown, quit";
 const FILES: u64 = 4_300_000_000;
 const TRANSFER: Activity = Activity::Transfer {
     done: 1_200_000_000,
@@ -53,32 +16,33 @@ const TRANSFER: Activity = Activity::Transfer {
 };
 
 fn game() -> Client {
-    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
-    return game_link(Status::Connected("Project Zomboid".into())).unwrap();
-    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
-    Client::new("Project Zomboid", Activity::Connected)
+    Client::new(1, "Project Zomboid", Activity::Connected)
 }
 
 impl Preview {
     fn new(scene: &str) -> Option<Self> {
         use Activity::*;
         let mut menu = Menu {
-            status: "Ready",
-            clients: vec![],
-            page: Page::Home,
             login: true,
-            updates: true,
-            microphone_blocked: false,
+            updates: Some(true),
+            can_cancel: true,
+            can_remove: true,
             downloads: vec![Download {
-                name: "Voice Notes",
+                id: 1,
+                name: "Voice Notes".into(),
                 bytes: 600_000_000,
                 selected: false,
             }],
+            ..Menu::default()
         };
-        let reader = |activity| Client::new("Audiobook Reader", activity);
+        let reader = |activity| Client::new(3, "Audiobook Reader", activity);
         match scene {
             "menu" | "more" | "quit" | "disconnected" => {
-                menu.clients = vec![game(), Client::new("Dictation", Active), reader(TRANSFER)];
+                menu.clients = vec![
+                    game(),
+                    Client::new(2, "Dictation", Active),
+                    reader(TRANSFER),
+                ];
                 match scene {
                     "more" => menu.page = Page::More,
                     "quit" => menu.page = Page::Quit,
@@ -86,15 +50,18 @@ impl Preview {
                     _ => {}
                 }
             }
-            "checking" => menu.clients.push(Client::new("", Checking)),
-            "setup-paused" => menu.clients.push(Client::new("", Paused)),
+            "checking" => menu.clients.push(Client::new(1, "", Checking)),
+            "setup-paused" => menu.clients.push(Client::new(1, "", Paused)),
             "game" | "microphone" => {
                 menu.clients.push(game());
-                menu.microphone_blocked = scene == "microphone";
+                if scene == "microphone" {
+                    menu.details
+                        .push(Row::item("Open Microphone Settings…", Action::Microphone));
+                }
             }
             "consent" => {
                 menu.clients.push(reader(Permission(FILES)));
-                menu.page = Page::Consent(0);
+                menu.page = Page::Consent(3);
             }
             "download" => menu.clients.push(reader(TRANSFER)),
             "paused" | "transfers" => {
@@ -105,6 +72,7 @@ impl Preview {
                 }));
                 if scene == "transfers" {
                     menu.clients.push(Client::new(
+                        4,
                         "Local App",
                         Transfer {
                             done: 150_000_000,
@@ -117,10 +85,26 @@ impl Preview {
             "offline" => menu.clients.push(reader(Failed("Offline · Retry"))),
             "disk" => menu.clients.push(reader(LowSpace)),
             "memory" => menu.clients.push(reader(WaitingForMemory)),
+            "interrupted" | "failed" => {
+                menu.status = "Needs attention";
+                let reason = if scene == "interrupted" {
+                    "The conversation stopped."
+                } else {
+                    "Could not prepare the selected models. Try again."
+                };
+                menu.details.push(Row::new(Kind::Text, reason, ""));
+                menu.details.push(Row::item("Retry", Action::Retry(1)));
+            }
+            "unknown" => {
+                menu.status = "Local service";
+                menu.details
+                    .push(Row::new(Kind::Text, "Activity unavailable", ""));
+                menu.confirm_quit = true;
+            }
             "unavailable" => {
                 menu.status = "Needs attention";
                 menu.clients
-                    .push(Client::new("Local service", Failed("Retry")));
+                    .push(Client::new(5, "Local service", Failed("Retry")));
             }
             "idle" | "storage" | "empty" => {
                 if scene == "empty" {
@@ -129,7 +113,8 @@ impl Preview {
                     menu.downloads.insert(
                         0,
                         Download {
-                            name: "Radio · Project Zomboid",
+                            id: 2,
+                            name: "Radio · Project Zomboid".into(),
                             bytes: 2_400_000_000,
                             selected: false,
                         },
@@ -145,6 +130,19 @@ impl Preview {
             menu,
             closed: false,
         })
+    }
+}
+
+impl App for Preview {
+    fn back(&mut self) -> bool {
+        self.menu.back()
+    }
+
+    fn quit(&mut self) {
+        match self.menu.quit_action() {
+            Action::Show(page) => self.menu.navigate(page),
+            _ => self.closed = true,
+        }
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -164,48 +162,49 @@ impl Preview {
         use Activity::*;
         let m = &mut self.menu;
         match action {
-            Show(page) => {
-                if page == Page::Home {
-                    for d in &mut m.downloads {
-                        d.selected = false;
-                    }
-                }
-                m.page = page;
-            }
+            Show(page) => m.navigate(page),
             Login => m.login = !m.login,
-            Updates => m.updates = !m.updates,
+            Updates => m.updates = m.updates.map(|enabled| !enabled),
             Docs => m.page = Page::Notice("runboubou.com/docs/"),
-            Toggle(i) => m.downloads[i].selected = !m.downloads[i].selected,
+            Toggle(id) => {
+                if let Some(file) = m.downloads.iter_mut().find(|d| d.id == id) {
+                    file.selected = !file.selected;
+                }
+            }
             Remove => {
                 m.downloads.retain(|d| !d.selected);
+                if let Some(client) = m.clients.iter_mut().find(|c| c.activity == LowSpace) {
+                    client.activity = Failed("Retry");
+                }
                 m.page = Page::Notice("Preview only. No files were removed.");
             }
-            Pause(i) => {
-                if let Transfer { paused, .. } = &mut m.clients[i].activity {
-                    *paused = true;
-                }
-            }
-            Resume(i) => match &mut m.clients[i].activity {
-                Transfer { paused, .. } => *paused = false,
-                _ => m.clients[i].activity = Checking,
-            },
-            Cancel(i) => {
-                m.clients.remove(i);
+            Cancel(id) => {
+                m.clients.retain(|c| c.id != id);
                 m.page = Page::Home;
             }
-            Download(i) => {
-                m.clients[i].activity = TRANSFER;
+            Retry(_) if m.status == "Needs attention" => {
+                m.details.clear();
+                m.clients.clear();
+                m.status = "Ready";
+            }
+            Pause(id) | Resume(id) | Download(id) | Reconnect(id) | Retry(id) => {
+                let Some(client) = m.clients.iter_mut().find(|client| client.id == id) else {
+                    return;
+                };
+                client.activity = match (action, client.activity) {
+                    (Pause(_) | Resume(_), Transfer { done, total, .. }) => Transfer {
+                        done,
+                        total,
+                        paused: matches!(action, Pause(_)),
+                    },
+                    (Pause(_), _) => Paused,
+                    (Resume(_), _) => Checking,
+                    (Reconnect(_), _) => Connected,
+                    _ => TRANSFER,
+                };
                 m.page = Page::Home;
             }
-            Reconnect(i) => m.clients[i].activity = Connected,
-            Retry(i) => {
-                if m.status == "Needs attention" {
-                    m.clients.remove(i);
-                    m.status = "Ready";
-                } else {
-                    m.clients[i].activity = TRANSFER;
-                }
-            }
+            Reports | Licenses | Voice => unreachable!("No system actions in samples"),
             Microphone => {
                 m.page =
                     Page::Notice("Allow microphone access in system settings. Typing still works.")
@@ -220,7 +219,7 @@ fn run() -> io::Result<()> {
     let first = args.next();
     let dump = first.as_deref() == Some("--dump");
     let scene = if dump { args.next() } else { first };
-    let Some(app) =
+    let Some(mut app) =
         Preview::new(scene.as_deref().unwrap_or("menu")).filter(|_| dump || args.next().is_none())
     else {
         return Err(io::Error::new(
@@ -229,7 +228,6 @@ fn run() -> io::Result<()> {
         ));
     };
     if dump {
-        let mut app = app;
         for title in args {
             let action = app
                 .rows()
@@ -253,9 +251,9 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    macos::run(app);
+    boubou_desktop::macos::run(&mut app, true);
     #[cfg(windows)]
-    windows::run(app)?;
+    boubou_desktop::windows::run(&mut app)?;
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         Err(io::Error::new(

@@ -29,26 +29,21 @@ WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
 WM_KEYDOWN = 0x0100
-MN_GETHMENU = 0x01E1
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_DOWN = 0x28
-MENU_CLASS = "#32768"
+MENU_CLASS = "BouBou.Menu"
 DIALOG_CLASS = "#32770"
-MF_HILITE = 0x0080
-MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
 REPORTS, LICENSES = "Open reports folder", "Licenses"
-STATUS = "Show status"
 
 
-def menu_with(name, *said):
-    return [name, *said, "", STATUS, "Start with Windows", "", REPORTS, LICENSES, "",
-            "Quit BouBou"]
+def menu_with(status, *said):
+    return ["BouBou", status, "", *said, *([""] if said else []), "More", "Quit BouBou…"]
 
 
-QUIET = menu_with("BouBou\tStandby")
+QUIET = menu_with("Ready")
 WRONG_OPTIONS = ["Some start options are missing or wrong.", "Check the game folder and voice program options."]
 WRONG_PROGRAM = ["BouBou cannot use a program given for voice.",
                  "Use --voice-program <APP ID>=<PATH TO EXE>, once per app."]
@@ -63,13 +58,6 @@ user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.PostMessageW.restype = wintypes.BOOL
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.SendMessageW.restype = wintypes.HMENU
-user32.GetMenuItemCount.argtypes = [wintypes.HMENU]
-user32.GetMenuItemCount.restype = ctypes.c_int
-user32.GetMenuStringW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int,
-                                  wintypes.UINT]
-user32.GetMenuStringW.restype = ctypes.c_int
-user32.GetMenuState.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
-user32.GetMenuState.restype = wintypes.UINT
 user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetDlgItem.restype = wintypes.HWND
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -196,23 +184,32 @@ def close(owner, window):
         raise AssertionError("The owner must not write to standard output or error")
 
 
+def control_text(window):
+    text = ctypes.create_unicode_buffer(512)
+    user32.SendMessageW(window, WM_GETTEXT, len(text), ctypes.addressof(text))
+    return text.value
+
+
 def rows(menu):
-    """The text of each row of an open menu. A separator has none."""
-    handle = user32.SendMessageW(menu, MN_GETHMENU, 0, 0)
+    """The native labels and buttons, in creation order."""
     texts = []
-    for position in range(user32.GetMenuItemCount(handle)):
-        text = ctypes.create_unicode_buffer(256)
-        user32.GetMenuStringW(handle, position, text, len(text), MF_BYPOSITION)
-        texts.append(text.value)
+    child = None
+    while child := user32.FindWindowExW(menu, child, None, None):
+        texts.append(control_text(child))
     return texts
 
 
+class GuiThreadInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("active", wintypes.HWND), ("focus", wintypes.HWND),
+                ("other", wintypes.HWND * 4), ("caret", wintypes.RECT)]
+
+
 def highlighted(menu):
-    """The position of the row that Enter would choose, if any."""
-    handle = user32.SendMessageW(menu, MN_GETHMENU, 0, 0)
-    for position in range(user32.GetMenuItemCount(handle)):
-        if user32.GetMenuState(handle, position, MF_BYPOSITION) & MF_HILITE:
-            return position
+    info = GuiThreadInfo(ctypes.sizeof(GuiThreadInfo))
+    thread = user32.GetWindowThreadProcessId(menu, None)
+    if thread and user32.GetGUIThreadInfo(thread, ctypes.byref(info)) and info.focus:
+        return control_text(info.focus)
     return None
 
 
@@ -245,13 +242,21 @@ def opened(exe, env, owner):
 def choose(exe, env, owner, row):
     """Use the keyboard to choose one menu row."""
     menu = open_menu(exe, env, owner)
-    said = rows(menu)
-    for _ in said:
-        if (at := highlighted(menu)) == said.index(row):
-            press(menu, VK_RETURN, lambda: not menu_of(owner.pid), f"Enter to choose {row}")
-            return
-        press(menu, VK_DOWN, lambda: highlighted(menu) != at, "Down to move the highlight")
-    raise AssertionError(f"Down must reach {row} in {said}")
+    def select(label, done):
+        for _ in rows(menu):
+            at = highlighted(menu)
+            if at == label:
+                press(menu, VK_RETURN, done, f"Enter to choose {label}")
+                return
+            press(menu, VK_DOWN, lambda: highlighted(menu) != at, "Down to move the highlight")
+        raise AssertionError(f"Down must reach {label} in {rows(menu)}")
+
+    if row in (REPORTS, LICENSES):
+        select("More", lambda: row in rows(menu))
+        select(row, lambda: not menu_of(owner.pid))
+    else:
+        select(row, lambda: row not in rows(menu))
+        dismiss(owner, menu)
 
 
 def message(owner):
@@ -383,7 +388,7 @@ def says(exe, env, owner, expected, seconds=20):
 
 def explained(exe, env, owner, trouble):
     """Wait until the owner's menu says why games get no answer, and nothing else."""
-    says(exe, env, owner, menu_with("BouBou\tNeeds attention", *trouble))
+    says(exe, env, owner, menu_with("Needs attention", *trouble))
 
 
 @contextmanager

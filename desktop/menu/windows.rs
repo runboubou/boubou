@@ -14,9 +14,9 @@ use windows_sys::{
     core::PCWSTR,
 };
 
-use super::{Kind, Preview, Row};
+use super::{Action, App, Kind, Row};
 
-#[path = "../../windows/icon.rs"]
+#[path = "../windows/icon.rs"]
 mod icon;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -27,6 +27,8 @@ const TRAY: u32 = WM_APP + 2;
 const WIDTH: i32 = 306;
 const INSET: i32 = 16;
 const REFRESH: u32 = WM_APP + 1;
+// Rows that change while the menu is open appear within this many milliseconds.
+const TICK: u32 = 200;
 const TITLE_ID: usize = 10;
 const DETAIL_ID: usize = 11;
 const READY_ID: usize = 12;
@@ -90,11 +92,13 @@ impl Row {
     }
 }
 
-struct State {
-    app: RefCell<Preview>,
+struct State<'a> {
+    app: RefCell<&'a mut dyn App>,
+    monitor: HMONITOR,
+    live: bool,
     lines: RefCell<Vec<Row>>,
     dots: RefCell<Vec<(i32, i32, bool)>>,
-    pending: Cell<Option<usize>>,
+    pending: Cell<Option<Action>>,
     fonts: Cell<[HFONT; 2]>,
     focus: Cell<HWND>,
     scroll: Cell<i32>,
@@ -201,7 +205,7 @@ fn child(
 }
 
 /// Creates the controls at scroll position zero and returns the enabled buttons.
-fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(usize, HWND)>> {
+fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Action, HWND)>> {
     let (lines, fonts) = (state.lines.borrow(), state.fonts.get());
     let (inset, inner) = (px(dpi, INSET), px(dpi, WIDTH - 2 * INSET));
     let end = inset + inner;
@@ -240,8 +244,8 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(usize
                 area,
                 fonts[0],
             )?;
-            if line.action.is_some() {
-                buttons.push((index, window));
+            if let Some(action) = line.action {
+                buttons.push((action, window));
             }
             Ok(())
         };
@@ -348,15 +352,19 @@ fn focused(hwnd: HWND, state: &State) -> HWND {
     }
 }
 
-fn focused_row(hwnd: HWND, state: &State) -> Option<usize> {
+/// The kind and action of the row a button shows.
+fn line(state: &State, button: HWND) -> Option<(Kind, Action)> {
     // SAFETY: GetDlgCtrlID returns zero for an invalid handle.
-    let id = unsafe { GetDlgCtrlID(focused(hwnd, state)) };
-    usize::try_from(id).ok()?.checked_sub(FIRST_ID)
+    let id = unsafe { GetDlgCtrlID(button) };
+    let lines = state.lines.borrow();
+    let line = lines.get(usize::try_from(id).ok()?.checked_sub(FIRST_ID)?)?;
+    Some((line.kind, line.action?))
 }
 
-fn rebuild(hwnd: HWND, state: &State) -> io::Result<()> {
-    let row = focused_row(hwnd, state);
-    let lines = state.app.borrow().rows();
+/// Shows `lines`, keeping the focused row and its scroll position if it is still there. `keep`
+/// also keeps the scroll position for the same list.
+fn rebuild(hwnd: HWND, state: &State, lines: Vec<Row>, keep: bool) -> io::Result<()> {
+    let focus = line(state, focused(hwnd, state)).map(|(_, action)| action);
     // SAFETY: hwnd is live on this thread, and all out-pointers refer to local values.
     unsafe {
         loop {
@@ -365,16 +373,8 @@ fn rebuild(hwnd: HWND, state: &State) -> io::Result<()> {
                 break;
             }
         }
-        let count = lines.len();
-        let old = state.lines.replace(lines);
-        // Toggling a row keeps its place; opening another list starts at the top.
-        let same = old.len() == count
-            && row.is_some_and(|i| {
-                old.get(i).map(|line| &line.title)
-                    == state.lines.borrow().get(i).map(|line| &line.title)
-            });
-        let scroll = if same { state.scroll.get() } else { 0 };
-        state.scroll.set(0);
+        state.lines.replace(lines);
+        let scroll = state.scroll.replace(0);
         let dpi = GetDpiForWindow(hwnd);
         load_fonts(state, dpi)?;
         let dc = GetDC(hwnd);
@@ -385,8 +385,7 @@ fn rebuild(hwnd: HWND, state: &State) -> io::Result<()> {
 
         let mut monitor: MONITORINFO = std::mem::zeroed();
         monitor.cbSize = size_of::<MONITORINFO>() as u32;
-        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-        check(GetMonitorInfoW(handle, &mut monitor) != 0)?;
+        check(GetMonitorInfoW(state.monitor, &mut monitor) != 0)?;
         let (work, margin) = (monitor.rcWork, px(dpi, 8));
         let mut frame = rect(0, 0, px(dpi, WIDTH), state.height.get());
         check(AdjustWindowRectExForDpi(&mut frame, STYLE, 0, WS_EX_TOPMOST, dpi) != 0)?;
@@ -416,12 +415,11 @@ fn rebuild(hwnd: HWND, state: &State) -> io::Result<()> {
         info.nMax = state.height.get() - 1;
         info.nPage = (state.height.get() - (full - height)).max(0) as u32;
         SetScrollInfo(hwnd, SB_VERT, &info, 1);
-        scroll_to(hwnd, state, scroll);
+        // Toggling a row keeps its place; opening another list starts at the top.
+        let kept = buttons.iter().find(|(action, _)| Some(*action) == focus);
+        scroll_to(hwnd, state, if keep || kept.is_some() { scroll } else { 0 });
         InvalidateRect(hwnd, null(), 1);
 
-        let kept = buttons
-            .iter()
-            .find(|(index, _)| same && Some(*index) == row);
         let target = kept
             .or(buttons.first())
             .map_or(null_mut(), |(_, window)| *window);
@@ -572,32 +570,69 @@ fn paint_dots(hwnd: HWND, state: &State) {
     }
 }
 
-fn request(hwnd: HWND, state: &State, row: Option<usize>) {
-    if row.is_some() && state.pending.get().is_none() {
-        state.pending.set(row);
+/// Runs the action the person chose, as shown, once the clicked button has finished.
+fn request(hwnd: HWND, state: &State, action: Option<Action>) {
+    if action.is_some() && state.pending.get().is_none() {
+        state.pending.set(action);
         // SAFETY: posting defers the rebuild until the clicked button has finished.
         unsafe { PostMessageW(hwnd, REFRESH, 0, 0) };
     }
 }
 
-fn refresh(hwnd: HWND, state: &State) {
-    let mut closed = false;
-    if let Some(row) = state.pending.take() {
-        let mut app = state.app.borrow_mut();
-        let action = app.rows().get(row).and_then(|row| row.action);
-        if let Some(action) = action {
-            app.activate(action);
-        }
-        closed = app.closed();
-    }
-    if !closed {
-        let Err(error) = rebuild(hwnd, state) else {
+fn show_rows(hwnd: HWND, state: &State, lines: Option<Vec<Row>>, keep: bool) {
+    if let Some(lines) = lines {
+        let Err(error) = rebuild(hwnd, state, lines, keep) else {
             return;
         };
         state.error.set(Some(error));
     }
     // SAFETY: hwnd belongs to this thread and no state borrow is held.
     unsafe { DestroyWindow(hwnd) };
+}
+
+fn refresh(hwnd: HWND, state: &State) {
+    let action = state.pending.take();
+    let lines = {
+        let mut app = state.app.borrow_mut();
+        if let Some(action) = action {
+            app.activate(action);
+        }
+        (!app.closed()).then(|| app.rows())
+    };
+    show_rows(hwnd, state, lines, action.is_none());
+}
+
+/// Shows rows that changed on their own, unless a click is under way.
+fn tick(hwnd: HWND, state: &State) {
+    // SAFETY: GetCapture has no preconditions; a pressed button holds the capture.
+    if state.pending.get().is_some() || unsafe { !GetCapture().is_null() } {
+        return;
+    }
+    let lines = state.app.borrow().rows();
+    if lines != *state.lines.borrow() {
+        show_rows(hwnd, state, Some(lines), true);
+    }
+}
+
+/// Returns false at the first list.
+fn back(hwnd: HWND, state: &State) -> bool {
+    let moved = state.app.borrow_mut().back();
+    if moved {
+        let lines = state.app.borrow().rows();
+        show_rows(hwnd, state, Some(lines), false);
+    }
+    moved
+}
+
+fn dismiss(hwnd: HWND, state: &State) {
+    // SAFETY: hwnd belongs to this thread. Without a preview icon, closing is the only way out.
+    unsafe {
+        if state.tray.get() {
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            DestroyWindow(hwnd);
+        }
+    }
 }
 
 fn scroll_command(hwnd: HWND, state: &State, command: i32) {
@@ -648,21 +683,12 @@ unsafe fn handle(
                 SetForegroundWindow(hwnd);
             }
         }
-        WM_COMMAND if lparam == 0 => match (wparam & 0xffff) as i32 {
-            // IsDialogMessageW reports Enter as IDOK and Escape as IDCANCEL.
-            IDOK => request(hwnd, state, focused_row(hwnd, state)),
-            // SAFETY: hwnd belongs to this thread.
-            IDCANCEL if state.tray.get() => unsafe { _ = ShowWindow(hwnd, SW_HIDE) },
-            // SAFETY: if the shell is unavailable, Escape must still let us exit.
-            IDCANCEL => unsafe { _ = DestroyWindow(hwnd) },
-            _ => {}
-        },
-        WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
-            // SAFETY: lparam is the handle of the clicked child.
-            let id = unsafe { GetDlgCtrlID(lparam as HWND) } as usize;
-            request(hwnd, state, id.checked_sub(FIRST_ID));
+        WM_COMMAND if lparam != 0 && wparam >> 16 == BN_CLICKED as usize => {
+            let action = line(state, lparam as HWND).map(|(_, action)| action);
+            request(hwnd, state, action);
         }
         REFRESH => refresh(hwnd, state),
+        WM_TIMER => tick(hwnd, state),
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             // SAFETY: hwnd is live; deferring avoids rebuilding inside a system callback.
             unsafe { PostMessageW(hwnd, REFRESH, 0, 0) };
@@ -698,9 +724,16 @@ unsafe fn handle(
         }
         WM_ACTIVATE => {
             state.focus.set(focused(hwnd, state));
-            if (wparam & 0xffff) == WA_INACTIVE as usize && state.tray.get() {
-                // SAFETY: this thread owns the popup and can restore it from the tray.
-                unsafe { ShowWindow(hwnd, SW_HIDE) };
+            if (wparam & 0xffff) == WA_INACTIVE as usize {
+                // SAFETY: this thread owns the popup. The preview icon restores a hidden one,
+                // and closing waits until the activation change has finished.
+                unsafe {
+                    if state.tray.get() {
+                        ShowWindow(hwnd, SW_HIDE);
+                    } else if state.live {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
             }
             return None;
         }
@@ -717,8 +750,6 @@ unsafe fn handle(
             if state.tray.replace(false) {
                 tray_icon(hwnd, false);
             }
-            // SAFETY: end the message loop on this thread.
-            unsafe { PostQuitMessage(0) };
         }
         _ => return None,
     }
@@ -743,9 +774,11 @@ unsafe extern "system" fn window_proc(
 
 /// Handles menu-style keys that IsDialogMessageW does not cover.
 fn navigate(hwnd: HWND, state: &State, key: &MSG) -> bool {
+    let repeat = key.lParam & (1 << 30) != 0;
+    let focus = line(state, focused(hwnd, state));
     let previous = match key.wParam as u16 {
-        VK_UP | VK_LEFT => 1,
-        VK_DOWN | VK_RIGHT => 0,
+        VK_UP => 1,
+        VK_DOWN => 0,
         VK_PRIOR => {
             scroll_command(hwnd, state, SB_PAGEUP);
             return true;
@@ -754,8 +787,28 @@ fn navigate(hwnd: HWND, state: &State, key: &MSG) -> bool {
             scroll_command(hwnd, state, SB_PAGEDOWN);
             return true;
         }
-        // A held Enter key must not repeat an action.
-        VK_RETURN => return key.lParam & (1 << 30) != 0,
+        // A held key must not repeat an action or leave several lists.
+        VK_RETURN | VK_RIGHT | VK_LEFT | VK_ESCAPE if repeat => return true,
+        VK_RETURN => {
+            request(hwnd, state, focus.map(|(_, action)| action));
+            return true;
+        }
+        VK_RIGHT => {
+            if let Some((Kind::More, action)) = focus {
+                request(hwnd, state, Some(action));
+            }
+            return true;
+        }
+        VK_LEFT => {
+            back(hwnd, state);
+            return true;
+        }
+        VK_ESCAPE => {
+            if !back(hwnd, state) {
+                dismiss(hwnd, state);
+            }
+            return true;
+        }
         _ => return false,
     };
     // SAFETY: hwnd is live and the returned control is checked.
@@ -769,24 +822,31 @@ fn navigate(hwnd: HWND, state: &State, key: &MSG) -> bool {
     true
 }
 
+/// Also serves the thread's other windows until the popup is destroyed. WM_QUIT ends it and is
+/// posted again for the caller's loop.
 fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
     // SAFETY: msg and pointer are writable plain data, and all windows belong to this thread.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         let mut pointer = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pointer);
-        loop {
+        while IsWindow(hwnd) != 0 {
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
-                0 => return Ok(()),
+                0 => {
+                    PostQuitMessage(msg.wParam as i32);
+                    break;
+                }
                 -1 => return Err(io::Error::last_os_error()),
                 _ => {}
             }
-            let key = msg.message == WM_KEYDOWN;
+            let ours = IsChild(hwnd, msg.hwnd) != 0;
+            let key = (ours || msg.hwnd == hwnd) && msg.message == WM_KEYDOWN;
             if key && navigate(hwnd, state, &msg) {
                 continue;
             }
             // Like a menu, highlight the row under a pointer that really moved.
-            if msg.message == WM_MOUSEMOVE && (msg.pt.x, msg.pt.y) != (pointer.x, pointer.y) {
+            if ours && msg.message == WM_MOUSEMOVE && (msg.pt.x, msg.pt.y) != (pointer.x, pointer.y)
+            {
                 pointer = msg.pt;
                 let button = GetWindowLongW(msg.hwnd, GWL_STYLE) as u32 & WS_TABSTOP != 0;
                 let free = GetActiveWindow() == hwnd && GetCapture().is_null();
@@ -802,6 +862,7 @@ fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
                 reveal_focus(hwnd, state);
             }
         }
+        Ok(())
     }
 }
 
@@ -830,8 +891,14 @@ fn tray_icon(hwnd: HWND, add: bool) -> bool {
     }
 }
 
-pub(super) fn run(app: Preview) -> io::Result<()> {
-    with_popup(app, |hwnd, state| {
+fn primary() -> HMONITOR {
+    // SAFETY: MonitorFromPoint takes plain values.
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// Shows the preview with its own notification-area icon until it is closed.
+pub fn run(app: &mut dyn App) -> io::Result<()> {
+    with_popup(app, primary(), false, |hwnd, state| {
         // SAFETY: the popup belongs to this thread. Without Explorer it remains dismissible.
         unsafe {
             state
@@ -845,13 +912,29 @@ pub(super) fn run(app: Preview) -> io::Result<()> {
     })
 }
 
-struct Popup<'a> {
-    hwnd: HWND,
-    class: &'a WNDCLASSW,
-    state: &'a State,
+/// Shows the menu once on the monitor of the notification-area point `at`, in the caller's DPI
+/// coordinates. Returns when the menu is dismissed, the app closes it, or WM_QUIT arrives.
+pub fn show(app: &mut dyn App, at: POINT) -> io::Result<()> {
+    // SAFETY: MonitorFromPoint takes plain values, read in the caller's DPI context.
+    let monitor = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) };
+    with_popup(app, monitor, true, |hwnd, state| {
+        // SAFETY: the popup belongs to this thread.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(hwnd);
+        }
+        message_loop(hwnd, state)
+    })
 }
 
-impl Drop for Popup<'_> {
+struct Popup<'a, 'b> {
+    hwnd: HWND,
+    class: &'a WNDCLASSW,
+    state: &'a State<'b>,
+    dpi: DPI_AWARENESS_CONTEXT,
+}
+
+impl Drop for Popup<'_, '_> {
     fn drop(&mut self) {
         // SAFETY: the class, window and callback state belong to this thread.
         // No window may keep a pointer to the stack if layout or a test fails.
@@ -867,13 +950,21 @@ impl Drop for Popup<'_> {
                 DeleteObject(font);
             }
             UnregisterClassW(self.class.lpszClassName, self.class.hInstance);
+            SetThreadDpiAwarenessContext(self.dpi);
         }
     }
 }
 
-fn with_popup(app: Preview, show: impl FnOnce(HWND, &State) -> io::Result<()>) -> io::Result<()> {
+fn with_popup(
+    app: &mut dyn App,
+    monitor: HMONITOR,
+    live: bool,
+    show: impl FnOnce(HWND, &State) -> io::Result<()>,
+) -> io::Result<()> {
     let state = State {
         app: RefCell::new(app),
+        monitor,
+        live,
         lines: RefCell::default(),
         dots: RefCell::default(),
         pending: Cell::new(None),
@@ -885,11 +976,12 @@ fn with_popup(app: Preview, show: impl FnOnce(HWND, &State) -> io::Result<()>) -
         tray: Cell::new(false),
         taskbar: Cell::new(0),
     };
-    let (class_name, title) = (wide("DesktopMenuPreview"), wide("Menu Preview"));
+    let (class_name, title) = (wide("BouBou.Menu"), wide("BouBou"));
+    // A live menu has no taskbar button, like other notification-area menus.
+    let style = WS_EX_TOPMOST | if live { WS_EX_TOOLWINDOW } else { 0 };
     // SAFETY: strings and structures outlive their calls. state outlives the window, which is
     // destroyed before this block ends, and its fonts are released only after that.
     unsafe {
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_PROGRESS_CLASS,
@@ -902,8 +994,10 @@ fn with_popup(app: Preview, show: impl FnOnce(HWND, &State) -> io::Result<()>) -
         class.hbrBackground = (COLOR_WINDOW + 1) as usize as HBRUSH;
         class.lpszClassName = class_name.as_ptr();
         check(RegisterClassW(&class) != 0)?;
+        // The popup alone follows the scale of its monitor; the caller's context is restored.
+        let dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
+            style,
             class_name.as_ptr(),
             title.as_ptr(),
             STYLE,
@@ -920,55 +1014,96 @@ fn with_popup(app: Preview, show: impl FnOnce(HWND, &State) -> io::Result<()>) -
             hwnd,
             class: &class,
             state: &state,
+            dpi,
         };
         check(!hwnd.is_null())?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const state) as isize);
-        let result = rebuild(hwnd, &state).and_then(|()| show(hwnd, &state));
+        let lines = state.app.borrow().rows();
+        let result = rebuild(hwnd, &state, lines, false)
+            .and_then(|()| check(SetTimer(hwnd, 1, TICK, None) != 0))
+            .and_then(|()| show(hwnd, &state));
         result.and(state.error.take().map_or(Ok(()), Err))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Activity, Client, Menu, Page};
     use super::*;
 
-    #[test]
-    fn native_popup_rebuilds_without_touching_the_notification_area() {
-        with_popup(Preview::new("menu").unwrap(), |window, state| {
-            assert_eq!(state.dots.borrow().len(), 3);
-            let index = state
-                .lines
-                .borrow()
-                .iter()
-                .position(|r| r.kind == Kind::More)
-                .unwrap();
-            // SAFETY: exercise the hidden popup on its owning thread, before teardown.
-            assert!(!unsafe { GetDlgItem(window, (FIRST_ID + index) as i32) }.is_null());
-            state.pending.set(Some(index));
-            refresh(window, state);
-            assert!(
-                state
-                    .lines
-                    .borrow()
-                    .iter()
-                    .any(|r| r.title == "Open at Login")
-            );
-            assert!(state.dots.borrow().is_empty());
-            Ok(())
-        })
-        .unwrap();
+    struct Test(Menu);
 
-        with_popup(Preview::new("storage").unwrap(), |window, state| {
-            let index = state
-                .lines
-                .borrow()
-                .iter()
-                .position(|r| r.kind == Kind::Check(false))
-                .unwrap();
-            state.pending.set(Some(index));
+    impl App for Test {
+        fn rows(&self) -> Vec<Row> {
+            self.0.rows()
+        }
+
+        fn activate(&mut self, action: Action) {
+            match action {
+                Action::Show(page) => self.0.navigate(page),
+                Action::Login => self.0.login ^= true,
+                _ => {}
+            }
+        }
+
+        fn closed(&self) -> bool {
+            false
+        }
+
+        fn back(&mut self) -> bool {
+            self.0.back()
+        }
+
+        fn quit(&mut self) {}
+    }
+
+    fn button(window: HWND, state: &State, action: Action) -> HWND {
+        let index = state
+            .lines
+            .borrow()
+            .iter()
+            .position(|r| r.action == Some(action));
+        // SAFETY: the popup is live on this thread.
+        unsafe { GetDlgItem(window, (FIRST_ID + index.unwrap()) as i32) }
+    }
+
+    #[test]
+    fn popup_follows_rows_and_keeps_the_focused_toggle() {
+        let mut app = Test(Menu {
+            clients: vec![
+                Client::new(1, "Game", Activity::Connected),
+                Client::new(2, "Voice", Activity::Active),
+            ],
+            ..Menu::default()
+        });
+        with_popup(&mut app, primary(), true, |window, state| {
+            assert_eq!(state.dots.borrow().len(), 3);
+            assert!(!button(window, state, Action::Show(Page::More)).is_null());
+            state.pending.set(Some(Action::Show(Page::More)));
             refresh(window, state);
-            assert_eq!(state.lines.borrow()[index].kind, Kind::Check(true));
-            assert_eq!(state.lines.borrow().last().unwrap().title, "Remove 2.4 GB…");
+            assert!(state.dots.borrow().is_empty());
+
+            // A toggle keeps the focus whether the person or the host changes it.
+            state.focus.set(button(window, state, Action::Login));
+            state.pending.set(Some(Action::Login));
+            refresh(window, state);
+            assert_eq!(
+                line(state, state.focus.get()),
+                Some((Kind::Check(true), Action::Login))
+            );
+            let control = state.focus.get();
+            tick(window, state);
+            assert_eq!(state.focus.get(), control, "unchanged rows are kept");
+            state.app.borrow_mut().activate(Action::Login);
+            tick(window, state);
+            assert_eq!(
+                line(state, state.focus.get()),
+                Some((Kind::Check(false), Action::Login))
+            );
+
+            assert!(back(window, state));
+            assert!(state.lines.borrow().iter().any(|r| r.kind == Kind::More));
+            assert!(!back(window, state));
             Ok(())
         })
         .unwrap();
