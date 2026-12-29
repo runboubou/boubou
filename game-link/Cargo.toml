@@ -28,6 +28,8 @@ cc = "1"
 cpal = { version = "0.18", features = ["realtime"] }
 sonora-common-audio = "0.3"
 windows = { version = "0.62.2", default-features = false, features = [
+    "Foundation",
+    "Media_Devices",
     "Security_Authorization_AppCapabilityAccess",
 ] }
 windows-sys = { version = "0.61", features = [

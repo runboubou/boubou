@@ -132,6 +132,9 @@ fn packets_the_ring_cannot_keep_leave_a_hole() {
     assert!(!capture.dead());
     capture.fail();
     assert!(capture.dead());
+    // A retired endpoint can still deliver packets before the stream closes.
+    capture.write(&[1_i16, 2], stamp(at(2_000_187_500), 1));
+    assert_eq!(seqs(&capture), [0, 4, 6]);
 }
 
 /// A hold from `start` to `end` milliseconds of stream time, released with

@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use {
-    super::super::capture::hold::next_identity,
+    super::super::{
+        capture::hold::next_identity,
+        endpoint::{Endpoint, Watch},
+    },
     super::clock::DEVICE_SLACK,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     cpal::{FromSample, InputCallbackInfo, SizedSample},
@@ -145,9 +148,7 @@ enum Reaction {
     Gap,
     /// The stream keeps running as it was.
     Ignore,
-    /// The stream has stopped for good. A change of default input device
-    /// reports this too: cpal keeps capturing the old device but never
-    /// rebinds, so the capture counts as lost until the microphone reopens.
+    /// The stream has stopped for good. Default changes are watched separately.
     Fail,
 }
 
@@ -213,15 +214,15 @@ impl Microphone {
         unless_denied(denied(), || Self::find().map(|_| ()))
     }
 
-    fn find() -> Result<(cpal::Device, cpal::DeviceId, SupportedStreamConfig), MicError> {
-        let device = cpal::default_host()
-            .default_input_device()
-            .ok_or(MicError::NoDevice)?;
-        // Querying the mix format already activates and caches the WASAPI client.
-        let id = device.id().map_err(refusal)?;
-        let config = device.default_input_config().map_err(refusal)?;
+    fn find() -> Result<(Endpoint, SupportedStreamConfig), MicError> {
+        let default = cpal::default_host().default_input_device();
+        let endpoint = Endpoint::resolve(default).map_err(|e| match e.kind() {
+            cpal::ErrorKind::DeviceNotAvailable => MicError::NoDevice,
+            _ => refusal(e),
+        })?;
+        let config = endpoint.device.default_input_config().map_err(refusal)?;
         if supported(&config) {
-            Ok((device, id, config))
+            Ok((endpoint, config))
         } else {
             Err(MicError::Unsupported)
         }
@@ -238,18 +239,26 @@ impl Microphone {
     }
 
     fn prepare() -> Result<Self, MicError> {
-        let (device, id, config) = unless_denied(denied(), Self::find)?;
+        if denied() {
+            return Err(MicError::Denied);
+        }
+        let lost = Arc::default();
+        let watch = Watch::input(Arc::clone(&lost)).map_err(|_| MicError::Failed)?;
+        let (endpoint, config) = Self::find()?;
         let rate = config.sample_rate();
-        let capture =
-            Arc::new(Capture::new(rate, config.channels()).map_err(|_| MicError::Storage)?);
+        let capture = Arc::new(
+            Capture::monitored(rate, config.channels(), lost, Some(watch))
+                .map_err(|_| MicError::Storage)?,
+        );
+        let device = &endpoint.device;
         let stream = match config.sample_format() {
-            SampleFormat::U8 => build::<u8>(&device, &config, &capture),
-            SampleFormat::I16 => build::<i16>(&device, &config, &capture),
-            SampleFormat::I24 => build::<cpal::I24>(&device, &config, &capture),
-            SampleFormat::I32 => build::<i32>(&device, &config, &capture),
-            SampleFormat::I64 => build::<i64>(&device, &config, &capture),
-            SampleFormat::F32 => build::<f32>(&device, &config, &capture),
-            SampleFormat::F64 => build::<f64>(&device, &config, &capture),
+            SampleFormat::U8 => build::<u8>(device, &config, &capture),
+            SampleFormat::I16 => build::<i16>(device, &config, &capture),
+            SampleFormat::I24 => build::<cpal::I24>(device, &config, &capture),
+            SampleFormat::I32 => build::<i32>(device, &config, &capture),
+            SampleFormat::I64 => build::<i64>(device, &config, &capture),
+            SampleFormat::F32 => build::<f32>(device, &config, &capture),
+            SampleFormat::F64 => build::<f64>(device, &config, &capture),
             _ => return Err(MicError::Unsupported),
         }
         .map_err(refusal)?;
@@ -258,9 +267,7 @@ impl Microphone {
         if denied() {
             return Err(MicError::Denied);
         }
-        // CPAL registers its default-device monitor only after building the
-        // stream. The default handle resolves the current endpoint on each id().
-        if device.id().map_err(refusal)? != id {
+        if capture.dead() || !endpoint.current() {
             return Err(MicError::NoDevice);
         }
         let anchor = Anchor::sample(

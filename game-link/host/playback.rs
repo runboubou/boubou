@@ -11,6 +11,7 @@ use std::{
 #[cfg(windows)]
 use {
     crate::gaps::{Stats, Tail},
+    crate::host::endpoint::{Endpoint, Watch},
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::sync::{
         Arc, Mutex, MutexGuard,
@@ -170,6 +171,7 @@ fn fatal(kind: cpal::ErrorKind) -> bool {
 pub(in crate::host) struct Speaker {
     tail: Tail,
     _stream: cpal::Stream,
+    _watch: Watch,
     queue: Arc<Mutex<Queue>>,
     lost: Arc<AtomicBool>,
 }
@@ -177,15 +179,18 @@ pub(in crate::host) struct Speaker {
 #[cfg(windows)]
 impl Speaker {
     pub(in crate::host) fn open() -> Result<Self, PlaybackError> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or(PlaybackError::OutputUnavailable)?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let watch =
+            Watch::output(Arc::clone(&lost)).map_err(|_| PlaybackError::OutputUnavailable)?;
+        let endpoint = Endpoint::resolve(cpal::default_host().default_output_device())
+            .map_err(|_| PlaybackError::OutputUnavailable)?;
         let queue = Arc::new(Mutex::new(
             Queue::new().map_err(|_| PlaybackError::Storage)?,
         ));
-        let lost = Arc::new(AtomicBool::new(false));
         let (source, failed) = (Arc::clone(&queue), Arc::clone(&lost));
-        let stream = device
+        let changed = Arc::clone(&lost);
+        let stream = endpoint
+            .device
             .build_output_stream(
                 cpal::StreamConfig {
                     channels: 1,
@@ -193,9 +198,10 @@ impl Speaker {
                     buffer_size: cpal::BufferSize::Default,
                 },
                 move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| match source.lock() {
-                    Ok(mut queue) => queue.supply(pcm, Instant::now()),
-                    // Never panic on the audio thread.
-                    Err(_) => pcm.fill(0),
+                    Ok(mut queue) if !changed.load(Ordering::Acquire) => {
+                        queue.supply(pcm, Instant::now())
+                    }
+                    _ => pcm.fill(0),
                 },
                 move |error: cpal::Error| {
                     if fatal(error.kind()) {
@@ -205,12 +211,16 @@ impl Speaker {
                 None,
             )
             .map_err(|_| PlaybackError::OutputUnavailable)?;
+        if lost.load(Ordering::Acquire) || !endpoint.current() {
+            return Err(PlaybackError::OutputLost);
+        }
         stream
             .play()
             .map_err(|_| PlaybackError::OutputUnavailable)?;
         Ok(Self {
             tail: Tail::default(),
             _stream: stream,
+            _watch: watch,
             queue,
             lost,
         })
