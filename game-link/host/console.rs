@@ -1,8 +1,8 @@
 //! Windows input and playback for a Rust Game Link session.
 mod clock;
-pub(super) mod desktop_setup;
 mod desktop_speech;
 mod desktop_state;
+pub(super) mod desktop_status;
 pub(super) mod desktop_trouble;
 #[cfg(windows)]
 mod game;
@@ -16,11 +16,11 @@ mod packets;
 #[cfg(windows)]
 pub use crate::session::{Action, Status, run};
 #[cfg(windows)]
-pub use desktop_setup::{Action as SetupAction, Bar, Page, Setup};
+pub use desktop_state::{SILENT, shorten};
 #[cfg(windows)]
-pub use desktop_state::{SILENT, State, Switch, shorten};
+pub use desktop_status::{Setup, State, Switch, Trouble};
 #[cfg(windows)]
-pub use desktop_trouble::{ATTENTION, Trouble, VoiceOff};
+pub use desktop_trouble::VoiceOff;
 #[cfg(windows)]
 pub(crate) use game::{Audio, Input};
 #[cfg(windows)]

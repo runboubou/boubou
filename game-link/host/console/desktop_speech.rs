@@ -3,7 +3,7 @@
 //! tells the menu why a game that would get voice has none.
 
 use super::super::turn::Talk;
-use super::desktop_state::Switch;
+use super::desktop_status::Switch;
 use super::desktop_trouble::VoiceOff;
 use super::key::front::{Approvals, Grant};
 use super::key::{self, Link};

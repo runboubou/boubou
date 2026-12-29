@@ -7,6 +7,7 @@ mod pause;
 mod startup;
 mod tray;
 mod uninstall;
+mod view;
 mod voice;
 mod window;
 

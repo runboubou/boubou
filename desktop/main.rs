@@ -8,6 +8,9 @@ mod attempts;
 mod data;
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(test, unix)))]
 mod macos;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/view.rs"]
+mod view;
 #[cfg(windows)]
 mod windows;
 

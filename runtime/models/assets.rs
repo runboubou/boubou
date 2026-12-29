@@ -272,7 +272,7 @@ fn abandonable<T: Send + 'static>(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoSpace(u64);
 
 impl std::fmt::Display for NoSpace {
@@ -286,6 +286,13 @@ impl std::fmt::Display for NoSpace {
 }
 
 impl std::error::Error for NoSpace {}
+
+#[cfg(feature = "test-support")]
+impl NoSpace {
+    pub fn fixture(missing: u64) -> Self {
+        Self(missing)
+    }
+}
 
 pub(super) fn check_space(dir: &Path, needed: u64) -> Result<()> {
     let missing = needed.saturating_sub(fs2::available_space(dir)?);

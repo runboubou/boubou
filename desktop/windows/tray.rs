@@ -6,13 +6,14 @@ use super::{
     owner::{CLASS, LEAVE, LEAVING},
     pause,
     startup::{self, Keys, Startup},
+    view::{self, ATTENTION, Action as SetupAction},
     voice, window,
 };
 use boubou_game_link::{
     reports_folder,
     windows::{
-        ATTENTION, Action, Approvals, RESERVED, SILENT, Setup, SetupAction, State, Status, Switch,
-        Trouble, VoiceOff, shorten,
+        Action, Approvals, RESERVED, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff,
+        shorten,
     },
 };
 use std::{
@@ -81,6 +82,10 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// While the menu is open, its loop still dispatches messages; a second request does nothing.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+// The native menu and window tests exercise the same process-wide state.
+#[cfg(test)]
+pub(super) static TEST_UI: Mutex<()> = Mutex::new(());
+
 /// Why games get no answer. Any thread may set it, and the menu reads it each time it opens.
 /// Clearing it starts the next attempt.
 pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
@@ -107,7 +112,9 @@ pub(super) fn send(action: Action) {
 
 pub(super) fn show(status: Status) {
     let setup = match status {
-        Status::Attention(_) => return explain(Trouble::Model),
+        Status::DiskSpace(_) => return explain(Trouble::DiskSpace),
+        Status::Interrupted => return explain(Trouble::Interrupted),
+        Status::ModelFailed => return explain(Trouble::Model),
         Status::Standby => Setup::Standby,
         Status::Checking => Setup::Checking,
         Status::Download(done, total) => Setup::Downloading { done, total },
@@ -119,7 +126,12 @@ pub(super) fn show(status: Status) {
     TROUBLE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take_if(|t| *t == Trouble::Model);
+        .take_if(|t| {
+            matches!(
+                t,
+                Trouble::Model | Trouble::DiskSpace | Trouble::Interrupted
+            )
+        });
     *SETUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(setup);
 }
 
@@ -321,7 +333,7 @@ unsafe fn fill(
             (Some(_), ..) => format!("BouBou\t{ATTENTION}"),
             (None, Some(State::Preparing), _) => "BouBou\tPreparing".into(),
             (None, Some(State::Connected(..)), _) => "BouBou\tConnected".into(),
-            (None, None, Some(setup)) => format!("BouBou\t{}", setup.name()),
+            (None, None, Some(setup)) => format!("BouBou\t{}", view::name(setup)),
             (None, None, None) => "BouBou".into(),
         };
         let say = |lines: &[&str]| {
@@ -332,16 +344,17 @@ unsafe fn fill(
         };
         say(&[&name]);
         if let Some(trouble) = trouble {
-            say(&[trouble.cause(), trouble.advice()]);
-            if let Some(retry) = trouble.retry() {
+            let (cause, advice) = view::guidance(trouble);
+            say(&[cause, advice]);
+            if let Some(retry) = view::retry(trouble) {
                 AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide(retry).as_ptr());
             }
         } else {
             if let (None, Some(setup)) = (state, setup) {
-                if let Some(line) = setup.line() {
+                if let Some(line) = view::line(setup) {
                     say(&[&line]);
                 }
-                if let Some((action, label)) = setup.action() {
+                if let Some((action, label)) = view::action(setup) {
                     let id = if action == SetupAction::Pause {
                         PAUSE
                     } else {
@@ -716,6 +729,59 @@ mod tests {
 
     fn row(text: &str, id: usize) -> (String, usize) {
         (text.to_owned(), id)
+    }
+
+    #[test]
+    fn session_recovery_is_shared_by_the_menu_and_setup_window() {
+        let _ui = TEST_UI.lock().unwrap();
+        let problem = || *TROUBLE.lock().unwrap();
+        let setup = || *SETUP.lock().unwrap();
+        let space = boubou_runtime::assets::NoSpace::fixture(1_000_001);
+        for (status, expected) in [
+            (Status::DiskSpace(Some(space)), Trouble::DiskSpace),
+            (Status::DiskSpace(None), Trouble::DiskSpace),
+            (Status::ModelFailed, Trouble::Model),
+            (Status::Interrupted, Trouble::Interrupted),
+        ] {
+            show(status);
+            assert_eq!(problem(), Some(expected));
+            let (cause, advice) = view::guidance(expected);
+            let rows = rows_of(problem(), setup(), None, None);
+            assert_eq!(
+                &rows[1..4],
+                &[row(cause, 0), row(advice, 0), row("Try again", TRY_AGAIN)]
+            );
+            let page = view::Page::new(problem(), setup(), None);
+            assert_eq!(page.detail, format!("{cause}\n{advice}"));
+            assert_eq!(page.action, Some((SetupAction::TryAgain, "Try again")));
+
+            // A newly selected session can recover even without a click.
+            show(Status::Checking);
+            assert_eq!(problem(), None);
+            assert_eq!(setup(), Some(Setup::Checking));
+            show(Status::WaitingForMemory);
+            assert_eq!(problem(), None);
+            assert_eq!(setup(), Some(Setup::WaitingForMemory));
+            show(Status::Ready);
+            assert_eq!(setup(), Some(Setup::Ready));
+        }
+        show(Status::DiskSpace(None));
+        act(SetupAction::TryAgain);
+        assert_eq!(problem(), None);
+        show(Status::Interrupted);
+        show(Status::Connected("Game".into()));
+        RESERVED.store(true, Ordering::Release);
+        // SAFETY: a reserved game declines LEAVE without using the window.
+        assert_eq!(unsafe { procedure(ptr::null_mut(), LEAVE, 0, 0) }, 0);
+        RESERVED.store(false, Ordering::Release);
+
+        for cause in [Trouble::Options, Trouble::VoiceProgram, Trouble::Failed] {
+            explain(cause);
+            show(Status::Checking);
+            assert_eq!(problem(), Some(cause));
+        }
+        *TROUBLE.lock().unwrap() = None;
+        *SETUP.lock().unwrap() = None;
     }
 
     #[test]

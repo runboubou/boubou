@@ -14,12 +14,15 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use boubou_runtime::{
-    Runtime, check_cancel,
+    Runtime,
+    assets::NoSpace,
+    check_cancel,
     models::catalog::Selection,
     realtime::{AssetAccess, Session},
     workers::{InferenceError, pool::Unavailable},
 };
 use std::{
+    io,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -46,7 +49,9 @@ pub enum Status {
     Ready,
     Loading,
     Connected(String),
-    Attention(String),
+    DiskSpace(Option<NoSpace>),
+    ModelFailed,
+    Interrupted,
     Removed,
 }
 
@@ -194,9 +199,8 @@ pub fn run(
                     game.reset();
                     input = Default::default();
                     live = None;
-                    let status = Status::Attention("The conversation stopped. Try again.".into());
-                    show(status.clone());
-                    previous = Some(status);
+                    show(Status::Interrupted);
+                    previous = Some(Status::Interrupted);
                 }
                 Ok(())
             })?;
@@ -251,19 +255,7 @@ pub fn run(
                                     Waiting::Failed
                                 },
                             );
-                            let message = if let Some(space) =
-                                error.downcast_ref::<boubou_runtime::assets::NoSpace>()
-                            {
-                                space.to_string()
-                            } else if error
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
-                            {
-                                "Free up disk space, then try again.".into()
-                            } else {
-                                "Could not prepare the selected models. Try again.".into()
-                            };
-                            let status = Status::Attention(message);
+                            let status = preparation_failure(&error);
                             show(status.clone());
                             previous = Some(status);
                         }
@@ -292,7 +284,10 @@ pub fn run(
                     } else {
                         progress
                     }
-                } else if let Some(status @ Status::Attention(_)) = &previous {
+                } else if let Some(
+                    status @ (Status::DiskSpace(_) | Status::ModelFailed | Status::Interrupted),
+                ) = &previous
+                {
                     status.clone()
                 } else if ready {
                     Status::Ready
@@ -307,6 +302,20 @@ pub fn run(
             thread::sleep(Duration::from_millis(if live.is_some() { 10 } else { 80 }));
         }
     })
+}
+
+fn preparation_failure(error: &anyhow::Error) -> Status {
+    if let Some(space) = error.chain().find_map(|e| e.downcast_ref::<NoSpace>()) {
+        Status::DiskSpace(Some(*space))
+    } else if error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<io::Error>())
+        .any(|e| e.kind() == io::ErrorKind::StorageFull)
+    {
+        Status::DiskSpace(None)
+    } else {
+        Status::ModelFailed
+    }
 }
 
 fn open(
@@ -358,5 +367,33 @@ fn open(
             thread::sleep(Duration::from_millis(100));
         }
         refresh.set(Instant::now() + Duration::from_millis(80));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn preparation_failures_keep_their_cause_through_context() {
+        let space = NoSpace::fixture(2_000_000);
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        for (error, expected) in [
+            (anyhow!(space), Status::DiskSpace(Some(space))),
+            (anyhow!(full()), Status::DiskSpace(None)),
+            (
+                anyhow!(io::Error::from(io::ErrorKind::NotFound)),
+                Status::ModelFailed,
+            ),
+            // Display text is never evidence of the cause.
+            (anyhow!(space.to_string()), Status::ModelFailed),
+        ] {
+            assert!(preparation_failure(&error) == expected, "{error:#}");
+            let wrapped = error
+                .context(InferenceError::MissingFiles)
+                .context("Cannot prepare the model");
+            assert!(preparation_failure(&wrapped) == expected, "{wrapped:#}");
+        }
     }
 }
