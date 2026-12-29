@@ -214,23 +214,6 @@ fn speech(pcm: &[i16], model: &str, cancelled: impl Fn() -> bool) -> Vec<Vec<f32
     windows
 }
 
-#[test]
-fn tiny_splits_earlier_without_losing_or_repeating_samples() {
-    // One second of harmonics, half a second of silence, repeated for 21 s.
-    let mut burst: Vec<i16> = (0..16_000).map(|i| (i % 150 - 75) * 80).collect();
-    burst.resize(24_000, 0);
-    let pcm = burst.repeat(14);
-    let base = speech(&pcm, "base", || false);
-    let tiny = speech(&pcm, "tiny", || false);
-    assert_eq!(base.len(), 1);
-    assert_eq!(tiny.len(), 2);
-    assert!(tiny.iter().flatten().eq(&base[0]));
-    let mut sustained = burst[..16_000].repeat(18);
-    sustained.extend([0; 8_000]);
-    sustained.extend(burst);
-    assert_eq!(speech(&sustained, "tiny", || false).len(), 1);
-}
-
 // use_gpu is advisory. This worker owns one model and one state at a time.
 // ggml Metal reports the process's MTLDevice.currentAllocatedSize as total - free.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -245,39 +228,61 @@ fn metal_bytes() -> Result<usize> {
     }
 }
 
-#[test]
-#[ignore = "requires BOUBOU_TEST_WHISPER_BASE"]
-fn readiness_requires_complete_weights_and_the_advertised_vocabulary() -> Result<()> {
-    let mut base = std::fs::read(std::env::var("BOUBOU_TEST_WHISPER_BASE")?)?;
-    Recognizer::load(&base, 99)?;
-    assert!(Recognizer::load(&base, 100).is_err());
-    assert!(Recognizer::load(&base[..base.len() - 1], 99).is_err());
-    // Preserve the GGML dimensions but omit the filters, vocabulary and tensors.
-    let mut empty = base[..48].to_vec();
-    empty.extend_from_slice(&[0; 12]);
-    assert!(Recognizer::load(&empty, 99).is_err());
-    base[48..56].rotate_left(4); // Transposed filters occupy the same bytes.
-    assert!(Recognizer::load(&base, 99).is_err());
-    base[48..56].rotate_left(4);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Base's 14-word header and 80 × 201 filters precede the vocabulary.
-    // Remove the first word and lower the count so the tensor spans still fit.
-    let vocab = (14 + 80 * 201) * 4;
-    let words = complete_ggml(&base).unwrap() - 1;
-    assert_eq!(&base[vocab + 4..vocab + 9], b"\x01\0\0\0!");
-    base.splice(vocab..vocab + 9, (words as u32).to_le_bytes());
-    assert_eq!(complete_ggml(&base), Some(words));
-    assert!(Recognizer::load(&base, 99).is_err());
-    Ok(())
-}
+    #[test]
+    fn tiny_splits_earlier_without_losing_or_repeating_samples() {
+        // One second of harmonics, half a second of silence, repeated for 21 s.
+        let mut burst: Vec<i16> = (0..16_000).map(|i| (i % 150 - 75) * 80).collect();
+        burst.resize(24_000, 0);
+        let pcm = burst.repeat(14);
+        let base = speech(&pcm, "base", || false);
+        let tiny = speech(&pcm, "tiny", || false);
+        assert_eq!(base.len(), 1);
+        assert_eq!(tiny.len(), 2);
+        assert!(tiny.iter().flatten().eq(&base[0]));
+        let mut sustained = burst[..16_000].repeat(18);
+        sustained.extend([0; 8_000]);
+        sustained.extend(burst);
+        assert_eq!(speech(&sustained, "tiny", || false).len(), 1);
+    }
 
-#[test]
-#[ignore = "requires BOUBOU_TEST_WHISPER_BASE"]
-fn readiness_rejects_a_repeated_tensor_of_the_same_shape() -> Result<()> {
-    let mut base = std::fs::read(std::env::var("BOUBOU_TEST_WHISPER_BASE")?)?;
-    let value = b"decoder.blocks.0.attn.value.weight";
-    let start = base.windows(value.len()).position(|s| s == value).unwrap();
-    base[start..start + value.len()].copy_from_slice(b"decoder.blocks.0.attn.query.weight");
-    assert!(complete_ggml(&base).is_none());
-    Ok(())
+    #[test]
+    #[ignore = "requires BOUBOU_TEST_WHISPER_BASE"]
+    fn readiness_requires_complete_weights_and_the_advertised_vocabulary() -> Result<()> {
+        let mut base = std::fs::read(std::env::var("BOUBOU_TEST_WHISPER_BASE")?)?;
+        Recognizer::load(&base, 99)?;
+        assert!(Recognizer::load(&base, 100).is_err());
+        assert!(Recognizer::load(&base[..base.len() - 1], 99).is_err());
+        // Preserve the GGML dimensions but omit the filters, vocabulary and tensors.
+        let mut empty = base[..48].to_vec();
+        empty.extend_from_slice(&[0; 12]);
+        assert!(Recognizer::load(&empty, 99).is_err());
+        base[48..56].rotate_left(4); // Transposed filters occupy the same bytes.
+        assert!(Recognizer::load(&base, 99).is_err());
+        base[48..56].rotate_left(4);
+
+        // Base's 14-word header and 80 × 201 filters precede the vocabulary.
+        // Remove the first word and lower the count so the tensor spans still fit.
+        let vocab = (14 + 80 * 201) * 4;
+        let words = complete_ggml(&base).unwrap() - 1;
+        assert_eq!(&base[vocab + 4..vocab + 9], b"\x01\0\0\0!");
+        base.splice(vocab..vocab + 9, (words as u32).to_le_bytes());
+        assert_eq!(complete_ggml(&base), Some(words));
+        assert!(Recognizer::load(&base, 99).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BOUBOU_TEST_WHISPER_BASE"]
+    fn readiness_rejects_a_repeated_tensor_of_the_same_shape() -> Result<()> {
+        let mut base = std::fs::read(std::env::var("BOUBOU_TEST_WHISPER_BASE")?)?;
+        let value = b"decoder.blocks.0.attn.value.weight";
+        let start = base.windows(value.len()).position(|s| s == value).unwrap();
+        base[start..start + value.len()].copy_from_slice(b"decoder.blocks.0.attn.query.weight");
+        assert!(complete_ggml(&base).is_none());
+        Ok(())
+    }
 }
