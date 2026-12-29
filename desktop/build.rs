@@ -37,6 +37,7 @@ fn main() {
         }
     }
     if system == "macos" {
+        println!("cargo:rerun-if-changed=macos/menu_icon.h");
         // Only the review example links its AppKit views. Clang accepts the source directly.
         let preview = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets it"))
             .join("examples/menu/menu.m");

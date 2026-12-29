@@ -51,7 +51,7 @@ mod menu {
     };
 
     unsafe extern "C" {
-        fn bou_run();
+        fn bou_run(svg: *const u8, length: usize);
         fn bou_update(state: *const c_char, detail: *const c_char, done: u64, total: u64);
     }
 
@@ -177,8 +177,9 @@ mod menu {
     }
 
     pub fn main() -> ExitCode {
-        // SAFETY: called once, on the process's main thread.
-        unsafe { bou_run() };
+        let icon = include_bytes!("MenuTemplate.svg");
+        // SAFETY: called on the main thread with the complete static image.
+        unsafe { bou_run(icon.as_ptr(), icon.len()) };
         ExitCode::SUCCESS
     }
 

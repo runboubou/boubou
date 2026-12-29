@@ -3,7 +3,7 @@ use super::{Kind, Preview};
 use std::ffi::{CString, c_char, c_int, c_void};
 
 unsafe extern "C" {
-    fn preview_run(context: *mut c_void, icon: *const c_char);
+    fn preview_run(context: *mut c_void, svg: *const u8, length: usize);
     fn preview_row(
         view: *mut c_void,
         kind: c_int,
@@ -16,9 +16,9 @@ unsafe extern "C" {
 }
 
 pub(super) fn run(mut app: Preview) {
-    let icon = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/windows/boubou.ico")).unwrap();
-    // SAFETY: main thread, both arguments outlive the synchronous AppKit loop.
-    unsafe { preview_run((&raw mut app).cast(), icon.as_ptr()) }
+    let icon = include_bytes!("../../macos/MenuTemplate.svg");
+    // SAFETY: main thread, the preview and static image outlive the AppKit loop.
+    unsafe { preview_run((&raw mut app).cast(), icon.as_ptr(), icon.len()) }
 }
 
 #[unsafe(no_mangle)]

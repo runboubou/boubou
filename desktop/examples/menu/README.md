@@ -7,7 +7,7 @@ cargo run --locked -p boubou-desktop --example menu
 cargo run --locked -p boubou-desktop --example menu -- storage
 ```
 
-The example opens a separate menu bar or tray icon called **BouBou Menu Preview**. Quit from its menu. The shipping app and its setup flow are unchanged.
+The example opens a separate menu bar or tray icon called **BouBou Menu Preview**. Quit from its menu. The example and the desktop share the same icon on each platform. AppKit tints the macOS toucan to match the menu bar. Windows loads the color icon at the system size.
 
 The example uses sample data. Buttons change only that process. They never start a server, access the microphone, remove files, change startup settings or apply updates. The developer link in the browser reference opens the docs. The native preview shows the destination.
 

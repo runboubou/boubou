@@ -1,9 +1,10 @@
 #import <AppKit/AppKit.h>
+#import "../../macos/menu_icon.h"
 #include <stdbool.h>
 
 extern void preview_render(void *context, void *view);
 extern bool preview_activate(void *context, int action);
-void preview_run(void *context, const char *icon_path);
+void preview_run(void *context, const void *svg, size_t length);
 void preview_row(void *view, int kind, const char *title, const char *detail, int value, bool paused, int action);
 
 enum { KindHeader, KindConnected, KindActive, KindTransfer, KindText, KindItem, KindMore,
@@ -156,7 +157,7 @@ static NSStackView *Column(NSArray<NSView *> *views) {
 @end
 
 @implementation PreviewMenu
-- (instancetype)initWithContext:(void *)context icon:(NSString *)path {
+- (instancetype)initWithContext:(void *)context icon:(NSImage *)icon {
     if (!(self = [super init])) return nil;
     _context = context;
     _buttons = [NSMutableArray array];
@@ -186,8 +187,6 @@ static NSStackView *Column(NSArray<NSView *> *views) {
     _popover.contentViewController.view = scroll;
 
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *icon = [[NSImage alloc] initWithContentsOfFile:path] ?: Symbol(@"bird");
-    icon.size = NSMakeSize(18, 18);
     NSStatusBarButton *button = _item.button;
     button.image = icon;
     button.accessibilityLabel = @"BouBou Menu Preview";
@@ -416,11 +415,11 @@ void preview_row(void *view, int kind, const char *title, const char *detail, in
     [row.widthAnchor constraintEqualToAnchor:menu.rows.widthAnchor].active = YES;
 }
 
-void preview_run(void *context, const char *icon_path) {
+void preview_run(void *context, const void *svg, size_t length) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        PreviewMenu *menu = [[PreviewMenu alloc] initWithContext:context icon:String(icon_path)];
+        PreviewMenu *menu = [[PreviewMenu alloc] initWithContext:context icon:BouBouMenuIcon(svg, length)];
         app.delegate = menu;
         [app run];
         menu.stopped = YES;

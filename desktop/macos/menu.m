@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <sys/sysctl.h>
+#import "menu_icon.h"
 
 extern void bou_start(bool paused);
 extern void bou_action(unsigned char command);
@@ -26,6 +27,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 }
 
 @interface BouBou : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property(nonatomic, strong) NSImage *menuIcon;
 @end
 
 @implementation BouBou {
@@ -48,9 +50,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
                   [folder isEqual:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]])
                   && [fm isWritableFileAtPath:folder] && [fm isWritableFileAtPath:url.path];
     _icon = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *bird = [[NSImage alloc] initWithContentsOfURL:[bundle URLForResource:@"Menu" withExtension:@"ico"]];
-    bird.size = NSMakeSize(17, 17);
-    _icon.button.image = bird ?: NSApp.applicationIconImage;
+    _icon.button.image = self.menuIcon;
     [_icon.button setAccessibilityLabel:@"BouBou menu"];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BouBou"];
     menu.minimumWidth = 260;
@@ -322,13 +322,14 @@ void bou_update(const char *state, const char *detail, uint64_t done, uint64_t t
     }
 }
 
-void bou_run(void) {
+void bou_run(const void *svg, size_t length) {
     @autoreleasepool {
         // CLI diagnostics can include conversation text. The desktop never forwards it to Console.
         freopen("/dev/null", "w", stdout);
         freopen("/dev/null", "w", stderr);
         NSApplication *application = NSApplication.sharedApplication;
         BouBou *delegate = [BouBou new];
+        delegate.menuIcon = BouBouMenuIcon(svg, length);
         application.delegate = delegate;
         [application run];
         application.delegate = nil;
