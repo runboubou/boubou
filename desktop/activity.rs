@@ -4,16 +4,21 @@ use boubou_runtime::activity::{Activity as Host, Command, Listener, Phase, Snaps
 
 /// An expired prompt goes back to the current menu. A quit that raced new
 /// activity must still ask for confirmation.
-pub fn current(rows: &[Row], action: Action) -> Action {
+pub fn current(rows: &[Row], action: Action) -> Option<Action> {
     let offered = |a| rows.iter().any(|row| row.action == Some(a));
     if offered(action) {
-        action
+        Some(action)
     } else if (action == Action::Quit && offered(Action::Show(Page::Quit)))
         || (action == Action::Show(Page::Quit) && offered(Action::Quit))
     {
-        Action::Show(Page::Quit)
+        Some(Action::Show(Page::Quit))
+    } else if matches!(
+        action,
+        Action::Show(Page::Consent(_) | Page::Cancel(_)) | Action::Download(_) | Action::Cancel(_)
+    ) {
+        Some(Action::Show(Page::Home))
     } else {
-        Action::Show(Page::Home)
+        None
     }
 }
 
@@ -186,7 +191,10 @@ mod tests {
             remaining.last().unwrap().action,
             Some(Action::Show(Page::Quit))
         );
-        assert_eq!(current(&remaining, Action::Quit), Action::Show(Page::Quit));
+        assert_eq!(
+            current(&remaining, Action::Quit),
+            Some(Action::Show(Page::Quit))
+        );
         drop(writing);
         assert_eq!(rows()[2].kind, Kind::Text);
         drop(call);
@@ -233,13 +241,13 @@ mod tests {
             1
         );
         game.retire();
-        assert_eq!(current(&rows(), pause), Action::Show(Page::Home));
+        assert_eq!(current(&rows(), pause), None);
         assert_eq!(
             current(
                 &menu(host.snapshot(), Page::More, false, None).rows(),
                 cancel
             ),
-            Action::Show(Page::Home)
+            Some(Action::Show(Page::Home))
         );
         host.set_listener(Listener::Failed);
         assert_eq!(rows()[0].detail, "Offline");

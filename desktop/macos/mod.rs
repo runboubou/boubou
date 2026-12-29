@@ -189,7 +189,9 @@ mod menu {
         }
 
         fn activate(&mut self, action: Action) {
-            let action = crate::activity::current(&self.rows(), action);
+            let Some(action) = crate::activity::current(&self.rows(), action) else {
+                return;
+            };
             if crate::activity::control(&self.activity, &mut self.page, action) {
                 return;
             }

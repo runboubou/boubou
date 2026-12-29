@@ -56,6 +56,16 @@ static void Highlight(NSView *view) {
 
 @implementation ActionRow
 - (NSView *)hitTest:(NSPoint)point { return [super hitTest:point] ? self : nil; }
+- (void)mouseUp:(NSEvent *)event {
+    // A drag from the menu bar ends here without a button mouseDown.
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!NSPointInRect(point, self.bounds)) return;
+    NSMenuItem *item = self.enclosingMenuItem;
+    // AppKit dismisses the menu at the end of the drag, before navigation.
+    [NSRunLoop.mainRunLoop performBlock:^{
+        if (item.menu) [NSApp sendAction:item.action to:item.target from:item];
+    }];
+}
 - (void)keyDown:(NSEvent *)event {
     if (Activates(event)) {
         if (!event.isARepeat) [self performClick:nil];

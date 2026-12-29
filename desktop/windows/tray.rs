@@ -443,7 +443,9 @@ impl App for Desktop {
     }
 
     fn activate(&mut self, action: Choice) {
-        let action = crate::activity::current(&self.rows(), action);
+        let Some(action) = crate::activity::current(&self.rows(), action) else {
+            return;
+        };
         if crate::activity::control(activity(), &mut self.page, action) {
             return;
         }
@@ -958,6 +960,7 @@ mod tests {
             );
             connect("com.example.another", on, false);
             menu.activate(Choice::Voice);
+            assert_eq!(menu.page, Page::More);
             assert!(!menu.closed());
             menu.voice = connect("com.example.reader", on, true);
             assert!(
