@@ -33,14 +33,17 @@ return function(models, action)
         local paused = not player or player:isDead() or isGamePaused()
         local down, stop = isKeyDown(actionKey), isKeyDown(stopKey)
         if stop and not stopped then link.stop() end
+        -- Consume the edge before a callback can throw.
+        local tap = released and down
+        released, stopped = false, stop
         local key = not stop and not changed and talk or nil
         local _, err = link.tick(getTimestampMs(), paused, key, down, remember)
         local state = link.state
         local enabled = state.ready and not paused and not stop
-        if action and enabled and released and down then
+        if action and enabled and tap then
             _, err = action(link, target)
         end
-        released, stopped = enabled and not down, stop
+        released = enabled and not down
 
         if player and player == getPlayer() and not player:isDead() then
             local status = state.code or state.status

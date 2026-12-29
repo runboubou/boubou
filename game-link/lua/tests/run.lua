@@ -850,6 +850,18 @@ local function recipients()
     interrupted.player = player()
     interrupted:tick()
     assert(interrupted.player.note == "ready")
+    interrupted:keys(false)
+    interrupted:keys(true)
+    interrupted:keys(false)
+    interrupted.stop, interrupted.down = true, true
+    assert(not pcall(interrupted.send, interrupted, interrupted.ready, {
+        { seq = 3, request = 2, type = "playback" }
+    }, 2))
+    interrupted:keys(true)
+    assert(#interrupted:app().records == 0)
+    interrupted:keys(false)
+    interrupted:keys(true)
+    assert(#interrupted:app().records == 1)
 
     for _, privateFirst in ipairs({ false, true }) do
         local b = example("llm")
