@@ -434,9 +434,10 @@ fn rebuild(hwnd: HWND, state: &State, lines: Vec<Row>, keep: bool) -> io::Result
         scroll_to(hwnd, state, if keep || kept.is_some() { scroll } else { 0 });
         InvalidateRect(hwnd, null(), 1);
 
-        let target = kept
-            .or(buttons.first())
-            .map_or(null_mut(), |(_, window)| *window);
+        // Only navigation chooses a new default. A vanished operation must
+        // not hand the next Enter to another app.
+        let target = if keep { kept } else { kept.or(buttons.first()) };
+        let target = target.map_or(null_mut(), |(_, window)| *window);
         state.focus.set(target);
         if GetActiveWindow() == hwnd {
             SetFocus(if target.is_null() { hwnd } else { target });
@@ -1121,6 +1122,17 @@ mod tests {
             assert!(back(window, state));
             assert!(state.lines.borrow().iter().any(|r| r.kind == Kind::More));
             assert!(!back(window, state));
+
+            // A refresh must not point Enter at a different download.
+            let downloads = |ids: &[u64]| {
+                ids.iter()
+                    .map(|&id| Row::item("Pause", Action::Pause(id)))
+                    .collect()
+            };
+            rebuild(window, state, downloads(&[1, 2]), false)?;
+            assert_eq!(state.focus.get(), button(window, state, Action::Pause(1)));
+            rebuild(window, state, downloads(&[2]), true)?;
+            assert!(state.focus.get().is_null());
             Ok(())
         })
         .unwrap();

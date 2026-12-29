@@ -242,7 +242,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 - (void)menuWillOpen:(NSMenu *)menu {
     self.tracking = YES;
     if (self.preview) return;
-    self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
+    self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
         if (!NSEvent.pressedMouseButtons && !self.root.highlightedItem.submenu) [self refresh];
     }];
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSEventTrackingRunLoopMode];
@@ -405,7 +405,10 @@ void bou_toggle_login(void) {
     if (service.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
     else if (service.status == SMAppServiceStatusEnabled) [service unregisterAndReturnError:&error];
     else [service registerAndReturnError:&error];
-    if (error) [[NSAlert alertWithError:error] runModal];
+    // The alert starts a nested event loop. Finish the Rust action first.
+    if (error) dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSAlert alertWithError:error] runModal];
+    });
 }
 
 
