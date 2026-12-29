@@ -225,7 +225,7 @@ fn startup_failure_reports_the_failed_stage_after_upgrade_without_a_session() ->
         Some("missing_files" | "runner_unavailable")
     ));
     let activity = door.desk.upgrade().unwrap().runtime.activity.clone();
-    assert!(activity.snapshot().entries.iter().all(|e| !e.connected));
+    assert!(activity.snapshot().entries.is_empty());
     assert!(matches!(page.read()?, Message::Close(Some(frame)) if frame.code == CloseCode::Error));
     drop((page, door));
     fs::remove_dir_all(cache)?;

@@ -102,11 +102,11 @@ impl Request<'_, '_> {
             })?;
             if let Err(code) = preparing(&mut page, &mut early, closing, || load.is_finished()) {
                 cancelled.store(true, Ordering::Release);
+                // A failed opening stays protected during teardown, without a row.
+                operation.retire();
                 if let Some(code) = code {
                     let _ = leave(&mut page, self.socket, code);
                 }
-                // The load may still be stopping. It stays protected without a row.
-                operation.retire();
                 return Ok(None);
             }
             load.join()
@@ -118,6 +118,7 @@ impl Request<'_, '_> {
             Ok(Some(session)) => session,
             Ok(None) => return Ok(()),
             Err(error) => {
+                operation.retire();
                 let (_, detail) = self.problem(&error);
                 sent(page.send(error_event(detail)))?;
                 return leave(&mut page, self.socket, CloseCode::Error);
@@ -266,25 +267,29 @@ fn exchange<S: Read + Write>(
             operation.set_connected(true);
         }
         let drained = ready && outgoing.is_empty();
-        let mut active = delivering && !drained;
+        if delivering && drained {
+            operation.set_active(false);
+            delivering = false;
+        }
         match next(drained) {
             Ok(Some(event)) => {
-                active |= matches!(
-                    event.kind,
-                    Output::Transcript { .. }
-                        | Output::Delta { .. }
-                        | Output::Audio { .. }
-                        | Output::Done { .. }
-                );
+                if !delivering
+                    && matches!(
+                        event.kind,
+                        Output::Transcript { .. }
+                            | Output::Delta { .. }
+                            | Output::Audio { .. }
+                            | Output::Done { .. }
+                    )
+                {
+                    operation.set_active(true);
+                    delivering = true;
+                }
                 encode(event, &mut outgoing);
                 idle = false;
             }
             Ok(None) => {}
             Err(_) => return Some(CloseCode::Error),
-        }
-        if active != delivering {
-            delivering = active;
-            operation.set_active(active);
         }
         if ready && let Some(message) = outgoing.pop_front() {
             sent(page.send(message)).ok()?;

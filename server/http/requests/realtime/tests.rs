@@ -419,68 +419,62 @@ fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
 }
 
 #[test]
-fn a_conversation_connects_after_its_opening_leaves_and_is_active_only_while_delivering() {
-    let activity = Activity::default();
-    let operation = operation(&activity);
-    let state = || {
-        let entries = activity.snapshot().entries;
-        (entries[0].connected, entries[0].active)
-    };
-    let until = |expected: (bool, bool)| {
-        let deadline = Instant::now() + WAIT;
-        while state() != expected {
-            assert!(Instant::now() < deadline, "Never reached {expected:?}");
-            thread::sleep(Duration::from_millis(1));
+fn readiness_and_activity_follow_the_opening_and_result_flushes() {
+    // A loopback socket can accept even a multi-megabyte frame in one write on Windows.
+    struct Sink<'a>(&'a std::cell::Cell<bool>);
+    impl Read for Sink<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
         }
-    };
-    let (client, far) = sockets();
-    // Fixed buffers hold neither message below, yet drain one well before STALLED.
-    socket2::SockRef::from(client.get_ref())
-        .set_recv_buffer_size(256 << 10)
-        .unwrap();
-    socket2::SockRef::from(&far)
-        .set_send_buffer_size(256 << 10)
-        .unwrap();
-    let (notify, stalled) = mpsc::sync_channel(1);
-    let (send, events) = mpsc::channel();
-    let operation = &operation;
-    thread::scope(|scope| {
-        // Dropping the client on a failed assertion also ends the exchange.
-        let mut client = client;
-        let serve = scope.spawn(move || {
-            let mut page = page(far, Vec::new());
-            // This stands in for a session.created that cannot leave at once.
-            let opening = Message::Text("x".repeat(3 << 20).into());
-            assert!(!sent(page.send(opening)).unwrap());
-            exchange(
-                &mut page,
-                VecDeque::new(),
-                true,
-                &AtomicBool::new(false),
-                operation,
-                |_| Ok(()),
-                |ready| {
-                    if !ready {
-                        let _ = notify.try_send(());
-                        return Ok(None);
-                    }
-                    Ok(events.try_recv().ok())
-                },
-            )
-        });
-        stalled.recv_timeout(WAIT).unwrap();
-        assert_eq!(state(), (false, false));
-        client.read().unwrap();
-        until((true, false));
-
-        send.send(audio(vec![0; 1_000_000])).unwrap();
-        until((true, true));
-        assert_eq!(hear(&mut client)["type"], "response.output_audio.delta");
-        until((true, false));
-        client.close(None).unwrap();
-        drop(client);
-        assert_eq!(serve.join().unwrap(), None);
-    });
+    }
+    impl Write for Sink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.get() {
+                Err(ErrorKind::WouldBlock.into())
+            } else {
+                Ok(bytes.len())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let blocked = std::cell::Cell::new(true);
+    let mut page = page(Sink(&blocked), Vec::new());
+    assert!(!sent(page.send(Message::text("opening"))).unwrap());
+    let activity = Activity::default();
+    let closing = AtomicBool::new(false);
+    let mut observations = Vec::new();
+    exchange(
+        &mut page,
+        VecDeque::new(),
+        true,
+        &closing,
+        &operation(&activity),
+        |_| unreachable!(),
+        |ready| {
+            let entry = &activity.snapshot().entries[0];
+            observations.push((ready, entry.connected, entry.active));
+            match observations.len() {
+                1 | 3 => blocked.set(false),
+                2 => {
+                    blocked.set(true);
+                    return Ok(Some(audio(vec![0; 24])));
+                }
+                _ => closing.store(true, Ordering::Release),
+            }
+            Ok(None)
+        },
+    );
+    assert_eq!(
+        observations,
+        [
+            (false, false, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, false),
+        ]
+    );
 }
 
 /// Real WebSocket and Session. Only inference is controlled.
