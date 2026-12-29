@@ -99,7 +99,7 @@ impl Request<'_, '_> {
             }
         }
         let Some(_working) = self.begin() else {
-            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+            return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
         };
         let Ok(pcm) = boubou_runtime::audio::decode(form.file) else {
             let reason = "Send WAV, FLAC, MP3 or Ogg (Vorbis or Opus) audio of up to 600 seconds.";
@@ -236,7 +236,7 @@ impl Request<'_, '_> {
         }
         // Shutdown can interrupt the first nonblocking write before it commits any headers.
         if self.desk.cancelled.load(Ordering::SeqCst) && error.is::<io::Error>() {
-            return Refusal::ShuttingDown.send(client, self.cors, false);
+            return Refusal::ShuttingDown.send(client, self.cors, self.parsed);
         }
         let (status, cause) = self.problem(&error);
         self.send(client, status, json!({"error":cause}))

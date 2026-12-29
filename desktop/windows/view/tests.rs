@@ -94,7 +94,7 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
                 "The game needs files to connect.",
                 Bar::Hidden,
                 true,
-                Some((Action::TryAgain, "Retry game download")),
+                Some((Action::OpenMenu, "Open menu")),
             ),
         ),
         (Some(Setup::Ready), None, ready),
@@ -135,7 +135,11 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
                 &format!("{cause}\n{advice}"),
                 Bar::Hidden,
                 false,
-                Some((Action::TryAgain, "Try again")),
+                if trouble == Trouble::Failed {
+                    Some((Action::TryAgain, "Try again"))
+                } else {
+                    Some((Action::OpenMenu, "Open menu"))
+                },
             );
             assert_eq!(Page::new(Some(trouble), setup, state.as_ref()), page);
         }

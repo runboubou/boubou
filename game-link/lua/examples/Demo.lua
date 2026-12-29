@@ -1,12 +1,31 @@
 -- Shared Project Zomboid Build 42 controls. Install one example at a time.
 local BouBou = require("BouBouDemo/BouBou")
+-- Change the F8 hints below together with the action key.
 local actionKey, stopKey = Keyboard.KEY_F8, Keyboard.KEY_F7
+local retryable = { lost = true, failed = true, missing_files = true }
 
-return function(models, action)
+-- Say what the player can do next. Each change is shown once. Only a pending
+-- approval repeats, because the note fades and the player may miss it.
+local REMIND = 5000
+local messages = {
+    setup = "Connecting. Start BouBou if it is closed",
+    awaiting_approval = "Open BouBou in the menu bar or tray and choose Download",
+    waiting = "Waiting to prepare AI files",
+    downloading = "Downloading AI files",
+    verifying = "Checking AI files",
+    loading = "Loading AI models",
+    paused = "Paused in BouBou. Resume there to continue",
+    busy = "BouBou is busy with another app",
+    waiting_for_memory = "Close other apps to free memory",
+    lost = "Connection lost. Open BouBou, then press F8 to retry",
+    missing_files = "AI files are missing. Press F8 to retry",
+    failed = "Setup failed. Check the configuration or update BouBou, then press F8 to retry"
+}
+
+return function(models, action, onTranscript)
     models.game = "projectzomboid"
-    local link = BouBou.open(models)
     local talk = not action and { key = actionKey } or nil
-    local target, released, stopped, shown, note
+    local link, target, released, stopped, shown, shownAt, note
 
     -- Only requests addressed to this player belong in the halo.
     local function remember() return target end
@@ -14,39 +33,61 @@ return function(models, action)
         if to and to == target and text and text ~= "" then note = text end
     end
 
-    function link.onDone(request, result)
-        show(request.state, result.completed and result.text or result.code)
+    local function open(player)
+        target = { player = player }
+        released, shown, note = false, nil, nil
+        link = BouBou.open(models)
+        function link.onDone(request, result)
+            show(request.state, result.completed and result.text or result.code)
+        end
+        function link.onCaptureLimit(press)
+            show(press.state, "Recording ended at 30 seconds")
+        end
+        function link.onTranscript(press, words)
+            if onTranscript then onTranscript(link, press, words, show) end
+        end
     end
 
-    function link.onCaptureLimit(press)
-        show(press.state, "Recording ended at 30 seconds")
+    local function leave()
+        if link then link.leave() end
+        link, target = nil, nil
     end
 
+    Events.OnMainMenuEnter.Add(leave)
+    Events.OnPlayerDeath.Add(function(player)
+        if target and target.player == player then leave() end
+    end)
     Events.OnTickEvenPaused.Add(function()
         local player = getPlayer()
-        if not player and not target then return end
-        local changed = not target or target.player ~= player
-        if changed then
-            target = { player = player }
-            released, shown, note = false, nil, nil
-        end
-        local paused = not player or player:isDead() or isGamePaused()
+        if player and player:isDead() then leave() return end
+        if player and target and target.player ~= player then leave() end
+        if not player and not link then return end
+        if not link then open(player) end
+        -- A temporary gap can still deliver Stop and acknowledgments.
+        local paused = not player or isGamePaused()
         local down, stop = isKeyDown(actionKey), isKeyDown(stopKey)
         if stop and not stopped then link.stop() end
         -- Consume the edge before a callback can throw.
-        local tap = released and down
+        local tap = released and down and not paused and not stop
         released, stopped = false, stop
-        local key = not stop and not changed and talk or nil
-        local _, err = link.tick(getTimestampMs(), paused, key, down, remember)
+        if tap and retryable[link.state.status] then
+            link.leave()
+            open(player)
+        end
+        local key = player and not stop and talk or nil
+        local now = getTimestampMs()
+        local _, err = link.tick(now, paused, key, down, remember)
         local state = link.state
-        local enabled = state.ready and not paused and not stop
-        if action and enabled and tap then
+        if action and state.ready and tap then
             _, err = action(link, target)
         end
-        released = enabled and not down
+        released = (state.ready or retryable[state.status]) and not (down or paused or stop)
 
         if player and player == getPlayer() and not player:isDead() then
-            local status = state.code or state.status
+            local status = messages[state.status] or state.status
+            -- BouBou starts preparing for play only while the game runs.
+            if paused and state.status == "waiting" then status = "Resume the game to continue setup" end
+            if state.code then status = status .. " (" .. state.code .. ")" end
             if talk and state.ready then
                 if state.mic then status = "Microphone " .. state.mic.status
                 elseif state.voice == false then status = "Voice input unavailable"
@@ -55,12 +96,11 @@ return function(models, action)
             if err or note then
                 player:setHaloNote(err or note)
                 if status == "ready" then shown = status end
-            elseif status ~= shown then
+            elseif status ~= shown or (state.status == "awaiting_approval" and now - shownAt >= REMIND) then
                 player:setHaloNote(status)
-                shown = status
+                shown, shownAt = status, now
             end
         end
         note = nil
     end)
-    return link, show
 end

@@ -71,6 +71,7 @@ impl Request<'_, '_> {
     fn send(&self, stream: &mut impl Write, status: &str, body: Value) -> Result<()> {
         respond(
             stream,
+            self.parsed,
             status,
             "application/json",
             self.cors,
@@ -87,7 +88,7 @@ impl Request<'_, '_> {
     ) -> Result<()> {
         let _delivery = activity::processing();
         let headers = format!("{}Boubou-Backend: {backend}\r\n", self.cors);
-        respond(stream, "200 OK", kind, &headers, Some(body))
+        respond(stream, self.parsed, "200 OK", kind, &headers, Some(body))
     }
 
     fn field(&self, name: &str) -> Option<&str> {
@@ -136,7 +137,7 @@ impl Request<'_, '_> {
         };
         let slot = if source == Source::Preparation {
             let Some(slot) = self.reserve() else {
-                Refusal::Busy.send(&mut client, self.cors, false)?;
+                Refusal::Busy.send(&mut client, self.cors, self.parsed)?;
                 let _ = discard_upload(self.socket, LEAVING);
                 return Ok(());
             };
@@ -148,7 +149,7 @@ impl Request<'_, '_> {
         let activity = &self.desk.runtime.activity;
         let Some(operation) = activity.admit(source, app_name(query)) else {
             drop(slot);
-            Refusal::ShuttingDown.send(&mut client, self.cors, false)?;
+            Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed)?;
             if source != Source::Realtime {
                 let _ = finish_refused_upload(self.socket);
             }
@@ -167,7 +168,7 @@ impl Request<'_, '_> {
         ) {
             Ok(body) => body,
             Err(refusal) => {
-                refusal.send(&mut client, self.cors, false)?;
+                refusal.send(&mut client, self.cors, self.parsed)?;
                 drop((operation, slot));
                 let _ = finish_refused_upload(self.socket);
                 return Ok(());
@@ -219,7 +220,7 @@ impl Request<'_, '_> {
                 Err(error) => return self.unsupported(&mut client, error),
             };
             let Some(_working) = self.begin() else {
-                return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+                return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
             };
             let visitor = RefCell::new(&mut client);
             let result = self.desk.runtime.detect(binding, form.file, &|| {

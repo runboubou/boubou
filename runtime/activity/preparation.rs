@@ -11,6 +11,13 @@ pub(crate) enum Transition {
 }
 
 impl Operation {
+    pub(crate) fn consent(&self) -> Option<Control> {
+        let work = self.0.lock().unwrap();
+        work.entry
+            .control
+            .filter(|_| matches!(work.entry.phase, Phase::Consent(_)))
+    }
+
     pub(crate) fn ready(
         &self,
         check: &dyn Fn() -> Result<()>,

@@ -73,24 +73,24 @@ fn missing_bytes_follow_verified_files_and_count_each_digest_once() -> Result<()
     let missing = || inventory.missing_assets([first, second].into_iter(), &|| Ok(()));
     let file = inventory.root.join(first.path);
     let partial = inventory.root.join(format!("{}.part", first.path));
-    assert_eq!(missing()?.bytes(), 6);
+    assert_eq!(missing()?.unwrap().bytes(), 6);
     // Only the snapshot that receives the download can resume.
     fs::write(
         inventory.root.join(format!("{}.part", second.path)),
         b"abcde",
     )?;
-    assert_eq!(missing()?.bytes(), 6);
+    assert_eq!(missing()?.unwrap().bytes(), 6);
     fs::write(&partial, b"abc")?;
-    assert_eq!(missing()?.bytes(), 3);
+    assert_eq!(missing()?.unwrap().bytes(), 3);
     fs::write(&file, b"badbad")?;
-    assert_eq!(missing()?.bytes(), 3);
+    assert_eq!(missing()?.unwrap().bytes(), 3);
     fs::write(&partial, b"badbad")?;
-    assert_eq!(missing()?.bytes(), 6);
+    assert_eq!(missing()?.unwrap().bytes(), 6);
     fs::write(&partial, b"abcdef")?;
-    assert_eq!(missing()?, Missing::default());
+    assert_eq!(missing()?, Some(Missing::default()));
     fs::remove_file(&partial)?;
     fs::write(&file, b"abcdef")?;
-    assert_eq!(missing()?, Missing::default());
+    assert_eq!(missing()?, None);
     fs::remove_dir_all(cache)?;
     Ok(())
 }

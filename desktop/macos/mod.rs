@@ -42,6 +42,7 @@ impl Background {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
     use super::Background;
+    use crate::activity::Navigation;
     use boubou_desktop::{Action, Activity, App, DOCS, Kind, Menu, Page, Row, macos};
     use boubou_game_link::macos::{self as host, Action as Command, Status};
     use boubou_runtime::{
@@ -68,6 +69,25 @@ mod menu {
     // Only the latest display value crosses threads. Game Link owns preparation.
     type Display = Result<Status, &'static str>;
 
+    struct State {
+        display: Display,
+        retries: Vec<(u64, String)>,
+    }
+
+    impl State {
+        fn publish(&mut self, value: Display) {
+            match value {
+                Ok(Status::Retries(retries)) => self.retries = retries,
+                other => {
+                    if other.is_err() {
+                        self.retries.clear();
+                    }
+                    self.display = other;
+                }
+            }
+        }
+    }
+
     fn snapshot(host: Snapshot, display: &Display, page: Page, login: bool) -> Menu {
         let setup = match display {
             Ok(Status::Checking | Status::Download(..)) => Some(Activity::Checking),
@@ -82,10 +102,13 @@ mod menu {
             Ok(Status::DiskSpace(None)) => "Not enough disk space".into(),
             Ok(Status::ModelFailed) => "Setup failed".into(),
             Ok(Status::Interrupted) => "Conversation stopped".into(),
-            Err(reason) => reason.to_string(),
+            Err(reason) => {
+                menu.details.push(Row::retry(reason, 0));
+                return menu;
+            }
             _ => return menu,
         };
-        menu.details.push(Row::retry(&problem, 0));
+        menu.details.push(Row::new(Kind::Text, &problem, ""));
         menu
     }
 
@@ -100,8 +123,8 @@ mod menu {
     }
 
     struct Desktop {
-        page: Page,
-        display: Arc<Mutex<Display>>,
+        navigation: Navigation,
+        display: Arc<Mutex<State>>,
         activity: Host,
         commands: mpsc::Sender<Command>,
         background: Option<Background>,
@@ -111,8 +134,12 @@ mod menu {
     impl Desktop {
         fn start(&mut self, receive: mpsc::Receiver<Command>) {
             let display = self.display.clone();
-            let publish =
-                move |value| *display.lock().unwrap_or_else(PoisonError::into_inner) = value;
+            let publish = move |value| {
+                display
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .publish(value)
+            };
             // SAFETY: these functions read the main bundle and its user defaults.
             if !unsafe { bou_installed() } {
                 publish(Err(
@@ -159,12 +186,16 @@ mod menu {
     }
 
     impl App for Desktop {
-        fn rows(&self) -> Vec<Row> {
+        fn open(&mut self) {
+            self.navigation.open(&self.activity.snapshot());
+        }
+
+        fn rows(&mut self) -> Vec<Row> {
             // SAFETY: the AppKit main thread reads the login item when More is visible.
-            let login = self.page == Page::More && unsafe { bou_login() };
+            let login = self.navigation.page == Page::More && unsafe { bou_login() };
             let display = self.display.lock().unwrap_or_else(PoisonError::into_inner);
             if self.background.is_none()
-                && let Err(message) = *display
+                && let Err(message) = display.display
             {
                 return vec![
                     Row::new(Kind::Header, "BouBou", "Offline"),
@@ -174,7 +205,13 @@ mod menu {
                     Row::new(Kind::Item, "Quit BouBou", "⌘Q").on(Action::Quit),
                 ];
             }
-            snapshot(self.activity.snapshot(), &display, self.page, login).rows()
+            let menu = snapshot(
+                self.activity.snapshot(),
+                &display.display,
+                self.navigation.page,
+                login,
+            );
+            self.navigation.rows(menu, &display.retries)
         }
 
         fn more(&self) -> Vec<Row> {
@@ -192,14 +229,13 @@ mod menu {
             let Some(action) = crate::activity::current(&self.rows(), action) else {
                 return;
             };
-            if crate::activity::control(&self.activity, &mut self.page, action) {
+            if self.navigation.activate(&self.activity, action) {
                 return;
             }
             // SAFETY: AppKit dispatches on the main thread. The URL is a static
             // destination, copied before this call returns.
             unsafe {
                 match action {
-                    Action::Show(page) => self.page = page,
                     Action::PauseGame | Action::ResumeGame | Action::Retry(0) => {
                         let pause = matches!(action, Action::PauseGame);
                         if self
@@ -214,6 +250,9 @@ mod menu {
                             bou_pause(pause);
                         }
                     }
+                    Action::Retry(id) => {
+                        let _ = self.commands.send(Command::Retry(id));
+                    }
                     Action::Login => bou_toggle_login(),
                     Action::Docs => bou_open(CString::new(DOCS).unwrap().as_ptr()),
                     Action::Reports => bou_reports(),
@@ -225,7 +264,7 @@ mod menu {
         }
 
         fn back(&mut self) -> bool {
-            std::mem::replace(&mut self.page, Page::Home) != Page::Home
+            self.navigation.back()
         }
 
         fn closed(&self) -> bool {
@@ -245,8 +284,11 @@ mod menu {
         unsafe { bou_prepare() };
         let (commands, receive) = mpsc::channel();
         let mut app = Desktop {
-            page: Page::Home,
-            display: Arc::new(Mutex::new(Ok(Status::Standby))),
+            navigation: Navigation::default(),
+            display: Arc::new(Mutex::new(State {
+                display: Ok(Status::Standby),
+                retries: Vec::new(),
+            })),
             activity: Host::default(),
             commands,
             background: None,
@@ -284,8 +326,7 @@ mod menu {
             let failure = rows(status);
             assert_eq!(failure[0].detail, "Ready");
             assert!(failure[2].title.contains(cause));
-            assert_eq!(failure[2].detail, "Retry");
-            assert_eq!(failure[2].action, Some(Action::Retry(0)));
+            assert_eq!(failure[2].action, None);
         }
         assert_eq!(rows(Status::Standby)[2].kind, Kind::More);
         let more = snapshot(
@@ -299,6 +340,49 @@ mod menu {
             row.action,
             Some(Action::Show(Page::Cancel(_) | Page::Storage))
         )));
+    }
+
+    #[test]
+    fn retry_follows_the_failed_binding_while_a_different_game_is_playing() {
+        let (commands, receive) = mpsc::channel();
+        let display = Arc::new(Mutex::new(State {
+            display: Ok(Status::Standby),
+            retries: vec![],
+        }));
+        let activity = Host::default();
+        let game = activity
+            .admit(boubou_runtime::activity::Source::Game, Some("Game".into()))
+            .unwrap();
+        game.set_connected(true);
+        let mut app = Desktop {
+            navigation: Navigation::default(),
+            display: display.clone(),
+            activity,
+            commands,
+            background: None,
+            closed: false,
+        };
+        let publish = |status| display.lock().unwrap().publish(status);
+        publish(Ok(Status::Retries(vec![
+            (2, "Mod".into()),
+            (7, "Mod".into()),
+        ])));
+        publish(Ok(Status::Connected("Game".into())));
+        let rows = app.rows();
+        assert_eq!(rows[2].kind, Kind::Connected);
+        assert_ne!(rows[3].title, rows[4].title);
+        assert_eq!(rows[3].action, Some(Action::Retry(2)));
+        assert_eq!(rows[4].action, Some(Action::Retry(7)));
+        publish(Ok(Status::Retries(vec![(7, "Mod".into())])));
+        app.activate(rows[3].action.unwrap());
+        app.activate(rows[4].action.unwrap());
+        assert!(matches!(receive.try_recv(), Ok(Command::Retry(7))));
+        assert!(receive.try_recv().is_err());
+        publish(Err("Game Link stopped"));
+        let state = display.lock().unwrap();
+        assert!(state.retries.is_empty());
+        let menu = snapshot(app.activity.snapshot(), &state.display, Page::Home, false);
+        assert_eq!(menu.rows()[3].action, Some(Action::Retry(0)));
     }
 
     #[test]

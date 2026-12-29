@@ -21,25 +21,26 @@ use boubou_runtime::{
     realtime::Session,
 };
 use std::{
-    cell::Cell,
     io,
     sync::{
-        Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub enum Action {
     Start,
+    Retry(u64),
     Pause,
     Quit,
 }
 
 #[derive(PartialEq, Clone)]
 pub enum Status {
+    /// Current retry targets, independent of a connected game's status.
+    Retries(Vec<(u64, String)>),
     Standby,
     Checking,
     Download(u64, u64),
@@ -76,7 +77,7 @@ impl Host for Live {
     }
 
     #[cfg(windows)]
-    fn capture_after(&self) -> Option<Instant> {
+    fn capture_after(&self) -> Option<std::time::Instant> {
         self.audio.capture_after()
     }
 
@@ -122,6 +123,13 @@ impl Drop for Cancel<'_> {
     }
 }
 
+struct Preparation<'scope> {
+    host: String,
+    operation: Operation,
+    local_only: bool,
+    task: thread::ScopedJoinHandle<'scope, Result<Waiting>>,
+}
+
 pub fn run(
     runtime: &Runtime,
     actions: &Receiver<Action>,
@@ -141,11 +149,13 @@ pub fn run(
     let mut paused = false;
     let mut ready = false;
     let mut previous = None;
+    let mut retries = Vec::new();
     let stop = AtomicBool::new(false);
-    let eligible = AtomicBool::new(false);
-    let preparation = Mutex::new(Waiting::Loading);
+    let closing = AtomicBool::new(false);
     thread::scope(|scope| {
         let _cancel = Cancel(&stop);
+        let _close = Cancel(&closing);
+        let mut files = Vec::<Preparation>::new();
         let mut opening: Option<(
             Operation,
             thread::ScopedJoinHandle<'_, Result<Option<Session>>>,
@@ -166,10 +176,8 @@ pub fn run(
                         stop.store(true, Ordering::Release);
                         paused = true;
                     }
+                    Action::Retry(token) => group.retry(token),
                     Action::Start => {
-                        if !paused {
-                            group.retry();
-                        }
                         paused = false;
                         previous = None;
                     }
@@ -179,15 +187,19 @@ pub fn run(
             if options.approvals_changed() {
                 group.look_again();
             }
-            let phase = opening.as_ref().map(|(operation, _)| operation.phase());
-            let reason = match phase {
-                Some(Phase::Downloading(done, total)) if done < total => {
-                    Waiting::Download(done, total)
+            let waiting = if paused {
+                Waiting::Paused
+            } else if let Some((operation, _)) = &opening {
+                match operation.phase() {
+                    Phase::Verifying => Waiting::Verifying,
+                    Phase::Loading => Waiting::Loading,
+                    _ => Waiting::Resource,
                 }
-                Some(Phase::Paused) => Waiting::Paused,
-                _ => *preparation.lock().unwrap(),
+            } else if live.is_some() {
+                Waiting::Loading
+            } else {
+                Waiting::Resource
             };
-            let waiting = if paused { Waiting::Paused } else { reason };
             let started = live.is_some() || opening.is_some();
             group.poll(&runtime.activity, waiting, started, |game| {
                 let Some(session) = &mut live else {
@@ -212,12 +224,47 @@ pub fn run(
             if let (Some(input), Some(live)) = (&input, &live) {
                 input.show(&group, &live.audio);
             }
-            let mut halted = group.halted();
+            // File approval belongs to a binding, independently of who owns
+            // the session. Retiring the binding invalidates its operation.
+            while let Some(index) = files.iter().position(|job| job.task.is_finished()) {
+                let job = files.swap_remove(index);
+                let result = job.task.join().expect("game file preparation");
+                job.operation.set_phase(Phase::Waiting);
+                let result = if job.operation.cancelled() {
+                    Waiting::MissingFiles
+                } else {
+                    result.unwrap_or_else(|error| preparation_failure(&error))
+                };
+                group.finish_files(&job.host, result);
+            }
+            // Two preparations may wait for a person. The last slot can only
+            // verify local files, so unanswered offers never block complete setups.
+            const TRANSFERS: usize = 2;
+            while !paused && files.len() <= TRANSFERS {
+                let local_only = files.iter().filter(|job| !job.local_only).count() == TRANSFERS;
+                let Some((host, models, operation)) = group.prepare(local_only) else {
+                    break;
+                };
+                let current = operation.clone();
+                let closing = &closing;
+                let task = scope
+                    .spawn(move || prepare_files(runtime, models, &current, closing, local_only));
+                files.push(Preparation {
+                    host,
+                    operation,
+                    local_only,
+                    task,
+                });
+            }
+            let available = group.retries();
+            if retries != available {
+                retries = available;
+                show(Status::Retries(retries.clone()));
+            }
             let mut selected = group.active();
-            eligible.store(
-                selected.as_ref().is_some_and(|game| game.eligible()),
-                Ordering::Release,
-            );
+            if opening.is_some() && selected.as_ref().is_some_and(|g| !g.eligible()) {
+                stop.store(true, Ordering::Release);
+            }
             if selected.is_none() {
                 stop.store(true, Ordering::Release);
                 input = Default::default();
@@ -226,18 +273,11 @@ pub fn run(
             if let Some((operation, task)) = opening.take_if(|(_, task)| task.is_finished()) {
                 let result = task.join().expect("session preparation");
                 operation.set_phase(Phase::Waiting);
-                *preparation.lock().unwrap() = Waiting::Loading;
                 // The selection cannot move to another binding while this one opens.
                 if let Some(game) = &mut selected {
                     match result {
-                        _ if operation.cancelled() => {
-                            game.halt(Waiting::MissingFiles);
-                            halted = true;
-                            selected = None;
-                        }
-                        _ if stop.load(Ordering::Acquire) => {}
-                        Ok(_) if !game.eligible() => {}
-                        Ok(None) => {}
+                        _ if stop.load(Ordering::Acquire) || !game.eligible() => {}
+                        Ok(None) => game.request_files(),
                         Ok(Some(session)) => {
                             let direct = game.direct_input();
                             #[cfg(not(windows))]
@@ -259,22 +299,26 @@ pub fn run(
                             });
                             ready = true;
                         }
-                        Err(error) => {
-                            game.halt(
-                                if matches!(
-                                    error.downcast_ref(),
-                                    Some(InferenceError::MissingFiles)
-                                ) {
-                                    Waiting::MissingFiles
-                                } else {
-                                    Waiting::Failed
-                                },
-                            );
-                            selected = None;
-                            let status = preparation_failure(&error);
-                            show(status.clone());
-                            previous = Some(status);
-                        }
+                        Err(error) => match error.downcast_ref::<Unavailable>() {
+                            Some(Unavailable::Capacity) => game.defer(Waiting::Memory),
+                            Some(Unavailable::Busy) => game.defer(Waiting::Busy),
+                            None => {
+                                let reason = preparation_failure(&error);
+                                game.halt(
+                                    if reason == Waiting::Failed
+                                        && matches!(
+                                            error.downcast_ref(),
+                                            Some(InferenceError::MissingFiles)
+                                        )
+                                    {
+                                        Waiting::MissingFiles
+                                    } else {
+                                        reason
+                                    },
+                                );
+                                selected = None;
+                            }
+                        },
                     }
                 }
             }
@@ -287,37 +331,45 @@ pub fn run(
                 && let Some(operation) = game.operation()
             {
                 stop.store(false, Ordering::Release);
-                let (stop, eligible, preparation) = (&stop, &eligible, &preparation);
+                let stop = &stop;
+                let prepared = game.files_ready();
                 let current = operation.clone();
-                let task = scope.spawn(move || {
-                    current.run(|| open(runtime, models, &current, stop, eligible, preparation))
-                });
+                let task =
+                    scope.spawn(move || current.run(|| open(runtime, models, prepared, stop)));
                 opening = Some((operation, task));
             }
             {
                 let status = if paused && live.is_none() {
                     Status::Paused
-                } else if let Some(game) = &selected {
-                    if live.is_some() {
-                        game.connected_app()
-                            .map_or(Status::Loading, |name| Status::Connected(name.to_owned()))
-                    } else if matches!(phase, Some(Phase::Consent(_) | Phase::Paused)) {
-                        // The app row owns this decision. Keep setup idle and its pause separate.
-                        Status::Standby
-                    } else {
-                        match reason {
-                            Waiting::Memory => Status::WaitingForMemory,
-                            Waiting::Download(done, total) => Status::Download(done, total),
-                            _ => Status::Checking,
-                        }
-                    }
-                } else if let Some(
-                    status @ (Status::DiskSpace(_) | Status::ModelFailed | Status::Interrupted),
-                ) = &previous
+                } else if live.is_some() {
+                    selected
+                        .as_ref()
+                        .and_then(|game| game.connected_app())
+                        .map_or(Status::Loading, |name| Status::Connected(name.to_owned()))
+                } else if opening.is_some()
+                    && !selected
+                        .as_ref()
+                        .is_some_and(|game| game.waiting_for_memory())
                 {
-                    status.clone()
-                } else if halted {
-                    Status::MissingFiles
+                    Status::Checking
+                } else if group.waiting_for_memory() {
+                    Status::WaitingForMemory
+                } else if let Some(status) =
+                    files.iter().find_map(|job| match job.operation.phase() {
+                        Phase::Downloading(done, total) => Some(Status::Download(done, total)),
+                        Phase::Verifying => Some(Status::Checking),
+                        _ => None,
+                    })
+                {
+                    status
+                } else if let Some(reason) = group.failure() {
+                    match reason {
+                        Waiting::DiskSpace(space) => Status::DiskSpace(space),
+                        Waiting::Failed => Status::ModelFailed,
+                        _ => Status::MissingFiles,
+                    }
+                } else if previous == Some(Status::Interrupted) && files.is_empty() {
+                    Status::Interrupted
                 } else if ready {
                     Status::Ready
                 } else {
@@ -333,69 +385,76 @@ pub fn run(
     })
 }
 
-fn preparation_failure(error: &anyhow::Error) -> Status {
+fn preparation_failure(error: &anyhow::Error) -> Waiting {
     if let Some(space) = error.chain().find_map(|e| e.downcast_ref::<NoSpace>()) {
-        Status::DiskSpace(Some(*space))
+        Waiting::DiskSpace(Some(*space))
     } else if error
         .chain()
         .filter_map(|e| e.downcast_ref::<io::Error>())
         .any(|e| e.kind() == io::ErrorKind::StorageFull)
     {
-        Status::DiskSpace(None)
+        Waiting::DiskSpace(None)
     } else {
-        Status::ModelFailed
+        Waiting::Failed
     }
 }
 
-fn open(
+fn available_locally(runtime: &Runtime, models: Selection) -> bool {
+    models.models().all(|m| runtime.can_reuse(m))
+}
+
+/// A size match permits a check, never a files_ready response. Return misses
+/// to the normal queue where preparation may ask for the missing pins.
+fn prepare_files(
     runtime: &Runtime,
     models: Selection,
     operation: &Operation,
-    stop: &AtomicBool,
-    eligible: &AtomicBool,
-    preparation: &Mutex<Waiting>,
-) -> Result<Option<Session>> {
-    let wanted = || check_cancel(stop);
-    // Don't publish a new loading state for an immediately refused retry.
-    let refresh = Cell::new(Instant::now());
+    closing: &AtomicBool,
+    local_only: bool,
+) -> Result<Waiting> {
     let check = || {
-        wanted()?;
-        if Instant::now() >= refresh.get() {
-            *preparation.lock().unwrap() = Waiting::Loading;
-        }
+        check_cancel(closing)?;
+        anyhow::ensure!(!operation.cancelled(), boubou_runtime::Cancelled);
         Ok(())
     };
-    let mut prepared = false;
-    let mut attempt = || -> Result<Option<Session>> {
-        if !prepared {
-            // Don't ask for a download that could not run yet.
-            runtime.check_session_capacity(models, &check)?;
-            let files: Vec<_> = models.models().collect();
-            runtime.prepare_for(&files, operation, &check)?;
-            prepared = true;
-            operation.set_phase(Phase::Loading);
+    if !local_only {
+        let models: Vec<_> = models.models().collect();
+        runtime.prepare_for(&models, operation, &check)?;
+        return Ok(Waiting::FilesReady);
+    }
+    if !runtime.is_desktop() || !available_locally(runtime, models) {
+        return Ok(Waiting::Busy);
+    }
+    for model in models.models() {
+        match operation.run(|| runtime.prepare(model, &check)) {
+            Err(e)
+                if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles))
+                    || matches!(e.downcast_ref(), Some(Unavailable::Busy)) =>
+            {
+                return Ok(Waiting::Busy);
+            }
+            result => result?,
         }
-        if !eligible.load(Ordering::Acquire) {
-            return Ok(None);
+    }
+    Ok(Waiting::FilesReady)
+}
+
+/// Try the local-only session path first for likely hits. Presence is just
+/// a hint. Attachment still verifies files and may find a missing or busy pin.
+fn open(
+    runtime: &Runtime,
+    models: Selection,
+    prepared: bool,
+    stop: &AtomicBool,
+) -> Result<Option<Session>> {
+    if !prepared && !available_locally(runtime, models) {
+        return Ok(None);
+    }
+    match runtime.open(models, &|| check_cancel(stop)) {
+        Err(e) if !prepared && matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
+            Ok(None)
         }
-        runtime.open(models, &check).map(Some)
-    };
-    loop {
-        let error = match attempt() {
-            Err(error) => error,
-            result => return result,
-        };
-        *preparation.lock().unwrap() = match error.downcast_ref::<Unavailable>() {
-            Some(Unavailable::Capacity) => Waiting::Memory,
-            Some(Unavailable::Busy) => Waiting::Busy,
-            None => return Err(error),
-        };
-        operation.set_phase(Phase::Waiting);
-        for _ in 0..10 {
-            wanted()?;
-            thread::sleep(Duration::from_millis(100));
-        }
-        refresh.set(Instant::now() + Duration::from_millis(80));
+        result => result.map(Some),
     }
 }
 
@@ -409,14 +468,14 @@ mod tests {
         let space = NoSpace::fixture(2_000_000);
         let full = || io::Error::from(io::ErrorKind::StorageFull);
         for (error, expected) in [
-            (anyhow!(space), Status::DiskSpace(Some(space))),
-            (anyhow!(full()), Status::DiskSpace(None)),
+            (anyhow!(space), Waiting::DiskSpace(Some(space))),
+            (anyhow!(full()), Waiting::DiskSpace(None)),
             (
                 anyhow!(io::Error::from(io::ErrorKind::NotFound)),
-                Status::ModelFailed,
+                Waiting::Failed,
             ),
             // Display text is never evidence of the cause.
-            (anyhow!(space.to_string()), Status::ModelFailed),
+            (anyhow!(space.to_string()), Waiting::Failed),
         ] {
             assert!(preparation_failure(&error) == expected, "{error:#}");
             let wrapped = error

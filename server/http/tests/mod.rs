@@ -126,7 +126,7 @@ fn api_error(response: &str, status: u16, code: &str) {
     let (head, _) = response.split_once("\r\n\r\n").unwrap();
     assert!(head.contains("Access-Control-Allow-Origin: *"));
     assert!(head.contains(
-        "Access-Control-Expose-Headers: Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
+        "Access-Control-Expose-Headers: Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry"
     ));
     api_refusal(response, status, code);
 }

@@ -26,7 +26,8 @@ operations and `api_version` 3.
 On macOS and Linux, `--headless --lan` allows authenticated
 HTTPS and WSS on a private network. Use `--require-key` to require the key
 for all local clients as well. The Unix default trusts native loopback clients,
-including other local users. Browser clients always need the key.
+including other local users. JavaScript `fetch` in browsers and Node always
+needs the key, even on loopback, because it sends `Sec-Fetch-*` headers.
 For a browser WebSocket, offer `realtime` and `openai-insecure-api-key.<key>`
 as subprotocols.
 
@@ -54,53 +55,99 @@ any voice on that binding. Check `installed` for the requested voice in
 
 #### Desktop preparation
 
-Desktop inference and Realtime use verified local files only and return
-`missing_files` when a selected model or voice is missing, including after a
-Realtime upgrade or voice change. Independent CLI hosts keep their existing
-policies and omit `prepare` from `GET /v1/capabilities`.
+Prepare once per trusted host and selection when enabling the feature,
+before sending recordings or text. Prepare again after changing hosts,
+models, backends or voices, or after `missing_files`. Desktop content requests
+never download files, even during Realtime startup or a voice change.
 
-Only a Desktop loopback listener with local controls advertises
-`"prepare": "/v1/models/prepare"` in `GET /v1/capabilities`. Send
-`POST /v1/models/prepare` with up to 64 KiB of flat JSON string fields:
-`operation` (`transcription`, `detection`, `speech` or `realtime`, limited to
-enabled `--apis`) plus the existing selection fields (`model`, optional
-`backend` and built-in `voice` for standalone operations, or the Realtime stage
-fields `stt`, `llm`, `tts`, `vad`, `turn`, their `*_backend` fields and
-`voice`). Reference speech needs no recording here. Content, unknown fields,
-URLs and paths are rejected.
-
-Normal HTTP errors apply before streaming, including `409 busy` when
-preparation slots are full. Once admitted, the response streams
-`application/x-ndjson` records with `state` (`waiting`, `downloading`,
-`paused` or `verifying`) and ends with `prepared`, `cancelled` or `failed`.
-A cancelled stream carries code `cancelled`. A failure carries `download_failed`,
-`insufficient_space`, `verification_failed`, `runner_unavailable` or
-`shutting_down`. Only `prepared` confirms verified files. It reserves no
-worker, capacity or session. Approval, pause, resume and cancel controls
-stay local to Desktop. Closing the stream withdraws only this request.
-Already verified models need no preparation call.
+Check `GET /v1/capabilities` on that origin. Only Desktop loopback with local
+controls advertises `"prepare": "/v1/models/prepare"`. Check that the requested
+operation is enabled too. If it is null, check `--apis` before proceeding.
+The examples use native macOS loopback defaults. On a keyed listener
+or from JavaScript `fetch`, including Node, send `Authorization: Bearer <key>`
+on every call, including discovery.
+Resolve a `401 invalid_api_key` before sending input.
 
 ```sh
 api=http://127.0.0.1:2682/v1
-# 1. Check whether this listener advertises "prepare": "/v1/models/prepare"
-curl -fsS "$api/capabilities"
-
-# 2. Prepare the selected model before sending input
-curl -fsSN "$api/models/prepare?app_name=ExampleApp" \
-  -H 'Content-Type: application/json' \
-  -d '{"operation":"speech","model":"pocket-tts:english_2026-10","voice":"alba"}'
-# Read each record. Continue only after {"state":"prepared"}.
-
-# 3. After "prepared", send the same model and voice to the existing API
-curl -fsS "$api/audio/speech?app_name=ExampleApp" \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"Hello."}' \
-  -o sample.wav
+curl -q -sS "$api/capabilities"
 ```
 
-If the stream closes before a final `prepared`, `cancelled` or `failed` record,
-repeat `POST /v1/models/prepare` with the same selection. Already verified
-files finish with `prepared` without prompting again.
+If preparation is absent or the client accepts only a URL, stage the files
+on that host separately or explain the limitation before accepting input.
+Standalone `serve` omits preparation. It can download during inference on
+macOS and Linux unless started [offline](#prepare-models). A URL alone cannot supply
+the required Windows key or guarantee a single upload.
+
+Send one selection to `POST /v1/models/prepare` as up to 64 KiB of flat JSON
+string fields. Use `operation` and `model` with optional `backend` for
+`transcription`, `detection` or `speech`. Include a selected built-in `voice`
+for speech. Reference speech needs no recording here. For `realtime`, use
+the selected stages (`stt`, `llm`, `tts`, `vad`, `turn`), their `*_backend`
+fields and optional built-in `voice`. Omit content, paths, URLs and other
+options.
+
+For dictation, prepare the recognizer.
+
+```sh
+curl -q -iNsS "$api/models/prepare?app_name=Dictation" \
+  -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson;approval=1' \
+  -d '{"operation":"transcription","model":"whisper-base"}'
+```
+
+For reading, prepare the selected voice.
+
+```sh
+curl -q -iNsS "$api/models/prepare?app_name=Reader" \
+  -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson;approval=1' \
+  -d '{"operation":"speech","model":"pocket-tts:english_2026-10","voice":"alba"}'
+```
+
+Check the HTTP status and response `Content-Type`. A Realtime selection
+that exceeds physical capacity returns `503 runner_unavailable` with the
+reason before streaming. On 200, read one JSON record per line. Show the
+latest `state`, which may repeat during a long wait.
+
+| Response type | Meaning of the wait |
+| --- | --- |
+| `application/x-ndjson;approval=1` | For `awaiting_approval`, direct the user to the menu bar or tray. `waiting` means a resource is busy. |
+| `application/x-ndjson` | `waiting` can mean either, including on older hosts. |
+
+The first type requires that explicit range with positive quality in any
+`Accept` list. Both streams can report `downloading`, `paused` and `verifying`.
+Approval, pause, resume and cancel stay local to Desktop. Closing the stream
+withdraws only this request.
+
+Continue **only after `{"state":"prepared"}`** for that selection. This
+confirms verified files and reserves no worker, capacity or session.
+Realtime also needs `session.created` and any required `session.updated`.
+Send each recording or passage once, using the same selection.
+
+```sh
+# After the dictation selection is prepared
+curl -q -sS "$api/audio/transcriptions?app_name=Dictation" \
+  -F model=whisper-base -F file=@note.wav
+```
+
+```sh
+# After the reading selection is prepared
+curl -q -sS --fail-with-body "$api/audio/speech?app_name=Reader" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"Chapter one."}' \
+  -o chapter.part
+case $? in
+  0) mv chapter.part chapter.wav ;;
+  22) cat chapter.part >&2 ;; # The HTTP error, never saved as a WAV
+esac
+```
+
+Disable automatic client retries. Only an explicit `409 busy` from
+`/v1/models/prepare` permits bounded backoff. Preserve HTTP errors and terminal
+codes. A `cancelled` record carries `cancelled`. A `failed` record carries
+`download_failed`, `insufficient_space`, `verification_failed`,
+`runner_unavailable` or `shutting_down`. After refusal, cancellation, failure
+or loss of the stream before a terminal record, wait for a deliberate retry
+of the selection alone. A lost response can hide a cancellation.
 
 ### Desktop activity
 
@@ -124,13 +171,16 @@ a WAV and transcribe it. A Linux file-only service needs no GPU or audio device.
 
 ```sh
 api=http://127.0.0.1:2682/v1
-curl -fsS "$api/models"
-curl -fsS "$api/audio/voices?model=pocket-tts:english_2026-10"
+curl -sS "$api/models"
+curl -sS "$api/audio/voices?model=pocket-tts:english_2026-10"
 curl -fsS "$api/audio/speech" -H 'Content-Type: application/json' \
   -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"The ferry is here."}' \
   -o ferry.wav
-curl -fsS "$api/audio/transcriptions" -F model=whisper-base -F language=en -F file=@ferry.wav
+curl -sS "$api/audio/transcriptions" -F model=whisper-base -F language=en -F file=@ferry.wav
 ```
+
+When saving a WAV, `-f` hides the error body. Use the
+[reading example](#desktop-preparation) to show it.
 
 Check `operations.<operation>.default_backend` and the list of `backends` in
 `GET /v1/models`. Add `backend` to the JSON, form or voice query to require
@@ -460,7 +510,13 @@ time out after 120 seconds without output, excluding output backpressure.
 Game Link also applies `timeout_ms` to background requests. After cancellation,
 Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.
-A broken connection never causes automatic replay.
+
+Audio POST errors include `x-should-retry: false`, exposed through CORS,
+even before the upload starts or without the `/v1` prefix.
+`100 Continue` only admits the upload.
+Never replay content automatically, including after a 408, 409, 5xx or a
+lost response. The client may never receive the header and the request
+may already have run.
 
 The [WebSocket client](../tests/smoke/smoke_stopped_reply.py) exercises Stop. It checks
 the stored prefix separately from what the recognizer and the next answer say.

@@ -81,8 +81,6 @@ const LOOK_EVERY: u32 = 200;
 const CLOSE_AFTER: u32 = 5000;
 
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-/// Whether this launch still opens the window by itself if the setup turns out to be unfinished.
-static WAITING: AtomicBool = AtomicBool::new(false);
 /// Whether the window opened for a setup. It then tells how that ends, not that an app that waited
 /// for it connects at once.
 static FOR_SETUP: AtomicBool = AtomicBool::new(false);
@@ -92,23 +90,9 @@ static LINE: AtomicI32 = AtomicI32::new(0);
 /// The button that had the focus before the person went to another window.
 static FOCUS: AtomicI32 = AtomicI32::new(BACKGROUND);
 
-/// On a foreground launch, show the window if setup needs attention.
-/// The menu remains available even if window creation fails.
-pub(super) fn start(background: bool) {
-    let window = create();
-    WINDOW.store(window, Ordering::Release);
-    if background || window.is_null() {
-        return;
-    }
-    // SAFETY: the window is alive and belongs to this thread.
-    unsafe {
-        if tray::unfinished() {
-            SendMessageW(window, OPEN, 1, 0);
-        } else {
-            WAITING.store(true, Ordering::Relaxed);
-            SetTimer(window, LOOK, LOOK_EVERY, None);
-        }
-    }
+/// The menu always opens first. Only an explicit choice reveals this window.
+pub(super) fn start() {
+    WINDOW.store(create(), Ordering::Release);
 }
 
 /// Null if there is none.
@@ -464,7 +448,6 @@ unsafe fn show_startup(window: HWND) {
 }
 
 unsafe fn open(window: HWND, front: bool) {
-    WAITING.store(false, Ordering::Relaxed);
     FOR_SETUP.store(tray::unfinished(), Ordering::Relaxed);
     // SAFETY: the window belongs to this thread.
     unsafe {
@@ -499,17 +482,8 @@ unsafe fn hide(window: HWND) {
 unsafe fn look(window: HWND) {
     // SAFETY: the window belongs to this thread.
     unsafe {
-        if !WAITING.load(Ordering::Relaxed) {
-            update(window, page());
-            show_startup(window);
-        } else if tray::unfinished() {
-            // The person may be in another window by now.
-            open(window, false);
-        } else if page().bar == Bar::Hidden {
-            // The session is ready, or the menu says what is wrong.
-            WAITING.store(false, Ordering::Relaxed);
-            KillTimer(window, LOOK);
-        }
+        update(window, page());
+        show_startup(window);
     }
 }
 

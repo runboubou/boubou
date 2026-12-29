@@ -172,7 +172,10 @@ def end_launched():
 
 def launch(exe, env, *options):
     owner = start(exe, env, *options)
-    return owner, wait(lambda: user32.FindWindowW(CLASS, None), "the owner window")
+    window = wait(lambda: user32.FindWindowW(CLASS, None), "the owner window")
+    if "--background" not in options:
+        dismiss(owner, wait(lambda: menu_of(owner.pid), "the initial menu"))
+    return owner, window
 
 
 def close(owner, window):
@@ -448,7 +451,7 @@ def paused_game(mailbox):
     try:
         reply = wait(lambda: received(confirmed=True), "the host to confirm the paused client")
         state = reply["state"]
-        if reply["host"] != frame["host"] or state["status"] not in ("loading", "paused") or state["ready"]:
+        if reply["host"] != frame["host"] or state["status"] not in ("waiting", "paused") or state["ready"]:
             raise AssertionError("A paused game must stay connected without starting models")
         yield
     finally:
@@ -594,7 +597,11 @@ def check(exe, data):
     # The claim ends with the process, so the next launch owns BouBou again. Once the person
     # turned Start with Windows off, a launch leaves it off.
     restore(RUN, "BouBou", None)
-    again, window = launch(exe, env)
+    again, window = launch(exe, env, "--background")
+    wait(lambda: icon(window, NIM_MODIFY), "the background icon")
+    time.sleep(0.5)  # A manual launch would show the menu after discovery.
+    if menu_of(again.pid):
+        raise AssertionError("Background launch opened a menu")
     if value(RUN, "BouBou") is not None:
         raise AssertionError("A later launch must not turn Start with Windows back on")
     close(again, window)

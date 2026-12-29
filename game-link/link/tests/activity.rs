@@ -91,7 +91,7 @@ fn a_paused_game_is_protected_until_a_terminal_failure_and_again_on_retry() {
     assert!(matches!(activity.maintenance(), Err(Busy::Other)));
     drop(api);
     assert!(activity.maintenance().is_ok());
-    group.retry();
+    group.retry(group.retries()[0].0);
 
     poll(&mut group, &activity);
     assert!(matches!(activity.maintenance(), Err(Busy::Game)));
@@ -115,12 +115,12 @@ fn a_refused_download_stays_refused_until_a_retry_or_a_fresh_binding() {
         let line = frame("L", publication, &host, 0, 0, &state, &[]);
         fs::write(&input, line).unwrap();
         poll(&mut group, &activity);
-        assert!(group.active().is_none() && group.halted());
+        assert!(group.active().is_none() && group.failure() == Some(Waiting::MissingFiles));
         assert!(activity.snapshot().entries.is_empty());
         assert!(activity.maintenance().is_ok());
     }
 
-    group.retry();
+    group.retry(group.retries()[0].0);
     poll(&mut group, &activity);
     assert_eq!(
         group.active().unwrap().reserved(),
@@ -133,7 +133,7 @@ fn a_refused_download_stays_refused_until_a_retry_or_a_fresh_binding() {
     poll(&mut group, &activity);
     fs::write(&input, hello("M", "reader")).unwrap();
     poll(&mut group, &activity);
-    assert!(!group.halted());
+    assert!(group.failure().is_none());
     let host = answer(&folder, "M", "setup");
     let state = json!({"paused":false});
     fs::write(&input, frame("M", 2, &host, 0, 0, &state, &[])).unwrap();
@@ -173,6 +173,26 @@ fn a_refused_download_lets_the_next_game_in() {
     assert_eq!(group.active().unwrap().reserved(), Some(hosts[1].as_str()));
     answer(&folders[0], "L", "missing_files");
     assert_eq!(only(&activity).source, Source::Game);
+    group.active().unwrap().halt(Waiting::DiskSpace(None));
+    poll(&mut group, &activity);
+    let retries = group.retries();
+    assert_eq!(retries.len(), 2);
+    let second = retries[1].0;
+    assert!(group.failure() == Some(Waiting::DiskSpace(None)));
+    group.retry(second);
+    assert!(group.failure() == Some(Waiting::MissingFiles));
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    assert_eq!(game.reserved(), Some(hosts[1].as_str()));
+    game.halt(Waiting::Failed);
+    poll(&mut group, &activity);
+    group.retry(second);
+    assert!(group.failure() == Some(Waiting::Failed));
+    assert_eq!(
+        group.retries().len(),
+        2,
+        "a second failure gets a new token"
+    );
 }
 
 #[test]
@@ -218,4 +238,201 @@ fn a_connected_game_is_active_only_while_it_records_plays_or_awaits_a_result() {
     assert!(!active(&mut c.game));
     c.game.show_mic(Some(true));
     assert!(active(&mut c.game));
+}
+
+#[test]
+fn paused_setup_needs_a_fresh_idle_echo_and_cannot_take_the_session() {
+    let activity = Activity::default();
+    let [setup, play] = [Folder::new(), Folder::new()];
+    let original = hello("S", "reader")
+        .replace("\"game\":", "\"prepare_only\":true,\"game\":")
+        .replace("\"paused\":false", "\"paused\":true");
+    let input = setup.0.join("to_boubou.txt");
+    fs::write(&input, original).unwrap();
+    fs::write(play.0.join("to_boubou.txt"), hello("P", "reader")).unwrap();
+    let mut group = DesktopGroup::new(vec![setup.0.clone(), play.0.clone()], |_| true);
+    poll(&mut group, &activity);
+    let host = answer(&setup, "S", "setup");
+    let other = answer(&play, "P", "setup");
+    let paused = json!({"paused":true});
+    let send = |n, state: &Value, records: &[Value]| {
+        fs::write(&input, frame("S", n, &host, 0, 0, state, records)).unwrap();
+    };
+    send(2, &json!({"paused":true,"key":{"key":20}}), &[]);
+    poll(&mut group, &activity);
+    assert!(group.prepare(false).is_none());
+    send(
+        3,
+        &paused,
+        &[json!({"seq":1,"type":"record","user_text":"late"})],
+    );
+    poll(&mut group, &activity);
+    assert!(activity.snapshot().entries.is_empty());
+    send(4, &paused, &[]);
+    poll(&mut group, &activity);
+    assert!(group.active().is_none());
+    let (pending, _, operation) = group.prepare(false).unwrap();
+    assert_eq!(pending, host);
+    operation.set_phase(Phase::Consent(67));
+    poll(&mut group, &activity);
+    answer(&setup, "S", "awaiting_approval");
+    fs::write(
+        play.0.join("to_boubou.txt"),
+        frame("P", 2, &other, 0, 0, &json!({"paused":false}), &[]),
+    )
+    .unwrap();
+    poll(&mut group, &activity);
+    assert_eq!(group.active().unwrap().reserved(), Some(other.as_str()));
+    group.finish_files(&host, Waiting::FilesReady).unwrap();
+    send(5, &json!({"paused":false}), &[]);
+    poll(&mut group, &activity);
+    answer(&setup, "S", "files_ready");
+    assert_eq!(only(&activity).source, Source::Game);
+    assert!(operation.cancelled());
+    assert!(group.prepare(false).is_none());
+    assert_eq!(group.active().unwrap().reserved(), Some(other.as_str()));
+    send(6, &json!({"paused":true,"leave":true}), &[]);
+    poll(&mut group, &activity);
+    assert!(group.finish_files(&host, Waiting::FilesReady).is_none());
+    assert_eq!(only(&activity).source, Source::Game);
+}
+
+#[test]
+fn a_memory_wait_allows_another_game_to_prepare_and_play() {
+    let activity = Activity::default();
+    let folders = [Folder::new(), Folder::new()];
+    let mut group = DesktopGroup::new(
+        folders.iter().map(|f| f.0.clone()).collect::<Vec<_>>(),
+        |_| true,
+    );
+    for f in &folders {
+        fs::write(f.0.join("to_boubou.txt"), hello("L", "reader")).unwrap();
+    }
+    poll(&mut group, &activity);
+    let hosts = folders.each_ref().map(|f| {
+        let host = answer(f, "L", "setup");
+        fs::write(
+            f.0.join("to_boubou.txt"),
+            frame("L", 2, &host, 0, 0, &json!({"paused":false}), &[]),
+        )
+        .unwrap();
+        host
+    });
+    poll(&mut group, &activity);
+    // The probe is due again by the time we get to the next caller.
+    for host in &hosts {
+        let game = group.active().unwrap();
+        assert_eq!(game.reserved(), Some(host.as_str()));
+        game.defer(Waiting::Memory);
+        game.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
+        poll(&mut group, &activity);
+        poll(&mut group, &activity);
+    }
+    group.active().unwrap().defer(Waiting::Memory);
+    poll(&mut group, &activity);
+    assert!(group.waiting_for_memory());
+    poll(&mut group, &activity);
+    let second = group.active().unwrap();
+    assert_eq!(second.reserved(), Some(hosts[1].as_str()));
+    second.request_files();
+    poll(&mut group, &activity);
+    let (pending, _, _) = group.prepare(false).unwrap();
+    assert_eq!(pending, hosts[1]);
+    let done = group.finish_files(&pending, Waiting::FilesReady).unwrap();
+    assert!(done.files_ready());
+    poll(&mut group, &activity);
+    assert_eq!(group.active().unwrap().reserved(), Some(hosts[1].as_str()));
+}
+
+#[test]
+fn a_memory_probe_keeps_the_original_wait_visible() {
+    let activity = Activity::default();
+    let (mut group, folder) = confirmed(&json!({"paused":false}), &activity);
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    let host = game.reserved().unwrap().to_owned();
+    game.defer(Waiting::Memory);
+    game.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
+    for (publication, paused) in [(3, true), (4, false)] {
+        let state = json!({"paused":paused});
+        fs::write(
+            folder.0.join("to_boubou.txt"),
+            frame("L", publication, &host, 0, 0, &state, &[]),
+        )
+        .unwrap();
+        group
+            .poll(&activity, Waiting::Resource, false, Game::wait)
+            .unwrap();
+        assert_eq!(group.waiting_for_memory(), !paused);
+    }
+    group
+        .poll(&activity, Waiting::Resource, true, Game::wait)
+        .unwrap();
+    assert!(group.waiting_for_memory());
+    let game = group.active().unwrap();
+    assert_eq!(read(game)["state"]["status"], "waiting_for_memory");
+}
+
+#[test]
+fn play_can_use_an_external_publication_while_transfers_are_occupied() {
+    let activity = Activity::default();
+    let (mut group, folder) = confirmed(&json!({"paused":false}), &activity);
+    poll(&mut group, &activity);
+    group.active().unwrap().request_files();
+    poll(&mut group, &activity);
+    let (pending, _, _) = group.prepare(true).unwrap();
+    poll(&mut group, &activity);
+    answer(&folder, "L", "busy");
+    let game = group.finish_files(&pending, Waiting::Busy).unwrap();
+    game.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
+    assert_eq!(group.prepare(true).unwrap().0, pending);
+    poll(&mut group, &activity);
+    answer(&folder, "L", "busy");
+    group.finish_files(&pending, Waiting::FilesReady).unwrap();
+    poll(&mut group, &activity);
+    assert!(group.active().unwrap().files_ready());
+}
+
+#[test]
+fn occupied_transfers_allow_other_setups_to_verify_without_repeating_a_miss() {
+    let activity = Activity::default();
+    let folders = [Folder::new(), Folder::new(), Folder::new(), Folder::new()];
+    let mut group = DesktopGroup::new(
+        folders.iter().map(|f| f.0.clone()).collect::<Vec<_>>(),
+        |_| true,
+    );
+    for folder in &folders {
+        let setup = hello("L", "reader").replace("\"game\":", "\"prepare_only\":true,\"game\":");
+        fs::write(folder.0.join("to_boubou.txt"), setup).unwrap();
+    }
+    poll(&mut group, &activity);
+    let hosts = folders.each_ref().map(|folder| {
+        let host = answer(folder, "L", "setup");
+        let echo = frame("L", 2, &host, 0, 0, &json!({"paused":true}), &[]);
+        fs::write(folder.0.join("to_boubou.txt"), echo).unwrap();
+        host
+    });
+    poll(&mut group, &activity);
+    for phase in [Phase::Consent(10), Phase::Downloading(1, 10)] {
+        let (_, _, operation) = group.prepare(false).unwrap();
+        operation.set_phase(phase);
+    }
+    let (miss, _, _) = group.prepare(true).unwrap();
+    group.finish_files(&miss, Waiting::Busy).unwrap();
+    let (complete, _, _) = group.prepare(true).unwrap();
+    assert_eq!(complete, hosts[3]);
+    group.finish_files(&complete, Waiting::FilesReady).unwrap();
+    poll(&mut group, &activity);
+    for (folder, status) in
+        folders
+            .iter()
+            .zip(["awaiting_approval", "downloading", "busy", "files_ready"])
+    {
+        answer(folder, "L", status);
+    }
+    assert!(group.active().is_none() && group.prepare(true).is_none());
+    group
+        .finish_files(&hosts[0], Waiting::MissingFiles)
+        .unwrap();
+    assert_eq!(group.prepare(false).unwrap().0, miss);
 }

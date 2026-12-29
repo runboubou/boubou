@@ -148,10 +148,10 @@ unsafe extern "C" fn menu_activate(context: *mut c_void, index: c_int, submenu: 
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn menu_dismiss(context: *mut c_void) {
+unsafe extern "C" fn menu_open(context: *mut c_void) {
     // SAFETY: called by AppKit before the next independent opening.
     let context = unsafe { &mut *context.cast::<Context>() };
-    while context.app.back() {}
+    context.app.open();
 }
 
 #[unsafe(no_mangle)]

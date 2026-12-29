@@ -9,6 +9,44 @@ use boubou_runtime::{
 /// How often the latest state repeats, so a long wait still finds a lost client.
 const REPEAT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
+const NDJSON: &str = "application/x-ndjson";
+const APPROVAL: &str = "application/x-ndjson;approval=1";
+
+/// Only an explicit range opts into the additional state. A quoted comma stays in its parameter.
+fn accepts_approval(header: &str) -> bool {
+    let (mut quoted, mut escaped) = (false, false);
+    let ranges = header.split(|c| {
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = quoted && !escaped && c == '\\';
+        c == ',' && !quoted
+    });
+    ranges.filter_map(form::split).any(|(media, params)| {
+        media.eq_ignore_ascii_case(NDJSON)
+            && params
+                .iter()
+                .any(|(name, value)| name == "approval" && *value == "1")
+            && params.iter().all(|(name, value)| match name.as_str() {
+                "approval" => true,
+                "q" => positive_quality(value),
+                _ => false,
+            })
+    })
+}
+
+fn positive_quality(value: &str) -> bool {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    fraction.len() <= 3
+        && match whole {
+            "0" => {
+                fraction.bytes().all(|b| b.is_ascii_digit()) && fraction.bytes().any(|b| b != b'0')
+            }
+            "1" => fraction.bytes().all(|b| b == b'0'),
+            _ => false,
+        }
+}
+
 fn record(client: &mut impl Write, value: &Value) -> io::Result<()> {
     chunk(client, format!("{value}\n").as_bytes())
 }
@@ -46,7 +84,7 @@ impl Request<'_, '_> {
             }
         };
         if !offered {
-            return Refusal::NotSelected.send(&mut client, self.cors, false);
+            return Refusal::NotSelected.send(&mut client, self.cors, self.parsed);
         }
         if kind == "realtime" {
             let stages = fields
@@ -55,6 +93,11 @@ impl Request<'_, '_> {
                 .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)));
             return match Selection::resolve(stages) {
                 Ok(selection) => {
+                    if let Err(reason) = selection.check_capacity() {
+                        let (status, mut error) = Refusal::RunnerUnavailable.details();
+                        error["message"] = reason.into();
+                        return self.send(&mut client, status, json!({"error": error}));
+                    }
                     let models: Vec<_> = selection.models().collect();
                     self.follow(&mut client, &models, operation)
                 }
@@ -97,6 +140,11 @@ impl Request<'_, '_> {
         models: &[Model],
         operation: &Operation,
     ) -> Result<()> {
+        let approval = self.parsed.headers.iter().any(|field| {
+            field.name.eq_ignore_ascii_case("Accept")
+                && str::from_utf8(field.value).is_ok_and(accepts_approval)
+        });
+        let media = if approval { APPROVAL } else { NDJSON };
         let runtime = &self.desk.runtime;
         let closing = &self.desk.closing;
         let lost = AtomicBool::new(false);
@@ -110,7 +158,7 @@ impl Request<'_, '_> {
             let mut report = || -> Result<()> {
                 write!(
                     client,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
+                    "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\n\
                      Cache-Control: no-store\r\n{}Transfer-Encoding: chunked\r\n\
                      Connection: close\r\n\r\n",
                     self.cors
@@ -120,6 +168,7 @@ impl Request<'_, '_> {
                 while !work.is_finished() {
                     self.waiting(client, &lost)?;
                     let latest = match operation.phase() {
+                        Phase::Consent(_) if approval => "awaiting_approval",
                         Phase::Waiting | Phase::Consent(_) => "waiting",
                         Phase::Downloading(..) => "downloading",
                         Phase::Paused => "paused",

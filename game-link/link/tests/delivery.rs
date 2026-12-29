@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn only_a_fresh_empty_leave_can_withdraw_outstanding_work() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    let path = c.game.folder.join("to_boubou.txt");
+    let request = json!({"seq":1,"type":"reply","response":{"user_text":"continue"}});
+    c.write(std::slice::from_ref(&request));
+    c.game.wait().unwrap();
+    assert_eq!(c.game.binding.as_ref().unwrap().pending.len(), 1);
+    let leave = json!({"paused":true,"leave":true});
+    let next = c.publication + 1;
+    for (host, publication, records) in [
+        ("other", next, vec![]),
+        (&c.host, c.publication, vec![]),
+        (&c.host, next, vec![request]),
+    ] {
+        fs::write(&path, frame("L", publication, host, 0, 0, &leave, &records)).unwrap();
+        c.game.wait().unwrap();
+        assert!(c.game.linked());
+    }
+    fs::write(path, frame("L", next, &c.host, 0, 0, &leave, &[])).unwrap();
+    c.game.wait().unwrap();
+    assert!(c.game.binding.is_none());
+}
+
+#[test]
 fn same_size_rewrites_arrive_but_torn_or_old_frames_and_rereads_do_not_renew_authority() {
     let mut c = Client::open(json!({"stt":STT}));
     c.arm();

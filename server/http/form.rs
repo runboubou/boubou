@@ -108,7 +108,7 @@ fn token(value: &str) -> bool {
 
 /// A header value before its first `;`, and its parameters with lower-case names. Quoted values
 /// stay as sent. A repeated parameter makes the header unreadable.
-fn split(header: &str) -> Option<(&str, Vec<(String, &str)>)> {
+pub(super) fn split(header: &str) -> Option<(&str, Vec<(String, &str)>)> {
     let mut params = Vec::new();
     let Some((value, mut rest)) = header.split_once(';') else {
         return Some((header.trim(), params));

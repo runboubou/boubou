@@ -4,7 +4,7 @@
 
 extern void menu_render(void *context, void *view);
 extern bool menu_activate(void *context, int index, bool submenu);
-extern void menu_dismiss(void *context);
+extern void menu_open(void *context);
 extern void menu_shutdown(void *context);
 
 enum { KindHeader, KindConnected, KindActive, KindTransfer, KindText, KindItem, KindMore,
@@ -44,6 +44,12 @@ static BOOL Activates(NSEvent *event) {
     return event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49;
 }
 
+static BOOL RepeatedActivation(NSEvent *event) {
+    if (event.type == NSEventTypeKeyDown) return Activates(event) && event.isARepeat;
+    return (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp)
+        && event.clickCount > 1;
+}
+
 static void Highlight(NSView *view) {
     [NSColor.quaternaryLabelColor setFill];
     [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(view.bounds,5,0) xRadius:7 yRadius:7] fill];
@@ -59,7 +65,7 @@ static void Highlight(NSView *view) {
 - (void)mouseUp:(NSEvent *)event {
     // A drag from the menu bar ends here without a button mouseDown.
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!NSPointInRect(point, self.bounds)) return;
+    if (RepeatedActivation(event) || !NSPointInRect(point, self.bounds)) return;
     NSMenuItem *item = self.enclosingMenuItem;
     // AppKit dismisses the menu at the end of the drag, before navigation.
     [NSRunLoop.mainRunLoop performBlock:^{
@@ -161,7 +167,11 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
         end -= 20;
     }
     NSTextField *name = Label(title, header ? [NSFont boldSystemFontOfSize:font.pointSize] : font, NSColor.labelColor);
-    if (NSWidth(name.frame) > end - Inset) name.toolTip = title;
+    if (NSWidth(name.frame) > end - Inset) {
+        name.toolTip = title;
+        // Keep a suffix that distinguishes otherwise identical app names.
+        name.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    }
     name.frame = NSMakeRect(Inset-2, round(center - NSHeight(name.frame)/2), end - Inset+2, NSHeight(name.frame));
     name.autoresizingMask = NSViewWidthSizable;
     [view addSubview:name];
@@ -195,7 +205,9 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 
 @interface BouBouMenu : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(nonatomic) void *context;
-@property(nonatomic) BOOL preview, stopped, reset, tracking;
+@property(nonatomic) BOOL preview, stopped, reset, tracking, launching;
+@property(nonatomic) NSTimeInterval deadline;
+@property(nonatomic, strong) NSRunningApplication *launcher;
 @property(nonatomic) NSStatusItem *item;
 @property(nonatomic) NSMenu *root, *more;
 @property(nonatomic) NSTimer *timer;
@@ -203,6 +215,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 
 @implementation BouBouMenu
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    self.reset = !self.preview;
     self.root = [NSMenu new];
     self.root.minimumWidth = Width;
     self.root.autoenablesItems = NO;
@@ -211,6 +224,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     BOOL login = [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent
                   paramDescriptorForKeyword:keyAELaunchedAsLogInItem] != nil;
     if (self.preview || !login) {
+        self.launching = YES;
         // AppKit can resize the item at the screen origin before moving it
         // into the menu bar. Opening there would anchor the menu on the left.
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(placed:)
@@ -223,7 +237,15 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     NSWindow *window = self.item.button.window;
     if (!NSIntersectsRect(window.frame, window.screen.frame)) return;
     [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidMoveNotification object:window];
-    [self show];
+    // A slow status item consumes the grace period. Never delay it again.
+    NSTimeInterval delay = MAX(0, self.deadline - NSProcessInfo.processInfo.systemUptime);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        NSRunningApplication *current = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (self.launching && (self.preview || [self.launcher isEqual:current] ||
+                              [current isEqual:NSRunningApplication.currentApplication])) {
+            [self show];
+        }
+    });
 }
 
 - (void)show {
@@ -233,13 +255,14 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    self.launching = NO;
     [self show];
     return NO;
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (self.reset && !self.tracking) {
-        menu_dismiss(self.context);
+        menu_open(self.context);
         self.reset = NO;
     }
     [self refresh];
@@ -250,6 +273,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
+    self.launching = NO;
     self.tracking = YES;
     if (self.preview) return;
     self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
@@ -267,7 +291,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 
 - (void)press:(NSButton *)button {
     NSMenuItem *item = button.enclosingMenuItem;
-    if (!item || item.menu != self.root) return;
+    if (!item || item.menu != self.root || RepeatedActivation(NSApp.currentEvent)) return;
     BOOL leaves = item.representedObject != nil;
     if (leaves) [self.root cancelTracking];
     menu_activate(self.context, (int)item.tag, false);
@@ -276,6 +300,11 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 
 - (void)choose:(NSMenuItem *)sender {
     if (!sender.menu || self.stopped) return;
+    if (RepeatedActivation(NSApp.currentEvent)) {
+        self.reset = NO;
+        [self show];
+        return;
+    }
     BOOL submenu = sender.menu == self.more;
     if (menu_activate(self.context, (int)sender.tag, submenu)) {
         [self stop];
@@ -369,9 +398,13 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
 
 void menu_run(void *context, const void *svg, size_t length, bool preview) {
     @autoreleasepool {
+        BouBouMenu *menu = [BouBouMenu new];
+        if (!preview) {
+            menu.launcher = NSWorkspace.sharedWorkspace.frontmostApplication;
+            menu.deadline = NSProcessInfo.processInfo.systemUptime + 0.2;
+        }
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        BouBouMenu *menu = [BouBouMenu new];
         menu.context = context;
         menu.preview = preview;
         menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];

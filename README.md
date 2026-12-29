@@ -41,7 +41,7 @@ On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those 
 <details>
 <summary>Try it on a Mac or Linux with curl</summary>
 
-List the models, then read one line with Pocket TTS. The [native workers](engines/README.md) run offline once the requested files are installed.
+List the models, then read one line with Pocket TTS. With Desktop, [prepare the selected model and voice](server/README.md#desktop-preparation) before sending text. The [native workers](engines/README.md) run offline once the requested files are installed.
 
 ```sh
 curl -fsS http://127.0.0.1:2682/v1/models

@@ -151,7 +151,7 @@
       "post": {
         "operationId": "prepareModels",
         "summary": "Prepare model files for a selection",
-        "description": "Desktop loopback only. Checks local files and streams newline-delimited status records while awaiting local approval, downloading or verifying. Active approval, pause, resume and cancel controls stay local to Desktop. Operation must be enabled in --apis. Reserves no worker, capacity or session.",
+        "description": "On a trusted Desktop loopback origin, check GET /capabilities for the enabled operation and prepare path. Prepare once per host and selection before sending content. Approval, pause, resume and cancel controls stay on Desktop. Disable client retries. Only a 409 busy from this endpoint allows bounded backoff. After a refusal or a lost stream, wait for a deliberate retry.",
         "tags": [
           "Discovery"
         ],
@@ -173,7 +173,7 @@
         },
         "responses": {
           "200": {
-            "description": "Streamed newline-delimited JSON status updates ending in prepared, cancelled or failed. Only prepared confirms verified files.",
+            "description": "Read one JSON record per line and check the response Content-Type. An explicit application/x-ndjson;approval=1 range with positive quality in any Accept list selects the approval variant. It distinguishes awaiting_approval from resource waiting. Otherwise the server returns plain application/x-ndjson, where waiting can mean either. Only prepared confirms verified files. It reserves no worker, memory or session. Preserve the code on cancelled or failed.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -189,6 +189,27 @@
               "application/x-ndjson": {
                 "schema": {
                   "$ref": "#/components/schemas/PrepareEvent"
+                }
+              },
+              "application/x-ndjson;approval=1": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PrepareEvent"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "state"
+                      ],
+                      "properties": {
+                        "state": {
+                          "const": "awaiting_approval"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  ]
                 }
               }
             }
@@ -218,7 +239,7 @@
             "$ref": "#/components/responses/ExcessBody"
           },
           "503": {
-            "description": "The service is stopping or the requested backend cannot run on this host.",
+            "description": "The service is stopping or the selection cannot run on this host. A Realtime selection that exceeds physical capacity returns runner_unavailable with the reason before streaming.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -363,7 +384,7 @@
       "post": {
         "operationId": "detectSpeech",
         "summary": "Find speech spans or estimate turn completion",
-        "description": "Select a model and optional backend from /models. A binding with turn_completion set to true estimates whether the speaker has finished.",
+        "description": "Select a model and optional backend from /models. A binding with turn_completion set to true estimates whether the speaker has finished. Disable automatic retries.",
         "tags": [
           "Detection"
         ],
@@ -585,7 +606,7 @@
       "post": {
         "operationId": "createTranscription",
         "summary": "Transcribe a recording",
-        "description": "Send options in the request body. Disable automatic retries because work may have started. HTTP/1.1 clients can use Expect: 100-continue. The gateway enforces upload and inference limits separately.",
+        "description": "Send options in the request body. Disable automatic retries because work may have started. HTTP/1.1 clients can use Expect: 100-continue for upload admission only. The gateway enforces upload and inference limits separately.",
         "tags": [
           "Transcription"
         ],
@@ -1002,7 +1023,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Use the key in the file named when boubou serve starts. Send it in exactly one Authorization header. A second credential is invalid."
+        "description": "Use the key in the file named when boubou serve starts. Send it in exactly one Authorization header. A second credential is invalid. Browsers and Node's built-in fetch send Sec-Fetch-* headers and always need the key, even on loopback."
       },
       "realtimeOffer": {
         "type": "apiKey",
@@ -2046,9 +2067,9 @@
         }
       },
       "AccessControlExposeHeaders": {
-        "description": "On `/v1` routes, present with `Access-Control-Allow-Origin`. The 404 for a path without `/v1` has no such header.",
+        "description": "On `/v1` routes, present with `Access-Control-Allow-Origin`. The 404 for a path without `/v1` has it only for a POST to a known audio route.",
         "schema": {
-          "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
+          "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry"
         }
       },
       "Allow": {
@@ -2078,6 +2099,12 @@
         "schema": {
           "type": "string"
         }
+      },
+      "ShouldRetry": {
+        "description": "Only on failed audio POSTs, including refusals before upload and paths without `/v1`. Absent from preparation and discovery. Disable automatic retries even if the response is lost.",
+        "schema": {
+          "const": "false"
+        }
       }
     },
     "responses": {
@@ -2094,7 +2121,7 @@
           "Access-Control-Expose-Headers": {
             "required": true,
             "schema": {
-              "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
+              "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry"
             }
           },
           "Access-Control-Allow-Methods": {
@@ -2144,7 +2171,7 @@
           "Access-Control-Expose-Headers": {
             "required": true,
             "schema": {
-              "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate"
+              "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry"
             }
           },
           "Access-Control-Allow-Methods": {
@@ -2270,6 +2297,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2314,6 +2344,9 @@
           },
           "WWW-Authenticate": {
             "$ref": "#/components/headers/WWWAuthenticate"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2350,6 +2383,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2387,6 +2423,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2426,6 +2465,9 @@
           },
           "Allow": {
             "$ref": "#/components/headers/Allow"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2462,6 +2504,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2488,7 +2533,7 @@
         }
       },
       "Busy": {
-        "description": "The selected model is in use.",
+        "description": "A preparation slot or the selected worker is busy. Only POST /models/prepare allows bounded backoff. Never replay an audio POST automatically.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"
@@ -2498,6 +2543,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2534,6 +2582,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2570,6 +2621,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2607,6 +2661,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2679,6 +2736,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2718,6 +2778,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {

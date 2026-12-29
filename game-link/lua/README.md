@@ -11,10 +11,11 @@ together. If setup stalls, check the versions and use one client per folder.
    directory and a `42/mod.info` file. Test in a single-player save.
 2. In the mod's `42/media/lua/client/BouBouDemo/` directory, put `BouBou.lua`,
    [Demo.lua](examples/Demo.lua) and **one** example from the table.
-3. Enable the mod and enter the save. The note above the player shows setup
-   status. Allow the requested models and, for held speech, microphone access.
-4. Use **F8** when ready. **F7** stops a request or playback, even after generation
-   has finished. Choose other keys in `Demo.lua` if these are already bound.
+3. Enable the mod and enter the save. The note above the player shows the next
+   step. Allow the requested models and, for held speech, microphone access.
+4. Use **F8** when ready, or to retry a lost or failed setup. **F7** stops a
+   request or playback, even after generation has finished. Choose other keys
+   in `Demo.lua` if these are already bound.
 
 | File | F8 | What the mod does |
 | --- | --- | --- |
@@ -30,7 +31,10 @@ again. A tap still works without microphone access.
 
 The game creates `Zomboid/mod_storage/<mod id>/`. BouBou discovers the folder
 automatically. Use one writer per mod. Keep the module under your own mod's
-Lua path and change the `require` paths when adopting the examples.
+Lua path and change the `require` paths when adopting the examples. They
+leave on death, player replacement or return to the main menu. A temporary
+player gap only withdraws the talk key. The examples keep ticking as paused
+so Stop and acknowledgments still work.
 
 ## Connect your app
 
@@ -45,13 +49,17 @@ end)
 
 In plain Lua, create `~/.boubou/apps/<app-id>/` and pass the absolute directory
 as the second argument to `BouBou.open`. Set `game` to that app ID. Call
-`link.tick(unixMilliseconds, paused)` from the app loop. Open a fresh client
-for a different model selection. Retire the old writer first.
+`link.tick(unixMilliseconds, paused)` from the app loop.
+
+Call `link.leave()` on exit, disable, death or a save change, then stop ticking
+that link. It tells BouBou to end the session at once, ignores late results and
+abandons unfinished requests. Leave before opening a link for another model
+selection.
 
 - Read `link.state` after a tick. Wait for `ready` before submitting. It also
   reports setup status, the current position, provisional reply captions
   and playback. Dictation arrives separately in `onTranscript`.
-  Pause gates initial model preparation and revokes microphone access and any
+  Pause gates initial model preparation on an ordinary link and revokes microphone access and any
   unused transcript source. Once ready, the app can still send typed requests,
   record facts or supply a line while paused. The examples wait for resume.
 - For held speech, pass `link.tick(ms, paused, key, down, remember)`. Supply
@@ -117,6 +125,65 @@ for a different model selection. Retire the old writer first.
   before the key is verified. Playback includes gaps between chunks of an
   open item. During capture, sound waits for release.
 
+## Prepare files before play
+
+Set `prepare_only = true` to request the files from an Enable button, even
+while the game is paused. BouBou asks once and never becomes `ready` on this
+link. The client sends only the game, models, backends, voice,
+`context_budget` and `max_output_tokens`, so it can share the settings used for play.
+
+```lua
+return function(app, BouBou)
+    local settings = {
+        game = "projectzomboid", llm = "Qwen3.5-4B-Q4_K_M",
+        instructions = "Answer in one short sentence."
+    }
+    local link, preparing
+
+    -- Call on disable, death, a save change and exit.
+    function app.disable()
+        if link then link.leave() end
+        link = nil
+    end
+
+    -- Call from an Enable or Retry button.
+    function app.enable()
+        app.disable()
+        preparing = true
+        link = BouBou.open(setmetatable({ prepare_only = true }, { __index = settings }))
+    end
+
+    -- Call every frame, even while paused. Set playable when the player can act.
+    function app.tick(ms, paused, playable)
+        if not link then return end
+        link.tick(ms, paused)
+        if preparing and link.state.status == "files_ready" and playable and not paused then
+            app.disable()
+            preparing = false
+            link = BouBou.open(settings)
+        end
+        app.show(link.state)
+    end
+end
+```
+
+`app.show` belongs to your app. Tell the player what to do when the status changes.
+
+| Status | Show |
+| --- | --- |
+| `setup` | Start or install BouBou. |
+| `awaiting_approval` | Open BouBou in the menu bar or tray and choose Download. |
+| `waiting`, `downloading`, `verifying` | Progress. `downloading` includes `downloaded` and `total` bytes. |
+| `paused`, `busy`, `waiting_for_memory` | Resume in BouBou, or wait. |
+| `files_ready` | Continue playing to start the models. |
+| `failed`, `missing_files`, `lost` | Offer Retry. With a `code` on `failed`, check the configuration or update BouBou. |
+
+The client keeps looking until BouBou first answers. After that no link,
+file-only or ordinary, asks again by itself before `ready`. If the connection
+ends first, `failed`, `missing_files` and `files_ready` stay. Any other status
+becomes `lost` with `code` set to `disconnected` or `host_changed`. Retry
+leaves the old link and opens a new one.
+
 ## Handle results
 
 In the examples, the local target table marks a result for display to that
@@ -179,12 +246,12 @@ completion, cancellation or loss. Stop cannot undo an effect.
   escaping and framing. The client reserves room for counters, input changes
   and cancellation.
 - `onLost(reason, pending)` receives published requests still awaiting a
-  terminal, keyed by sequence. Their outcomes are unknown. The client opens
-  a fresh binding automatically and never replays these requests.
+  terminal, keyed by sequence. Their outcomes are unknown. A link that was
+  `ready` opens a fresh binding automatically and never replays these requests.
 
 Use `BouBou.json.array()` for an empty array in a schema, `{}` for an empty
 object and `BouBou.json.null` for JSON null. Ordinary Lua sequences encode
 as arrays. The client also accepts `{}` for empty `tools` and `context` lists.
 
 Run `lua5.1 game-link/lua/tests/run.lua` from the repository root to exercise
-the protocol and all four examples with simulated game input and storage.
+the protocol, setup flow and all four examples with simulated game input and storage.

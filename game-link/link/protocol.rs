@@ -37,6 +37,8 @@ pub(super) struct Frame {
 pub(super) struct Input {
     pub paused: bool,
     #[serde(default)]
+    pub leave: bool,
+    #[serde(default)]
     pub input: u64,
     pub key: Option<Button>,
     pub grant: Option<String>,
@@ -132,6 +134,13 @@ fn id(s: &str) -> bool {
 }
 
 impl Frame {
+    pub(super) fn idle(&self) -> bool {
+        self.records.is_empty()
+            && self.state.input == 0
+            && self.state.key.is_none()
+            && self.state.grant.is_none()
+    }
+
     fn decode(bytes: &[u8], header: &[u8]) -> Option<Self> {
         if bytes.len() > APP_BYTES
             || !bytes
@@ -152,6 +161,8 @@ impl Frame {
             || frame.through > MAX
             || frame.cut > MAX
             || frame.state.input > MAX
+            || (frame.state.leave
+                && (frame.host.is_empty() || frame.config.is_some() || !frame.idle()))
             || !header.starts_with(prefix(&frame.load, frame.publication, &frame.host).as_bytes())
         {
             return None;

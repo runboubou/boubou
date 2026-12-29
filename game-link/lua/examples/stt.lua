@@ -1,6 +1,5 @@
 local demo = require("BouBouDemo/Demo")
-local link, show = demo({ stt = "whisper-base" })
 
-function link.onTranscript(press, words)
+demo({ stt = "whisper-base" }, nil, function(_, press, words, show)
     show(press.state, words)
-end
+end)

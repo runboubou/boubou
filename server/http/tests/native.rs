@@ -243,17 +243,23 @@ fn an_upload_and_maintenance_exclude_each_other() {
     let link = &door.links.here;
     let body = multipart("file", &[("model", DETECTOR)], &silence(16_000, 1));
     let head = format!(
-        "POST /v1/audio/detections?app_name=Dictation HTTP/1.1\r\nHost: {}\r\n\
-         Authorization: Bearer {}\r\nContent-Type: multipart/form-data; boundary=x\r\n\
-         Content-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        "POST /v1/audio/detections?app_name=Dictation HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\n\
+         Authorization: Bearer {1}\r\nContent-Type: multipart/form-data; boundary=x\r\n\
+         Content-Length: {2}\r\nExpect: 100-continue\r\n\r\n",
         address(link),
         key(link),
         body.len()
     );
 
+    let unauthorized = request(link, &head.replace(key(link), "wrong"));
+    api_error(&unauthorized, 401, "invalid_api_key");
+    assert!(unauthorized.contains("\r\nx-should-retry: false\r\n"));
+
     // Maintenance wins: the body is refused before it is invited.
     let claim = activity.maintenance().ok().unwrap();
-    api_refusal(&request(link, &head), 503, "shutting_down");
+    let refusal = request(link, &head);
+    api_error(&refusal, 503, "shutting_down");
+    assert!(refusal.contains("\r\nx-should-retry: false\r\n"));
     drop(claim);
 
     // The upload wins: it is protected but inactive until its body arrives.
@@ -274,6 +280,7 @@ fn an_upload_and_maintenance_exclude_each_other() {
     client.write_all(&body).unwrap();
     let reply = exchange(client, "");
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert!(!reply.contains("\r\nx-should-retry:"));
     assert!(activity.snapshot().entries.is_empty());
     assert!(activity.maintenance().is_ok());
     drop(door);
@@ -330,6 +337,7 @@ fn a_transcription_refuses_what_it_cannot_honor() {
     // Everything is valid here, but the model cannot be prepared.
     let reply = transcribe(&accepted, &silence(16_000, 1));
     assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+    assert!(reply.contains("\r\nx-should-retry: false\r\n"));
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }

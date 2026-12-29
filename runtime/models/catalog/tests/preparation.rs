@@ -1,6 +1,118 @@
 use super::*;
 
 #[test]
+fn withdrawing_an_offer_stops_hashing_a_new_candidate() -> anyhow::Result<()> {
+    use crate::{
+        Runtime,
+        activity::{Command, Phase, Source},
+    };
+    use std::{cell::Cell, fs, sync::atomic::Ordering};
+
+    let Some(dir) = crate::test_support::isolated_whisper()? else {
+        return Ok(());
+    };
+    const LARGE: Recognizer = Recognizer {
+        files: &[Asset {
+            size: 4 << 20,
+            ..SIX.files[0]
+        }],
+        ..SIX
+    };
+    let host = Runtime::desktop(&dir);
+    let path = dir.join("qwen").join(LARGE.files[0].path);
+    fs::create_dir_all(path.parent().unwrap())?;
+    for retire in [false, true] {
+        let op = host.activity.admit(Source::Game, None).unwrap();
+        let offered = Cell::new(false);
+        let stopped = Cell::new(false);
+        let result = host.prepare_for(&[Model::Recognition(&LARGE)], &op, &|| {
+            assert!(!stopped.get(), "continued hashing after withdrawal");
+            if let Phase::Consent(_) = op.phase() {
+                if !offered.replace(true) {
+                    fs::File::create(&path)?.set_len(LARGE.files[0].size)?;
+                    host.executor
+                        .files
+                        .published
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    if retire {
+                        op.retire();
+                    } else {
+                        let control = host.activity.snapshot().entries[0].control.unwrap();
+                        assert!(host.activity.control(control.token, Command::Cancel));
+                    }
+                    stopped.set(true);
+                }
+            }
+            Ok(())
+        });
+        assert!(stopped.get() && result.unwrap_err().is::<crate::Cancelled>());
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_external_writer_satisfies_only_a_verified_offer() -> anyhow::Result<()> {
+    use crate::{
+        Runtime,
+        activity::{Command, Phase, Source},
+    };
+    use std::{
+        cell::Cell,
+        fs,
+        time::{Duration, Instant},
+    };
+
+    let Some(dir) = crate::test_support::isolated_whisper()? else {
+        return Ok(());
+    };
+    let host = Runtime::desktop(&dir);
+    let op = host.activity.admit(Source::Preparation, None).unwrap();
+    let file = dir.join("qwen").join(SIX.files[0].path);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, b"badbad")?;
+    let files = &host.executor.files;
+    let models = [Model::Recognition(&SIX)];
+    let missing = files.missing(&models, &|| Ok(()))?.unwrap();
+    assert!(!host.can_reuse(models[0]));
+    assert!(!files.published_copy(&models, &missing, &|| {
+        panic!("rehashed unchanged corrupt candidate")
+    }));
+    let shown = Cell::new(None);
+    let published = Cell::new(false);
+    let start = Instant::now();
+    // Simulate another process. It cannot signal this Runtime's inventory.
+    host.prepare_for(&models, &op, &|| {
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(8), "stale offer");
+        if let Phase::Consent(6) = op.phase() {
+            let token = host.activity.snapshot().entries[0].control.unwrap().token;
+            if let Some(first) = shown.replace(Some(token)) {
+                assert_eq!(token, first, "a corrupt file must not replace the offer");
+            }
+            if start.elapsed() > Duration::from_millis(1250) && !published.replace(true) {
+                let replacement = file.with_extension("new");
+                fs::write(&replacement, b"abcdef")?;
+                fs::File::options()
+                    .write(true)
+                    .open(&replacement)?
+                    .set_modified(file.metadata()?.modified()?)?;
+                fs::rename(replacement, &file)?;
+            }
+        }
+        Ok(())
+    })?;
+    assert!(published.get());
+    assert!(host.can_reuse(models[0]));
+    assert!(
+        !host
+            .activity
+            .control(shown.get().unwrap(), Command::Approve)
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn a_publication_during_a_larger_prompt_keeps_the_remaining_download_controllable() -> Result<()> {
     use crate::activity::{Command, Phase, Source};

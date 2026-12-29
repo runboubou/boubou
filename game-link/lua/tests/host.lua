@@ -4,6 +4,7 @@ local json = BouBou.json
 local folder, game, mode = arg[1], arg[2], arg[3] or "llm"
 local config = { game = game }
 if mode == "all" or mode == "llm" then config.llm = "Qwen3.5-4B-Q4_K_M" end
+if mode == "prepare" then config.llm, config.prepare_only = "Qwen3.5-4B-Q4_K_M", true end
 if mode == "queue" then config.llm, config.interrupt_response = "Qwen3.5-4B-Q4_K_M", false end
 if mode == "all" or mode == "stt" then config.stt = "whisper-base" end
 if mode == "all" or mode == "tts" then config.tts = "pocket-tts:english_2026-10" end
@@ -48,6 +49,7 @@ for line in io.lines() do
     elseif op == "record" then request, err = link.record({ user_text = value })
     elseif op == "cancel" then request, err = link.cancel(assert(requests[tonumber(value)]))
     elseif op == "stop" then link.stop()
+    elseif op == "leave" then link.leave()
     else
         if op == "tick" then now = assert(tonumber(value))
         elseif op == "pause" or op == "resume" then paused = op == "pause"

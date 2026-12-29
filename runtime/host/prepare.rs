@@ -10,23 +10,29 @@ use crate::{
     workers::{Executor, Mode},
 };
 use anyhow::{Context, Result, ensure};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 impl Runtime {
-    /// Fetch and verify the selected binding. Offline inspection is read-only.
+    /// A metadata hint for local startup, including copies in the other default cache.
+    /// No files are fetched or copied. Opening still checks the worker and every digest.
+    pub fn can_reuse(&self, model: Model) -> bool {
+        self.executor.files.can_reuse(model)
+    }
+
+    /// Verify a binding. Online may download, offline only inspects this cache.
+    /// Desktop can import local files and returns Busy immediately on writer contention.
     pub fn prepare(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         let _preparing = Preparing;
         Executor::check_runner(model, check)?;
-        self.executor.files.open(
-            model,
-            if self.executor.mode == Mode::Online {
-                Access::Download
-            } else {
-                Access::Inspect
-            },
-            Duration::from_secs(300),
-            check,
-        )?;
+        let (access, wait) = match self.executor.mode {
+            Mode::Desktop => (Access::Reuse, Duration::ZERO),
+            Mode::Offline => (Access::Inspect, Duration::from_secs(300)),
+            Mode::Online => (Access::Download, Duration::from_secs(300)),
+        };
+        self.executor.files.open(model, access, wait, check)?;
         Ok(())
     }
 
@@ -60,11 +66,25 @@ fn prepare_files(
     let mut pending = None;
     let published = || files.published.load(Ordering::Relaxed);
     let mut seen = published();
+    let mut next = Instant::now() + Duration::from_secs(1);
     loop {
         let ticket = operation.ready(check, grant.bytes() != 0, || {
-            let now = published();
-            std::mem::replace(&mut seen, now) != now
-                && pending.as_ref().is_some_and(|p| files.may_reuse(models, p))
+            let Some(estimate) = &pending else {
+                return false;
+            };
+            let now = Instant::now();
+            if published() == seen && now < next {
+                return false;
+            }
+            let Some(consent) = operation.consent() else {
+                return false;
+            };
+            seen = published();
+            next = now + Duration::from_secs(1);
+            files.published_copy(models, estimate, &|| {
+                operation.check_ticket(Some(consent))?;
+                check()
+            })
         })?;
         if let Some(estimate) = pending.take() {
             if ticket.is_some() {
@@ -82,7 +102,10 @@ fn prepare_files(
             operation.check_ticket(ticket)
         };
         let attempted = (|| -> Result<Option<Missing>> {
-            let mut needed = files.missing(models, &current)?;
+            let Some(mut needed) = files.missing(models, &current)? else {
+                current()?;
+                return Ok(None);
+            };
             if let Some(reason) = &retry {
                 needed.expand(reason);
             }
