@@ -114,8 +114,8 @@ jobs:
           python3 -m unittest discover -s .github/scripts -p 'test_*.py' 2>&1 | tee "$RUNNER_TEMP/tests.log"
           grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
 
-      - name: Native API acceptance helpers
-        run: python3 -B -m unittest discover -s checks -p 'test_smoke*.py'
+      - name: Smoke script unit tests
+        run: python3 -B -m unittest discover -s tests
 
   linux:
     runs-on: ubuntu-24.04
@@ -164,7 +164,7 @@ jobs:
         run: |
           cargo build --locked --package boubou-server
           cargo build --locked --package boubou
-          python3 -B checks/smoke.py target/debug/boubou
+          python3 -B tests/smoke/smoke.py target/debug/boubou
 
   # Merging requires this check. A skipped or cancelled job fails it too, except the Mac's after a pass on the team's Mac.
   quality:

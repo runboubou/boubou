@@ -8,7 +8,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/config.toml'
-      - 'checks/**'
+      - 'tests/**'
       - 'engines/**'
       - 'runtime/**'
       - 'server/**'
