@@ -31,6 +31,13 @@ python3 -B -m unittest discover -s tests
 
 The Python tests in `tests/unit/` check the scripts in `tests/smoke/` without loading models.
 
+Team machines check `main` and pull requests from
+[trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18) in this
+repository. They run Quality, native archive checks and Windows Clippy and
+tests. GitHub covers other contributions and any missing or unsuccessful
+team checks. Windows Desktop, Game Link and installer tests need an
+interactive session and stay on hosted machines.
+
 Pull request CI checks the protocol, downloads and worker lifecycle without
 loading models. Exercise the changed bindings on real hardware before handoff.
 
@@ -68,10 +75,10 @@ repository. Required checks still apply.
 
 ## Releases
 
-Maintainers bump the version in `Cargo.toml`, merge, then push a matching
-`v<version>` tag on `main`. The Release workflow does the rest. Within a minute
-it rejects a tag that does not match the version or is not on `main`. Then it
-builds the [command-line archives](packaging/native-archives.md), checks them
+Maintainers bump the version in `Cargo.toml`, merge and wait for Quality to
+pass on that commit on `main`. Then they push a matching `v<version>` tag.
+Release checks the tag, commit and Quality result before it builds the
+[command-line archives](packaging/native-archives.md), checks them
 with the model checks for each platform and creates the GitHub release. If a job fails, re-run
 only that job. Re-running everything builds different archives, which the
 release refuses.

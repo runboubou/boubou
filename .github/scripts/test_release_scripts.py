@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -142,12 +143,30 @@ class ReleaseJob(unittest.TestCase):
         verify = re.search(r"\n  verify:\n((?:    .*\n)+)", workflow)[1]
         self.assertIn("statuses: read", verify)
 
+    def commands(self, step):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)(?:\n {{2,6}}\S|\Z)", workflow, re.S)[1])
+
+    def test_tag_requires_successful_push_checks_on_the_tagged_commit(self):
+        version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        command = self.commands("Check that the tag names the version on main")
+        stub = """
+        gh() {
+          case "$2" in
+            "repos/o/r/compare/$SHA...main") echo ahead ;;
+            "repos/o/r/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$SHA&status=success") echo "$PASSES" ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+        for count in ("0", "1"):
+            env = dict(os.environ, SHA=sha, PASSES=count, GITHUB_REF_NAME=f"v{version}", GITHUB_REPOSITORY="o/r")
+            result = subprocess.run(["bash", "-ec", stub + command], cwd=ROOT, env=env, capture_output=True)
+            self.assertEqual(result.returncode == 0, count == "1", result.stderr)
+
     def test_a_release_checks_but_withholds_the_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-
-        def commands(step):
-            return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)(?:\n {{6}}\S|\Z)", workflow, re.S)[1])
-
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             checkout = temporary / "checkout"
@@ -165,7 +184,7 @@ class ReleaseJob(unittest.TestCase):
                    "GITHUB_REPOSITORY": "o/r", "MAC_ARCHIVE": digest(MAC.encode()),
                    "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": ""}
             for step in ("Check the command-line archives", "Publish the checked release assets"):
-                result = subprocess.run(["bash", "-e", "-c", commands(step)], cwd=checkout, env=env,
+                result = subprocess.run(["bash", "-e", "-c", self.commands(step)], cwd=checkout, env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             release = json.loads((checkout / "release.json").read_text())

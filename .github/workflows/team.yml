@@ -1,0 +1,38 @@
+name: Team checks
+
+on:
+  workflow_call:
+    inputs:
+      check:
+        required: true
+        type: string
+    outputs:
+      verified:
+        value: ${{ jobs.receipt.outputs.verified }}
+
+permissions:
+  contents: read
+  statuses: read
+
+jobs:
+  # The controller independently verifies the actors and commit. This job can only read its answer.
+  receipt:
+    if: >-
+      github.run_attempt == 1 && github.repository == 'runboubou/boubou' &&
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    continue-on-error: true
+    outputs:
+      verified: ${{ steps.team.outcome == 'success' && steps.team.outputs.verified == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the team's result
+        id: team
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK: ${{ inputs.check }}
+        run: python3 -B .github/scripts/team_ci.py "$CHECK"

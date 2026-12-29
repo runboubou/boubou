@@ -1,11 +1,7 @@
-"""Wait for the team's own Mac to check a pull request, so that no hosted Mac has to.
+"""Read the controller's result for one platform, check and exact checkout.
 
-A controller in the team's network runs the same checks there and answers with commit statuses: `pending` when the
-Mac starts, with the time by which it will be done, then `success` or `failure`. They name the merge commit and the
-check, and sit on the repository's first commit, where they show up in no pull request.
-
-Only `success` from the controller's account counts. With no answer, a late one, a failure or an error here, a hosted
-Mac does the work. So a missing Mac costs half a minute, and every failure has a public log.
+The controller reports on a fixed mailbox commit so intermediate statuses do
+not appear as PR checks. Only a trusted success replaces a hosted job.
 """
 
 import json
@@ -16,7 +12,14 @@ from urllib.request import Request, urlopen
 
 MAILBOX = "a9120242d55e954349791897f66c39e03524363a"
 CONTROLLER = 70309026  # LuozhuZhang
-CLAIM, ANSWER = 30, 600
+CLAIM, ANSWER = 20, 540
+
+
+def eligible(pull, sender):
+    from trusted_review_gate import MAINTAINERS, official
+
+    return (pull["user"]["id"] in MAINTAINERS and sender in MAINTAINERS
+            and official(pull["head"]["repo"]) and pull["base"]["ref"] == "main")
 
 
 def statuses(etag=None, latest=(), commit=MAILBOX):
@@ -46,7 +49,10 @@ def answer(context, polls, clock=time.time, sleep=time.sleep):
         if status and status["state"] != "pending":
             return status
         if status:
-            deadline = min(int(status["description"].split()[-1]), start + ANSWER)
+            try:
+                deadline = min(int(status["description"].split()[-1]), start + ANSWER)
+            except (ValueError, IndexError, AttributeError):
+                return None
         if clock() >= deadline:
             return None
         sleep(5)
@@ -54,7 +60,7 @@ def answer(context, polls, clock=time.time, sleep=time.sleep):
 
 def report(final):
     # An error line comes from the commit itself, and GitHub obeys "##[set-output name=verified;]true" anywhere in a log.
-    return "The team's Mac: " + (final["description"].replace("#", "") if final else "no answer in time")
+    return "Team check: " + ((final["description"] or final["state"]).replace("#", "") if final else "no answer in time")
 
 
 if __name__ == "__main__":
@@ -66,10 +72,17 @@ if __name__ == "__main__":
             sys.exit(f"Full Realtime qualification on the team's Mac is required for {sha}.")
         print(f"The team's Mac verified both conversations on {sha}.")
         sys.exit(0)
-    final = answer(f"team-mac/{os.environ['GITHUB_SHA']}/{sys.argv[1]}", statuses())
+    if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+        with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+            data = json.load(event)
+        if not eligible(data["pull_request"], data["sender"]["id"]):
+            sys.exit(0)
+
+    platform, check = sys.argv[1].split("/")
+    final = answer(f"team-{platform}/{os.environ['GITHUB_SHA']}/{check}", statuses())
     print(report(final))
     if final and final["state"] == "success":
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write("verified=true\n")
     else:
-        print("A hosted Mac checks this commit.")
+        print("A hosted runner checks this commit.")
