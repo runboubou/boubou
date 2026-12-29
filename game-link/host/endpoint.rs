@@ -6,7 +6,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait},
 };
 use std::sync::{
-    Arc, LazyLock,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
 use windows::{
@@ -22,13 +22,16 @@ use windows_sys::Win32::System::Com::CoIncrementMTAUsage;
 // windows-rs caches the MediaDevice and AppCapability factories for the process.
 // If the last audio thread shuts COM down, a later open can call a stale factory.
 pub(super) fn keep_com_alive() -> windows::core::Result<()> {
-    static MTA: LazyLock<HRESULT> = LazyLock::new(|| {
+    static READY: Mutex<bool> = Mutex::new(false);
+    let mut ready = READY.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*ready {
         let mut cookie = std::ptr::null_mut();
         // SAFETY: the out pointer is valid. Keep this single reference for the
         // lifetime of the process, just like the cached factories.
-        unsafe { HRESULT(CoIncrementMTAUsage(&mut cookie)) }
-    });
-    MTA.ok()
+        unsafe { HRESULT(CoIncrementMTAUsage(&mut cookie)).ok()? };
+        *ready = true;
+    }
+    Ok(())
 }
 
 pub(super) struct Endpoint {
