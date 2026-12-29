@@ -399,7 +399,8 @@ impl Binding {
         let Some(config) = frame.config.take() else {
             return Ok(None);
         };
-        let setup = Setup::parse(config, origin);
+        let host = token::<16>()?;
+        let setup = Setup::parse(&frame.load, &host, config, origin);
         let files = if setup.as_ref().is_ok_and(|s| s.prepare_only) {
             if !frame.idle() {
                 return Ok(None);
@@ -410,7 +411,7 @@ impl Binding {
         };
         Ok(Some(Self {
             load: frame.load,
-            host: token::<16>()?,
+            host,
             setup,
             confirmed: false,
             activated: false,

@@ -1,4 +1,4 @@
-//! File recognition and streaming or buffered speech.
+//! File recognition and streaming or buffered inference responses.
 use super::speech::Voice;
 use super::*;
 use boubou_runtime::{InferenceError, models::catalog::Recognizer};
@@ -22,10 +22,10 @@ pub(super) fn chunk(client: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Nonblocking writes let shutdown interrupt a stalled transfer.
-struct Output<'a, W> {
+pub(super) struct Output<'a, W> {
     client: &'a RefCell<W>,
     cancelled: &'a AtomicBool,
-    started: bool,
+    pub(super) started: bool,
 }
 
 impl<W: Write> Output<'_, W> {
@@ -133,13 +133,12 @@ impl Request<'_, '_> {
         self.complete(&mut client, kind, binding.backend, &body)
     }
 
-    pub(super) fn native_speech(
+    /// Delay the HTTP status until the first usable output. Once committed, an
+    /// interrupted transfer closes without a final chunk to signal truncation.
+    pub(super) fn transfer<W: Stream>(
         &self,
-        client: &mut impl Stream,
-        voice: Voice<'_>,
-        text: &str,
-        wav: bool,
-        streaming: bool,
+        client: W,
+        send: impl FnOnce(&mut Output<'_, W>, &dyn Fn(&AtomicBool) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         self.socket.set_nonblocking(true)?;
         let client = RefCell::new(client);
@@ -149,7 +148,7 @@ impl Request<'_, '_> {
             started: false,
         };
         // Discard trailing bytes so they cannot hide EOF on this one-request connection.
-        let check = |stop| {
+        let check = |stop: &AtomicBool| {
             boubou_runtime::check_cancel(stop)?;
             ensure!(
                 connected(&mut *client.borrow_mut()),
@@ -157,14 +156,33 @@ impl Request<'_, '_> {
             );
             Ok(())
         };
-        let transfer = (|| -> Result<()> {
+        let Err(error) = send(&mut output, &check) else {
+            return Ok(());
+        };
+        if output.started {
+            return Ok(());
+        }
+        self.socket.set_nonblocking(false)?;
+        self.stopped(&mut client.into_inner(), error)
+    }
+
+    pub(super) fn native_speech(
+        &self,
+        client: &mut impl Stream,
+        voice: Voice<'_>,
+        text: &str,
+        wav: bool,
+        streaming: bool,
+    ) -> Result<()> {
+        self.transfer(client, |output, check| {
             let runtime = &self.desk.runtime;
             let begin = || check(&self.desk.closing);
             let (mut reading, backend, name) = match voice {
-                Voice::BuiltIn(binding, language) => (
+                Voice::Named(binding, language) => (
                     runtime.speak_language(binding, text, language, &begin)?,
                     binding.backend,
-                    Some(binding.voice()),
+                    // A pinned label can hold any text, which a header cannot carry intact.
+                    (!pin::valid_id(binding.id())).then(|| binding.voice()),
                 ),
                 Voice::Reference(sample) => {
                     let backend = sample.backend();
@@ -194,21 +212,21 @@ impl Request<'_, '_> {
             while let Some(frame) = reading.next_pcm(&|| check(&self.desk.cancelled))? {
                 if streaming {
                     if !output.started {
-                        head(&mut output)?;
+                        head(output)?;
                         output.write_all(b"Transfer-Encoding: chunked\r\n\r\n")?;
                         if wav {
-                            chunk(&mut output, &wave(None))?;
+                            chunk(output, &wave(None))?;
                         }
                     }
-                    chunk(&mut output, frame)?;
+                    chunk(output, frame)?;
                 } else {
                     buffered.extend_from_slice(frame);
                 }
             }
             if streaming {
-                chunk(&mut output, &[])?;
+                chunk(output, &[])?;
             } else {
-                head(&mut output)?;
+                head(output)?;
                 let size = buffered.len();
                 let length = size + if wav { 44 } else { 0 };
                 write!(output, "Content-Length: {length}\r\n\r\n")?;
@@ -219,14 +237,7 @@ impl Request<'_, '_> {
                 output.flush()?;
             }
             Ok(())
-        })();
-        let Err(error) = transfer else { return Ok(()) };
-        // Once committed, closing without the final chunk signals truncation.
-        if output.started {
-            return Ok(());
-        }
-        self.socket.set_nonblocking(false)?;
-        self.stopped(client.into_inner(), error)
+        })
     }
 
     /// Says why Runtime did not finish, while no part of an answer has been sent.
@@ -244,15 +255,22 @@ impl Request<'_, '_> {
 
     /// HTTP and WebSocket failures identify the same stage and cause.
     pub(super) fn problem(&self, error: &anyhow::Error) -> (&'static str, Value) {
-        let stage = error.downcast_ref::<Model>().map(|m| match m {
-            _ if self.parsed.method == Some("POST") => "model",
-            Model::Speech(_) => "tts",
-            Model::Recognition(_) => "stt",
-            Model::Generation(_) => "llm",
-            Model::Detector(b) if b.turn_completion => "turn",
-            Model::Detector(_) => "vad",
-            Model::Reference(_) => "model",
+        let stage = error.downcast_ref::<Model>().map(|m| {
+            if self.parsed.method == Some("POST") {
+                "model"
+            } else {
+                prepare::stage(m)
+            }
         });
+        if error.is::<pin::Incompatible>() {
+            return (
+                "400 Bad Request",
+                json!({
+                    "type":"invalid_request_error","code":"unsupported_model",
+                    "message":pin::Incompatible.to_string(), "param":stage.unwrap_or("model")
+                }),
+            );
+        }
         if let Some(space) = error.downcast_ref::<boubou_runtime::models::cache::NoSpace>() {
             return (
                 "503 Service Unavailable",

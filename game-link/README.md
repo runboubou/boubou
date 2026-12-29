@@ -16,7 +16,7 @@ the session away from another game.
 
 After the player enables a feature, send `"prepare_only":true` in `config`.
 Include only `game`, the selected `stt`, `llm` and `tts`, their backends,
-the built-in `voice` and any `context_budget` and `max_output_tokens`. Echo the host challenge and
+the selected `voice` and any `context_budget` and `max_output_tokens`. Echo the host challenge and
 keep publishing the real pause state, even while unfocused. Send no input,
 keys or records. See the [Lua example](lua/README.md#prepare-files-before-play).
 
@@ -57,6 +57,25 @@ selection, open a new session. Download approval never grants microphone access.
 `state.voice` reports input availability. During a hold, `state.mic` gives
 its `request` and `status`. Check `state.playback` separately. A provisional
 `state.caption` provides the current `request` and `text`.
+
+### Pinned models
+
+Each `stt`, `llm` or `tts` field in `config` accepts a built-in name, a short
+alias or a canonical `bb1.` pin from `boubou pin` in the
+[CLI guide](../cli/README.md). Game Link passes each pin directly to Runtime in
+`prepare_only` and playable loads. No HTTP lookup is needed. For a pinned speech
+model, set `voice` to one of its declared speaker labels or omit `voice` to use
+the first declared speaker.
+
+Keep each record within 64 KiB and the full opening frame within 4 MiB.
+The host checks the 128 KiB response limit before preparation. Once ready,
+`state.session` echoes a pinned stage's 47-character `bd1.` ID. Check it
+against the bundled record's `id`. Leave the full pin out of diagnostics.
+
+For example, an app that packages the JSON record as `reader` can use
+`reader.pin` as the `stt` value on both loads and check
+`state.session.stt == reader.id` on the playable load. A paused
+`prepare_only` load still ends at `files_ready`.
 
 ## Requests and results
 

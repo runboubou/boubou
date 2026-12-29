@@ -56,6 +56,12 @@ that link. It tells BouBou to end the session at once, ignores late results and
 abandons unfinished requests. Leave before opening a link for another model
 selection.
 
+`stt`, `llm` and `tts` in `BouBou.open` also accept a canonical `bb1.` `pin`
+string from a `boubou pin` JSON record. Both `prepare_only = true` and playable
+links forward those pins directly, and `link.state.session` reports the short
+`bd1.` ID for each pinned stage. Keep the full opening frame within 4 MiB, and
+see [pinned models](../README.md#pinned-models) for a caller example.
+
 - Read `link.state` after a tick. Wait for `ready` before submitting. It also
   reports setup status, the current position, provisional reply captions
   and playback. Dictation arrives separately in `onTranscript`.

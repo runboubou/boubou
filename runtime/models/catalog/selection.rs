@@ -92,6 +92,11 @@ impl Selection {
         };
         let unsupported = |i: usize| {
             move |e| match e {
+                Unsupported::Invalid => invalid(NAMES[i]),
+                Unsupported::Missing => SelectionError {
+                    code: "missing_files",
+                    ..invalid(NAMES[i])
+                },
                 Unsupported::Model => SelectionError {
                     code: "unsupported_model",
                     ..invalid(NAMES[i])

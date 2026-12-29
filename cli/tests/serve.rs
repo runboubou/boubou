@@ -52,10 +52,11 @@ fn a_service_checks_its_port_and_key_before_its_models() {
     // The local service needs no model, so it would start once these pass.
     for options in [
         &["--headless"][..],
+        &["--apis", "generation"],
         &["--apis", "speech"],
         &["--apis", "speech,transcription"],
         &["--apis", "realtime"],
-        &["--apis", "detection,realtime,transcription"],
+        &["--apis", "detection,realtime,transcription,generation"],
     ] {
         checks_port_and_key(options);
     }

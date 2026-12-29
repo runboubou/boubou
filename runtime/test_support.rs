@@ -3,11 +3,121 @@
 pub use crate::tts::fixture::{loaded as loaded_reader, responding as responding_to_speech};
 pub use crate::workers::Server;
 
+use crate::models::catalog::{Bound, LanguageModel, Model};
 use std::{
-    io::Write,
+    env,
+    io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
+
+const CHILD: &str = "BOUBOU_TEST_READER";
+
+pub(crate) fn test_worker(generator: Option<(Model, &Path)>) -> anyhow::Result<Server> {
+    let mut command = Server::command(env::current_exe()?);
+    command
+        .args(["--exact", thread::current().name().unwrap()])
+        .env(CHILD, "1");
+    crate::workers::test_worker(command, generator)
+}
+
+pub(crate) fn worker_pipe() -> anyhow::Result<Option<impl Read + Write>> {
+    if env::var_os(CHILD).is_none() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let pipe = {
+        use std::os::{fd::FromRawFd, unix::net::UnixStream};
+        // SAFETY: the parent passes one connected socket on descriptor four.
+        unsafe { UnixStream::from_raw_fd(4) }
+    };
+    #[cfg(windows)]
+    let pipe = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(std::io::stdin().as_handle().try_clone_to_owned()?)
+    };
+    Ok(Some(pipe))
+}
+
+pub fn loaded_generator(binding: &Bound<LanguageModel>, record: &Path) -> anyhow::Result<Server> {
+    test_worker(Some((Model::Generation(binding.clone()), record)))
+}
+
+/// Exercise counting, decoding, cancellation and the reset receipt on a real worker channel.
+pub fn responding_to_generation(binding: &Bound<LanguageModel>) -> anyhow::Result<bool> {
+    use crate::protocol::{
+        frames::{CANCEL, END, IDLE, header, parse},
+        llama::{Decoded, Output, Prompt},
+    };
+    let Some(mut pipe) = worker_pipe()? else {
+        return Ok(false);
+    };
+    pipe.write_all(Model::Generation(binding.clone()).ready())?;
+    loop {
+        let mut frame = [0; 8];
+        pipe.read_exact(&mut frame)?;
+        let (job, size) = parse(frame);
+        if size == CANCEL {
+            continue;
+        }
+        let mut bytes = vec![0; size as usize];
+        pipe.read_exact(&mut bytes)?;
+        let (counting, prompt): (bool, Prompt) = serde_json::from_slice(&bytes)?;
+        let question = prompt.messages[0]["content"].as_str().unwrap();
+        assert_eq!(
+            prompt.messages,
+            [serde_json::json!({"role":"user","content":question})]
+        );
+        assert!(prompt.tools.is_empty() && prompt.tool_choice == "auto");
+        assert_eq!(prompt.context_tokens, binding.defaults.total);
+        assert_eq!(
+            (prompt.temperature as f64, prompt.top_p as f64),
+            binding.default_sampling()
+        );
+        let tokens = match question {
+            "overflow" => prompt.context_tokens,
+            "length" => prompt.context_tokens - 1,
+            _ => 10,
+        };
+        let mut send = |part: Output| -> anyhow::Result<()> {
+            let bytes = serde_json::to_vec(&part)?;
+            pipe.write_all(&header(job, bytes.len() as u32))?;
+            pipe.write_all(&bytes)?;
+            Ok(())
+        };
+        if counting {
+            assert_eq!(prompt.max_tokens, 1);
+            send(Output::Count(tokens as usize))?;
+        } else if question == "refuse" {
+            send(Output::ContextLimit)?;
+        } else {
+            assert_eq!(prompt.max_tokens, prompt.context_tokens - tokens);
+            send(Output::Text(" ".into()))?;
+            if question != "empty" {
+                send(Output::Text("First\n".into()))?;
+                send(Output::Text("二".into()))?;
+            }
+            if question == "wait" {
+                pipe.read_exact(&mut frame)?;
+                assert_eq!(parse(frame), (job, CANCEL));
+            } else {
+                let reason = match question {
+                    "length" => Decoded::Length,
+                    "invalid" => Decoded::Invalid,
+                    _ => Decoded::Stop,
+                };
+                send(Output::Done(reason))?;
+            }
+        }
+        pipe.write_all(&header(job, END))?;
+        let reset = if !counting && question == "dirty" {
+            END
+        } else {
+            IDLE
+        };
+        pipe.write_all(&header(job, reset))?;
+    }
+}
 
 /// Run the test beside its own isolated worker files.
 pub fn isolated_host() -> anyhow::Result<Option<std::path::PathBuf>> {

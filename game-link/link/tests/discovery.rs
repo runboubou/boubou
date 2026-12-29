@@ -249,13 +249,14 @@ fn setup_requires_a_fresh_echo_and_retries_cannot_replace_the_selection() {
 #[test]
 fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loading() {
     let origin = MailboxKind::Shared("reader".into());
+    let host = "0".repeat(32);
     let mut budget = json!({"game":"reader","llm":LLM,"context_budget":{"total_tokens":512},
         "max_output_tokens":64,"prepare_only":true});
-    let prepared = Setup::parse(budget.clone(), &origin).unwrap();
+    let prepared = Setup::parse("L", &host, budget.clone(), &origin).unwrap();
     budget["prepare_only"] = false.into();
     assert_eq!(
         prepared.models,
-        Setup::parse(budget, &origin).unwrap().models
+        Setup::parse("L", &host, budget, &origin).unwrap().models
     );
     for (config, field) in [
         (json!({"game":GAME,"llm":LLM}), "game"),
@@ -269,6 +270,13 @@ fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loadi
         ),
         (json!({"game":"reader"}), "selection"),
         (json!({"game":"reader","llm":"not-a-model"}), "llm"),
+        (json!({"game":"reader","stt":"bb1.bad"}), "stt"),
+        (json!({"game":"reader","tts":"bb1.bad"}), "tts"),
+        (json!({"game":"reader","stt":pin("llm", "").pin}), "stt"),
+        (
+            json!({"game":"reader","tts":pin("tts", "Marlowe").pin,"voice":"unknown"}),
+            "voice",
+        ),
         (
             json!({"game":"reader","llm":LLM,"llm_backend":"elsewhere"}),
             "llm_backend",
@@ -307,9 +315,49 @@ fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loadi
             "config",
         ),
     ] {
-        let result = Setup::parse(config, &origin).err().unwrap();
+        let result = Setup::parse("L", &host, config, &origin).err().unwrap();
         assert_eq!(result["field"], field);
     }
+}
+
+#[test]
+fn escaped_voice_must_fit_the_ready_reply_before_file_preparation() {
+    // Four UTF-8 bytes in the pin become twelve ASCII bytes in the mailbox.
+    let tts = pin("tts", &"😃".repeat(HOST_BYTES / 12 + 1));
+    for prepare_only in [false, true] {
+        let config = json!({"game":"reader","tts":tts.pin,"prepare_only":prepare_only});
+        let failure = Setup::parse("L", "H", config, &MailboxKind::Shared("reader".into()))
+            .err()
+            .unwrap();
+        assert_eq!(failure, json!({"code":"invalid_request","field":"config"}));
+    }
+}
+
+#[test]
+fn malformed_pins_keep_the_challenge_and_do_not_echo_the_request() {
+    let folder = Folder::new();
+    let path = folder.0.join("to_boubou.txt");
+    let open = hello("L", "reader");
+    let exact = open.replace(
+        LLM,
+        &format!("bb1.{}", "a".repeat(APP_BYTES - open.len() + LLM.len() - 4)),
+    );
+    assert_eq!(exact.len(), APP_BYTES);
+    fs::write(&path, exact.replace("bb1.", "bb1.x")).unwrap();
+    let mut game = new_game(&folder);
+    game.wait().unwrap();
+    assert!(game.binding.is_none());
+    fs::write(&path, exact).unwrap();
+    game.wait().unwrap();
+    let failed = read(&game);
+    assert_eq!(failed["state"]["status"], "failed");
+    assert_eq!(failed["state"]["field"], "llm");
+    assert!(!failed.to_string().contains("bb1."));
+    fs::write(path, open.replace("\"pub\":1", "\"pub\":2")).unwrap();
+    game.wait().unwrap();
+    let retry = read(&game);
+    assert_eq!(retry["host"], failed["host"]);
+    assert_eq!(retry["state"]["status"], "failed");
 }
 
 #[test]

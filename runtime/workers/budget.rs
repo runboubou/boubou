@@ -268,6 +268,14 @@ fn write_peak(record: &File, peak: u64) -> Result<()> {
     Ok(())
 }
 
+/// A fixture resizes a private record without reserving the real model's memory.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn test_record(path: &Path, model: &Model) -> Result<File> {
+    let record = File::create_new(path)?;
+    write_peak(&record, model.peak())?;
+    Ok(record)
+}
+
 fn folder() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()
         .context("Cannot find a folder for BouBou's data")?

@@ -3,6 +3,7 @@ use super::*;
 use boubou_runtime::models::catalog::DETECTOR;
 use serde_json::{Value, json};
 
+mod generation;
 mod prepare;
 mod speech;
 
@@ -40,6 +41,22 @@ fn upload_bytes(link: &str, path: &str, fields: &[(&str, &str)], file: &[u8]) ->
 
 fn body(response: &str) -> Value {
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn records(reply: impl std::io::BufRead) -> impl Iterator<Item = Value> {
+    reply
+        .lines()
+        .map(|line| line.unwrap())
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(&line).unwrap())
+}
+
+fn eventually(ready: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < until, "Never happened");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn refused(response: &str, param: &str, code: &str) {

@@ -58,29 +58,79 @@ impl Report {
 fn tail(path: &Path) -> std::io::Result<String> {
     use std::io::{Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
-    // Four bytes hold any character, so the read covers the tail even if a cut splits one.
+    // A pin can straddle the start of the excerpt. Look back one record
+    // without including any earlier lines in the report.
+    let limit = (4 * LOG_TAIL + boubou_runtime::models::pin::MAX_RECORD) as u64;
     let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(4 * LOG_TAIL as u64)))?;
+    file.seek(SeekFrom::Start(length.saturating_sub(limit)))?;
     let mut bytes = Vec::new();
-    file.take(4 * LOG_TAIL as u64).read_to_end(&mut bytes)?;
+    file.take(limit).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
-    let skip = text.chars().count().saturating_sub(LOG_TAIL);
-    Ok(text.chars().skip(skip).collect())
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(LOG_TAIL - 1)
+        .map_or(0, |(at, _)| at);
+    Ok(redact(&text, start))
 }
 
-/// Replaces the home folder and the user name in `text`. On Windows both can also appear
-/// under the short name the file system keeps for older programs, such as `JOHNSM~1`.
+/// Replaces model pins and Hub links, the home folder and the user name. On Windows
+/// home paths can also appear under the short name the file system keeps for
+/// older programs, such as `JOHNSM~1`.
 fn anonymous(text: &str) -> String {
+    let text = redact(text, 0);
     let Some(home) = dirs::home_dir() else {
-        return text.into();
+        return text;
     };
-    let text = without(text, &home);
+    let text = without(&text, &home);
     #[cfg(windows)]
     let text = match short(&home) {
         Some(short) if short != home => without(&text, &short),
         _ => text,
     };
     text
+}
+
+// The game's own log and the player's note may repeat a setup string.
+// Keep other links, ordinary text and short model IDs intact.
+fn redact(text: &str, start: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    for (at, _) in lower.match_indices(['b', 'h']) {
+        if at < from {
+            continue;
+        }
+        let rest = &text[at..];
+        let (label, len) = if let Some(pin) = rest.strip_prefix("bb1.") {
+            let tail = pin
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+            ("<pin>", rest.len() - tail.len())
+        } else {
+            let url = &lower[at..];
+            let host = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(url);
+            if !(host.starts_with("hf.co/") || host.starts_with("huggingface.co/"))
+                || text[..at]
+                    .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+            {
+                continue;
+            }
+            let end = rest
+                .find(|c: char| c.is_whitespace() || r#""'<>[]{},;()"#.contains(c))
+                .unwrap_or(rest.len());
+            ("<model>", rest[..end].trim_end_matches(['.', ':']).len())
+        };
+        if at >= start {
+            out.push_str(&text[from.max(start)..at]);
+            out.push_str(label);
+        }
+        from = at + len;
+    }
+    out.push_str(&text[from.max(start)..]);
+    out
 }
 
 /// The short 8.3 form of an existing path. It equals `path` where Windows keeps none.
@@ -156,6 +206,8 @@ mod tests {
             log: Some(log),
         };
         let setup = Setup::parse(
+            "L",
+            &"0".repeat(32),
             json!({"game":GAME,"llm":LLM,"instructions":"private"}),
             &origin,
         )
@@ -191,6 +243,42 @@ mod tests {
         assert_eq!(
             without("Test user in /home/user/log", Path::new("/home/user")),
             "Test <user> in ~/log"
+        );
+    }
+
+    #[test]
+    fn reports_keep_ids_and_player_links_but_omit_model_pins_and_origins() {
+        let home = Folder::new();
+        let folder = home.0.join("mod_storage/mod");
+        fs::create_dir_all(&folder).unwrap();
+        let log = home.0.join("console.txt");
+        let model = crate::link::tests::pin("llm", "");
+        let long = crate::link::tests::pin("tts", &"a".repeat(5 * LOG_TAIL));
+        fs::write(&log, format!("earlier {} last line", long.pin)).unwrap();
+        assert_eq!(tail(&log).unwrap(), " last line");
+        fs::write(
+            &log,
+            format!(r#"{{"llm":"{}"}} hf.co/test/export"#, model.pin),
+        )
+        .unwrap();
+        let origin = MailboxKind::Mod {
+            id: GAME.into(),
+            log: Some(log),
+        };
+        let setup = Setup::parse("L", "H", json!({"game":GAME,"llm":model.pin}), &origin).unwrap();
+        let report = Report {
+            note: format!(
+                "See https://example.com/help. Pin:{} (https://huggingface.co/test/export?file=selected).",
+                model.pin
+            ),
+            log: Some("../../console.txt".into()),
+            ..Report::default()
+        };
+        let text = report.bundle(&setup, &folder, &origin);
+        assert!(text.contains(&model.id) && text.contains("https://example.com/help."));
+        assert!(text.contains(r#"{"llm":"<pin>"} <model>"#));
+        assert!(
+            !text.contains("bb1.") && !text.contains("test/export") && !text.contains("selected")
         );
     }
 }

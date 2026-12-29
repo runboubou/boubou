@@ -59,6 +59,8 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(DRAIN.as_secs() + LEAVIN
 const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// Prepares files with local approval. Only the desktop host offers it.
 const PREPARE: &str = "/v1/models/prepare";
+const CHECK: &str = "/v1/models/check";
+pub(crate) const GENERATE: &str = "/api/generate";
 /// Preparations can wait for a long time. Keep most connections for other requests.
 const MAX_PREPARATIONS: usize = MAX_REQUESTS / 4;
 
@@ -98,6 +100,7 @@ impl Desk {
         match path {
             "/v1/audio/detections" if self.apis.detection => Some(("POST", Route::Detections)),
             PREPARE if self.prepares() => Some(("POST", Route::Prepare)),
+            CHECK if !self.runtime.is_desktop() => Some(("POST", Route::Check)),
             _ => Route::at(path),
         }
     }
@@ -106,6 +109,7 @@ impl Desk {
 /// The public operations selected with `--apis`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Apis {
+    pub generation: bool,
     pub speech: bool,
     pub transcription: bool,
     pub detection: bool,
@@ -114,6 +118,7 @@ pub struct Apis {
 
 impl Apis {
     pub(crate) const ALL: Self = Self {
+        generation: true,
         speech: true,
         transcription: true,
         detection: true,
@@ -122,6 +127,7 @@ impl Apis {
 
     fn offers(self, route: &Route) -> bool {
         match route {
+            Route::Generate => self.generation,
             Route::Voices => self.speech || self.realtime,
             Route::Speech => self.speech,
             Route::Transcriptions => self.transcription,
@@ -510,6 +516,8 @@ enum Route {
     Capabilities,
     Models,
     Prepare,
+    Check,
+    Generate,
     Voices,
     Speech,
     Transcriptions,
@@ -522,6 +530,7 @@ impl Route {
         match path {
             "/v1/capabilities" => Some(("GET", Self::Capabilities)),
             "/v1/models" => Some(("GET", Self::Models)),
+            GENERATE => Some(("POST", Self::Generate)),
             "/v1/audio/voices" => Some(("GET", Self::Voices)),
             "/v1/audio/speech" => Some(("POST", Self::Speech)),
             "/v1/audio/transcriptions" => Some(("POST", Self::Transcriptions)),
@@ -723,7 +732,7 @@ impl Refusal {
             Self::ContentType => (
                 "400 Bad Request",
                 "invalid_request",
-                "Use multipart/form-data with a valid boundary or application/json for built-in speech and preparation.",
+                "Use multipart/form-data with a valid boundary for files. Send other requests as application/json.",
             ),
             Self::Framing => (
                 "400 Bad Request",
@@ -783,7 +792,7 @@ impl Refusal {
             Self::ShuttingDown => (
                 "503 Service Unavailable",
                 "shutting_down",
-                "boubou serve is stopping. After it restarts, do not repeat an audio POST automatically: it may already have been processed.",
+                "boubou serve is stopping. An inference request may already have been processed. Do not repeat it automatically.",
             ),
         };
         let param = matches!(self, Self::ContentType).then_some("Content-Type");
@@ -827,14 +836,14 @@ impl Refusal {
     }
 }
 
-/// Whether a request may upload audio or text to read, even without its `/v1` prefix.
+/// Whether a request may upload audio or text, including an audio path missing `/v1`.
 /// An oversized POST target may be refused before its path is available.
-fn audio_post(request: &httparse::Request<'_, '_>) -> bool {
+fn content_post(request: &httparse::Request<'_, '_>) -> bool {
     request.method == Some("POST")
-        && request.path.is_none_or(|path| {
-            path.strip_prefix("/v1")
-                .unwrap_or(path)
-                .starts_with("/audio/")
+        && request.path.is_none_or(|target| {
+            let path = target.split('?').next().unwrap();
+            let path = path.strip_prefix("/v1").unwrap_or(path);
+            path == GENERATE || path.starts_with("/audio/")
         })
 }
 
@@ -847,7 +856,7 @@ fn respond(
     body: Option<&str>,
 ) -> Result<()> {
     // Clients can replay the entire upload even before 100 Continue.
-    let retry = if !status.starts_with('2') && audio_post(request) {
+    let retry = if !status.starts_with('2') && content_post(request) {
         "x-should-retry: false\r\n"
     } else {
         ""
@@ -903,7 +912,7 @@ fn answer(
         .headers
         .iter()
         .any(|h| h.name.eq_ignore_ascii_case("Origin"));
-    if path == "/v1" || path.starts_with("/v1/") {
+    if path == GENERATE || path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
         let is_post = method == "POST";
         let refuse = |reason: Refusal, stream| {
@@ -955,9 +964,9 @@ fn answer(
     }
 
     let known = desk.route(&format!("/v1{path}")).is_some();
-    let audio = audio_post(&parsed);
+    let content = content_post(&parsed);
     let cors = match page {
-        true if known && audio => API_CORS,
+        true if known && content => API_CORS,
         true => ANY_SITE,
         false => "",
     };
@@ -967,7 +976,7 @@ fn answer(
         Refusal::NotFound
     };
     reason.send(&mut stream, cors, &parsed)?;
-    if audio {
+    if content {
         let _ = finish_refused_upload(socket);
     }
     Ok(())

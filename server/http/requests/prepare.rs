@@ -1,4 +1,5 @@
-//! Prepares the files of one selection with local approval. The stream reports this request alone.
+//! Resolve the selection for preparation or a local check.
+//! Desktop streams only this request's progress while awaiting approval or preparing files.
 use super::{native::chunk, *};
 use boubou_runtime::{
     activity::Phase,
@@ -47,18 +48,32 @@ fn positive_quality(value: &str) -> bool {
         }
 }
 
+/// The Realtime field that names this model.
+pub(super) fn stage(model: &Model) -> &'static str {
+    match model {
+        Model::Recognition(_) => "stt",
+        Model::Generation(_) => "llm",
+        Model::Speech(_) => "tts",
+        Model::Detector(binding) if binding.turn_completion => "turn",
+        Model::Detector(_) => "vad",
+        // Realtime never selects a reference model.
+        Model::Reference(_) => "model",
+    }
+}
+
 fn record(client: &mut impl Write, value: &Value) -> io::Result<()> {
     chunk(client, format!("{value}\n").as_bytes())
 }
 
 impl Request<'_, '_> {
-    /// Resolves the same choices as inference and refuses anything else, including content.
-    pub(super) fn prepare(
+    /// Prepare and check share selection rules but accept different identifiers.
+    pub(super) fn setup(
         &self,
         mut client: impl Stream,
         body: &[u8],
         operation: &Operation,
     ) -> Result<()> {
+        let preparing = self.desk.prepares();
         let fields = match parse_json(body) {
             Ok((Value::Object(fields), None)) => fields,
             Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
@@ -74,62 +89,83 @@ impl Request<'_, '_> {
         let kind = named("operation").unwrap_or_default();
         let apis = self.desk.apis;
         let offered = match kind {
+            "generation" => apis.generation,
             "transcription" => apis.transcription,
             "detection" => apis.detection,
             "speech" => apis.speech,
             "realtime" => apis.realtime,
             _ => {
-                let reason = "Choose transcription, detection, speech or realtime.";
+                let reason = "Choose generation, transcription, detection, speech or realtime.";
                 return self.bad(&mut client, "operation", reason);
             }
         };
         if !offered {
             return Refusal::NotSelected.send(&mut client, self.cors, self.parsed);
         }
-        if kind == "realtime" {
+        let realtime = kind == "realtime";
+        let models = if realtime {
             let stages = fields
                 .iter()
                 .filter(|(key, _)| *key != "operation")
                 .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)));
-            return match Selection::resolve(stages) {
-                Ok(selection) => {
-                    if let Err(reason) = selection.check_capacity() {
-                        let (status, mut error) = Refusal::RunnerUnavailable.details();
-                        error["message"] = reason.into();
-                        return self.send(&mut client, status, json!({"error": error}));
-                    }
-                    let models: Vec<_> = selection.models().collect();
-                    self.follow(&mut client, &models, operation)
-                }
-                Err(error) => self.unselected(&mut client, error),
+            let selection = if preparing {
+                Selection::resolve_pins(stages)
+            } else {
+                self.desk.runtime.resolve_ids(stages)
             };
-        }
-        if let Some(name) = fields.keys().find(|key| match key.as_str() {
-            "operation" | "model" | "backend" => false,
-            "voice" => kind != "speech",
-            _ => true,
-        }) {
-            return self.bad(&mut client, name, "Unsupported preparation option.");
-        }
-        let Some(id) = named("model") else {
-            return self.bad(&mut client, "model", "Specify a model.");
+            let selection = match selection {
+                Ok(selection) => selection,
+                Err(error) => return self.unselected(&mut client, error),
+            };
+            if let Err(reason) = selection.check_capacity() {
+                return self.hardware(&mut client, None, &reason);
+            }
+            selection.models().collect()
+        } else {
+            if let Some(name) = fields.keys().find(|key| match key.as_str() {
+                "operation" | "model" | "backend" => false,
+                "voice" => kind != "speech",
+                _ => true,
+            }) {
+                return self.bad(
+                    &mut client,
+                    name,
+                    "Send only the selection for this operation.",
+                );
+            }
+            let Some(id) = named("model") else {
+                return self.bad(&mut client, "model", "Specify a model.");
+            };
+            let backend = named("backend");
+            let selected = if preparing {
+                Model::resolve_pin(kind, id, backend)
+            } else {
+                self.desk.runtime.resolve_id(kind, id, backend)
+            };
+            // Setup covers both JSON speech and multipart reference speech.
+            let selected = match selected {
+                Err(Unsupported::Model) if kind == "speech" => {
+                    catalog::reference(pin::alias(id), backend).map(Model::Reference)
+                }
+                other => other,
+            };
+            let model = match selected.and_then(|model| match (model, named("voice")) {
+                (model, None) => Ok(model),
+                (Model::Speech(binding), voice) => binding.with_voice(voice).map(Model::Speech),
+                _ => Err(Unsupported::Voice),
+            }) {
+                Ok(model) => model,
+                Err(error) => return self.unsupported(&mut client, error),
+            };
+            if let Err(reason) = model.check_capacity() {
+                return self.hardware(&mut client, Some("model"), &reason);
+            }
+            vec![model]
         };
-        let (backend, voice) = (named("backend"), named("voice"));
-        let model = match kind {
-            "transcription" => catalog::recognition(id, backend).map(Model::Recognition),
-            "detection" => catalog::detection(id, backend).map(Model::Detector),
-            _ => match catalog::reference(id, backend) {
-                Err(Unsupported::Model) => catalog::speech(id, backend)
-                    .and_then(|binding| binding.with_voice(voice))
-                    .map(Model::Speech),
-                // A reference model has no built-in voices.
-                Ok(_) if voice.is_some() => Err(Unsupported::Voice),
-                binding => binding.map(Model::Reference),
-            },
-        };
-        match model {
-            Ok(model) => self.follow(&mut client, &[model], operation),
-            Err(cause) => self.unsupported(&mut client, cause),
+        if preparing {
+            self.follow(&mut client, &models, operation)
+        } else {
+            operation.run(|| self.check(&mut client, &models, realtime))
         }
     }
 
@@ -202,8 +238,8 @@ impl Request<'_, '_> {
             Err(error) => {
                 let code = if error.is::<boubou_runtime::Cancelled>() {
                     "shutting_down"
-                } else if error.is::<Model>() {
-                    "runner_unavailable"
+                } else if error.is::<pin::Incompatible>() {
+                    "unsupported_model"
                 } else if error.is::<NoSpace>()
                     || error.chain().any(|cause| {
                         cause
@@ -214,6 +250,8 @@ impl Request<'_, '_> {
                     "insufficient_space"
                 } else if error.is::<VerificationFailed>() {
                     "verification_failed"
+                } else if error.is::<Model>() {
+                    "runner_unavailable"
                 } else {
                     "download_failed"
                 };

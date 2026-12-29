@@ -408,12 +408,16 @@ fn a_blocked_reader_bounds_stale_and_control_feedback() {
 }
 
 #[test]
-fn model_capacity_busy_and_missing_files_survive_a_late_failure() {
-    for (part, code) in [
-        (ResultPart::Capacity, "insufficient_capacity"),
-        (ResultPart::Busy, "busy"),
-        (ResultPart::MissingFiles, "missing_files"),
+fn a_late_failure_keeps_its_cause() {
+    use crate::{InferenceError, Unavailable, models::pin::Incompatible};
+    for (cause, code) in [
+        (Unavailable::Capacity.into(), "insufficient_capacity"),
+        (Unavailable::Busy.into(), "busy"),
+        (InferenceError::MissingFiles.into(), "missing_files"),
+        (Incompatible.into(), "unsupported_model"),
+        (InferenceError::Failed.into(), "inference_failed"),
     ] {
+        let part = anyhow::Error::context(cause, "late").into();
         let d = Driver::new(all());
         let before = d.session.position();
         d.submit("q", reply(json!({"user_text":"proposed"})));

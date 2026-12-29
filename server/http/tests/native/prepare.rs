@@ -2,6 +2,10 @@ use super::*;
 use boubou_runtime::activity::{Command, Control, Source};
 use std::io::{BufRead, BufReader};
 
+mod pins;
+
+const WRITER: &str = "Qwen3.5-2B-Q4_K_M";
+
 fn desktop(cache: &Path) -> Door {
     let runtime = Arc::new(Runtime::desktop(cache));
     Door::open(&Options::loopback(0), cache, runtime).unwrap()
@@ -23,28 +27,17 @@ fn message(link: &str, body: &str, headers: &str) -> String {
     head(link, &fields) + body
 }
 
+fn check(link: &str, body: &Value) -> String {
+    let text = message(link, &body.to_string(), "").replacen(PREPARE, CHECK, 1);
+    request(link, &text)
+}
+
 fn capabilities(link: &str) -> Value {
     let (host, key) = (address(link), key(link));
     let text = format!(
         "GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {key}\r\n\r\n"
     );
     body(&request(link, &text))
-}
-
-fn records(reply: impl BufRead) -> impl Iterator<Item = Value> {
-    reply
-        .lines()
-        .map(|line| line.unwrap())
-        .filter(|line| line.starts_with('{'))
-        .map(|line| serde_json::from_str(&line).unwrap())
-}
-
-fn eventually(ready: impl Fn() -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
-    while !ready() {
-        assert!(Instant::now() < until, "Never happened");
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 fn stream(link: &str, body: Value, headers: &str) -> BufReader<TcpStream> {
@@ -82,10 +75,24 @@ fn only_the_desktop_offers_preparation() {
     let runtime = Arc::new(Runtime::new(&cache, false));
     let door = Door::open(&Options::loopback(0), &cache, runtime).unwrap();
     let link = &door.links.here;
-    assert!(capabilities(link).get("prepare").is_none());
+    let offered = capabilities(link);
+    assert!(offered.get("prepare").is_none());
+    assert_eq!(offered["check"], CHECK);
+    assert_eq!(
+        offered["model_pins"],
+        if boubou_runtime::models::pin::supported() {
+            json!(["bb1"])
+        } else {
+            json!([])
+        }
+    );
     let fields = "Content-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n";
     // The refusal comes first, without an invitation to send the body.
     api_refusal(&request(link, &head(link, fields)), 404, "not_found");
+    let denied = head(link, fields)
+        .replace(PREPARE, CHECK)
+        .replace(key(link), "wrong");
+    api_refusal(&request(link, &denied), 401, "invalid_api_key");
     drop(door);
 
     let options = Options {
@@ -99,16 +106,31 @@ fn only_the_desktop_offers_preparation() {
     let link = &door.links.here;
     let offered = capabilities(link);
     assert_eq!(offered["prepare"], PREPARE);
-    assert!(offered["speech"].is_null());
-    let speech = json!({"operation": "speech", "model": POCKET});
-    api_refusal(
-        &request(link, &message(link, &speech.to_string(), "")),
-        400,
-        "invalid_request",
+    assert_eq!(
+        offered["model_pins"],
+        if boubou_runtime::models::pin::supported() {
+            json!(["bb1"])
+        } else {
+            json!([])
+        }
     );
+    assert!(offered.get("check").is_none());
+    api_refusal(&check(link, &json!({})), 404, "not_found");
+    assert!(offered["speech"].is_null());
+    for operation in ["speech", "generation"] {
+        let body = json!({"operation": operation, "model": POCKET}).to_string();
+        let reply = request(link, &message(link, &body, ""));
+        api_refusal(&reply, 400, "invalid_request");
+    }
     let anonymous = head(link, fields).replace(key(link), "wrong");
     api_refusal(&request(link, &anonymous), 401, "invalid_api_key");
     drop(door);
+    let standalone = Door::open(&options, &cache, local_service(&cache)).unwrap();
+    let input = json!({"operation":"generation","model":"qwen3.5:2b"});
+    let denied = check(&standalone.links.here, &input);
+    api_refusal(&denied, 400, "invalid_request");
+    assert!(denied.contains("--apis"));
+    drop(standalone);
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -117,11 +139,23 @@ fn preparation_refuses_content_and_choices_inference_would_refuse() {
     let cache = cache();
     let door = desktop(&cache);
     let link = &door.links.here;
+    let standalone = offline(&cache);
     let invalid = "invalid_request";
     for (body, param, code) in [
         (json!([]), "body", invalid),
         (json!({"model": RECOGNIZER}), "operation", invalid),
-        (json!({"operation": "generation"}), "operation", invalid),
+        (json!({"operation": "chat"}), "operation", invalid),
+        (json!({"operation": "generation"}), "model", invalid),
+        (
+            json!({"operation": "generation", "model": RECOGNIZER}),
+            "model",
+            "unsupported_model",
+        ),
+        (
+            json!({"operation": "generation", "model": WRITER, "prompt": "Hello."}),
+            "prompt",
+            invalid,
+        ),
         (json!({"operation": "transcription"}), "model", invalid),
         (
             json!({"operation": "transcription", "model": 1}),
@@ -177,6 +211,7 @@ fn preparation_refuses_content_and_choices_inference_would_refuse() {
     ] {
         let reply = request(link, &message(link, &body.to_string(), ""));
         refused(&reply, param, code);
+        refused(&check(&standalone.links.here, &body), param, code);
     }
     let repeated = r#"{"operation":"speech","operation":"speech"}"#;
     refused(
@@ -188,6 +223,63 @@ fn preparation_refuses_content_and_choices_inference_would_refuse() {
     refused(&request(link, &head(link, form)), "Content-Type", invalid);
     let large = "Content-Type: application/json\r\nContent-Length: 65537\r\n";
     api_refusal(&request(link, &head(link, large)), 413, "body_too_large");
+    drop((door, standalone));
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_check_verifies_the_named_files_and_changes_nothing() {
+    if boubou_runtime::test_support::isolated_whisper()
+        .unwrap()
+        .is_none()
+    {
+        return;
+    }
+    let cache = cache();
+    // Inference on this host may download. A check never does.
+    let runtime = Arc::new(Runtime::new(&cache, false));
+    let door = Door::open(&Options::loopback(0), &cache, runtime).unwrap();
+    let link = &door.links.here;
+    let ready = check(link, &json!({"operation": "detection", "model": DETECTOR}));
+    assert!(ready.starts_with("HTTP/1.1 200 "), "{ready}");
+    assert_eq!(body(&ready), json!({"status": "ready"}));
+    for (choice, param, code) in [
+        (
+            json!({"operation": "transcription", "model": "whisper"}),
+            "model",
+            "missing_files",
+        ),
+        (
+            json!({"operation": "realtime", "stt": "whisper:base", "tts": POCKET}),
+            "stt",
+            "missing_files",
+        ),
+        // Only the recognition worker is installed.
+        (
+            json!({"operation": "realtime", "tts": POCKET}),
+            "tts",
+            "runner_unavailable",
+        ),
+        (
+            json!({"operation": "generation", "model": WRITER}),
+            "model",
+            "runner_unavailable",
+        ),
+    ] {
+        let reply = check(link, &choice);
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+        let error = &body(&reply)["error"];
+        assert_eq!(
+            (&error["param"], &error["code"]),
+            (&json!(param), &json!(code))
+        );
+        let pull = format!("boubou pull {RECOGNIZER} ");
+        let staged = error["message"].as_str().unwrap().contains(&pull);
+        assert_eq!(staged, code == "missing_files", "{reply}");
+    }
+    let pinned = json!({"operation": "realtime", "stt": "bb1.e30"});
+    refused(&check(link, &pinned), "stt", "invalid_request");
+    assert!(!cache.join("qwen").exists());
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }

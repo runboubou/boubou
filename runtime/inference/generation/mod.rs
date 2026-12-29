@@ -1,7 +1,7 @@
 //! Text generation and exact token accounting use the same model template.
 use crate::protocol::llama as protocol;
 use crate::{
-    Runtime,
+    InferenceError, Runtime,
     models::catalog::{Bound, LanguageModel, Model},
     workers::{Executor, Job},
 };
@@ -256,6 +256,51 @@ impl Decoded {
 }
 
 impl Runtime {
+    /// One user turn with the binding's sampling defaults and all remaining context.
+    pub fn generate_text(
+        &self,
+        binding: &Bound<LanguageModel>,
+        text: &str,
+        mut emit: impl FnMut(&str) -> Result<()>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Finish> {
+        ensure!(!text.trim().is_empty(), InferenceError::InvalidInput);
+        let (temperature, top_p) = binding.default_sampling();
+        let mut prompt = Prompt {
+            messages: vec![json!({"role":"user","content":text})],
+            tools: Vec::new(),
+            tool_choice: "auto".into(),
+            context_tokens: binding.defaults.total,
+            max_tokens: 1,
+            temperature: temperature as f32,
+            top_p: top_p as f32,
+        };
+        let count = self
+            .executor
+            .count(binding, &prompt, check)
+            .with_context(|| Model::Generation(binding.clone()))?
+            .filter(|&n| prompt.fits(n))
+            .ok_or(InferenceError::InvalidInput)?;
+        ensure!(count > 0, InferenceError::Failed);
+        prompt.max_tokens = prompt.context_tokens - count as u32;
+        let mut bytes = 0;
+        let finish = self.generate(
+            binding,
+            &prompt,
+            |part| {
+                if part.is_empty() || (bytes == 0 && part.trim().is_empty()) {
+                    return Ok(());
+                }
+                bytes += part.len();
+                ensure!(bytes <= MAX_PROMPT, InferenceError::Failed);
+                emit(part)
+            },
+            check,
+        )?;
+        ensure!(bytes > 0, InferenceError::Failed);
+        Ok(finish)
+    }
+
     pub fn generate(
         &self,
         binding: &Bound<LanguageModel>,
@@ -393,8 +438,10 @@ impl Executor {
         mut emit: impl FnMut(&str) -> Result<()>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Decoded> {
+        // Filling the remaining context can add digits to the encoded output limit.
         let mut job = self
             .language_job(binding, prompt, false, check)?
+            .ok_or(InferenceError::InvalidInput)
             .context("Prompt too large")?;
         let mut buf = vec![0; MAX_PROMPT];
         while let Some(n) = job.next(&mut buf, false, check)? {
@@ -413,7 +460,7 @@ impl Executor {
                         job.next(&mut [], true, check)?.is_none(),
                         "Data after refusal"
                     );
-                    bail!("Context limit exceeded")
+                    return Err(InferenceError::InvalidInput).context("Context limit exceeded");
                 }
                 Output::Count(_) => bail!("Unexpected count"),
             }

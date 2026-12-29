@@ -1154,6 +1154,26 @@ local function recipients()
     end
 end
 
+local function setupLimit()
+    local b = mailbox()
+    local max = 9007199254740991
+    for extra = 0, 1 do
+        local config = { game = "projectzomboid", llm = "bb1." }
+        local overhead = #json.encode({
+            v = 3, load = "load-" .. (generation + 1), host = "", pub = max, through = max, cut = max,
+            state = { paused = false }, records = json.array(), config = config
+        }) + 1
+        config.llm = config.llm .. string.rep("x", APP - overhead + extra)
+        local link, writes = BouBou.open(config), b.writes
+        local ok, err = pcall(link.tick, b.now)
+        if extra == 0 then
+            assert(ok and b:app().config.llm == config.llm)
+        else
+            assert(not ok and tostring(err):find("configuration too large", 1, true) and b.writes == writes)
+        end
+    end
+end
+
 callbacks(codec())
 timing()
 staleGrant()
@@ -1173,6 +1193,7 @@ recovery()
 setup()
 leaving()
 documentedSetup()
+setupLimit()
 pressure()
 examples(false)
 examples(true)

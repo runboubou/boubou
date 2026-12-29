@@ -559,6 +559,31 @@ impl Settings {
         Ok(())
     }
 
+    pub(super) fn write_parameters(&self, models: &Selection, session: &mut Value) {
+        if models.llm.is_some() {
+            session["max_output_tokens"] =
+                self.budget.output.map_or_else(|| json!("inf"), Value::from);
+            session["context_budget"] = json!({"total_tokens":self.budget.total});
+            session["truncation"] = json!(if self.trim { "auto" } else { "disabled" });
+            session["temperature"] = self.temperature.into();
+            session["top_p"] = self.top_p.into();
+        }
+        if models.llm.is_some() || models.tts.is_some() {
+            session["reply_language"] = json!(self.reply_language.map(|(code, _)| code));
+        }
+        session["output_modalities"] = json!([if self.audio { "audio" } else { "text" }]);
+        if models.stt.is_some() {
+            let mut detect = json!(self.detect);
+            if detect.is_object() {
+                detect["type"] = "server_vad".into();
+            }
+            session["audio"]["input"] = json!({"format":{"type":"audio/pcm","rate":self.input_rate},"turn_detection":detect,"transcription":{"language":self.language}});
+        }
+        if let Some(voice) = &self.voice {
+            session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":self.output_rate},"voice":voice.voice(),"speed":Speech::SPEED});
+        }
+    }
+
     pub fn prompt(&self, mut messages: Vec<Value>) -> Prompt {
         if let Some((_, language)) = self.reply_language {
             messages.insert(
@@ -595,29 +620,7 @@ pub struct Description {
 impl Description {
     /// Effective generation and audio parameters, without identity, prompts or offers.
     pub fn write_parameters(&self, session: &mut Value) {
-        let s = &self.settings;
-        if self.models.llm.is_some() {
-            session["max_output_tokens"] =
-                s.budget.output.map_or_else(|| json!("inf"), Value::from);
-            session["context_budget"] = json!({"total_tokens":s.budget.total});
-            session["truncation"] = json!(if s.trim { "auto" } else { "disabled" });
-            session["temperature"] = s.temperature.into();
-            session["top_p"] = s.top_p.into();
-        }
-        if self.models.llm.is_some() || self.models.tts.is_some() {
-            session["reply_language"] = json!(s.reply_language.map(|(code, _)| code));
-        }
-        session["output_modalities"] = json!([if s.audio { "audio" } else { "text" }]);
-        if self.models.stt.is_some() {
-            let mut detect = json!(s.detect);
-            if detect.is_object() {
-                detect["type"] = "server_vad".into();
-            }
-            session["audio"]["input"] = json!({"format":{"type":"audio/pcm","rate":s.input_rate},"turn_detection":detect,"transcription":{"language":s.language}});
-        }
-        if let Some(voice) = &s.voice {
-            session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":s.output_rate},"voice":voice.voice(),"speed":Speech::SPEED});
-        }
+        self.settings.write_parameters(&self.models, session);
     }
 }
 

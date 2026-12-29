@@ -158,12 +158,17 @@ struct State {
 }
 
 impl Session {
-    /// Check the selection and settings before acquiring or fetching models.
-    pub fn validate(mut models: Selection, update: &Update) -> Result<Selection, InvalidSetting> {
+    /// Validate setup and preview the effective public parameters before acquiring models.
+    pub fn validate(
+        mut models: Selection,
+        update: &Update,
+    ) -> Result<(Selection, Value), InvalidSetting> {
         let settings = Settings::new(&models).change(update, &models, None)?;
+        let mut session = models.fields();
+        settings.write_parameters(&models, &mut session);
         models.budget = settings.budget;
         models.tts = settings.voice;
-        Ok(models)
+        Ok((models, session))
     }
 
     fn new(mut models: Selection, jobs: Jobs) -> Self {
@@ -536,6 +541,7 @@ impl ResultPart {
             Self::Capacity => "insufficient_capacity",
             Self::MissingFiles => "missing_files",
             Self::Busy => "busy",
+            Self::Incompatible => "unsupported_model",
             _ => "inference_failed",
         }
     }

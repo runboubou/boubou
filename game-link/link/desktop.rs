@@ -14,7 +14,12 @@ pub(super) struct Setup {
 }
 
 impl Setup {
-    pub fn parse(config: Value, origin: &MailboxKind) -> Result<Self, Value> {
+    pub fn parse(
+        load: &str,
+        host: &str,
+        config: Value,
+        origin: &MailboxKind,
+    ) -> Result<Self, Value> {
         let invalid = |field: &str| json!({"code":"invalid_request","field":field});
         let Value::Object(mut fields) = config else {
             return Err(invalid("config"));
@@ -66,7 +71,7 @@ impl Setup {
             }
         }
         let models =
-            Selection::resolve(stages).map_err(|e| json!({"code":e.code,"field":e.field}))?;
+            Selection::resolve_pins(stages).map_err(|e| json!({"code":e.code,"field":e.field}))?;
         if models.stt.is_none() && language.is_some() {
             return Err(invalid("language"));
         }
@@ -79,7 +84,7 @@ impl Setup {
         if models.stt.is_some() {
             update.set_manual_input_16khz(language);
         }
-        let models = Session::validate(models, &update).map_err(|e| {
+        let (models, session) = Session::validate(models, &update).map_err(|e| {
             let field = match e.field {
                 "audio.input.transcription.language" => "language",
                 other => other,
@@ -91,6 +96,16 @@ impl Setup {
             }
             error
         })?;
+        let ready = json!({
+            "status": "ready",
+            "ready": true,
+            "session": session,
+            "app_bytes": APP_BYTES,
+            "host_bytes": HOST_BYTES,
+        });
+        if Outbox::room(load, host, ready).is_none() {
+            return Err(invalid("config"));
+        }
         models
             .check_capacity()
             .map_err(|_| json!({"code":"insufficient_capacity","field":"selection"}))?;

@@ -1,6 +1,6 @@
 //! Bound each upload independently of the model's inference deadline.
 use super::form::{Content, content_type};
-use super::{PREPARE, Refusal};
+use super::{CHECK, GENERATE, PREPARE, Refusal};
 use crate::{MAX_HTTP_HEAD, Stream, receive};
 use std::{
     net::TcpStream,
@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The most JSON a reading or a preparation takes.
+/// Maximum encoded JSON request body.
 const MAX_JSON: u64 = 64 * 1024;
 /// A 25 MiB recording and its multipart framing.
 const MAX_MULTIPART: u64 = 26 * 1024 * 1024;
@@ -99,8 +99,8 @@ pub(super) fn collect<'a>(
         .and_then(content_type)
         .ok_or(Refusal::ContentType)?;
     let limit = match kind {
-        Content::Json if matches!(path, SPEECH | PREPARE) => MAX_JSON,
-        Content::Multipart(_) if path != PREPARE => MAX_MULTIPART,
+        Content::Json if matches!(path, SPEECH | PREPARE | CHECK | GENERATE) => MAX_JSON,
+        Content::Multipart(_) if !matches!(path, PREPARE | CHECK | GENERATE) => MAX_MULTIPART,
         _ => return Err(Refusal::ContentType),
     };
     let mut body = Body::new(limit, remaining, next);

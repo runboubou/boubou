@@ -2,6 +2,7 @@
 //! reader owns interpretation, limits and worker selection.
 pub mod hub;
 pub(super) mod inspect;
+mod resolve;
 pub use inspect::Incompatible;
 
 use super::catalog::{self, Asset, Model, Pin, Speaker, Unsupported};
