@@ -452,9 +452,6 @@ impl App for Desktop {
         mem::replace(&mut self.page, Page::Home) != Page::Home
     }
 
-    fn quit(&mut self) {
-        self.page = Page::Quit;
-    }
     fn closed(&self) -> bool {
         self.chosen.is_some()
     }

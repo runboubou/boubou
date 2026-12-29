@@ -218,14 +218,6 @@ mod menu {
             std::mem::replace(&mut self.page, Page::Home) != Page::Home
         }
 
-        fn quit(&mut self) {
-            if self.activity.snapshot().entries.is_empty() {
-                self.closed = true;
-            } else {
-                self.page = Page::Quit;
-            }
-        }
-
         fn closed(&self) -> bool {
             self.closed
         }

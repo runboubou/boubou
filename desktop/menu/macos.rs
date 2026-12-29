@@ -4,6 +4,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 
 unsafe extern "C" {
     fn menu_run(context: *mut c_void, svg: *const u8, length: usize, preview: bool);
+    fn menu_reset(view: *mut c_void);
     fn menu_row(
         view: *mut c_void,
         kind: c_int,
@@ -11,7 +12,8 @@ unsafe extern "C" {
         detail: *const c_char,
         value: c_int,
         paused: bool,
-        action: c_int,
+        index: c_int,
+        enabled: bool,
         submenu: bool,
         leaves: bool,
     );
@@ -43,7 +45,7 @@ pub fn run(app: &mut dyn App, preview: bool) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn menu_changed(context: *mut c_void) -> bool {
+unsafe extern "C" fn menu_render(context: *mut c_void, view: *mut c_void) {
     // SAFETY: menu_run serializes snapshots and actions on the main thread.
     let context = unsafe { &mut *context.cast::<Context>() };
     let next = context.app.rows();
@@ -53,19 +55,36 @@ unsafe extern "C" fn menu_changed(context: *mut c_void) -> bool {
         Vec::new()
     };
     if next == context.shown && more == context.more {
-        return false;
+        return;
     }
-    context.shown = next;
-    context.more = more;
-    true
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn menu_render(context: *const c_void, view: *mut c_void) {
-    // SAFETY: the view synchronously requests rows from the current context.
-    let context = unsafe { &*context.cast::<Context>() };
-    for (submenu, rows) in [(false, &context.shown), (true, &context.more)] {
+    // Don't dismiss the native submenu or reset the keyboard highlight on each
+    // progress tick. A change of action still requires a fresh menu item.
+    let status = |r: &Row| {
+        matches!(
+            r.kind,
+            Kind::Header | Kind::Connected | Kind::Active | Kind::Text | Kind::Transfer { .. }
+        )
+    };
+    let same_control = |a: &Row, b: &Row| match (a.action, b.action) {
+        (Some(Action::Pause(x)), Some(Action::Resume(y)))
+        | (Some(Action::Resume(x)), Some(Action::Pause(y))) => x == y,
+        _ => a.action == b.action,
+    };
+    let keep = more == context.more
+        && next.len() == context.shown.len()
+        && next
+            .iter()
+            .zip(&context.shown)
+            .all(|(a, b)| a == b || (status(a) && status(b) && same_control(a, b)));
+    if !keep {
+        // SAFETY: the delegate owns the two menus for this render pass.
+        unsafe { menu_reset(view) };
+    }
+    for (submenu, rows) in [(false, &next), (true, &more)] {
         for (index, row) in rows.iter().enumerate().skip(usize::from(submenu)) {
+            if keep && (submenu || context.shown[index] == *row) {
+                continue;
+            }
             let paused = matches!(row.kind, Kind::Transfer { paused: true, .. });
             let (kind, value) = match row.kind {
                 Kind::Header => (0, 0),
@@ -81,11 +100,6 @@ unsafe extern "C" fn menu_render(context: *const c_void, view: *mut c_void) {
                 Kind::Separator => (10, 0),
                 Kind::Reconnect => (11, 0),
             };
-            let action = if row.action.is_some() {
-                index as i32
-            } else {
-                -1
-            };
             let title = CString::new(row.title.as_str()).unwrap_or_default();
             let detail = CString::new(row.detail.as_str()).unwrap_or_default();
             // SAFETY: the calling view copies both strings before returning.
@@ -97,7 +111,8 @@ unsafe extern "C" fn menu_render(context: *const c_void, view: *mut c_void) {
                     detail.as_ptr(),
                     value,
                     paused,
-                    action,
+                    index as i32,
+                    row.action.is_some(),
                     submenu,
                     matches!(
                         row.action,
@@ -113,6 +128,8 @@ unsafe extern "C" fn menu_render(context: *const c_void, view: *mut c_void) {
             };
         }
     }
+    context.shown = next;
+    context.more = more;
 }
 
 #[unsafe(no_mangle)]
@@ -125,6 +142,9 @@ unsafe extern "C" fn menu_activate(context: *mut c_void, index: c_int, submenu: 
             app.activate(Action::Show(Page::More));
         }
         app.activate(action);
+        if submenu && matches!(action, Action::Login | Action::Updates) {
+            app.back();
+        }
     }
     app.closed()
 }
@@ -132,8 +152,8 @@ unsafe extern "C" fn menu_activate(context: *mut c_void, index: c_int, submenu: 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn menu_dismiss(context: *mut c_void) {
     // SAFETY: called by AppKit before the next independent opening.
-    let app = &mut unsafe { &mut *context.cast::<Context>() }.app;
-    while app.back() {}
+    let context = unsafe { &mut *context.cast::<Context>() };
+    while context.app.back() {}
 }
 
 #[unsafe(no_mangle)]

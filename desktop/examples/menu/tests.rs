@@ -147,7 +147,7 @@ fn confirmations_follow_the_operation_even_if_names_repeat_or_rows_change() {
 }
 
 #[test]
-fn back_cancels_selection_and_quit_shortcuts_respect_activity() {
+fn back_cancels_selection_and_quit_respects_local_activity() {
     let mut app = Preview::new("storage").unwrap();
     click(&mut app, "Voice Notes");
     click(&mut app, "Remove 600 MB…");
@@ -156,12 +156,11 @@ fn back_cancels_selection_and_quit_shortcuts_respect_activity() {
     assert!(app.back());
     assert_eq!(app.menu.selected_bytes(), 0);
     assert!(!app.back());
-    app.quit();
+    click(&mut app, "Quit BouBou");
     assert!(app.closed());
-    for scene in ["more", "menu", "transfers", "unknown"] {
+    for scene in ["menu", "transfers"] {
         let mut app = Preview::new(scene).unwrap();
-        app.quit();
-        app.quit();
+        click(&mut app, "Quit BouBou…");
         assert!(!app.closed());
         click(&mut app, "Keep Running");
         assert_eq!(app.menu.page, Page::Home);

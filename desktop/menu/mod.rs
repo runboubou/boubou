@@ -14,7 +14,6 @@ pub trait App {
     fn activate(&mut self, action: Action);
     fn closed(&self) -> bool;
     fn back(&mut self) -> bool;
-    fn quit(&mut self);
     #[cfg(target_os = "macos")]
     fn shutdown(&mut self) {}
 }
@@ -217,7 +216,7 @@ pub struct Download {
     pub selected: bool,
 }
 
-pub fn size(bytes: u64) -> String {
+fn size(bytes: u64) -> String {
     if bytes < 1_000_000_000 {
         format!("{} MB", bytes.div_ceil(1_000_000))
     } else {
@@ -239,7 +238,6 @@ pub struct Menu {
     pub updates: Option<bool>,
     pub can_cancel: bool,
     pub can_remove: bool,
-    pub confirm_quit: bool,
     pub downloads: Vec<Download>,
     pub page: Page,
 }
@@ -255,7 +253,6 @@ impl Default for Menu {
             updates: None,
             can_cancel: false,
             can_remove: false,
-            confirm_quit: false,
             downloads: Vec::new(),
             page: Page::Home,
         }
@@ -267,8 +264,8 @@ impl Menu {
         self.clients.iter().find(|c| c.id == id)
     }
 
-    pub fn quit_action(&self) -> Action {
-        if self.confirm_quit || !self.clients.is_empty() {
+    fn quit_action(&self) -> Action {
+        if !self.clients.is_empty() {
             Action::Show(Page::Quit)
         } else {
             Action::Quit

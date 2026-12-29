@@ -94,10 +94,9 @@ impl Preview {
                 menu.problem(reason, "", Some("Retry"));
             }
             "unknown" => {
-                menu.status = "Local service";
+                menu.status = "Standby";
                 menu.details
-                    .push(Row::new(Kind::Text, "Activity unavailable", ""));
-                menu.confirm_quit = true;
+                    .push(Row::new(Kind::Text, "Local API · Activity unknown", ""));
             }
             "unavailable" => {
                 menu.status = "Needs attention";
@@ -134,13 +133,6 @@ impl Preview {
 impl App for Preview {
     fn back(&mut self) -> bool {
         self.menu.back()
-    }
-
-    fn quit(&mut self) {
-        match self.menu.quit_action() {
-            Action::Show(page) => self.menu.navigate(page),
-            _ => self.closed = true,
-        }
     }
 
     fn rows(&self) -> Vec<Row> {

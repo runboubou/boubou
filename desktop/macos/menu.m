@@ -2,7 +2,6 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import "menu_icon.h"
 
-extern bool menu_changed(void *context);
 extern void menu_render(void *context, void *view);
 extern bool menu_activate(void *context, int index, bool submenu);
 extern void menu_dismiss(void *context);
@@ -41,6 +40,35 @@ static NSImageView *Dot(BOOL halo, NSString *label) {
     return dot;
 }
 
+@interface TransferRow : NSView
+@property(nonatomic) NSButton *control;
+@property(nonatomic) NSProgressIndicator *bar;
+@property(nonatomic) NSTextField *amount;
+@end
+
+@implementation TransferRow
+- (BOOL)acceptsFirstResponder { return self.control != nil; }
+- (void)update:(NSString *)detail percent:(int)percent paused:(BOOL)paused {
+    self.amount.stringValue = detail;
+    self.bar.doubleValue = percent;
+    if (!self.control) return;
+    self.control.image = [NSImage imageWithSystemSymbolName:paused ? @"play.circle" : @"pause.circle"
+                                  accessibilityDescription:nil];
+    self.control.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", paused ? @"Resume" : @"Pause", self.bar.accessibilityLabel];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+        if (!event.isARepeat) [self.control performClick:nil];
+    } else [super keyDown:event];
+}
+- (void)drawRect:(NSRect)rect {
+    if (self.enclosingMenuItem.highlighted) {
+        [NSColor.quaternaryLabelColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,5,0) xRadius:7 yRadius:7] fill];
+    }
+}
+@end
+
 // AppKit supplies the background, scrolling, keyboard navigation and every
 // command row. Only status and progress need a custom view inside the menu.
 static NSView *Status(int kind, NSString *title, NSString *detail, int percent, BOOL paused, id target) {
@@ -48,13 +76,14 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     BOOL header = kind == KindHeader, transfer = kind == KindTransfer;
     BOOL ready = header && [detail isEqual:@"Ready"];
     CGFloat height = header ? 34 : transfer ? 53 : 28;
-    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0,0,Width,height)];
+    NSView *view = transfer ? [TransferRow new] : [NSView new];
+    view.frame = NSMakeRect(0,0,Width,height);
     view.autoresizingMask = NSViewWidthSizable;
     if ((kind == KindText && !detail.length) || (header && ![title isEqual:@"BouBou"])) {
         NSTextField *text = [NSTextField wrappingLabelWithString:title];
         text.font = header ? [NSFont boldSystemFontOfSize:font.pointSize] : font;
         text.preferredMaxLayoutWidth = Width - 2 * Inset;
-        text.frame = NSMakeRect(Inset, 7, Width - 2 * Inset, text.fittingSize.height);
+        text.frame = NSMakeRect(Inset-2, 7, Width - 2 * Inset+4, text.fittingSize.height);
         text.autoresizingMask = NSViewWidthSizable;
         [view setFrameSize:NSMakeSize(Width, NSHeight(text.frame) + 14)];
         [view addSubview:text];
@@ -67,6 +96,11 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
         NSTextField *info = Label(detail, size, ready ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
         NSSize bounds = info.frame.size;
         bounds.width = MIN(bounds.width, Width / 2);
+        if (transfer) {
+            bounds.width = MAX(115, bounds.width);
+            info.alignment = NSTextAlignmentRight;
+            ((TransferRow *)view).amount = info;
+        }
         end -= bounds.width;
         info.frame = NSMakeRect(end, round(center - bounds.height/2), bounds.width, bounds.height);
         info.autoresizingMask = NSViewMinXMargin;
@@ -82,29 +116,32 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     }
     NSTextField *name = Label(title, header ? [NSFont boldSystemFontOfSize:font.pointSize] : font, NSColor.labelColor);
     if (NSWidth(name.frame) > end - Inset) name.toolTip = title;
-    name.frame = NSMakeRect(Inset, round(center - NSHeight(name.frame)/2), end - Inset, NSHeight(name.frame));
+    name.frame = NSMakeRect(Inset-2, round(center - NSHeight(name.frame)/2), end - Inset+2, NSHeight(name.frame));
     name.autoresizingMask = NSViewWidthSizable;
     [view addSubview:name];
     if (transfer) {
         NSProgressIndicator *bar = [NSProgressIndicator new];
         bar.controlSize = NSControlSizeMini;
         bar.indeterminate = NO;
+        ((TransferRow *)view).bar = bar;
         bar.doubleValue = percent;
         bar.frame = NSMakeRect(Inset, 11, Width - 2*Inset - (target ? 26 : 0), 8);
         bar.autoresizingMask = NSViewWidthSizable;
         bar.accessibilityLabel = title;
         [view addSubview:bar];
         if (!target) return view;
-        NSImage *image = [NSImage imageWithSystemSymbolName:paused ? @"play.circle" : @"pause.circle"
-                                  accessibilityDescription:nil];
-        NSButton *control = [NSButton buttonWithImage:image target:target action:@selector(transfer:)];
+        NSButton *control = [NSButton new];
+        control.target = target;
+        control.action = @selector(transfer:);
+        control.imagePosition = NSImageOnly;
         control.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightRegular];
         control.bordered = NO;
         control.focusRingType = NSFocusRingTypeNone;
         control.contentTintColor = NSColor.secondaryLabelColor;
         control.frame = NSMakeRect(Width - Inset - 20, 5, 20, 20);
         control.autoresizingMask = NSViewMinXMargin;
-        control.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", paused ? @"Resume" : @"Pause", title];
+        ((TransferRow *)view).control = control;
+        [(TransferRow *)view update:detail percent:percent paused:paused];
         [view addSubview:control];
     }
     return view;
@@ -162,9 +199,6 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 }
 
 - (void)refresh {
-    if (!menu_changed(self.context)) return;
-    [self.root removeAllItems];
-    self.more = nil;
     menu_render(self.context, (__bridge void *)self);
 }
 
@@ -172,7 +206,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     self.tracking = YES;
     if (self.preview) return;
     self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
-        if (!NSEvent.pressedMouseButtons) [self refresh];
+        if (!NSEvent.pressedMouseButtons && !self.root.highlightedItem.submenu) [self refresh];
     }];
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSEventTrackingRunLoopMode];
 }
@@ -223,26 +257,44 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 }
 @end
 
+void menu_reset(void *view) {
+    BouBouMenu *host = (__bridge BouBouMenu *)view;
+    [host.root removeAllItems];
+    host.more = nil;
+}
+
 void menu_row(void *view, int kind, const char *name, const char *info, int value, bool paused,
-              int action, bool submenu, bool leaves) {
+              int index, bool enabled, bool submenu, bool leaves) {
     BouBouMenu *host = (__bridge BouBouMenu *)view;
     NSMenu *menu = submenu ? host.more : host.root;
     if (kind == KindSeparator) { [menu addItem:NSMenuItem.separatorItem]; return; }
     NSString *title = String(name), *detail = String(info);
     BOOL shortcut = [detail isEqualToString:@"⌘Q"];
-    NSMenuItem *item = [menu addItemWithTitle:title action:action < 0 ? nil : @selector(choose:)
-                                keyEquivalent:shortcut ? @"q" : @""];
-    item.target = host;
-    item.enabled = action >= 0;
-    item.tag = action;
+    NSMenuItem *item;
+    if (!submenu && index < menu.numberOfItems) {
+        item = [menu itemAtIndex:index];
+        item.title = title;
+    } else {
+        item = [menu addItemWithTitle:title action:enabled ? @selector(choose:) : nil
+                       keyEquivalent:shortcut ? @"q" : @""];
+        item.target = host;
+        item.enabled = enabled;
+        item.tag = index;
+    }
     if (leaves && !host.preview) item.representedObject = @YES;
     if (kind == KindMore) {
+        item.action = nil;
         host.more = [NSMenu new];
         host.more.autoenablesItems = NO;
         item.submenu = host.more;
     } else if (kind <= KindText) {
-        item.view = Status(kind,title,detail,value,paused,action >= 0 ? host : nil);
-        if (kind == KindTransfer && action >= 0) {
+        if (kind == KindTransfer && [item.view isKindOfClass:TransferRow.class]
+                && [((TransferRow *)item.view).bar.accessibilityLabel isEqual:title]) {
+            [(TransferRow *)item.view update:detail percent:value paused:paused];
+        } else {
+            item.view = Status(kind,title,detail,value,paused,enabled ? host : nil);
+        }
+        if (kind == KindTransfer && enabled) {
             item.accessibilityLabel = [NSString stringWithFormat:@"%@, %@, %@",title,detail,paused ? @"Resume" : @"Pause"];
         }
     } else {

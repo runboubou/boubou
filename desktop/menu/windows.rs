@@ -1060,8 +1060,6 @@ mod tests {
         fn back(&mut self) -> bool {
             self.0.back()
         }
-
-        fn quit(&mut self) {}
     }
 
     fn button(window: HWND, state: &State, action: Action) -> HWND {

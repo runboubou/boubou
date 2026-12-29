@@ -4,6 +4,7 @@ import ctypes
 import json
 import msvcrt
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -242,6 +243,7 @@ def opened(exe, env, owner):
 def choose(exe, env, owner, row):
     """Use the keyboard to choose one menu row."""
     menu = open_menu(exe, env, owner)
+
     def select(label, done):
         for _ in rows(menu):
             at = highlighted(menu)
@@ -497,6 +499,29 @@ def check_log(data):
             raise AssertionError("The log must not have private details")
 
 
+def check_activity(menu, key):
+    """Hold two real uploads before sending audio. Watch the open menu update in place."""
+    @contextmanager
+    def pending(query):
+        with socket.create_connection(("127.0.0.1", 2682), timeout=5) as client:
+            head = (f"POST /v1/audio/detections{query} HTTP/1.1\r\nHost: 127.0.0.1:2682\r\n"
+                    f"Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=x\r\n"
+                    "Content-Length: 1024\r\nExpect: 100-continue\r\n\r\n")
+            client.sendall(head.encode())
+            with client.makefile("rb") as reply:
+                if reply.readline() != b"HTTP/1.1 100 Continue\r\n":
+                    raise AssertionError("The upload was not admitted")
+                yield
+
+    with pending("?app_name=Read%20%26%20Write"):
+        with pending(""):
+            wait(lambda: rows(menu) == ["BouBou", "Ready", "", "Read & Write", "Local App",
+                                        "", "More", "Quit BouBou…"], "both uploads to appear")
+        wait(lambda: rows(menu) == ["BouBou", "Ready", "", "Read & Write", "", "More",
+                                    "Quit BouBou…"], "only the anonymous upload to leave")
+    wait(lambda: rows(menu) == QUIET, "the tray to return to Ready")
+
+
 def check(exe, data):
     if subsystem(exe) != IMAGE_SUBSYSTEM_WINDOWS_GUI:
         raise AssertionError("The desktop app must not open a console")
@@ -550,6 +575,7 @@ def check(exe, data):
     menu = wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
     if (said := rows(menu)) != QUIET:
         raise AssertionError(f"A normal launch must keep its menu quiet, not say {said}")
+    check_activity(menu, key.read_text().strip())
     # Another launch while the menu is open leaves that menu alone.
     third = start(exe, env)
     if third.wait(timeout=20) != 0:
