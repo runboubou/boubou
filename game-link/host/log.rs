@@ -2,8 +2,8 @@
 //! speech, text, prompt, app name, path or secret can get in. Nothing is uploaded.
 
 use super::console::{
-    desktop_setup::Setup,
-    desktop_trouble::{Trouble, VoiceOff},
+    desktop_status::{Setup, Trouble},
+    desktop_trouble::VoiceOff,
 };
 use crate::LOG_FILES as LOGS;
 use std::{

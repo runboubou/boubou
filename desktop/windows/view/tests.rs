@@ -2,13 +2,13 @@ use super::*;
 
 #[test]
 fn a_download_shows_its_size_in_the_unit_of_its_total() {
-    for (done, total, line) in [
+    for (done, total, expected) in [
         (100_000, 300_000, "Downloading: 0 of 1 MB"),
         (12_900_000, 597_000_000, "Downloading: 12 of 597 MB"),
         (12_000_000, 6_287_000_000, "Downloading: 0.0 of 6.3 GB"),
         (2_389_000_000, 6_287_000_000, "Downloading: 2.4 of 6.3 GB"),
     ] {
-        assert_eq!(Setup::Downloading { done, total }.line().unwrap(), line);
+        assert_eq!(line(Setup::Downloading { done, total }).unwrap(), expected);
     }
 }
 
@@ -112,10 +112,16 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
         ),
     ] {
         assert_eq!(Page::new(None, setup, state.as_ref()), page);
-        for trouble in [Trouble::Model, Trouble::Failed] {
+        for trouble in [
+            Trouble::Model,
+            Trouble::Failed,
+            Trouble::DiskSpace,
+            Trouble::Interrupted,
+        ] {
+            let (cause, advice) = guidance(trouble);
             let page = step(
                 "Needs attention",
-                &format!("{}\n{}", trouble.cause(), trouble.advice()),
+                &format!("{cause}\n{advice}"),
                 Bar::Hidden,
                 false,
                 Some((Action::TryAgain, "Try again")),
@@ -136,5 +142,27 @@ fn a_second_click_on_pause_keeps_the_pause() {
         (Action::Resume, Some(Setup::Paused), false),
     ] {
         assert_eq!(action.pauses(setup), paused, "{action:?} {setup:?}");
+    }
+}
+
+#[test]
+fn each_problem_has_distinct_menu_safe_guidance_and_an_applicable_action() {
+    let mut causes = std::collections::HashSet::new();
+    for problem in [
+        Trouble::Options,
+        Trouble::VoiceProgram,
+        Trouble::Model,
+        Trouble::DiskSpace,
+        Trouble::Interrupted,
+        Trouble::Failed,
+    ] {
+        let (cause, advice) = guidance(problem);
+        assert!(causes.insert(cause));
+        for line in [cause, advice] {
+            assert!(line.ends_with('.') && line.len() <= 60, "{line}");
+            assert!(!line.contains(['\t', '\n', '&']), "{line}");
+        }
+        let options = matches!(problem, Trouble::Options | Trouble::VoiceProgram);
+        assert_eq!(retry(problem).is_none(), options);
     }
 }

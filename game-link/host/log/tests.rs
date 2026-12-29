@@ -195,8 +195,18 @@ fn a_panic_in_another_package_names_no_place() {
 fn every_other_event_is_a_line_of_fixed_words_and_numbers() {
     let events = logged("words", || {
         for event in [
+            Event::Setup(Setup::Standby),
+            Event::Setup(Setup::Checking),
             Event::Setup(Setup::Downloading { done: 1, total: 2 }),
+            Event::Setup(Setup::Paused),
+            Event::Setup(Setup::WaitingForMemory),
+            Event::Setup(Setup::Ready),
+            Event::Trouble(Trouble::Options),
+            Event::Trouble(Trouble::VoiceProgram),
             Event::Trouble(Trouble::Model),
+            Event::Trouble(Trouble::DiskSpace),
+            Event::Trouble(Trouble::Interrupted),
+            Event::Trouble(Trouble::Failed),
             Event::VoiceOff(VoiceOff::Denied),
         ] {
             note(event);
@@ -205,8 +215,18 @@ fn every_other_event_is_a_line_of_fixed_words_and_numbers() {
     assert_eq!(
         events,
         [
+            "setup=Standby",
+            "setup=Checking",
             "setup=Downloading { done: 1, total: 2 }",
+            "setup=Paused",
+            "setup=WaitingForMemory",
+            "setup=Ready",
+            "trouble=Options",
+            "trouble=VoiceProgram",
             "trouble=Model",
+            "trouble=DiskSpace",
+            "trouble=Interrupted",
+            "trouble=Failed",
             "voice_off=Denied",
         ]
     );
