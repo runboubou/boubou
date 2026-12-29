@@ -66,8 +66,7 @@ unsafe extern "C" fn menu_render(context: *mut c_void, view: *mut c_void) {
         )
     };
     let same_control = |a: &Row, b: &Row| match (a.action, b.action) {
-        (Some(Action::Pause(x)), Some(Action::Resume(y)))
-        | (Some(Action::Resume(x)), Some(Action::Pause(y))) => x == y,
+        (Some(x), Some(y)) => x.same_control(y),
         _ => a.action == b.action,
     };
     let keep = more == context.more

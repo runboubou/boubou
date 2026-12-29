@@ -189,9 +189,7 @@ mod menu {
         }
 
         fn activate(&mut self, action: Action) {
-            if !self.rows().iter().any(|row| row.action == Some(action)) {
-                return;
-            }
+            let action = crate::activity::current(&self.rows(), action);
             if crate::activity::control(&self.activity, &mut self.page, action) {
                 return;
             }
@@ -200,8 +198,8 @@ mod menu {
             unsafe {
                 match action {
                     Action::Show(page) => self.page = page,
-                    Action::Pause(0) | Action::Resume(0) | Action::Retry(0) => {
-                        let pause = matches!(action, Action::Pause(_));
+                    Action::PauseGame | Action::ResumeGame | Action::Retry(0) => {
+                        let pause = matches!(action, Action::PauseGame);
                         if self
                             .commands
                             .send(if pause {

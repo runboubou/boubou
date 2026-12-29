@@ -443,16 +443,14 @@ impl App for Desktop {
     }
 
     fn activate(&mut self, action: Choice) {
-        if !self.rows().iter().any(|row| row.action == Some(action)) {
-            return;
-        }
+        let action = crate::activity::current(&self.rows(), action);
         if crate::activity::control(activity(), &mut self.page, action) {
             return;
         }
         match action {
             Choice::Show(page) => self.page = page,
-            Choice::Pause(0) => act(SetupAction::Pause),
-            Choice::Resume(0) => act(SetupAction::Resume),
+            Choice::PauseGame => act(SetupAction::Pause),
+            Choice::ResumeGame => act(SetupAction::Resume),
             Choice::Retry(_) => act(SetupAction::TryAgain),
             Choice::Login => {
                 let keys = Keys::user();
@@ -920,7 +918,7 @@ mod tests {
         assert_eq!(show(Setup::WaitingForMemory)[2].detail, "Waiting");
         game.retire();
         assert_eq!(show(Setup::MissingFiles)[2].action, Some(Choice::Retry(0)));
-        assert_eq!(show(Setup::Paused)[2].action, Some(Choice::Resume(0)));
+        assert_eq!(show(Setup::Paused)[2].action, Some(Choice::ResumeGame));
         assert_eq!(show(Setup::Standby)[2].kind, Kind::More);
         assert_eq!(show(Setup::Ready)[2].kind, Kind::More);
         for startup in [Startup::Off, Startup::On, Startup::Disabled] {

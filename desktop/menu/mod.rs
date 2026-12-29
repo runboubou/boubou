@@ -59,8 +59,10 @@ pub enum Action {
     Docs,
     Toggle(Id),
     Remove,
-    Pause(Id),
-    Resume(Id),
+    Pause { token: Id, operation: Id },
+    Resume { token: Id, operation: Id },
+    PauseGame,
+    ResumeGame,
     Cancel(Id),
     Download(Id),
     Reconnect(Id),
@@ -70,6 +72,21 @@ pub enum Action {
     Licenses,
     Voice,
     Quit,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Action {
+    // Focus follows the operation. Only the current token can perform the action.
+    fn same_control(self, other: Self) -> bool {
+        use Action::{Pause, Resume};
+        match (self, other) {
+            (
+                Pause { operation: a, .. } | Resume { operation: a, .. },
+                Pause { operation: b, .. } | Resume { operation: b, .. },
+            ) => a == b,
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +148,8 @@ pub struct Client {
     pub id: Id,
     pub name: String,
     pub activity: Activity,
-    pub can_control: bool,
+    /// Stable across new pause and resume tokens. None for a read-only row.
+    pub operation: Option<Id>,
 }
 
 impl Client {
@@ -149,12 +167,13 @@ impl Client {
                 name
             },
             activity,
-            can_control: true,
+            operation: Some(id),
         }
     }
 
     fn cancellable(&self) -> bool {
-        self.can_control && matches!(self.activity, Activity::Transfer { .. } | Activity::Paused)
+        self.operation.is_some()
+            && matches!(self.activity, Activity::Transfer { .. } | Activity::Paused)
     }
 
     fn row(&self) -> Row {
@@ -206,16 +225,31 @@ impl Client {
                     Kind::Transfer { percent, paused }
                 };
                 let row = Row::new(kind, name, &progress);
-                if !self.can_control {
+                let Some(operation) = self.operation else {
                     return row;
-                }
+                };
                 row.on(if paused {
-                    Action::Resume(id)
+                    Action::Resume {
+                        token: id,
+                        operation,
+                    }
                 } else {
-                    Action::Pause(id)
+                    Action::Pause {
+                        token: id,
+                        operation,
+                    }
                 })
             }
-            Paused => Row::new(Kind::Item, name, "Resume").on(Action::Resume(id)),
+            Paused => {
+                let row = Row::new(Kind::Item, name, "Resume");
+                let Some(operation) = self.operation else {
+                    return row;
+                };
+                row.on(Action::Resume {
+                    token: id,
+                    operation,
+                })
+            }
             Failed => Row::retry(name, id),
             LowSpace => {
                 Row::new(Kind::Item, name, "Free Up Space…").on(Action::Show(Page::Storage))
@@ -419,10 +453,10 @@ impl Menu {
             }
             Consent(id) => {
                 let Some(client) = self.client(id) else {
-                    return vec![back()];
+                    return self.rows_on(Home);
                 };
                 let Activity::Permission(bytes) = client.activity else {
-                    return vec![back()];
+                    return self.rows_on(Home);
                 };
                 vec![
                     header(&format!("Download {}?", size(bytes))),
@@ -437,7 +471,7 @@ impl Menu {
             }
             Cancel(id) => {
                 let Some(client) = self.client(id).filter(|c| c.cancellable()) else {
-                    return vec![back()];
+                    return self.rows_on(Home);
                 };
                 vec![
                     header(&format!("Cancel the download for {}?", client.name)),

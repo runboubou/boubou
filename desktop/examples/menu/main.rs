@@ -178,23 +178,29 @@ impl App for Preview {
                 m.details.clear();
                 m.offline = false;
             }
-            Pause(id) | Resume(id) | Download(id) | Reconnect(id) | Retry(id) => {
+            Pause { token: id, .. }
+            | Resume { token: id, .. }
+            | Download(id)
+            | Reconnect(id)
+            | Retry(id) => {
                 let Some(client) = m.clients.iter_mut().find(|client| client.id == id) else {
                     return;
                 };
                 client.activity = match (action, client.activity) {
-                    (Pause(_) | Resume(_), Transfer { done, total, .. }) => Transfer {
+                    (Pause { .. } | Resume { .. }, Transfer { done, total, .. }) => Transfer {
                         done,
                         total,
-                        paused: matches!(action, Pause(_)),
+                        paused: matches!(action, Pause { .. }),
                     },
-                    (Resume(_), _) => Checking,
+                    (Resume { .. }, _) => Checking,
                     (Reconnect(_), _) => Connected,
                     _ => TRANSFER,
                 };
                 m.page = Page::Home;
             }
-            Reports | Licenses | Voice => unreachable!("No system actions in samples"),
+            Reports | Licenses | Voice | PauseGame | ResumeGame => {
+                unreachable!("No system actions in samples")
+            }
             Microphone => {
                 m.page =
                     Page::Notice("Allow microphone access in system settings. Typing still works.")

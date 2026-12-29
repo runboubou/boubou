@@ -430,7 +430,9 @@ fn rebuild(hwnd: HWND, state: &State, lines: Vec<Row>, keep: bool) -> io::Result
         info.nPage = (state.height.get() - (full - height)).max(0) as u32;
         SetScrollInfo(hwnd, SB_VERT, &info, 1);
         // Toggling a row keeps its place; opening another list starts at the top.
-        let kept = buttons.iter().find(|(action, _)| Some(*action) == focus);
+        let kept = buttons
+            .iter()
+            .find(|(action, _)| focus.is_some_and(|old| old.same_control(*action)));
         scroll_to(hwnd, state, if keep || kept.is_some() { scroll } else { 0 });
         InvalidateRect(hwnd, null(), 1);
 
@@ -808,8 +810,8 @@ fn navigate(hwnd: HWND, state: &State, key: &MSG) -> bool {
             return true;
         }
         // A held key must not repeat an action or leave several lists.
-        VK_RETURN | VK_RIGHT | VK_LEFT | VK_ESCAPE if repeat => return true,
-        VK_RETURN => {
+        VK_RETURN | VK_SPACE | VK_RIGHT | VK_LEFT | VK_ESCAPE if repeat => return true,
+        VK_RETURN | VK_SPACE => {
             request(hwnd, state, focus.map(|(_, action)| action));
             return true;
         }
@@ -1124,14 +1126,36 @@ mod tests {
             assert!(!back(window, state));
 
             // A refresh must not point Enter at a different download.
-            let downloads = |ids: &[u64]| {
-                ids.iter()
-                    .map(|&id| Row::item("Pause", Action::Pause(id)))
-                    .collect()
+            let pause = Action::Pause {
+                token: 4,
+                operation: 2,
             };
-            rebuild(window, state, downloads(&[1, 2]), false)?;
-            assert_eq!(state.focus.get(), button(window, state, Action::Pause(1)));
-            rebuild(window, state, downloads(&[2]), true)?;
+            let resume = Action::Resume {
+                token: 5,
+                operation: 2,
+            };
+            let other = Row::item(
+                "Pause",
+                Action::Pause {
+                    token: 6,
+                    operation: 3,
+                },
+            );
+            rebuild(
+                window,
+                state,
+                vec![other.clone(), Row::item("Pause", pause)],
+                false,
+            )?;
+            state.focus.set(button(window, state, pause));
+            rebuild(
+                window,
+                state,
+                vec![other.clone(), Row::item("Resume", resume)],
+                false,
+            )?;
+            assert_eq!(state.focus.get(), button(window, state, resume));
+            rebuild(window, state, vec![other], true)?;
             assert!(state.focus.get().is_null());
             Ok(())
         })

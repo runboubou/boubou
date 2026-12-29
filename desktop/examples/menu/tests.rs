@@ -137,6 +137,7 @@ fn confirmations_follow_the_operation_even_if_names_repeat_or_rows_change() {
     click(&mut app, "Cancel Download…");
     let cancel = app.rows().last().unwrap().action.unwrap();
     app.menu.clients[0].id += 1;
+    assert_eq!(app.rows(), app.menu.rows_on(Page::Home));
     app.activate(cancel);
     assert_eq!(app.menu.clients.len(), 1);
     assert!(app.back());
@@ -145,6 +146,7 @@ fn confirmations_follow_the_operation_even_if_names_repeat_or_rows_change() {
     let mut consent = Preview::new("consent").unwrap();
     let download = consent.rows().last().unwrap().action.unwrap();
     consent.menu.clients.clear();
+    assert_eq!(consent.rows(), consent.menu.rows_on(Page::Home));
     consent.activate(download);
     assert!(consent.back());
     assert_eq!(consent.rows(), Preview::new("idle").unwrap().rows());

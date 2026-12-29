@@ -2,14 +2,28 @@
 use boubou_desktop::{Action, Activity, Client, Kind, Menu, Page, Row};
 use boubou_runtime::activity::{Activity as Host, Command, Listener, Phase, Snapshot, Source};
 
-/// Zero denotes the separate Game Link setup control. Never fall back to
-/// that channel when the host rejects an expired download token.
+/// An expired prompt goes back to the current menu. A quit that raced new
+/// activity must still ask for confirmation.
+pub fn current(rows: &[Row], action: Action) -> Action {
+    let offered = |a| rows.iter().any(|row| row.action == Some(a));
+    if offered(action) {
+        action
+    } else if (action == Action::Quit && offered(Action::Show(Page::Quit)))
+        || (action == Action::Show(Page::Quit) && offered(Action::Quit))
+    {
+        Action::Show(Page::Quit)
+    } else {
+        Action::Show(Page::Home)
+    }
+}
+
+/// A rejected download command must never reach the Game Link setup channel.
 pub fn control(host: &Host, page: &mut Page, action: Action) -> bool {
     let (token, command) = match action {
         Action::Download(id) => (id, Command::Approve),
         Action::Cancel(id) => (id, Command::Cancel),
-        Action::Pause(id) if id != 0 => (id, Command::Pause),
-        Action::Resume(id) if id != 0 => (id, Command::Resume),
+        Action::Pause { token, .. } => (token, Command::Pause),
+        Action::Resume { token, .. } => (token, Command::Resume),
         _ => return false,
     };
     host.control(token, command);
@@ -29,7 +43,7 @@ pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>
     // A stored pause can predate the first client. A reservation is not
     // necessarily the selected game when several are waiting.
     if setup == Some(Activity::Paused) {
-        menu.details.push(Row::item("Resume", Action::Resume(0)));
+        menu.details.push(Row::item("Resume", Action::ResumeGame));
     }
     let single_game = snapshot
         .entries
@@ -59,7 +73,7 @@ pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>
             Phase::Downloading(..) | Phase::Verifying | Phase::Loading => Activity::Checking,
             _ if entry.connected => Activity::Connected,
             _ if game && setup == Some(Activity::WaitingForMemory) => {
-                menu.details.push(Row::item("Pause", Action::Pause(0)));
+                menu.details.push(Row::item("Pause", Action::PauseGame));
                 Activity::WaitingForMemory
             }
             _ if game && setup == Some(Activity::Checking) => Activity::Checking,
@@ -67,7 +81,7 @@ pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>
         };
         let id = entry.control.map_or(entry.id, |c| c.token);
         let mut client = Client::new(id, entry.name.as_deref().unwrap_or_default(), activity);
-        client.can_control = command.is_some();
+        client.operation = entry.control.map(|_| entry.id);
         menu.clients.push(client);
     }
     menu
@@ -107,7 +121,7 @@ mod tests {
                 assert_eq!(decline, Action::Cancel(token));
                 assert!(control(host, &mut page, buttons[3].action.unwrap()));
                 assert_eq!(page, Page::Home);
-                assert_eq!(shown().rows_on(Page::Consent(token)).len(), 1);
+                assert_eq!(shown().rows_on(Page::Consent(token)), shown().rows());
                 let pause = shown().rows()[2].action.unwrap();
                 assert!(control(host, &mut page, pause));
                 assert_eq!(op.phase(), Phase::Paused);
@@ -172,6 +186,7 @@ mod tests {
             remaining.last().unwrap().action,
             Some(Action::Show(Page::Quit))
         );
+        assert_eq!(current(&remaining, Action::Quit), Action::Show(Page::Quit));
         drop(writing);
         assert_eq!(rows()[2].kind, Kind::Text);
         drop(call);
@@ -207,7 +222,7 @@ mod tests {
         });
         let shown = menu(offered, Page::Home, false, None);
         let pause = shown.rows()[3].action.unwrap();
-        assert_eq!(pause, Action::Pause(77));
+        assert!(matches!(pause, Action::Pause { token: 77, .. }));
         let cancel = Action::Show(Page::Cancel(77));
         assert_eq!(
             shown
@@ -218,7 +233,14 @@ mod tests {
             1
         );
         game.retire();
-        assert!(rows().iter().all(|row| row.action != Some(pause)));
+        assert_eq!(current(&rows(), pause), Action::Show(Page::Home));
+        assert_eq!(
+            current(
+                &menu(host.snapshot(), Page::More, false, None).rows(),
+                cancel
+            ),
+            Action::Show(Page::Home)
+        );
         host.set_listener(Listener::Failed);
         assert_eq!(rows()[0].detail, "Offline");
         assert_eq!(rows()[3].kind, Kind::Separator);
