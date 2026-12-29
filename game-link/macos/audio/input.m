@@ -93,19 +93,6 @@ static bool observeChanges(void) {
     return listening;
 }
 
-bool bou_input_available(const char *bundle, const char *program, const char *pin) {
-    @autoreleasepool {
-        if (!observeChanges() || defaultInput() == kAudioObjectUnknown) return false;
-        AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-        if (access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted) return false;
-        NSString *id = [NSString stringWithUTF8String:bundle];
-        for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:id]) {
-            if (verified(app, id, program, pin)) return true;
-        }
-        return false;
-    }
-}
-
 // AppKit's activation snapshot can lag while its main loop is busy. Require the
 // Window Server's frontmost normal window to agree. No window names or images.
 static bool ownsWindow(pid_t process) {
@@ -118,13 +105,33 @@ static bool ownsWindow(pid_t process) {
     return false;
 }
 
+static bool verifiedWindow(NSRunningApplication *app, NSString *identifier, const char *program, const char *pin) {
+    return app.active && verified(app, identifier, program, pin) && ownsWindow(app.processIdentifier);
+}
+
+bool bou_input_available(const char *bundle, const char *program, const char *pin) {
+    @autoreleasepool {
+        if (!observeChanges() || defaultInput() == kAudioObjectUnknown) return false;
+        AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (access == AVAuthorizationStatusDenied || access == AVAuthorizationStatusRestricted) return false;
+        NSString *id = [NSString stringWithUTF8String:bundle];
+        NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:id];
+        // AppKit can briefly omit a running game when another app exits.
+        // Check the live foreground window before invalidating its grant.
+        if (!apps.count) return verifiedWindow(NSWorkspace.sharedWorkspace.frontmostApplication, id, program, pin);
+        for (NSRunningApplication *app in apps) {
+            if (verified(app, id, program, pin)) return true;
+        }
+        return false;
+    }
+}
+
 // Inspect only the named button, and only while the right process is in front.
 uint64_t bou_button(const char *bundle, const char *program, const char *pin, int key, bool *down, uint64_t *instant) {
     @autoreleasepool {
         uint32_t generation = changes;
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!app.active || !verified(app, [NSString stringWithUTF8String:bundle], program, pin) ||
-            !ownsWindow(app.processIdentifier)) return 0;
+        if (!verifiedWindow(app, [NSString stringWithUTF8String:bundle], program, pin)) return 0;
         NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
         if (![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] ||
             [session[@"CGSSessionScreenIsLocked"] boolValue]) return 0;
