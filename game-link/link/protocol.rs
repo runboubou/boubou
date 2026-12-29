@@ -310,6 +310,11 @@ impl Outbox {
         self.bytes
     }
 
+    /// Whether any record has yet to enter a snapshot.
+    pub fn unpublished(&self) -> bool {
+        self.ack + (self.records.len() as u64) > self.published
+    }
+
     pub fn push(&mut self, request: u64, mut value: Value, now: Instant) -> bool {
         value["request"] = request.into();
         value.as_object_mut().unwrap().retain(|_, v| !v.is_null());

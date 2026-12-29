@@ -207,8 +207,8 @@ fn startup_failure_reports_the_failed_stage_after_upgrade_without_a_session() ->
     let door = offline(&cache);
     let link = &door.links.here;
     let addr = address(link);
-    let mut request =
-        format!("ws://{addr}/v1/realtime?tts={POCKET}&voice=marius").into_client_request()?;
+    let mut request = format!("ws://{addr}/v1/realtime?tts={POCKET}&voice=marius&app_name=Reader")
+        .into_client_request()?;
     request
         .headers_mut()
         .insert("Authorization", format!("Bearer {}", key(link)).parse()?);
@@ -224,10 +224,59 @@ fn startup_failure_reports_the_failed_stage_after_upgrade_without_a_session() ->
         event["error"]["code"].as_str(),
         Some("missing_files" | "runner_unavailable")
     ));
+    let activity = door.desk.upgrade().unwrap().runtime.activity.clone();
+    assert!(activity.snapshot().entries.iter().all(|e| !e.connected));
     assert!(matches!(page.read()?, Message::Close(Some(frame)) if frame.code == CloseCode::Error));
     drop((page, door));
     fs::remove_dir_all(cache)?;
     Ok(())
+}
+
+#[test]
+fn an_upload_and_maintenance_exclude_each_other() {
+    use boubou_runtime::activity::{Busy, Source};
+    let cache = cache();
+    let runtime = local_service(&cache);
+    let door = Door::open(&Options::loopback(0), &cache, runtime.clone()).unwrap();
+    let activity = &runtime.activity;
+    let link = &door.links.here;
+    let body = multipart("file", &[("model", DETECTOR)], &silence(16_000, 1));
+    let head = format!(
+        "POST /v1/audio/detections?app_name=Dictation HTTP/1.1\r\nHost: {}\r\n\
+         Authorization: Bearer {}\r\nContent-Type: multipart/form-data; boundary=x\r\n\
+         Content-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        address(link),
+        key(link),
+        body.len()
+    );
+
+    // Maintenance wins: the body is refused before it is invited.
+    let claim = activity.maintenance().ok().unwrap();
+    api_refusal(&request(link, &head), 503, "shutting_down");
+    drop(claim);
+
+    // The upload wins: it is protected but inactive until its body arrives.
+    let mut client = TcpStream::connect(address(link)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client.write_all(head.as_bytes()).unwrap();
+    let mut invitation = [0; 25];
+    client.read_exact(&mut invitation).unwrap();
+    assert_eq!(&invitation, b"HTTP/1.1 100 Continue\r\n\r\n");
+    let entries = activity.snapshot().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].source, Source::Http);
+    assert_eq!(entries[0].name.as_deref(), Some("Dictation"));
+    assert!(!entries[0].active);
+    assert!(matches!(activity.maintenance(), Err(Busy::Other)));
+    client.write_all(&body).unwrap();
+    let reply = exchange(client, "");
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert!(activity.snapshot().entries.is_empty());
+    assert!(activity.maintenance().is_ok());
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]

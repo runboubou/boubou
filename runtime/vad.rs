@@ -178,6 +178,7 @@ fn detect_with(
     mut is_speech: impl FnMut(&[i16; FRAME_SAMPLES]) -> bool,
 ) -> Result<Vec<Segment>> {
     let mut reader = reader(wav)?;
+    let _processing = crate::activity::processing();
     let samples = reader.duration() as usize;
     let mut frames = Vec::with_capacity(samples.div_ceil(FRAME_SAMPLES));
     let mut frame = [0i16; FRAME_SAMPLES];
@@ -241,6 +242,26 @@ mod tests {
 
     fn encode_pcm16(samples: &[i16]) -> Vec<u8> {
         encode_wav(pcm16_mono_16k(), samples)
+    }
+
+    #[test]
+    fn embedded_detection_is_active_only_while_scoring() {
+        use crate::activity::{Activity, Source};
+        let activity = Activity::default();
+        let operation = activity.admit(Source::Http, None).unwrap();
+        let active = || activity.snapshot().entries[0].active;
+        let wav = encode_pcm16(&[0; FRAME_SAMPLES]);
+        operation.run(|| {
+            assert!(!active());
+            let mut scored = false;
+            detect_with(&wav, |_| {
+                scored = active();
+                false
+            })
+            .unwrap();
+            assert!(scored);
+            assert!(!active());
+        });
     }
 
     #[test]

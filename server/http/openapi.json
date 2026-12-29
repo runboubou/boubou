@@ -4,7 +4,7 @@
     "title": "boubou serve",
     "version": "3",
     "summary": "Local OpenAI-style voice API of `boubou serve`.",
-    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights."
+    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Work URLs accept an optional app_name query label for local Desktop activity."
   },
   "servers": [
     {
@@ -242,6 +242,11 @@
         "tags": [
           "Detection"
         ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AppName"
+          }
+        ],
         "requestBody": {
           "required": true,
           "description": "At most 26 MiB including multipart framing. Send each field once in the body.",
@@ -341,6 +346,11 @@
         "description": "Send JSON to use a built-in voice or multipart data to read new text in the voice of a recording. Each request uses the selected model and backend. Apps handle recording, permission, storage and sharing. BouBou accepts the supplied transcript and keeps no reusable voice. Disable automatic retries.",
         "tags": [
           "Speech"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AppName"
+          }
         ],
         "requestBody": {
           "required": true,
@@ -454,6 +464,11 @@
         "tags": [
           "Transcription"
         ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AppName"
+          }
+        ],
         "requestBody": {
           "required": true,
           "description": "At most 26 MiB including multipart framing. Use a Content-Length or HTTP/1.1 chunked transfer. Send each control header once.",
@@ -559,7 +574,7 @@
       "get": {
         "operationId": "connectRealtime",
         "summary": "Open a Realtime session over WebSocket",
-        "description": "Use a WebSocket upgrade on loopback or WSS over the LAN. Name any nonempty combination of stt, llm and tts. Only the named stages are prepared. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Use input_audio.transcribe for a single clip without changing the conversation or the streaming buffer. Use response.create to generate a reply or deliver a supplied line. Send each field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them. Read completed function_call proposals only in response.output of response.done. If speech fails, status_details.error.param can be tts and the verified batch can still arrive. The app decides whether to act.",
+        "description": "Use a WebSocket upgrade on loopback or WSS over the LAN. Name any nonempty combination of stt, llm and tts. Only the named stages are prepared. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Use input_audio.transcribe for a single clip without changing the conversation or the streaming buffer. Use response.create to generate a reply or deliver a supplied line. Send each selection field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them. Read completed function_call proposals only in response.output of response.done. If speech fails, status_details.error.param can be tts and the verified batch can still arrive. The app decides whether to act.",
         "externalDocs": {
           "url": "https://github.com/runboubou/boubou/blob/main/server/README.md#realtime"
         },
@@ -685,6 +700,9 @@
             }
           },
           {
+            "$ref": "#/components/parameters/AppName"
+          },
+          {
             "name": "Host",
             "in": "header",
             "required": true,
@@ -755,7 +773,7 @@
         ],
         "responses": {
           "101": {
-            "description": "Switching Protocols. The server loads models after upgrading and sends session.created when all are ready. Wait for this event before sending audio. Startup accepts at most 64 early data messages and 64 KiB combined. Overflow closes the socket with code 1009. After session.created, max_message_bytes and max_queued_bytes from GET /capabilities apply instead. A load failure sends a typed error event and closes with code 1011 without creating a session.",
+            "description": "Switching Protocols. The server loads models after upgrading and sends session.created when all are ready. Wait for this event before sending audio. Startup accepts at most 64 early data messages and 64 KiB combined. Overflow closes the socket with code 1009. After session.created, max_message_bytes and max_queued_bytes from GET /capabilities apply instead. A load failure sends a typed error event and closes with code 1011 without creating a session. A session becomes usable only after session.created flushes and stays connected while idle.",
             "headers": {
               "Upgrade": {
                 "schema": {
@@ -873,6 +891,17 @@
         "name": "key",
         "description": "Use a Bearer header whenever possible. A URL key requires TLS and may appear in client logs.",
         "x-deprecated": true
+      }
+    },
+    "parameters": {
+      "AppName": {
+        "name": "app_name",
+        "in": "query",
+        "required": false,
+        "description": "Public display label only. Send once, up to 64 UTF-8 bytes without control characters. Missing, repeated, blank or invalid labels are anonymous. Client logs may include URLs.",
+        "schema": {
+          "type": "string"
+        }
       }
     },
     "schemas": {

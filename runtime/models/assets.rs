@@ -1,6 +1,10 @@
 mod stream;
 
-use crate::{profiles::Download, progress::status};
+use crate::{
+    activity::Phase,
+    profiles::Download,
+    progress::{phase, status},
+};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use reqwest::{
@@ -185,6 +189,7 @@ pub(super) fn verified(
         return Ok(None);
     }
     status(&format!("Verifying {}", spec.name));
+    phase(Phase::Verifying);
     if hash(&file, check)? != spec.sha256 {
         return Ok(None);
     }
@@ -575,6 +580,7 @@ fn range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::{Activity, Source};
     use std::{
         io::BufRead,
         net::TcpListener,
@@ -990,8 +996,14 @@ mod tests {
         fs::write(dir.0.join("weights"), b"badbad").unwrap();
         fs::write(dir.0.join("weights.part"), b"abcdef").unwrap();
         let hash = sha256(&b"abcdef"[..]).unwrap();
-        let file = fetch(&spec("http://127.0.0.1:1", &hash), &dir.0, true).unwrap();
+        let activity = Activity::default();
+        let operation = activity.admit(Source::Http, None).unwrap();
+        let file = operation
+            .run(|| fetch(&spec("http://127.0.0.1:1", &hash), &dir.0, true))
+            .unwrap();
         assert_eq!(contents(file), b"abcdef");
+        let entry = &activity.snapshot().entries[0];
+        assert_eq!((entry.active, entry.phase), (false, Phase::Verifying));
     }
 
     #[test]

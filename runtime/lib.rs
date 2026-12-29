@@ -1,4 +1,5 @@
 //! Local inference shared by the desktop app and headless service.
+pub mod activity;
 pub mod audio;
 mod json;
 pub use json::parse_json;

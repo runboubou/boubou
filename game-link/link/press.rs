@@ -43,6 +43,11 @@ impl Voice {
         self.matcher.armed()
     }
 
+    /// Whether the microphone delivers audio of a hold. Opening it does not count.
+    pub fn recording(&self) -> bool {
+        self.mic == Some(true)
+    }
+
     pub fn current(&self) -> Option<u64> {
         // A later report may already have a matching native edge waiting for us.
         // An unmatched report expires without permanently retiring this source.

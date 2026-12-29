@@ -1,4 +1,5 @@
 use super::*;
+use crate::activity::{Activity, Source};
 
 #[test]
 fn progress_counts_a_matching_pin_in_another_snapshot_only_when_complete() -> Result<()> {
@@ -65,11 +66,14 @@ fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
             )
             .unwrap_err()
     };
+    let activity = Activity::default();
+    let operation = activity.admit(Source::Http, None).unwrap();
     let held = assets::preparation_lock(&cache.join("qwen"))?;
     assert!(matches!(
-        prepare().downcast_ref(),
+        operation.run(prepare).downcast_ref(),
         Some(crate::workers::pool::Unavailable::Busy)
     ));
+    assert_eq!(activity.snapshot().entries[0].phase, Phase::Waiting);
     drop(held);
     assert!(matches!(
         prepare().downcast_ref(),

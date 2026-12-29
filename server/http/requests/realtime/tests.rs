@@ -1,7 +1,10 @@
 use super::*;
-use boubou_runtime::realtime::{
-    InvalidInput, Output,
-    test_support::{Controller, Decoded, Job, ResultPart, Work, controlled},
+use boubou_runtime::{
+    activity::Activity,
+    realtime::{
+        InvalidInput,
+        test_support::{Controller, Decoded, Job, ResultPart, Work, controlled},
+    },
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -43,6 +46,10 @@ fn sockets() -> (Client, TcpStream) {
     (WebSocket::from_raw_socket(near, Role::Client, None), far)
 }
 
+fn operation(activity: &Activity) -> Operation {
+    activity.admit(Source::Realtime, None).unwrap()
+}
+
 /// Runs `visit` as the client of an exchange that sends what `next` returns. Returns the close
 /// code, and what the session was asked meanwhile.
 fn conversation(
@@ -58,7 +65,15 @@ fn conversation(
             let socket = far.try_clone().unwrap();
             let mut page = page(far, Vec::new());
             let accept = |input| asked.send(input).map_err(anyhow::Error::new);
-            let code = exchange(&mut page, VecDeque::new(), true, closing, accept, next);
+            let code = exchange(
+                &mut page,
+                VecDeque::new(),
+                true,
+                closing,
+                &operation(&Activity::default()),
+                accept,
+                next,
+            );
             if let Some(code) = code {
                 let _ = leave(&mut page, &socket, code);
             }
@@ -403,6 +418,71 @@ fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
     assert_eq!(code, None);
 }
 
+#[test]
+fn a_conversation_connects_after_its_opening_leaves_and_is_active_only_while_delivering() {
+    let activity = Activity::default();
+    let operation = operation(&activity);
+    let state = || {
+        let entries = activity.snapshot().entries;
+        (entries[0].connected, entries[0].active)
+    };
+    let until = |expected: (bool, bool)| {
+        let deadline = Instant::now() + WAIT;
+        while state() != expected {
+            assert!(Instant::now() < deadline, "Never reached {expected:?}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let (client, far) = sockets();
+    // Fixed buffers hold neither message below, yet drain one well before STALLED.
+    socket2::SockRef::from(client.get_ref())
+        .set_recv_buffer_size(256 << 10)
+        .unwrap();
+    socket2::SockRef::from(&far)
+        .set_send_buffer_size(256 << 10)
+        .unwrap();
+    let (notify, stalled) = mpsc::sync_channel(1);
+    let (send, events) = mpsc::channel();
+    let operation = &operation;
+    thread::scope(|scope| {
+        // Dropping the client on a failed assertion also ends the exchange.
+        let mut client = client;
+        let serve = scope.spawn(move || {
+            let mut page = page(far, Vec::new());
+            // This stands in for a session.created that cannot leave at once.
+            let opening = Message::Text("x".repeat(3 << 20).into());
+            assert!(!sent(page.send(opening)).unwrap());
+            exchange(
+                &mut page,
+                VecDeque::new(),
+                true,
+                &AtomicBool::new(false),
+                operation,
+                |_| Ok(()),
+                |ready| {
+                    if !ready {
+                        let _ = notify.try_send(());
+                        return Ok(None);
+                    }
+                    Ok(events.try_recv().ok())
+                },
+            )
+        });
+        stalled.recv_timeout(WAIT).unwrap();
+        assert_eq!(state(), (false, false));
+        client.read().unwrap();
+        until((true, false));
+
+        send.send(audio(vec![0; 1_000_000])).unwrap();
+        until((true, true));
+        assert_eq!(hear(&mut client)["type"], "response.output_audio.delta");
+        until((true, false));
+        client.close(None).unwrap();
+        drop(client);
+        assert_eq!(serve.join().unwrap(), None);
+    });
+}
+
 /// Real WebSocket and Session. Only inference is controlled.
 fn session<const N: usize>(
     models: [(&str, &str); N],
@@ -420,6 +500,7 @@ fn session<const N: usize>(
                 VecDeque::new(),
                 accepts_audio,
                 &AtomicBool::new(false),
+                &operation(&Activity::default()),
                 |input| session.send_sized(input.request, input.command, input.bytes),
                 |ready| session.poll(ready),
             )

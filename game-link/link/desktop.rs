@@ -192,8 +192,11 @@ impl DesktopGroup {
         }
     }
 
+    /// Pass no `activity` after a terminal failure. Its reservations then stop
+    /// blocking maintenance until a retry admits them again.
     pub(crate) fn poll(
         &mut self,
+        activity: Option<&Activity>,
         waiting: Waiting,
         started: bool,
         mut tick: impl FnMut(&mut Game) -> Result<()>,
@@ -224,6 +227,7 @@ impl DesktopGroup {
             } else {
                 game.wait()?;
             }
+            game.track(activity);
         }
         if let Some((index, host)) = &self.selected {
             let game = &self.games[*index];
@@ -235,7 +239,7 @@ impl DesktopGroup {
         } else if !started {
             self.selected = self.games.iter().enumerate().find_map(|(index, game)| {
                 game.reserved()
-                    .filter(|_| game.eligible())
+                    .filter(|_| game.eligible() && game.operation().is_some())
                     .map(|host| (index, host.to_owned()))
             });
         }
@@ -244,10 +248,6 @@ impl DesktopGroup {
 
     pub(crate) fn active(&mut self) -> Option<&mut Game> {
         Some(&mut self.games[self.selected.as_ref()?.0])
-    }
-
-    pub(crate) fn holds(&self) -> bool {
-        self.games.iter().any(|game| game.reserved().is_some())
     }
 
     #[cfg(any(windows, test))]

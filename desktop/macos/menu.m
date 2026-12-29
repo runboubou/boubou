@@ -4,6 +4,12 @@
 
 extern void bou_start(bool paused);
 extern void bou_action(unsigned char command);
+extern bool bou_remove(void);
+extern bool bou_activity(void *rows, void (*add)(void *rows, const char *row));
+
+static void addRow(void *rows, const char *row) {
+    [(__bridge NSMutableArray<NSString *> *)rows addObject:@(row)];
+}
 
 static NSURL *dataFolder(void) {
     return [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
@@ -35,7 +41,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     NSTextField *_title, *_detail, *_amount, *_percent;
     NSProgressIndicator *_progress;
     NSButton *_preference, *_retry, *_action;
-    NSString *_state, *_app;
+    NSString *_state;
+    NSMutableArray<NSMenuItem *> *_activity;
     BOOL _initial, _installed, _started;
 }
 
@@ -150,12 +157,12 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     BOOL connected = [state isEqual:@"Connected"];
     BOOL paused = [state isEqual:@"Paused"];
     BOOL checking = [state isEqual:@"Checking"];
-    _app = connected ? [[detail componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
-                        componentsJoinedByString:@" "] : @"";
     _title.stringValue = preparing ? @"Getting ready" : waiting ? state : ready ? @"BouBou is ready" :
         checking ? @"Checking this Mac" :
         [state isEqual:@"Standby"] ? @"BouBou is installed" : state;
-    _detail.stringValue = connected ? _app : ready ? @"You can reopen BouBou from the menu bar." :
+    _detail.stringValue = connected ?
+        [[detail componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
+         componentsJoinedByString:@" "] : ready ? @"You can reopen BouBou from the menu bar." :
         paused ? @"Your progress is saved." : detail.length ? detail : @"You can keep using your computer.";
     _progress.hidden = !(checking || preparing || [state isEqual:@"Connecting"]);
     _progress.indeterminate = !total;
@@ -195,32 +202,38 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     BOOL connected = [_state isEqual:@"Connected"];
-    BOOL ready = [_state isEqual:@"Ready"];
+    BOOL listening = [self showActivity:menu];
+    BOOL ready = connected || [_state isEqual:@"Ready"] || (listening && [_state isEqual:@"Standby"]);
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:219 options:@{}]];
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc]
-        initWithString:[NSString stringWithFormat:@"BouBou\t● %@", _state]
+        initWithString:[NSString stringWithFormat:@"BouBou\t● %@", ready ? @"Ready" : _state]
         attributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont boldSystemFontOfSize:13],
                      NSForegroundColorAttributeName:NSColor.labelColor}];
-    [title addAttribute:NSForegroundColorAttributeName value:connected ? NSColor.systemGreenColor :
+    [title addAttribute:NSForegroundColorAttributeName value:ready ? NSColor.systemGreenColor :
         NSColor.secondaryLabelColor range:NSMakeRange(7, 1)];
     _header.attributedTitle = title;
-    NSString *name = _app ?: @"";
-    NSFont *font = [NSFont menuFontOfSize:0];
-    while ([name sizeWithAttributes:@{NSFontAttributeName:font}].width > 115 && name.length) {
-        name = [name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:name.length - 1].location];
-    }
-    if (name.length < _app.length) name = [name stringByAppendingString:@"…"];
-    NSString *action = ready || connected ? @"Show status" : @"Show setup";
-    _show.attributedTitle = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@\t%@", action, name]
-        attributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:font}];
-    [_show setAccessibilityLabel:_app.length ? [NSString stringWithFormat:@"%@, %@", action, _app] : action];
+    _show.title = ready ? @"Show status" : @"Show setup";
     SMAppServiceStatus status = SMAppService.mainAppService.status;
     _login.hidden = !_started;
     _login.title = _preference.title = status == SMAppServiceStatusRequiresApproval ?
         @"Open Login Items…" : @"Open at Login";
     _login.state = _preference.state = status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     _remove.hidden = ![self canRemove];
+}
+
+- (BOOL)showActivity:(NSMenu *)menu {
+    NSMutableArray<NSString *> *rows = [NSMutableArray new];
+    BOOL listening = bou_activity((__bridge void *)rows, addRow);
+    // Status updates also arrive while the menu is open. Leave unchanged rows in place.
+    if ([rows isEqual:[_activity valueForKey:@"title"]]) return listening;
+    for (NSMenuItem *row in _activity) [menu removeItem:row];
+    _activity = [NSMutableArray new];
+    NSInteger index = [menu indexOfItem:_header];
+    for (NSString *row in rows) {
+        [_activity addObject:[menu insertItemWithTitle:row action:nil keyEquivalent:@"" atIndex:++index]];
+    }
+    return listening;
 }
 
 - (BOOL)canRemove {
@@ -304,7 +317,11 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     alert.informativeText = @"BouBou will quit. Your saves and personal voices stay in place. To uninstall, move BouBou to the Trash.";
     [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"Remove downloaded files"];
-    if ([alert runModal] == NSAlertSecondButtonReturn && [self canRemove]) bou_action('r');
+    if ([alert runModal] == NSAlertSecondButtonReturn && (![self canRemove] || !bou_remove())) {
+        NSAlert *busy = [NSAlert new];
+        busy.messageText = @"BouBou is busy. Try again after other apps finish.";
+        [busy runModal];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {

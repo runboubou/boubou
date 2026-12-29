@@ -17,6 +17,7 @@ use app::{App, Button};
 #[cfg(windows)]
 use boubou_runtime::platform::random_hex as token;
 use boubou_runtime::{
+    activity::{Activity, Operation, Phase, Source},
     models::catalog::Selection,
     realtime::{
         Command, Event, Heard, Interrupt, Item, Output, Response, Session, Status, Target, Update,
@@ -128,6 +129,9 @@ struct Binding {
     playback: &'static str,
     waiting: Waiting,
     dirty: bool,
+    operation: Option<Operation>,
+    /// A record awaits its first write. Heartbeats alone never set this.
+    delivering: bool,
 }
 
 impl Game {
@@ -155,6 +159,33 @@ impl Game {
     fn reserved(&self) -> Option<&str> {
         let b = self.binding.as_ref()?;
         (b.confirmed && b.setup.is_ok()).then_some(&b.host)
+    }
+
+    pub(crate) fn operation(&self) -> Option<Operation> {
+        self.binding.as_ref()?.operation.clone()
+    }
+
+    /// Protects a confirmed reservation, even while paused, and reports its state.
+    /// While maintenance refuses admission, the game keeps waiting.
+    fn track(&mut self, activity: Option<&Activity>) {
+        let reserved = self.reserved().is_some();
+        let Some(b) = &mut self.binding else { return };
+        let Some(activity) = activity.filter(|_| reserved) else {
+            b.release();
+            return;
+        };
+        if b.operation.is_none() {
+            let name = b.setup.as_ref().ok().map(|setup| setup.game.clone());
+            b.operation = activity.admit(Source::Game, name);
+            if let Some(operation) = &b.operation {
+                operation.set_phase(Phase::Waiting);
+            }
+        }
+        b.delivering &= b.out.unpublished() || self.writer.pending();
+        if let Some(operation) = &b.operation {
+            operation.set_connected(b.ready.is_some());
+            operation.set_active(b.playing || b.voice.recording() || b.delivering);
+        }
     }
 
     pub(crate) fn eligible(&self) -> bool {
@@ -190,7 +221,8 @@ impl Game {
         self.writer.retire();
         // Recheck even an unchanged foreign publication after the owner exits.
         self.prefix.clear();
-        if let Some(b) = self.binding.take() {
+        if let Some(mut b) = self.binding.take() {
+            b.release();
             self.retired.insert(b.load);
         }
     }
@@ -330,7 +362,16 @@ impl Binding {
             playback: "off",
             waiting: Waiting::Loading,
             dirty: true,
+            operation: None,
+            delivering: false,
         }))
+    }
+
+    /// Hides this binding at once. A worker that is still stopping keeps its own copy.
+    fn release(&mut self) {
+        if let Some(operation) = self.operation.take() {
+            operation.retire();
+        }
     }
 
     fn usable(&self, now: Instant) -> bool {
@@ -465,5 +506,10 @@ impl Binding {
             self.voice.source = None;
         }
         self.dirty = true;
+    }
+
+    fn deliver(&mut self, request: u64, result: Value, now: Instant) {
+        self.delivering = true;
+        self.queue(request, result, now);
     }
 }
