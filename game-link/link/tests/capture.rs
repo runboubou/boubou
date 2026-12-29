@@ -96,6 +96,26 @@ fn an_open_audio_item_is_still_in_use_between_chunks() {
 }
 
 #[test]
+fn a_transcript_can_only_continue_on_the_grant_that_recorded_it() {
+    for available in [true, false] {
+        let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+        c.arm();
+        c.hold(1, 30);
+        c.game.show_mic(None);
+        c.game.commit(c.player.session(), vec![10; 8000]).unwrap();
+        let (job, Work::Recognize(..)) = c.player.job() else {
+            panic!("expected recognition")
+        };
+        c.game.offer_desktop_voice(|_| available);
+        c.game.offer_desktop_voice(|_| true);
+        job.send(ResultPart::Transcript("Wait.".into(), None));
+        let mail = c.step();
+        assert_eq!(record(&mail, 1, "transcript")["text"], "Wait.");
+        assert_eq!(mail["state"]["source"].as_u64(), available.then_some(1));
+    }
+}
+
+#[test]
 fn a_late_transcript_cannot_revive_a_press_older_than_a_recorded_input() {
     let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
     c.arm();
