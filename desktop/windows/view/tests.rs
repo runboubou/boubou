@@ -45,7 +45,7 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
             None,
             step(
                 "BouBou is installed.",
-                "Open an app that uses BouBou. Approve its download from the tray.",
+                "Approve or resume app downloads from the BouBou tray icon.",
                 Bar::Hidden,
                 true,
                 None,

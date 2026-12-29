@@ -56,7 +56,7 @@ pub fn isolated_whisper() -> anyhow::Result<Option<std::path::PathBuf>> {
     #[cfg(unix)]
     write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
     #[cfg(windows)]
-    fs::write(dir.join("boubou-whisper.exe"), b"unused").unwrap();
+    std::fs::write(dir.join("boubou-whisper.exe"), b"unused")?;
     Ok(Some(dir))
 }
 

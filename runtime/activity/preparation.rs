@@ -37,16 +37,17 @@ impl Operation {
     fn ready(
         &self,
         check: &dyn Fn() -> Result<()>,
-        changed: impl Fn() -> bool,
+        mut changed: impl FnMut() -> bool,
     ) -> Result<Option<Control>> {
         loop {
             check()?;
+            let recheck = changed();
             {
                 let mut work = self.0.lock().unwrap();
                 ensure!(!work.retired && !work.cancelled, Cancelled);
                 match work.entry.phase {
-                    Phase::Consent(_) if changed() => {
-                        // The files may now be available. Check again without a grant.
+                    Phase::Consent(_) if recheck => {
+                        // A publication invalidates the question, not the earlier approval.
                         work.entry.phase = Phase::Waiting;
                         work.entry.control = None;
                         return Ok(None);
@@ -71,12 +72,21 @@ impl Operation {
         let published = || files.published.load(Ordering::Relaxed);
         let mut seen = published();
         loop {
-            let ticket = self.ready(check, || published() != seen)?;
-            if let Some(estimate) = pending.take()
-                && ticket.is_some()
-            {
-                grant = estimate;
-                retry = None;
+            let ticket = self.ready(check, || {
+                let now = published();
+                std::mem::replace(&mut seen, now) != now
+                    && pending.as_ref().is_some_and(|p| files.may_reuse(models, p))
+            })?;
+            if let Some(estimate) = pending.take() {
+                if ticket.is_some() {
+                    grant = estimate;
+                    retry = None;
+                } else if grant.bytes() != 0 {
+                    // The remaining files may already be covered. Restore their
+                    // controls without approving the larger estimate.
+                    self.0.lock().unwrap().offer(Phase::Waiting, Command::Pause);
+                    continue;
+                }
             }
             seen = published();
             let current = || {

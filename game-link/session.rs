@@ -186,7 +186,8 @@ pub fn run(
             if options.approvals_changed() {
                 group.look_again();
             }
-            let reason = match opening.as_ref().map(|(operation, _)| operation.phase()) {
+            let phase = opening.as_ref().map(|(operation, _)| operation.phase());
+            let reason = match phase {
                 Some(Phase::Downloading(done, total)) if done < total => {
                     Waiting::Download(done, total)
                 }
@@ -307,6 +308,9 @@ pub fn run(
                     if live.is_some() {
                         game.connected_app()
                             .map_or(Status::Loading, |name| Status::Connected(name.to_owned()))
+                    } else if matches!(phase, Some(Phase::Consent(_) | Phase::Paused)) {
+                        // The app row owns this decision. Keep setup idle and its pause separate.
+                        Status::Standby
                     } else {
                         match reason {
                             Waiting::Memory => Status::WaitingForMemory,

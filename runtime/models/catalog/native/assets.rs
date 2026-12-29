@@ -193,6 +193,55 @@ const SIX: Recognizer = Recognizer {
 };
 
 #[test]
+#[cfg(unix)]
+fn a_publication_during_a_larger_prompt_keeps_the_remaining_download_controllable() -> Result<()> {
+    use crate::activity::{Command, Phase, Source};
+    let Some(dir) = test_support::isolated_whisper()? else {
+        return Ok(());
+    };
+    let runtime = Runtime::desktop(&dir);
+    let activity = &runtime.activity;
+    let app = activity.admit(Source::Preparation, None).unwrap();
+    let other = activity.admit(Source::Game, None).unwrap();
+    let first = Model::Recognition(&SIX);
+    const SECOND: Recognizer = Recognizer {
+        files: &[tiny(&RECOGNIZERS[1].files[0])],
+        ..STT
+    };
+    let partial = dir.join("qwen").join(format!("{}.part", SIX.files[0].path));
+    fs::create_dir_all(partial.parent().unwrap())?;
+    fs::write(&partial, b"abc")?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let result = runtime.prepare_for(&[first, Model::Recognition(&SECOND)], &app, &|| {
+        assert!(std::time::Instant::now() < until);
+        let entry = &activity.snapshot().entries[0];
+        match entry.phase {
+            Phase::Consent(4) => {
+                fs::remove_file(&partial)?;
+                assert!(activity.control(entry.control.unwrap().token, Command::Approve));
+            }
+            Phase::Consent(7) => {
+                // A peer publishes the first file while the larger estimate is unanswered.
+                fs::write(&partial, b"abcdef")?;
+                runtime.prepare_for(&[first], &other, &|| Ok(()))?;
+            }
+            Phase::Consent(amount) => panic!("Unnecessary approval for {amount}"),
+            Phase::Downloading(_, _) => {
+                let button = entry
+                    .control
+                    .expect("approved transfer must remain controllable");
+                assert_eq!(button.action, Command::Pause);
+                assert!(activity.control(button.token, Command::Cancel));
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    assert!(result.unwrap_err().is::<crate::Cancelled>() && app.cancelled());
+    Ok(())
+}
+
+#[test]
 fn same_name_preparations_pause_cancel_and_reuse_another_publication() -> anyhow::Result<()> {
     use crate::{
         Cancelled, Runtime,

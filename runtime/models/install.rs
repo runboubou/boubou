@@ -286,6 +286,13 @@ impl Inventory {
         Ok(command)
     }
 
+    /// Fast hint only. Verify again before treating another caller's file as usable.
+    pub(crate) fn may_reuse(&self, models: &[Model], missing: &Missing) -> bool {
+        models.iter().flat_map(|m| m.assets()).any(|asset| {
+            missing.limit(asset.sha256) != 0 && self.copies(&self.root, asset).next().is_some()
+        })
+    }
+
     /// Estimates what `prepare_files` would download, after verifying local copies.
     /// Also checks that the drive has room for downloads and copies from the other host.
     pub(crate) fn missing(

@@ -144,7 +144,7 @@ mod menu {
             Status::Download(done, total) => (c"Preparing", "", done, total),
             Status::Standby => (
                 c"Standby",
-                "Open an app that uses BouBou. Approve its download from the menu bar.",
+                "Approve or resume app downloads from the BouBou menu.",
                 0,
                 0,
             ),

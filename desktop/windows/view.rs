@@ -162,7 +162,7 @@ impl Page {
                 Setup::Standby => {
                     page.bar = Bar::Hidden;
                     page.detail =
-                        "Open an app that uses BouBou. Approve its download from the tray.".into();
+                        "Approve or resume app downloads from the BouBou tray icon.".into();
                 }
                 Setup::WaitingForMemory => {
                     page.detail = "BouBou will continue when another session finishes.".into()
