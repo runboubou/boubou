@@ -129,13 +129,16 @@ export function createClient(address, { key, signal, onState } = {}) {
   }
 
   async function infer(operation, model, options, body, type) {
-    for (const name of ["backend", "language"]) {
-      const value = options[name];
+    for (const [name, value] of Object.entries(options)) {
+      if (name === "signal") continue;
+      if (name !== "backend" && !(operation === "transcription" && name === "language")) {
+        throw new TypeError("Unsupported " + operation + " option: " + name);
+      }
       if (value !== undefined && (typeof value !== "string" || !value.trim())) {
-        throw new TypeError(`Pass a nonempty string for ${name}.`);
+        throw new TypeError("Pass a nonempty string for " + name + ".");
       }
     }
-    const signals = AbortSignal.any([signal, options.signal].filter(Boolean));
+    const signals = AbortSignal.any([signal, options.signal].filter((s) => s !== undefined));
     const selection = JSON.stringify([operation, model.id, options.backend]);
     try {
       if (!ready.has(selection)) await prepare(operation, model, options.backend, signals);
@@ -173,8 +176,9 @@ export function createClient(address, { key, signal, onState } = {}) {
 }
 
 if (import.meta.main) {
-  const [address, method, file, input] = process.argv.slice(2);
-  if (!["transcribe", "generate"].includes(method) || !input) {
+  const args = process.argv.slice(2);
+  const [address, method, file, input] = args;
+  if (args.length !== 4 || !["transcribe", "generate"].includes(method) || !input) {
     console.error("Usage: node client.mjs ADDRESS transcribe|generate RECORD.json RECORDING|PROMPT");
     process.exit(2);
   }

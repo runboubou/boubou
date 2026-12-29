@@ -209,6 +209,10 @@ test("invalid options never reuse a ready selection or upload content", async (t
     await assert.rejects(client.transcribe(record, audio, { backend: bad }), TypeError);
     await assert.rejects(client.transcribe(record, audio, { language: bad }), TypeError);
   }
+  await assert.rejects(client.generate(record, "Hi", { language: "en" }), TypeError);
+  await assert.rejects(client.generate(record, "Hi", { temperature: 0 }), TypeError);
+  await assert.rejects(client.transcribe(record, audio, { signal: false }), TypeError);
+  await assert.rejects(createClient(address, { signal: null }).generate(record, "Hi"), TypeError);
   assert.deepEqual(paths(), []);
 });
 
@@ -236,13 +240,15 @@ test("invalid local input makes no request", async (t) => {
 });
 
 test("the example runs from a terminal", async (t) => {
-  const { address, replies } = await host(t);
+  const { address, replies, seen } = await host(t);
   const folder = await mkdtemp(join(tmpdir(), "boubou-example-"));
   t.after(() => rm(folder, { recursive: true }));
   const [model, sample] = [join(folder, "model.json"), join(folder, "sample.wav")];
   await Promise.all([writeFile(model, JSON.stringify(record)), writeFile(sample, audio)]);
   const run = (...args) => promisify(execFile)(process.execPath,
     [fileURLToPath(new URL("client.mjs", import.meta.url)), address, ...args]);
+  await assert.rejects(run("generate", model, "Explain", "gravity"), { code: 2, stderr: /^Usage: / });
+  assert.deepEqual(seen, []);
   assert.equal((await run("transcribe", model, sample)).stdout, "Hello.\n");
   assert.equal((await run("generate", model, "Explain gravity")).stdout, "Mass attracts.\n");
   await assert.rejects(run("chat", model, "Hi"), { code: 2, stderr: /^Usage: / });
