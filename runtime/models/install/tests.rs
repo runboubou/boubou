@@ -50,6 +50,94 @@ fn progress_counts_a_matching_pin_in_another_snapshot_only_when_complete() -> Re
 }
 
 #[test]
+fn missing_bytes_follow_verified_files_and_count_each_digest_once() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let cache = env::temp_dir().join(format!("boubou-missing-{}", std::process::id()));
+    let inventory = Inventory::new(&cache, false);
+    let digest: &'static str = assets::sha256(&b"abcdef"[..])?.leak();
+    let [first, second] = [
+        "hub/models--owner--name/snapshots/one/weights",
+        "hub/models--owner--name/snapshots/two/weights",
+    ]
+    .map(|path| {
+        fs::create_dir_all(inventory.root.join(path).parent().unwrap()).unwrap();
+        &*Box::leak(Box::new(Asset {
+            path,
+            size: 6,
+            sha256: digest,
+        }))
+    });
+    let missing = || inventory.missing_assets([first, second].into_iter(), &|| Ok(()));
+    let file = inventory.root.join(first.path);
+    let partial = inventory.root.join(format!("{}.part", first.path));
+    assert_eq!(missing()?.bytes(), 6);
+    // Only the snapshot that receives the download can resume.
+    fs::write(
+        inventory.root.join(format!("{}.part", second.path)),
+        b"abcde",
+    )?;
+    assert_eq!(missing()?.bytes(), 6);
+    fs::write(&partial, b"abc")?;
+    assert_eq!(missing()?.bytes(), 3);
+    fs::write(&file, b"badbad")?;
+    assert_eq!(missing()?.bytes(), 3);
+    fs::write(&partial, b"badbad")?;
+    assert_eq!(missing()?.bytes(), 6);
+    fs::write(&partial, b"abcdef")?;
+    assert_eq!(missing()?, Missing::default());
+    fs::remove_file(&partial)?;
+    fs::write(&file, b"abcdef")?;
+    assert_eq!(missing()?, Missing::default());
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
+#[test]
+fn preparation_rechecks_a_larger_download_and_stays_cancellable() -> Result<()> {
+    if crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let cache = env::temp_dir().join(format!("boubou-recheck-{}", std::process::id()));
+    let inventory = Inventory::new(&cache, false);
+    let model = Model::Speech(&crate::models::catalog::POCKET);
+    let asset = model.assets()[0];
+    let partial = inventory.root.join(format!("{}.part", asset.path));
+    fs::create_dir_all(partial.parent().unwrap())?;
+    fs::File::create(&partial)?.set_len(asset.size - 2)?;
+
+    let mut approved = Missing(BTreeMap::from([(asset.sha256, 1)]));
+    let estimate = approved.clone();
+    let error = inventory
+        .prepare_files(&[model], &approved, &|| Ok(()))
+        .unwrap_err();
+    let reason = error.downcast_ref::<Recheck>().unwrap();
+    assert_eq!((reason.digest.as_str(), reason.bytes), (asset.sha256, 2));
+    assert_eq!(partial.metadata()?.len(), asset.size - 2);
+    approved.expand(reason);
+    assert_eq!(approved.bytes(), 2);
+    assert!(approved.covers(&estimate) && !estimate.covers(&approved));
+    let mut available = Missing::default();
+    available.expand(reason);
+    assert_eq!(available, Missing::default());
+
+    let writer = assets::preparation(&inventory.root, asset.sha256, &|| Ok(()))?;
+    let checks = std::cell::Cell::new(0);
+    let error = inventory
+        .prepare_files(&[model], &approved, &|| {
+            checks.set(checks.get() + 1);
+            ensure!(checks.get() < 4, crate::Cancelled);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.is::<crate::Cancelled>());
+    drop(writer);
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
+#[test]
 fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
     if crate::test_support::passed_alone() {
         return Ok(());

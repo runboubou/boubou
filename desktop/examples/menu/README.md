@@ -26,4 +26,6 @@ cargo run --locked -p boubou-desktop --example menu -- --dump menu "Audiobook Re
 cargo test --locked -p boubou-desktop --example menu
 ```
 
-[The desktop](../../activity.rs) reads the local Runtime snapshot. It shows activity and preparation for each operation, including unnamed API requests. Only the existing Game Link setup channel accepts pause, resume and retry. Cancel, per-app download approval, selected file removal, reconnect and automatic updates are [sample actions](main.rs). The desktop never turns a selection into a whole-cache removal.
+[The desktop](../../activity.rs) reads the local Runtime snapshot. It shows activity and preparation for each operation, including unnamed API requests. Desktop sends approval, pause, resume and cancellation to the Runtime with the token for the displayed request. **Not Now** declines that request. Closing the menu leaves the decision pending. Game Link setup and retry remain separate.
+
+Selected file removal, reconnect and automatic updates are [sample actions](main.rs). The desktop never turns a selection into a whole-cache removal.

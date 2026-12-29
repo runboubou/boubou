@@ -25,7 +25,6 @@ impl Preview {
         let mut menu = Menu {
             login: true,
             updates: Some(true),
-            can_cancel: true,
             can_remove: true,
             downloads: vec![Download {
                 id: 1,

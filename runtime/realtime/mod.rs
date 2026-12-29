@@ -46,15 +46,9 @@ pub const MAX_QUEUED_BYTES: usize = 4 << 20;
 pub struct Session(RefCell<State>);
 
 impl Runtime {
-    pub fn open(
-        &self,
-        selection: Selection,
-        assets: AssetAccess,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Session> {
+    pub fn open(&self, selection: Selection, check: &dyn Fn() -> Result<()>) -> Result<Session> {
         ensure!(selection.models().next().is_some(), "Select a model");
-        let offline = matches!(assets, AssetAccess::Host) && self.ops.files.offline;
-        let operations = self.session_workers(selection, offline, check)?;
+        let operations = self.session_workers(selection, check)?;
         let jobs = Jobs::start(operations, selection)?;
         Ok(Session::new(selection, jobs))
     }

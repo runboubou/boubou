@@ -3,6 +3,7 @@ use super::*;
 use boubou_runtime::models::catalog::DETECTOR;
 use serde_json::{Value, json};
 
+mod prepare;
 mod speech;
 
 const POCKET: &str = "pocket-tts:english_2026-10";

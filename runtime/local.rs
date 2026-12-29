@@ -24,24 +24,31 @@ pub(crate) struct Operations {
 
 impl Runtime {
     pub fn new(cache: &Path, offline: bool) -> Self {
+        Self::with_files(install::Inventory::new(cache, offline))
+    }
+
+    /// The native host provides local download controls. Content requests
+    /// always use local files, including after a successful preparation.
+    pub fn desktop(cache: &Path) -> Self {
+        let mut files = install::Inventory::new(cache, true);
+        files.desktop = true;
+        Self::with_files(files)
+    }
+
+    pub fn is_desktop(&self) -> bool {
+        self.ops.files.desktop
+    }
+
+    fn with_files(files: install::Inventory) -> Self {
         Self {
             activity: Default::default(),
             sessions: Mutex::default(),
             ops: Operations {
                 standalone: None,
                 pool: Arc::new(Pool::new(crate::platform::memory().unwrap_or(0))),
-                files: Arc::new(install::Inventory::new(cache, offline)),
+                files: Arc::new(files),
             },
         }
-    }
-
-    /// Downloaded bytes are progress only. Readiness requires verified
-    /// files and a successful load of every selected binding.
-    pub fn download_progress(
-        &self,
-        selection: crate::models::catalog::Selection,
-    ) -> Result<(u64, u64)> {
-        self.ops.files.progress(selection)
     }
 
     #[cfg(unix)]
@@ -111,10 +118,9 @@ impl Runtime {
     pub(crate) fn session_workers(
         &self,
         choices: crate::models::catalog::Selection,
-        offline: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<Operations>> {
-        let workers = Arc::new(self.ops.session(choices, offline, check)?);
+        let workers = Arc::new(self.ops.session(choices, check)?);
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|s| s.strong_count() != 0);
         sessions.push(Arc::downgrade(&workers));

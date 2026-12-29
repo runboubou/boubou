@@ -28,6 +28,11 @@ and effective parameters without echoing prompts or tools. Until then,
 `missing_files`, `paused` or `failed`. A refused configuration has a `code`
 and `field`. To change the selection, open a new session.
 
+Missing files need approval in BouBou, which can also pause or cancel the
+download. Keep publishing while `loading`. After a refusal the session stays at
+`missing_files` until the player retries in BouBou or the app opens a new
+session.
+
 `state.voice` reports input availability. During a hold, `state.mic` gives
 its `request` and `status`. Check `state.playback` separately. A provisional
 `state.caption` provides the current `request` and `text`.

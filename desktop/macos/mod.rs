@@ -77,6 +77,7 @@ mod menu {
         };
         let mut menu = crate::activity::menu(host, page, login, setup);
         let problem = match display {
+            Ok(Status::MissingFiles) => "Game files needed".into(),
             Ok(Status::DiskSpace(Some(space))) => space.to_string(),
             Ok(Status::DiskSpace(None)) => "Not enough disk space".into(),
             Ok(Status::ModelFailed) => "Setup failed".into(),
@@ -130,7 +131,7 @@ mod menu {
                 let _ = self.commands.send(Command::Pause);
                 publish(Ok(Status::Paused));
             }
-            let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
+            let runtime = Arc::new(boubou_runtime::Runtime::desktop(root.parent().unwrap()));
             self.activity = runtime.activity.clone();
             self.background = Some(Background::start(move |stopped| {
                 std::thread::scope(|scope| {
@@ -178,11 +179,20 @@ mod menu {
 
         fn more(&self) -> Vec<Row> {
             // SAFETY: the login item belongs to the AppKit main thread.
-            Menu::desktop(Page::More, unsafe { bou_login() }).rows()
+            crate::activity::menu(
+                self.activity.snapshot(),
+                Page::More,
+                unsafe { bou_login() },
+                None,
+            )
+            .rows()
         }
 
         fn activate(&mut self, action: Action) {
             if !self.rows().iter().any(|row| row.action == Some(action)) {
+                return;
+            }
+            if crate::activity::control(&self.activity, &mut self.page, action) {
                 return;
             }
             // SAFETY: AppKit dispatches on the main thread. The URL is a static
@@ -190,7 +200,7 @@ mod menu {
             unsafe {
                 match action {
                     Action::Show(page) => self.page = page,
-                    Action::Pause(_) | Action::Resume(_) | Action::Retry(_) => {
+                    Action::Pause(0) | Action::Resume(0) | Action::Retry(0) => {
                         let pause = matches!(action, Action::Pause(_));
                         if self
                             .commands
@@ -259,14 +269,13 @@ mod menu {
         game.set_phase(Phase::Downloading(12, 30));
         let progress = rows(Status::Download(12, 30));
         assert_eq!(progress[2].title, "Local App");
-        assert_eq!(
-            progress[2].action,
-            Some(Action::Pause(host.snapshot().entries[0].id))
-        );
+        assert!(progress[2].action.is_none());
+        assert_eq!(progress[2].detail, "12 / 30 B");
         game.retire();
         assert_eq!(rows(Status::Connected("old".into()))[2].kind, Kind::More);
         let full = boubou_runtime::assets::NoSpace::fixture(1_000_001);
         for (status, cause) in [
+            (Status::MissingFiles, "Game files needed"),
             (Status::DiskSpace(Some(full)), "2 MB"),
             (Status::DiskSpace(None), "disk space"),
             (Status::ModelFailed, "Setup failed"),
@@ -278,8 +287,7 @@ mod menu {
             assert_eq!(failure[2].detail, "Retry");
             assert_eq!(failure[2].action, Some(Action::Retry(0)));
         }
-        let home = rows(Status::Standby);
-        assert!(!home.iter().any(|row| row.action == progress[2].action));
+        assert_eq!(rows(Status::Standby)[2].kind, Kind::More);
         let more = snapshot(
             host.snapshot(),
             &Ok(Status::Download(12, 30)),

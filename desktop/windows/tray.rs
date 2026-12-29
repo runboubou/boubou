@@ -113,6 +113,7 @@ pub(super) fn show(status: Status) {
         Status::Download(done, total) => Setup::Downloading { done, total },
         Status::WaitingForMemory => Setup::WaitingForMemory,
         Status::Paused => Setup::Paused,
+        Status::MissingFiles => Setup::MissingFiles,
         Status::Ready | Status::Loading | Status::Connected(_) | Status::Removed => Setup::Ready,
     };
     // A new epoch may prepare different models after an earlier request failed.
@@ -383,6 +384,9 @@ fn snapshot(
         menu.details.push(Row::retry(cause, 0));
         return menu;
     }
+    if state.is_none() && setup == Some(Setup::MissingFiles) {
+        menu.details.push(Row::retry("Game files needed", 0));
+    }
     if let Some(State::Connected(_, voice, sound)) = state {
         if !sound {
             for message in SILENT {
@@ -441,10 +445,13 @@ impl App for Desktop {
         if !self.rows().iter().any(|row| row.action == Some(action)) {
             return;
         }
+        if crate::activity::control(activity(), &mut self.page, action) {
+            return;
+        }
         match action {
             Choice::Show(page) => self.page = page,
-            Choice::Pause(_) => act(SetupAction::Pause),
-            Choice::Resume(_) => act(SetupAction::Resume),
+            Choice::Pause(0) => act(SetupAction::Pause),
+            Choice::Resume(0) => act(SetupAction::Resume),
             Choice::Retry(_) => act(SetupAction::TryAgain),
             Choice::Login => {
                 let keys = Keys::user();
@@ -909,13 +916,11 @@ mod tests {
                 paused: false
             }
         );
-        assert_eq!(
-            rows[2].action,
-            Some(Choice::Pause(host.snapshot().entries[0].id))
-        );
+        assert!(rows[2].action.is_none());
         game.set_phase(Phase::Waiting);
         assert_eq!(show(Setup::WaitingForMemory)[2].detail, "Waiting");
         game.retire();
+        assert_eq!(show(Setup::MissingFiles)[2].action, Some(Choice::Retry(0)));
         assert_eq!(show(Setup::Paused)[2].action, Some(Choice::Resume(0)));
         assert_eq!(show(Setup::Standby)[2].kind, Kind::More);
         assert_eq!(show(Setup::Ready)[2].kind, Kind::More);

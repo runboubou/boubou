@@ -131,7 +131,7 @@ pub struct Client {
     pub id: Id,
     pub name: String,
     pub activity: Activity,
-    pub can_pause: bool,
+    pub can_control: bool,
 }
 
 impl Client {
@@ -149,8 +149,12 @@ impl Client {
                 name
             },
             activity,
-            can_pause: true,
+            can_control: true,
         }
+    }
+
+    fn cancellable(&self) -> bool {
+        self.can_control && matches!(self.activity, Activity::Transfer { .. } | Activity::Paused)
     }
 
     fn row(&self) -> Row {
@@ -180,7 +184,12 @@ impl Client {
                 } else {
                     let done = done.min(total);
                     if total < 1_000_000_000 {
-                        format!("{} / {} MB", done / 1_000_000, total.div_ceil(1_000_000))
+                        let (scale, unit) = match total {
+                            0..=999 => (1, "B"),
+                            1_000..=999_999 => (1_000, "KB"),
+                            _ => (1_000_000, "MB"),
+                        };
+                        format!("{} / {} {unit}", done / scale, total.div_ceil(scale))
                     } else {
                         format!("{:.1} / {:.1} GB", done as f64 / 1e9, total as f64 / 1e9)
                     }
@@ -197,7 +206,7 @@ impl Client {
                     Kind::Transfer { percent, paused }
                 };
                 let row = Row::new(kind, name, &progress);
-                if !self.can_pause {
+                if !self.can_control {
                     return row;
                 }
                 row.on(if paused {
@@ -225,15 +234,15 @@ pub struct Download {
 }
 
 fn size(bytes: u64) -> String {
-    if bytes < 1_000_000_000 {
+    if bytes < 1_000 {
+        format!("{bytes} B")
+    } else if bytes < 1_000_000 {
+        format!("{} KB", bytes.div_ceil(1_000))
+    } else if bytes < 1_000_000_000 {
         format!("{} MB", bytes.div_ceil(1_000_000))
     } else {
-        let tenths = bytes / 100_000_000;
-        if tenths.is_multiple_of(10) {
-            format!("{} GB", tenths / 10)
-        } else {
-            format!("{}.{} GB", tenths / 10, tenths % 10)
-        }
+        let gb = format!("{:.2}", bytes as f64 / 1e9);
+        format!("{} GB", gb.trim_end_matches('0').trim_end_matches('.'))
     }
 }
 
@@ -245,7 +254,6 @@ pub struct Menu {
     pub settings: Vec<Row>,
     pub login: bool,
     pub updates: Option<bool>,
-    pub can_cancel: bool,
     pub can_remove: bool,
     pub downloads: Vec<Download>,
     pub page: Page,
@@ -344,10 +352,7 @@ impl Menu {
                     rows.push(Row::item("Free Up Space…", Show(Storage)));
                 }
                 rows.extend_from_slice(&self.settings);
-                let transfers = self
-                    .clients
-                    .iter()
-                    .filter(|c| self.can_cancel && matches!(c.activity, Activity::Transfer { .. }));
+                let transfers = self.clients.iter().filter(|c| c.cancellable());
                 let multiple = transfers.clone().nth(1).is_some();
                 for client in transfers {
                     let detail = if multiple { &client.name[..] } else { "" };
@@ -426,15 +431,12 @@ impl Menu {
                         &format!("{} needs AI files on this {device}.", client.name),
                         "",
                     ),
-                    Row::item("Not Now", Show(Home)),
+                    Row::item("Not Now", Action::Cancel(id)),
                     Row::item("Download", Action::Download(id)),
                 ]
             }
             Cancel(id) => {
-                let Some(client) = self
-                    .client(id)
-                    .filter(|c| self.can_cancel && matches!(c.activity, Activity::Transfer { .. }))
-                else {
+                let Some(client) = self.client(id).filter(|c| c.cancellable()) else {
                     return vec![back()];
                 };
                 vec![

@@ -71,7 +71,9 @@ fn removal_requires_an_explicit_selection_and_confirmation() {
 fn consent_quit_and_settings_have_distinct_actions() {
     let mut app = Preview::new("consent").unwrap();
     click(&mut app, "Not Now");
-    assert_eq!(app.menu.clients[0].activity, Activity::Permission(FILES));
+    assert!(app.menu.clients.is_empty());
+    let mut app = Preview::new("consent").unwrap();
+    assert!(app.back());
     click(&mut app, "Audiobook Reader");
     click(&mut app, "Download");
     assert_eq!(app.menu.clients[0].activity, TRANSFER);

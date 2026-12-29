@@ -1,7 +1,21 @@
-//! Project the current host into the menu. Game Link still owns its one setup
-//! command channel. API operations are observable but have no such controls.
+//! Only the host issues a download token. It changes after every decision.
 use boubou_desktop::{Action, Activity, Client, Kind, Menu, Page, Row};
-use boubou_runtime::activity::{Listener, Phase, Snapshot, Source};
+use boubou_runtime::activity::{Activity as Host, Command, Listener, Phase, Snapshot, Source};
+
+/// Zero denotes the separate Game Link setup control. Never fall back to
+/// that channel when the host rejects an expired download token.
+pub fn control(host: &Host, page: &mut Page, action: Action) -> bool {
+    let (token, command) = match action {
+        Action::Download(id) => (id, Command::Approve),
+        Action::Cancel(id) => (id, Command::Cancel),
+        Action::Pause(id) if id != 0 => (id, Command::Pause),
+        Action::Resume(id) if id != 0 => (id, Command::Resume),
+        _ => return false,
+    };
+    host.control(token, command);
+    *page = Page::Home;
+    true
+}
 
 pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>) -> Menu {
     let mut menu = Menu::desktop(page, login);
@@ -25,33 +39,35 @@ pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>
         == 1;
     for entry in snapshot.entries {
         let game = single_game && entry.source == Source::Game;
-        let can_pause = game
-            && matches!(setup, Some(Activity::Checking | Activity::WaitingForMemory))
-            && !entry.active
-            && !entry.connected;
+        let command = entry.control.map(|c| c.action);
         let activity = match entry.phase {
-            _ if entry.active => Activity::Active,
-            Phase::Downloading(done, total) if total != 0 => Activity::Transfer {
+            Phase::Consent(bytes) if command == Some(Command::Approve) => {
+                Activity::Permission(bytes)
+            }
+            Phase::Paused if command == Some(Command::Resume) => Activity::Paused,
+            Phase::Downloading(done, total) if total > 0 => Activity::Transfer {
                 done,
                 total,
                 paused: false,
             },
+            _ if command == Some(Command::Pause) => Activity::Transfer {
+                done: 0,
+                total: 0,
+                paused: false,
+            },
+            _ if entry.active => Activity::Active,
             Phase::Downloading(..) | Phase::Verifying | Phase::Loading => Activity::Checking,
             _ if entry.connected => Activity::Connected,
-            _ if game && setup == Some(Activity::WaitingForMemory) => Activity::WaitingForMemory,
+            _ if game && setup == Some(Activity::WaitingForMemory) => {
+                menu.details.push(Row::item("Pause", Action::Pause(0)));
+                Activity::WaitingForMemory
+            }
             _ if game && setup == Some(Activity::Checking) => Activity::Checking,
             _ => Activity::Waiting,
         };
-        let mut client = Client::new(
-            entry.id,
-            entry.name.as_deref().unwrap_or_default(),
-            activity,
-        );
-        client.can_pause = can_pause;
-        if can_pause && !matches!(activity, Activity::Transfer { .. }) {
-            menu.details
-                .push(Row::item("Pause", Action::Pause(entry.id)));
-        }
+        let id = entry.control.map_or(entry.id, |c| c.token);
+        let mut client = Client::new(id, entry.name.as_deref().unwrap_or_default(), activity);
+        client.can_control = command.is_some();
         menu.clients.push(client);
     }
     menu
@@ -60,7 +76,66 @@ pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boubou_runtime::activity::Activity as Host;
+    use boubou_runtime::activity::Control;
+
+    #[test]
+    fn download_decisions_follow_the_current_offer_even_for_identical_names() {
+        use boubou_runtime::{Cancelled, Runtime, models::catalog::Model, test_support};
+
+        let Some(dir) = test_support::isolated_whisper().unwrap() else {
+            return;
+        };
+        let runtime = Runtime::desktop(&dir);
+        let host = &runtime.activity;
+        let op = host.admit(Source::Preparation, None).unwrap();
+        let other = host.admit(Source::Preparation, None).unwrap();
+        let shown = || menu(host.snapshot(), Page::Home, false, None);
+        let model = Model::select("transcription", "whisper-base").unwrap();
+
+        // Exercise the real grant transitions inside the host check. Cancel
+        // before returning to the writer, so no model bytes are requested.
+        let result = runtime.prepare_for(&[model], &op, &|| {
+            if let Phase::Consent(_) = op.phase() {
+                let row = &shown().rows()[2];
+                assert_eq!(row.title, "Local App");
+                let Some(Action::Show(Page::Consent(token))) = row.action else {
+                    panic!("missing consent");
+                };
+                let mut page = Page::Consent(token);
+                let buttons = shown().rows_on(page);
+                let decline = buttons[2].action.unwrap();
+                assert_eq!(decline, Action::Cancel(token));
+                assert!(control(host, &mut page, buttons[3].action.unwrap()));
+                assert_eq!(page, Page::Home);
+                assert_eq!(shown().rows_on(Page::Consent(token)).len(), 1);
+                let pause = shown().rows()[2].action.unwrap();
+                assert!(control(host, &mut page, pause));
+                assert_eq!(op.phase(), Phase::Paused);
+                assert!(control(host, &mut page, shown().rows()[2].action.unwrap()));
+                assert_eq!(op.phase(), Phase::Waiting);
+                assert!(control(host, &mut page, decline));
+                assert!(control(host, &mut page, pause));
+                assert!(!op.cancelled());
+                assert_eq!(op.phase(), Phase::Waiting);
+                let cancel = shown()
+                    .rows_on(Page::More)
+                    .into_iter()
+                    .find(|row| row.title == "Cancel Download…")
+                    .unwrap();
+                let Some(Action::Show(confirm)) = cancel.action else {
+                    panic!("missing confirmation");
+                };
+                assert!(control(
+                    host,
+                    &mut page,
+                    shown().rows_on(confirm)[3].action.unwrap()
+                ));
+                assert!(op.cancelled() && !other.cancelled());
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().is::<Cancelled>());
+    }
 
     #[test]
     fn losing_the_game_leaves_dictation_and_a_download_intact() {
@@ -124,8 +199,24 @@ mod tests {
             .unwrap();
         game.set_phase(Phase::Downloading(12, 30));
         assert_eq!(rows()[2].action, None);
-        let pause = rows()[3].action.unwrap();
-        assert_eq!(pause, Action::Pause(host.snapshot().entries[1].id));
+        assert_eq!(rows()[3].action, None);
+        let mut offered = host.snapshot();
+        offered.entries[1].control = Some(Control {
+            token: 77,
+            action: Command::Pause,
+        });
+        let shown = menu(offered, Page::Home, false, None);
+        let pause = shown.rows()[3].action.unwrap();
+        assert_eq!(pause, Action::Pause(77));
+        let cancel = Action::Show(Page::Cancel(77));
+        assert_eq!(
+            shown
+                .rows_on(Page::More)
+                .iter()
+                .filter(|r| r.action == Some(cancel))
+                .count(),
+            1
+        );
         game.retire();
         assert!(rows().iter().all(|row| row.action != Some(pause)));
         host.set_listener(Listener::Failed);

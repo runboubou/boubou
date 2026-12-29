@@ -46,6 +46,7 @@ fn at_lan(cache: &Path) -> Door {
         closing: Arc::default(),
         connections: AtomicUsize::new(0),
         working: AtomicUsize::new(0),
+        preparing: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
     });
     Door::listen(vec![listener], desk, String::new(), accept, None).unwrap()

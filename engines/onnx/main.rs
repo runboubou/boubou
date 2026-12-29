@@ -188,18 +188,22 @@ fn speech(
 }
 
 #[cfg(test)]
-#[test]
-fn trimming_removes_only_excess_edge_silence() {
-    const RATE: u32 = 24000;
-    let mut speech = [0.; 48000];
-    speech[2000] = 0.0021;
-    speech[41000] = -0.1;
-    let trimmed = audible(&speech, RATE).unwrap();
-    assert_eq!(trimmed, &speech[800..43881]);
-    assert_eq!(audible(trimmed, RATE).unwrap(), trimmed);
-    assert!(audible(&[0.; 1024], RATE).is_err());
-    assert_eq!(
-        audible(&speech[40000..41001], RATE).unwrap().last(),
-        Some(&-0.1)
-    );
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimming_removes_only_excess_edge_silence() {
+        const RATE: u32 = 24000;
+        let mut speech = [0.; 48000];
+        speech[2000] = 0.0021;
+        speech[41000] = -0.1;
+        let trimmed = audible(&speech, RATE).unwrap();
+        assert_eq!(trimmed, &speech[800..43881]);
+        assert_eq!(audible(trimmed, RATE).unwrap(), trimmed);
+        assert!(audible(&[0.; 1024], RATE).is_err());
+        assert_eq!(
+            audible(&speech[40000..41001], RATE).unwrap().last(),
+            Some(&-0.1)
+        );
+    }
 }
