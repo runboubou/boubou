@@ -1,444 +1,442 @@
 #import <AppKit/AppKit.h>
 #import <ServiceManagement/ServiceManagement.h>
-#import <sys/sysctl.h>
+#import "menu_icon.h"
 
-extern void bou_start(bool paused);
-extern void bou_action(unsigned char command);
-extern bool bou_remove(void);
-extern bool bou_activity(void *rows, void (*add)(void *rows, const char *text, uint64_t token, unsigned char action));
-extern bool bou_control(uint64_t token, unsigned char action);
+extern void menu_render(void *context, void *view);
+extern bool menu_activate(void *context, int index, bool submenu);
+extern void menu_dismiss(void *context);
+extern void menu_shutdown(void *context);
 
-// One status row. A nonzero action names the control that its token allows.
-@interface BouRow : NSObject
-@property(copy) NSString *text;
-@property uint64_t token;
-@property unsigned char action;
-@end
+enum { KindHeader, KindConnected, KindActive, KindTransfer, KindText, KindItem, KindMore,
+       KindCheck, KindDestructive, KindDisabled, KindSeparator };
+static const CGFloat Width = 312, Inset = 16;
 
-@implementation BouRow
-// A controlled row stays the same one while its progress changes.
-- (BOOL)isEqual:(id)object {
-    if (![object isKindOfClass:BouRow.class]) return NO;
-    BouRow *other = object;
-    return _token == other.token && _action == other.action && (_action || [_text isEqual:other.text]);
+static NSString *String(const char *text) {
+    return [NSString stringWithUTF8String:text] ?: @"";
 }
 
-- (NSUInteger)hash {
-    return _token;
-}
-@end
-
-static void addRow(void *rows, const char *text, uint64_t token, unsigned char action) {
-    BouRow *row = [BouRow new];
-    row.text = @(text);
-    row.token = token;
-    row.action = action;
-    [(__bridge NSMutableArray<BouRow *> *)rows addObject:row];
-}
-
-static NSURL *dataFolder(void) {
-    return [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
-                                                 inDomains:NSUserDomainMask].firstObject
-            URLByAppendingPathComponent:@"boubou"];
-}
-
-static NSURL *downloads(void) {
-    return [dataFolder() URLByAppendingPathComponent:@"desktop/qwen"];
-}
-
-static NSTextField *label(CGFloat size, NSFontWeight weight) {
-    NSTextField *field = [NSTextField wrappingLabelWithString:@""];
-    field.font = [NSFont systemFontOfSize:size weight:weight];
+static NSTextField *Label(NSString *text, NSFont *font, NSColor *color) {
+    NSTextField *field = [NSTextField labelWithString:text];
+    field.font = font;
+    field.textColor = color;
+    field.lineBreakMode = NSLineBreakByTruncatingTail;
+    [field sizeToFit];
     return field;
 }
 
-static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
-    return [menu addItemWithTitle:title action:action keyEquivalent:@""];
+static NSImageView *Dot(BOOL halo, BOOL offline, NSString *label) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(14,14) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        if (halo) {
+            [[NSColor.systemGreenColor colorWithAlphaComponent:0.25] setFill];
+            [[NSBezierPath bezierPathWithOvalInRect:rect] fill];
+        }
+        [(offline ? NSColor.secondaryLabelColor : NSColor.systemGreenColor) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect, 3.5, 3.5)] fill];
+        return YES;
+    }];
+    NSImageView *dot = [NSImageView imageViewWithImage:image];
+    dot.accessibilityElement = label != nil;
+    dot.accessibilityLabel = label;
+    return dot;
 }
 
-@interface BouBou : NSObject <NSApplicationDelegate, NSMenuDelegate>
+static BOOL Activates(NSEvent *event) {
+    return event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49;
+}
+
+static void Highlight(NSView *view) {
+    [NSColor.quaternaryLabelColor setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(view.bounds,5,0) xRadius:7 yRadius:7] fill];
+}
+
+// A tab in a native title reserves a shortcut column. These buttons instead
+// use the same right inset as a progress value.
+@interface ActionRow : NSButton
 @end
 
-@implementation BouBou {
-    NSStatusItem *_icon;
-    NSMenuItem *_header, *_show, *_login, *_remove;
-    NSWindow *_window;
-    NSTextField *_title, *_detail, *_amount, *_percent;
-    NSProgressIndicator *_progress;
-    NSButton *_preference, *_retry, *_action;
-    NSString *_state;
-    NSMutableArray<NSMenuItem *> *_activity;
-    NSTimer *_refresh;
-    BOOL _initial, _installed, _started;
+@implementation ActionRow
+- (NSView *)hitTest:(NSPoint)point { return [super hitTest:point] ? self : nil; }
+- (void)mouseUp:(NSEvent *)event {
+    // A drag from the menu bar ends here without a button mouseDown.
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!NSPointInRect(point, self.bounds)) return;
+    NSMenuItem *item = self.enclosingMenuItem;
+    // AppKit dismisses the menu at the end of the drag, before navigation.
+    [NSRunLoop.mainRunLoop performBlock:^{
+        if (item.menu) [NSApp sendAction:item.action to:item.target from:item];
+    }];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (Activates(event)) {
+        if (!event.isARepeat) [self performClick:nil];
+    } else [super keyDown:event];
+}
+- (void)drawRect:(NSRect)rect {
+    if (self.enclosingMenuItem.highlighted || self.highlighted) Highlight(self);
+}
+@end
+
+@interface TransferRow : NSView
+@property(nonatomic) NSButton *control;
+@property(nonatomic) NSProgressIndicator *bar;
+@property(nonatomic) NSTextField *amount;
+@end
+
+@implementation TransferRow
+- (BOOL)acceptsFirstResponder { return self.control != nil; }
+- (void)update:(NSString *)detail percent:(int)percent paused:(BOOL)paused {
+    self.amount.stringValue = detail;
+    self.bar.doubleValue = percent;
+    if (!self.control) return;
+    self.control.image = [NSImage imageWithSystemSymbolName:paused ? @"play.circle" : @"pause.circle"
+                                  accessibilityDescription:nil];
+    self.control.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", paused ? @"Resume" : @"Pause", self.bar.accessibilityLabel];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (Activates(event)) {
+        if (!event.isARepeat) [self.control performClick:nil];
+    } else [super keyDown:event];
+}
+- (void)drawRect:(NSRect)rect {
+    if (self.enclosingMenuItem.highlighted) Highlight(self);
+}
+@end
+
+// AppKit owns the menu. Give status, progress and inline actions one layout.
+static NSView *Status(int kind, NSString *title, NSString *detail, int percent, BOOL paused, id target) {
+    NSFont *font = [NSFont menuFontOfSize:0];
+    BOOL header = kind == KindHeader, transfer = kind == KindTransfer;
+    BOOL ready = header && [detail isEqual:@"Ready"];
+    BOOL offline = header && [detail isEqual:@"Offline"];
+    BOOL action = kind == KindItem;
+    CGFloat height = header ? 34 : transfer ? 53 : 28;
+    NSView *view = transfer ? [TransferRow new] : action ? [ActionRow new] : [NSView new];
+    if (action) {
+        NSButton *button = (NSButton *)view;
+        button.title = @"";
+        button.bordered = NO;
+        button.target = target;
+        button.action = @selector(press:);
+        button.accessibilityLabel = [NSString stringWithFormat:@"%@, %@",title,detail];
+    }
+    view.frame = NSMakeRect(0,0,Width,height);
+    view.autoresizingMask = NSViewWidthSizable;
+    if ((kind == KindText && !detail.length) || (header && ![title isEqual:@"BouBou"])) {
+        NSTextField *text = [NSTextField wrappingLabelWithString:title];
+        text.font = header ? [NSFont boldSystemFontOfSize:font.pointSize] : font;
+        text.preferredMaxLayoutWidth = Width - 2 * Inset;
+        text.frame = NSMakeRect(Inset-2, 7, Width - 2 * Inset+4, text.fittingSize.height);
+        text.autoresizingMask = NSViewWidthSizable;
+        [view setFrameSize:NSMakeSize(Width, NSHeight(text.frame) + 14)];
+        [view addSubview:text];
+        return view;
+    }
+    CGFloat center = transfer ? height - 14 : height / 2;
+    CGFloat end = Width - Inset;
+    if (detail.length) {
+        NSFont *size = transfer ? [NSFont systemFontOfSize:12] : font;
+        NSTextField *info = Label(detail, size, ready ? NSColor.systemGreenColor : action ? NSColor.labelColor : NSColor.secondaryLabelColor);
+        NSSize bounds = info.frame.size;
+        bounds.width = MIN(bounds.width, Width / 2);
+        if (transfer) {
+            bounds.width = MAX(115, bounds.width);
+            info.alignment = NSTextAlignmentRight;
+            ((TransferRow *)view).amount = info;
+        }
+        end -= bounds.width;
+        info.frame = NSMakeRect(end, round(center - bounds.height/2), bounds.width, bounds.height);
+        info.autoresizingMask = NSViewMinXMargin;
+        if (kind == KindText && [detail isEqual:@"Waiting"]) {
+            view.toolTip = @"Waiting for memory";
+            info.accessibilityLabel = view.toolTip;
+        }
+        [view addSubview:info];
+        end -= 6;
+    }
+    if (ready || offline || kind == KindConnected || kind == KindActive) {
+        NSImageView *dot = Dot(kind == KindActive, offline, header ? nil : kind == KindActive ? @"Active" : @"Connected");
+        dot.frame = NSMakeRect(end - 14, center - 7, 14, 14);
+        dot.autoresizingMask = NSViewMinXMargin;
+        [view addSubview:dot];
+        end -= 20;
+    }
+    NSTextField *name = Label(title, header ? [NSFont boldSystemFontOfSize:font.pointSize] : font, NSColor.labelColor);
+    if (NSWidth(name.frame) > end - Inset) name.toolTip = title;
+    name.frame = NSMakeRect(Inset-2, round(center - NSHeight(name.frame)/2), end - Inset+2, NSHeight(name.frame));
+    name.autoresizingMask = NSViewWidthSizable;
+    [view addSubview:name];
+    if (transfer) {
+        NSProgressIndicator *bar = [NSProgressIndicator new];
+        bar.controlSize = NSControlSizeMini;
+        bar.indeterminate = NO;
+        ((TransferRow *)view).bar = bar;
+        bar.doubleValue = percent;
+        bar.frame = NSMakeRect(Inset, 11, Width - 2*Inset - (target ? 26 : 0), 8);
+        bar.autoresizingMask = NSViewWidthSizable;
+        bar.accessibilityLabel = title;
+        [view addSubview:bar];
+        if (!target) return view;
+        NSButton *control = [NSButton new];
+        control.target = target;
+        control.action = @selector(press:);
+        control.imagePosition = NSImageOnly;
+        control.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightRegular];
+        control.bordered = NO;
+        control.focusRingType = NSFocusRingTypeNone;
+        control.contentTintColor = NSColor.secondaryLabelColor;
+        control.frame = NSMakeRect(Width - Inset - 20, 5, 20, 20);
+        control.autoresizingMask = NSViewMinXMargin;
+        ((TransferRow *)view).control = control;
+        [(TransferRow *)view update:detail percent:percent paused:paused];
+        [view addSubview:control];
+    }
+    return view;
 }
 
+@interface BouBouMenu : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property(nonatomic) void *context;
+@property(nonatomic) BOOL preview, stopped, reset, tracking;
+@property(nonatomic) NSStatusItem *item;
+@property(nonatomic) NSMenu *root, *more;
+@property(nonatomic) NSTimer *timer;
+@end
+
+@implementation BouBouMenu
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    NSBundle *bundle = NSBundle.mainBundle;
-    NSURL *url = bundle.bundleURL.URLByResolvingSymlinksInPath;
-    NSString *folder = url.URLByDeletingLastPathComponent.path;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    _installed = ([folder isEqual:@"/Applications"] ||
-                  [folder isEqual:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]])
-                  && [fm isWritableFileAtPath:folder] && [fm isWritableFileAtPath:url.path];
-    _icon = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *bird = [[NSImage alloc] initWithContentsOfURL:[bundle URLForResource:@"Menu" withExtension:@"ico"]];
-    bird.size = NSMakeSize(17, 17);
-    _icon.button.image = bird ?: NSApp.applicationIconImage;
-    [_icon.button setAccessibilityLabel:@"BouBou menu"];
-    _activity = [NSMutableArray new];
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BouBou"];
-    menu.minimumWidth = 260;
-    menu.delegate = self;
-    _header = item(menu, @"BouBou", nil);
-    _show = item(menu, @"Show setup", @selector(reveal:));
-    _login = item(menu, @"Open at Login", @selector(login:));
-    [menu addItem:NSMenuItem.separatorItem];
-    item(menu, @"Open reports folder", @selector(reports:));
-    item(menu, @"Licenses", @selector(licenses:));
-    item(menu, @"Check for updates", @selector(updates:));
-    _remove = item(menu, @"Remove downloaded files…", @selector(remove:));
-    [menu addItem:NSMenuItem.separatorItem];
-    item(menu, @"Quit BouBou", @selector(terminate:)).keyEquivalent = @"q";
-    _icon.menu = menu;
-    [self makeWindow];
-    if (!_installed) {
-        [self update:@"Move BouBou" detail:@"Move BouBou to Applications or your own Applications folder, then open it there." done:0 total:0];
-        [self reveal:nil];
-        return;
-    }
+    self.root = [NSMenu new];
+    self.root.minimumWidth = Width;
+    self.root.autoenablesItems = NO;
+    self.root.delegate = self;
+    self.item.menu = self.root;
     BOOL login = [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent
                   paramDescriptorForKeyword:keyAELaunchedAsLogInItem] != nil;
-    bool paused = [NSUserDefaults.standardUserDefaults boolForKey:@"Paused"];
-    bou_start(paused);
-    _started = YES;
-    if (paused) {
-        [self update:@"Paused" detail:@"" done:0 total:0];
-    } else if (login) {
-        [self update:@"Standby" detail:@"Open BouBou to check local files." done:0 total:0];
-    } else {
-        [self update:@"Checking" detail:@"" done:0 total:0];
-        bou_action('s');
-    }
-    if (!login) {
-        _initial = YES;
-        [_window orderFront:nil];
+    if (self.preview || !login) {
+        // AppKit can resize the item at the screen origin before moving it
+        // into the menu bar. Opening there would anchor the menu on the left.
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(placed:)
+            name:NSWindowDidMoveNotification object:self.item.button.window];
+        [self placed:nil];
     }
 }
 
-- (void)makeWindow {
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 390, 288)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
-        backing:NSBackingStoreBuffered defer:NO];
-    _window.title = @"BouBou";
-    _window.releasedWhenClosed = NO;
-    NSTextField *hardware = label(12, NSFontWeightRegular);
-    char chip[128] = "Apple silicon";
-    size_t size = sizeof(chip);
-    sysctlbyname("machdep.cpu.brand_string", chip, &size, NULL, 0);
-    hardware.stringValue = [NSString stringWithFormat:@"%s · %llu GB", chip,
-                            NSProcessInfo.processInfo.physicalMemory >> 30];
-    hardware.textColor = NSColor.secondaryLabelColor;
-    _title = label(22, NSFontWeightBold);
-    _detail = label(14, NSFontWeightRegular);
-    _detail.preferredMaxLayoutWidth = 338;
-    _progress = [NSProgressIndicator new];
-    _progress.style = NSProgressIndicatorStyleBar;
-    _progress.maxValue = 1;
-    _amount = label(12, NSFontWeightRegular);
-    _percent = label(12, NSFontWeightMedium);
-    _amount.textColor = _percent.textColor = NSColor.secondaryLabelColor;
-    NSStackView *numbers = [NSStackView stackViewWithViews:@[_amount, [NSView new], _percent]];
-    _preference = [NSButton checkboxWithTitle:@"Open at Login" target:self action:@selector(login:)];
-    _retry = [NSButton buttonWithTitle:@"Retry now" target:self action:@selector(retry:)];
-    _action = [NSButton buttonWithTitle:@"Pause" target:self action:@selector(action:)];
-    NSButton *background = [NSButton buttonWithTitle:@"Run in background" target:self action:@selector(hide:)];
-    background.keyEquivalent = @"\r";
-    NSStackView *footer = [NSStackView stackViewWithViews:@[[NSView new], _retry, _action, background]];
-    NSStackView *stack = [NSStackView stackViewWithViews:@[hardware, _title, _detail, _progress,
-                                                          numbers, _preference, footer]];
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 12;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    NSView *content = _window.contentView;
-    [content addSubview:stack];
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26],
-        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26],
-        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:22],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-20],
-        [_progress.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
-        [_detail.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
-        [numbers.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
-        [footer.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
-    ]];
-    [_window center];
+- (void)placed:(NSNotification *)note {
+    NSWindow *window = self.item.button.window;
+    if (!NSIntersectsRect(window.frame, window.screen.frame)) return;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidMoveNotification object:window];
+    [self show];
 }
 
-- (void)update:(NSString *)state detail:(NSString *)detail done:(uint64_t)done total:(uint64_t)total {
-    BOOL changed = ![state isEqual:_state];
-    _state = state;
-    BOOL preparing = [state isEqual:@"Preparing"];
-    BOOL waiting = [state isEqual:@"Waiting for memory"];
-    BOOL ready = [state isEqual:@"Ready"];
-    BOOL connected = [state isEqual:@"Connected"];
-    BOOL paused = [state isEqual:@"Paused"];
-    BOOL checking = [state isEqual:@"Checking"];
-    _title.stringValue = preparing ? @"Getting ready" : waiting ? state : ready ? @"BouBou is ready" :
-        checking ? @"Checking this Mac" :
-        [state isEqual:@"Standby"] ? @"BouBou is installed" : state;
-    _detail.stringValue = connected ?
-        [[detail componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
-         componentsJoinedByString:@" "] : ready ? @"You can reopen BouBou from the menu bar." :
-        paused ? @"Your progress is saved." : detail.length ? detail : @"You can keep using your computer.";
-    _progress.hidden = !(checking || preparing || [state isEqual:@"Connecting"]);
-    _progress.indeterminate = !total;
-    if (total) {
-        _progress.doubleValue = (double)done / total;
-        _amount.stringValue = [NSString stringWithFormat:@"%@ of %@",
-            [NSByteCountFormatter stringFromByteCount:done countStyle:NSByteCountFormatterCountStyleFile],
-            [NSByteCountFormatter stringFromByteCount:total countStyle:NSByteCountFormatterCountStyleFile]];
-        _percent.stringValue = [NSString stringWithFormat:@"%.0f%%", 100. * done / total];
-    } else {
-        _amount.stringValue = _percent.stringValue = @"";
-        if (!_progress.hidden) [_progress startAnimation:nil];
-    }
-    _preference.hidden = !_started;
-    _retry.hidden = !(waiting || [state isEqual:@"Game files needed"]);
-    _action.hidden = !(waiting || paused || [state isEqual:@"Needs attention"] || !_started);
-    _action.title = !_started ? @"Quit" : paused ? @"Resume" : waiting ? @"Pause" : @"Retry";
-    [self menuNeedsUpdate:_icon.menu];
-    // At login nobody sees the window.
-    if (changed && (_window.visible || ![state isEqual:@"Standby"])) {
-        NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
-            @{NSAccessibilityAnnouncementKey: _title.stringValue,
-              NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
-    }
-    if (_initial && (ready || connected)) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (self->_initial && [self->_state isEqual:state]) [self hide:nil];
-        });
-    }
-    if ([state isEqual:@"Removed"]) {
-        if (SMAppService.mainAppService.status == SMAppServiceStatusEnabled)
-            [SMAppService.mainAppService unregisterAndReturnError:nil];
-        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"Paused"];
-        [NSApp terminate:nil];
-    }
+- (void)show {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.stopped && !self.tracking) [self.item.button performClick:nil];
+    });
 }
 
-- (void)menuNeedsUpdate:(NSMenu *)menu {
-    BOOL connected = [_state isEqual:@"Connected"];
-    BOOL listening = [self showActivity:menu];
-    BOOL ready = connected || [_state isEqual:@"Ready"] || (listening &&
-        ![_state isEqual:@"Needs attention"] && ![_state isEqual:@"Paused"]);
-    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-    style.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:219 options:@{}]];
-    NSMutableAttributedString *title = [[NSMutableAttributedString alloc]
-        initWithString:[NSString stringWithFormat:@"BouBou\t● %@", ready ? @"Ready" : _state]
-        attributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont boldSystemFontOfSize:13],
-                     NSForegroundColorAttributeName:NSColor.labelColor}];
-    [title addAttribute:NSForegroundColorAttributeName value:ready ? NSColor.systemGreenColor :
-        NSColor.secondaryLabelColor range:NSMakeRange(7, 1)];
-    _header.attributedTitle = title;
-    _show.title = ready ? @"Show status" : @"Show setup";
-    SMAppServiceStatus status = SMAppService.mainAppService.status;
-    _login.hidden = !_started;
-    _login.title = _preference.title = status == SMAppServiceStatusRequiresApproval ?
-        @"Open Login Items…" : @"Open at Login";
-    _login.state = _preference.state = status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-    _remove.hidden = ![self canRemove];
-}
-
-- (void)menuWillOpen:(NSMenu *)menu {
-    [_refresh invalidate];
-    _refresh = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
-        [self showActivity:menu];
-    }];
-    // The default mode does not run while a menu is open.
-    [NSRunLoop.mainRunLoop addTimer:_refresh forMode:NSRunLoopCommonModes];
-}
-
-- (void)menuDidClose:(NSMenu *)menu {
-    [_refresh invalidate];
-    _refresh = nil;
-}
-
-- (BOOL)showActivity:(NSMenu *)menu {
-    NSMutableArray<BouRow *> *rows = [NSMutableArray new];
-    BOOL listening = bou_activity((__bridge void *)rows, addRow);
-    // Keep the target under the pointer until the person leaves its submenu.
-    if (_refresh && menu.highlightedItem.submenu) return listening;
-    // Keep surviving rows in place while their progress changes.
-    for (NSMenuItem *entry in [_activity copy]) {
-        if ([rows containsObject:entry.representedObject]) continue;
-        [menu removeItem:entry];
-        [_activity removeObject:entry];
-    }
-    NSInteger first = [menu indexOfItem:_header] + 1;
-    for (NSUInteger i = 0; i < rows.count; i++) {
-        BouRow *current = i < _activity.count ? _activity[i].representedObject : nil;
-        if ([rows[i] isEqual:current]) {
-            _activity[i].title = current.text = rows[i].text;
-            continue;
-        }
-        NSMenuItem *entry = [menu insertItemWithTitle:rows[i].text action:nil keyEquivalent:@"" atIndex:first + i];
-        entry.representedObject = rows[i];
-        entry.submenu = [self choices:rows[i]];
-        [_activity insertObject:entry atIndex:i];
-    }
-    while (_activity.count > rows.count) {
-        [menu removeItem:_activity.lastObject];
-        [_activity removeLastObject];
-    }
-    return listening;
-}
-
-- (NSMenu *)choices:(BouRow *)row {
-    if (!row.action) return nil;
-    NSMenu *choices = [NSMenu new];
-    NSMenuItem *primary = item(choices, row.action == 'a' ? @"Download…" :
-        row.action == 'p' ? @"Pause Download" : @"Resume Download", @selector(control:));
-    primary.tag = row.action;
-    NSMenuItem *cancel = item(choices, @"Cancel Download…", @selector(control:));
-    cancel.tag = 'c';
-    primary.representedObject = cancel.representedObject = row;
-    return choices;
-}
-
-// The token was issued with the row. If the request has moved on, the host refuses it.
-- (void)control:(NSMenuItem *)sender {
-    BouRow *row = sender.representedObject;
-    unsigned char action = sender.tag;
-    if (action == 'a' || action == 'c') {
-        BOOL approve = action == 'a';
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = approve ? @"Download files for this app?" : @"Cancel this download?";
-        alert.informativeText = row.text;
-        [alert addButtonWithTitle:approve ? @"Download" : @"Cancel Download"];
-        [alert addButtonWithTitle:approve ? @"Don’t Download" : @"Don’t Cancel"].keyEquivalent = @"\033";
-        [NSApp activate];
-        NSModalResponse answer = [alert runModal];
-        if (approve && answer == NSAlertSecondButtonReturn) action = 'c';
-        else if (answer != NSAlertFirstButtonReturn) return;
-    }
-    bou_control(row.token, action);
-    [self menuNeedsUpdate:_icon.menu];
-}
-
-- (BOOL)canRemove {
-    if (!_started || !([_state isEqual:@"Ready"] || [_state isEqual:@"Standby"] ||
-        [_state isEqual:@"Game files needed"] || [_state isEqual:@"Needs attention"])) return NO;
-    for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:downloads().path error:nil]) {
-        if (![entry isEqual:@"install.lock"]) return YES;
-    }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    [self show];
     return NO;
 }
 
-- (void)action:(id)sender {
-    if (!_started) { [NSApp terminate:nil]; return; }
-    BOOL pause = [_state isEqual:@"Waiting for memory"];
-    [NSUserDefaults.standardUserDefaults setBool:pause forKey:@"Paused"];
-    bou_action(pause ? 'p' : 's');
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (self.reset && !self.tracking) {
+        menu_dismiss(self.context);
+        self.reset = NO;
+    }
+    [self refresh];
 }
 
-- (void)retry:(id)sender {
-    bou_action('s');
+- (void)refresh {
+    menu_render(self.context, (__bridge void *)self);
 }
 
-- (void)login:(id)sender {
+- (void)menuWillOpen:(NSMenu *)menu {
+    self.tracking = YES;
+    if (self.preview) return;
+    self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
+        if (!NSEvent.pressedMouseButtons && !self.root.highlightedItem.submenu) [self refresh];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSEventTrackingRunLoopMode];
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    self.tracking = NO;
+    self.reset = YES;
+    [self.timer invalidate];
+    self.timer = nil;
+}
+
+- (void)press:(NSButton *)button {
+    NSMenuItem *item = button.enclosingMenuItem;
+    if (!item || item.menu != self.root) return;
+    BOOL leaves = item.representedObject != nil;
+    if (leaves) [self.root cancelTracking];
+    menu_activate(self.context, (int)item.tag, false);
+    if (!leaves) [self refresh];
+}
+
+- (void)choose:(NSMenuItem *)sender {
+    if (!sender.menu || self.stopped) return;
+    BOOL submenu = sender.menu == self.more;
+    if (menu_activate(self.context, (int)sender.tag, submenu)) {
+        [self stop];
+        return;
+    }
+    // A native menu dismisses before sending its action. Only navigation and
+    // in-menu confirmations reopen it. A system destination gets the focus.
+    if (sender.representedObject) return;
+    self.reset = NO;
+    [self show];
+}
+
+- (void)stop {
+    if (self.stopped) return;
+    self.stopped = YES;
+    [self.timer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self.root cancelTracking];
+    [NSApp stop:nil];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note {
+    [self stop];
+    menu_shutdown(self.context);
+}
+@end
+
+void menu_reset(void *view) {
+    BouBouMenu *host = (__bridge BouBouMenu *)view;
+    [host.root removeAllItems];
+    host.more = nil;
+}
+
+void menu_row(void *view, int kind, const char *name, const char *info, int value, bool paused,
+              int index, bool enabled, bool submenu, bool leaves) {
+    BouBouMenu *host = (__bridge BouBouMenu *)view;
+    NSMenu *menu = submenu ? host.more : host.root;
+    if (kind == KindSeparator) { [menu addItem:NSMenuItem.separatorItem]; return; }
+    NSString *title = String(name), *detail = String(info);
+    BOOL shortcut = [detail isEqualToString:@"⌘Q"];
+    NSMenuItem *item;
+    if (!submenu && index < menu.numberOfItems) {
+        item = [menu itemAtIndex:index];
+        item.title = title;
+    } else {
+        item = [menu addItemWithTitle:title action:enabled ? @selector(choose:) : nil
+                       keyEquivalent:shortcut ? @"q" : @""];
+        item.target = host;
+        item.enabled = enabled;
+        item.tag = index;
+    }
+    if (leaves && !host.preview) item.representedObject = @YES;
+    if (kind == KindMore) {
+        item.action = nil;
+        host.more = [NSMenu new];
+        host.more.autoenablesItems = NO;
+        item.submenu = host.more;
+    } else if (kind == KindItem && !submenu && detail.length && !shortcut) {
+        item.view = Status(kind, title, detail, 0, NO, host);
+    } else if (kind <= KindText) {
+        if (kind == KindTransfer && [item.view isKindOfClass:TransferRow.class]
+                && [((TransferRow *)item.view).bar.accessibilityLabel isEqual:title]) {
+            [(TransferRow *)item.view update:detail percent:value paused:paused];
+        } else {
+            item.view = Status(kind,title,detail,value,paused,enabled ? host : nil);
+        }
+        if (kind == KindTransfer && enabled) {
+            item.accessibilityLabel = [NSString stringWithFormat:@"%@, %@, %@",title,detail,paused ? @"Resume" : @"Pause"];
+        }
+    } else {
+        if (kind == KindCheck) item.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+        if (kind == KindDestructive) {
+            item.attributedTitle = [[NSAttributedString alloc] initWithString:title
+                attributes:@{NSForegroundColorAttributeName:NSColor.systemRedColor}];
+        } else if (detail.length && !shortcut) {
+            NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+            style.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:Width-2*Inset-16 options:@{}]];
+            NSString *line = [NSString stringWithFormat:@"%@\t%@",title,detail];
+            NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:line
+                attributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont menuFontOfSize:0]}];
+            [text addAttribute:NSForegroundColorAttributeName
+                        value:NSColor.secondaryLabelColor
+                        range:NSMakeRange(title.length+1,detail.length)];
+            item.attributedTitle = text;
+            item.accessibilityLabel = [NSString stringWithFormat:@"%@, %@",title,detail];
+        }
+    }
+}
+
+void menu_run(void *context, const void *svg, size_t length, bool preview) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        BouBouMenu *menu = [BouBouMenu new];
+        menu.context = context;
+        menu.preview = preview;
+        menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+        menu.item.button.image = BouBouMenuIcon(svg, length);
+        menu.item.button.accessibilityLabel = preview ? @"BouBou Menu Preview" : @"BouBou menu";
+        menu.item.button.toolTip = menu.item.button.accessibilityLabel;
+        app.delegate = menu;
+        [app run];
+        [menu stop];
+        [NSStatusBar.systemStatusBar removeStatusItem:menu.item];
+        app.delegate = nil;
+    }
+}
+
+bool bou_installed(void) {
+    @autoreleasepool {
+        NSURL *url = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
+        NSString *folder = url.URLByDeletingLastPathComponent.path;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        return ([folder isEqual:@"/Applications"] ||
+                [folder isEqual:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]])
+                && [fm isWritableFileAtPath:folder] && [fm isWritableFileAtPath:url.path];
+    }
+}
+
+bool bou_paused(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"Paused"];
+}
+
+void bou_pause(bool paused) {
+    [NSUserDefaults.standardUserDefaults setBool:paused forKey:@"Paused"];
+}
+
+bool bou_login(void) {
+    return SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
+}
+
+void bou_toggle_login(void) {
     SMAppService *service = SMAppService.mainAppService;
     NSError *error = nil;
     if (service.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
     else if (service.status == SMAppServiceStatusEnabled) [service unregisterAndReturnError:&error];
     else [service registerAndReturnError:&error];
-    [self menuNeedsUpdate:_icon.menu];
-    if (error) [[NSAlert alertWithError:error] runModal];
+    // The alert starts a nested event loop. Finish the Rust action first.
+    if (error) dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSAlert alertWithError:error] runModal];
+    });
 }
 
-- (void)reveal:(id)sender {
-    _initial = NO;
-    if ([_state isEqual:@"Standby"]) bou_action('s');
-    [self menuNeedsUpdate:_icon.menu];
-    [NSApp activate];
-    [_window makeKeyAndOrderFront:nil];
+
+void bou_open(const char *url) {
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    if (url) [workspace openURL:[NSURL URLWithString:String(url)]];
+    else [workspace openURL:[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"licenses"]];
 }
 
-- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
-    [self reveal:nil];
-    return NO;
+void bou_reports(void) {
+    NSURL *root = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+        inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"boubou/reports"];
+    [NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSWorkspace.sharedWorkspace openURL:root];
 }
 
-- (void)hide:(id)sender {
-    _initial = NO;
-    [_window orderOut:nil];
-}
-
-- (void)reports:(id)sender {
-    NSURL *reports = [dataFolder() URLByAppendingPathComponent:@"reports"];
-    [NSFileManager.defaultManager createDirectoryAtURL:reports withIntermediateDirectories:YES attributes:nil error:nil];
-    [NSWorkspace.sharedWorkspace openURL:reports];
-}
-
-- (void)licenses:(id)sender {
-    [NSWorkspace.sharedWorkspace openURL:[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"licenses"]];
-}
-
-- (void)updates:(id)sender {
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = [_state isEqual:@"Ready"] ? @"The Mac update channel is not open yet." :
-        @"Check for updates when BouBou is idle.";
-    alert.informativeText = [@"BouBou " stringByAppendingString:[NSBundle.mainBundle objectForInfoDictionaryKey:@"BouBouVersion"]];
-    [alert runModal];
-}
-
-- (void)remove:(id)sender {
-    if (![self canRemove]) return;
-    // Count the current installation, including optional files and resumable downloads.
-    NSURL *root = downloads();
-    int64_t bytes = 0;
-    for (NSURL *file in [NSFileManager.defaultManager enumeratorAtURL:root
-         includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey] options:0 errorHandler:nil]) {
-        NSDictionary *info = [file resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey] error:nil];
-        if ([info[NSURLIsRegularFileKey] boolValue]) bytes += [info[NSURLFileSizeKey] longLongValue];
-    }
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = [NSString stringWithFormat:@"Remove %@ of downloaded files from this Mac?",
-        [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile]];
-    alert.informativeText = @"BouBou will quit. Your saves and personal voices stay in place. To uninstall, move BouBou to the Trash.";
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:@"Remove downloaded files"];
-    if ([alert runModal] == NSAlertSecondButtonReturn && (![self canRemove] || !bou_remove())) {
-        NSAlert *busy = [NSAlert new];
-        busy.messageText = @"BouBou is busy. Try again after other apps finish.";
-        [busy runModal];
-    }
-}
-
-- (void)applicationWillTerminate:(NSNotification *)notification {
-    bou_action('q');
-}
-@end
-
-void bou_update(const char *state, const char *detail, uint64_t done, uint64_t total) {
-    @autoreleasepool {
-        NSString *label = [NSString stringWithUTF8String:state];
-        NSString *text = [NSString stringWithUTF8String:detail];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [(BouBou *)NSApp.delegate update:label detail:text done:done total:total];
-        });
-    }
-}
-
-void bou_run(void) {
-    @autoreleasepool {
-        // CLI diagnostics can include conversation text. The desktop never forwards it to Console.
-        freopen("/dev/null", "w", stdout);
-        freopen("/dev/null", "w", stderr);
-        NSApplication *application = NSApplication.sharedApplication;
-        BouBou *delegate = [BouBou new];
-        application.delegate = delegate;
-        [application run];
-        application.delegate = nil;
-    }
+void bou_prepare(void) {
+    // CLI diagnostics can include conversation text.
+    freopen("/dev/null", "w", stdout);
+    freopen("/dev/null", "w", stderr);
 }

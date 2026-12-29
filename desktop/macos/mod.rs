@@ -42,277 +42,274 @@ impl Background {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
     use super::Background;
-    use boubou_game_link::macos::{self as host, Action, Status};
+    use boubou_desktop::{Action, Activity, App, DOCS, Kind, Menu, Page, Row, macos};
+    use boubou_game_link::macos::{self as host, Action as Command, Status};
     use boubou_runtime::{
-        activity::{Activity, Command, Listener},
+        activity::{Activity as Host, Listener, Snapshot},
         trace::trace,
     };
     use std::{
-        ffi::{CStr, CString, c_char, c_void},
+        ffi::{CString, c_char},
         process::ExitCode,
-        sync::{Arc, Mutex, OnceLock, atomic::Ordering, mpsc},
+        sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
     };
 
     unsafe extern "C" {
-        fn bou_run();
-        fn bou_update(state: *const c_char, detail: *const c_char, done: u64, total: u64);
+        fn bou_prepare();
+        fn bou_installed() -> bool;
+        fn bou_paused() -> bool;
+        fn bou_pause(paused: bool);
+        fn bou_login() -> bool;
+        fn bou_toggle_login();
+        fn bou_open(url: *const c_char);
+        fn bou_reports();
     }
 
-    static EVENTS: OnceLock<mpsc::Sender<Action>> = OnceLock::new();
-    /// One shutdown deadline for the local API and game sessions.
-    static BACKGROUND: OnceLock<Background> = OnceLock::new();
-    /// The current host's activity. It never keeps the Runtime alive.
-    static ACTIVITY: Mutex<Option<Activity>> = Mutex::new(None);
+    // Only the latest display value crosses threads. Game Link owns preparation.
+    type Display = Result<Status, &'static str>;
 
-    /// The codes `menu.m` uses for a row's controls.
-    const COMMANDS: [(u8, Command); 4] = [
-        (b'a', Command::Approve),
-        (b'p', Command::Pause),
-        (b'r', Command::Resume),
-        (b'c', Command::Cancel),
-    ];
-
-    type AddRow = unsafe extern "C" fn(*mut c_void, *const c_char, u64, u8);
-
-    /// Calls `add` with `rows` once per status row, before returning.
-    /// A row without a control has action 0.
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_activity(rows: *mut c_void, add: AddRow) -> bool {
-        let Some(activity) = ACTIVITY.lock().unwrap().clone() else {
-            return false;
+    fn snapshot(host: Snapshot, display: &Display, page: Page, login: bool) -> Menu {
+        let setup = match display {
+            Ok(Status::Checking | Status::Download(..)) => Some(Activity::Checking),
+            Ok(Status::WaitingForMemory) => Some(Activity::WaitingForMemory),
+            Ok(Status::Paused) => Some(Activity::Paused),
+            _ => None,
         };
-        let snapshot = activity.snapshot();
-        for row in crate::activity::rows(&snapshot) {
-            let text = CString::new(row.text).unwrap_or_default();
-            let (token, action) = row
-                .control
-                .and_then(|control| {
-                    let (code, _) = COMMANDS.iter().find(|(_, c)| *c == control.action)?;
-                    Some((control.token, *code))
-                })
-                .unwrap_or_default();
-            // SAFETY: `rows` belongs to the caller's `add`, which copies the string.
-            unsafe { add(rows, text.as_ptr(), token, action) };
-        }
-        snapshot.listener == Listener::Listening
-    }
-
-    /// Applies one row's control. The current host refuses a stale token.
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_control(token: u64, action: u8) -> bool {
-        let Some((_, command)) = COMMANDS.iter().find(|(code, _)| *code == action) else {
-            return false;
+        let mut menu = crate::activity::menu(host, page, login, setup);
+        let problem = match display {
+            Ok(Status::MissingFiles) => "Game files needed".into(),
+            Ok(Status::DiskSpace(Some(space))) => space.to_string(),
+            Ok(Status::DiskSpace(None)) => "Not enough disk space".into(),
+            Ok(Status::ModelFailed) => "Setup failed".into(),
+            Ok(Status::Interrupted) => "Conversation stopped".into(),
+            Err(reason) => reason.to_string(),
+            _ => return menu,
         };
-        let current = ACTIVITY.lock().unwrap().clone();
-        current.is_some_and(|host| host.control(token, *command))
+        menu.details.push(Row::retry(&problem, 0));
+        menu
     }
 
-    // A refusal leaves the listener running. If the command cannot be delivered,
-    // dropping the claim also reopens admission.
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_remove() -> bool {
-        let current = ACTIVITY.lock().unwrap();
-        let Some(claim) = current.as_ref().and_then(|host| host.maintenance().ok()) else {
-            return false;
-        };
-        EVENTS
-            .get()
-            .is_some_and(|sender| sender.send(Action::Remove(claim)).is_ok())
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_action(action: u8) {
-        let action = match action {
-            b's' => Action::Start,
-            b'p' => Action::Pause,
-            b'q' => Action::Quit,
-            _ => return,
-        };
-        let quit = matches!(action, Action::Quit);
-        if let Some(sender) = EVENTS.get() {
-            let _ = sender.send(action);
-        }
-        if quit && let Some(background) = BACKGROUND.get() {
-            // AppKit exits once this returns.
-            background.stop(boubou_server::http::SHUTDOWN_WAIT);
-        }
-    }
-
-    fn show(status: Status) {
-        let (state, detail, done, total) = match status {
-            Status::Checking => (c"Checking", "", 0, 0),
-            Status::Download(done, total) => (c"Preparing", "", done, total),
-            Status::Standby => (
-                c"Standby",
-                "Approve or resume app downloads from the BouBou menu.",
-                0,
-                0,
-            ),
-            Status::WaitingForMemory => (
-                c"Waiting for memory",
-                "BouBou will continue when another session finishes.",
-                0,
-                0,
-            ),
-            Status::MissingFiles => (
-                c"Game files needed",
-                "The game needs files to connect.",
-                0,
-                0,
-            ),
-            Status::Paused => (c"Paused", "", 0, 0),
-            Status::Ready => (c"Ready", "", 0, 0),
-            Status::Loading => (c"Connecting", "", 0, 0),
-            Status::Connected(ref name) => (c"Connected", name.as_str(), 0, 0),
-            Status::DiskSpace(Some(space)) => return attention(&space.to_string()),
-            Status::DiskSpace(None) => return attention("Free up disk space, then try again."),
-            Status::ModelFailed => {
-                return attention("Could not prepare the selected models. Try again.");
-            }
-            Status::Interrupted => return attention("The conversation stopped. Try again."),
-            Status::Removed => (c"Removed", "", 0, 0),
-        };
-        update(state, detail, done, total);
-    }
-
-    fn attention(message: &str) {
-        update(c"Needs attention", message, 0, 0);
-    }
-
-    fn update(state: &CStr, detail: &str, done: u64, total: u64) {
-        let detail = CString::new(detail).unwrap_or_default();
-        // SAFETY: AppKit copies both strings before dispatching to the main queue.
-        unsafe { bou_update(state.as_ptr(), detail.as_ptr(), done, total) };
-    }
-
-    fn retry(actions: &mpsc::Receiver<Action>) -> bool {
+    fn retry(actions: &mpsc::Receiver<Command>) -> bool {
         // Claiming the mailbox can fail before the host reads a saved Pause.
-        // Keep the local API and the menu alive until Retry or Quit.
         matches!(
             actions
                 .iter()
-                .find(|a| matches!(a, Action::Start | Action::Quit)),
-            Some(Action::Start)
+                .find(|a| matches!(a, Command::Start | Command::Quit)),
+            Some(Command::Start)
         )
     }
 
-    #[unsafe(no_mangle)]
-    extern "C" fn bou_start(paused: bool) {
-        let (send, receive) = mpsc::channel();
-        if paused {
-            let _ = send.send(Action::Pause);
-        }
-        if EVENTS.set(send).is_err() {
-            return;
-        }
-        let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) else {
-            attention("Cannot locate the model cache.");
-            return;
-        };
-        let Ok(root) = boubou_runtime::models::install::desktop_root() else {
-            attention("Cannot locate the model cache.");
-            return;
-        };
-        let background = Background::start(move |stopped| {
-            loop {
-                let runtime = Arc::new(boubou_runtime::Runtime::desktop(root.parent().unwrap()));
-                *ACTIVITY.lock().unwrap() = Some(runtime.activity.clone());
-                let remove = std::thread::scope(|scope| {
+    struct Desktop {
+        page: Page,
+        display: Arc<Mutex<Display>>,
+        activity: Host,
+        commands: mpsc::Sender<Command>,
+        background: Option<Background>,
+        closed: bool,
+    }
+
+    impl Desktop {
+        fn start(&mut self, receive: mpsc::Receiver<Command>) {
+            let display = self.display.clone();
+            let publish =
+                move |value| *display.lock().unwrap_or_else(PoisonError::into_inner) = value;
+            // SAFETY: these functions read the main bundle and its user defaults.
+            if !unsafe { bou_installed() } {
+                publish(Err(
+                    "Move BouBou to Applications or your own Applications folder, then open it there.",
+                ));
+                return;
+            }
+            let (Some(cache), Ok(root)) = (
+                dirs::cache_dir(),
+                boubou_runtime::models::install::desktop_root(),
+            ) else {
+                publish(Err("Cannot locate the model cache."));
+                return;
+            };
+            if unsafe { bou_paused() } {
+                let _ = self.commands.send(Command::Pause);
+                publish(Ok(Status::Paused));
+            }
+            let runtime = Arc::new(boubou_runtime::Runtime::desktop(root.parent().unwrap()));
+            self.activity = runtime.activity.clone();
+            self.background = Some(Background::start(move |stopped| {
+                std::thread::scope(|scope| {
                     let api = runtime.clone();
-                    let cache = &cache;
                     scope.spawn(move || {
-                        if let Err(error) =
-                            boubou_server::local::desktop(cache, api.clone(), stopped)
-                        {
+                        if let Err(error) = boubou_server::local::desktop(
+                            &cache.join("boubou"),
+                            api.clone(),
+                            stopped,
+                        ) {
                             api.activity.set_listener(Listener::Failed);
                             trace("local_server_failed", format_args!("{error:#}"));
                         }
                     });
-                    let remove = loop {
-                        match host::run(&runtime, &receive, show) {
-                            Ok(Action::Remove(claim)) => {
-                                claim.commit();
-                                break true;
-                            }
-                            Ok(_) => break false,
-                            Err(error) => attention(&error.to_string()),
-                        }
+                    while host::run(&runtime, &receive, |status| publish(Ok(status))).is_err() {
+                        publish(Err("Game Link stopped"));
                         if !retry(&receive) {
-                            break false;
+                            break;
                         }
-                    };
-                    stopped.store(true, Ordering::Release);
-                    remove
-                });
-                if !remove {
-                    break;
-                }
-                // This host is retired even if removal fails.
-                *ACTIVITY.lock().unwrap() = None;
-                match runtime.remove_desktop_files() {
-                    Ok(()) => {
-                        show(Status::Removed);
-                        break;
                     }
-                    Err(error) => attention(&error.to_string()),
-                }
-                if !retry(&receive) {
-                    break;
-                }
-                stopped.store(false, Ordering::Release);
+                    stopped.store(true, Ordering::Release);
+                });
+            }));
+        }
+    }
+
+    impl App for Desktop {
+        fn rows(&self) -> Vec<Row> {
+            // SAFETY: the AppKit main thread reads the login item when More is visible.
+            let login = self.page == Page::More && unsafe { bou_login() };
+            let display = self.display.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.background.is_none()
+                && let Err(message) = *display
+            {
+                return vec![
+                    Row::new(Kind::Header, "BouBou", "Offline"),
+                    Row::separator(),
+                    Row::new(Kind::Text, message, ""),
+                    Row::separator(),
+                    Row::new(Kind::Item, "Quit BouBou", "⌘Q").on(Action::Quit),
+                ];
             }
-        });
-        let _ = BACKGROUND.set(background);
+            snapshot(self.activity.snapshot(), &display, self.page, login).rows()
+        }
+
+        fn more(&self) -> Vec<Row> {
+            // SAFETY: the login item belongs to the AppKit main thread.
+            crate::activity::menu(
+                self.activity.snapshot(),
+                Page::More,
+                unsafe { bou_login() },
+                None,
+            )
+            .rows()
+        }
+
+        fn activate(&mut self, action: Action) {
+            let Some(action) = crate::activity::current(&self.rows(), action) else {
+                return;
+            };
+            if crate::activity::control(&self.activity, &mut self.page, action) {
+                return;
+            }
+            // SAFETY: AppKit dispatches on the main thread. The URL is a static
+            // destination, copied before this call returns.
+            unsafe {
+                match action {
+                    Action::Show(page) => self.page = page,
+                    Action::PauseGame | Action::ResumeGame | Action::Retry(0) => {
+                        let pause = matches!(action, Action::PauseGame);
+                        if self
+                            .commands
+                            .send(if pause {
+                                Command::Pause
+                            } else {
+                                Command::Start
+                            })
+                            .is_ok()
+                        {
+                            bou_pause(pause);
+                        }
+                    }
+                    Action::Login => bou_toggle_login(),
+                    Action::Docs => bou_open(CString::new(DOCS).unwrap().as_ptr()),
+                    Action::Reports => bou_reports(),
+                    Action::Licenses => bou_open(std::ptr::null()),
+                    Action::Quit => self.closed = true,
+                    _ => {}
+                }
+            }
+        }
+
+        fn back(&mut self) -> bool {
+            std::mem::replace(&mut self.page, Page::Home) != Page::Home
+        }
+
+        fn closed(&self) -> bool {
+            self.closed
+        }
+
+        fn shutdown(&mut self) {
+            if let Some(background) = self.background.take() {
+                let _ = self.commands.send(Command::Quit);
+                background.stop(boubou_server::http::SHUTDOWN_WAIT);
+            }
+        }
     }
 
     pub fn main() -> ExitCode {
-        // SAFETY: called once, on the process's main thread.
-        unsafe { bou_run() };
+        // SAFETY: run once before launching any threads.
+        unsafe { bou_prepare() };
+        let (commands, receive) = mpsc::channel();
+        let mut app = Desktop {
+            page: Page::Home,
+            display: Arc::new(Mutex::new(Ok(Status::Standby))),
+            activity: Host::default(),
+            commands,
+            background: None,
+            closed: false,
+        };
+        app.start(receive);
+        macos::run(&mut app, false);
+        app.shutdown();
         ExitCode::SUCCESS
     }
 
     #[test]
-    fn the_menu_lists_only_the_current_hosts_activity() {
-        type Listed = Vec<(String, u64, u8)>;
-        unsafe extern "C" fn add(rows: *mut c_void, text: *const c_char, token: u64, action: u8) {
-            // SAFETY: `listed` passes its own vector and `bou_activity` a C string.
-            let (rows, text) = unsafe { (&mut *rows.cast::<Listed>(), CStr::from_ptr(text)) };
-            rows.push((text.to_str().unwrap().to_owned(), token, action));
+    fn link_rows_keep_typed_failures_and_drop_expired_controls() {
+        use boubou_runtime::activity::{Phase, Source};
+        let host = Host::default();
+        host.set_listener(Listener::Listening);
+        let rows = |status| snapshot(host.snapshot(), &Ok(status), Page::Home, false).rows();
+        assert_eq!(rows(Status::Ready)[2].kind, Kind::More);
+        let game = host.admit(Source::Game, None).unwrap();
+        game.set_phase(Phase::Downloading(12, 30));
+        let progress = rows(Status::Download(12, 30));
+        assert_eq!(progress[2].title, "Local App");
+        assert!(progress[2].action.is_none());
+        assert_eq!(progress[2].detail, "12 / 30 B");
+        game.retire();
+        assert_eq!(rows(Status::Connected("old".into()))[2].kind, Kind::More);
+        let full = boubou_runtime::assets::NoSpace::fixture(1_000_001);
+        for (status, cause) in [
+            (Status::MissingFiles, "Game files needed"),
+            (Status::DiskSpace(Some(full)), "2 MB"),
+            (Status::DiskSpace(None), "disk space"),
+            (Status::ModelFailed, "Setup failed"),
+            (Status::Interrupted, "Conversation stopped"),
+        ] {
+            let failure = rows(status);
+            assert_eq!(failure[0].detail, "Ready");
+            assert!(failure[2].title.contains(cause));
+            assert_eq!(failure[2].detail, "Retry");
+            assert_eq!(failure[2].action, Some(Action::Retry(0)));
         }
-        fn listed() -> Listed {
-            let mut rows = Vec::new();
-            bou_activity((&raw mut rows).cast(), add);
-            rows
-        }
-        let activity = Activity::default();
-        activity.set_listener(Listener::Listening);
-        let call = activity
-            .admit(
-                boubou_runtime::activity::Source::Http,
-                Some("Reader".into()),
-            )
-            .unwrap();
-        call.set_connected(true);
-        call.set_active(true);
-        *ACTIVITY.lock().unwrap() = Some(activity.clone());
-        let rows = listed();
-        let [(text, 0, 0)] = rows.as_slice() else {
-            panic!("a call without a download has no control: {rows:?}");
-        };
-        assert!(text.contains("Reader"), "{text}");
-        for (code, _) in COMMANDS {
-            assert!(!bou_control(u64::MAX, code));
-        }
-
-        *ACTIVITY.lock().unwrap() = None;
-        assert!(listed().is_empty());
-        assert!(!bou_control(u64::MAX, b'c'));
+        assert_eq!(rows(Status::Standby)[2].kind, Kind::More);
+        let more = snapshot(
+            host.snapshot(),
+            &Ok(Status::Download(12, 30)),
+            Page::More,
+            true,
+        )
+        .rows();
+        assert!(!more.iter().any(|row| matches!(
+            row.action,
+            Some(Action::Show(Page::Cancel(_) | Page::Storage))
+        )));
     }
 
     #[test]
     fn an_unread_pause_does_not_disable_retry_or_quit() {
         let (tx, rx) = mpsc::channel();
-        for action in [Action::Pause, Action::Start, Action::Pause, Action::Quit] {
+        for action in [
+            Command::Pause,
+            Command::Start,
+            Command::Pause,
+            Command::Quit,
+        ] {
             tx.send(action).unwrap();
         }
         drop(tx);
