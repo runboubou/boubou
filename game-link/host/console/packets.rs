@@ -10,7 +10,7 @@ use super::super::capture::{
 use cpal::{FromSample, InputCallbackInfo, InputStreamTimestamp, SizedSample, StreamInstant};
 use std::collections::{TryReserveError, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Seconds of audio the ring keeps, far more than the key takes to arrive. A press may
@@ -45,7 +45,9 @@ pub(in crate::host) struct Capture {
     xruns: AtomicU64,
     jumps: AtomicU64,
     lost_at: AtomicU64,
-    dead: AtomicBool,
+    dead: Arc<AtomicBool>,
+    #[cfg(windows)]
+    _watch: Option<crate::host::endpoint::Watch>,
 }
 
 /// How often audio went missing since the stream opened.
@@ -60,14 +62,32 @@ pub(in crate::host) struct Losses {
 }
 
 impl Capture {
+    #[cfg(test)]
     pub(in crate::host) fn new(rate: u32, channels: u16) -> Result<Self, TryReserveError> {
+        Self::monitored(
+            rate,
+            channels,
+            Arc::default(),
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    pub(super) fn monitored(
+        rate: u32,
+        channels: u16,
+        dead: Arc<AtomicBool>,
+        #[cfg(windows)] watch: Option<crate::host::endpoint::Watch>,
+    ) -> Result<Self, TryReserveError> {
         Ok(Self {
             ring: Mutex::new(Ring::new(rate, channels)?),
             next: AtomicU64::new(0),
             xruns: AtomicU64::new(0),
             jumps: AtomicU64::new(0),
             lost_at: AtomicU64::new(0),
-            dead: AtomicBool::new(false),
+            dead,
+            #[cfg(windows)]
+            _watch: watch,
         })
     }
 
@@ -78,6 +98,9 @@ impl Capture {
         f64: FromSample<T>,
     {
         let mut ring = self.ring();
+        if self.dead() {
+            return;
+        }
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
         if !ring.write(seq, pcm, stamp) {
             // The stamp jumped, so this packet goes after a hole.
