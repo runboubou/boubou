@@ -157,6 +157,15 @@ fn each_problem_has_distinct_menu_safe_guidance_and_an_applicable_action() {
         Trouble::Failed,
     ] {
         let (cause, advice) = guidance(problem);
+        match problem {
+            Trouble::DiskSpace => {
+                assert!(cause.contains("disk space") && advice.contains("Free up space"))
+            }
+            Trouble::Interrupted => {
+                assert!(cause.contains("conversation stopped") && advice.contains("in the game"))
+            }
+            _ => {}
+        }
         assert!(causes.insert(cause));
         for line in [cause, advice] {
             assert!(line.ends_with('.') && line.len() <= 60, "{line}");
