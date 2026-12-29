@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { text } from "node:stream/consumers";
+import { types } from "node:util";
 
 const APPROVAL = "application/x-ndjson;approval=1";
 const PREPARE = "/v1/models/prepare";
@@ -190,7 +191,7 @@ export function createClient(address, { key, signal, onState } = {}) {
       const model = select(record);
       const options = callOptions("transcription", settings);
       const bytes = recording instanceof Blob ? recording.size :
-        recording instanceof ArrayBuffer || ArrayBuffer.isView(recording) ? recording.byteLength : 0;
+        types.isAnyArrayBuffer(recording) || ArrayBuffer.isView(recording) ? recording.byteLength : 0;
       if (!bytes) throw new TypeError("Pass a nonempty Blob or audio bytes.");
       checkRecording(bytes);
       const form = new FormData();

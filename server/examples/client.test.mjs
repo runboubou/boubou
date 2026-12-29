@@ -145,6 +145,24 @@ test("check encoded request sizes before consent and on warm calls", async (t) =
   assert.deepEqual(paths(), []);
 });
 
+test("recording limits apply to the selected bytes, including shared buffers", async (t) => {
+  const { address, seen, paths } = await host(t, {
+    [CAPABILITIES]: [200, { ...standalone, transcription: { max_file_bytes: audio.length } }],
+  });
+  const client = createClient(address);
+  await assert.rejects(client.transcribe(record, new ArrayBuffer(25 * 1024 * 1024 + 1)), { code: "file_too_large" });
+  assert.deepEqual(paths(), []);
+  const shared = new SharedArrayBuffer(audio.length);
+  new Uint8Array(shared).set(audio);
+  const padded = Buffer.concat([Buffer.from("x"), audio, Buffer.from("x")]);
+  const view = new DataView(padded.buffer, padded.byteOffset + 1, audio.length);
+  for (const bytes of [shared, view]) {
+    await client.transcribe(record, bytes);
+    assert.ok(seen.at(-1).body.includes(`\r\n\r\n${audio}\r\n`));
+  }
+  assert.deepEqual(paths(), [CAPABILITIES, CHECK, TRANSCRIBE, TRANSCRIBE]);
+});
+
 test("an incompatible host never receives the record", async (t) => {
   const { address, replies, paths } = await host(t);
   for (const change of [
