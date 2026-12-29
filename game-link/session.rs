@@ -14,13 +14,11 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use boubou_runtime::{
-    Runtime,
+    InferenceError, Runtime, Unavailable,
     activity::{Operation, Phase},
-    assets::NoSpace,
     check_cancel,
-    models::catalog::Selection,
+    models::{cache::NoSpace, catalog::Selection},
     realtime::Session,
-    workers::{InferenceError, pool::Unavailable},
 };
 use std::{
     cell::Cell,
@@ -37,8 +35,6 @@ use std::{
 pub enum Action {
     Start,
     Pause,
-    #[cfg(not(windows))]
-    Remove(boubou_runtime::activity::Maintenance),
     Quit,
 }
 
@@ -56,7 +52,6 @@ pub enum Status {
     DiskSpace(Option<NoSpace>),
     ModelFailed,
     Interrupted,
-    Removed,
 }
 
 pub(crate) struct Live {
@@ -132,7 +127,7 @@ pub fn run(
     actions: &Receiver<Action>,
     show: impl Fn(Status),
     #[cfg(windows)] options: Options,
-) -> Result<Action> {
+) -> Result<()> {
     let _owner = MailboxWriter::claim()?.context("Quit the other copy of BouBou and try again.")?;
     #[cfg(not(windows))]
     let mut group = DesktopGroup::new(crate::link::Mailboxes::new(Vec::new()), |_| false);
@@ -163,7 +158,7 @@ pub fn run(
                         drop(input);
                         drop(live);
                         group.finish(Duration::from_secs(2));
-                        return Ok(Action::Quit);
+                        return Ok(());
                     }
                     Action::Pause => {
                         // A click racing a completed load still pauses the next
@@ -178,8 +173,6 @@ pub fn run(
                         paused = false;
                         previous = None;
                     }
-                    #[cfg(not(windows))]
-                    remove @ Action::Remove(_) => return Ok(remove),
                 }
             }
             #[cfg(windows)]

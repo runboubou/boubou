@@ -122,7 +122,7 @@ mod menu {
             }
             let (Some(cache), Ok(root)) = (
                 dirs::cache_dir(),
-                boubou_runtime::models::install::desktop_root(),
+                boubou_runtime::models::cache::desktop_root(),
             ) else {
                 publish(Err("Cannot locate the model cache."));
                 return;
@@ -273,7 +273,7 @@ mod menu {
         assert_eq!(progress[2].detail, "12 / 30 B");
         game.retire();
         assert_eq!(rows(Status::Connected("old".into()))[2].kind, Kind::More);
-        let full = boubou_runtime::assets::NoSpace::fixture(1_000_001);
+        let full = boubou_runtime::models::cache::NoSpace::fixture(1_000_001);
         for (status, cause) in [
             (Status::MissingFiles, "Game files needed"),
             (Status::DiskSpace(Some(full)), "2 MB"),

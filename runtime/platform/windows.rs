@@ -126,7 +126,7 @@ pub fn random_hex<const N: usize>() -> Result<String> {
         } == 0,
         "Cannot obtain Windows randomness."
     );
-    Ok(crate::assets::hex(&bytes))
+    Ok(crate::hex(&bytes))
 }
 
 pub fn windows_folder() -> Result<OsString> {

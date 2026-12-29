@@ -118,7 +118,6 @@ pub fn main() -> ExitCode {
                             state: &tray::STATE,
                         };
                         console::run(&runtime, &receive, tray::show, options)
-                            .map(drop)
                             .map_err(|_| Trouble::Failed)
                     });
                 }) {

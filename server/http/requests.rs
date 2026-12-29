@@ -7,9 +7,9 @@ mod speech;
 use super::*;
 use boubou_runtime::parse_json;
 use boubou_runtime::{
+    Unavailable,
     activity::{self, Operation, Source},
     models::catalog::{self, Model, Unsupported},
-    workers::pool::Unavailable,
 };
 use serde_json::{Value, json};
 
@@ -213,7 +213,7 @@ impl Request<'_, '_> {
             {
                 return self.bad(&mut client, name, "Unsupported detection option.");
             }
-            use boubou_runtime::{vad::Detection, workers::InferenceError};
+            use boubou_runtime::{InferenceError, vad::Detection};
             let binding = match catalog::detection(model, backend) {
                 Ok(binding) => binding,
                 Err(error) => return self.unsupported(&mut client, error),

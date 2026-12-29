@@ -1,5 +1,5 @@
 //! Crash-released reservations across all hosts running as the same user.
-use super::pool::Unavailable;
+use crate::Unavailable;
 use crate::{
     models::catalog::{Model, Selection},
     platform,

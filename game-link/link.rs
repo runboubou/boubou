@@ -55,7 +55,7 @@ fn is_recent(modified: SystemTime) -> bool {
 fn token<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(boubou_runtime::assets::hex(&bytes))
+    Ok(boubou_runtime::hex(&bytes))
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]

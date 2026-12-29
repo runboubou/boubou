@@ -1,7 +1,7 @@
 //! Blocking model calls stay outside the ordered session. Each selected
 //! component serializes its own jobs, so cancellation can race a fresh turn.
 use super::*;
-use crate::{generation::Decoded, local::Operations, models::catalog::Model};
+use crate::{generation::Decoded, models::catalog::Model, workers::Executor};
 use anyhow::Context;
 use std::sync::{
     Arc, Mutex,
@@ -85,7 +85,7 @@ impl Stage {
 }
 
 pub(super) struct Jobs {
-    ops: Option<Arc<Operations>>,
+    executor: Option<Arc<Executor>>,
     detector: Option<Stage>,
     stt: Option<Stage>,
     llm: Option<Stage>,
@@ -109,7 +109,7 @@ impl Drop for Threads {
 }
 
 impl Jobs {
-    pub(super) fn start(ops: Arc<Operations>, selection: Selection) -> Result<Self> {
+    pub(super) fn start(executor: Arc<Executor>, selection: Selection) -> Result<Self> {
         let (output, results) = mpsc::sync_channel(64);
         // A full queue of synthesized audio must not delay barge-in. Only
         // one detector request can be active at a time.
@@ -118,7 +118,7 @@ impl Jobs {
         let operation = crate::activity::current();
         let mut start = |model| {
             let (sender, requests) = mpsc::sync_channel::<Slot>(1);
-            let ops = ops.clone();
+            let executor = executor.clone();
             let output = if matches!(model, Model::Detector(_)) {
                 scores.clone()
             } else {
@@ -167,19 +167,19 @@ impl Jobs {
                         check()?;
                         match (model, work) {
                             (Model::Detector(_), Work::Detect(b, mut input)) => {
-                                let scores = ops.detect(b, &mut input, &check)?;
+                                let scores = executor.detect(b, &mut input, &check)?;
                                 send(ResultPart::Scores(input, scores))
                             }
                             (Model::Recognition(b), Work::Recognize(pcm, lang)) => {
                                 let (text, language) =
-                                    ops.recognize(b, &pcm, lang.as_deref(), &check)?;
+                                    executor.recognize(b, &pcm, lang.as_deref(), &check)?;
                                 send(ResultPart::Transcript(text, language))
                             }
                             (Model::Generation(b), Work::Count(prompt)) => {
-                                send(ResultPart::Count(ops.count(b, &prompt, &check)?))
+                                send(ResultPart::Count(executor.count(b, &prompt, &check)?))
                             }
                             (Model::Generation(b), Work::Generate(prompt)) => {
-                                let finish = ops.generate(
+                                let finish = executor.generate(
                                     b,
                                     &prompt,
                                     |text| send(ResultPart::Text(text.to_owned())),
@@ -190,7 +190,7 @@ impl Jobs {
                             (Model::Speech(_), Work::Speak(b, language, text)) => {
                                 // Changing voices may require a download. File transfers
                                 // and locks have their own deadlines before inference.
-                                let mut reading = ops.speak(b, &text, language, &|| {
+                                let mut reading = executor.speak(b, &text, language, &|| {
                                     crate::check_cancel(&cancelled)
                                 })?;
                                 progress.set(Instant::now());
@@ -212,7 +212,7 @@ impl Jobs {
                     if let Err(error) = run()
                         && !cancelled.load(Ordering::Acquire)
                     {
-                        use crate::workers::{InferenceError, pool::Unavailable};
+                        use crate::{InferenceError, Unavailable};
                         let _ = send(match error.downcast_ref() {
                             Some(Unavailable::Capacity) => ResultPart::Capacity,
                             Some(Unavailable::Busy) => ResultPart::Busy,
@@ -238,7 +238,7 @@ impl Jobs {
             Ok::<_, anyhow::Error>(Stage::new(sender))
         };
         Ok(Self {
-            ops: Some(ops.clone()),
+            executor: Some(executor.clone()),
             // VAD and endpoint checks are sequential for a given stream.
             // They share one queue, independent of transcription.
             detector: selection
@@ -263,9 +263,9 @@ impl Jobs {
     }
 
     pub(super) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
-        self.ops.as_ref().is_some_and(|ops| {
-            ops.files.offline && !ops.files.can_prepare_offline(Model::Speech(voice))
-        })
+        self.executor
+            .as_ref()
+            .is_some_and(|executor| executor.missing_voice(voice))
     }
 
     pub(super) fn submit(&self, work: Work) -> Result<Ticket> {
@@ -292,7 +292,7 @@ pub(super) fn controlled(
     let (updates, results) = mpsc::channel();
     (
         Jobs {
-            ops: None,
+            executor: None,
             detector: Some(Stage::new(sender.clone())),
             stt: Some(Stage::new(sender.clone())),
             llm: Some(Stage::new(sender.clone())),
@@ -322,20 +322,16 @@ mod tests {
         }
         let runtime = Runtime::new(&std::env::temp_dir(), true);
         let model = Model::Speech(&POCKET);
-        let pool = runtime.ops.pool.clone();
+        let pool = runtime.executor.pool.clone();
         pool.acquire(model, model.host_peak(0), test_support::loaded_reader)?
             .release();
-        let ops = Arc::new(Operations {
-            pool,
-            files: runtime.ops.files.clone(),
-            standalone: None,
-        });
+        let executor = Arc::new(runtime.executor);
         let mut selection = Selection::resolve([("tts", POCKET.model)])?;
         selection.tts = Some(&POCKET);
 
         let activity = Activity::default();
         let operation = activity.admit(Source::Realtime, None).unwrap();
-        let jobs = operation.run(|| Jobs::start(ops, selection))?;
+        let jobs = operation.run(|| Jobs::start(executor, selection))?;
         drop(operation);
         let active = || activity.snapshot().entries[0].active;
         assert!(!active());

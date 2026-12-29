@@ -114,7 +114,7 @@ pub(super) fn show(status: Status) {
         Status::WaitingForMemory => Setup::WaitingForMemory,
         Status::Paused => Setup::Paused,
         Status::MissingFiles => Setup::MissingFiles,
-        Status::Ready | Status::Loading | Status::Connected(_) | Status::Removed => Setup::Ready,
+        Status::Ready | Status::Loading | Status::Connected(_) => Setup::Ready,
     };
     // A new epoch may prepare different models after an earlier request failed.
     TROUBLE
@@ -735,7 +735,7 @@ mod tests {
         let _ui = TEST_UI.lock().unwrap();
         let problem = || *TROUBLE.lock().unwrap();
         let setup = || *SETUP.lock().unwrap();
-        let space = boubou_runtime::assets::NoSpace::fixture(1_000_001);
+        let space = boubou_runtime::models::cache::NoSpace::fixture(1_000_001);
         for (status, expected) in [
             (Status::DiskSpace(Some(space)), Trouble::DiskSpace),
             (Status::DiskSpace(None), Trouble::DiskSpace),

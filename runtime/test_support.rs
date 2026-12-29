@@ -1,8 +1,7 @@
 //! Helpers shared by unit tests.
 
-pub use crate::tts::native::fixture::{
-    loaded as loaded_reader, responding as responding_to_speech,
-};
+pub use crate::tts::fixture::{loaded as loaded_reader, responding as responding_to_speech};
+pub use crate::workers::Server;
 
 use std::{
     io::Write,

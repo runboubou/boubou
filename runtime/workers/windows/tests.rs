@@ -16,7 +16,7 @@ fn closing_the_host_kills_its_worker_during_inference() -> Result<()> {
     if env::var_os(HOST).is_some() {
         use crate::{
             models::catalog::{Model, POCKET},
-            workers::{native::Job, pool::Pool},
+            workers::{Job, Pool},
         };
         let worker = test_support::loaded_reader()?;
         // SAFETY: this worker owns the process handle during the query.

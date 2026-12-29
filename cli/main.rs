@@ -53,7 +53,7 @@ enum Action {
 
 fn main() {
     #[cfg(unix)]
-    boubou_runtime::progress::listen(|label| {
+    boubou_runtime::models::cache::listen(|label| {
         let _ = writeln!(io::stderr(), "{label}");
     });
     let code = match run() {
